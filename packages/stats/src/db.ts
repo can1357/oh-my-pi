@@ -1040,13 +1040,14 @@ export function getFileOffsets(sessionFiles: string[]): Map<string, FileOffset> 
 	return offsets;
 }
 
-/** Read the stored modification times of transcripts last ingested as written at `sinceMs` or later. */
-export function getRecentFileMtimes(sinceMs: number): Map<string, number> {
+/** Read the modification times transcripts were ingested at: those of `files`, or every one at that time or later. */
+export function getFileMtimes(of: readonly string[] | number): Map<string, number> {
+	const recent = typeof of === "number";
 	const rows = db
-		?.query<Pick<FileOffsetRow, "session_file" | "last_modified">, [number]>(
-			"SELECT session_file, last_modified FROM file_offsets WHERE last_modified >= ?",
+		?.query<Pick<FileOffsetRow, "session_file" | "last_modified">, [number | string]>(
+			`SELECT session_file, last_modified FROM file_offsets WHERE ${recent ? "last_modified >= ?" : "session_file IN (SELECT value FROM json_each(?))"}`,
 		)
-		.all(sinceMs);
+		.all(recent ? of : JSON.stringify(of));
 	return new Map(rows?.map(row => [row.session_file, row.last_modified]));
 }
 

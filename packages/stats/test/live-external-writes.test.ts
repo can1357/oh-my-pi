@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { getRecentRequests } from "@oh-my-pi/omp-stats/db";
 import { StatsLive } from "@oh-my-pi/omp-stats/live";
@@ -13,6 +14,24 @@ installStatsTestIsolation("pi-stats-live-external-");
 afterEach(() => {
 	vi.useRealTimers();
 });
+
+/** A transcript line holding one answered request. */
+const reply = (id: string) =>
+	`${JSON.stringify({
+		type: "message",
+		id,
+		timestamp: "2026-09-07T12:00:00Z",
+		message: {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5.4",
+			stopReason: "stop",
+			timestamp: 0,
+			usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
+		},
+	})}\n`;
 
 /** Start a sync (a full one by default) and resolve with the status emitted when it finishes. */
 async function syncOnce(live: StatsLive, trigger = () => live.requestSync()): Promise<LiveStatus> {
@@ -67,22 +86,6 @@ describe("StatsLive external writes", () => {
 		const live = new StatsLive();
 		const dir = path.join(getSessionsDir(), "--tmp--live");
 		const [deleted, running] = [path.join(dir, "a.jsonl"), path.join(dir, "b.jsonl")];
-		const reply = (id: string) =>
-			`${JSON.stringify({
-				type: "message",
-				id,
-				timestamp: "2026-09-07T12:00:00Z",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "ok" }],
-					api: "openai-responses",
-					provider: "openai",
-					model: "gpt-5.4",
-					stopReason: "stop",
-					timestamp: 0,
-					usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
-				},
-			})}\n`;
 		try {
 			// No sessions directory yet, so there is no watcher on any platform.
 			await syncOnce(live, () => live.start());
@@ -99,6 +102,37 @@ describe("StatsLive external writes", () => {
 			fs.utimesSync(running, later, later);
 			await syncOnce(live, () => vi.advanceTimersByTime(1_000));
 			expect(getRecentRequests()).toHaveLength(3);
+		} finally {
+			live.stop();
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("retries a transcript whose read failed without another write", async () => {
+		vi.useFakeTimers();
+		const live = new StatsLive();
+		const file = path.join(getSessionsDir(), "--tmp--live", "session.jsonl");
+		try {
+			// No sessions directory yet, so there is no watcher on any platform.
+			await syncOnce(live, () => live.start());
+			vi.advanceTimersByTime(1_000);
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, reply("a1"));
+			await syncOnce(live);
+			expect(getRecentRequests()).toHaveLength(1);
+
+			fs.appendFileSync(file, reply("a2"));
+			const later = fs.statSync(file).mtimeMs / 1000 + 1;
+			fs.utimesSync(file, later, later);
+			const read = vi
+				.spyOn(fsPromises, "open")
+				.mockRejectedValueOnce(Object.assign(new Error("EIO"), { code: "EIO" }));
+			await syncOnce(live, () => vi.advanceTimersByTime(1_000));
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(getRecentRequests()).toHaveLength(1);
+
+			await syncOnce(live, () => vi.advanceTimersByTime(10_000));
+			expect(getRecentRequests()).toHaveLength(2);
 		} finally {
 			live.stop();
 			vi.restoreAllMocks();

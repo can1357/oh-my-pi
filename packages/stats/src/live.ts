@@ -14,9 +14,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
-import { syncAllSessions } from "./aggregator";
-import { getDataVersion, getRecentFileMtimes, initDb } from "./db";
+import { getSessionsDir, hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { statSessionFiles, syncAllSessions } from "./aggregator";
+import { getDataVersion, getFileMtimes, initDb } from "./db";
 import { isExcludedTranscriptPath } from "./parser";
 import { getRollupStatus, refreshRollups } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
@@ -38,7 +38,7 @@ const VERSION_THROTTLE_MS = 1000;
  * otherwise spend most of its time serving refetches; the held-back bump lands when the sync ends.
  */
 const SYNCING_VERSION_THROTTLE_MS = 15_000;
-/** Delay before retrying a failed sync (typically a lock held by another omp process). */
+/** Delay before retrying a failed sync (typically a lock held by another omp process) or a transcript one skipped. */
 const SYNC_RETRY_MS = 10_000;
 /** Minimum spacing of progress-only status events. */
 const PROGRESS_THROTTLE_MS = 150;
@@ -46,13 +46,14 @@ const PROGRESS_THROTTLE_MS = 150;
 /** Receives each distinct status and its JSON serialization (shared by every listener). */
 type Listener = (status: LiveStatus, frame: string) => void;
 
-/** `file`'s modification time, or undefined when it is gone or cannot be read. */
-function fileMtimeMs(file: string): number | undefined {
-	try {
-		return fs.statSync(file).mtimeMs;
-	} catch {
-		return undefined;
-	}
+/** A transcript the poll watches for writes. */
+interface PolledFile {
+	/** The mtime its stored rows were read at; 0 before the first. Only a committed ingest moves it. */
+	storedMs: number;
+	/** Set when the poll offers it to a sync and cleared when that stores it, so a sync that skipped it is repeated then. */
+	retryAt?: number;
+	/** Delay that led to `retryAt`; doubles up to the full resync interval while syncs keep skipping it. */
+	retryMs?: number;
 }
 
 /** One per process; owned by the dashboard server (see `startServer`). */
@@ -79,8 +80,8 @@ export class StatsLive {
 
 	/** Transcripts the watcher saw written, waiting for the debounce. */
 	#watched = new Set<string>();
-	/** Polled transcripts and the mtime each was last handed to a sync at; 0 when that sync failed. */
-	#polled = new Map<string, number>();
+	#polled = new Map<string, PolledFile>();
+	#polling = false;
 	/** Queued work: specific files, or `"all"` for a full sync. */
 	#queued: Set<string> | "all" | null = null;
 	#syncing = false;
@@ -102,7 +103,7 @@ export class StatsLive {
 		if (this.#started) return;
 		this.#started = true;
 		this.#watch();
-		this.#pollTimer = setInterval(() => this.#poll(), POLL_INTERVAL_MS);
+		this.#pollTimer = setInterval(() => void this.#poll(), POLL_INTERVAL_MS);
 		this.#pollTimer.unref?.();
 		// Each full sync schedules the next when it ends (see #runSync).
 		this.requestSync();
@@ -190,9 +191,8 @@ export class StatsLive {
 					}
 				},
 			});
-			if (visible) {
-				for (const [file, mtimeMs] of getRecentFileMtimes(Date.now() - POLL_WINDOW_MS))
-					this.#polled.set(file, mtimeMs);
+			for (const [file, storedMs] of getFileMtimes(files ?? Date.now() - POLL_WINDOW_MS)) {
+				if (this.#polled.get(file)?.storedMs !== storedMs) this.#polled.set(file, { storedMs });
 			}
 			this.#sync = {
 				...this.#sync,
@@ -204,8 +204,6 @@ export class StatsLive {
 		} catch (error) {
 			logger.warn("Stats live sync failed", { error: String(error) });
 			this.#sync = { ...this.#sync, phase: "error", error: error instanceof Error ? error.message : String(error) };
-			// Another failure can replace the retry below, so the poll offers these transcripts again.
-			for (const file of files ?? this.#polled.keys()) this.#polled.set(file, 0);
 			// Usually lock contention with another omp process writing the same
 			// database; committed batches are kept, so a retry resumes where it stopped.
 			if (this.#started) {
@@ -298,24 +296,38 @@ export class StatsLive {
 		this.#emit();
 	}
 
-	/** Sync the polled transcripts written since they were last synced, and stop polling gone and idle ones. */
-	#poll(): void {
+	/** Sync the polled transcripts written since their rows were stored, and stop polling gone and idle ones. */
+	async #poll(): Promise<void> {
 		// A poll's sync queued behind a failing full sync would replace its retry. Nothing is lost by waiting: what
 		// changed is still found on a later poll.
-		if (this.#syncing || this.#retryTimer) return;
-		const horizon = Date.now() - POLL_WINDOW_MS;
-		const changed: string[] = [];
-		for (const [file, syncedAt] of this.#polled) {
-			// The watcher saw this write, so its debounce decides when to sync.
-			if (this.#watched.has(file)) continue;
-			const mtimeMs = fileMtimeMs(file);
-			if (mtimeMs === undefined || (mtimeMs === syncedAt && mtimeMs < horizon)) this.#polled.delete(file);
-			else if (mtimeMs !== syncedAt) {
-				this.#polled.set(file, mtimeMs);
-				changed.push(file);
-			}
+		const busy = () => this.#syncing || this.#retryTimer !== null;
+		if (this.#polling || busy()) return;
+		this.#polling = true;
+		const changed: { file: string; polled: PolledFile }[] = [];
+		try {
+			await statSessionFiles([...this.#polled.keys()], (file, stat, error) => {
+				const polled = this.#polled.get(file);
+				// The watcher saw this write, so its debounce decides when to sync.
+				if (!polled || this.#watched.has(file)) return;
+				if (!stat) {
+					if (isEnoent(error)) this.#polled.delete(file);
+					return;
+				}
+				const { mtimeMs } = stat;
+				const now = Date.now();
+				const settled = mtimeMs === polled.storedMs;
+				if (mtimeMs < now - POLL_WINDOW_MS && (settled || polled.retryAt !== undefined)) this.#polled.delete(file);
+				else if (!settled && now >= (polled.retryAt ?? 0)) changed.push({ file, polled });
+			});
+		} finally {
+			this.#polling = false;
 		}
-		if (changed.length > 0) this.requestSync(changed);
+		if (changed.length === 0 || busy() || !this.#started) return;
+		for (const { polled } of changed) {
+			polled.retryMs = polled.retryMs ? Math.min(polled.retryMs * 2, FULL_SYNC_INTERVAL_MS) : SYNC_RETRY_MS;
+			polled.retryAt = Date.now() + polled.retryMs;
+		}
+		this.requestSync(changed.map(({ file }) => file));
 	}
 
 	#watch(): void {
@@ -326,7 +338,8 @@ export class StatsLive {
 			this.#debounceTimer = this.#maxWaitTimer = null;
 			const files = [...this.#watched];
 			this.#watched.clear();
-			for (const file of files) this.#polled.set(file, fileMtimeMs(file) ?? 0);
+			// Polled even before anything of it is stored, so a sync that skips it is repeated.
+			for (const file of files) if (!this.#polled.has(file)) this.#polled.set(file, { storedMs: 0 });
 			this.requestSync(files);
 		};
 		try {
