@@ -223,15 +223,26 @@ describe("browser.open on omp's WebKit host", () => {
 		expect(supervisor.getTab("wk-nav")).toBeUndefined();
 	});
 
-	it("keeps the tab of a page that arrived but never finished loading", async () => {
-		const host = await useFakeHost("never-loads");
+	/** Open a page that outlasts the open's timeout. */
+	async function openSlowPage(mode: FakeHostMode): Promise<string> {
+		const host = await useFakeHost(mode);
 		// Straight to the supervisor: `browser.open` adds a deadline of its own that would race this one.
 		const browser = await registry.acquireBrowser({ kind: "webkit", path: host.executable }, { cwd: "/tmp" });
 		opened.push("wk-slow");
 		const failure = await rejectionOf(
 			supervisor.acquireTab("wk-slow", browser, { url: "https://slow.invalid/", timeoutMs: 1_000 }),
 		);
-		expect(String(failure)).toContain('reach it with browser.tab("wk-slow")');
-		expect(supervisor.getTab("wk-slow")).toMatchObject({ state: "alive", info: { url: "https://slow.invalid/" } });
+	}
+
+	it("keeps the tab of a page that arrived but never finished loading", async () => {
+		const failure = await openSlowPage("never-loads");
+		expect(failure).toContain('reach it with browser.tab("wk-slow")');
+		expect(failure).not.toContain("marker");
+		expect(supervisor.getTab("wk-slow")?.state).toBe("alive");
+	});
+
+	it("closes the tab of a page that never arrived", async () => {
+		expect(await openSlowPage("never-arrives")).not.toContain("stays open");
+		expect(supervisor.getTab("wk-slow")).toBeUndefined();
 	});
 });

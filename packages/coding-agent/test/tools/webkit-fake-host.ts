@@ -20,6 +20,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
  * - `fail-open`: answers `open` with a `failed` error.
  * - `fail-navigation`: reports a `failed` load for every `goto`.
  * - `never-loads`: commits every `goto` but never reports its load, like a page with a hung image.
+ * - `never-arrives`: names every `goto`'s address but commits nothing, like a server that never answers.
  * - `ignore-eof`: keeps running after its input ended.
  * - `late-welcome`: holds its welcome until {@link FakeHost.welcome} lets it answer.
  */
@@ -29,6 +30,7 @@ export type FakeHostMode =
 	| "fail-open"
 	| "fail-navigation"
 	| "never-loads"
+	| "never-arrives"
 	| "ignore-eof"
 	| "late-welcome";
 
@@ -118,9 +120,10 @@ function answer(op, id) {
 		case "goto":
 			if (mode === "fail-navigation") push(op.block, { type: "failed", message: "host not found" });
 			else {
-				push(op.block, { type: "committed", url: op.url });
-				if (mode === "never-loads") unfinishedUrl = op.url;
-				else push(op.block, { type: "loaded", url: op.url });
+				const unfinished = mode === "never-loads" || mode === "never-arrives";
+				if (unfinished) unfinishedUrl = op.url;
+				push(op.block, { type: mode === "never-arrives" ? "url" : "committed", url: op.url });
+				if (!unfinished) push(op.block, { type: "loaded", url: op.url });
 			}
 			return { ok: {} };
 		case "eval":

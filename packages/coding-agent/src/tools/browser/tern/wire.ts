@@ -52,8 +52,16 @@ export class TernError extends ToolError {
 	}
 }
 
-/** A wait on the block ran out of time while the block kept answering. */
-export class TernWaitTimeoutError extends ToolError {}
+/** A navigation ran out of time after its document had committed: the block shows that page, still loading. */
+export class TernPageUnfinishedError extends ToolError {
+	constructor(
+		message: string,
+		/** Address of the committed document. */
+		readonly url: string,
+	) {
+		super(message);
+	}
+}
 
 /** Whether `error` says Tern cannot host a browser at all (auto mode falls back to Chromium). */
 export function isTernUnavailable(error: unknown): error is TernError {

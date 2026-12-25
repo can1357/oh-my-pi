@@ -16,6 +16,7 @@ import type { CDPSession, Target, Viewport } from "puppeteer-core";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
+import { redactUrlForLog } from "../../utils/redact-url";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
@@ -75,7 +76,7 @@ import { cfgBrowserScreenshotDir } from "./settings";
 import { renderTabCall, type TabCallStep } from "./tab-call";
 import { listTernBlocks, noTernBlockError, pickTernBlock } from "./tern/blocks";
 import type * as Tern from "./tern/tern-tab";
-import { TernError, TernWaitTimeoutError } from "./tern/wire";
+import { TernError, TernPageUnfinishedError } from "./tern/wire";
 import { newUploadStagingDir, removeUploadStaging, sweepUploadStaging } from "./upload-files";
 import { WebKitUnavailableError } from "./webkit/host";
 
@@ -990,10 +991,10 @@ function openNavigationMs(opts: AcquireTabOptions, startedAt: number): number {
 	return Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
 }
 
-/** The error of an open that failed on `reason` while its tab stays usable. */
-function tabStaysOpenError(name: string, reason: Error): ToolError {
+/** The error of an open that failed for `reason` while its tab stays usable. */
+function tabStaysOpenError(name: string, reason: string): ToolError {
 	return new ToolError(
-		`${reason.message}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
+		`${reason}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
 	);
 }
 
@@ -1049,7 +1050,7 @@ async function navigateOpenedTab(
 			tabs.get(name)?.state !== "alive"
 		)
 			throw error;
-		throw tabStaysOpenError(name, error);
+		throw tabStaysOpenError(name, error.message);
 	}
 	// An abort that lands as the navigation completes still cancels the open.
 	if (created && opts.signal?.aborted) {
@@ -1315,7 +1316,7 @@ async function acquireWebKitTab(
 		throw error;
 	}
 	let tab: WebKitTabSession;
-	let unfinished: TernWaitTimeoutError | undefined;
+	let unfinished: string | undefined;
 	try {
 		// Before the navigation below: documents loaded afterwards see it.
 		await ternTab.setFileAccess(true);
@@ -1330,14 +1331,16 @@ async function acquireWebKitTab(
 				const message = error instanceof Error ? error.message : String(error);
 				if (WEBKIT_NO_TLS.test(message))
 					throw new WebKitUnavailableError(`its engine has no TLS support: ${message}`);
-				if (!(error instanceof TernWaitTimeoutError) || ternTab.url() === "about:blank") throw error;
-				unfinished = error;
+				if (!(error instanceof TernPageUnfinishedError)) throw error;
+				// A redirect may have added a signed query the caller never saw: name the page as a successful open does.
+				unfinished = `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived but never finished loading.`;
 			}
 		}
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		if (opts.visible) {
 			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
+			if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		}
 		holdBrowser(browser);
 		tab = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
