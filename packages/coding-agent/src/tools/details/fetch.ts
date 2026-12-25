@@ -14,9 +14,14 @@ export interface ReadUrlToolDetails {
 	meta?: OutputMeta;
 }
 
-// =============================================================================
-// TUI Rendering
-// =============================================================================
+/** The prefix of a wrapped URL read, omitted from the card's content preview. */
+export function formatReadUrlHeader(
+	{ finalUrl, contentType, method }: Pick<ReadUrlToolDetails, "finalUrl" | "contentType" | "method">,
+	notes: readonly string[],
+): string {
+	const noteLine = notes.length ? `Notes: ${notes.join("; ")}\n` : "";
+	return `URL: ${finalUrl}\nContent-Type: ${contentType}\nMethod: ${method}\n${noteLine}\n---\n\n`;
+}
 
 /** Restore the double slash in a collapsed HTTP URL scheme. */
 export function repairCollapsedScheme(value: string): string {
