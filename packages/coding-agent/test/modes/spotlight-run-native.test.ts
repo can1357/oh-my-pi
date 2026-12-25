@@ -497,7 +497,7 @@ describe("Spotlight results of a work run", () => {
 	});
 
 	/** Click the notice `note` itself. */
-	function clickNote(ui: NativeUi, note: ReturnType<typeof notes>[number]): void {
+	function clickNote(ui: NativeUi, note: NativeNode): void {
 		const act = (note.p.actions as { click?: string } | undefined)?.click;
 		if (act === undefined) throw new Error("the note takes no click");
 		ui.send({ ev: "action", sf: ui.sf, id: note.id, act });
@@ -540,8 +540,7 @@ describe("Spotlight results of a work run", () => {
 
 		const check = async () => {
 			expect(notes(ui)).toHaveLength(4);
-			const takesRun = (note: ReturnType<typeof notes>[number]) =>
-				"run" in ((note.p.actions as object | undefined) ?? {});
+			const takesRun = (note: NativeNode) => "run" in ((note.p.actions as object | undefined) ?? {});
 			await until(() => !notes(ui).slice(0, 2).some(takesRun));
 			const warned = vi.spyOn(mode, "showWarning");
 			clickNote(ui, notes(ui)[0]);
