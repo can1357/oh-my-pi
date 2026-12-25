@@ -553,6 +553,23 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "steer",
+		icon: "compass",
+		description: "Send a message straight to the agent, even when Enter sends asides",
+		inlineHint: "<message>",
+		allowArgs: true,
+		handleTui: (command, runtime) => {
+			clearSubmittedText(runtime);
+			if (!command.args && !runtime.input?.images?.length) {
+				runtime.ctx.showWarning("Usage: /steer <message>");
+				return;
+			}
+			// The message goes on as the submitted prompt. A draft that began with `/` is never
+			// an aside, so it reaches the agent whatever `steeringTarget` says.
+			return { prompt: command.args };
+		},
+	},
+	{
 		name: "model",
 		inline: true,
 		aliases: ["models"],

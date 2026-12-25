@@ -52,6 +52,22 @@ describe("Enter while main works", () => {
 		}
 	});
 
+	it("sends a /steer message to main at once, without the command name or the side conversation", async () => {
+		const t = streaming();
+		await t.submit("/steer also add new arrivals");
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt.mock.calls[0]![0]).toBe("also add new arrivals");
+		expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({ streamingBehavior: "steer" });
+	});
+
+	it("prompts nothing for a bare /steer", async () => {
+		const t = streaming();
+		await t.submit("/steer");
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
 	it("steers once, without asking the side conversation, on a quick second Enter", async () => {
 		const t = streaming();
 		const first = t.submit("also add new arrivals");
