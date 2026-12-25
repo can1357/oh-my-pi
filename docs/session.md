@@ -544,8 +544,10 @@ tools; cold revival mounts them again, so the revived session sends the same too
 inventory. Files without it revive every name in `tools` top-level. Anonymized exports treat it like
 `tools`.
 `systemPrompt` holds the base prompt blocks a model call was built from (never a per-turn
-`before_agent_start` override), and revival replays them unchanged. A session appends a newer
-`session_init` when a model call runs on a different base prompt or work-pool yield items
+`before_agent_start` override), and revival replays them unchanged. `systemPromptSecurity` records the
+`security.enabled` and `secrets.enabled` values those blocks were rendered under; a revived session
+writes them to its `committed-head` entries. A session appends a newer
+`session_init` when a model call runs on a different base prompt, security record or work-pool yield items
 (`workPoolYieldItems`, restored on revival). Older files store one joined string, which revives
 as a single block.
 `extractSessionInit()` and read-only `peekSessionInit()` expose this contract.

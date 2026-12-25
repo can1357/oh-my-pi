@@ -176,6 +176,7 @@ export class TanCommandController {
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
 		const thinkingLevel = session.configuredThinkingLevel();
 		const systemPrompt = [...session.systemPrompt];
+		const systemPromptReplay = { security: session.systemPromptSecurity };
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		const toolNames = session.getEnabledToolNames();
@@ -184,7 +185,6 @@ export class TanCommandController {
 		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerWire = session.agent.wireTools;
-		const ownerSecurity = session.systemPromptSecurity;
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -299,6 +299,7 @@ export class TanCommandController {
 								model,
 								thinkingLevel,
 								systemPrompt,
+								systemPromptReplay,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -344,9 +345,10 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
-						if (ownerWire) clone.adoptWireTools(ownerWire, ownerSecurity);
+						if (ownerWire) clone.adoptWireTools(ownerWire);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
+							systemPromptSecurity: clone.systemPromptSecurity,
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),

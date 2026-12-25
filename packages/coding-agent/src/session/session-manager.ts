@@ -6224,6 +6224,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 		if (entry.type !== "session_init") continue;
 		init = {
 			systemPrompt: typeof entry.systemPrompt === "string" ? [entry.systemPrompt] : entry.systemPrompt,
+			systemPromptSecurity: entry.systemPromptSecurity,
 			task: entry.task,
 			tools: entry.tools,
 			mountedTools: entry.mountedTools,

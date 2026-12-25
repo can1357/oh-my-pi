@@ -276,7 +276,7 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
-	/** {@link securityKey} from before `baseSystemPrompt` was rendered; the current one when absent. */
+	/** {@link securityKey} from before `baseSystemPrompt` was rendered; absent when unknown. */
 	systemPromptSecurity?: string;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
@@ -575,7 +575,7 @@ interface RenderedHead {
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
-	readonly security: string;
+	readonly security: string | undefined;
 }
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
@@ -768,8 +768,8 @@ export class SessionTools {
 	 * drop it before the request. Cleared when the turn ends.
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
-	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/** The latest per-turn override and the base (with its security settings) its hook was given; kept after the turn ends. */
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; security: string | undefined } | undefined;
 	#headSignature: string | undefined;
 	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
@@ -891,7 +891,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
-		this.#systemPromptSecurity = options.systemPromptSecurity ?? securityKey(host.settings);
+		this.#systemPromptSecurity = options.systemPromptSecurity;
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
@@ -986,11 +986,6 @@ export class SessionTools {
 		return this.#systemPromptSources;
 	}
 
-	/** The security settings the base prompt was rendered under; see {@link PersistedHeadData.security}. */
-	get systemPromptSecurity(): string | undefined {
-		return this.#systemPromptSecurity;
-	}
-
 	/**
 	 * Pushes `base` to the agent as the effective system prompt, unless an active
 	 * per-turn {@link #turnSystemPromptOverride} takes precedence. Every base
@@ -1008,16 +1003,18 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#lastTurnSystemPromptOverride = { prompt, base, security: this.#systemPromptSecurity };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
 	/**
 	 * The base prompt a system prompt the agent sent was built from: the hook's input when it is a
 	 * per-turn override, else the prompt itself, since every other prompt applied to the agent is a base.
+	 * `security` is what that base was rendered under; see {@link PersistedHeadData.security}.
 	 */
-	baseOfSystemPrompt(prompt: string[]): string[] {
-		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
+	baseOfSystemPrompt(prompt: string[]): { base: string[]; security: string | undefined } {
+		const override = this.#lastTurnSystemPromptOverride;
+		return prompt === override?.prompt ? override : { base: prompt, security: this.#systemPromptSecurity };
 	}
 
 	/**
@@ -2134,7 +2131,13 @@ export class SessionTools {
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
 		);
-		return { built, candidate, signature, activeToolNames, security };
+		return {
+			built,
+			candidate,
+			signature,
+			activeToolNames,
+			security: built.replay ? built.replay.security : security,
+		};
 	}
 
 	/**
@@ -2331,11 +2334,10 @@ export class SessionTools {
 
 	/**
 	 * Pins the live tools with `owner`'s spec for every tool whose schema matches, so a fork opens
-	 * with its owner's cached prefix, and records that as the committed head. `security` is the owner's
-	 * {@link systemPromptSecurity}: the fork sends the owner's prompt.
+	 * with its owner's cached prefix, and records that as the committed head. The fork's prompt and its
+	 * security settings stay: it sends the head its transcript holds, which the owner may have folded since.
 	 */
-	adoptWireTools(owner: WireTools, security: string | undefined): void {
-		this.#systemPromptSecurity = security;
+	adoptWireTools(owner: WireTools): void {
 		const model = this.#host.model();
 		const replaced = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		this.#host.agent.adoptWireTools(owner);

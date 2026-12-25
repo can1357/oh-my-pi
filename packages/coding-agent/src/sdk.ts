@@ -341,6 +341,7 @@ import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import {
 	type BuildSystemPromptResult,
+	type SystemPromptReplay,
 	buildSystemPrompt as buildSystemPromptInternal,
 	composeAppendPrompt,
 	loadDiscoveredAppendSystemPrompt,
@@ -870,6 +871,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
+	/** @internal `systemPrompt` copies the prompt of an earlier render (a `/tan` fork, a cold revive). */
+	systemPromptReplay?: SystemPromptReplay;
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -4961,6 +4964,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelInstructions,
 				(session ? session.retryFallbackPrimary() : initialFallbackPrimary) ?? active,
 			);
+		// A fixed prompt was made before this session, so no later settings change can have shaped it.
+		const systemPromptReplay: SystemPromptReplay | undefined =
+			options.systemPromptReplay ??
+			(options.systemPrompt !== undefined && typeof options.systemPrompt !== "function"
+				? { security: securityKey(settings) }
+				: undefined);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -5054,6 +5063,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					replay: systemPromptReplay,
 				};
 			}
 
@@ -5268,6 +5278,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
+				replay: systemPromptReplay,
 			};
 		};
 
@@ -5445,7 +5456,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const systemPromptSecurity = securityKey(settings);
+		const systemPromptSecurity = systemPromptReplay ? systemPromptReplay.security : securityKey(settings);
 		const { systemPrompt, sources: systemPromptSources } = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,

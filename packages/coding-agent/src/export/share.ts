@@ -336,6 +336,7 @@ function redactShareEntry(
 						: entry.systemPrompt.map(block => o.obfuscate(block, sharedRegexSecretValues)),
 				task: o.obfuscate(entry.task, sharedRegexSecretValues),
 				outputSchema: undefined,
+				systemPromptSecurity: undefined,
 				// Revival-only state; its item ids can carry user text.
 				workPoolYieldItems: undefined,
 			};

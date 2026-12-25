@@ -9693,9 +9693,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.systemPromptSources;
 	}
 
-	/** Security settings the base prompt was rendered under, for a fork that sends the same prompt. */
+	/** Security settings {@link systemPrompt} was rendered under, for whatever copies it; undefined when unknown. */
 	get systemPromptSecurity(): string | undefined {
-		return this.#tools.systemPromptSecurity;
+		return this.#tools.baseOfSystemPrompt(this.systemPrompt).security;
 	}
 
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */
@@ -9704,11 +9704,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Keeps a subagent transcript's latest `session_init` on the base prompt and work-pool yield items
-	 * its model calls are built from, appending a newer one when either changes: signed thinking is
-	 * bound to the system prompt and tools, so cold revival must replay them. A per-turn override is
-	 * stored as the base its hook was given, since the revived turn re-runs the hook. Transcripts
-	 * without a `session_init` are left alone.
+	 * Keeps a subagent transcript's latest `session_init` on the base prompt (with the security settings
+	 * it was rendered under) and work-pool yield items its model calls are built from, appending a newer
+	 * one when any of them changes: signed thinking is bound to the system prompt and tools, so cold
+	 * revival must replay them. A per-turn override is stored as the base its hook was given, since the
+	 * revived turn re-runs the hook. Transcripts without a `session_init` are left alone.
 	 */
 	#recordModelCallSystemPrompt(prompt: string[]): void {
 		const sessionFile = this.sessionManager.getSessionFile();
@@ -9719,12 +9719,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const { init } = cached;
 		if (!init) return;
-		const base = this.#tools.baseOfSystemPrompt(prompt);
+		const { base, security } = this.#tools.baseOfSystemPrompt(prompt);
 		const items = this.#workPoolYieldItems;
 		const persistedItems = init.workPoolYieldItems ?? [];
 		if (
 			base.length === init.systemPrompt.length &&
 			base.every((block, index) => block === init.systemPrompt[index]) &&
+			security === init.systemPromptSecurity &&
 			items.length === persistedItems.length &&
 			items.every(
 				(item, index) => item.id === persistedItems[index]?.id && item.index === persistedItems[index]?.index,
@@ -9736,6 +9737,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		cached.init = {
 			...init,
 			systemPrompt: base,
+			systemPromptSecurity: security,
 			workPoolYieldItems: items.length > 0 || init.workPoolYieldItems ? [...items] : undefined,
 		};
 		this.sessionManager.appendSessionInit(cached.init);
@@ -9955,8 +9957,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Opens this fork's head with `owner`'s tool wording where the schemas match (see `SessionTools.adoptWireTools`). */
-	adoptWireTools(owner: WireTools, security: string | undefined): void {
-		this.#tools.adoptWireTools(owner, security);
+	adoptWireTools(owner: WireTools): void {
+		this.#tools.adoptWireTools(owner);
 	}
 
 	/** Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it. */

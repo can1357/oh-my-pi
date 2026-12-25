@@ -6427,6 +6427,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			session.sessionManager.appendSessionInit({
 				// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
 				systemPrompt: session.agent.state.systemPrompt,
+				systemPromptSecurity: session.systemPromptSecurity,
 				task,
 				context: sessionSpec.prompt.context || undefined,
 				tools: persistedSubagentTools,
