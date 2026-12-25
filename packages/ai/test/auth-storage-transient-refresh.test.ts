@@ -121,6 +121,28 @@ describe("AuthStorage transient OAuth refresh failure", () => {
 		expect((await auth.keys.getWithCredential("anthropic", "session"))?.apiKey).toBe("sk-fallback");
 	});
 
+	it("rejects with a retryable error when a lapsed-lease takeover replays a spent refresh token", async () => {
+		// A peer took the refresh lease, spent the stored refresh token, and is
+		// still saving its successor when its lease lapses. The takeover's
+		// exchange then fails with invalid_grant: that must surface as a
+		// transient refresh failure, not as a missing key, and the login must
+		// stay stored for the peer to save into.
+		const store = await SqliteAuthCredentialStore.open(":memory:");
+		const auth = new AuthStorage(store);
+		storage = auth;
+		await auth.credentials.set("anthropic", [expiredOAuth()]);
+		const [credentialId] = auth.credentials.list("anthropic").map(row => row.id);
+		expect(store.tryAcquireCredentialRefreshLease(credentialId!, "stalled-peer", Date.now() - 1000)).toBe(true);
+		vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(
+			new Error('HTTP 400 invalid_grant {"error":"invalid_grant"}'),
+		);
+
+		const error = await auth.keys.getWithCredential("anthropic", "session-1").catch((err: unknown) => err);
+		expect(error).toBeInstanceOf(AIError.OAuthRefreshUnavailableError);
+		expect(AIError.retriable(AIError.classify(error))).toBe(true);
+		expect(auth.credentials.has("anthropic")).toBe(true);
+	});
+
 	it("reports no key after a definitive refresh failure disables the only credential", async () => {
 		const auth = await open();
 		await auth.credentials.set("anthropic", [expiredOAuth()]);
