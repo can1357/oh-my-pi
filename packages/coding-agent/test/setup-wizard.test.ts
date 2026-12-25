@@ -40,6 +40,7 @@ import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { findProblems } from "../scripts/setting-defaults";
 import { fakeHost } from "./ui/setup/host";
+import { galleryStatusFacts, galleryStatusSettings } from "../src/cli/gallery-fixtures/status-facts";
 import { changedDefaultScene } from "../src/ui/setup/scenes/changed-default";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
@@ -772,6 +773,33 @@ describe("setup wizard local model offers", () => {
 	it("offers no model for session titles when this computer cannot run the configured one", async () => {
 		const offers = await hostFor("tiny", "local/qwen3-1.7b").listLocalModels();
 		expect(offers.map(({ id }) => id)).not.toContain("tiny");
+	});
+});
+
+describe("setup wizard composer scene", () => {
+	it("previews each layout with the session's status line where that layout puts it", async () => {
+		const host = createSetupHost({
+			settings: Settings.isolated(),
+			statusLine: {
+				settings: () => galleryStatusSettings(["model"], ["session_name"]),
+				// First-run sessions have no title yet: the preview stands one in.
+				facts: () => galleryStatusFacts({ sessionName: undefined }),
+			},
+		} as unknown as InteractiveModeContext);
+		await withScene("composer-shape", host, async term => {
+			const aroundPrompt = (): { above: string; below: string } => {
+				const rows = term.lines();
+				const prompt = rows.findIndex(row => row.includes("Ask anything"));
+				return { above: rows[prompt - 1] ?? "", below: rows[prompt + 1] ?? "" };
+			};
+
+			// Status Band: directly above the prompt.
+			expect(aroundPrompt().above).toContain("Sonnet 4.5");
+			// Borderless: in a bar under it, with the title the band leaves out.
+			term.handleInput("5");
+			expect(aroundPrompt().above).not.toContain("Sonnet 4.5");
+			expect(aroundPrompt().below).toMatch(/Sonnet 4\.5.*\bomp\b/);
+		});
 	});
 });
 

@@ -826,6 +826,49 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain(`${RUNTIME} -> ${RUNTIME_FALLBACK}`);
 		expect(modelFallbackMessage).toMatch(/preflight/i);
 		expect(modelFallbackMessage).toMatch(/no request.*source model/i);
+		// A pattern list carries no chain back to the skipped model.
+		expect(modelFallbackMessage).not.toMatch(/returns to it/);
+	});
+
+	test("returns to the resolved model when a role's bare selector was depleted at startup", async () => {
+		mockUsage("depleted");
+		const settings = withRoles(
+			{ task: "runtime-model" },
+			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
+		);
+		const { session } = await deferred("task", { settings, hasUI: false });
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: undefined });
+	});
+
+	test("returns to a skipped role primary, with its own reset, after an earlier selector also ran out", async () => {
+		const reset = Date.UTC(2100, 0, 1);
+		mockUsage("depleted").mockImplementation(async (_provider, options) => {
+			if (options.modelId === "runtime-fallback-model") return usage("healthy");
+			const depleted = usage("depleted");
+			const resetsAt = options.modelId === "runtime-model" ? reset : reset + 60_000;
+			return { ...depleted, accounts: depleted.accounts.map(account => ({ ...account, resetsAt })) };
+		});
+		const settings = withRoles(
+			{ task: RUNTIME },
+			{ "retry.usageAwareFallback": true, "retry.fallbackChains": { task: [RUNTIME_FALLBACK] } },
+		);
+		const earlier: ExtensionFactory = pi => {
+			pi.registerProvider("earlier", {
+				baseUrl: "https://earlier.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("first")],
+			});
+		};
+		const { session, modelFallbackMessage } = await deferred("earlier/first,task", {
+			settings,
+			hasUI: false,
+			extensions: [providerExtension, earlier],
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: reset });
+		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
 	});
 
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {

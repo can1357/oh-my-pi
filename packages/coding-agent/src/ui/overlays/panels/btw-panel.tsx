@@ -8,6 +8,7 @@ import { type Accessor, type JSXNode, type Signal, signal, untrack } from "@oh-m
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { BtwAnswerBody, type SideAnswerSecrets } from "./btw-answer";
+import { type SideFigureOptions, SideFigures } from "./btw-figures";
 import { BtwImages } from "./btw-question";
 import { Hints, type KeyHint } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
@@ -60,6 +61,8 @@ export interface BtwPanelProps {
 	readonly question: string;
 	readonly images?: readonly ImageContent[];
 	readonly showImages?: Accessor<boolean>;
+	/** How the answer's figures draw; absent: they stay Markdown. */
+	readonly figures?: SideFigureOptions;
 	readonly state: BtwPanelState;
 	readonly obfuscator?: SideAnswerSecrets;
 	canFollowUp(): boolean;
@@ -129,6 +132,7 @@ function headSpans(title: string | undefined, question: string): TspSpan[] {
 
 export function BtwPanel(props: BtwPanelProps): JSXNode {
 	const { state } = props;
+	const figures = props.figures && new SideFigures(props.figures);
 	const shown = (text: string): string => providerDisplayText(text, props.obfuscator?.());
 	// The native head keeps the title the panel opened with.
 	const opened = untrack(state.title);
@@ -147,7 +151,14 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 		}
 		const inject = props.canInject ? (state.injected() ? "sent" : "pending") : undefined;
 		return (
-			<BtwAnswerBody answer={answer} inject={inject} stream={status === "streaming"} obfuscator={props.obfuscator} />
+			<BtwAnswerBody
+				answer={answer}
+				fallbackInjectText={props.question}
+				inject={inject}
+				stream={status === "streaming"}
+				obfuscator={props.obfuscator}
+				figures={figures}
+			/>
 		);
 	};
 	return (

@@ -1,4 +1,5 @@
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { inheritReferenceInput } from "../identity/reference";
 import type { ModelManagerOptions } from "../model-manager";
 import type { Api, FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
@@ -197,7 +198,9 @@ export function ollamaCloudModelManagerOptions(
 						? capabilities.includes("vision")
 							? (["text", "image"] as Array<"text" | "image">)
 							: (["text"] as Array<"text">)
-						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
+						: reference
+							? inheritReferenceInput(reference, "ollama-cloud")
+							: ["text" as const];
 					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
 					const row = {
 						id,
