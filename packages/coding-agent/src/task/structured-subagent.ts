@@ -440,12 +440,12 @@ function preflightPerCallModel(
 	const requested = JSON.stringify(selector);
 	if (hasModelOverride) {
 		fail(
-			`Per-call model ${requested} conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override. ${LIST_MODELS_POINTER}`,
+			`Per-call model ${requested} conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
 		);
 	}
 	if (userTaggedEffort) {
 		fail(
-			`Per-call model ${requested} conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort. ${LIST_MODELS_POINTER}`,
+			`Per-call model ${requested} conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
 	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
@@ -474,7 +474,7 @@ function preflightPerCallModel(
 		const reason = unmatchedPerCallModelReason(perCallModel, available, modelRegistry.getAll(), settings);
 		throw new StructuredSubagentError(
 			"preflight",
-			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Do not drop \`model\`. ${LIST_MODELS_POINTER}`,
+			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	if (modelKind(model) !== "chat") {

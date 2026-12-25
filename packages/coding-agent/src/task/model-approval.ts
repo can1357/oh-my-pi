@@ -35,9 +35,9 @@ import { isKindRole, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "../config/model-role
 import type { Settings } from "../config/settings";
 import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow } from "./settings";
 
-/** Ends every per-call model error a caller sees. */
+/** Ends the errors for a per-call `model` that cannot run. */
 export const LIST_MODELS_POINTER =
-	"Call list_models for the models you may pass as `model`; do not substitute another model.";
+	"Call list_models for the models you may pass as `model`. If the one you need cannot run, stop and tell the user instead of dropping `model` or substituting another model.";
 
 /** A per-call model request could not be dispatched or restored. */
 export class PerCallModelError extends Error {

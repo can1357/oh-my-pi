@@ -710,6 +710,14 @@ function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): b
 	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
 }
 
+/** Only a session that can spawn subagents and may pass a per-call model has use for `list_models`. */
+function canListModels(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
+	return (
+		canUseTaskTool(session) &&
+		(perCallModelEnabled(session.settings, "task") || perCallModelEnabled(session.settings, "eval"))
+	);
+}
+
 /** Whether startup can begin the agent scan for the requested built-in task tool. */
 export function isBuiltinTaskPlanned(
 	session: Pick<ToolSession, "settings" | "taskDepth" | "restrictToolNames">,
@@ -834,6 +842,14 @@ async function buildBuiltinToolPlan(
 		if (externalThinkingActive && !requestedTools.includes("think")) {
 			requestedTools.push("think");
 		}
+		// The `task` and eval `agent()` descriptions and errors point at `list_models`.
+		if (
+			canListModels(session) &&
+			!requestedTools.includes("list_models") &&
+			(requestedTools.includes("task") || (requestedTools.includes("eval") && session.getSessionSpawns() !== ""))
+		) {
+			requestedTools.push("list_models");
+		}
 		// Auto-learn tools are gated by `autolearn.enabled` but, like the memory
 		// tools above, must also be force-included into an explicit requestedTools
 		// list so a restricted top-level session whose controller/guidance is
@@ -905,13 +921,7 @@ async function buildBuiltinToolPlan(
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);
-		// Only a session that can spawn subagents and may pass a per-call model has use for the list.
-		if (name === "list_models") {
-			return (
-				canUseTaskTool(session) &&
-				(perCallModelEnabled(session.settings, "task") || perCallModelEnabled(session.settings, "eval"))
-			);
-		}
+		if (name === "list_models") return canListModels(session);
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
