@@ -1,3 +1,4 @@
+import { SentImages } from "@oh-my-pi/pi-coding-agent/session/sent-images";
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -673,8 +674,11 @@ describe("SnapcompactInlineTransformer", () => {
 			});
 			/** The same user turn after its screenshots left the context (pruned). */
 			const imagesGone = (timestamp: number): Message => ({ ...userMessage("go"), timestamp });
-			const withEpoch = (epoch: () => number) =>
-				new SnapcompactInlineTransformer(withTestShape(TOOLS_ONLY), undefined, undefined, epoch);
+			const withEpoch = (epoch: () => number) => {
+				const inline = new SnapcompactInlineTransformer(withTestShape(TOOLS_ONLY));
+				const sent = new SentImages({ epoch });
+				return { transform: (context: Context, model: Model) => inline.transform(context, model, sent) };
+			};
 
 			it("keeps a result sent as text when the cap was full after an earlier image leaves", async () => {
 				const stable = withEpoch(() => 0);
