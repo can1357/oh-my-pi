@@ -14,9 +14,22 @@ export interface ReadUrlToolDetails {
 	meta?: OutputMeta;
 }
 
-// =============================================================================
-// TUI Rendering
-// =============================================================================
+/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
+export function isFailedReadUrlMethod(method: string): boolean {
+	return method === "failed" || method === "blocked";
+}
+
+/** Starts the note, listed first, of a read whose `:selector` turned out to be part of the URL. */
+export const LITERAL_URL_NOTE_PREFIX = "Read the literal URL";
+
+/** The prefix of a wrapped URL read, omitted from the card's content preview. */
+export function formatReadUrlHeader(
+	{ finalUrl, contentType, method }: Pick<ReadUrlToolDetails, "finalUrl" | "contentType" | "method">,
+	notes: readonly string[],
+): string {
+	const noteLine = notes.length ? `Notes: ${notes.join("; ")}\n` : "";
+	return `URL: ${finalUrl}\nContent-Type: ${contentType}\nMethod: ${method}\n${noteLine}\n---\n\n`;
+}
 
 /** Restore the double slash in a collapsed HTTP URL scheme. */
 export function repairCollapsedScheme(value: string): string {

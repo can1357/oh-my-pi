@@ -10,6 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatReadUrlHeader, isFailedReadUrlMethod, LITERAL_URL_NOTE_PREFIX } from "../../tools/details/fetch";
 import { parseLineRanges } from "../../tools/line-ranges";
 import { formatFullOutputReference, type OutputMeta } from "../../tools/output-meta-format";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
@@ -160,9 +161,15 @@ function ErrorText(props: { readonly message: string }): JSXNode {
 	return <text spans={[{ t: body, s: "error" }]} wrap="word" role="omp.tool.error" />;
 }
 
-/** The page body after a `---` front block, when there is one. */
-function contentBody(text: string): string {
-	return text.includes("---\n\n") ? text.split("---\n\n").slice(1).join("---\n\n") : text;
+/** Only whole-page reads carry the fetch header; ranges can start anywhere in the document. */
+function contentBody(text: string, details: ReadUrlDetails): string {
+	const { notes } = details;
+	const header = notes[0]?.startsWith(LITERAL_URL_NOTE_PREFIX)
+		? `[${notes[0]}]\n${formatReadUrlHeader(details, notes.slice(1))}`
+		: formatReadUrlHeader(details, notes);
+	// Successful nonempty raw reads are verbatim, even if the document resembles a wrapped page.
+	if (details.raw && text.length > header.length && !isFailedReadUrlMethod(details.method)) return text;
+	return text.startsWith(header) ? text.slice(header.length) : text;
 }
 
 export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
@@ -207,7 +214,7 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 		}
 		const truncation = details.meta?.truncation;
 		const truncated = Boolean(details.truncated || truncation);
-		const body = contentBody(result.content[0]?.text ?? "");
+		const body = contentBody(result.content[0]?.text ?? "", details);
 		const lines = body.split("\n").filter(line => line.trim());
 		const shown = lines.slice(0, PREVIEW_LINES);
 		const hidden = lines.length - shown.length;
