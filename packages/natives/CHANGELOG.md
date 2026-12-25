@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed `computer.apps.open()` on macOS refusing an app's name or ID as ambiguous when two copies of it are installed and only one is running: it now opens the running copy
 
 ## [19.8.13] - 2026-12-24
 

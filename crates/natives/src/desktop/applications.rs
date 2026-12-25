@@ -122,11 +122,12 @@ fn resolve_by<'a>(
 	input: &str,
 	is_helper: impl Fn(&Application) -> bool,
 ) -> CoreResult<Option<&'a Application>> {
-	let mut exact = apps
+	let exact: Vec<&Application> = apps
 		.iter()
-		.filter(|app| app.id == input || app.path == input);
-	if let Some(first) = exact.next() {
-		return unique(first, exact.next(), input).map(Some);
+		.filter(|app| app.id == input || app.path == input)
+		.collect();
+	if !exact.is_empty() {
+		return unique(&exact, input);
 	}
 	let folded = input.to_lowercase();
 	let mut named: Vec<&Application> = apps
@@ -142,24 +143,19 @@ fn resolve_by<'a>(
 			.filter(|app| unmarked_lowercase(&app.name) == unmarked)
 			.collect();
 	}
-	let mut names = named.into_iter();
-	let Some(first) = names.next() else {
-		return Ok(None);
-	};
-	let Some(second) = names.next() else {
-		return Ok(Some(first));
-	};
-	// Bundle flags are read only once a name ties, and only for its matches.
-	let mut regular = [first, second]
-		.into_iter()
-		.chain(names)
-		.filter(|app| !is_helper(app));
-	match (regular.next(), regular.next()) {
-		(Some(only), None) => Ok(Some(only)),
+	if named.len() > 1 {
+		// Bundle flags are read only once a name ties, and only for its matches.
+		let regular: Vec<&Application> = named
+			.iter()
+			.copied()
+			.filter(|app| !is_helper(app))
+			.collect();
 		// The error names two apps the caller could mean, never a helper.
-		(Some(one), Some(other)) => unique(one, Some(other), input).map(Some),
-		(None, _) => unique(first, Some(second), input).map(Some),
+		if !regular.is_empty() {
+			return unique(&regular, input);
+		}
 	}
+	unique(&named, input)
 }
 
 /// `name` without the invisible direction marks and byte order mark some
@@ -197,19 +193,29 @@ const fn is_helper(_: &Application) -> bool {
 	false
 }
 
-fn unique<'a>(
-	first: &'a Application,
-	second: Option<&Application>,
-	input: &str,
-) -> CoreResult<&'a Application> {
-	if let Some(second) = second {
-		return Err(DesktopError::invalid_target(format!(
-			"application {input:?} is ambiguous; use an exact native path (matches include {:?} and \
-			 {:?})",
-			first.path, second.path,
-		)));
+/// The one app `matches` leaves for `input`. Installed copies of one app share
+/// its ID, and the only one running is the one in use: an updater can run the
+/// app from a folder of its own while the installed copy stays idle. A copy
+/// that is not an `.app` cannot be launched, so it is never chosen.
+fn unique<'a>(matches: &[&'a Application], input: &str) -> CoreResult<Option<&'a Application>> {
+	let (first, second) = match matches {
+		[] => return Ok(None),
+		[only] => return Ok(Some(only)),
+		[first, second, ..] => (first, second),
+	};
+	if matches.iter().all(|app| app.id == first.id) {
+		let mut running = matches.iter().filter(|app| app.running);
+		if let (Some(only), None) = (running.next(), running.next())
+			&& is_app_bundle(Path::new(&only.path))
+		{
+			return Ok(Some(only));
+		}
 	}
-	Ok(first)
+	Err(DesktopError::invalid_target(format!(
+		"application {input:?} is ambiguous; use an exact native path (matches include {:?} and \
+		 {:?})",
+		first.path, second.path,
+	)))
 }
 
 /// `app`, read from an explicit path, with the running state of the listed
@@ -433,6 +439,23 @@ mod tests {
 		assert!(resolve(&apps, "EDITOR").is_err());
 		assert!(resolve(&apps, "same").is_err());
 		assert_eq!(resolve(&apps, "/B.app").unwrap().unwrap().path, "/B.app");
+	}
+
+	#[test]
+	fn the_only_running_copy_of_an_app_is_the_one_named() {
+		let running = |app: Application| Application { running: true, ..app };
+		let installed = app("chat", "Chat", "/Applications/Chat.app");
+		let updated = running(app("chat", "Chat", "/Support/Chat.app"));
+		let apps = [installed.clone(), updated.clone()];
+		for input in ["Chat", "chat"] {
+			assert_eq!(resolve(&apps, input).unwrap().unwrap().path, "/Support/Chat.app");
+		}
+		// A copy `open` could not launch, both copies running, or another app of
+		// that name still need a path.
+		let engine = running(app("chat", "Chat", "/Support/Chat.AppBundle/Chat"));
+		assert!(resolve(&[installed.clone(), engine], "chat").is_err());
+		assert!(resolve(&[running(installed), updated.clone()], "Chat").is_err());
+		assert!(resolve(&[app("other", "Chat", "/Other.app"), updated], "Chat").is_err());
 	}
 
 	#[test]
