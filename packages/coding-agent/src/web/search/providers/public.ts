@@ -3,7 +3,7 @@ import type { SearchProviderId, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../types";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import { withHardTimeout } from "./utils";
 
 /**
@@ -181,19 +181,15 @@ export async function searchPublicWeb(
  * role chains can select individual engines directly, so fanning out to all
  * five scrapers remains a deliberate choice rather than an implicit fallback.
  */
-export class PublicWebProvider extends SearchProvider {
+export class PublicWebProvider extends KeylessSearchProvider {
 	readonly id = "public";
 	readonly label = "Public Web";
 
-	isAvailable(_authStorage: AuthStorage): boolean {
+	override isAvailable(_authStorage: AuthStorage): boolean {
 		return false;
 	}
 
 	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
 		return true;
 	}
 
