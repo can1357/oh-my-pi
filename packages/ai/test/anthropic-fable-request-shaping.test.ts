@@ -311,6 +311,105 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		});
 	});
 
+	describe("a deferred tool that a replayed tool search references, on a request without tool-change blocks", () => {
+		const official = { id: "claude-sonnet-5", baseUrl: "https://api.anthropic.com" };
+		const custom = { id: "claude-opus-5-6", baseUrl: "https://proxy.example" };
+		const removal = (name: string) => ({ type: "tool_removal", tool: { type: "tool_reference", name } });
+		const captureTools = async (
+			spec: { id: string; baseUrl: string },
+			{ isOAuth = false, reference = "lookup", removed = [] as string[], killSwitch = false, bareList = false } = {},
+		) => {
+			const schema = { type: "object", properties: {} };
+			const references = [{ type: "tool_reference", tool_name: reference }];
+			const { context } = parseRequest({
+				model: spec.id,
+				max_tokens: 1024,
+				tools: [
+					{ name: "read", input_schema: schema },
+					{ name: "lookup", input_schema: schema, defer_loading: true },
+					{ name: "search", input_schema: schema, defer_loading: true },
+				],
+				messages: [
+					{ role: "user", content: "a" },
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "server_tool_use",
+								id: "srvtoolu_1",
+								name: "tool_search_tool_regex",
+								input: { pattern: "lookup" },
+							},
+							{
+								type: "tool_search_tool_result",
+								tool_use_id: "srvtoolu_1",
+								content: bareList
+									? references
+									: { type: "tool_search_tool_search_result", tool_references: references },
+							},
+							{ type: "text", text: "ok" },
+						],
+					},
+					{ role: "user", content: "b" },
+					...(removed.length > 0 ? [{ role: "system", content: removed.map(removal) }] : []),
+				],
+			});
+			const env = {
+				ANTHROPIC_BASE_URL: undefined,
+				CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: killSwitch ? "1" : undefined,
+			};
+			let payload: CapturedPayload = {};
+			await withEnv(env, async () => {
+				payload = await capturePayload(makeAnthropicModel(spec.id, spec), { isOAuth }, context);
+			});
+			expect(JSON.stringify(payload.messages)).toContain(`"tool_name":"${reference}"`);
+			return payload.tools?.map(tool => [tool.name, tool.defer_loading === true]);
+		};
+
+		it.each([
+			["the official endpoint with a model that predates the blocks", official],
+			["a custom endpoint", custom],
+		])("stays declared and deferred on %s", async (_, spec) => {
+			expect(await captureTools(spec)).toEqual([
+				["read", false],
+				["lookup", true],
+			]);
+		});
+
+		it("is matched by the name sent on the wire", async () => {
+			expect(await captureTools(official, { isOAuth: true, reference: "_lookup" })).toEqual([
+				["_read", false],
+				["_lookup", true],
+			]);
+		});
+
+		it("is found in a result that is a bare list of references", async () => {
+			expect(await captureTools(custom, { bareList: true })).toEqual([
+				["read", false],
+				["lookup", true],
+			]);
+		});
+
+		it("stays declared after the caller removes it", async () => {
+			expect(await captureTools(custom, { removed: ["lookup"] })).toEqual([
+				["read", false],
+				["lookup", true],
+			]);
+		});
+
+		it("is sent as an ordinary tool when no other tool is left", async () => {
+			expect(await captureTools(custom, { removed: ["read"] })).toEqual([["lookup", false]]);
+		});
+
+		it("is sent as an ordinary tool under the beta kill switch, even once removed", async () => {
+			expect(await captureTools(custom, { removed: ["lookup"], killSwitch: true })).toEqual([
+				["read", false],
+				["lookup", false],
+				["search", false],
+			]);
+		});
+	});
+
 	it("never caches a turn-scoped system message", async () => {
 		const payload = await capturePayload(
 			makeAnthropicModel("claude-fable-5-1"),

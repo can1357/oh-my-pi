@@ -3866,12 +3866,39 @@ function controlRecordsOf<K extends "tools" | "effort">(
 	return result;
 }
 
+/** Wire names of the tools that replayed tool-search results in `messages` reference. */
+function searchedToolNames(messages: readonly AnthropicMessageParam[]): Set<string> {
+	const names = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant" || typeof message.content === "string") continue;
+		for (const block of message.content) {
+			if (block.type !== "tool_search_tool_result") continue;
+			// Replayed verbatim, so the content is whatever the caller sent: a result object or a bare list.
+			const { content } = block;
+			const references = isRecord(content) ? content.tool_references : content;
+			if (!Array.isArray(references)) continue;
+			for (const reference of references) {
+				if (isRecord(reference) && typeof reference.tool_name === "string") names.add(reference.tool_name);
+			}
+		}
+	}
+	return names;
+}
+
 /**
  * The plain list for a request that sends no tool-change blocks: the tools left active by the deferrals and
  * changes a caller wrote itself (an Anthropic Messages client of the auth gateway), in declaration order.
+ * An inactive tool that a tool-search result in `wireMessages` references stays as declared, even after a
+ * removal: the API rejects a reference without a definition.
  * `ignoreDeferral` starts from every tool: the beta kill switch sends deferred tools as ordinary ones.
  */
-function foldCallerToolChanges(tools: Tool[], messages: readonly Message[], ignoreDeferral: boolean): Tool[] {
+function foldCallerToolChanges(
+	tools: Tool[],
+	messages: readonly Message[],
+	ignoreDeferral: boolean,
+	wireMessages: readonly AnthropicMessageParam[],
+	wireName: (name: string) => string,
+): Tool[] {
 	let active: Set<string> | undefined;
 	for (const message of messages) {
 		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
@@ -3883,13 +3910,21 @@ function foldCallerToolChanges(tools: Tool[], messages: readonly Message[], igno
 			else active.delete(change.name);
 		}
 	}
-	if (!active && !tools.some(tool => tool.deferLoading)) return tools;
+	const hasDeferred = tools.some(tool => tool.deferLoading);
+	if (!active && !hasDeferred) return tools;
 	const folded: Tool[] = [];
+	let searched: Set<string> | undefined;
 	for (const tool of tools) {
-		if (active ? !active.has(tool.name) : tool.deferLoading && !ignoreDeferral) continue;
-		folded.push(tool.deferLoading ? { ...tool, deferLoading: undefined } : tool);
+		const isActive = active ? active.has(tool.name) : ignoreDeferral || !tool.deferLoading;
+		if (!isActive) {
+			if (!hasDeferred) continue;
+			searched ??= searchedToolNames(wireMessages);
+			if (!searched.has(wireName(tool.name))) continue;
+		}
+		folded.push(tool.deferLoading && (isActive || ignoreDeferral) ? { ...tool, deferLoading: undefined } : tool);
 	}
-	return folded;
+	// The API rejects a declaration whose tools are all deferred.
+	return folded.every(tool => tool.deferLoading) ? folded.map(tool => ({ ...tool, deferLoading: undefined })) : folded;
 }
 
 /**
@@ -4275,28 +4310,7 @@ function buildParams(
 		? { tools: undefined, inserts: [], record: undefined }
 		: model.compat.supportsMidConversationToolChanges
 			? planAnthropicToolControls(context, records, !compactionRequest)
-			: {
-					tools:
-						context.tools &&
-						foldCallerToolChanges(context.tools, context.messages, experimentalBetasDisabled(model)),
-					inserts: [],
-					record: undefined,
-				};
-	const tools = suppressToolsForNone
-		? undefined
-		: toolPlan.tools
-			? convertTools(
-					toolPlan.tools,
-					isOAuthToken,
-					disableStrictTools,
-					supportsEagerToolInputStreaming,
-					model.compat.escapeBuiltinToolNames,
-					useUmansGatewayWebSearch,
-					model.compat.uncappedStrictSchemas ? ANTHROPIC_UNCAPPED_STRICT_LIMITS : ANTHROPIC_STRICT_LIMITS,
-				)
-			: isOAuthToken
-				? []
-				: undefined;
+			: { tools: context.tools, inserts: [], record: undefined };
 
 	// On first-party OAuth the serving credential owns the device identity (rotation-safe).
 	const servingAccountId = model.provider === "anthropic" ? options?.oauthIdentity?.accountId : undefined;
@@ -4397,6 +4411,31 @@ function buildParams(
 		conversion,
 	);
 
+	if (toolPlan.tools && !model.compat.supportsMidConversationToolChanges) {
+		toolPlan.tools = foldCallerToolChanges(
+			toolPlan.tools,
+			context.messages,
+			experimentalBetasDisabled(model),
+			wireMessages,
+			name =>
+				encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, useUmansGatewayWebSearch),
+		);
+	}
+	const tools = suppressToolsForNone
+		? undefined
+		: toolPlan.tools
+			? convertTools(
+					toolPlan.tools,
+					isOAuthToken,
+					disableStrictTools,
+					supportsEagerToolInputStreaming,
+					model.compat.escapeBuiltinToolNames,
+					useUmansGatewayWebSearch,
+					model.compat.uncappedStrictSchemas ? ANTHROPIC_UNCAPPED_STRICT_LIMITS : ANTHROPIC_STRICT_LIMITS,
+				)
+			: isOAuthToken
+				? []
+				: undefined;
 	applyHeadCaching(systemBlocks, tools, cacheControl);
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
