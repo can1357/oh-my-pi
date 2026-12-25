@@ -47,6 +47,7 @@ import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
+	HISTORY_INSERT_WORKER_ARG,
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
@@ -65,6 +66,7 @@ import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as HistoryStorageModule from "./session/history-storage";
 import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureHibernationWake } from "./utils/hibernation-wake";
@@ -183,6 +185,7 @@ async function runSmokeTest(): Promise<void> {
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
 	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
+	const { smokeTestHistoryInsertWorker }: typeof HistoryStorageModule = require("./session/history-storage");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
@@ -191,6 +194,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
 		await smokeTestJudgmentCacheWorker();
+		await smokeTestHistoryInsertWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -349,6 +353,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		require("./session/lease-worker");
+		return true;
+	}
+	if (arg === HISTORY_INSERT_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		require("./session/history-insert-worker");
 		return true;
 	}
 	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {

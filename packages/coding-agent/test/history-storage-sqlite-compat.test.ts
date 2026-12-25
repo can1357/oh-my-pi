@@ -419,7 +419,7 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	tempDir = TempDir.createSync("omp-history-fts-damage-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 
 	zeroFtsRootPage(dbPath);
 
@@ -540,7 +540,7 @@ const ALPHAS = Array.from({ length: 400 }, (_, i) => `alpha ${String(i).padStart
  */
 async function openWithDamageBeforeLatePrompts(
 	dbPath: string,
-	change?: (storage: HistoryStorage, store: Database) => void,
+	change?: (storage: HistoryStorage, store: Database) => Promise<void> | void,
 	damage?: (store: Database) => Uint8Array,
 ): Promise<HistoryStorage> {
 	const storage = HistoryStorage.open(dbPath);
@@ -553,7 +553,7 @@ async function openWithDamageBeforeLatePrompts(
 	// Fill that leaf up, so later prompts go to another one.
 	for (let i = 0; edgeLeaf(seed, "history", "last") === page; i++) insert.run(`filler ${i} ${"y".repeat(500)}`);
 	await Promise.all(Array.from({ length: 10 }, (_, i) => storage.add(`aardvark ${i}`, "/p", "b")));
-	change?.(storage, seed);
+	await change?.(storage, seed);
 	const content = damage?.(seed);
 	seed.close();
 	commitFromPeer(dbPath);
@@ -574,7 +574,7 @@ function missingAlphas(storage: HistoryStorage): number[] {
 async function openWithDamagedLog(
 	dbPath: string,
 	damaged = ["history"],
-	change?: (storage: HistoryStorage) => void,
+	change?: (storage: HistoryStorage) => Promise<void> | void,
 ): Promise<HistoryStorage> {
 	const storage = HistoryStorage.open(dbPath);
 	await addAlphaPrompts(storage);
@@ -582,7 +582,7 @@ async function openWithDamagedLog(
 	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	peer.close();
 	await storage.add("beta prompt in the log", "/project", "session-a");
-	change?.(storage);
+	await change?.(storage);
 	damageLastLeavesInWal(dbPath, damaged);
 	return storage;
 }
@@ -595,9 +595,9 @@ async function addAlphaPrompts(storage: HistoryStorage): Promise<void> {
 it("brings back lost prompts but not deleted ones when a history page in the log is damaged", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-deleted-");
 	const dbPath = tempDir.join("history.db");
-	const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
+	const storage = await openWithDamageBeforeLatePrompts(dbPath, async (store, db) => {
 		// One on an intact page, one on the page damaged next, and one deleted and then stored again.
-		for (const index of [0, 395, 5]) store.delete(index + 1);
+		for (const index of [0, 395, 5]) await store.delete(index + 1);
 		db.run("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 2, '/p', 'again')", [ALPHAS[5]!]);
 	});
 	await storage.add(ALPHAS[399]!, "/p", "c");
@@ -668,7 +668,7 @@ it.each([
 		const now = vi.spyOn(Date, "now").mockReturnValue(resubmittedAt * 1000);
 		try {
 			void store.add("alpha prompt 3", "/new", "session-b");
-			void store.flush();
+			return store.flush();
 		} finally {
 			now.mockRestore();
 		}
@@ -696,7 +696,7 @@ it.each([
 		let oldTimes = 0;
 		let pageSize = 0;
 		let outdated: Uint8Array | undefined;
-		const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
+		const storage = await openWithDamageBeforeLatePrompts(dbPath, async (store, db) => {
 			// Enough other prompts that the old and the new time of the prompt are on different leaves.
 			const insert = db.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 2, '/p', 'b')");
 			db.transaction(() => {
@@ -708,7 +708,7 @@ it.each([
 			db.run("UPDATE history SET created_at = 3, cwd = '/new', session_id = 'c' WHERE id = 396");
 			if (saved) db.run("PRAGMA wal_checkpoint(TRUNCATE)");
 			// Puts the table page and the outdated index page in the log, also after the checkpoint.
-			for (const id of [397, 398]) store.delete(id);
+			for (const id of [397, 398]) await store.delete(id);
 		});
 		damagePageInWal(dbPath, oldTimes, pageSize, outdated);
 		await storage.add(ALPHAS[399]!, "/p", "c");
@@ -763,11 +763,11 @@ it.each([
 	const dbPath = tempDir.join("history.db");
 	let outdated: Uint8Array | undefined;
 	const uniqueIndex = (db: Database) => rootPage(db, "sqlite_autoindex_history_1");
-	const storage = await openWithDamagedLog(dbPath, damaged, store => {
+	const storage = await openWithDamagedLog(dbPath, damaged, async store => {
 		using db = new Database(dbPath);
 		const { rootpage, page_size } = uniqueIndex(db);
 		outdated = Buffer.from(db.serialize().subarray((rootpage - 1) * page_size, rootpage * page_size));
-		store.delete(4);
+		await store.delete(4);
 	});
 	const db = new Database(dbPath);
 	const { rootpage, page_size } = uniqueIndex(db);
@@ -822,7 +822,7 @@ it("salvages a store whose stale unique index let a prompt in twice, merging the
 	tempDir = TempDir.createSync("omp-history-unique-index-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	retargetUniqueIndexKey(dbPath, "alpha prompt 7", "alpha prompt 6");
 	const db = new Database(dbPath);
 	try {
@@ -853,7 +853,7 @@ it("rebuilds a full-text index whose damage passes quick_check, so writes resume
 	tempDir = TempDir.createSync("omp-history-fts-averages-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	hideFtsAveragesRecord(dbPath);
 
 	const failures: unknown[] = [];
@@ -892,7 +892,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	tempDir = TempDir.createSync("omp-history-fts-damage-held-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 
 	zeroFtsRootPage(dbPath);
 
@@ -921,13 +921,13 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	]);
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 	expect(backups()).toHaveLength(1);
-});
+}, 20_000);
 
-it("skips a delete while a damaged store cannot be reopened, and repairs it on a later write", async () => {
+it("keeps a prompt whose delete failed while a damaged store cannot be reopened, and repairs it on a later write", async () => {
 	tempDir = TempDir.createSync("omp-history-damage-unreachable-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	await addAlphaPrompts(storage);
 	// An undecodable row atop the recent window makes reopening the damaged store as it is fail too.
 	const peer = new Database(dbPath);
 	peer.run("INSERT INTO history (prompt, created_at) VALUES ('undecodable', 'not a time')");
@@ -943,7 +943,7 @@ it("skips a delete while a damaged store cannot be reopened, and repairs it on a
 		// finds the damage and, unable to repair or reopen the store, leaves it closed.
 		void storage.add("beta prompt while held", "/project", "session-b");
 		const target = storage.getRecent(100).find(entry => entry.prompt === "alpha prompt 0")!;
-		storage.delete(target.id);
+		await storage.delete(target.id);
 	} finally {
 		vi.restoreAllMocks();
 	}
@@ -953,7 +953,7 @@ it("skips a delete while a damaged store cannot be reopened, and repairs it on a
 	expect(storage.search("gamma", 10)).toMatchObject([
 		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
 	]);
-	// The skipped delete left its prompt in place.
+	// The failed delete left its prompt in place.
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 });
 

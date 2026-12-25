@@ -178,6 +178,24 @@ describe("HistoryStorage.matchingSessionExcerpts", () => {
 		]);
 	});
 
+	it("keeps a waiting resubmission that only the full-text index matches, under its new session", async () => {
+		const { storage } = await freshStorage();
+		// The lowercase query ends in a final sigma, the prompts have a medial one there.
+		const same = "διόρθωσε το οδοστρωμα";
+		const moved = "καθάρισε το οδοστρωμα";
+		await flush(storage.add(same, "/r", "same"), storage.add(moved, "/r", "former"));
+		const writes = [storage.add(same, "/r", "same"), storage.add(moved, "/r", "latter")];
+		const expected: [string, string][] = [
+			["latter", moved],
+			["same", same],
+		];
+		expect([...storage.matchingSessionExcerpts("ΟΔΟΣ")]).toEqual(expected);
+		expect([...storage.matchingSessionExcerpts("ΟΔΟΣ", 10, new Set(["former", "same"]))]).toEqual([["same", same]]);
+		expect([...storage.matchingSessionExcerpts("absent")]).toEqual([]);
+		await flush(...writes);
+		expect([...storage.matchingSessionExcerpts("ΟΔΟΣ")]).toEqual(expected);
+	});
+
 	it("limits matches and prompt reads to the requested session ids when scoped", async () => {
 		const { storage } = await freshStorage();
 		await flush(

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { wordQuery } from "@oh-my-pi/pi-coding-agent/session/search-query";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 let tempDir: TempDir | null = null;
@@ -41,6 +42,18 @@ describe("HistoryStorage.search", () => {
 		expect(storage.search("commit", 10).map(entry => entry.prompt)).toEqual(["commit two"]);
 		await seed(storage, ["commit one"]);
 		expect(storage.search("commit", 10).map(entry => entry.prompt)).toEqual(["commit one", "commit two"]);
+	});
+
+	it("removes a deleted prompt at once although only the full-text index folds the query onto it", async () => {
+		const storage = await freshStorage();
+		// The lowercase query ends in a final sigma, the prompt has a medial one there.
+		await seed(storage, ["διόρθωσε το οδοστρωμα"]);
+		const query = "ΟΔΟΣ";
+		const found = storage.search(query, 5);
+		expect(found.map(entry => entry.prompt)).toEqual(["διόρθωσε το οδοστρωμα"]);
+		void storage.delete(found[0]!.id);
+		expect(storage.search(query, 5)).toEqual([]);
+		expect(storage.searchWords(wordQuery(query)!, 5)).toEqual([]);
 	});
 
 	it.each([
