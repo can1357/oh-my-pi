@@ -107,15 +107,17 @@ if "__omp_prelude_loaded__" not in globals():
                 os.environ.get("PI_EVAL_LOCAL_ROOTS"),
                 os.environ.get("PI_EVAL_PENDING_URL_ROOTS"),
             )
-            if _omp_ready_url_roots_cache[0] != run_key:
-                _omp_ready_url_roots_cache = (run_key, {})
-            cached = _omp_ready_url_roots_cache[1].get(scheme)
+            cache_key, cache = _omp_ready_url_roots_cache
+            if cache_key != run_key:
+                cache = {}
+                _omp_ready_url_roots_cache = (run_key, cache)
+            cached = cache.get(scheme)
             if cached:
                 root = cached
             else:
                 ready_root = _bridge_call("__url_root__", {"scheme": scheme, "op": op})
                 if isinstance(ready_root, str) and ready_root:
-                    _omp_ready_url_roots_cache[1][scheme] = ready_root
+                    cache[scheme] = ready_root
                     root = ready_root
         if not root:
             root = _omp_url_roots().get(scheme)

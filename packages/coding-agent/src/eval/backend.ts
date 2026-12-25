@@ -136,6 +136,10 @@ export function prepareEvalUrlRoots(session: ToolSession): PreparedEvalUrlRoots 
 	}
 	try {
 		const captured = captureLocalRoot(options);
+		// Skip the `__url_root__` gate when no copy is pending so interrupted-cell `finally:` writes reach `__write__`.
+		if (Bun.peek.status(captured.done) === "fulfilled") {
+			return { localRoots: { local: captured.root } };
+		}
 		return {
 			localRoots: { local: captured.root },
 			pendingUrlRoots: ["local"],

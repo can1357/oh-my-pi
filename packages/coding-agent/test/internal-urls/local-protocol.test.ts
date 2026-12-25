@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls/filesystem-resource";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
+import * as evalBackend from "../../src/eval/backend";
 import { resolveEvalUrlRoots } from "../../src/eval/backend";
 import { resetVmContext } from "../../src/eval/js/context-manager";
 import jsBackend, { namespaceSessionId as namespaceJsSessionId } from "../../src/eval/js/index";
@@ -789,6 +790,164 @@ describe("LocalProtocolHandler", () => {
 			copyGate.resolve();
 			pyCopyGate.resolve();
 			await resetVmContext(namespaceJsSessionId(evalId));
+			await disposeKernelSessionsByOwner(ownerId);
+		}
+	}, 30_000);
+
+	it("keeps a late Python local:// root reply from overwriting another cell's cached root", async () => {
+		const settings = Settings.isolated({ "eval.autoProvision": false });
+		const probeSession = toolSession(tmp.path(), { settings });
+		if (!(await pyBackend.checkAvailability(probeSession)).ok) return;
+
+		const dirA = path.join(tmp.path(), "dir-a");
+		const dirB = path.join(tmp.path(), "dir-b");
+		const localA = path.join(dirA, "local");
+		const localB = path.join(dirB, "local");
+		const goFile = path.join(tmp.path(), "go-b2");
+		await Bun.write(path.join(localA, "label.txt"), "A");
+		await Bun.write(path.join(localB, "label.txt"), "B");
+
+		const evalId = `eval-local-cache-${crypto.randomUUID()}`;
+		const ownerId = `owner-${evalId}`;
+		const gateA = Promise.withResolvers<void>();
+		const gateB = Promise.withResolvers<void>();
+		const aHitBridge = Promise.withResolvers<void>();
+		const bHitBridge = Promise.withResolvers<void>();
+		const b1Printed = Promise.withResolvers<void>();
+		let urlRootCalls = 0;
+		const origRunEvalUrlRoot = evalBackend.runEvalUrlRoot;
+		const urlRootSpy = spyOn(evalBackend, "runEvalUrlRoot").mockImplementation(async (args, opts) => {
+			urlRootCalls += 1;
+			if (urlRootCalls === 1) aHitBridge.resolve();
+			else if (urlRootCalls === 2) bHitBridge.resolve();
+			return await origRunEvalUrlRoot(args, opts);
+		});
+		let currentDir = dirA;
+		let currentReady = () => gateA.promise;
+		const session = toolSession(tmp.path(), {
+			settings,
+			getSessionId: () => evalId,
+			getEvalSessionId: () => evalId,
+			getEvalKernelOwnerId: () => ownerId,
+			getArtifactsDir: () => currentDir,
+			localProtocolOptions: {
+				getArtifactsDir: () => currentDir,
+				getSessionId: () => evalId,
+				ready: () => currentReady(),
+			},
+		});
+
+		const runCell = (code: string, onChunk?: (chunk: string) => void) =>
+			pyBackend.execute(code, {
+				cwd: tmp.path(),
+				sessionId: evalId,
+				sessionFile: undefined,
+				kernelOwnerId: ownerId,
+				session,
+				reset: false,
+				onChunk: chunk => onChunk?.(chunk),
+			});
+
+		try {
+			const aCell = runCell(
+				'import asyncio, os\nprint(f"A_PID={os.getpid()}", flush=True)\nprint("A=" + await asyncio.to_thread(read, "local://label.txt"), flush=True)',
+			);
+			await aHitBridge.promise;
+
+			currentDir = dirB;
+			currentReady = () => gateB.promise;
+			const bCell = runCell(
+				[
+					"import asyncio, os",
+					'print(f"B_PID={os.getpid()}", flush=True)',
+					'print("B1=" + await asyncio.to_thread(read, "local://label.txt"), flush=True)',
+					`while not os.path.exists(${JSON.stringify(goFile)}):`,
+					"    await asyncio.sleep(0.02)",
+					'print("B2=" + read("local://label.txt"), flush=True)',
+					'write("local://cell-b.txt", "from-b")',
+				].join("\n"),
+				chunk => {
+					if (chunk.includes("B1=")) b1Printed.resolve();
+				},
+			);
+			await bHitBridge.promise;
+			gateB.resolve();
+			await b1Printed.promise;
+			gateA.resolve();
+			const aResult = await aCell;
+			await Bun.write(goFile, "1");
+			const bResult = await bCell;
+
+			expect(aResult.exitCode).toBe(0);
+			expect(bResult.exitCode).toBe(0);
+			const aPid = /A_PID=(\d+)/.exec(aResult.output)?.[1];
+			const bPid = /B_PID=(\d+)/.exec(bResult.output)?.[1];
+			expect(aPid).toBeDefined();
+			expect(bPid).toBe(aPid);
+			expect(aResult.output).toContain("A=A");
+			expect(bResult.output).toContain("B1=B");
+			expect(bResult.output).toContain("B2=B");
+			expect(await Bun.file(path.join(localA, "cell-b.txt")).exists()).toBe(false);
+			expect(await Bun.file(path.join(localB, "cell-b.txt")).text()).toBe("from-b");
+		} finally {
+			urlRootSpy.mockRestore();
+			gateA.resolve();
+			gateB.resolve();
+			await disposeKernelSessionsByOwner(ownerId);
+		}
+	}, 30_000);
+
+	it("writes a local:// checkpoint in a Python finally block when an idle session is interrupted", async () => {
+		const settings = Settings.isolated({ "eval.autoProvision": false });
+		const sm = SessionManager.create(tmp.path(), path.join(tmp.path(), "sessions"));
+		const localDir = resolveLocalRoot(sm.getLocalProtocolOptions());
+		const evalId = `eval-local-interrupt-${crypto.randomUUID()}`;
+		const ownerId = `owner-${evalId}`;
+		const session = toolSession(tmp.path(), {
+			settings,
+			getSessionId: () => sm.getSessionId(),
+			getEvalSessionId: () => evalId,
+			getEvalKernelOwnerId: () => ownerId,
+			getArtifactsDir: () => sm.getArtifactsDir(),
+			localProtocolOptions: sm.getLocalProtocolOptions(),
+		});
+		if (!(await pyBackend.checkAvailability(session)).ok) return;
+
+		const controller = new AbortController();
+		const sleeping = Promise.withResolvers<void>();
+		try {
+			const runPromise = pyBackend.execute(
+				[
+					"import asyncio",
+					"try:",
+					'    print("SLEEPING", flush=True)',
+					"    await asyncio.sleep(10)",
+					"finally:",
+					'    write("ordinary.txt", "ok")',
+					'    write("local://checkpoint.txt", "saved")',
+				].join("\n"),
+				{
+					cwd: tmp.path(),
+					sessionId: evalId,
+					sessionFile: undefined,
+					kernelOwnerId: ownerId,
+					signal: controller.signal,
+					session,
+					reset: false,
+					onChunk: chunk => {
+						if (chunk.includes("SLEEPING")) sleeping.resolve();
+					},
+				},
+			);
+			await sleeping.promise;
+			controller.abort();
+			const result = await runPromise;
+
+			expect(result.cancelled).toBe(true);
+			expect(await Bun.file(path.join(tmp.path(), "ordinary.txt")).text()).toBe("ok");
+			expect(await Bun.file(path.join(localDir, "checkpoint.txt")).text()).toBe("saved");
+		} finally {
+			controller.abort();
 			await disposeKernelSessionsByOwner(ownerId);
 		}
 	}, 30_000);
