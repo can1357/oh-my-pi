@@ -45,6 +45,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- Fixed a waiting ask form being squeezed out of view on short terminals by the todo and subagents HUDs, which now step aside until you answer ([#24041](https://github.com/can1357/oh-my-pi/issues/24041), [#24084](https://github.com/can1357/oh-my-pi/pull/24084) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
