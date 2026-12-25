@@ -263,7 +263,9 @@ fn smoke_scripted_model() {
 			"fake/fake-model",
 		])
 		.current_dir(&repo)
-		.env("PI_CODING_AGENT_DIR", &agent_dir);
+		.env("PI_CODING_AGENT_DIR", &agent_dir)
+		// The edit mode decides whether a read comes back with line numbers.
+		.env("PI_EDIT_VARIANT", "sloppy");
 	let reads: Arc<Mutex<Vec<String>>> = Arc::default();
 	let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
 	let (seen_reads, seen_writes) = (Arc::clone(&reads), Arc::clone(&writes));

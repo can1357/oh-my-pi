@@ -70,7 +70,8 @@ func startServer(t *testing.T, root, agentDir string, args []string, options ...
 	defer cancel()
 	cmd := exec.Command("bun", append([]string{"packages/coding-agent/src/cli.ts", "--mode", "rpc", "--no-session"}, args...)...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+agentDir)
+	// The edit mode decides whether a read comes back with line numbers.
+	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+agentDir, "PI_EDIT_VARIANT=sloppy")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	client, err := Start(ctx, cmd, options...)
