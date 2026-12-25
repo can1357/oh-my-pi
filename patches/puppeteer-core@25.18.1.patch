@@ -626,7 +626,7 @@ index 48a575b08b525d4dfe514483f0a53af4e5e1b13c..f22269643a70016f795c638635877b60
      constructor(frameOrWorker, timeoutSettings, worldId, logger) {
          super(timeoutSettings);
          this.#frameOrWorker = frameOrWorker;
-@@ -74,6 +81,19 @@ export class IsolatedWorld extends Realm {
+@@ -74,6 +81,22 @@ export class IsolatedWorld extends Realm {
       * Waits for the next context to be set on the isolated world.
       */
      async #waitForExecutionContext() {
@@ -641,6 +641,9 @@ index 48a575b08b525d4dfe514483f0a53af4e5e1b13c..f22269643a70016f795c638635877b60
 +            }
 +            if (this.#context) {
 +                return this.#context;
++            }
++            if (this.disposed) {
++                throw new Error('Execution context was destroyed');
 +            }
 +        }
          const error = new Error('Execution context was destroyed');
@@ -720,7 +723,7 @@ index 8c406cf90e0f9d899efaa5acb6a636a86f32e37e..185ef5954b2b95b708855ed68e8327a8
                  catch (e_3) {
                      env_4.error = e_3;
 diff --git a/lib/puppeteer/common/WaitTask.js b/lib/puppeteer/common/WaitTask.js
-index afddefff770d2af33d14d6fa72d3624865906376..afd6fe869698d1127266d328f64523a68a1e52ed 100644
+index afddefff770d2af33d14d6fa72d3624865906376..5f8e201910a6bb846ee5ae2b274eb8f22e16b347 100644
 --- a/lib/puppeteer/common/WaitTask.js
 +++ b/lib/puppeteer/common/WaitTask.js
 @@ -3,10 +3,11 @@
@@ -736,7 +739,19 @@ index afddefff770d2af33d14d6fa72d3624865906376..afd6fe869698d1127266d328f64523a6
  import { LazyArg } from './LazyArg.js';
  /**
   * @internal
-@@ -170,6 +171,17 @@ export class WaitTask {
+@@ -134,7 +135,10 @@ export class WaitTask {
+         if (error && !this.#result.finished()) {
+             this.#result.reject(error);
+         }
+-        if (this.#poller) {
++        // xxx-stealth: the poller lives in the page context that created it. Once
++        // that is gone there is nothing to stop, and asking would wait for a new
++        // context until the default timeout, even after the page has closed.
++        if (this.#poller && this.#world.hasContext()) {
+             try {
+                 await this.#poller.evaluate(async (poller) => {
+                     await poller.stop();
+@@ -170,6 +174,17 @@ export class WaitTask {
              if (error.message.includes('Cannot find context with specified id')) {
                  return;
              }
@@ -754,7 +769,7 @@ index afddefff770d2af33d14d6fa72d3624865906376..afd6fe869698d1127266d328f64523a6
              // Errors coming from WebDriver BiDi. TODO: Adjust messages after
              // https://github.com/w3c/webdriver-bidi/issues/540 is resolved.
              if (error.message.includes('DiscardedBrowsingContextError')) {
-@@ -190,6 +202,9 @@ export class WaitTask {
+@@ -190,6 +205,9 @@ export class WaitTask {
   */
  export class TaskManager {
      #tasks = new Set();

@@ -7,6 +7,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import type { Browser, Page } from "puppeteer-core";
+import { IsolatedWorld } from "puppeteer-core/lib/puppeteer/cdp/IsolatedWorld.js";
+import { MAIN_WORLD } from "puppeteer-core/lib/puppeteer/cdp/IsolatedWorlds.js";
+import { EventEmitter } from "puppeteer-core/lib/puppeteer/common/EventEmitter.js";
+import { TimeoutSettings } from "puppeteer-core/lib/puppeteer/common/TimeoutSettings.js";
 import {
 	getSourcePuppeteerURLIfAvailable,
 	withSourcePuppeteerURLIfNone,
@@ -132,6 +136,53 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 			server.stop(true);
 		}
 	});
+});
+
+it("stops a wait whose page context is gone without waiting for a new context", async () => {
+	const frame = { client: {}, url: () => "https://example.com/" };
+	const world = new IsolatedWorld(frame as never, new TimeoutSettings(), MAIN_WORLD, {} as never);
+	const started = Promise.withResolvers<void>();
+	const poller = {
+		evaluate: async () => {
+			started.resolve();
+			return world.evaluate(() => undefined);
+		},
+		evaluateHandle: () => Promise.withResolvers<never>().promise,
+		dispose: async () => {},
+	};
+	const context = Object.assign(new EventEmitter<{ disposed: undefined }>(), {
+		evaluate: async () => undefined,
+		evaluateHandle: async () => poller,
+	});
+	world.setContext(context as never);
+	const abort = new AbortController();
+	const wait = rejectionOf(world.waitForFunction(() => false, { signal: abort.signal }));
+	await started.promise;
+
+	// The page closes under the wait, then the search that owned it gives up.
+	context.emit("disposed", undefined);
+	abort.abort(new Error("search ended"));
+
+	expect(String(await wait)).toContain("search ended");
+	expect(world.emitter.listenerCount("context")).toBe(0);
+});
+
+it("fails at once when the page closes while its context is being looked up", async () => {
+	const frame = { client: {}, url: () => "https://example.com/" };
+	const timeouts = new TimeoutSettings();
+	timeouts.setDefaultTimeout(500);
+	const world = new IsolatedWorld(frame as never, timeouts, MAIN_WORLD, {} as never);
+	const lookup = Promise.withResolvers<void>();
+	// Added by the repo's Puppeteer patch, so the package types don't list it.
+	(world as unknown as { setContextProvider(provider: () => Promise<void>): void }).setContextProvider(
+		() => lookup.promise,
+	);
+	const evaluated = rejectionOf(world.evaluate(() => undefined));
+
+	world[Symbol.dispose]();
+	lookup.resolve();
+
+	expect(String(await evaluated)).toContain("Execution context was destroyed");
 });
 
 it("keeps Puppeteer source attribution usable when compiled binaries expose one stack frame", () => {
