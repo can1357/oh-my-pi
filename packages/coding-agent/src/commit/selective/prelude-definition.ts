@@ -101,11 +101,19 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	const drafts = new Map<string, { draft: Draft; scope: ScopeSpec }>();
 	const remember = (draft: Draft, scope: ScopeSpec) => {
 		drafts.set(draft.id, { draft, scope });
+		trim(draft.id);
+	};
+	/**
+	 * Expire oldest drafts over the count or character budget; `keepId` (the draft just made or
+	 * read into) stays even when it alone is over budget. Reads after creation grow a draft's
+	 * text, so show/take re-run this too.
+	 */
+	const trim = (keepId: string) => {
 		let chars = 0;
 		for (const entry of drafts.values()) chars += entry.draft.textChars;
-		// Oldest first, up to the draft just made: it stays even when it alone is over the budget.
 		for (const [id, entry] of drafts) {
-			if (id === draft.id || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
+			if (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS) break;
+			if (id === keepId) continue;
 			drafts.delete(id);
 			chars -= entry.draft.textChars;
 		}
@@ -135,8 +143,14 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		}
 		const { draft, scope } = lookup(params.draft);
 		switch (params.action) {
-			case "show":
-				return { text: draft.show(params.path), details: undefined };
+			case "show": {
+				try {
+					const text = await draft.show(params.path, signal);
+					return { text, details: undefined };
+				} finally {
+					trim(draft.id);
+				}
+			}
 			case "diff": {
 				const patch = draft.diff();
 				// Printed for reading; the caller still gets the patch itself.
@@ -146,15 +160,19 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			case "only":
 			case "take":
 			case "drop": {
-				let message: string;
-				if (params.action === "only") {
-					message = draft.only(params.globs);
-				} else {
-					const target = { path: params.path, units: params.units, grep: params.grep };
-					message = params.action === "take" ? draft.take(target) : draft.drop(target);
+				try {
+					let message: string;
+					if (params.action === "only") {
+						message = draft.only(params.globs);
+					} else {
+						const target = { path: params.path, units: params.units, grep: params.grep };
+						message = params.action === "take" ? await draft.take(target, signal) : draft.drop(target);
+					}
+					const summary = draft.summary();
+					return { text: `${message}\n${summary}`, details: { summary } };
+				} finally {
+					trim(draft.id);
 				}
-				const summary = draft.summary();
-				return { text: `${message}\n${summary}`, details: { summary } };
 			}
 			case "commit": {
 				const outcome = await commitSelection(
