@@ -870,16 +870,24 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(harness.session.headChangeHeld).toBe(false);
 		});
 
-		it("sends no notice when a resumed session finds the same schema with its keys in another order", async () => {
-			const sessionManager = SessionManager.inMemory();
-			await firstTurn({ sessionManager, readParameters: parameters(PATH_FIRST) });
+		it.each([false, true])(
+			"sends no notice when a resumed session finds the same schema with its keys in another order (pruned=%s)",
+			async pruned => {
+				const sessionManager = SessionManager.inMemory();
+				const live = fixture({ sessionManager, readParameters: parameters(PATH_FIRST) });
+				live.session.agent.pruneToolDescriptions = pruned;
+				await roster(live, READ);
+				await live.session.prompt("first");
+				expect(live.session.agent.wireTools?.pruned).toBe(pruned);
 
-			const resumed = fixture({ sessionManager, readParameters: parameters(LIMIT_FIRST) });
-			await roster(resumed, READ);
-			await resumed.session.prompt("second");
+				const resumed = fixture({ sessionManager, readParameters: parameters(LIMIT_FIRST) });
+				resumed.session.agent.pruneToolDescriptions = pruned;
+				await roster(resumed, READ);
+				await resumed.session.prompt("second");
 
-			expect(notices(resumed)).toHaveLength(0);
-		});
+				expect(notices(resumed)).toHaveLength(0);
+			},
+		);
 	});
 
 	it("folds a change made after a forced fold for free while that head is unsent, with no notice", async () => {

@@ -2201,10 +2201,10 @@ export class SessionTools {
 		if (declaredHash === undefined || declaredHash === parameterHash(tool)) return false;
 		const signature = head.schemaSignatures.get(tool.name);
 		if (signature !== undefined) return signature !== schemaSignature(tool);
-		// An earlier run declared it and only its order-sensitive hash was saved: compare the specs instead,
-		// unless they were pruned of the descriptions that may differ.
+		// An earlier run declared it and only its order-sensitive hash was saved: compare the specs instead. Pruned
+		// specs lack only descriptions, which reject no call; a pruned and a full one cannot be compared.
 		const pinned = head.wire;
-		if (!pinned || pinned.pruned) return true;
+		if (!pinned) return true;
 		const named = (spec: { name: string }): boolean => spec.name === tool.name;
 		try {
 			const live = this.#host.agent.liveWireTools();
@@ -2213,7 +2213,7 @@ export class SessionTools {
 			return (
 				!declaredSpec ||
 				!liveSpec ||
-				live?.pruned === true ||
+				live?.pruned !== pinned.pruned ||
 				stableStringifyJson(declaredSpec.parameters) !== stableStringifyJson(liveSpec.parameters)
 			);
 		} catch {
