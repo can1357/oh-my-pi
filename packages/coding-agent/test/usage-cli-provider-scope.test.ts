@@ -50,3 +50,46 @@ test.each([
 	expect(out.stdout).toBe(`Invalidated cached usage reports for provider "${provider}".\n`);
 	expect(process.exitCode).toBe(0);
 });
+
+test.each([
+	["nothing else to report", false],
+	// A retry-after block still yields a report for its provider, beside the failed broker fetch.
+	["a block-derived report for another provider", true],
+])(
+	"omp usage fails instead of reporting no usage when the broker's usage fetch failed, with %s",
+	async (_name, blocked) => {
+		class UnreachableBrokerStore extends SqliteAuthCredentialStore {
+			async fetchUsageReports(): Promise<null> {
+				return null;
+			}
+		}
+		const authStorage = new AuthStorage(new UnreachableBrokerStore(db));
+		await authStorage.credentials.reload();
+		await authStorage.credentials.set("anthropic", {
+			type: "oauth",
+			access: "access",
+			refresh: "refresh",
+			expires: Date.now() + 3_600_000,
+			email: "user@example.com",
+		});
+		if (blocked) {
+			await authStorage.credentials.set("groq", { type: "api_key", key: "groq-test" });
+			const [{ id: credentialId }] = authStorage.credentials
+				.snapshot()
+				.credentials.filter(row => row.provider === "groq");
+			authStorage.blocks.upsert({
+				credentialId,
+				providerKey: "groq:api_key",
+				blockScope: "",
+				blockedUntilMs: Date.now() + 3_600_000,
+			});
+			expect((await authStorage.usage.reports())?.map(report => report.provider)).toEqual(["groq"]);
+		}
+		useUsageEnv(authStorage);
+
+		await runUsageCommand({ json: true, noExtensions: true });
+		expect(out.stdout).toBe("");
+		expect(Bun.stripANSI(out.stderr)).toContain("usage fetch failed");
+		expect(process.exitCode).toBe(1);
+	},
+);

@@ -53,8 +53,8 @@ import { truncateForPrompt } from "./approval";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-calls";
 import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { recoverConflictUriPrefix } from "./conflict-detect";
-import { splitPathAndSel } from "./details/read";
 import type { WriteToolDetails } from "./details/write";
 import { docTopicsReadable } from "./doc-topics";
 import { isReadTruncationNotice } from "./hashline-format";
@@ -184,10 +184,9 @@ async function readCurrentWriteSource(
 	requestedPath: string,
 	absolutePath: string,
 ): Promise<string | undefined> {
-	const bridgeRead = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
-		? routeReadThroughBridge(session, absolutePath)
+	const bridged = (await shouldRouteWriteThroughBridge(session, requestedPath, absolutePath))
+		? await routeReadThroughBridge(session, absolutePath).catch(() => undefined)
 		: undefined;
-	const bridged = await bridgeRead?.catch(() => undefined);
 	if (bridged !== undefined) return bridged;
 	return Bun.file(absolutePath)
 		.text()

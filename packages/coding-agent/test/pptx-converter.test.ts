@@ -49,10 +49,16 @@ it("renders slides in presentation order, keeping run text, images, tables and n
 					shape(paragraph("  ID: ", "00123", " true ") + paragraph("false")),
 			),
 		],
-		["ppt/slides/_rels/slide2.xml.rels", relationships(["pic", "image", "../media/chart.svg"])],
+		[
+			"ppt/slides/_rels/slide2.xml.rels",
+			relationships(
+				["pic", "image", "../media/chart.svg"],
+				["notes", "notesSlide", "../notesSlides/notesSlide1.xml"],
+			),
+		],
 		["ppt/media/chart.svg", '<svg xmlns="http://www.w3.org/2000/svg"/>'],
 		[
-			"ppt/notesSlides/notesSlide2.xml",
+			"ppt/notesSlides/notesSlide1.xml",
 			tree("notes", shape(paragraph("Hidden"), placeholder) + shape(paragraph("Speaker note"))),
 		],
 	]);

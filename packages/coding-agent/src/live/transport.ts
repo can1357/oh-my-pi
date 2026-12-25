@@ -203,9 +203,8 @@ export interface LiveTransportOptions {
 	sessionId: string;
 	instructions: string;
 	/**
-	 * Voice id or display name; unset uses the account's selected voice. Codex resolves it against the
-	 * account's voice list, failing the connect when it names no voice there; Stencil Cloud and a custom
-	 * endpoint get it as is.
+	 * Voice id or display name; unset uses the account's selected voice. Codex checks the account's
+	 * voice list and additional realtime voices. Stencil Cloud and custom endpoints get it as is.
 	 */
 	voice?: string;
 	/** Earlier conversation the session starts with. */
@@ -330,7 +329,9 @@ function parseLiveVoices(body: unknown): LiveVoice[] {
 	if (!isRecord(body) || !Array.isArray(body.voices)) return voices;
 	for (const entry of body.voices) {
 		if (!isRecord(entry) || typeof entry.voice !== "string") continue;
-		voices.push({ voice: entry.voice, name: typeof entry.name === "string" ? entry.name : entry.voice });
+		const voice = entry.voice.trim();
+		if (!voice) continue;
+		voices.push({ voice, name: typeof entry.name === "string" ? entry.name : voice });
 	}
 	return voices;
 }
@@ -375,6 +376,8 @@ export class LiveTransport implements LiveCall {
 	#sendTail: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
+	/** Server events received while connecting, flushed once the transport is connected. */
+	#pendingEvents: LiveServerEvent[] = [];
 	/** Ends the open turns on Stencil Cloud once both transcripts go quiet. */
 	#turnQuiet: Timer | undefined;
 	readonly #abortListener: () => void;
@@ -445,6 +448,7 @@ export class LiveTransport implements LiveCall {
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		if (!signaling) {
 			this.#state = "connected";
+			this.#flushPendingEvents();
 			return;
 		}
 		await this.#connectSideband(signaling.sideband);
@@ -458,6 +462,7 @@ export class LiveTransport implements LiveCall {
 			this.#sideband?.send(JSON.stringify(update));
 		}
 		this.#state = "connected";
+		this.#flushPendingEvents();
 	}
 
 	#createPeer(): LiveWebRtcPeer {
@@ -852,9 +857,24 @@ export class LiveTransport implements LiveCall {
 			if (event.type === "error") this.#finishUsageWait?.();
 			return;
 		}
+		if (this.#state === "connecting" && event.type !== "error") {
+			this.#pendingEvents.push(event);
+			return;
+		}
 		try {
 			this.#options.callbacks.onEvent(event);
 		} catch {}
+	}
+
+	#flushPendingEvents(): void {
+		if (this.#pendingEvents.length === 0) return;
+		const pending = this.#pendingEvents.splice(0);
+		for (const event of pending) {
+			if (this.#state !== "connected") return;
+			try {
+				this.#options.callbacks.onEvent(event);
+			} catch {}
+		}
 	}
 
 	#handleLevels(input: number, output: number): void {
@@ -941,6 +961,7 @@ export class LiveTransport implements LiveCall {
 			clearTimeout(this.#turnQuiet);
 			this.#turnQuiet = undefined;
 			this.#options.signal?.removeEventListener("abort", this.#abortListener);
+			this.#pendingEvents.length = 0;
 			this.#sideband = undefined;
 			this.#peer = undefined;
 			this.#state = "closed";
