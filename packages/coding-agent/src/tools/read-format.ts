@@ -583,7 +583,13 @@ export async function buildInMemoryTextResult(
 				maxBytes,
 			},
 		};
-	} else if (!rawDisplay && userLimitedLines !== undefined && startLine + userLimitedLines < totalLines) {
+	} else if (
+		!rawDisplay &&
+		// A program parses the page's text, so it gets no footer saying how to continue.
+		!(options.programmatic && options.sourceUrl) &&
+		userLimitedLines !== undefined &&
+		startLine + userLimitedLines < totalLines
+	) {
 		const remaining = totalLines - (startLine + userLimitedLines);
 		const nextOffset = startLine + userLimitedLines + 1;
 

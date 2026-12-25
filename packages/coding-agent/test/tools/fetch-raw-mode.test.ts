@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { materializeReadUrlToFile } from "@oh-my-pi/pi-coding-agent/tools/fetch";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -10,6 +12,7 @@ import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-out
 import { HttpSession } from "@oh-my-pi/pi-coding-agent/web/http-session";
 import { removeSyncWithRetries, Snowflake, spillFileName } from "@oh-my-pi/pi-utils";
 import { mockFetch } from "../helpers/fetch-mock";
+import { fakeModelRegistry } from "../helpers/ucodingagen9";
 
 const ATOM = `<?xml version="1.0"?>\n<feed xmlns="http://www.w3.org/2005/Atom"><title>Sample</title><entry><title>One</title><id>1</id><updated>2024-01-01T00:00:00Z</updated><content>body</content></entry></feed>`;
 const numbered = (prefix: string, count: number) =>
@@ -60,10 +63,23 @@ function stubbed(body: string, contentType: string) {
 
 function reader(session: ToolSession) {
 	const tool = new ReadTool(session);
-	return async (target: string) => {
-		const result = await tool.execute("call", { path: target });
+	return async (target: string, context?: AgentToolContext) => {
+		const result = await tool.execute("call", { path: target }, undefined, undefined, context);
 		const text = result.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n");
 		return { text, details: result.details };
+	};
+}
+
+/** The context eval passes when a cell calls the tool. */
+function programContext(): AgentToolContext {
+	return {
+		sessionManager: SessionManager.inMemory(testDir),
+		modelRegistry: fakeModelRegistry([]),
+		model: undefined,
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+		programmatic: true,
 	};
 }
 
@@ -226,6 +242,19 @@ describe("read URL beyond the inline preview (regression: tail past 500,000 char
 		const tail = (await read("https://example.com/big.diff:-2")).text;
 		expect(tail).toContain("+line-12000");
 		expect(tail).toContain(marker);
+	});
+
+	it("returns every line to a program, which sees no notice that a page was cut", async () => {
+		const body = `${numbered("x".repeat(200), 400)}\n`;
+		const { read } = stubbed(body, "text/plain");
+		const program = programContext();
+		expect((await read("https://example.com/body:raw", program)).text).toBe(body);
+		expect((await read("https://example.com/body:raw:1-400", program)).text).toBe(body);
+		expect((await read("https://example.com/body", program)).text).toContain(`${"x".repeat(200)} 400`);
+		// Ends before the page does, where the model is told how to continue.
+		const range = (await read("https://example.com/body:1-350", program)).text;
+		expect(range).toContain(`${"x".repeat(200)} 350`);
+		expect(body).toStartWith(range);
 	});
 
 	it("shows the head of a first line over the byte budget instead of an empty body", async () => {
