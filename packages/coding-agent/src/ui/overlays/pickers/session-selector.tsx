@@ -666,7 +666,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				else confirmDelete.set(undefined);
 			} else {
 				const id = selectKeyId(key, keybindings);
-				if (id === "up" || id === "down") deleteAnswer.set(deleteAnswer() === "yes" ? "no" : "yes");
+				// Yes is drawn above No; like the list, the arrows stop at the ends.
+				if (id === "up") deleteAnswer.set("yes");
+				else if (id === "down") deleteAnswer.set("no");
 			}
 			return true;
 		}
