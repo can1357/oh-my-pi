@@ -7,6 +7,10 @@
 
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Fixed a limited login coming back after a minute, or hours early, when the provider stated its wait in several units, such as `try again in 6m50.832s` or `resets in 9d 7h`.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
