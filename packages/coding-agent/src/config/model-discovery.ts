@@ -1044,7 +1044,8 @@ function extractOpenAIModelsListInputCapabilities(item: {
 		architecture?.input_modalities,
 		metadata?.input_modalities,
 	]);
-	const modalities = primary.size === 0 ? collectModalities([item.input_types]) : primary;
+	const modalities =
+		primary.size === 0 && Array.isArray(item.input_types) ? collectModalities([item.input_types]) : primary;
 	if (modalities.size === 0) return undefined;
 	return modalities.has("image") ? ["text", "image"] : ["text"];
 }
