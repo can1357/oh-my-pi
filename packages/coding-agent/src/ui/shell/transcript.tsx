@@ -602,7 +602,17 @@ export class Transcript {
 		// A self-spaced block keeps its blank rows; any other has them trimmed (the separator spaces it).
 		const entry = options?.spacedBelow
 			? mountNode(build, "A transcript block")
-			: mountNode(() => <col role="omp.block">{build()}</col>, "A transcript block");
+			: mountNode(() => {
+					const content = build();
+					// A settled block can acquire a new hold when a replay requests a larger figure.
+					const pending = holds!.pending;
+					const term = { historyPending: () => pending().some(held => held()) };
+					return (
+						<col role="omp.block" term={term}>
+							{content}
+						</col>
+					);
+				}, "A transcript block");
 		this.#holds.set(entry.node, holds!);
 		const own: readonly UiNode[] = [entry.node];
 		const native: Accessor<readonly UiNode[]> = options?.spacedBelow

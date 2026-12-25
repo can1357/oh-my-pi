@@ -162,7 +162,13 @@ export function SvgFence(
 		if (state.status !== "ready") return <md key={props.nodeKey} role="omp.figure.code" text={code} />;
 		const term: FigureTerm = { code: code() };
 		return untrack(() => (
-			<RasterImage raster={state.raster} role="omp.figure.svg" nodeKey={props.nodeKey} term={term} />
+			<RasterImage
+				raster={state.raster}
+				maxRows={props.maxRows}
+				role="omp.figure.svg"
+				nodeKey={props.nodeKey}
+				term={term}
+			/>
 		));
 	};
 }

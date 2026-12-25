@@ -68,7 +68,7 @@ export function ChartFigure(
 	});
 	const pending = computed(() => {
 		const svg = source();
-		return svg instanceof Promise || (svg !== undefined && raster.state().status === "pending");
+		return svg instanceof Promise || (svg !== undefined && raster.pending);
 	});
 	holdSettle(pending);
 	effect(() => {
@@ -82,7 +82,13 @@ export function ChartFigure(
 		const state = raster.state();
 		if (typeof svg === "string" && state.status === "ready") {
 			return untrack(() => (
-				<RasterImage raster={state.raster} role="omp.figure.chart" nodeKey={props.nodeKey} term={term} />
+				<RasterImage
+					raster={state.raster}
+					maxRows={props.maxRows}
+					role="omp.figure.chart"
+					nodeKey={props.nodeKey}
+					term={term}
+				/>
 			));
 		}
 		// The surrounding prose is still split even if this chart cannot draw.

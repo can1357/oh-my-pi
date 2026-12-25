@@ -14,8 +14,8 @@ import { single } from "../messages/harness";
 
 const cell = DEFAULT_FIGURE_CELL;
 
-test("a room change redraws an SVG only when one of the rooms cuts it", async () => {
-	const room = signal<number | undefined>(40);
+test("a height-limited SVG waits for a reader before growing and reuses its pixels on shrink", async () => {
+	const room = signal<number | undefined>(2);
 	let raster!: SvgRaster;
 	const dispose = createRoot(dispose => {
 		raster = new SvgRaster({ cell, maxRows: room });
@@ -30,20 +30,23 @@ test("a room change redraws an SVG only when one of the rooms cuts it", async ()
 		// Four rows tall at its natural size.
 		raster.update(`<svg width="80" height="${4 * cell.h}"><rect width="80" height="${4 * cell.h}"/></svg>`, true);
 		await figureWorkSettled();
+		const small = drawn();
+		expect(small.h).toBe(2 * cell.h);
+
+		room.set(3);
+		room.set(20);
+		await figureWorkSettled();
+		expect(drawn()).toBe(small);
+		await figureWorkSettled();
 		const natural = drawn();
 		expect(natural.h).toBe(4 * cell.h);
 
-		room.set(20);
+		room.set(2);
+		drawn();
 		await figureWorkSettled();
 		expect(drawn()).toBe(natural);
-
-		room.set(2);
-		await figureWorkSettled();
-		expect(drawn().h).toBeLessThanOrEqual(2 * cell.h);
-
-		room.set(20);
-		await figureWorkSettled();
-		expect(drawn().h).toBe(natural.h);
+		room.set(40);
+		expect(drawn()).toBe(natural);
 	} finally {
 		dispose();
 	}

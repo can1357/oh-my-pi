@@ -13,6 +13,8 @@
  */
 import {
 	type Accessor,
+	batch,
+	computed,
 	effect,
 	type JSXNode,
 	type Reactive,
@@ -56,48 +58,64 @@ export interface FigureOptions {
 export class SvgRaster {
 	readonly #options: FigureOptions;
 	readonly #state: Signal<RasterState> = signal<RasterState>({ status: "pending" });
-	readonly #source: Signal<string> = signal("");
-	/** The final source waits for its raster (or for failing to draw). */
+	// Closing a streaming fence can finalize the same source without changing its text.
+	readonly #source = signal("", { equals: false });
+	readonly #refresh: Accessor<void>;
+	/** A final raster, including a replacement requested by history replay, is still drawing. */
 	readonly #awaiting: Signal<boolean> = signal(false);
 	#final = false;
 	#generation = 0;
 	/** What the last landed raster was drawn from, and whether its room cut its height. */
-	#drawn: { source: string; cell: FigureCell; theme: Theme; rows: number; cut: boolean } | undefined;
+	#drawn: { cell: FigureCell; theme: Theme; rows: number; cut: boolean } | undefined;
 
 	constructor(options: FigureOptions = {}) {
 		this.#options = options;
 		holdSettle(this.#awaiting);
-		effect(() => {
+		// Committed blocks keep their owners but stop being painted. Let the next paint
+		// (including a history replay) pull the latest geometry instead of drawing every resize.
+		this.#refresh = computed(() => {
+			this.#source();
 			read(options.cell);
 			const maxRows = read(options.maxRows);
 			options.theme?.();
 			untrack(() => {
-				if (!this.#stands(maxRows)) this.#draw();
+				if (this.#stands(maxRows)) {
+					// A grow followed by a shrink can reuse the old pixels. Cancel the grow's hold too.
+					this.#generation++;
+					this.#awaiting.set(false);
+				} else this.#draw();
 			});
+		});
+		// The first final raster must fit even if the room changes before the block settles.
+		effect(() => {
+			if (this.#awaiting() && !this.#drawn) this.#refresh();
 		});
 	}
 
 	/**
-	 * Whether the ready raster is what a draw in room `maxRows` would give: drawn from the current
-	 * source, cell and theme, its height not cut by its own room and within this one. A resize then
-	 * redraws only the figures its room cuts. A draw in flight for an earlier room is dropped.
+	 * A smaller room can place the existing pixels immediately, even on a one-frame replay.
+	 * Only a figure drawn against its height limit needs more pixels when the room grows.
 	 */
 	#stands(maxRows: number | undefined): boolean {
 		const drawn = this.#drawn;
-		if (!drawn || drawn.cut || this.#awaiting.peek() || this.#state.peek().status !== "ready") return false;
+		if (!drawn || this.#state.peek().status !== "ready") return false;
 		const cell = read(this.#options.cell) ?? DEFAULT_FIGURE_CELL;
 		const theme = this.#options.theme?.() ?? currentTheme();
-		if (drawn.source !== this.#source.peek() || drawn.theme !== theme) return false;
+		if (drawn.theme !== theme) return false;
 		if (drawn.cell.w !== cell.w || drawn.cell.h !== cell.h) return false;
-		if (maxRows !== undefined && drawn.rows > maxRows) return false;
-		this.#generation++;
-		return true;
+		return !drawn.cut || (maxRows !== undefined && maxRows <= drawn.rows);
 	}
 
-	/** The raster state. */
-	get state(): Accessor<RasterState> {
-		return this.#state;
+	/** Waiting for the first picture, without requesting a new size for an existing one. */
+	get pending(): boolean {
+		return this.#state().status === "pending";
 	}
+
+	/** The raster state at the point where a figure is displayed. */
+	readonly state: Accessor<RasterState> = () => {
+		this.#refresh();
+		return this.#state();
+	};
 
 	/** The latest source. */
 	get source(): Accessor<string> {
@@ -107,17 +125,19 @@ export class SvgRaster {
 	/** Draw `source` (`final`: the source is complete; a failure then is final). */
 	update(source: string, final: boolean): void {
 		if (source === this.#source.peek() && final === this.#final) return;
-		this.#source.set(source);
-		this.#final = final;
-		this.#awaiting.set(final);
-		this.#draw();
+		batch(() => {
+			this.#final = final;
+			this.#drawn = undefined;
+			this.#source.set(source);
+			untrack(this.#refresh);
+		});
 	}
 
 	#draw(): void {
 		const generation = ++this.#generation;
 		const final = this.#final;
-		const source = this.#source.peek();
-		const svg = closePartialSvg(source);
+		this.#awaiting.set(final);
+		const svg = closePartialSvg(this.#source.peek());
 		if (svg === null) {
 			if (final) this.#fail();
 			return;
@@ -132,7 +152,7 @@ export class SvgRaster {
 					const raster = await rasterizeFigure(prepareSvg(svg, figurePalette(theme)), cell, maxRows);
 					if (generation !== this.#generation) return;
 					const rows = Math.ceil(raster.h / cell.h);
-					this.#drawn = { source, cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
+					this.#drawn = { cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
 					this.#state.set({ status: "ready", raster });
 					this.#awaiting.set(false);
 				} catch {
@@ -158,6 +178,7 @@ export type FigureTerm = {
 /** The raster of a ready figure as an `image` node. */
 export function RasterImage(props: {
 	readonly raster: FigureRaster;
+	readonly maxRows?: Reactive<number | undefined>;
 	readonly role: string;
 	readonly name?: string;
 	readonly nodeKey?: string;
@@ -171,6 +192,10 @@ export function RasterImage(props: {
 			blob={raster.blob}
 			w={raster.w}
 			h={raster.h}
+			max={() => {
+				const rows = read(props.maxRows);
+				return rows === undefined ? undefined : { h: `${rows}lines` as const };
+			}}
 			alt={rasterLabel(props.name ?? "svg", raster)}
 			term={props.term}
 		/>
@@ -187,11 +212,16 @@ export function fenced(lang: string, source: string): string {
  * code fallback exists (else nothing); a source that never draws shows as
  * its fenced code with a code fallback (else nothing).
  */
-export function SvgFigure(props: { readonly raster: SvgRaster; readonly codeFallback?: boolean }): JSXNode {
+export function SvgFigure(props: {
+	readonly raster: SvgRaster;
+	readonly maxRows?: Reactive<number | undefined>;
+	readonly codeFallback?: boolean;
+}): JSXNode {
 	const raster = props.raster;
 	return () => {
 		const state = raster.state();
-		if (state.status === "ready") return untrack(() => <RasterImage raster={state.raster} role="omp.figure" />);
+		if (state.status === "ready")
+			return untrack(() => <RasterImage raster={state.raster} maxRows={props.maxRows} role="omp.figure" />);
 		if (!props.codeFallback) return undefined;
 		if (state.status === "failed") return <md role="omp.figure.code" text={() => fenced("svg", raster.source())} />;
 		return <text role="omp.figure.pending" spans={[{ t: "Drawing SVG…", s: "dim" }]} />;
@@ -217,5 +247,5 @@ export function FenceFigure(
 		const closed = read(props.closed);
 		untrack(() => raster.update(source, closed));
 	});
-	return <SvgFigure raster={raster} />;
+	return <SvgFigure raster={raster} maxRows={props.maxRows} />;
 }
