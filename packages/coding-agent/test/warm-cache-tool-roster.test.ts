@@ -9,6 +9,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -314,12 +315,12 @@ describe("tool roster changes against a warm prompt cache", () => {
 			},
 		);
 
-		/** A transcript whose committed heads another omp version wrote. */
+		/** A transcript whose committed heads an older omp version wrote, before heads recorded security settings. */
 		async function upgradedTranscript() {
 			const transcript = await liveTranscript(READ);
 			for (const entry of transcript.sessionManager.getEntries()) {
 				const data = entry.type === "custom" && entry.customType === "committed-head" ? entry.data : undefined;
-				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1" });
+				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1", security: undefined });
 			}
 			return transcript;
 		}
@@ -373,6 +374,38 @@ describe("tool roster changes against a warm prompt cache", () => {
 			await resumed.session.prompt("third");
 
 			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+		});
+
+		it.each([
+			["differs", () => liveTranscript(READ), { "secrets.enabled": "off" }],
+			["is missing", () => upgradedTranscript(), {}],
+		] as const)(
+			"keeps sent forms through the first resumed request when only the security record %s",
+			async (_label, load, settings) => {
+				const transcript = await load();
+				const resumed = fixture({ sessionManager: transcript.sessionManager, settings });
+				const before = resumed.session.sentFormEpochFor(FIRST_MODEL);
+				await roster(resumed, READ);
+				await resumed.session.prompt("second");
+
+				expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+				expect(resumed.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
+			},
+		);
+
+		it("writes no head entry when a security change is undone before the first resumed request", async () => {
+			const transcript = await liveTranscript(READ);
+			const headEntries = () =>
+				transcript.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "custom" && entry.customType === "committed-head").length;
+			const before = headEntries();
+			const resumed = await resume(transcript.sessionManager, { settings: { "secrets.enabled": "off" } });
+			cfgSecretsEnabled.override(resumed.session.settings, "auto");
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(headEntries()).toBe(before);
 		});
 
 		it("holds the head after a resumed request when /tree returns to the restored reply", async () => {
@@ -976,6 +1009,24 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 			expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
 			expect(resumed.wireTools[0]).toEqual(READ);
+		});
+
+		it("keeps a model's sent forms when its identical head folds after another model's unsent one", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ sessionManager });
+			await roster(live, READ);
+			await live.session.prompt("on the first model");
+			live.session.agent.setModel(SECOND_MODEL);
+			await live.session.prompt("on the second model");
+
+			const resumed = fixture({ sessionManager, model: SECOND_MODEL, settings: { "secrets.enabled": "off" } });
+			const before = resumed.session.sentFormEpochFor(FIRST_MODEL);
+			await roster(resumed, READ);
+			resumed.session.agent.setModel(FIRST_MODEL);
+			await resumed.session.prompt("back on the first");
+
+			expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
+			expect(resumed.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
 		});
 
 		it("tells the model about a declared tool reshaped since the transcript's run", async () => {

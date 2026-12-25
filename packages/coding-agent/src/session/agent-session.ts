@@ -8075,14 +8075,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
-		// A fold that reproduced the branch's persisted head changes nothing on the wire, and on disk only
-		// the security settings a resume compares.
-		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
-		const sameBytes =
+		const persisted = this.#persistedHeadFor(this.model);
+		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire. A fold
+		// a call in flight captured is still to be written, so the head replacing it is recorded after it.
+		if (
+			!this.#inFlightFold &&
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash;
-		if (sameBytes && persisted.security === fold.security) return;
+			persisted.toolsHash === fold.toolsHash &&
+			persisted.security === fold.security
+		) {
+			this.#unpersistedHead = undefined;
+			return;
+		}
+		// An unsent head folds again before the next call: the prefix moves only when the bytes differ
+		// from the head this fold replaces, not when it records other security settings.
+		const replaced = this.#unpersistedHead?.modelKey === fold.modelKey ? this.#unpersistedHead : persisted;
+		const sameBytes =
+			replaced?.modelKey === fold.modelKey &&
+			replaced.promptHash === fold.promptHash &&
+			replaced.toolsHash === fold.toolsHash;
 		this.#unpersistedHead = fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
