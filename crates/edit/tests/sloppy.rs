@@ -129,6 +129,48 @@ async fn no_match_correction_resends_verbatim() {
 }
 
 #[tokio::test]
+async fn no_match_does_not_suggest_rewriting_a_multiline_or_gap_joined_find() {
+	for (before, input) in [
+		(
+			"const label = config[\"first\"] + config[\"second\"];\nlet x = 0;\n",
+			concat!(
+				"@@:open a.ts\n@@:find\n",
+				"const label = config['first'] + config['second'];\nlet x = 0;\n",
+				"@@:rep\n",
+				"const label = config['first'] + config['second'];\nconst next = label;\nlet x = 0;\n",
+			),
+		),
+		(
+			"const label = config[\"first\"] + config[\"second\"];\nmid();\nlet x = 0;\n",
+			concat!(
+				"@@:open a.ts\n@@:find\n",
+				"const label = config['first'] + config['second'];\n…\nlet x = 0;\n",
+				"@@:rep\n",
+				"const label = config['first'] + config['second'];\nconst next = label;\n",
+				"…\nlet x = 0;\n",
+			),
+		),
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", before);
+		let writer = DiskWriter::default();
+		let message = workspace
+			.apply_json(&json!({ "input": input }), &writer)
+			.await
+			.expect_err("multi-line quote drift must not emit a shortened retry")
+			.to_string();
+		assert!(message.contains("did not match"), "{message}");
+		assert!(
+			message.contains("1: const label = config[\"first\"] + config[\"second\"];"),
+			"{message}"
+		);
+		assert!(!message.contains("@@:open a.ts"), "{message}");
+		assert!(writer.requests.lock().is_empty());
+		assert_eq!(workspace.read("a.ts").unwrap(), before);
+	}
+}
+
+#[tokio::test]
 async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "┌──────┐\n");
