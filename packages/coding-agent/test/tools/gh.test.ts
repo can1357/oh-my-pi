@@ -288,10 +288,11 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 				status: "modified",
 				additions: 2,
 				deletions: 1,
-				patch: "@@ -1,2 +1,3 @@\n-old\n+one\n+two",
+				patch: "@@ -1 +1,2 @@\n-old\n+one\n+* patch unavailable (binary or too large); additions 99, deletions 88",
 			},
 			{ filename: "src/added.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+brand new" },
-			// A patch GitHub omitted keeps the file visible; a path with a header delimiter is quoted.
+			{ filename: "large.csv", status: "modified", additions: 1234, deletions: 56 },
+			{ filename: "old.csv", status: "removed", additions: 0, deletions: 789, patch: "" },
 			{ filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0 },
 			{
 				filename: "dir b/file.ts",
@@ -311,12 +312,17 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 		expect(payload.files).toMatchObject([
 			{ path: "src/big.ts", additions: 2, deletions: 1, changeType: "modified" },
 			{ path: "src/added.ts", additions: 1, deletions: 0, changeType: "added" },
-			{ path: "assets/logo.png" },
+			{ path: "large.csv", additions: 1234, deletions: 56 },
+			{ path: "old.csv", additions: 0, deletions: 789, changeType: "deleted" },
+			{ path: "assets/logo.png", additions: 0, deletions: 0 },
 			{ path: "dir b/file.ts", additions: 1, deletions: 1 },
 		]);
 		expect(payload.unified).toContain("diff --git a/src/big.ts b/src/big.ts");
 		expect(payload.unified).toContain("new file mode");
-		expect(payload.unified).toContain("patch unavailable");
+		const omitted = payload.files[2]!;
+		expect(payload.unified.slice(omitted.startOffset, omitted.endOffset)).toBe(
+			"diff --git a/large.csv b/large.csv\n* patch unavailable (binary or too large); additions 1234, deletions 56\n",
+		);
 		expect(payload.unified).toContain('diff --git "a/dir b/file.ts" "b/dir b/file.ts"');
 		// The metadata lookup precedes the files endpoint.
 		expect(argsOf(jsonSpy, 1)).toContain("/repos/owner/repo/pulls/79/files");

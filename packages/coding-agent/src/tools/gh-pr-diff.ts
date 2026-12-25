@@ -238,6 +238,14 @@ export function parsePrDiffSection(section: string, startOffset: number, endOffs
 			inHunk = true;
 			continue;
 		}
+		if (!inHunk && line.startsWith("* ")) {
+			const omitted = /^\* patch unavailable \(binary or too large\); additions (\d+), deletions (\d+)$/.exec(line);
+			if (omitted) {
+				additions = Number(omitted[1]);
+				deletions = Number(omitted[2]);
+			}
+			continue;
+		}
 		if (!inHunk && isPrDiffFileHeaderLine(line)) continue;
 		if (line.startsWith("+")) {
 			additions += 1;
