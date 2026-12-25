@@ -38,6 +38,7 @@
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Sessions keep saving after the omp daemon takes more than 10 seconds to answer; before, every later save in that process could fail with "Another writer holds session" ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
+- Agent-initiated prompts no longer repeat the todo reminder for unchanged open tasks. New user input still re-arms it ([#23732](https://github.com/can1357/oh-my-pi/pull/23732) by [@mattmireles](https://github.com/mattmireles))
 
 ## [19.8.14] - 2026-12-24
 
@@ -188,7 +189,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Agent-initiated prompts no longer repeat the todo reminder for unchanged open tasks. New user input still re-arms it ([#23732](https://github.com/can1357/oh-my-pi/pull/23732) by [@mattmireles](https://github.com/mattmireles))
 
 ## [19.8.10] - 2026-12-22
 

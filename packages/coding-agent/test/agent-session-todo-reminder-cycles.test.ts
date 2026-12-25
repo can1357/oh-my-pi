@@ -20,6 +20,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { emitToolRoundTrip } from "./helpers/t-agent-session-7";
 
 const BLOCKED = "Release is blocked: it needs a signed release artifact from CI.";
 
@@ -70,10 +71,17 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 			getTodoPhases: () => session?.getTodoPhases() ?? [],
 			setTodoPhases: phases => session?.setTodoPhases(phases),
 		});
+		let emitTodoResultOnNextStream = false;
 		const agent = new Agent({
 			getApiKey: agentModel => `${agentModel.provider}-test-key`,
 			initialState: { model, systemPrompt: ["Test"], tools: [todo], messages: [] },
-			streamFn: (streamModel, context, options) => mock.stream(streamModel, context, options),
+			streamFn: (streamModel, context, options) => {
+				if (emitTodoResultOnNextStream) {
+					emitTodoResultOnNextStream = false;
+					emitToolRoundTrip(session!, "todo", { details: { phases: session!.getTodoPhases() } });
+				}
+				return mock.stream(streamModel, context, options);
+			},
 			convertToLlm,
 		});
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
@@ -91,6 +99,12 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		expect(reminders).toEqual([1]);
 
 		// An agent-initiated prompt with the open set unchanged: the agent already answered this reminder.
+		await session.prompt("continue", { synthetic: true });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1]);
+
+		// Tool progress inside an agent-initiated prompt does not re-arm the unchanged open set.
+		emitTodoResultOnNextStream = true;
 		await session.prompt("continue", { synthetic: true });
 		await session.waitForIdle();
 		expect(reminders).toEqual([1]);

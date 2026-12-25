@@ -119,8 +119,10 @@ export class TodoTracker {
 	#reminderAwaitingProgress = false;
 	/** Open set named by the last completion reminder; survives {@link resetCycle} until the list has no open tasks. */
 	#remindedOpenKey: string | undefined;
-	/** Whether a user turn arrived after the last reminder; only user turns re-arm an unchanged list. */
+	/** Whether the current cycle may re-arm an unchanged open set; only user turns do. */
 	#reminderArmed = true;
+	/** Whether tool results in this cycle may re-arm it (user cycles do; agent-initiated cycles do not). */
+	#toolProgressRearms = true;
 	#mutationsSinceLastTouch = 0;
 	#midRunNudgeCount = 0;
 	#goalPaused = false;
@@ -159,6 +161,19 @@ export class TodoTracker {
 		this.setPhases(getLatestTodoPhasesFromEntries(this.#host.sessionManager.getBranch()));
 	}
 
+	/**
+	 * Forget the open-set identity and reminder cycle after a history rewrite may
+	 * have dropped the reminder message from the transcript (compaction, session
+	 * switch, rewind, tree navigation). In-place stale-tool prune does not call this.
+	 */
+	resetReminderMemory(): void {
+		this.#remindedOpenKey = undefined;
+		this.#reminderArmed = true;
+		this.#toolProgressRearms = true;
+		this.#reminderAwaitingProgress = false;
+		this.#reminderCount = 0;
+	}
+
 	/** Returns a defensive clone suitable for snapshots and branch state. */
 	clonePhases(phases: TodoPhase[]): TodoPhase[] {
 		return this.#clonePhases(phases);
@@ -175,7 +190,8 @@ export class TodoTracker {
 		this.#mutationsSinceLastTouch = 0;
 		this.#midRunNudgeCount = 0;
 		this.#goalPaused = false;
-		if (rearmReminder) this.#reminderArmed = true;
+		this.#reminderArmed = rearmReminder;
+		this.#toolProgressRearms = rearmReminder;
 	}
 
 	/**
@@ -195,8 +211,9 @@ export class TodoTracker {
 			this.#mutationsSinceLastTouch++;
 		}
 		this.#reminderAwaitingProgress = false;
-		// Tool-level progress between stops may have changed what the reminder would say.
-		this.#reminderArmed = true;
+		// Tool-level progress between stops may have changed what the reminder would say,
+		// but an agent-initiated cycle must not re-arm an unchanged open set this way.
+		if (this.#toolProgressRearms) this.#reminderArmed = true;
 	}
 
 	/** Detects whether a successful todo result came from an init operation. */
