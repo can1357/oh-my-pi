@@ -580,57 +580,63 @@ describe("snapcompact archive read by another model", () => {
 		expect([...failed, session.model?.id]).toEqual(["glm-5.3-flash", ...retriedOn]);
 	});
 
-	it("credits a text-only fallback only the archive frames the billed request carried", async () => {
-		const glmFlash = getBundledModel("openrouter", "z-ai/glm-5.3-flash"); // Takes 90 images.
-		await using kit = new LeanSessionKit("pi-snapcompact-sent-frames-", { keys: ["openrouter", "fireworks"] });
-		const sessionManager = SessionManager.inMemory(kit.dir.path());
-		await seedArchive(
-			sessionManager,
-			undefined,
-			glmFlash,
-			"the quick brown fox jumps over the lazy dog. ".repeat(300),
-		);
-		const requested: string[] = [];
-		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockReturnValue(model => {
-			requested.push(model.id);
-			const { api, provider, id } = model;
-			const reply = { ...createAssistantMessage("ok"), api, provider, model: id };
-			const stream = createAssistantMessageEventStream();
-			if (requested.length === 1) {
-				const usage = { ...reply.usage, input: 280_000, totalTokens: 280_000 };
-				stream.push({ type: "done", reason: "stop", message: { ...reply, usage } });
-			} else {
-				const error = {
-					...reply,
-					content: [],
-					stopReason: "error" as const,
-					errorMessage: "overloaded_error: 503",
-				};
-				stream.push({ type: "error", reason: "error", error });
-			}
-			return stream;
-		});
-		const session = await kit.start({
-			sessionManager,
-			model: glmFlash,
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"retry.baseDelayMs": 1,
-				"retry.maxRetries": 1,
-				"retry.fallbackChains": { "openrouter/z-ai/glm-5.3-flash": ["fireworks/glm-5"] },
-			}),
-		});
+	it.each([
+		["tries a text-only fallback", 200_000, "glm-5"],
+		["skips a text-only fallback", 280_000, "z-ai/glm-5.3-flash"],
+	] as const)(
+		"%s after a %i-token request that image limits left with some of the archive's frames",
+		async (_, input, retriedOn) => {
+			const glmFlash = getBundledModel("openrouter", "z-ai/glm-5.3-flash"); // Takes 90 images.
+			await using kit = new LeanSessionKit("pi-snapcompact-sent-frames-", { keys: ["openrouter", "fireworks"] });
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			await seedArchive(
+				sessionManager,
+				undefined,
+				glmFlash,
+				"the quick brown fox jumps over the lazy dog. ".repeat(300),
+			);
+			const requested: string[] = [];
+			vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockReturnValue(model => {
+				requested.push(model.id);
+				const { api, provider, id } = model;
+				const reply = { ...createAssistantMessage("ok"), api, provider, model: id };
+				const stream = createAssistantMessageEventStream();
+				if (requested.length === 1) {
+					const usage = { ...reply.usage, input, totalTokens: input };
+					stream.push({ type: "done", reason: "stop", message: { ...reply, usage } });
+				} else {
+					const error = {
+						...reply,
+						content: [],
+						stopReason: "error" as const,
+						errorMessage: "overloaded_error: 503",
+					};
+					stream.push({ type: "error", reason: "error", error });
+				}
+				return stream;
+			});
+			const session = await kit.start({
+				sessionManager,
+				model: glmFlash,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 1,
+					"retry.fallbackChains": { "openrouter/z-ai/glm-5.3-flash": ["fireworks/glm-5"] },
+				}),
+			});
 
-		// These push the oldest images, archive frames, out of the request; the session keeps them all.
-		const images = Array.from({ length: 20 }, (_, seed) => ({
-			...IMAGE,
-			data: Buffer.from(encodeRawPng(new Uint8Array(3).fill(seed), 1, 1, 3, 0)).toString("base64"),
-		}));
-		await session.prompt("Compare these.", { images });
-		await session.prompt("Continue.");
-		await session.waitForIdle();
-		expect(requested).toEqual([glmFlash.id, glmFlash.id, glmFlash.id]);
-	});
+			// These push the oldest images, archive frames, out of the request; the session keeps them all.
+			const images = Array.from({ length: 20 }, (_, seed) => ({
+				...IMAGE,
+				data: Buffer.from(encodeRawPng(new Uint8Array(3).fill(seed), 1, 1, 3, 0)).toString("base64"),
+			}));
+			await session.prompt("Compare these.", { images });
+			await session.prompt("Continue.");
+			await session.waitForIdle();
+			expect(requested).toEqual([glmFlash.id, glmFlash.id, retriedOn]);
+		},
+	);
 
 	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
 		const sessionManager = SessionManager.inMemory();
