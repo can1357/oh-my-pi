@@ -27,7 +27,7 @@ export interface BtwNoteHost {
 	canInject?(record: BtwHistoryRecord): boolean;
 	/** Key hint for sending the topic's drafted `<inject>` steer (e.g. `Alt+I`). */
 	injectKey?(): string;
-	/** Whether "Steer with this" can send the topic's conversation to the main session now. */
+	/** Whether "Send whole side chat" can send the topic's conversation to the main session now. */
 	canSteer(record: BtwHistoryRecord): boolean;
 	/** A click on the note's head, its folded line or its tools, or a chosen menu entry. */
 	run(record: BtwHistoryRecord, action: BtwNoteAction): void;

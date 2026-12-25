@@ -17,7 +17,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMenuEntry, TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../modes/view-model/chrome/error-block";
-import type { BtwInjectState } from "../../modes/view-model/overlays/btw-inject";
+import { BTW_STEER_LABEL, type BtwInjectState } from "../../modes/view-model/overlays/btw-inject";
 import type { BtwNoteAction, BtwNoteHost } from "../../modes/view-model/overlays/btw-note";
 import {
 	type BtwHistoryRecord,
@@ -572,7 +572,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 						headStatus,
 						headTools: [
 							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this thread"),
-							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
+							props.host.canSteer(record) && tool("steer", "send", BTW_STEER_LABEL),
 							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
 						],
 						body: folded

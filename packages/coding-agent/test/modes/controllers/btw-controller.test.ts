@@ -12,7 +12,7 @@ import {
 	BtwController,
 	type BtwSpanMessage,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
-import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import { flattenRichText, type RichText, type TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { cfgBtwInject, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { Composer } from "../../../src/ui/composer/composer";
 import { actionKey } from "../../../src/ui/keys/hints";
@@ -22,6 +22,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { propsOf } from "@oh-my-pi/pi-coding-agent/ui/styles/panels/common";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
@@ -2040,7 +2041,7 @@ describe("BtwController while working", () => {
 		await controller.flush();
 		await drain();
 
-		// The aside card has full menu/tools: manual "Steer with this" escape hatch when model did not emit <inject>.
+		// The aside card has full menu/tools: manual "Send whole side chat" escape hatch when model did not emit <inject>.
 		const asideNote = notesIn(ctx.shell).find(card => card.text().includes("is foo updated?"))!;
 		expect(asideNote.menu).toContain("btw-steer");
 		expect(asideNote.menu).toContain("btw-reply");
@@ -2458,6 +2459,32 @@ describe("BtwController inject", () => {
 		expect(second.controller.handleInject()).toBe(true);
 		expect(second.session.prompt).toHaveBeenCalledTimes(1);
 		expect(second.session.prompt).toHaveBeenCalledWith(steeringPrompt, expect.anything());
+	});
+
+	it("in Tern offers sending the drafted request and the whole side chat as two differently labelled menu entries", async () => {
+		const { ctx, session } = await steer({ native: true });
+		const note = noteIn(ctx.shell);
+		const labels = note.node
+			.children()
+			.flatMap(child => propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(child).actions?.menu ?? [])
+			.flatMap(entry =>
+				typeof entry === "object" && "id" in entry && (entry.id === "btw-inject" || entry.id === "btw-steer")
+					? [entry.label]
+					: [],
+			);
+		expect(labels).toHaveLength(2);
+		expect(new Set(labels).size).toBe(2);
+
+		note.press("btw-inject");
+		await drain();
+		expect(session.prompt.mock.calls.map(call => call[0])).toEqual([steeringPrompt]);
+		note.press("btw-steer");
+		await drain();
+		expect(session.prompt).toHaveBeenCalledTimes(2);
+		const conversation = session.prompt.mock.calls[1]?.[0];
+		expect(conversation).toContain(`Q: ${question}`);
+		expect(conversation).toContain("It keeps retrying the flaky build.");
+		expect(conversation).toContain(steeringPrompt);
 	});
 
 	it("offers no inject for answers saved by an earlier run; their blocks read as plain text", async () => {

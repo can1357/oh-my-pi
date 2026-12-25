@@ -55,7 +55,7 @@ import { cfgAsideHoldLatest, cfgBtwInject, cfgSteeringTarget } from "../settings
 import type { InteractiveModeContext } from "../types";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { feedback } from "../view-model/chrome/status-notice";
-import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
+import { BTW_INJECT_LABEL, BTW_STEER_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
 import type { BtwNoteAction, BtwNoteHost } from "../view-model/overlays/btw-note";
 
 interface BtwRequest extends BtwTurnStart {
@@ -261,7 +261,7 @@ export class BtwController {
 	readonly #droppedSends = new Map<string, (prompt: DroppedPrompt) => void>();
 	/** Queued aside steers watched in main's session until taken (`message_end`) or withdrawn (`queue_update`). */
 	readonly #deliveries = new Map<AgentMessage, { readonly sessionId: string; readonly stop: () => void }>();
-	/** "Steer with this" per latest turn (`getBtwTurnKey`): absent until sent, so a new follow-up may steer again. */
+	/** "Send whole side chat" per latest turn (`getBtwTurnKey`): absent until sent, so a new follow-up may steer again. */
 	readonly #steers = new Map<string, "sending" | "sent">();
 	/** Sends waiting for startup-deferred extensions, by key: `dispose()` runs each one's cancel. */
 	readonly #awaitingExtensions = new Map<string, () => void>();
@@ -1335,7 +1335,7 @@ export class BtwController {
 		);
 	}
 
-	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
+	/** Whether "Send whole side chat" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
 	#canSteer(record: BtwHistoryRecord): boolean {
 		return (
 			!this.#busy() &&
@@ -2109,7 +2109,7 @@ export class BtwController {
 		const status = getBtwLatestTurn(record).status;
 		if (status !== "running" && this.#focus.peek() !== record.id)
 			entries.push({ id: "btw-reply", label: "Follow up", icon: "corner-down-right" });
-		if (this.#canSteer(record)) entries.push({ id: "btw-steer", label: "Steer with this", icon: "send" });
+		if (this.#canSteer(record)) entries.push({ id: "btw-steer", label: BTW_STEER_LABEL, icon: "send" });
 		if (this.#canSend(record)) entries.push({ id: "btw-inject", label: BTW_INJECT_LABEL });
 		if (getBtwCopyText(record) !== undefined) entries.push({ id: "btw-copy", label: "Copy answer", icon: "copy" });
 		if (this.#conversation(record) !== undefined)

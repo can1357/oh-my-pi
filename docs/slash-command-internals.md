@@ -340,7 +340,7 @@ than a byte-for-byte native provider transcript.
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The
   answer shows the block apart from its prose, behind a `btw.rail` (`▎`, pink while pending)
-  with "Inject into main session" on the row below; in Tern, which wraps rows itself, the
+  with "Send drafted request" on the row below; in Tern, which wraps rows itself, the
   block is a toned card. `app.btw.inject` (`Alt+I` by default; see
   [keybindings](keybindings.md)) sends its text as shown (trimmed, control sequences
   stripped, tabs expanded) to the main session as a user message: a steer while the main
@@ -385,11 +385,12 @@ than a byte-for-byte native provider transcript.
   plain drafts go to its topic as follow-ups, which answer in the same note, while `/`
   commands and `!`/`$` shell drafts run as usual. `Esc`, the chip, or another click on the
   note points the composer back at the chat without cancelling a running answer. Its `×`
-  folds it to one line, which a click opens again with the composer on it. Its Steer with
-  this tool sends every question and answer of the topic to the main session as one message
+  folds it to one line, which a click opens again with the composer on it. Its Send whole
+  side chat tool sends every question and answer of the topic to the main session as one message
   (a steer while a turn runs, else a new turn), once per answer; a follow-up may steer
   again. It needs no `btw.inject` and is unavailable in focused subagent views and to collab
-  guests. Right-click (a long press on a phone) offers follow up, steer with this, inject,
+  guests. Right-click (a long press on a phone) offers follow up, send whole side chat,
+  send drafted request (the `<inject>` block),
   copy answer, copy conversation (every question and answer), branch, stop, opening it in
   history, and fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
   folded, each before the first message newer than it.
