@@ -2821,7 +2821,13 @@ export function kiloModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 		withoutBundledReferences: true,
 		config,
 		skipPublishedEffortLadders: true,
-		mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
+		mapModel: (entry, defaults) => ({
+			...defaults,
+			input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+			cost: perTokenPricingCost(entry.pricing),
+			contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
+			maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), defaults.maxTokens),
+		}),
 	});
 }
 
@@ -4698,7 +4704,13 @@ export function nanoGptModelManagerOptions(config?: ProviderConfig): ModelManage
 							defaults,
 							resolveReference(defaults.id),
 						);
-						return { ...mapped, cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) } };
+						const vision = isRecord(entry.capabilities) && entry.capabilities.vision === true;
+						return {
+							...mapped,
+							// `vision` can add to a bundled reference, never remove.
+							input: vision && !mapped.input.includes("image") ? [...mapped.input, "image"] : mapped.input,
+							cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) },
+						};
 					},
 					filterModel: (_entry, model) => {
 						const match = NANO_GPT_THINKING_SUFFIX_RE.exec(model.id);

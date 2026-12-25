@@ -25,3 +25,27 @@ it("prices rows from the gateway's per-token pricing and leaves router-priced ro
 	expect(argon.cacheWrite).toBeCloseTo(0.1875, 10);
 	expect(models.get("kilo-auto/efficient")?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 });
+
+it("takes the window, output limit and image input a row reports", async () => {
+	const { fetch } = listFetch([
+		{
+			id: "nimbz/vision-1",
+			context_length: 1_000_000,
+			architecture: { input_modalities: ["text", "image", "file"] },
+			top_provider: { max_completion_tokens: 128_000 },
+		},
+		{
+			id: "nimbz/text-1",
+			context_length: 32_768,
+			architecture: { input_modalities: ["text"] },
+			top_provider: { max_completion_tokens: null },
+		},
+	]);
+	const models = await discoverById(kiloModelManagerOptions({ fetch }));
+	expect(models.get("nimbz/vision-1")).toMatchObject({
+		input: ["text", "image"],
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+	});
+	expect(models.get("nimbz/text-1")).toMatchObject({ input: ["text"], contextWindow: 32_768, maxTokens: null });
+});

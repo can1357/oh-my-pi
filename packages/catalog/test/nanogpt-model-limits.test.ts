@@ -54,8 +54,14 @@ describe("nanogpt model limits mapping", () => {
 				max_output_tokens: 64_000,
 				pricing: { prompt: 0.8, completion: 4.8, ...PER_M },
 			},
-			// Not bundled: the live name and limits are all there is.
-			{ id: "nimbz/gemma-4-31b-v2", name: "Gemma 4 V2 31B", context_length: 65_536, max_output_tokens: 8_192 },
+			// Not bundled: the live name, limits and image support are all there is.
+			{
+				id: "nimbz/gemma-4-31b-v2",
+				name: "Gemma 4 V2 31B",
+				context_length: 65_536,
+				max_output_tokens: 8_192,
+				capabilities: { vision: true },
+			},
 		]);
 		const argon = models.get("google/gemini-4-argon")!.cost;
 		expect([argon.input, argon.output]).toEqual([2, 10]);
@@ -68,6 +74,7 @@ describe("nanogpt model limits mapping", () => {
 		});
 		expect(models.get("nimbz/gemma-4-31b-v2")).toMatchObject({
 			name: "Gemma 4 V2 31B",
+			input: ["text", "image"],
 			contextWindow: 65_536,
 			maxTokens: 8_192,
 		});
