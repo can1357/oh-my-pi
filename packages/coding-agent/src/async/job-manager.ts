@@ -597,7 +597,7 @@ export interface AsyncJobManagerApi {
 }
 
 /** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
-function distinctJobIds(jobIds: string[]): string[] {
+export function distinctJobIds(jobIds: string[]): string[] {
 	return Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
 }
 
