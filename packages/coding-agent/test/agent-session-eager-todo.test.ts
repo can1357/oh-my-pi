@@ -205,6 +205,7 @@ describe("AgentSession eager todo enforcement", () => {
 		// Boring icons: the plain title would otherwise go on to a card request. No `autoTitle`: an SDK session
 		// resuming an auto-titled transcript still refreshes that title.
 		await createSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
+		vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
 		const customPrompt = "Generate kebab-case titles prefixed with `plan/`.";
 		session.setTitleSystemPrompt(customPrompt);
 		await session.setSessionName("Old auto title", "auto");
@@ -247,10 +248,28 @@ describe("AgentSession eager todo enforcement", () => {
 	it("keeps a card title's icon and code when a replan refreshes it", async () => {
 		// Tern indexes parked panes by the card; the title model names none, so the refresh must carry it over.
 		await createSession({ "title.refreshOnReplan": true });
+		vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
 		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
 		mockTitles("Stabilize park test timing");
 
 		await replan("🧪 FLAKY: Stabilize park test timing");
+	});
+
+	it.each([
+		["still fits", false],
+		["no judge answers", undefined],
+	])("keeps a titled session's todo-init refresh when the judge finds it %s", async (_, verdict) => {
+		// The replan refresh goes through the same drift judge as refreshAfterPrompts (#24292): a title that
+		// still names the work keeps its goal instead of being replaced by the latest step.
+		await createSession({ "title.refreshOnReplan": true, "title.icons": "boring" });
+		vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(verdict);
+		await session.setSessionName("Fix parser recovery", "auto");
+		const titleModel = mockTitles("Replanned title");
+
+		await replan();
+
+		expect(titleModel).not.toHaveBeenCalled();
+		expect(session.sessionManager.getSessionName()).toBe("Fix parser recovery");
 	});
 
 	it("refreshes and cards todo-init titles for a subagent focusable in an interactive host", async () => {
@@ -258,6 +277,7 @@ describe("AgentSession eager todo enforcement", () => {
 		// refresh (#5910). Subagents never fork a title, so the card comes from the replan.
 		setInteractiveHost(true);
 		await createSession({ "title.refreshOnReplan": true }, { agentKind: "sub" });
+		vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
 		await session.setSessionName("Old auto title", "auto");
 		const titleModel = mockTitles("Parser diagnostics replan", "🔍 PARSE");
 

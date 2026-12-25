@@ -18,6 +18,7 @@
 
 ### Changed
 
+- A generated session title refreshes on a todo replan only when the drift judge finds it no longer names the recent work; replanning within the same task keeps the goal-titled title instead of churning to the latest step ([#24292](https://github.com/can1357/oh-my-pi/issues/24292)).
 - A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))

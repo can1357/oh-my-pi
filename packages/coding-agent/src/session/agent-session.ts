@@ -14797,8 +14797,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Retitle a generated title from recent conversation: after a todo-init
 	 * replan, or once `title.refreshAfterPrompts` operator prompts have run since
-	 * it was last refreshed and the judge finds it no longer fits. A title the
-	 * user set is never replaced.
+	 * it last changed. Either trigger asks the judge first and only regenerates a
+	 * title it finds no longer fitting; an untitled session still names itself on
+	 * a replan without a judgment. A title the user set is never replaced.
 	 */
 	#scheduleTitleRefresh(trigger: SessionNameTrigger): void {
 		if ($env.PI_NO_TITLE) return;
@@ -15264,8 +15265,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * asks the judge, and regenerates only a title it finds stale.
 	 */
 	async #refreshTitle(sessionId: string, trigger: SessionNameTrigger): Promise<void> {
+		if (!this.#titleRefreshable(sessionId, trigger)) return;
 		// A fitting title, one no judge could rate, or a session renamed or switched meanwhile keeps its title.
-		if (trigger === "drift" && !((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, trigger))) return;
+		// A replan refresh of a titled session goes through the same judge (#24292): retitling on every
+		// replan churns the title to the latest step and loses the goal the first title named. An untitled
+		// session still names itself on replan without a judgment.
+		if ((trigger === "drift" || this.sessionName !== undefined) && !(await this.#titleDrifted())) return;
+		// A rename or session switch while the judge ran keeps its title.
+		if (!this.#titleRefreshable(sessionId, trigger)) return;
 		const context = this.#buildReplanTitleContext();
 		if (!context) return;
 		const retitled = await this.#retitle(context);
