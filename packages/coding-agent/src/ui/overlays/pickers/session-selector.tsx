@@ -49,7 +49,7 @@ import { findNode } from "../../node-tree";
 import { ActionButton, applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
-import type { KeyId } from "../../../config/keybindings/key-id";
+import { canonicalKeyId, type KeyId } from "../../../config/keybindings/key-id";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
 	appInterruptKeys,
@@ -1143,13 +1143,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	/** The delete keys Tern shows: there a key that edits the query never deletes a session. */
 	const nativeDeleteKeys = (): KeyId[] => {
 		const keybindings = getKeybindings();
-		const backward = SEARCH_BACKWARD_DELETE.flatMap(action => keybindings.keysFor(action));
-		return keybindings.keysFor("app.session.delete").filter(key => !backward.includes(key));
+		return keybindings
+			.keysFor("app.session.delete")
+			.filter(key => !SEARCH_BACKWARD_DELETE.some(action => keybindings.matchesId(canonicalKeyId(key), action)));
 	};
 	const actions = (): TspPickerAction[] => {
 		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
-		const [deleteKey] = nativeDeleteKeys();
-		if (props.onDelete) out.push(pickerAction("delete", "Delete", deleteKey && kbdOf(deleteKey)));
+		// Unbinding the action disables it; bound only to keys that edit the query, the button stays, without a keycap.
+		if (props.onDelete && getKeybindings().keysFor("app.session.delete").length > 0) {
+			const [deleteKey] = nativeDeleteKeys();
+			out.push(pickerAction("delete", "Delete", deleteKey && kbdOf(deleteKey)));
+		}
 		if (props.onRename) out.push(pickerAction("rename", "Rename", "f2"));
 		const session = selected();
 		if (props.onSetPinned && session) {

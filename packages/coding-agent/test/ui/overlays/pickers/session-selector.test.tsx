@@ -1,6 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test, vi } from "bun:test";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { TspPickerAction, TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { KeyId } from "../../../../src/config/keybindings/key-id";
+import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
@@ -105,6 +107,37 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(shown().items!.find(item => item.id === target.id)?.label).toBe("Renamed");
 	action("Resume");
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
+});
+
+/** The Delete action Tern shows with `app.session.delete` bound to `keys`. */
+async function nativeDeleteAction(keys: KeyId[]): Promise<TspPickerAction | undefined> {
+	const previous = getKeybindings();
+	setKeybindings(KeybindingsManager.inMemory({ "app.session.delete": keys }));
+	try {
+		await using ui = await nativeShell();
+		ui.shell.overlays.show(
+			() =>
+				fullscreenMenuView(
+					"sessions",
+					<SessionSelector sessions={sessions()} onDelete={async () => true} onSelect={noop} onCancel={noop} />,
+				),
+			{ focus: sessionSelectorFocus },
+		);
+		const shown: TspPickerProps = ui.node("picker").p;
+		return shown.actions!.find(action => action.id === "delete");
+	} finally {
+		setKeybindings(previous);
+	}
+}
+
+test("native Delete is gone when app.session.delete is disabled, and stays without a keycap on Backspace alone", async () => {
+	expect(await nativeDeleteAction([])).toBeUndefined();
+	expect(await nativeDeleteAction(["backspace"])).toEqual({ id: "delete", label: "Delete" });
+});
+
+test("native Delete shows a key that deletes, not a query edit spelled with its modifiers in another order", async () => {
+	const action = await nativeDeleteAction(["alt+super+backspace", "delete"]);
+	expect(action?.keys).toEqual(["delete"]);
 });
 
 test("native Show forks draws a folded family as a tree with nesting, and Fold forks goes back to cards", async () => {
