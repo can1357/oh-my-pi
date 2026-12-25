@@ -164,6 +164,12 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 
 	/**
+	 * The transform for requests built outside the loop ({@link Agent.buildSideRequestContext}), where
+	 * {@link transformProviderContext} remembers what the loop sent. Defaults to that transform.
+	 */
+	transformSideProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+
+	/**
 	 * Steering mode: "all" = send all steering messages at once, "one-at-a-time" = one per turn
 	 */
 	steeringMode?: "all" | "one-at-a-time";
@@ -434,7 +440,8 @@ export class Agent {
 	#detachController?: AbortController;
 	#convertToLlm: AgentLoopConfig["convertToLlm"];
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-	#transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	#transformProviderContext?: AgentOptions["transformProviderContext"];
+	#transformSideProviderContext?: AgentOptions["transformSideProviderContext"];
 	#sentToolDefinitions = new SentToolDefinitions();
 	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
@@ -663,6 +670,7 @@ export class Agent {
 		this.transformAssistantMessagePreservesToolCalls = opts.transformAssistantMessagePreservesToolCalls;
 		this.#telemetry = opts.telemetry;
 		this.#transformProviderContext = opts.transformProviderContext;
+		this.#transformSideProviderContext = opts.transformSideProviderContext ?? opts.transformProviderContext;
 	}
 
 	/**
@@ -1239,8 +1247,8 @@ export class Agent {
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
-		if (this.#transformProviderContext) {
-			context = await this.#transformProviderContext(context, targetModel ?? model, signal);
+		if (this.#transformSideProviderContext) {
+			context = await this.#transformSideProviderContext(context, targetModel ?? model, signal);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		return context;
