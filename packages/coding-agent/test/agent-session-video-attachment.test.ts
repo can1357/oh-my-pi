@@ -18,7 +18,7 @@ import { useSessionHarness } from "./helpers/agent-session-9";
 
 const TINY_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const SOURCE_PATH = "/tmp/private-project/demo.mp4";
-const h = useSessionHarness();
+const h = useSessionHarness({ anthropic: "test-key", google: "test-key" });
 const preview = () => createVideoPreviewImage({ type: "image", data: TINY_PNG, mimeType: "image/png" }, SOURCE_PATH);
 
 it("hides the source path from the user message while retaining it in model context", async () => {
@@ -128,6 +128,19 @@ describe("/skill:", () => {
 			expect(content[1]).toMatchObject({ videoId: "vid_2", sourcePath: expect.stringMatching(/^local:\/\//) });
 		},
 	);
+
+	it("numbers the next video after a skill's one when the session is reopened", async () => {
+		const sessions = h.dir.join("sessions");
+		const first = h.create({ model: gemini, sessionManager: SessionManager.create(h.dir.path(), sessions) }).session;
+		await first.promptCustomMessage((await skillPrompt(first, { type: "video", n: 1 })).message);
+		await first.sessionManager.flush();
+
+		const reopened = await SessionManager.open(first.sessionManager.getSessionFile()!, sessions);
+		const { session, mock } = h.create({ model: gemini, sessionManager: reopened });
+		await session.prompt("Review [Video #1]", { images: [preview()] });
+		const content = mock.calls.at(-1)?.context.messages.at(-1)?.content;
+		expect(content).toContainEqual(expect.objectContaining({ type: "video", videoId: "vid_2" }));
+	});
 
 	it("returns the video and drops its hidden notice when the queued prompt is popped", async () => {
 		const { session } = h.create({ model: gemini });
