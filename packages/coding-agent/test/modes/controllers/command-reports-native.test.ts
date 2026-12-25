@@ -169,6 +169,23 @@ describe("command reports in Tern", () => {
 				action: [{ t: "Move by word" }],
 			},
 		});
+		const editing = (ui.get(groups[1]!.c[0]!).p.rows as TspTableProps["rows"]).map(row => row.cells);
+		expect(editing).toContainEqual({
+			keys: [
+				{ t: "ctrl+q", s: "key" },
+				{ t: " ", s: "dim" },
+				{ t: "ctrl+enter", s: "key" },
+			],
+			action: [{ t: "Queue message for when the agent yields" }],
+		});
+		expect(editing).toContainEqual({
+			keys: [
+				{ t: "alt+up", s: "key" },
+				{ t: " ", s: "dim" },
+				{ t: "shift+up", s: "key" },
+			],
+			action: [{ t: "Take the last queued message back into the prompt" }],
+		});
 		const other = (ui.get(groups[2]!.c[0]!).p.rows as TspTableProps["rows"]).map(row => row.cells);
 		expect(other).toContainEqual({
 			keys: [{ t: "!!", s: "code" }],

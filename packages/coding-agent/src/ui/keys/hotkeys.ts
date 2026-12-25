@@ -71,6 +71,8 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 			rows: [
 				{ keys: [keys("enter")], action: "Send message" },
 				{ keys: [keys("shift+enter", "alt+enter")], action: "New line" },
+				{ keys: [act("app.message.followUp")], action: "Queue message for when the agent yields" },
+				{ keys: [act("app.message.dequeue")], action: "Take the last queued message back into the prompt" },
 				{ keys: [keys("ctrl+w", "alt+backspace")], action: "Delete word backwards" },
 				{ keys: [keys("ctrl+u")], action: "Delete to start of line" },
 				{ keys: [keys("ctrl+k")], action: "Delete to end of line" },
