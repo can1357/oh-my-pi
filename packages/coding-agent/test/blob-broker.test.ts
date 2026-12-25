@@ -6,7 +6,7 @@ import * as path from "node:path";
 import type { AssistantMessage, AssistantMessageEvent, Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { LocalBlobBackend } from "../src/blob-broker/broker";
 import { contextHasImageUrls, supportsRemoteImageUrls } from "../src/blob-broker/context-images";
@@ -114,6 +114,27 @@ describe("LocalBlobBackend (serve mode)", () => {
 		const base = publication.url.slice(0, publication.url.lastIndexOf("/"));
 		expect((await fetch(`${base}/${"0".repeat(32)}.png`)).status).toBe(404);
 		expect((await fetch(`${base}/anything`, { method: "POST" })).status).toBe(405);
+	});
+});
+
+describe("LocalBlobBackend (upload mode)", () => {
+	it("keeps same-type images apart in a destination that stores by name", async () => {
+		await using dir = TempDir.createSync("omp-blob-shared-folder-");
+		const backend = new LocalBlobBackend({
+			kind: "shared-folder",
+			options: { root: dir.path(), publicBaseUrl: "https://static.test" },
+			credentials: {},
+			bindHost: "127.0.0.1",
+		});
+		cleanups.push(() => backend.stop());
+		const texts = ["first-image", "second-image"];
+		const urls: string[] = [];
+		for (const text of texts) {
+			const key = new Bun.CryptoHasher("sha256").update(text).digest("hex");
+			urls.push((await backend.ensureBlob(key, "image/png", () => Buffer.from(text)))!.url);
+		}
+		const stored = urls.map(url => Bun.file(path.join(dir.path(), new URL(url).pathname)).text());
+		expect(await Promise.all(stored)).toEqual(texts);
 	});
 });
 
