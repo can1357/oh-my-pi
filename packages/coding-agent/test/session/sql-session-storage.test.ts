@@ -83,9 +83,19 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		expect(warmup).toContain("length(cast(content AS blob))");
 		expect(warmup).not.toMatch(/SELECT\s+path,\s*content\b/i);
 		expect(queries.some(q => NO_FULL_CONTENT_SELECT.test(q.sql))).toBe(false);
+		expect(queries.some(q => q.sql.includes("statement_timeout"))).toBe(false);
 
 		await storage.writeText("/s/x.jsonl", "ok");
 		expect(await storage.readText("/s/x.jsonl")).toBe("ok");
+	});
+
+	it("postgres index warmup overrides a leaked statement_timeout without leaving one behind", async () => {
+		const { client, queries } = capturingClient("postgres");
+		await SqlSessionStorage.create({ client, createTable: false });
+		const scanAt = queries.findIndex(q => q.sql.startsWith("SELECT path"));
+		expect(scanAt).toBeGreaterThan(0);
+		expect(queries[scanAt - 1]?.sql).toBe("SET LOCAL statement_timeout = '60s'");
+		expect(queries.some(q => /^SET\s+statement_timeout\b/.test(q.sql))).toBe(false);
 	});
 
 	it("listFilesSync returns only direct children matching the glob", async () => {

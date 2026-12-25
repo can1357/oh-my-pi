@@ -323,7 +323,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		const rows = (await this.#client.unsafe(this.#q.loadIndex)) as IndexRow[];
+		// A short statement_timeout leaked onto a pooled connection by another client cancels this
+		// full scan and kills startup. SET LOCAL overrides it for this transaction and ends with it.
+		let rows: IndexRow[];
+		if (this.#adapter === "postgres") {
+			rows = [];
+			await this.#client.transaction(async transaction => {
+				await transaction.unsafe("SET LOCAL statement_timeout = '60s'");
+				rows = (await transaction.unsafe(this.#q.loadIndex)) as IndexRow[];
+			});
+		} else {
+			rows = (await this.#client.unsafe(this.#q.loadIndex)) as IndexRow[];
+		}
 		return rows.map(row => ({
 			path: row.path,
 			size: rowNumber(row.byte_len),
