@@ -740,9 +740,7 @@ import { cfgDisasmBackend } from "../disasm/active";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
 import {
 	cfgClaudeResets,
-	cfgClaudeResetsAskAgainMinutes,
 	cfgCodexResets,
-	cfgCodexResetsAskAgainMinutes,
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgPowerSleepPrevention,
@@ -19623,9 +19621,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * unset (both chat windows when the window is unknown). A host that cannot
 	 * prompt (no extension UI, or one whose prompts cannot reach a human) spends
 	 * nothing and gets a one-shot notice instead. Declining or dismissing the
-	 * prompt quiets the expiring resets it listed for the provider's
-	 * `askAgainMinutes`. A block on the active account always asks, also when it
-	 * clears too soon to restore and is planned as an expiring reset.
+	 * prompt quiets the expiring resets it listed for an hour. A block on the
+	 * active account always asks, also when it clears too soon to restore and is
+	 * planned as an expiring reset.
 	 */
 	async #confirmAutoRedeem(
 		provider: "openai-codex" | "anthropic",
@@ -19633,14 +19631,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		eligible: (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
 	): Promise<readonly (CodexResetAction | ClaudeResetAction)[]> {
-		const askAgain = provider === "anthropic" ? cfgClaudeResetsAskAgainMinutes : cfgCodexResetsAskAgainMinutes;
-		const askAgainMs = askAgain.get(this.settings) * 60_000;
 		const now = Date.now();
 		const actions = eligible.filter(action => {
 			if (action.reason !== "expiring-credit" || action.expiresInMs === undefined) return true;
 			if (trigger === "blocked" && action.active) return true;
 			const declinedAt = coordinator.declinedAtByKey.get(action.attemptKey);
-			return declinedAt === undefined || mayAskAgain(now, declinedAt, now + action.expiresInMs, askAgainMs);
+			return declinedAt === undefined || mayAskAgain(now, declinedAt, now + action.expiresInMs);
 		});
 		if (actions.length === 0) return [];
 		const providerLabel = provider === "anthropic" ? "Claude" : "Codex";
@@ -19689,14 +19685,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			actions.length === 1
 				? `Spend a saved ${providerLabel} rate-limit reset?\n${lines[0]}`
 				: `Spend ${actions.length} saved ${providerLabel} rate-limit resets?\n${lines.join("\n")}`;
-		const expiring = actions.filter(action => action.reason === "expiring-credit");
-		const notNow =
-			expiring.length > 0
-				? `Do not redeem; ask again later (set by ${askAgain.id}).`
-				: "Do not redeem; ask again next time.";
 		try {
 			const choice = await runner.getUIContext().select(question, [
-				{ label: "Not now", description: notNow },
+				{ label: "Not now", description: "Do not redeem; ask again later." },
 				{ label: "Redeem once", description: "Redeem now without changing settings." },
 				{ label: "Always redeem", description: `Redeem now and set ${keyList} to yes.` },
 				{ label: "Never redeem", description: `Do not redeem, and set ${keyList} to no.` },
@@ -19708,7 +19699,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (choice === "Redeem once" || choice === "Always redeem") return actions;
-			for (const action of expiring) coordinator.declinedAtByKey.set(action.attemptKey, Date.now());
+			for (const action of actions) {
+				if (action.reason === "expiring-credit") coordinator.declinedAtByKey.set(action.attemptKey, Date.now());
+			}
 		} catch (error) {
 			logger.warn(`${source} prompt failed`, { error: String(error) });
 		}

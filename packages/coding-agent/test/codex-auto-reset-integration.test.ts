@@ -13,7 +13,6 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { createCodexAutoRedeemCoordinator } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgCodexResetsAskAgainMinutes } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, CreateElicitationRequest } from "@oh-my-pi/pi-utils/acp";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -198,15 +197,14 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
 	});
 
-	it("asks again about a declined expiring reset only after codexResets.askAgainMinutes", async () => {
+	it("asks again about a declined expiring reset only after an hour", async () => {
 		const start = Date.now();
 		let now = start;
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		const { session, coordinator, targets } = buildSession(6 * HOUR, true);
-		cfgCodexResetsAskAgainMinutes.set(session.settings, 30);
 		const elicitations = await attachAcpClient(session, true);
 		const askedAt: number[] = [];
-		for (const minute of [0, 5, 29, 31, 59, 62]) {
+		for (const minute of [0, 5, 59, 61, 119, 122]) {
 			now = start + minute * MINUTE;
 			coordinator.lastSweepAt = 0;
 			const before = elicitations.length;
@@ -214,7 +212,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			await coordinator.sweepPromise;
 			if (elicitations.length > before) askedAt.push(minute);
 		}
-		expect(askedAt).toEqual([0, 31, 62]);
+		expect(askedAt).toEqual([0, 61, 122]);
 		expect(targets).toEqual([]);
 	});
 

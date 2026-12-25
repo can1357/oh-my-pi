@@ -169,7 +169,6 @@ Prompt caching lowers both latency and token cost on long sessions. Two settings
 | `claudeResets.autoRedeem5h` / `autoRedeemWeekly` / `autoRedeemFable` | `unset` | Auto-redeem consent for saved Claude resets (`unset`, `yes`, `no`). |
 | `claudeResets.minBlockedMinutes` | `60` | Minimum wait before auto-redeeming a Claude reset. |
 | `claudeResets.keepCredits` | `0` | Minimum saved Claude resets to keep in reserve (salvage horizon `claudeResets.salvageHorizonHours`, default `12`). |
-| `codexResets.askAgainMinutes`, `claudeResets.askAgainMinutes` | `60` | Minutes to wait after `Not now` before asking about an expiring reset again. |
 | `providers.cacheRetention` | `auto` | Prompt-cache retention policy (`auto`, `short`, `long`, `none`). |
 | `providers.cacheWarming` | `idle` | Background prompt-cache refresh mode (`idle`, `streaming`, `off`). |
 | `task.agentAccountPools` | `{}` | Restrict named subagents to specific OAuth account identity keys. |

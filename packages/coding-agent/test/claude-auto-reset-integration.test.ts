@@ -125,7 +125,6 @@ interface SessionOptions {
 	quota?: { restored: boolean };
 	autoRedeem?: "unset" | "yes" | "no";
 	salvageHorizonHours?: number;
-	askAgainMinutes?: number;
 	keepCredits?: number;
 	/** Answers the auto-redeem consent prompt; without it the session has no prompt UI. */
 	consent?: () => Promise<string | undefined>;
@@ -216,7 +215,6 @@ describe("Claude saved-reset trigger integration", () => {
 			"claudeResets.autoRedeem": options.autoRedeem ?? "yes",
 			"claudeResets.salvageHorizonHours": options.salvageHorizonHours ?? 12,
 			"claudeResets.keepCredits": options.keepCredits ?? 0,
-			...(options.askAgainMinutes === undefined ? {} : { "claudeResets.askAgainMinutes": options.askAgainMinutes }),
 		});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const sessionManager = SessionManager.inMemory();
@@ -788,14 +786,9 @@ describe("Claude saved-reset trigger integration", () => {
 			});
 		});
 
-		it.each<{ answer?: string; askAgainMinutes?: number; expected: number[] }>([
-			{ answer: "Not now", askAgainMinutes: undefined, expected: [0, 61, 121, 176] },
-			{ answer: undefined, askAgainMinutes: undefined, expected: [0, 61, 121, 176] },
-			{ answer: "Not now", askAgainMinutes: 120, expected: [0, 121, 176] },
-			{ answer: "Not now", askAgainMinutes: 0, expected: [0, 5, 59, 61, 119, 121, 126, 174, 176] },
-		])(
-			"asks again about a declined expiring reset only after the wait, and once in its last 5 minutes (%j)",
-			async ({ answer, askAgainMinutes, expected }) => {
+		it.each(["Not now", undefined])(
+			"asks again about an expiring reset only an hour after %p, and once in its last 5 minutes",
+			async answer => {
 				const start = Date.now();
 				let now = start;
 				vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -806,7 +799,6 @@ describe("Claude saved-reset trigger integration", () => {
 				const { coordinator, targets, sweep } = heartbeat(status, {
 					report,
 					autoRedeem: "unset",
-					askAgainMinutes,
 					consent: async () => {
 						asked.push((now - start) / 60_000);
 						return answer;
@@ -820,7 +812,7 @@ describe("Claude saved-reset trigger integration", () => {
 					await sweep();
 				}
 
-				expect(asked).toEqual(expected);
+				expect(asked).toEqual([0, 61, 121, 176]);
 				expect(targets).toEqual([]);
 			},
 		);
