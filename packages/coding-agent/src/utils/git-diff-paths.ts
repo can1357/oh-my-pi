@@ -35,6 +35,18 @@ export function encodeGitDiffPath(path: string): string {
 	return `"${encoded}"`;
 }
 
+/** A single octal escape represents one byte, not a complete UTF-8 character. */
+export function readGitDiffEscape(text: string, slashIndex: number): { value: string; nextIndex: number } {
+	const escaped = text.charAt(slashIndex + 1);
+	if (!escaped) return { value: "\\", nextIndex: slashIndex + 1 };
+	if (escaped < "0" || escaped > "7") {
+		return { value: C_ESCAPES[escaped] ?? escaped, nextIndex: slashIndex + 2 };
+	}
+	let nextIndex = slashIndex + 2;
+	while (nextIndex < slashIndex + 4 && /[0-7]/.test(text.charAt(nextIndex))) nextIndex++;
+	return { value: String.fromCharCode(Number.parseInt(text.slice(slashIndex + 1, nextIndex), 8)), nextIndex };
+}
+
 /** Decode a Git C-quoted path token (`"..."`, including octal UTF-8 escapes) or return an unquoted path verbatim. */
 export function decodeGitDiffPath(token: string): string {
 	if (!(token.startsWith('"') && token.endsWith('"'))) return token;
@@ -46,20 +58,10 @@ export function decodeGitDiffPath(token: string): string {
 			if (character.length === 2) index++;
 			continue;
 		}
-		const escaped = token[++index];
-		if (escaped === undefined) break;
-		const decoded = C_ESCAPES[escaped];
-		if (decoded !== undefined) {
-			bytes.push(...UTF8_ENCODER.encode(decoded));
-			continue;
-		}
-		if (/[0-7]/.test(escaped)) {
-			let octal = escaped;
-			while (octal.length < 3 && /[0-7]/.test(token[index + 1] ?? "")) octal += token[++index];
-			bytes.push(Number.parseInt(octal, 8));
-			continue;
-		}
-		bytes.push(...UTF8_ENCODER.encode(escaped));
+		const { value, nextIndex } = readGitDiffEscape(token, index);
+		if (/[0-7]/.test(token.charAt(index + 1))) bytes.push(value.charCodeAt(0));
+		else bytes.push(...UTF8_ENCODER.encode(value));
+		index = nextIndex - 1;
 	}
 	return UTF8_DECODER.decode(Uint8Array.from(bytes));
 }
@@ -75,7 +77,7 @@ function sidePath(token: string): string | undefined {
 	return stripped || undefined;
 }
 
-function readQuotedGitToken(input: string, offset: number): { token: string; next: number } | undefined {
+export function readQuotedGitToken(input: string, offset: number): { token: string; next: number } | undefined {
 	if (input[offset] !== '"') return undefined;
 	let index = offset + 1;
 	let escaped = false;
@@ -177,12 +179,11 @@ const NON_PATH_METADATA_PREFIX =
  * `@@`, etc.) never end in `\r`, and a `diff --git` header for an unchanged
  * CR-suffixed path carries `\r` on both the `a/` and `b/` sides.
  */
-function hasCrlfDiffLineEndings(section: string): boolean {
-	for (const line of section.split("\n")) {
+function hasCrlfDiffLineEndings(lines: readonly string[]): boolean {
+	for (const line of lines) {
 		if (NON_PATH_METADATA_PREFIX.test(line)) return line.endsWith("\r");
 	}
-	const headerEnd = section.indexOf("\n");
-	const header = headerEnd < 0 ? section : section.slice(0, headerEnd);
+	const header = lines[0] ?? "";
 	if (!header.endsWith("\r")) return false;
 	const withoutCr = parseDiffGitHeader(header.slice(0, -1));
 	return withoutCr.oldPath !== undefined && withoutCr.oldPath === withoutCr.newPath;
@@ -195,9 +196,12 @@ function hasCrlfDiffLineEndings(section: string): boolean {
  * `normalizeCrlf` suits supplied review diffs; native patches use auto-detection
  * to preserve literal carriage returns in filenames.
  */
-export function parseGitDiffSectionPaths(section: string, options?: { normalizeCrlf?: boolean }): GitDiffSectionPaths {
-	const stripCr = options?.normalizeCrlf === true || hasCrlfDiffLineEndings(section);
-	const rawLines = section.split("\n");
+export function parseGitDiffSectionPaths(
+	section: string | readonly string[],
+	options?: { normalizeCrlf?: boolean },
+): GitDiffSectionPaths {
+	const rawLines = typeof section === "string" ? section.split("\n") : section;
+	const stripCr = options?.normalizeCrlf === true || hasCrlfDiffLineEndings(rawLines);
 	const trimLine = (line: string): string => (stripCr && line.endsWith("\r") ? line.slice(0, -1) : line);
 	const header = trimLine(rawLines[0] ?? "");
 	if (!header.startsWith("diff --git ")) return {};

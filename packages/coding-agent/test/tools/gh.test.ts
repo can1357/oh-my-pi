@@ -21,6 +21,11 @@ import {
 	tryResolveCurrentRepoFresh,
 } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
+import {
+	buildSyntheticDiffSection,
+	parseDiffHeaderToken,
+	parsePrDiffHeaderPaths,
+} from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
 import { getCached, putCached, resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
@@ -243,6 +248,49 @@ describe("sanitizeRemoteName", () => {
 });
 
 describe("parsePrUnifiedDiff", () => {
+	const cafe = String.raw`caf\303\251.ts`;
+	const header = `diff --git "a/${cafe}" "b/${cafe}"`;
+
+	it("decodes UTF-8 bytes without moving the SDK token cursor", () => {
+		const token = `"a/${cafe}"`;
+		expect(parseDiffHeaderToken(`${token} next`, 0)).toEqual({ value: "a/café.ts", nextIndex: token.length });
+		expect(parsePrDiffHeaderPaths(header)).toEqual({ oldPath: "café.ts", newPath: "café.ts" });
+	});
+
+	it("keeps CRLF sections sliceable and resolves quoted rename metadata and ambiguous binary paths", () => {
+		const rename = `diff --git a/old b/new\r\nrename from "${cafe}"\r\nrename to "new\\tname.ts"\r\n`;
+		const binary =
+			"diff --git a/dir b/file.ts b/dir b/file.ts\r\nBinary files a/dir b/file.ts and b/dir b/file.ts differ\r\n";
+		const { files, unified } = parsePrUnifiedDiff(rename + binary);
+		expect(files).toMatchObject([
+			{ path: "new\tname.ts", oldPath: "café.ts", changeType: "renamed" },
+			{ path: "dir b/file.ts", changeType: "binary", additions: 0, deletions: 0 },
+		]);
+		expect(files[1]?.oldPath).toBeUndefined();
+		expect(files.map(file => unified.slice(file.startOffset, file.endOffset))).toEqual([rename, binary]);
+	});
+
+	it("uses the surviving marker path and counts only hunk changes on additions and deletions", () => {
+		const added = `diff --git a/x b/x\n--- /dev/null\n+++ "b/${cafe}"\n@@ -0,0 +1 @@\n+new\n`;
+		const removed =
+			"diff --git a/y b/y\ndeleted file mode 100644\n--- a/old name\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+		expect(parsePrUnifiedDiff(added + removed).files).toMatchObject([
+			{ path: "café.ts", changeType: "added", additions: 1, deletions: 0 },
+			{ path: "old name", changeType: "deleted", additions: 0, deletions: 1 },
+		]);
+	});
+
+	it("round-trips synthetic rename records without splitting embedded newlines into sections", () => {
+		const oldPath = 'old"\\name.ts';
+		const path = "new\ndiff --git a/x b/x";
+		const section = buildSyntheticDiffSection({ filename: path, previous_filename: oldPath })!;
+		expect(parsePrUnifiedDiff(section).files).toMatchObject([{ oldPath, path, changeType: "renamed" }]);
+	});
+
+	it("decodes octal UTF-8 in header-only paths", () => {
+		expect(parsePrUnifiedDiff(header).files[0]?.path).toBe("café.ts");
+	});
+
 	it.each([
 		[
 			"quoted diff headers",
