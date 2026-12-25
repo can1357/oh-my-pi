@@ -1102,12 +1102,14 @@ function findCommonBasePath(paths: string[]): string {
 	return joined || path.parse(path.resolve(paths[0])).root;
 }
 
-function toScopeDisplay(items: string[], cwd: string): string {
+function toScopeDisplay(items: string[], cwd: string, names?: ReadonlyMap<string, string>): string {
 	return items
-		.map(item =>
-			formatPathRelativeToCwd(item, cwd, {
-				trailingSlash: item.endsWith("/") || item.endsWith("\\"),
-			}),
+		.map(
+			item =>
+				names?.get(item) ??
+				formatPathRelativeToCwd(item, cwd, {
+					trailingSlash: item.endsWith("/") || item.endsWith("\\"),
+				}),
 		)
 		.join(", ");
 }
@@ -1419,10 +1421,10 @@ export async function findUniqueWorkspaceSuffixWithGlobForTest(
 
 /** Local file materialized from a readable external URL for shared tool-scope resolution. */
 export interface ResolvedExternalSearchUrl {
-	/** Absolute or cwd-relative file path to search. */
+	/** Absolute path of the file to search. */
 	sourcePath: string;
-	/** True when the materialized file must not mint editable anchors. */
-	immutable?: boolean;
+	/** What results call the page: its URL without credentials, query or fragment. */
+	name: string;
 }
 
 export interface ToolScopeOptions {
@@ -1437,8 +1439,6 @@ export interface ToolScopeOptions {
 	internalUrlAction: string;
 	/** Filesystem every scope path resolves through; the native search must get its `shellFilesystem()`. */
 	filesystem: InternalUrlFilesystem;
-	/** Collect absolute paths of immutable external materializations. */
-	trackImmutableSources?: boolean;
 	/** Refuse internal URLs whose files tools may not write ({@link InternalUrlRouter.fileWritable}); rewrite tools. */
 	fileWritableOnly?: boolean;
 	/** Honor `exactFilePaths` from {@link resolveExplicitSearchPaths} (search-only). */
@@ -1462,7 +1462,10 @@ export interface ToolScopeResolution {
 	multiTargets?: ResolvedSearchTarget[];
 	exactFilePaths?: string[];
 	missingPaths: string[];
-	immutableSourcePaths: Set<string>;
+	/** File each external URL entry was saved to. */
+	urlFiles: Map<string, string>;
+	/** Name results show for each file in `urlFiles`; these files must not mint editable anchors. */
+	pageNames: Map<string, string>;
 }
 
 /** Approval tier for a search tool's raw `path` (or legacy `paths`) input: the highest scheme read tier named anywhere in it. */
@@ -1499,7 +1502,9 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	const strictExternalUrlRe = /^(?:https?|ftp|ws|wss):\/\//i;
 	const internalRouter = InternalUrlRouter.instance();
 	const resolvedPathInputs: string[] = [];
-	const immutableSourcePaths = new Set<string>();
+	const urlFiles = new Map<string, string>();
+	/** The distinct files behind each URL name. */
+	const filesByName = new Map<string, Set<string>>();
 	for (const rawPath of rawPaths) {
 		let externalUrl = strictExternalUrlRe.test(rawPath);
 		if (!externalUrl && isReadableUrlPath(rawPath) && !hasGlobPathChars(rawPath)) {
@@ -1516,12 +1521,19 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			}
 		}
 		if (externalUrl) {
-			const resolved = opts.resolveExternalUrl ? await opts.resolveExternalUrl(rawPath) : undefined;
+			// One URL can be listed once per line range; it is fetched once.
+			const fetched = urlFiles.get(rawPath);
+			if (fetched !== undefined) {
+				resolvedPathInputs.push(fetched);
+				continue;
+			}
+			const resolved = await opts.resolveExternalUrl?.(rawPath);
 			if (resolved) {
 				resolvedPathInputs.push(resolved.sourcePath);
-				if (opts.trackImmutableSources && resolved.immutable) {
-					immutableSourcePaths.add(path.resolve(resolved.sourcePath));
-				}
+				urlFiles.set(rawPath, resolved.sourcePath);
+				const files = filesByName.get(resolved.name);
+				if (files) files.add(resolved.sourcePath);
+				else filesByName.set(resolved.name, new Set([resolved.sourcePath]));
 				continue;
 			}
 			// Resolver missing or declined (e.g. ftp/ws/wss): fail explicitly
@@ -1542,6 +1554,19 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			);
 		}
 		resolvedPathInputs.push(internalUrl);
+	}
+
+	const pageNames = new Map<string, string>();
+	for (const [urlName, files] of filesByName) {
+		let position = 0;
+		for (const file of files) {
+			position++;
+			// Names leave out the query, so pages that differ only there are told apart by their order in the list.
+			const name = files.size > 1 ? `${urlName} [${position} of ${files.size}]` : urlName;
+			// URLs that redirect to one page share its file, and its matches carry every name.
+			const sharedWith = pageNames.get(file);
+			pageNames.set(file, sharedWith === undefined ? name : `${sharedWith}, ${name}`);
+		}
 	}
 
 	let missingPaths: string[] = [];
@@ -1566,7 +1591,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		searchPath = resolveSearchBase(parsedPath.basePath, cwd);
 		globFilter = parsedPath.glob;
 		bareGlob = isBareSearchGlob(effectivePaths[0]!, parsedPath);
-		scopePath = formatPathRelativeToCwd(searchPath, cwd);
+		scopePath = pageNames.get(searchPath) ?? formatPathRelativeToCwd(searchPath, cwd);
 	} else {
 		const multiSearchPath = await resolveExplicitSearchPaths(
 			effectivePaths,
@@ -1586,7 +1611,8 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		} else {
 			globFilter = multiTargets ? undefined : multiSearchPath.glob;
 		}
-		scopePath = multiSearchPath.scopePath;
+		scopePath =
+			pageNames.size > 0 ? toScopeDisplay([...new Set(effectivePaths)], cwd, pageNames) : multiSearchPath.scopePath;
 	}
 	// Fanned-out targets are the walk roots; otherwise the single base is (for a
 	// multi-path union it is itself one of the requested scopes).
@@ -1615,6 +1641,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		multiTargets,
 		exactFilePaths,
 		missingPaths,
-		immutableSourcePaths,
+		urlFiles,
+		pageNames,
 	};
 }

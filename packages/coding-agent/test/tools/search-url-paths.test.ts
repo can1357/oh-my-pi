@@ -29,6 +29,7 @@ function createSession(testDir: string, request: Parameters<typeof mockFetch>[0]
 			"grep.contextAfter": 0,
 			"astGrep.enabled": true,
 			"astEdit.enabled": true,
+			"edit.mode": "hashline",
 			"tools.commands": false,
 		}),
 	};
@@ -162,6 +163,52 @@ describe("search tools with external URL paths", () => {
 		const error = await rejectionOf(tool.execute("missing", { pat: "needle", path }));
 		expect(String(error)).toContain("example.com:8080/missing.ts:raw");
 		expect(String(error)).not.toContain("private-marker");
+	});
+
+	/** The `name` tool of a session whose fetches answer `pages` and 404 for the rest. */
+	async function toolWithPages(name: string, pages: Record<string, string>) {
+		const session = createSession(testDir, input => {
+			// As over the wire: the fragment is never sent, and the response reports the URL that answered.
+			const url = String(input).split("#", 1)[0];
+			if (!(url in pages)) return new Response(null, { status: 404 });
+			const type = url.endsWith(".json") ? "application/json" : "text/plain";
+			const response = new Response(pages[url], { headers: { "content-type": type } });
+			return Object.defineProperty(response, "url", { value: url });
+		});
+		const tool = (await createTools(session)).find(entry => entry.name === name);
+		if (!tool) throw new Error(`${name} is not available`);
+		return tool;
+	}
+
+	it.each([
+		["grep", { pattern: "needle" }],
+		["ast_grep", { pat: "needle", lang: "ts" }],
+	])("%s names each page of a URL list", async (name, query) => {
+		const tool = await toolWithPages(name, {
+			"https://example.com/none.ts": "other;\n",
+			"https://example.com/a.ts?token=private-marker": "needle;\n",
+			"https://example.com/b.ts": "other;\nneedle;\n",
+		});
+		await Bun.write(path.join(testDir, "local.ts"), "needle;\n");
+		const none = "https://example.com/none.ts";
+		const list = [none, "https://example.com/a.ts?token=private-marker", "https://example.com/b.ts", "local.ts"];
+		const hits = resultText(await tool.execute("hits", { ...query, path: list.join(";") }));
+		expect(hits).toMatch(/^# https:\/\/example\.com\/a\.ts\n\*1\|needle/m);
+		expect(hits).toMatch(/^# https:\/\/example\.com\/b\.ts\n\*2\|needle/m);
+		// Only the local file can be edited, so only it gets an anchor.
+		expect(hits).toMatch(/^# local\.ts#[0-9A-F]{4}\n/m);
+		expect(hits).not.toContain("none.ts");
+		expect(hits).not.toContain("private-marker");
+	});
+
+	it("heads matches per page, not per entry, when names match", async () => {
+		const url = "https://example.com/data.json";
+		const tool = await toolWithPages("grep", { [url]: '{"a":"needle one","b":"needle two"}' });
+		const text = resultText(
+			await tool.execute("pages", { pattern: "needle", path: `${url}?q=.a;${url}?q=.b;${url}?q=.b#top` }),
+		);
+		expect(text).toMatch(/^# https:\/\/example\.com\/data\.json \[1 of 2\]\n.*needle one/m);
+		expect(text).toMatch(/^# https:\/\/example\.com\/data\.json \[2 of 2\]\n.*needle two/m);
 	});
 
 	it("ast_grep materializes URL content with the source extension", async () => {
