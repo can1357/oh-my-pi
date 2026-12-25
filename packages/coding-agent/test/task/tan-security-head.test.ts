@@ -1,6 +1,6 @@
 /**
- * A `/tan` clone and a cold-revived agent send a prompt copied from an earlier render. Their
- * transcripts must record the security settings of that render, not newer ones: otherwise a resume
+ * A transcript must record the security settings its prompt was rendered under, not older or newer
+ * ones, also when a `/tan` clone or a cold-revived agent copied that prompt: otherwise a resume
  * under the new settings takes the copied prompt for a current one and keeps its outdated guidance
  * for as long as the provider holds it cached.
  */
@@ -8,8 +8,6 @@ import { afterEach, expect, it, vi } from "bun:test";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -18,6 +16,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { dispatchTan } from "../helpers/dispatch-tan";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 /** The Hide Secrets rule the system prompt renders (`system-prompt.md`). */
@@ -31,8 +30,16 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-/** A parent that sent its first request with Hide Secrets on, and the means to fork and resume it. */
-async function startParent(kit: LeanSessionKit) {
+const BASE_SETTINGS = {
+	"marketplace.autoUpdate": "off",
+	"compaction.enabled": false,
+	"task.enableLsp": false,
+	// A clone's open assignment item would add reminder turns.
+	"todo.enabled": false,
+};
+
+/** Answers every request with a scripted reply and records what its system prompt carried. */
+function recordRequests() {
 	/** Whether each request's system prompt carried the Hide Secrets rule, in order. */
 	const requests: boolean[] = [];
 	/** Runs while a request awaits its reply, and may replace that reply. */
@@ -56,14 +63,29 @@ async function startParent(kit: LeanSessionKit) {
 			slow,
 		),
 	);
-	const base = {
-		"marketplace.autoUpdate": "off",
-		"compaction.enabled": false,
-		"task.enableLsp": false,
-		// A clone's open assignment item would add reminder turns.
-		"todo.enabled": false,
-	};
-	const settings = Settings.isolated(base);
+	return { requests, hooks };
+}
+
+/** Resumes `file` as a session of its own under `secrets`; whether its request carried the Hide Secrets rule. */
+async function resumedRequestHasRule(
+	kit: LeanSessionKit,
+	requests: boolean[],
+	file: string,
+	secrets: "auto" | "off" = "off",
+): Promise<boolean> {
+	const resumed = await kit.start({
+		model,
+		settings: Settings.isolated({ ...BASE_SETTINGS, "secrets.enabled": secrets }),
+		sessionManager: await SessionManager.open(file),
+	});
+	await resumed.prompt("Go on.");
+	return requests.at(-1)!;
+}
+
+/** A parent that sent its first request with Hide Secrets on, and the means to fork it. */
+async function startParent(kit: LeanSessionKit) {
+	const { requests, hooks } = recordRequests();
+	const settings = Settings.isolated(BASE_SETTINGS);
 	const parent = await kit.start({
 		model,
 		settings,
@@ -84,52 +106,14 @@ async function startParent(kit: LeanSessionKit) {
 
 	/** Runs `/tan` to its end and returns the clone's session file. */
 	async function runTan(): Promise<string> {
-		const manager = parent.asyncJobManager;
-		if (!manager) throw new Error("Missing async job manager");
-		let runJob: (() => Promise<unknown>) | undefined;
-		vi.spyOn(manager, "register").mockImplementation((_type, _label, run) => {
-			runJob = () =>
-				run({
-					jobId: "tan-test",
-					signal: new AbortController().signal,
-					reportProgress: async () => {},
-					markRunning: () => {},
-				});
-			return "tan-test";
-		});
-		const context = {
-			session: parent,
-			sessionManager: parent.sessionManager,
-			settings,
-			showError: (message: string) => {
-				throw new Error(message);
-			},
-			showWarning: () => {},
-			showStatus: () => {},
-			dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
-		} as unknown as InteractiveModeContext;
-		// Naming the clone asks a small model, which would take a scripted reply.
-		vi.spyOn(parent, "generateTitle").mockResolvedValue(null);
-		await new TanCommandController(context).start("Check the deploy host");
-		if (!runJob) throw new Error("Tan did not register its job");
+		const runJob = await dispatchTan(parent);
 		await runJob();
 		const file = clones.at(-1)?.sessionManager.getSessionFile();
 		if (!file) throw new Error("The clone has no session file");
 		return file;
 	}
 
-	/** Resumes `file` as a session of its own with Hide Secrets off; whether its request carried the rule. */
-	async function resumedRequestHasRule(file: string): Promise<boolean> {
-		const resumed = await kit.start({
-			model,
-			settings: Settings.isolated({ ...base, "secrets.enabled": "off" }),
-			sessionManager: await SessionManager.open(file),
-		});
-		await resumed.prompt("Go on.");
-		return requests.at(-1)!;
-	}
-
-	return { parent, settings, requests, hooks, clones, runTan, resumedRequestHasRule };
+	return { parent, settings, requests, hooks, clones, runTan };
 }
 
 /** Turns Hide Secrets off and waits for the head fold `session`'s settings listener makes for it. */
@@ -148,19 +132,19 @@ async function turnSecretsOff(settings: Settings, session: AgentSession): Promis
 
 it("folds a resumed tan that was forked after a security change its parent had not sent yet", async () => {
 	await using kit = new LeanSessionKit("pi-tan-security-", { keys: ["anthropic"] });
-	const { parent, settings, requests, runTan, resumedRequestHasRule } = await startParent(kit);
+	const { parent, settings, requests, runTan } = await startParent(kit);
 	await turnSecretsOff(settings, parent);
 
 	const file = await runTan();
 	// The clone opens with the head its copied transcript was sent with.
 	expect(requests).toEqual([true, true]);
 
-	expect(await resumedRequestHasRule(file)).toBe(false);
+	expect(await resumedRequestHasRule(kit, requests, file)).toBe(false);
 }, 30_000);
 
 it("folds a resumed tan when a security setting changed while the tan ran", async () => {
 	await using kit = new LeanSessionKit("pi-tan-security-", { keys: ["anthropic"] });
-	const { settings, requests, hooks, clones, runTan, resumedRequestHasRule } = await startParent(kit);
+	const { settings, requests, hooks, clones, runTan } = await startParent(kit);
 	hooks.onRequest = async () => {
 		hooks.onRequest = undefined;
 		await turnSecretsOff(settings, clones[0]!);
@@ -173,12 +157,12 @@ it("folds a resumed tan when a security setting changed while the tan ran", asyn
 	const file = await runTan();
 	expect(requests).toEqual([true, true, true]);
 
-	expect(await resumedRequestHasRule(file)).toBe(false);
+	expect(await resumedRequestHasRule(kit, requests, file)).toBe(false);
 }, 30_000);
 
 it("folds a resumed agent whose cold revive replayed its prompt after a security change", async () => {
 	await using kit = new LeanSessionKit("pi-tan-security-", { keys: ["anthropic"] });
-	const { parent, settings, requests, clones, runTan, resumedRequestHasRule } = await startParent(kit);
+	const { parent, settings, requests, clones, runTan } = await startParent(kit);
 	const file = await runTan();
 	await turnSecretsOff(settings, parent);
 
@@ -200,5 +184,5 @@ it("folds a resumed agent whose cold revive replayed its prompt after a security
 	expect(requests).toEqual([true, true, true]);
 	await revived.dispose();
 
-	expect(await resumedRequestHasRule(file)).toBe(false);
+	expect(await resumedRequestHasRule(kit, requests, file)).toBe(false);
 }, 30_000);
