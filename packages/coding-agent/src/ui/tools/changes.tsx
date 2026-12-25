@@ -18,7 +18,7 @@ import {
 } from "../../session/transcript/file-change-calls";
 import { diffStats } from "../../tools/details/edit";
 import type { ToolActivity, ToolPresenter, ToolView, ToolViewState } from "./contract";
-import { displayPath, FileSection, fileHref, lineCount, statsMeta } from "./file-common";
+import { countWrittenLines, displayPath, FileSection, fileHref, statsMeta } from "./file-common";
 import { registerToolPresenter } from "./registry";
 import { FileChip } from "./search-common";
 import { toolCommandView } from "./tool-command";
@@ -65,7 +65,7 @@ function changedFile(dispatch: FileChangeDispatch, dir: string | undefined): Cha
 	const [file = "", moved] = changedPaths(dispatch);
 	if (dispatch.tool === "write") {
 		const content = typeof dispatch.args.content === "string" ? dispatch.args.content : "";
-		return { kind: "created", file, label: label(file), added: lineCount(content), removed: 0 };
+		return { kind: "created", file, label: label(file), added: countWrittenLines(content), removed: 0 };
 	}
 	const inner = isRecord(dispatch.inner) ? dispatch.inner : {};
 	const { added, removed } = diffStats(typeof inner.diff === "string" ? inner.diff : "");

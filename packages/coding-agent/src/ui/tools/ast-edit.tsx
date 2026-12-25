@@ -15,7 +15,7 @@ import type { OutputMeta } from "../../tools/output-meta-format";
 import { ErrorText, NoteText } from "./agent-common";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView } from "./contract";
 import { resultText } from "./default";
-import { displayPath, statsMeta } from "./file-common";
+import { displayPath } from "./file-common";
 import { type GroupedLinks, groupedLinks, keptGroupedLines, ParseIssues, walkGroupedOutput } from "./grouped-output";
 import { registerToolPresenter } from "./registry";
 import { countText } from "./search-common";
@@ -266,14 +266,15 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 			: files.map(file => <FileSection file={file} stream={file === growing} />);
 		const ops = opsOf(args);
 		const pattern = ops.length === 1 ? patternPreview(ops[0]?.pat) : undefined;
-		const stats = statsMeta(added, removed);
+		const stats: string[] = [];
+		if (added > 0) stats.push(`+${added}`);
+		if (removed > 0) stats.push(`\u2212${removed}`);
 		return {
 			head: {
 				title: "AST Edit",
 				target: single ? displayPath(single.path) : countText(fileCount, "file"),
 				targetKind: single ? "path" : "text",
-				meta: [...(stats ? [stats] : []), countText(replacements, "replacement")],
-				stats,
+				meta: [...(stats.length > 0 ? [stats.join(" ")] : []), countText(replacements, "replacement")],
 				...(details?.applied ? {} : { badges: [{ text: "proposed", tone: "warning" as const }] }),
 			},
 			...(limitReached ? { tone: "warning" as const } : {}),

@@ -27,12 +27,12 @@ import { cleanText, ErrorText, NoteText } from "./agent-common";
 import { resultText } from "./default";
 import {
 	countLines,
+	countWrittenLines,
 	DiagnosticsSection,
 	diagnosticsBadge,
 	displayPath,
 	type FileDiagnostics,
 	fileHref,
-	lineCount,
 	pendingLinkPath,
 	statsMeta,
 } from "./file-common";
@@ -536,7 +536,9 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const progress = resultText(result);
 		const figure = args ? writeFigure(args, result, state) : undefined;
 		return {
-			head: partial ? head : { ...head, stats: statsMeta(lineCount(content), 0) },
+			head: partial
+				? head
+				: { ...head, stats: statsMeta(countWrittenLines(content), 0), path: cleanText(displayPath(raw)) },
 			body: [
 				partial && progress ? <text spans={[{ s: "muted", t: progress }]} truncate="end" /> : undefined,
 				<Figure figure={figure} />,

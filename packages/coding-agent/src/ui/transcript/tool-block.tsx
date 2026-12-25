@@ -1006,11 +1006,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 					}),
 		...(concise
 			? {
-					// The summary took the target's place, so the changed file needs naming apart from it.
-					path:
-						head?.stats && head.targetKind === "path" && typeof head.target === "string"
-							? head.target
-							: undefined,
+					path: head?.path,
 					meta: head?.stats ? [head.stats] : undefined,
 				}
 			: {

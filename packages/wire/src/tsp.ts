@@ -1277,7 +1277,7 @@ export interface TspToolProps {
 	target?: TspText;
 	/** How to draw `target`: a shell command (highlighted), a path (dim dir, strong name), a pattern/query (quoted accent-ink). */
 	targetKind?: "command" | "path" | "pattern" | "query" | "text";
-	/** The file the call changed, when `target` does not name it: Tern's review of a turn lists it. */
+	/** The file the call changed, when neither `target` nor a `diff` in the body names it: Tern's review of a turn lists it. */
 	path?: string;
 	/** Language for `command` highlighting (`bash`, `python`, `js`). */
 	lang?: string;
