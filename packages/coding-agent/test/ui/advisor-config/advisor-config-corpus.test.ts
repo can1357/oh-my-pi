@@ -64,11 +64,14 @@ async function openNative(save: (doc: WatchdogConfigDoc) => Promise<void> = asyn
 	const prefs = ui.node("prefs").id;
 	const act = (name: string, value?: string) =>
 		ui.send({ ev: "action", sf: ui.sf, id: prefs, act: name, ...(value === undefined ? {} : { value }) });
+	const change = (item: string, value: number | string | readonly string[] | null) =>
+		ui.send({ ev: "change", sf: ui.sf, id: prefs, item, value });
 	return {
 		ui,
 		overlay,
 		saves,
-		rename: (value: string) => ui.send({ ev: "change", sf: ui.sf, id: prefs, item: "name", value }),
+		change,
+		rename: (value: string) => change("name", value),
 		act,
 		close: () => act("close"),
 		openRow: (item: string) => ui.send({ ev: "activate", sf: ui.sf, id: prefs, item }),
@@ -78,6 +81,7 @@ async function openNative(save: (doc: WatchdogConfigDoc) => Promise<void> = asyn
 			const len = String(editor.p.text).length;
 			ui.send({ ev: "edit", sf: ui.sf, id: editor.id, len, from: 0, to: len, text, cursor: text.length });
 		},
+		highlight: (item: string) => ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item }),
 		choose: async (item: string) => {
 			ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item });
 			await settle();
@@ -175,18 +179,164 @@ test("closing over the thinking levels keeps a configured level the list does no
 	}
 });
 
-test("closing over a newly highlighted thinking level asks and saves it", async () => {
+test("closing over a highlighted option does not pick it", async () => {
+	for (const [row, item] of [
+		["model", "anthropic/claude-haiku"],
+		["reviewMode", "agent-end"],
+		["syncBacklog", "strict"],
+	] as const) {
+		await using sheet = await openNative(undefined, "unlisted-levels");
+		sheet.openRow(row);
+		sheet.highlight(item);
+		sheet.close();
+		expect(sheet.overlay.closed).toBe(true);
+	}
+
+	// The configured model picked again, then another level only highlighted.
+	await using level = await openNative(undefined, "unlisted-levels");
+	level.openRow("model");
+	await level.choose("anthropic/claude-sonnet-4-5");
+	level.highlight("low");
+	level.close();
+	expect(level.overlay.closed).toBe(true);
+
+	// A newly picked model counts, the level highlighted for it does not.
 	let model: string | undefined;
-	await using sheet = await openNative(async doc => {
-		model = doc.advisors[0]?.model;
-	}, "unlisted-levels");
-	sheet.openRow("model");
-	await sheet.choose("anthropic/claude-sonnet-4-5");
-	sheet.ui.send({ ev: "select", sf: sheet.ui.sf, id: sheet.ui.node("picker").id, item: "low" });
+	await using picked = await openNative(async doc => {
+		model = doc.advisors[1]?.model;
+	});
+	picked.act("page", "advisor:1");
+	picked.openRow("model");
+	await picked.choose("anthropic/claude-sonnet-4-5");
+	picked.highlight("low");
+	picked.close();
+	expect(picked.overlay.closed).toBe(false);
+	await picked.choose("save");
+	expect(model).toBe("anthropic/claude-sonnet-4-5");
+});
+
+test("leaving an editor without changing anything closes without asking", () => {
+	const env = corpusEnvironment("dark");
+	const enter = "\r";
+	const esc = "\x1b";
+	// The first advisor's rows, each with the key that leaves its editor by applying it.
+	const editors = {
+		name: [0, enter],
+		reviewMode: [3, enter],
+		reviewInterval: [4, enter],
+		syncBacklog: [5, enter],
+		tools: [7, esc],
+		instructions: [8, "\x11"],
+	} as const;
+	for (const [editor, [row, apply]] of Object.entries(editors)) {
+		let closed = 0;
+		const { root } = buildAdvisorConfig("roster", "dark", { close: () => closed++ });
+		const driven = { root, height: HEIGHT };
+		const press = (...keys: string[]) => {
+			for (const key of keys) sendInput(env, driven, key, 100);
+		};
+		const screen = () => Bun.stripANSI(paintNode(env, root, 100, HEIGHT).rows.join("\n"));
+		press(enter);
+		const detail = screen();
+		press(...Array<string>(row).fill("\x1b[B"), enter);
+		expect(screen(), editor).not.toBe(detail);
+		press(apply);
+		expect(screen(), editor).toBe(detail);
+		press(esc, esc);
+		expect(closed, editor).toBe(1);
+	}
+});
+
+test("a page control set to the value it already has is no change", async () => {
+	for (const [item, value] of [
+		["name", "Architect"],
+		["tools", ["lsp", "read"]],
+		["reviewMode", "agent-end"],
+		["reviewInterval", 3],
+		["syncBacklog", null],
+	] as const) {
+		await using sheet = await openNative();
+		sheet.change(item, value);
+		sheet.close();
+		expect(sheet.overlay.closed, item).toBe(true);
+	}
+});
+
+test("closing during Save & apply waits for it and closes without asking", async () => {
+	const write = Promise.withResolvers<void>();
+	await using sheet = await openNative(() => write.promise);
+	sheet.rename("Reviewer");
+	sheet.act("save");
 	sheet.close();
 	expect(sheet.overlay.closed).toBe(false);
+	// The question is not up yet: neither answer does anything.
 	await sheet.choose("save");
-	expect(model).toBe("anthropic/claude-sonnet-4-5:low");
+	await sheet.choose("discard");
+	expect(sheet.overlay.closed).toBe(false);
+	write.resolve();
+	await settle();
+	expect(sheet.saves).toEqual(["Reviewer"]);
+	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("closing during Save & apply asks when the save fails", async () => {
+	const first = Promise.withResolvers<void>();
+	const results = [first.promise, Promise.resolve()];
+	await using sheet = await openNative(() => results.shift()!);
+	sheet.rename("Reviewer");
+	sheet.act("save");
+	sheet.close();
+	// The question is not up until the save ends: its answers do nothing.
+	await sheet.choose("discard");
+	expect(sheet.overlay.closed).toBe(false);
+	first.reject(new Error("disk full"));
+	await settle();
+	expect(sheet.overlay.closed).toBe(false);
+	await sheet.choose("save");
+	expect(sheet.saves).toEqual(["Reviewer", "Reviewer"]);
+	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("closing during Save & apply asks about an edit made since it started", async () => {
+	const first = Promise.withResolvers<void>();
+	const results = [first.promise, Promise.resolve()];
+	await using sheet = await openNative(() => results.shift()!);
+	sheet.rename("Reviewer");
+	sheet.act("save");
+	sheet.rename("Auditor");
+	sheet.close();
+	// The question is not up until the save ends: its answers do nothing.
+	await sheet.choose("discard");
+	expect(sheet.overlay.closed).toBe(false);
+	first.resolve();
+	await settle();
+	expect(sheet.overlay.closed).toBe(false);
+	expect(sheet.saves).toEqual(["Reviewer"]);
+	await sheet.choose("save");
+	expect(sheet.saves).toEqual(["Reviewer", "Auditor"]);
+	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("saves never overlap: a repeated save joins the running one, a later edit's save follows it", async () => {
+	const writes = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	let started = 0;
+	await using sheet = await openNative(() => writes[started++]!.promise);
+	sheet.rename("Reviewer");
+	sheet.act("save");
+	sheet.act("save");
+	sheet.rename("Auditor");
+	sheet.act("save");
+	await settle();
+	expect(sheet.saves).toEqual(["Reviewer"]);
+	writes[0]!.resolve();
+	await settle();
+	expect(sheet.saves).toEqual(["Reviewer", "Auditor"]);
+	sheet.close();
+	expect(sheet.overlay.closed).toBe(false);
+	writes[1]!.resolve();
+	await settle();
+	expect(sheet.saves).toHaveLength(2);
+	expect(sheet.overlay.closed).toBe(true);
 });
 
 test("closing over instructions still being typed asks before dropping them", async () => {
