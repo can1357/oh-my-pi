@@ -188,7 +188,7 @@ import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
-import { readArtifactText, spotlightAvailable } from "../spotlight/sink";
+import { hasSavedSize, isOriginalText, readArtifactText, spotlightAvailable } from "../spotlight/sink";
 import { hasSpotlightOriginal } from "./view-model/overlays/spotlight-sheet";
 import { vocalizer } from "../tts/vocalizer";
 
@@ -7339,13 +7339,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// Another session came into view: spill names are its own there, and may name other results.
 		if (!inView()) return;
-		if (original === null) {
+		if (original === null || !isOriginalText(spotlight, original)) {
 			this.showWarning(`The original of this result is gone (${url}).`);
 			onDone?.();
 			return;
 		}
 		if (heldOut) {
-			if (shaped === null) {
+			if (shaped === null || !hasSavedSize(shaped, spotlight.outChars)) {
 				this.showWarning(`The would-be text of this held-out result is gone (${shapedUrl ?? "never saved"}).`);
 				onDone?.();
 				return;

@@ -44,7 +44,7 @@ describe("Spotlight results of a work run", () => {
 		const spotlight: SpotlightDetails = {
 			tool: "bash",
 			steps: ["window"],
-			inChars: 4_000,
+			inChars: original?.length ?? 4_000,
 			outChars: 400,
 			inTokens: 1_000,
 			outTokens: 1_000 - saved,
@@ -169,6 +169,7 @@ describe("Spotlight results of a work run", () => {
 			{
 				...held,
 				holdout: true,
+				outChars: 1,
 				original: { ...held.original!, shapedUrl: `local://${wouldBe}.log` },
 			},
 		);
@@ -493,6 +494,139 @@ describe("Spotlight results of a work run", () => {
 			await shows(ui, "omp.overlay.spotlight");
 			expect(JSON.stringify(ui.node("code").p)).toContain("main two");
 		});
+	});
+
+	/** Click the notice `note` itself. */
+	function clickNote(ui: NativeUi, note: ReturnType<typeof notes>[number]): void {
+		const act = (note.p.actions as { click?: string } | undefined)?.click;
+		if (act === undefined) throw new Error("the note takes no click");
+		ui.send({ ev: "action", sf: ui.sf, id: note.id, act });
+	}
+
+	it("says that a branched run's originals are gone once the branch saved its own, also when resumed", async () => {
+		const { mode, session, authStorage } = harness;
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const { sessionManager } = session;
+		const record = (id: string, spotlight: SpotlightDetails) => {
+			sessionManager.appendMessage(
+				assistantMessage([{ type: "toolCall", id, name: "bash", arguments: { command: id } }], {
+					stopReason: "toolUse",
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "bash",
+				content: [{ type: "text", text: `${id} reduced` }],
+				details: { spotlight },
+				isError: false,
+				timestamp: 1,
+			});
+		};
+		sessionManager.appendMessage({ role: "user", content: "run both", timestamp: 1 });
+		record("k1", await shaped(100, "kept one\nrest"));
+		record("k2", await shaped(50, "kept two\nrest"));
+		sessionManager.appendMessage(assistantMessage("both ran"));
+		await sessionManager.ensureOnDisk();
+		await using ui = await nativeShell(mode.shell);
+		const answer = assistantMessage("because");
+		await mode.handleBtwBranch("why?", answer, sessionManager.getLeafId()!, sessionManager.getSessionId());
+		// Texts of the same size, which only their names tell apart.
+		record("n1", await shaped(100, "newer 11\nrest"));
+		record("n2", await shaped(50, "newer 22\nrest"));
+		sessionManager.appendMessage(assistantMessage("two more ran"));
+		await sessionManager.flush();
+		const branched = sessionManager.getSessionFile()!;
+
+		const check = async () => {
+			expect(notes(ui)).toHaveLength(4);
+			const takesRun = (note: ReturnType<typeof notes>[number]) =>
+				"run" in ((note.p.actions as object | undefined) ?? {});
+			await until(() => !notes(ui).slice(0, 2).some(takesRun));
+			const warned = vi.spyOn(mode, "showWarning");
+			clickNote(ui, notes(ui)[0]);
+			await until(() => warned.mock.calls.length > 0);
+			expect(warned.mock.calls).toEqual([["The original of this result is gone (local://0.log)."]]);
+			expect(overlays(ui)).toEqual([]);
+			warned.mockRestore();
+			clickTotal(ui, notes(ui).slice(2));
+			await shows(ui, "picker");
+			pick(ui, "bash · n1");
+			await shows(ui, "omp.overlay.spotlight");
+			expect(JSON.stringify(ui.node("code").p)).toContain("newer 11");
+			ui.type("\x1b");
+			await shows(ui, "picker");
+			ui.type("\x1b");
+			await until(() => overlays(ui).length === 0);
+		};
+		await mode.renderInitialMessages({ clearTerminalHistory: true });
+		await check();
+		await session.newSession();
+		await mode.handleResumeSession(branched);
+		expect(sessionManager.getSessionFile()).toBe(branched);
+		await check();
+	});
+
+	it("does not show another result's text left under the name by an older branch", async () => {
+		const { mode, session } = harness;
+		const { sessionManager } = session;
+		const held = await shaped(100, "held one\nrest");
+		const wouldBe = await sessionManager.saveArtifact("not the cut");
+		call("bash", "c1", { command: "one" }, await shaped(100, "kept one\nrest"));
+		call("read", "c2", { path: "a.ts" }, await shaped(100, "kept two\nrest", { tool: "read" }));
+		call(
+			"bash",
+			"c3",
+			{ command: "three" },
+			{ ...held, holdout: true, original: { ...held.original!, shapedUrl: `local://${wouldBe}.log` } },
+		);
+		await Bun.write((await sessionManager.getArtifactPath("2"))!, "a longer text\nof another result");
+		await Bun.write((await sessionManager.getArtifactPath("3"))!, "another\nresult\nof three lines");
+		await using ui = await nativeShell(mode.shell);
+		const warned = vi.spyOn(mode, "showWarning");
+		for (const [i, warning] of [
+			"The original of this result is gone (local://2.log).",
+			"The original of this result is gone (local://3.log).",
+			"The would-be text of this held-out result is gone (local://1.log).",
+		].entries()) {
+			clickNote(ui, notes(ui)[i]);
+			await until(() => warned.mock.calls.length > i);
+			expect(warned.mock.calls[i]).toEqual([warning]);
+		}
+		expect(overlays(ui)).toEqual([]);
+	});
+
+	it("opens a worker-homed agent's own original and not another text under its name", async () => {
+		const { mode, dir } = harness;
+		await Bun.write(`${dir}/own.log`, "agent one\nrest");
+		await Bun.write(`${dir}/other.log`, "a longer text\nof another result");
+		const remote = new RemoteAgentSession({
+			key: "w1:1",
+			home: "w1",
+			agentId: "W1",
+			host: {
+				remote: {
+					call: async (...args: unknown[]) =>
+						`${dir}/${JSON.stringify(args).includes('"7"') ? "own" : "other"}.log`,
+				},
+			} as never,
+			state: { sessionId: "first", pendingToolCalls: [] } as never,
+			messages: [],
+		});
+		vi.spyOn(mode, "viewSession", "get").mockReturnValue(remote as AgentViewSession);
+		const trace = await shaped(100, null, { inChars: "agent one\nrest".length });
+		const named = (id: number) => ({ ...trace, original: { ...trace.original!, url: `local://${id}.log` } });
+		call("bash", "a1", { command: "a one" }, named(7));
+		call("bash", "a2", { command: "a two" }, named(8));
+		await using ui = await nativeShell(mode.shell);
+		const warned = vi.spyOn(mode, "showWarning");
+		clickNote(ui, notes(ui)[1]);
+		await until(() => warned.mock.calls.length > 0);
+		expect(warned.mock.calls).toEqual([["The original of this result is gone (local://8.log)."]]);
+		expect(overlays(ui)).toEqual([]);
+		clickNote(ui, notes(ui)[0]);
+		await shows(ui, "omp.overlay.spotlight");
+		expect(JSON.stringify(ui.node("code").p)).toContain("agent one");
 	});
 
 	it("opens no original read for a session that has left the view", async () => {

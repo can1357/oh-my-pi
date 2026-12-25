@@ -2060,7 +2060,6 @@ export class SelectorController {
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
 		const shown = this.ctx.transcriptMessages();
-		const spills = this.ctx.sessionManager.getSpillStoreId();
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
@@ -2070,10 +2069,7 @@ export class SelectorController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		// Rows kept in place would name spills that a fork of an unsaved session leaves behind.
-		const keepsSpills = this.ctx.sessionManager.getSpillStoreId() === spills;
-		if (!keepsSpills || !this.ctx.keepTranscriptPrefix(shown))
-			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		if (!this.ctx.keepTranscriptPrefix(shown)) await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
 		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(

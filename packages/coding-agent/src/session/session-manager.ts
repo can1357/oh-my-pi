@@ -26,6 +26,7 @@ import {
 	isRecord,
 	logger,
 	normalizePathForComparison,
+	parseSpillUrl,
 	pathIsWithin,
 	spillIdOfFileName,
 	stringifyJson,
@@ -33,6 +34,7 @@ import {
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
+import { spotlightDetails } from "../tools/details/spotlight";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
@@ -300,6 +302,23 @@ async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: 
 		// The entry has landed; a second copy left behind is not a failed move.
 		if (!isEnoent(err)) logger.debug("Artifact placed but its source copy could not be removed", { from, to });
 	}
+}
+
+/**
+ * The first spill id past those the shaped results in `entries` name. A branch may keep such a name without its
+ * spill: a new one saved under it would pass for the old result's original.
+ */
+function firstUnnamedSpillId(entries: readonly SessionEntry[]): number {
+	let first = 0;
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const original = spotlightDetails(entry.message.details)?.original;
+		for (const url of [original?.url, original?.shapedUrl]) {
+			const id = url === undefined ? undefined : parseSpillUrl(url);
+			if (id !== undefined && id >= first) first = id + 1;
+		}
+	}
+	return first;
 }
 
 /** What `destination` currently holds: entries by name, and the spill ids (`local/<id>.log`) already in use. */
@@ -1118,6 +1137,7 @@ interface SessionManagerStateSnapshot {
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
 	spillStoreId: number;
+	firstSpillId: number;
 	header: SessionHeader;
 	entries: SessionEntry[];
 }
@@ -1337,6 +1357,11 @@ export class SessionManager {
 	#sessionId = "";
 	/** See {@link getSpillStoreId}. */
 	#spillStoreId = ++spillStores;
+	/**
+	 * Lowest id a new spill may take, past every one a result recorded here names ({@link firstUnnamedSpillId}). A
+	 * fork or branch keeps it, so a name whose spill did not come along leads nowhere.
+	 */
+	#firstSpillId = 0;
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
@@ -2749,6 +2774,7 @@ export class SessionManager {
 		}
 		this.#setSessionId(options?.sessionId ?? mintSessionId());
 		this.#spillStoreId = ++spillStores;
+		this.#firstSpillId = 0;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -2849,6 +2875,7 @@ export class SessionManager {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
 		this.#entries.push(entry);
+		this.#firstSpillId = Math.max(this.#firstSpillId, firstUnnamedSpillId([entry]));
 		this.#index.insert(entry);
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
@@ -2934,6 +2961,7 @@ export class SessionManager {
 			localRoot,
 			sessionDir,
 			sessionFile && pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
+			this.#firstSpillId,
 		);
 		this.#artifactManagerLocalRoot = localRoot;
 		return this.#artifactManager;
@@ -3001,6 +3029,7 @@ export class SessionManager {
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
 			spillStoreId: this.#spillStoreId,
+			firstSpillId: this.#firstSpillId,
 			// Entries are snapshotted by reference (switch/reload replaces the
 			// array wholesale). The header is cloned: moveTo mutates it in place
 			// (cwd, additionalDirectories), so a by-reference capture would let
@@ -3050,6 +3079,7 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#spillStoreId = snapshot.spillStoreId;
+		this.#firstSpillId = snapshot.firstSpillId;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
@@ -3322,6 +3352,7 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+		this.#firstSpillId = firstUnnamedSpillId(this.#entries);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -3813,6 +3844,7 @@ export class SessionManager {
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
 		manager.#entries = readColdTransiently(() => structuredClone(this.#entries));
 		manager.#index.rebuild(manager.#entries);
+		manager.#firstSpillId = this.#firstSpillId;
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();
 		return manager;
@@ -4383,8 +4415,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Which spills this session's `local://<id>.log` names lead to: the same while each name keeps its text (a fork
-	 * or a move off the session file copies them), another once the names may stand for other texts.
+	 * Which spills this session's `local://<id>.log` names lead to: the same while each name keeps its text or leads
+	 * nowhere (a fork, a branch, a move off the session file), another once the names may stand for other texts.
 	 */
 	getSpillStoreId(): number {
 		return this.#spillStoreId;
@@ -5588,8 +5620,6 @@ export class SessionManager {
 		this.#hasTitleSlot = true;
 		this.#index.rebuild(this.#entries);
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
-		// Without a copy the new session numbers its spills from the start.
-		if (!this.#persist || !options?.copyArtifacts) this.#spillStoreId = ++spillStores;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;
@@ -5766,6 +5796,7 @@ export class SessionManager {
 		manager.#titleUpdatedAt = nowIso();
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
+		manager.#firstSpillId = firstUnnamedSpillId(history);
 		manager.#index.rebuild(history);
 		// Sanitizing bumps the revision, which voids the copy; the repaired tail serializes after it.
 		if (verbatimBody) {

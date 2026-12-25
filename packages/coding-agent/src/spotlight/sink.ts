@@ -22,6 +22,23 @@ export async function readArtifactText(
 	}
 }
 
+/** Whether `text`, read from a spill, was `chars` long when saved: reading drops a leading byte order mark. */
+export function hasSavedSize(text: string, chars: number): boolean {
+	return text.length === chars || text.length + 1 === chars;
+}
+
+/**
+ * Whether `text`, read from the spill `spotlight` names, has its original's size. A session branched without its
+ * spills by an older version may hold another result's text under that name.
+ */
+export function isOriginalText(spotlight: SpotlightDetails, text: string): boolean {
+	let lines = 1;
+	for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) lines++;
+	if (lines !== spotlight.original?.lines) return false;
+	// A read's `inChars` counts its page, not the file lines its original holds.
+	return spotlight.tool === "read" || hasSavedSize(text, spotlight.inChars);
+}
+
 /** Whether both sides of a shaped result's comparison can still be read: its original and, held back, its would-be text. */
 export async function spotlightAvailable(
 	sessionManager: Pick<SessionManager, "getArtifactPath">,

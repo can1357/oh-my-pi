@@ -89,7 +89,7 @@ export interface ArtifactManagerApi {
  * subagent tree shares one id space and one root.
  */
 export class ArtifactManager implements ArtifactManagerApi {
-	#nextId = 0;
+	#nextId: number;
 	readonly projectMoveWriter = new ProjectMoveWriter();
 	#dir: string;
 	#sessionDir: string | null;
@@ -103,11 +103,14 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 * @param ready Settles once `dir` is seeded (a session move copying the previous
 	 *   session's files in the background). Id scans and lookups wait for it,
 	 *   so new ids never collide with copied ones. Must not reject.
+	 * @param firstId Lowest id a new spill may take: the session may still name lower ones
+	 *   whose files are not at `dir`.
 	 */
-	constructor(dir: string, sessionDir: string | null, ready?: Promise<void>) {
+	constructor(dir: string, sessionDir: string | null, ready?: Promise<void>, firstId = 0) {
 		this.#dir = dir;
 		this.#sessionDir = sessionDir;
 		this.#ready = ready;
+		this.#nextId = firstId;
 	}
 
 	get dir(): string {
@@ -144,7 +147,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 			const id = spillIdOfFileName(file);
 			if (id !== undefined && id > maxId) maxId = id;
 		}
-		this.#nextId = maxId + 1;
+		this.#nextId = Math.max(this.#nextId, maxId + 1);
 	}
 
 	/**
