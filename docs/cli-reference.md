@@ -151,7 +151,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--approval-mode <mode>`       | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                                                                                                                                                                                                                                                                        |
 | `--auto-approve`, `--yolo`     | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                                                                                                                                                                                                                                                                           |
 | `--advisor`                    | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                                                                                                                                                                                                                                                                            |
-| `--wait-async`                 | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode).                                                                                                                                                                                                                                                                             |
+| `--wait-async`                 | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. Protocol (RPC/ACP) modes: only shell jobs with a finite `timeout` (or in strict scope) hold the session and wake it with their result. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`        | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                                                                                                                                                                                                                                                                         |
 | `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema), given inline (a value starting with `{`) or as a file path. See [structured output](#structured-output---output-schema).                                                                                                                                                                                                                            |
 | `--output-schema-mode <mode>`  | With `--output-schema`: `strict` (default) fails a result that violates the schema; `permissive` accepts data the `yield` tool let through after its retries, with a warning on stderr.                                                                                                                                                                                                                                                                 |
@@ -229,7 +229,7 @@ Related flags for headless runs:
 - `--mode json` — emit structured events instead of rendered text.
 - `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
-- `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
+- `--wait-async` — in print mode, keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below); in RPC/ACP modes it only makes finite-timeout (and strict-scope) shell jobs hold and wake the run, not other background work or subagent results.
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
 By default, print and JSON runs stay open for ordinary commands and eval cells
@@ -244,9 +244,12 @@ one run.
 
 When a shell command returns, any jobs it leaves running (such as `cmd &` or
 `nohup cmd &`) get their own job IDs. They do not keep a non-interactive run
-open, except that with `--wait-async` a job given a finite `timeout` holds a print
-run until it completes and its result reaches the model. Use `wait` before
-answering if you need any other job's results.
+open, except that with `--wait-async` a job given a finite `timeout` (or in
+strict scope) holds the run — print, or a protocol (RPC/ACP) session — until
+it completes and its result reaches the model as an async-result. In
+protocol modes that is the only work `--wait-async` holds for; it does not
+hold the session for other background work or subagent results. Use `wait`
+before answering if you need any other job's results.
 
 Interactive sessions stop unregistered background work at session end, even
 with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup
