@@ -789,21 +789,8 @@ export class InputController {
 			this.#handleLeftAtStart();
 			return true;
 		}
-		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
-				void this.ctx.handleBtwBranchKey();
-				return true;
-			}
-			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
-				this.ctx.handleBtwFollowUpKey();
-				return true;
-			}
-			if (key.id === "c" && this.ctx.canCopyBtw()) {
-				void this.ctx.handleBtwCopyKey();
-				return true;
-			}
-			if (km.matches(key, "tui.input.tab") && this.ctx.handleBtwTabKey()) return true;
-		}
+		const emptyPress = empty && key.kind === "press";
+		if (emptyPress && km.matches(key, "tui.input.tab") && this.ctx.handleBtwTabKey()) return true;
 		if (km.matches(key, "app.clipboard.pasteImage")) {
 			void this.handleImagePaste();
 			return true;
@@ -872,7 +859,7 @@ export class InputController {
 			return true;
 		}
 		// Custom bindings keep precedence over retry so the default Alt+R does not steal them.
-		const custom = this.#customKeyHandler(key);
+		const custom = this.#customKeyHandler(key, emptyPress);
 		if (custom) {
 			custom();
 			return true;
@@ -884,10 +871,14 @@ export class InputController {
 		return false;
 	}
 
-	/** The app's action shortcuts and the extension shortcuts, in precedence order. */
-	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
+	/**
+	 * The app's action shortcuts and the extension shortcuts, in precedence order. An action with a
+	 * condition leaves its key to the later ones while that is false. `emptyPress`: a first press
+	 * (no auto-repeat) on an empty draft.
+	 */
+	#customKeyHandler(key: KeyEvent, emptyPress: boolean): (() => void) | undefined {
 		const km = this.ctx.keybindings;
-		const actions: [Keybinding, () => void][] = [
+		const actions: [action: Keybinding, handler: () => void, when?: () => boolean][] = [
 			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
@@ -897,13 +888,22 @@ export class InputController {
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
+			[
+				"app.btw.branch",
+				() => void this.ctx.handleBtwBranchKey(),
+				() => emptyPress && this.ctx.handlesBtwBranchKey(),
+			],
+			["app.btw.followUp", () => this.ctx.handleBtwFollowUpKey(), () => emptyPress && this.ctx.canFollowUpBtw()],
+			["app.btw.copy", () => void this.ctx.handleBtwCopyKey(), () => emptyPress && this.ctx.canCopyBtw()],
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
 			["app.btw.fold", () => this.ctx.handleBtwFoldKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
-		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
+		for (const [action, handler, when] of actions) {
+			if (km.matches(key, action) && (when === undefined || when())) return handler;
+		}
 		return key.kind === "release" ? undefined : this.#extensionShortcuts.get(key.id);
 	}
 
