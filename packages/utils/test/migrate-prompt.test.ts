@@ -49,6 +49,26 @@ describe("migrate-prompt", () => {
 		}
 	});
 
+	it.each(["@../index", "../@first"])(
+		"rejects outer loop metadata %s without overwriting the template",
+		async metadata => {
+			const directory = await mkdtemp(join(tmpdir(), "migrate-prompt-"));
+			const path = join(directory, "outer-metadata.md");
+			const source = `{{#each groups}}{{#each items}}{{${metadata}}}{{/each}}{{/each}}`;
+			try {
+				await writeFile(path, source);
+				const process = await migrate(path, true);
+				expect(await process.exited).toBe(1);
+				expect(await new Response(process.stderr).text()).toContain(
+					`cannot migrate outer loop metadata '${metadata}'`,
+				);
+				expect(await readFile(path, "utf8")).toBe(source);
+			} finally {
+				await rm(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("does not overwrite a file when migration reports an unsupported construct", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "migrate-prompt-"));
 		const path = join(directory, "unsupported.md");
