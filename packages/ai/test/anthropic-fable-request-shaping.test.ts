@@ -1,7 +1,9 @@
 import { assistant as replayedAssistant } from "./helpers/tai7";
+import { withEnv } from "./helpers";
 import { testModel } from "./helpers/uai2";
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { simplePayload } from "./helpers/uai4";
 import type { AnthropicCompat, AssistantMessage, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -184,6 +186,42 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			tool: { type: "tool_reference", name: wireToolName },
 		});
 	});
+
+	it.each<[string, Partial<ModelSpec<"anthropic-messages">>, string | undefined, boolean]>([
+		["the official endpoint", {}, undefined, true],
+		["a custom baseUrl", { baseUrl: "https://proxy.example/anthropic" }, undefined, false],
+		["an ANTHROPIC_BASE_URL reroute", {}, "https://proxy.example/anthropic", false],
+		[
+			"a custom baseUrl configured to take them",
+			{ baseUrl: "https://proxy.example/anthropic", compat: { supportsMidConversationToolChanges: true } },
+			undefined,
+			true,
+		],
+		[
+			"Cloudflare AI Gateway",
+			{ provider: "cloudflare-ai-gateway", baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic" },
+			undefined,
+			true,
+		],
+	])(
+		"sends tool changes as message blocks only where they are known to work: %s",
+		async (_, spec, reroute, carried) => {
+			await withEnv({ ANTHROPIC_BASE_URL: reroute }, async () => {
+				const model = makeAnthropicModel("claude-opus-5-6", spec);
+				const options = { thinkingEnabled: true, reasoning: Effort.High };
+				const first = await captureTurn(model, options, { ...CONTEXT, tools: [READ_TOOL] });
+				const payload = await capturePayload(
+					model,
+					options,
+					continuation(first, { tools: [READ_TOOL, { ...READ_TOOL, name: "lookup" }] }),
+				);
+
+				expect(carriesToolChanges(model)).toBe(carried);
+				expect(JSON.stringify(payload.messages).includes("tool_addition")).toBe(carried);
+				expect(payload.tools?.map(tool => tool.defer_loading === true)).toEqual([false, carried]);
+			});
+		},
+	);
 
 	it("never caches a turn-scoped system message", async () => {
 		const payload = await capturePayload(

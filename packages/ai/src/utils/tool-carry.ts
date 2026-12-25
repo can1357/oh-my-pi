@@ -1,4 +1,5 @@
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
+import { reachesOfficialEndpoint } from "../providers/anthropic-state";
 import type { Model } from "../types";
 
 /**
@@ -19,11 +20,27 @@ export function sendsAdditionalTools(model: Model): boolean {
 }
 
 /**
+ * Whether `model` sends Anthropic's `tool_addition`/`tool_removal` blocks: its rules allow them and the request
+ * reaches the official endpoint or the provider's own catalog host, or its configuration turns them on itself.
+ * Any other endpoint may refuse the block, or drop it with a 200 and leave the model with the old tools.
+ */
+export function sendsAnthropicToolChanges(model: Model): boolean {
+	const compat = model.compat as { supportsMidConversationToolChanges?: boolean } | undefined;
+	if (compat?.supportsMidConversationToolChanges !== true) return false;
+	const configured = model.compatConfig as { supportsMidConversationToolChanges?: boolean } | undefined;
+	return (
+		configured?.supportsMidConversationToolChanges === true ||
+		reachesOfficialEndpoint(model) ||
+		// `ANTHROPIC_BASE_URL` can reroute the `anthropic` provider away from its `baseUrl`.
+		(model.provider !== "anthropic" && isCatalogEndpointUrl(model, model.baseUrl))
+	);
+}
+
+/**
  * Whether `model`'s provider keeps its declared tools byte-stable and carries tool changes after
  * the cached prefix: Anthropic mid-conversation tool controls, or OpenAI Responses
  * `additional_tools` items.
  */
 export function carriesToolChanges(model: Model): boolean {
-	const compat = model.compat as { supportsMidConversationToolChanges?: boolean } | undefined;
-	return compat?.supportsMidConversationToolChanges === true || sendsAdditionalTools(model);
+	return sendsAnthropicToolChanges(model) || sendsAdditionalTools(model);
 }

@@ -1379,7 +1379,9 @@ top-level provider field; inside `compat` it honors every shared key that also n
 `AnthropicCompat` field: `supportsContextManagement`, `supportsEagerToolInputStreaming`,
 `supportsForcedToolChoice`, `supportsNoneToolChoice` (`false` sends `toolChoice: "none"` by omitting
 `tools` and `tool_choice`, for endpoints that ignore `{ type: "none" }`), `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
-`replayUnsignedThinking`, `bedrockMessagesApi`, `stripImageInput`, and `streamIdleTimeoutMs`. Other Anthropic-side knobs
+`replayUnsignedThinking`, `bedrockMessagesApi`, `stripImageInput`, `streamIdleTimeoutMs`, and
+`supportsMidConversationToolChanges` (`true` sends mid-conversation tool changes through a custom endpoint that takes them,
+which omp does by itself only on endpoints known to). Other Anthropic-side knobs
 are supplied by built-in catalog metadata and are not configurable here — `applyCompatOverrides`
 drops override keys the resolved shape does not declare.
 

@@ -656,6 +656,22 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
 	});
 
+	it("holds a tool change and tells the model when a custom endpoint may drop tool controls", async () => {
+		const harness = await firstTurn();
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			baseUrl: "https://proxy.example/v1",
+			compat: { ...model.compat, supportsMidConversationToolChanges: true },
+		} as typeof model);
+
+		await roster(harness);
+		await harness.session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(requestText(harness)).toContain(ADDED_NOTICE);
+	});
+
 	it("stops carrying tool changes once OpenAI refuses additional_tools", async () => {
 		const harness = await firstTurn();
 		const model = harness.session.agent.state.model!;
@@ -850,6 +866,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		const model = harness.session.agent.state.model!;
 		harness.session.agent.setModel({
 			...model,
+			baseUrl: "https://api.openai.com/v1",
 			compat: { ...model.compat, supportsMidConversationToolChanges: true },
 		} as typeof model);
 		await roster(harness, READ);

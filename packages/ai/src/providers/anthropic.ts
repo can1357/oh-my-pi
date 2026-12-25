@@ -123,6 +123,7 @@ import { COMBINATOR_KEYS, NO_STRICT, toolWireSchema } from "../utils/schema";
 import { spillToDescription } from "../utils/schema/spill";
 import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
+import { sendsAnthropicToolChanges } from "../utils/tool-carry";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
 	AnthropicConnectionTimeoutError,
@@ -3170,9 +3171,19 @@ const streamAnthropicOnce = (
 
 /** Public entry: retries benign empty completions; the inner attempt owns provider-failure retries. */
 export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, context, options) =>
-	withReplaySafeStreamRetry(withoutDisabledExperimentalBetas(model), context, options, streamAnthropicOnce, {
-		retryEmptyCompletion: true,
-	});
+	withReplaySafeStreamRetry(
+		withoutUnverifiedToolChanges(withoutDisabledExperimentalBetas(model)),
+		context,
+		options,
+		streamAnthropicOnce,
+		{ retryEmptyCompletion: true },
+	);
+
+/** Withholds mid-conversation tool changes from an endpoint not known to take them ({@link sendsAnthropicToolChanges}). */
+function withoutUnverifiedToolChanges(model: Model<"anthropic-messages">): Model<"anthropic-messages"> {
+	if (!model.compat.supportsMidConversationToolChanges || sendsAnthropicToolChanges(model)) return model;
+	return { ...model, compat: { ...model.compat, supportsMidConversationToolChanges: false } };
+}
 
 /** Whether Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to this model's provider. */
 function experimentalBetasDisabled(model: Model<"anthropic-messages">): boolean {
