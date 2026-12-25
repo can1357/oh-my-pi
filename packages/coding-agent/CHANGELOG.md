@@ -40,7 +40,7 @@
 - Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
 ### Added
 
-- OpenKodo shows its Tern logo as the default provider icon in the composer and the Provider icon picker ([#24218](https://github.com/can1357/oh-my-pi/pull/24218) by [@ValenscoA](https://github.com/ValenscoA)).
+- On Tern builds that ship the logo, OpenKodo shows its Tern logo as the default provider icon in the composer and as the Default tile when resetting a custom icon in the Provider icon picker ([#24218](https://github.com/can1357/oh-my-pi/pull/24218) by [@ValenscoA](https://github.com/ValenscoA)).
 
 ## [19.8.14] - 2026-12-24
 

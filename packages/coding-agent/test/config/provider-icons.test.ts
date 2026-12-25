@@ -5,13 +5,16 @@ import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
+	availableTernLogos,
 	configuredProviderIconValue,
 	providerIconPng,
 	saveProviderIcon,
 	setConfiguredProviderIcons,
 	showProviderIconsFrom,
+	ternLogo,
 	writeProviderIconValue,
 } from "@oh-my-pi/pi-coding-agent/config/provider-icons";
+import { setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -46,6 +49,20 @@ function bitmapIco(): Uint8Array {
 	header.writeUInt32LE(header.length, 18);
 	return Buffer.concat([header, dib]);
 }
+
+describe("ternLogo", () => {
+	afterEach(() => setNativeRenderingForTest(false));
+
+	test("offers a logo only on Tern builds that ship it", () => {
+		setNativeRenderingForTest(true, "1.0.4");
+		expect(ternLogo("openkodo")).toBeUndefined();
+		expect(availableTernLogos()).not.toContain("openkodo");
+		setNativeRenderingForTest(true, "1.0.5");
+		expect(ternLogo("openkodo")).toBe("provider:openkodo");
+		expect(availableTernLogos()).toContain("openkodo");
+		expect(ternLogo("openai")).toBe("provider:openai");
+	});
+});
 
 describe("providerIconPng", () => {
 	test("decodes an .ico bitmap entry upright with its alpha", async () => {

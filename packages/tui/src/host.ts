@@ -248,6 +248,8 @@ function tapFrames(driver: TerminalDriver, notify: (frame: PresentedFrame) => vo
 }
 
 const nativeSurface = signal(false);
+/** A version a test supplied in place of a native host's `hello` reply. */
+let nativeVersionForTest: string | undefined;
 
 /**
  * Whether a host in this process renders its surface natively (Tern) right
@@ -255,9 +257,10 @@ const nativeSurface = signal(false);
  */
 export const nativeRendering: Accessor<boolean> = () => nativeSurface();
 
-/** Test seam: flip {@link nativeRendering} without starting a native host. */
-export function setNativeRenderingForTest(native: boolean): void {
+/** Test seam: flip {@link nativeRendering} without starting a native host; `ternVersion` stands in for the host's `hello` version. */
+export function setNativeRenderingForTest(native: boolean, ternVersion?: string): void {
 	nativeSurface.set(native);
+	nativeVersionForTest = native ? ternVersion : undefined;
 }
 
 /** The connection of the host rendering natively, when one is. */
@@ -287,6 +290,16 @@ export function nativeTspConnection(): TspConnection | undefined {
  */
 export function nativeFeature(name: string): boolean {
 	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
+}
+
+/**
+ * The version the terminal drawing this process's surface natively reports in
+ * its `hello` reply (reactive), e.g. Tern's release version. Undefined while a
+ * host renders terminal rows, until an optimistic start's reply arrives, or
+ * when the reply names none.
+ */
+export function nativeTernVersion(): string | undefined {
+	return nativeSurface() ? (nativeVersionForTest ?? nativeConnection?.version) : undefined;
 }
 
 /**
