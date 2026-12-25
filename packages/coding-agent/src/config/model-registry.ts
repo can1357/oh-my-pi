@@ -682,6 +682,9 @@ export class ModelRegistry {
 	#implicitProviderEndpointEnv: Map<string, string> = new Map();
 	#customModelOverlays: CustomModelOverlay[] = [];
 	#providerOverrides: Map<string, ProviderOverride> = new Map();
+	/** Auto-routed discovery rows carry their own request roots. */
+	#discoveryProviderOverrides: Map<string, ProviderOverride> = new Map();
+	#rootlessDiscoveryOverrides = new WeakMap<ProviderOverride, ProviderOverride>();
 	// Provider overrides as last loaded; a reload keeps the object of every entry that reads the same,
 	// so memos keyed on override identity survive reloads that left the entry alone.
 	#loadedProviderOverrides: Map<string, ProviderOverride> = new Map();
@@ -2100,6 +2103,18 @@ export class ModelRegistry {
 			overrides.set(STENCIL_PROVIDER, { ...stencilOverride, baseUrl: stencilOrigin, baseUrlApis: undefined });
 		}
 		this.#providerOverrides = this.#internProviderOverrides(overrides);
+		this.#discoveryProviderOverrides = new Map(this.#providerOverrides);
+		for (const config of discoverableProviders) {
+			const override = this.#providerOverrides.get(config.provider);
+			if (config.advertisedEndpoints && override?.baseUrl !== undefined && override.transport !== "pi-native") {
+				let rootless = this.#rootlessDiscoveryOverrides.get(override);
+				if (!rootless) {
+					rootless = { ...override, baseUrl: undefined };
+					this.#rootlessDiscoveryOverrides.set(override, rootless);
+				}
+				this.#discoveryProviderOverrides.set(config.provider, rootless);
+			}
+		}
 		this.#modelOverrides = modelOverrides;
 
 		this.#addImplicitDiscoverableProviders(configuredProviders);
@@ -3014,7 +3029,7 @@ export class ModelRegistry {
 				omittedHeaderIds.size === 0 || canRestoreHeaders
 					? cache.models
 					: cache.models.filter(model => !omittedHeaderIds.has(model.id));
-			const providerOverride = this.#providerOverrides.get(providerConfig.provider);
+			const providerOverride = this.#discoveryProviderOverrides.get(providerConfig.provider);
 			const restoredCacheModels = providerOverride
 				? usableCacheModels.map(model => this.#applyProviderTransportOverrideToModel(model, providerOverride))
 				: usableCacheModels;
@@ -3245,13 +3260,14 @@ export class ModelRegistry {
 			// Scope: effective APIs of models inheriting the provider URL; a
 			// provider-level api covers the override-only case; none is wide.
 			const providerApi = resolveProviderApi(providerConfig);
+			const advertisedEndpoints = providerConfig.discovery?.type === "openai-models-list" && !providerConfig.api;
 			const baseUrlApis = new Set<Api>();
 			for (const modelDef of providerConfig.models ?? []) {
 				if (modelDef.baseUrl) continue;
 				const modelApi = modelDef.api ?? providerApi;
 				if (modelApi) baseUrlApis.add(modelApi);
 			}
-			if (providerApi && (providerConfig.models?.length ?? 0) === 0) {
+			if (providerApi && !advertisedEndpoints && (providerConfig.models?.length ?? 0) === 0) {
 				baseUrlApis.add(providerApi);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
@@ -3272,12 +3288,15 @@ export class ModelRegistry {
 				overrides.set(providerName, {
 					baseUrlApis: baseUrlScope,
 					baseUrl:
-						providerConfig.discovery?.type === "litellm"
-							? normalizeLiteLLMDiscoveryBaseUrl(providerConfig.baseUrl)
-							: providerConfig.discovery?.type === "openai-models-list" &&
-								  providerConfig.discovery.injectV1 === false
-								? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
-								: providerConfig.baseUrl,
+						providerConfig.transport === "pi-native"
+							? providerConfig.baseUrl
+							: providerConfig.discovery?.type === "litellm"
+								? normalizeLiteLLMDiscoveryBaseUrl(providerConfig.baseUrl)
+								: providerConfig.discovery?.type === "openai-models-list" &&
+									  providerConfig.baseUrl &&
+									  providerConfig.discovery.injectV1 === false
+									? normalizeBareDiscoveryBaseUrl(providerConfig.baseUrl)
+									: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					apiKey: providerConfig.apiKey,
 					authHeader: providerConfig.authHeader,
@@ -3308,14 +3327,12 @@ export class ModelRegistry {
 				});
 			}
 
-			if (providerConfig.discovery && (providerApi || providerConfig.discovery.type === "proxy")) {
+			if (providerConfig.discovery) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
-					// Proxy discovery derives per-model api from /v1/models's
-					// supported_endpoint_types; the provider-level api is only a
-					// fallback for entries that don't advertise one.
 					api: providerApi ?? "openai-completions",
+					advertisedEndpoints,
 					baseUrl: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
@@ -3657,7 +3674,7 @@ export class ModelRegistry {
 			const merged = this.#mergeDiscoveredModelMemoized(
 				model,
 				reference,
-				this.#providerOverrides.get(model.provider),
+				this.#discoveryProviderOverrides.get(model.provider),
 			);
 			if (!merged.contextWindowAuthoritative) this.#contextWindowResolution(merged, now);
 			yield;
@@ -3708,7 +3725,11 @@ export class ModelRegistry {
 					reusable.has(key) && references.matches.has(model)
 						? references.matches.get(model)
 						: resolveProviderModelReference(model.provider, model.id, pools.get(key) ?? emptyReferencePool);
-				return this.#mergeDiscoveredModelMemoized(model, reference, this.#providerOverrides.get(model.provider));
+				return this.#mergeDiscoveredModelMemoized(
+					model,
+					reference,
+					this.#discoveryProviderOverrides.get(model.provider),
+				);
 			}),
 		);
 		const authoritativeProviders = providersWithAuthoritativeProjectCatalog(discoveredModels);
@@ -3888,7 +3909,9 @@ export class ModelRegistry {
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			// Endpoint routing changes the cached roster; explicit pins and automatic routing must not share one.
+			const route = providerConfig.advertisedEndpoints ? "v13-auto" : `v12-${providerConfig.api}`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-${route}`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -4019,12 +4042,13 @@ export class ModelRegistry {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
-				const models = this.#applyProviderModelOverrides(
-					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId)),
-				);
+				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId));
 				this.#lastDiscoveryWarnings.delete(providerId);
-				return models.map(toModelSpec);
+				// Auto-routed rows are cached before overlays so a later API pin does not stick.
+				// Both fresh and cached rows receive current overlays after the cache read.
+				return (
+					providerConfig.advertisedEndpoints ? models : this.#applyProviderModelOverrides(providerId, models)
+				).map(toModelSpec);
 			} catch (error) {
 				if (optionalLocal && error instanceof DiscoveryEndpointUnavailableError) {
 					localProbeUnavailable = true;
@@ -4708,21 +4732,42 @@ export class ModelRegistry {
 				this.#detectedEndpointTypes.get(config.provider),
 			);
 			if (providerType === undefined) continue;
-			providers.set(config.provider, { providerType, llamaCpp: config.discovery.type === "llama.cpp" });
+			providers.set(config.provider, {
+				providerType,
+				llamaCpp: config.discovery.type === "llama.cpp",
+			});
 		}
 		// Detected types also re-type rows fetched or cached before the detection (e.g. `fetchDynamicModels`).
 		for (const [provider, providerType] of this.#detectedEndpointTypes) {
 			if (!providers.has(provider)) providers.set(provider, { providerType, llamaCpp: false });
 		}
-		if (providers.size === 0) return models;
-		return models.map(model => {
+		if (providers.size === 0 && !this.#discoverableProviders.some(config => config.advertisedEndpoints))
+			return models;
+		const result: Model<Api>[] = [];
+		let liveKeys: Set<string> | undefined;
+		const hasLiveModel = (provider: string, id: string) => {
+			liveKeys ??= new Set(models.map(model => `${model.provider}\u0000${model.id}`));
+			return liveKeys.has(`${provider}\u0000${id}`);
+		};
+		for (const model of models) {
 			const policy = providers.get(model.provider);
-			if (!policy) return model;
-			// llama.cpp discovery also owns its request URL shape, so it rebuilds every time.
-			if (policy.llamaCpp) return buildLlamaCppModel(toModelSpec(model));
-			if (model.providerType === policy.providerType) return model;
-			return buildDiscoveredModel(toModelSpec(model), policy.providerType);
-		});
+			const overrides =
+				model.advertisedChatApis !== undefined ? this.#modelOverrides.get(model.provider) : undefined;
+			const explicitApi = overrides && resolveModelOverrideWithAliases(overrides, model, hasLiveModel)?.api;
+			let built = model;
+			if (policy && (policy.llamaCpp || model.providerType !== policy.providerType)) {
+				const spec = toModelSpec(model);
+				if (modelKind(model) !== "chat" || explicitApi) {
+					built = buildModel({ ...spec, providerType: policy.providerType });
+				} else {
+					// llama.cpp discovery also owns its request URL shape.
+					built = policy.llamaCpp ? buildLlamaCppModel(spec) : buildDiscoveredModel(spec, policy.providerType);
+				}
+			}
+			if (model.advertisedChatApis && !explicitApi && !model.advertisedChatApis.includes(built.api)) continue;
+			result.push(built);
+		}
+		return result;
 	}
 
 	#mergeProviderOverride(baseOverride: ProviderOverride | undefined, override: ProviderOverride): ProviderOverride {

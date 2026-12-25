@@ -866,6 +866,16 @@ providers:
 ### Generic OpenAI-compatible discovery
 
 `openai-models-list` reads `{baseUrl}/v1/models` by default (without adding a second `/v1`).
+
+Providers that return `preferred_endpoints` for each model in the models-list response, such as agentgateway,
+can omit `api`. When providers return several supported endpoints, OMP prefers Responses over Chat
+Completions, then Anthropic Messages. When endpoint metadata is missing or unrecognized, the fallback API is
+Chat Completions (or the default implied by `type`).
+
+An explicit provider `api` pins the default route, subject to the backend type's discovery policy, and
+`modelOverrides` can pin an individual API. If that policy requires an API absent from the recognized
+advertised chat endpoints, the model is omitted. Known non-chat endpoints use their matching runner when supported.
+
 `discovery.injectV1: false` treats the configured URL as the complete API root. Reported
 `max_model_len` wins over `context_length`. If both are absent, nested
 `limits.max_input_tokens` and `limits.max_output_tokens` supply their sum as context only when both

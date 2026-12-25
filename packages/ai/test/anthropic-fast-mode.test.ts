@@ -64,12 +64,16 @@ it("scopes learned fast-mode fallback to the exact model and endpoint", async ()
 	}
 });
 
-it("reads a third-party fast-mode SKU's fallback at the endpoint the encoder keys it on, with Foundry on", async () => {
+it.each([
+	["https://gateway.example", undefined],
+	["https://gateway.example/v1", ["anthropic-messages"]],
+] as const)("reads a third-party fast-mode fallback at %s with Foundry on", async (baseUrl, advertisedChatApis) => {
 	const thirdParty = testModel({
 		id: "claude-opus-4-7-fast",
 		api: "anthropic-messages",
 		provider: "acme",
-		baseUrl: "https://gateway.example",
+		baseUrl,
+		advertisedChatApis,
 		reasoning: true,
 	});
 	const sku: Model<"anthropic-messages"> = {

@@ -2072,7 +2072,7 @@ describe("ModelRegistry", () => {
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
 			writeModelCache(
-				"cached-compact-proxy:openai-models-list-context-v10",
+				"cached-compact-proxy:openai-models-list-context-v12-openai-responses",
 				Date.now(),
 				[cached],
 				true,
@@ -2087,6 +2087,13 @@ describe("ModelRegistry", () => {
 		test.each([
 			// rich-v6 rows may hold only the first /v2/model/info page.
 			["litellm rich-v6", "litellm-proxy", "litellm", "litellm-rich-v6", "minimax/minimax-m3"],
+			[
+				"openai-models-list context-v10",
+				"old-route-proxy",
+				"openai-models-list",
+				"openai-models-list-context-v10",
+				"old-route",
+			],
 			// PR #15652 reads `top_provider.max_completion_tokens`; v3 rows kept a larger output limit.
 			[
 				"openai-models-list context-v3",
@@ -2281,7 +2288,7 @@ describe("ModelRegistry", () => {
 				anthropic: customProvider(undefined, gateway),
 				"broken-gateway": {
 					...customProvider(undefined, "https://broken.example/v1"),
-					discovery: { type: "openai-models-list" },
+					discovery: { type: "litellm" },
 				},
 			});
 			const rows = providerModels(registry, "anthropic");
