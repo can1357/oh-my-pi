@@ -512,7 +512,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 
 	readonly #exports = new Map<number, ExportEntry>();
 	readonly #imports = new Map<number, ImportEntry>();
-	readonly #promiseImports = new Map<number, Settler>();
+	readonly #promiseImports = new Map<number, PromiseWithResolvers<unknown>>();
 	readonly #finalizer = new FinalizationRegistry<number>(id => this.#queueRelease(id));
 	#releaseQueue: Map<number, number> | undefined;
 
@@ -1191,6 +1191,8 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		Reflect.set(promise, this.#exportKey, id);
 		const settle = (ok: boolean, value: unknown): void => {
 			if (this.#closed !== undefined) return;
+			// Its settle frame goes out once: a later export of the settled promise needs a fresh id and frame.
+			Reflect.deleteProperty(promise, this.#exportKey);
 			try {
 				const encoded = ok ? this.#encode(value) : this.#encodeError(value);
 				this.#endpoint.send({ t: "settle", p: id, ok, v: encoded, raw: encoded === value });
@@ -1206,9 +1208,13 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#importPromise(id: number): Promise<unknown> {
-		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-		this.#promiseImports.set(id, { resolve, reject });
-		return promise;
+		// A pending promise keeps its id across exports, and its one settle frame settles every import of it.
+		let pending = this.#promiseImports.get(id);
+		if (!pending) {
+			pending = Promise.withResolvers<unknown>();
+			this.#promiseImports.set(id, pending);
+		}
+		return pending.promise;
 	}
 
 	#queueRelease(id: number): void {

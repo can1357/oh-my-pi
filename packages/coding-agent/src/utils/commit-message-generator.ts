@@ -128,6 +128,7 @@ export async function generateCommitMessage(
 							sessionId,
 							maxTokens,
 							reasoning: toReasoningEffort(candidate.thinkingLevel),
+							oneOff: true,
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.

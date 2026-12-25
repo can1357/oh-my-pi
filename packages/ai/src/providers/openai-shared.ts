@@ -54,6 +54,7 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type NeuronDose,
 	type ProviderInputTransformation,
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
@@ -673,16 +674,23 @@ export function markOpenAIPromptCacheBoundaries<T>(
 	}
 }
 
-/** A copy of `blocks` whose last `cacheable` block carries an explicit breakpoint; undefined when none qualifies. */
+/** An explicit prompt-cache breakpoint; a `ttl` (Responses only) sets the lifetime of the prefix it closes. */
+export interface OpenAIPromptCacheBreakpoint {
+	mode: "explicit";
+	ttl?: "30m" | "12h";
+}
+
+/** A copy of `blocks` whose last `cacheable` block carries `breakpoint`; undefined when none qualifies. */
 export function withOpenAIPromptCacheBreakpoint<T extends object>(
 	blocks: readonly T[],
 	cacheable: (block: T) => boolean,
+	breakpoint: OpenAIPromptCacheBreakpoint = { mode: "explicit" },
 ): T[] | undefined {
 	for (let i = blocks.length - 1; i >= 0; i--) {
 		const block = blocks[i]!;
 		if (!cacheable(block)) continue;
 		const marked = blocks.slice();
-		marked[i] = { ...block, prompt_cache_breakpoint: { mode: "explicit" } };
+		marked[i] = { ...block, prompt_cache_breakpoint: breakpoint };
 		return marked;
 	}
 	return undefined;
@@ -692,6 +700,20 @@ export function withOpenAIPromptCacheBreakpoint<T extends object>(
 export function getOpenAIPromptCacheKey(options: OpenAICacheOptions | undefined): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
 	return normalizeOpenAIPromptCacheKey(options?.promptCacheKey ?? options?.sessionId);
+}
+
+/**
+ * The `prompt_cache_key` a Responses or Chat Completions request sends. GPT-5.6+
+ * official endpoints route prompt caches without a key and read one only as a
+ * cache-accounting partition. The keys callers pass are session identities, so
+ * those requests send none: sessions, subagents, forks and side requests then
+ * read the system prompt and tools head they share.
+ */
+export function getOpenAIRequestPromptCacheKey(
+	model: Model<"openai-responses" | "openai-completions">,
+	options: OpenAICacheOptions | undefined,
+): string | undefined {
+	return model.compat.supportsPromptCacheBreakpoints ? undefined : getOpenAIPromptCacheKey(options);
 }
 
 export function getOpenAIResponsesRoutingSessionId(
@@ -1013,6 +1035,8 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
+	/** Stencil Cloud's name for {@link StreamOptions.doses}. */
+	steering?: readonly NeuronDose[];
 	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
@@ -3436,6 +3460,9 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 			status: "completed",
 			output: readOutput,
 		} as ResponseInput[number]);
+		if (toolResult.providerMetadata?.type === "video_read" && toolResult.providerMetadata.note) {
+			hoistedUserMedia?.push({ type: "input_text", text: toolResult.providerMetadata.note });
+		}
 		return;
 	}
 	const { output, outputText } = encodeResponsesToolResultOutput(
@@ -4874,8 +4901,14 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// compatibility encoder force-closes still-open calls before forwarding an
 		// upstream `length` stop. Only an explicit arguments/input-done event sets
 		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
+		// retained strict-complete JSON. The encoder also sends a cut function
+		// call's streamed text as its arguments-done, so the marker proves such a
+		// call finished only when those arguments parsed; it sends no input-done
+		// for a custom call the stop may have cut.
+		if (pending[kStreamingArgumentsDone]) {
+			if (pending.customWireName === undefined && "__parseError" in pending.arguments) return false;
+			continue;
+		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}
