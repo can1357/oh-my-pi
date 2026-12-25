@@ -1283,6 +1283,65 @@ describe("undecided asides return to the prompt once", () => {
 		job.resolve("done");
 	});
 
+	it.each(["steered", "typed during it"])(
+		"but not when Esc cancels only a compaction and a message %s resumes the run",
+		async how => {
+			const hook = await heldHook("session_before_compact");
+			const reply = Promise.withResolvers<MockResponse>();
+			mainReply = reply.promise;
+			void h.session.prompt("Long task").catch(() => {});
+			await h.term.waitFor(() => h.session.isRunActive);
+			await ask("", ["first aside"]);
+			const held = how === "steered" ? await hold() : undefined;
+			h.mode.composer.setText("my draft");
+			reply.resolve({ content: ["Done."], usage: { input: 199_000, output: 10, totalTokens: 199_010 } });
+			await hook.entered;
+			if (held) {
+				await held.sent;
+				await h.term.waitFor(queuedNote);
+			} else {
+				await h.mode.composer.onSubmit?.("held note", ["held note"]);
+				h.mode.composer.setText("my draft");
+			}
+			// One compaction is enough: cancelled, it would start over.
+			cfgCompactionEnabled.set(h.session.settings, false);
+			const cancel = vi.spyOn(h.session, "abortCompaction");
+			h.term.press("escape");
+			await h.term.waitFor(() => cancel.mock.calls.length > 0);
+			hook.release();
+			await h.term.waitFor(() =>
+				h.session.messages.some(
+					({ role, ...rest }) => role === "user" && JSON.stringify(rest).includes("held note"),
+				),
+			);
+			await h.term.settle();
+			expect(h.session.isRunActive).toBe(true);
+			expect(h.mode.composer.text()).toBe("my draft");
+		},
+	);
+
+	it("but not when Esc cancels only the wait before a retry and a steered message resumes the run", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		mainReply = reply.promise;
+		void h.session.prompt("Long task").catch(() => {});
+		await h.term.waitFor(() => h.session.agent.state.isStreaming);
+		await ask("", ["first aside"]);
+		const { sent } = await hold();
+		await h.mode.composer.onSubmit?.("", []);
+		await sent;
+		await h.term.waitFor(queuedNote);
+		h.mode.composer.setText("my draft");
+		reply.resolve({ throw: new Error("503 service unavailable: overloaded_error") });
+		await h.term.waitFor(() => h.session.isRetrying);
+		const cancel = vi.spyOn(h.session, "abortRetry");
+		h.term.press("escape");
+		await h.term.waitFor(() => cancel.mock.calls.length > 0);
+		await h.term.waitFor(() => JSON.stringify(h.session.messages).includes("held note"));
+		await h.term.settle();
+		expect(h.session.isRunActive).toBe(true);
+		expect(h.mode.composer.text()).toBe("my draft");
+	});
+
 	it("when a fork from a message stops a run past its last message", async () => {
 		await h.session.sessionManager.ensureOnDisk();
 		const hook = await heldHook("session_stop");

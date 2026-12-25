@@ -91,6 +91,7 @@ function stubSession() {
 		isCompacting: false,
 		isBackgroundCompacting: false,
 		state: { isStreaming: false },
+		agent: { hasQueuedMessages: () => false },
 		isGeneratingHandoff: false,
 		isBashRunning: false,
 		isEvalRunning: false,

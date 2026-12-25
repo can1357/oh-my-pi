@@ -1246,13 +1246,16 @@ export class InputController {
 			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
 				// After the last message, the run may end here, and must not send its unjudged asides. A live loop, a
 				// turn in its setup, a run beside a background compaction and one that something can still resume go on
-				// without it, and keep theirs.
+				// without it, and keep theirs. Input typed during the compaction resumes it too, unless it waits behind a
+				// queued `/compact`, which only runs once the run has ended.
 				const { session } = this.ctx;
 				if (
 					session.isCompacting &&
 					!session.state.isStreaming &&
 					!session.turnUnstarted &&
-					session.wakeSources === undefined
+					session.wakeSources === undefined &&
+					!session.agent.hasQueuedMessages() &&
+					(this.ctx.compactionQueuedMessages.length === 0 || this.ctx.yieldCompaction)
 				)
 					this.ctx.returnAsides();
 				safeAbort("compaction", () => viewSession.abortCompaction());
@@ -1263,8 +1266,8 @@ export class InputController {
 				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
 				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
 				else {
-					// Background work can keep the run open past the cancelled wait.
-					this.ctx.returnAsides();
+					// Background work can keep the run open past the cancelled wait; queued input goes on with it.
+					if (!this.ctx.session.agent.hasQueuedMessages()) this.ctx.returnAsides();
 					cancelRetry();
 				}
 				aborted = true;
