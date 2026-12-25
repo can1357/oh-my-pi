@@ -1000,6 +1000,83 @@ describe("spotlight shaping", () => {
 		}
 	});
 
+	it("keeps shortened bash lines under the label printed above their section", async () => {
+		const lines = ["cache", "queue", "worker"].flatMap(name => [
+			`--- config/${name}.yaml`,
+			"== limits",
+			...Array.from({ length: 90 }, (_, i) => `${name}: ${"x".repeat(i + 1)}`),
+		]);
+		const hot = lines[140];
+		const out = await shape(bash("./print-config", lines.join("\n")), {
+			rank: item => (item === hot ? 1 : item.startsWith("---") ? 0 : 0.1),
+		});
+		expect(out.text.length).toBeLessThan(3_200);
+		expect(out.text).toContain(hot);
+		let section = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("--- ")) section = line;
+			const row = /^(\w+): /.exec(line);
+			if (row) expect(section).toBe(`--- config/${row[1]}.yaml`);
+		}
+	});
+
+	it("keeps labels above the passages of several printed source files", async () => {
+		await using temp = await TempDir.create("spotlight-labels");
+		const names = ["cache", "queue", "worker"];
+		const parts: string[] = [];
+		for (const name of names) {
+			const steps = Array.from({ length: 60 }, (_, f) => {
+				const body = Array.from({ length: 12 }, (_, i) => `\tconst ${name}_${f}_${i} = input * ${i};`);
+				return [`export function ${name}_${f}(input: number): number {`, ...body, "\treturn input;", "}"].join(
+					"\n",
+				);
+			});
+			await Bun.write(temp.join(`${name}.ts`), steps.join("\n"));
+			parts.push(`== ${name}`, ...steps);
+		}
+		const command = names.map(name => `echo "== ${name}"; cat ${name}.ts`).join("; ");
+		const out = await shape(
+			{ ...bash(command, parts.join("\n")), cwd: temp.path() },
+			{ rank: item => (/_[159]_7 /.test(item) ? 1 : item.startsWith("==") ? 0 : 0.2) },
+		);
+		expect(out.steps).toEqual(["outline", "window"]);
+		let section = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("== ")) section = line;
+			const row = /\b(cache|queue|worker)_\d/.exec(line);
+			if (row) expect(section).toBe(`== ${row[1]}`);
+		}
+		expect(out.text).toContain("queue_5_7");
+	});
+
+	it("shows an already-seen section label again over a new line in that section", async () => {
+		const state = newShapeState();
+		const print = (last: string) =>
+			["cache", "queue"].flatMap(name => [`== ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
+		await shape(bash("./status", print("")), { state });
+		const out = await shape(bash("./status", print("\nqueue is now draining")), { state });
+		expect(out.text).toContain("↺");
+		expect(out.text.split("== queue\n")[1]).toContain("queue is now draining");
+	});
+
+	it.each([
+		{ next: "a log", under: [""], title: [] },
+		{ next: "another document", under: [], title: ["# Log"] },
+	])("does not head $next with the last section of the document printed before it", async ({ under, title }) => {
+		const guide = ["Setup", "Usage", "Limits"].flatMap(name => [
+			`## ${name} ${"of the service ".repeat(8)}`,
+			...under,
+			...Array.from({ length: 60 }, (_, i) => "x".repeat(i + 100)),
+		]);
+		const log = Array.from({ length: 80 }, (_, i) => `log ${"x".repeat(i + 1)}`);
+		const hot = log[30];
+		const out = await shape(bash("cat guide.md log.md", [...guide, ...title, ...log].join("\n")), {
+			rank: item => (item === hot ? 1 : item.startsWith("log") ? 0.1 : 0),
+		});
+		expect(out.text).toContain(hot);
+		expect(out.text).not.toContain("## Limits");
+	});
+
 	it("keeps ordinary index rows after a mode change out of the Git header", async () => {
 		const lines = [
 			"diff --git a/run b/run",

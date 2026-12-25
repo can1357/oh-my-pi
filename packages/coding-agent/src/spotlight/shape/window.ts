@@ -69,6 +69,8 @@ export interface WindowKnobs {
 	table: readonly number[];
 	/** The Git file header each line needs, including both paths of a change. */
 	diff?: readonly (DiffHeader | undefined)[];
+	/** Per line, the section label it sits under ({@link labelsOf}). */
+	labels?: readonly number[];
 	/** Lines that may be chosen on their score (default: every open line); the frame and neighbours still show. */
 	pick?: readonly boolean[];
 	/** Peaks ranked in the original file, paired with their enclosing signature rows in this view. */
@@ -262,12 +264,55 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 	return headers;
 }
 
+/** A line opened by a run of `=`, `-` or `#`: `== a.ts`, `--- tests ---`, `==> a.log <==`; not an option (`--json`). */
+const LABEL = /^(={2,}>?|-{3,}|--(?= )|#{2,}) ?[^\s=#>-]/;
+
 /**
- * The lines showing `lo..hi` takes, ascending: file or table headers above the range, then the range, completing
- * any file header it ends in. Unlike column names, a file name can itself be what the call asks for.
+ * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines under none.
+ * Scripts print a label between their parts, and `head` and `tail` over each file. One run opens all of an output's
+ * labels: the first used at least twice, mostly with text right under it (a Markdown heading has a blank line there).
+ * A run of `#` opens them only when no other does, and its sections end at a `# Title`: printed documents use both. A
+ * label an earlier result showed is far from the new lines it names here, so it no longer counts as seen.
  */
-function passage({ table, diff }: WindowKnobs, lo: number, hi: number): number[] {
+export function labelsOf(
+	lines: readonly string[],
+	diff: readonly (DiffHeader | undefined)[] | undefined,
+	witnessed: boolean[],
+): number[] | undefined {
+	const runs = lines.map((line, i) => (diff?.[i] ? undefined : LABEL.exec(line)?.[1]));
+	const uses = new Map<string, { text: number; blank: number }>();
+	for (const [i, run] of runs.entries()) {
+		if (run === undefined) continue;
+		let use = uses.get(run);
+		if (!use) uses.set(run, (use = { text: 0, blank: 0 }));
+		if (lines[i + 1]?.trim()) use.text++;
+		else use.blank++;
+	}
+	let opener: string | undefined;
+	for (const [run, { text, blank }] of uses) {
+		if (text < 2 || text <= blank) continue;
+		if (opener === undefined || (opener[0] === "#" && run[0] !== "#")) opener = run;
+	}
+	if (opener === undefined) return undefined;
+	let label = -1;
+	return lines.map((line, i) => {
+		if (runs[i] === opener) label = i;
+		else if (opener[0] === "#" && line.startsWith("# ")) label = -1;
+		if (label < 0 || !line.trim()) return -1;
+		if (!witnessed[i]) witnessed[label] = false;
+		return label;
+	});
+}
+
+/**
+ * The lines showing `lo..hi` takes, ascending: section label, file or table headers above the range, then the range,
+ * completing any file header it ends in. Unlike column names, a file name can itself be what the call asks for.
+ */
+function passage({ table, diff, labels }: WindowKnobs, lo: number, hi: number): number[] {
 	const unit: number[] = [];
+	let label = -1;
+	for (let j = lo; labels && label < 0 && j <= hi; j++) label = labels[j];
+	if (label >= 0 && label < lo) unit.push(label);
 	const first = diff?.[lo];
 	if (first) for (let j = first.start; j < lo && j <= first.end; j++) unit.push(j);
 	const last = diff?.[hi];
@@ -277,6 +322,8 @@ function passage({ table, diff }: WindowKnobs, lo: number, hi: number): number[]
 		if (names < 0 || j <= names + 1) continue;
 		let top = names;
 		while (top > 0 && table[top - 1] === names) top--;
+		// The label can be the table's title.
+		if (label === top) top++;
 		for (let s = top; s < lo && s <= names + 1; s++) unit.push(s);
 		break;
 	}
@@ -353,7 +400,7 @@ export function frameLines(
 		}
 		chosen = exchangePassages(compact, lines, width, k, scores, peaks, named);
 	}
-	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks);
+	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks, k.labels);
 	if (chosen !== compact) {
 		for (let i = 0; i < n; i++) if (skip[i] && chosen.why[i] === "b") chosen.why[i] = "r";
 	}
@@ -371,6 +418,7 @@ function sourcePassages(
 	priority: readonly number[],
 	peaks: readonly SourcePeak[],
 	viewPeaks?: readonly number[],
+	labels?: readonly number[],
 ): Window {
 	const prior = compact.why;
 	const n = prior.length;
@@ -408,6 +456,12 @@ function sourcePassages(
 				for (let j = p.head; j <= p.headEnd; j++) {
 					if (!reasonShows(why[j]) && !pending.has(j)) pending.set(j, "s");
 				}
+		}
+		if (labels) {
+			for (const i of pending.keys()) {
+				const label = labels[i];
+				if (label >= 0 && why[label] === "b" && !pending.has(label)) pending.set(label, "s");
+			}
 		}
 		let cost = 0;
 		for (const i of pending.keys()) {
