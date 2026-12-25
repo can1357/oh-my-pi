@@ -322,10 +322,15 @@ describe("task sibling prompt-cache routing", () => {
 				);
 			}
 			if (provider === "openai" || provider === "openai-codex") {
-				// Forks and reopened copies of an ineligible child keep its original wire identity.
+				// A fork of an ineligible child keeps its original wire identity. A copy reopened as a top-level
+				// session renders another head (tools, prompt), and that fold drops the inherited key before its
+				// first request goes out.
 				const originalKey = requests[0]!.sessionId;
 				const { after, headers } = await h.forkAndReopen(h.childFor(originalKey));
-				expect(after.map(request => request?.wireKey)).toEqual([originalKey, originalKey, originalKey]);
+				expect(after[0]?.wireKey).toBe(originalKey);
+				expect(after.slice(1).map(request => request?.wireKey)).toEqual(
+					after.slice(1).map(request => request?.sessionId),
+				);
 				expect(after.map(request => request?.sessionId)).not.toContain(originalKey);
 				expect(headers.slice(1)).toEqual([undefined, undefined]);
 			}

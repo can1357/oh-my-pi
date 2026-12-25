@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { asRecord, emitTextHolding, normalizeKimiFunctionName, partialSuffixOverlapAny } from "./coercion";
@@ -305,9 +306,14 @@ function kimiTurn(role: "assistant" | "system" | "user", name: string, body: str
 	return `<|im_${role}|>${name}<|im_middle|>${body}<|im_end|>`;
 }
 
+/** Kimi's template feeds tool results back as system turns. */
+const RESULT_OPEN = "<|im_system|>";
+
 const definition: DialectDefinition = {
 	dialect: "kimi",
 	prompt: dialectPrompt,
+	resultOpeners: [RESULT_OPEN],
+	markup: literalOpeners([...TOKENS_THINK, THINK_CLOSE, RESULT_OPEN]),
 	createScanner: options => new KimiInbandScanner(options),
 	renderToolCall,
 	renderAssistantToolCalls,

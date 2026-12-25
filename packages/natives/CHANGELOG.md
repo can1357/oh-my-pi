@@ -2,6 +2,118 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Fixed slow Bash command launches and UI freezes in Linux sessions with high memory usage ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
+- Fixed the built-in `perl` corrupting existing non-ASCII text when inserting an environment variable’s value into a file ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed the built-in `awk` rejecting slashes inside regular expression bracket expressions, such as `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed Computer Use screenshot capture on affected Wayland compositors, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+
+## [19.8.12] - 2026-12-23
+
+### Added
+
+- `msysTmpAlias(path)` in `@oh-my-pi/pi-natives/path` returns the temp-dir path a POSIX `/tmp/x` names on Windows, matching the embedded shell ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
+
+### Fixed
+
+- Fixed saving settings and sessions failing with `Operation not permitted` in Linux sandboxes that deny creating Unix sockets ([#23983](https://github.com/can1357/oh-my-pi/issues/23983)).
+- `Shell.jobStreams()` now includes output from nested commands that a background group waits for ([#23560](https://github.com/can1357/oh-my-pi/issues/23560), [#23679](https://github.com/can1357/oh-my-pi/pull/23679) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
+- Fixed the macOS prompt editor flagging spellings from the selected regional English dictionary, such as `optimised` with Australian English ([#23535](https://github.com/can1357/oh-my-pi/pull/23535) by [@JoshRodd](https://github.com/JoshRodd)).
+
+## [19.8.10] - 2026-12-22
+
+### Fixed
+
+- Fixed a background job that outlives the command that started it sometimes finishing with its last output missing.
+- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+
+## [19.8.9] - 2026-12-22
+
+### Added
+
+- Added `LiveSocketAudio` for live voice calls. It captures microphone audio with echo cancellation, noise suppression, and automatic gain control, and plays incoming audio. The host app sends and receives Opus packets over its own socket.
+
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- On macOS, Windows, and X11, the agent cursor is now a pixel arrow that fills on press, stays outlined until release, and leaves a short trail while dragging ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#23040](https://github.com/can1357/oh-my-pi/pull/23040) by [@itskaism](https://github.com/itskaism)).
+- Built-in `sed` uses less memory for substitutions on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
+- `diffLines` and `structuredPatchHunks` use less memory when files begin with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- On macOS, live voice calls no longer hang while waiting for microphone permission. You can cancel while the prompt is open, and recording won’t start after the call ends ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
+- On macOS, the agent cursor no longer appears over foreground windows when the agent is working in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The macOS shell now matches Bash by using only the lowest eight bits of external command exit codes. For example, an exit code of 256 is treated as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Linux, `PowerAssertion` modes `idle` and `system` now prevent sleep during agent turns without blocking the screensaver, screen lock, or monitor power-off. Use `display` to prevent those screen behaviors ([#21908](https://github.com/can1357/oh-my-pi/issues/21908)).
+
+## [19.8.5] - 2026-12-20
+
+### Fixed
+
+- Fixed `renderHtml` and `Reader` crashing or dropping text when emphasis tags are nested around a symbol, such as `Core<i><b>™</b></i> i9` ([#23479](https://github.com/can1357/oh-my-pi/issues/23479)).
+
+## [19.8.3] - 2026-12-19
+
+### Fixed
+
+- Fixed repeated macOS alerts about the native module failing to open when the Chrome extension was the first to launch `omp` after an update ([#22863](https://github.com/can1357/oh-my-pi/issues/22863), [#23228](https://github.com/can1357/oh-my-pi/pull/23228) by [@koeria](https://github.com/koeria)).
+- Fixed a Linux issue where running many `omp` processes slowed file locking system-wide and could delay startup by minutes ([#23233](https://github.com/can1357/oh-my-pi/pull/23233) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed restore, checkout, and patch application writing or deleting through a symlink in the worktree: a symlink at the path or a parent directory is now replaced instead of followed, removals no longer follow a symlinked parent, and restore no longer runs symlink targets through smudge filters ([#19315](https://github.com/can1357/oh-my-pi/pull/19315) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.1] - 2026-12-18
+
+### Added
+
+- `TextPredictor.close()` stops the engine thread and frees the engine (model weights included) without waiting for garbage collection.
+
+## [19.7.1] - 2026-12-17
+
+### Fixed
+
+- The agent cursor now stops when a drag is released, refused, or canceled on macOS, Windows, and X11 ([#22964](https://github.com/can1357/oh-my-pi/pull/22964) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Windows and X11, moving the agent cursor over a window no longer hides existing annotations or prevents new ones from appearing. On X11, it also no longer causes `presentCanvas` to fail with `WindowUnavailable` ([#22965](https://github.com/can1357/oh-my-pi/pull/22965) by [@will-bogusz](https://github.com/will-bogusz), [#23063](https://github.com/can1357/oh-my-pi/pull/23063) by [@will-bogusz](https://github.com/will-bogusz)).
+- The `diff` builtin now accepts options between its two file operands ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm)).
+- On Windows, `computer` can now click a WPF button in a background window without bringing the window forward or switching to takeover mode, as long as the click point is unobstructed. This matches `press()` behavior ([#21900](https://github.com/can1357/oh-my-pi/pull/21900) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.7.0] - 2026-12-15
+
+### Breaking Changes
+
+- `LiveWebRtcPeer` now captures its own microphone input; remove calls to `pushAudio()`. Use `inputDeviceId` to select the microphone. Echo cancellation, noise suppression, and automatic gain control are enabled by default and configurable with `echoCancellation`, `noiseSuppression`, and `autoGain`. The `onLevels` callback now receives `{ input, output }` instead of a single output level.
+- Replace `DesktopSession.axQuery` with `axFind`. It returns `{ nodes, complete, visited, truncated, unread }` so callers can tell a complete search with no matches from an incomplete search.
+- Use `AudioCapture.open(sampleRate, onAudio)` instead of the constructor. Microphone opens run asynchronously, one at a time. Call `wait()` to get the capture or `cancel()` to stop waiting and release the microphone if it opens later ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko)).
+
+### Added
+
+- List microphones and speakers with `listAudioDevices()`. Select a microphone with `AudioCapture.open(rate, onAudio, { deviceId })` or a speaker with the `LiveWebRtcPeer` option `outputDeviceId`.
+- Inspect per-call audio quality with `LiveWebRtcPeer.stats()`, including packet loss, concealed frames, Opus mode and bandwidth, bitrate, jitter, packet arrival gaps, playback buffer depth, and underruns. Set `PI_LIVE_AUDIO_DUMP=<dir>` to save decoded and played audio and raw and processed microphone audio as WAV files.
+- `DesktopSession` can bind captures to a verified window owner, sample raw frames, track accessibility tree changes, and manage bounded gestures. Use `canvasBasis` to anchor annotations to a window without reading its pixels.
+- Present annotations in a click-through canvas for `durationMs` (60 seconds by default, up to 10 minutes), even after the presenting run ends. The canvas can also be dismissed, interrupted, or stopped with `cancel()`. Edits animate live, and `addMany` adds marks atomically and reveals them in order. Canvases support up to 16,384 marks, 262,144 path points, and 8 MiB per command, with named limit errors and fill-only rectangles and circles via `strokeWidth: 0`.
+- Desktop pointer actions show a separate animated agent cursor on macOS, Windows, and composited X11. It does not move the user's pointer or appear in captures. Disable it with `DesktopSessionOptions.agentCursor` or check availability with `DesktopFeatureCapabilities.agentCursor`.
+- On macOS, accessibility trees and `axSnapshotDelta` include destination URLs for links, web areas, and file rows, excluding inline `data:` URLs. Page navigation now appears as a changed web area.
+- Local viewer snapshots, target-local paste, and separately authorized system-output recording now report their platform and target restrictions without expanding access. On macOS and Windows, system-output recordings preserve silent intervals and return a silent WAV when nothing plays.
+
+### Fixed
+
+- Renaming a window no longer invalidates its canvas basis, scoped observations, or owner verification. Calling `canvasBasis` again preserves existing canvases. Canvas errors now distinguish invalid marks from stale geometry and explain when to list scenes with `canvases` or rebind after a move or resize.
+- On macOS, accessibility clicks target a visible part of a control or refuse the click if none is reachable. Background clicks can scroll eligible clipped controls into view and verify the target before clicking. Accessibility reads handle briefly busy apps, stop on unresponsive apps, prioritize visible rows in large tables, and wait for Chromium and Electron renderers without exceeding the call's remaining time.
+- Window reads after input now briefly wait for the UI to settle before taking captures, observations, or accessibility results—up to 1.5 seconds on macOS and 0.6 seconds elsewhere.
+- Named punctuation keys (`minus`, `equal`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`, `backquote`, `bracketleft`, and `bracketright`) now use the main keyboard. Unknown key names suggest close matches.
+- When a desktop addon is older than its host, the error now lists missing methods, the addon path and release, and how to rebuild it.
+- On X11 and Wayland, `scroll` now interprets `dx` and `dy` as pixels, matching Windows at one wheel notch per 100 pixels. Scrolls over 27,300 pixels per axis are rejected.
+- On Windows, takeover input now stops with `UserIntervened` at the user's first keystroke, click, or pointer movement and releases any held keys or buttons.
+- Stale native addon caches are now cleaned up reliably on macOS hosts running many processes.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
@@ -2269,217 +2381,4 @@
 
 - Changed `MacOSPowerAssertion.stop()` documentation to indicate it releases all held assertions and is safe to call repeatedly as a no-op
 
-## [14.9.2] - 2026-05-10
-
-### Added
-
-- Added `listWorkspace`, a native single-pass workspace walker that returns bounded tree entries and AGENTS.md directory-context candidates together.
-
-## [14.7.1] - 2026-05-06
-
-### Added
-
-- Added `size` property to `GlobMatch` for regular files to expose their byte size
-
-### Changed
-
-- Sped up native `grep` files-with-matches searches by stopping after the first match per file, reading small files without mmap overhead, and relying on grep-searcher binary detection instead of a separate full-file NUL scan.
-
-### Fixed
-
-- Fixed native `grep` `filesWithMatches` mode so `totalMatches` reports the number of matching files rather than line-match totals
-- Fixed native `grep` count-mode limits applying to files instead of matches, and restored timeout/abort cancellation checks for small native filesystem scans.
-
-## [14.7.0] - 2026-05-04
-
-### Added
-
-- Added `summarizeCode` function to expose native code summarization with `kind`, `startLine`, `endLine`, and optional `text` segments plus parse/elision metadata
-- Added `minBodyLines` and `minCommentLines` options to `summarizeCode` to control when function/body and multiline comment elision is applied
-- Added `SummaryOptions` and `SummaryResult` TypeScript definitions for typed `summarizeCode` input and output
-
-## [14.6.1] - 2026-05-02
-
-### Changed
-
-- Changed the native package loader from CommonJS analyzer-visible assignments to a template-rendered ESM entry point with explicit named exports
-
-## [14.5.13] - 2026-05-01
-
-### Changed
-
-- Stopped overriding `CARGO_TARGET_DIR` with an internal `target/napi-build/...` directory during native builds, so Cargo now uses the default or caller-provided target directory
-- Simplified native build profile suffix formatting without changing `local` and `ci` values
-- Changed the native build output behavior to avoid setting an isolated Cargo target directory automatically
-
-### Removed
-
-- Removed the host Zig CPU contract wrapper (`zig-safe-wrapper.ts`) and its `ZIG`/`PI_NATIVE_REAL_ZIG`/`PI_NATIVE_ZIG_TARGET`/`PI_NATIVE_ZIG_CPU` env handling, since the `zlob` Rust dependency that required Zig is gone
-- Removed the `ci-release-verify-natives` script and its AVX-512 marker scan from the release pipeline
-
-## [14.5.12] - 2026-04-30
-
-### Breaking Changes
-
-- Changed `waitForExit` to accept a single options object instead of a numeric timeout argument
-
-### Added
-
-- Added a `signal` option to `terminate` for cancelling termination while waiting for process shutdown
-- Added abort `signal` support to `waitForExit` via `ProcessWaitOptions`
-- Added a `ProcessWaitOptions` type and updated `waitForExit` to accept an options object
-
-## [14.5.9] - 2026-04-30
-
-### Fixed
-
-- Fixed shell minimizer output so successful commands whose noise is fully stripped still return `OK` instead of an artifact-only result
-
-## [14.5.6] - 2026-04-29
-
-### Added
-
-- Added shell minimizer support for CMake, CTest, Ninja, GoogleTest binaries, and Bun/Bunx wrappers that run those tools
-
-## [14.5.2] - 2026-04-26
-
-### Changed
-
-- Changed local native build profile from `dev` to `local` for non-CI builds, updating the profile used by the build and local build output label
-
-## [14.4.2] - 2026-04-26
-
-### Removed
-
-- Removed the `chunk` napi module (`ChunkState`, chunk schema, chunk rendering, chunk edit) and dropped `generate_chunk_schema()` from the build script
-
-## [14.3.0] - 2026-04-25
-
-### Added
-
-- Added `text` to `MinimizerResult` so consumers can replace rewritten output with the minimized replacement text
-- Added `settingsHash` to `MinimizerOptions` to verify the minimizer `settingsPath` contents against a xxHash64 digest before applying them
-- Added `minimized` output telemetry via `MinimizerResult` on `ShellExecuteResult` and `ShellRunResult`, exposing the applied minimizer filter and original/minimized byte counts when output is rewritten
-- Added a new `minimizer` option to `ShellExecuteOptions` and `ShellOptions` to configure per-command output minimization
-- Added the `MinimizerOptions` API with controls for enabling minimization, overriding settings via `settingsPath`, allow/deny lists (`only`, `except`), and `maxCaptureBytes` capture limits
-
-### Changed
-
-- Changed the shell output minimizer to more aggressively compact successful test runs, git output, large listings, grep/find results, source reads, and dependency manifests
-- Changed compound and piped shell commands to bypass output minimization entirely, keeping minimization limited to eligible whole-command output after the command exits
-
-### Fixed
-
-- Fixed chunk edit batches so later operations can reuse an initially validated checksum after an earlier operation changes that same chunk
-
-### Removed
-
-- Removed `PI_DEV` loader diagnostic env var and associated console logging in the native addon loader
-
-### Security
-
-- Added trust-gated loading for minimizer settings by requiring a matching `settingsHash` before accepting a settings file
-
-## [14.2.0] - 2026-04-23
-
-### Added
-
-- Added Dart support to `astGrep` and `astEdit` through the native tree-sitter Dart grammar ([#748](https://github.com/can1357/oh-my-pi/pull/748) by [@0fflineuser](https://github.com/0fflineuser))
-
-## [14.1.1] - 2026-04-14
-
-### Added
-
-- Added support for honoring the `ZIG` environment variable when resolving the Zig executable for native builds
-
-### Removed
-
-- Removed the `SearchDb` API from the natives type declarations
-- Removed the optional `db` parameter from `fuzzyFind`, `glob`, and `grep`
-- Removed the `fuzzyFind`, `glob`, and `grep` cache database argument previously used for search state
-
-## [14.0.5] - 2026-04-11
-
-### Breaking Changes
-
-- Made `tabWidth` parameter required (no longer optional) for `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments`
-- Removed `getIndentation`, `getDefaultTabWidth`, and `setDefaultTabWidth` (moved to `@oh-my-pi/pi-utils`)
-- `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments` now require an explicit `tabWidth` argument
-
-## [14.0.4] - 2026-04-10
-
-### Added
-
-- Added `normalizeIndent` option to `EditParams` to control indentation normalization for response rendering and inserted content
-- Added `hasConflicts()` method to detect unresolved merge conflicts in parsed files
-- Added `conflictCount()` method to count unresolved merge conflicts in the chunk tree
-
-## [14.0.2] - 2026-04-09
-
-### Added
-
-- Added `Decl` variant to `ChunkRegion` enum for accessing semantic declarations without leading trivia
-- Added `check:types` script for explicit TypeScript type checking
-- Added `lint` script for running Biome linter
-- Added `fmt` script for code formatting with Biome
-- Added package exports field with typed entry point configuration
-- Added turbo.json configuration for build task caching and optimization
-
-### Changed
-
-- Renamed `build:native` script to `build` for simpler invocation
-- Updated `check` script to separately call `check:types` for type checking
-- Modified tsconfig.json to extend `tsconfig.workspace.json` instead of `tsconfig.base.json`
-
-## [14.0.0] - 2026-04-08
-
-### Breaking Changes
-
-- Changed `ChunkRegion.Inner` enum value to `ChunkRegion.Body` to align with region semantics
-- Changed `ChunkRegion` enum values from `Container`, `Prologue`, `Body`, `Epilogue` to `Head`, `Inner`, `Tail` with updated semantics for region targeting
-- Replaced `ChunkEditOp` enum values — `AppendChild`, `PrependChild`, `AppendSibling`, `PrependSibling`, and `ReplaceBody` are now `Before`, `After`, `Prepend`, and `Append` with updated semantics for region-scoped operations
-- Removed `ReplaceBody` operation — use `Replace` with `region: ChunkRegion.Body` to replace only chunk body content
-- Moved package entry point from `src/index.ts` to `native/index.js` — consumers must update imports to use the new native module path
-- Removed TypeScript source files from `src/` directory — all APIs now exported from auto-generated `native/index.js` with types in `native/index.d.ts`
-- Changed enum exports to runtime objects — `const enum` values are now available at runtime via generated enum exports in `native/index.js`
-
-### Added
-
-- Added `ChunkRegion` enum with `Container`, `Prologue`, `Body`, and `Epilogue` values for targeting specific regions within chunks
-- Added `region` parameter to `EditOperation` to specify which chunk region to target (defaults to `Container`)
-- Added `UnsupportedRegion` status to `ChunkReadStatus` enum to indicate when a chunk does not support the requested region
-- Added `normalizeIndent` parameter to `RenderParams` and `ReadRenderParams` to normalize displayed indentation to canonical tabs
-- Added `ReplaceBody` chunk edit operation to replace only the inner body of a chunk while preserving signature and closing delimiter
-- Added `ChunkFocusMode` enum with `Expanded`, `Collapsed`, and `Container` modes for controlling chunk participation in focus-scoped render passes
-- Added `FocusedPath` interface to pair paths with focus modes for the N-API boundary
-- Added `focusedPaths` parameter to `RenderParams` to restrict rendering to specified chunks with their focus modes
-- Generated native module bindings in `native/index.js` and `native/index.d.ts` from napi-rs build output
-- Added `gen-enums.ts` script to extract and export runtime enum values from TypeScript const enums
-- Added `embedded-addon.js` for managing embedded native addon variants and metadata
-- Added `MacOSPowerAssertion` for session-scoped macOS idle-sleep prevention without shelling out
-
-### Changed
-
-- Changed `ChunkInfo.name` field to optional `identifier` field — now provides bare chunk identifier without kind prefix instead of display name
-- Updated `region` parameter documentation in `EditOperation` to clarify full chunk targeting when omitted instead of container-scoped default
-- Updated `ChunkEditOp` documentation to reflect region-scoped semantics — operations now target specific regions rather than chunk structure positions
-- Changed `ChunkEditOp.Replace` documentation to clarify substring replacement via `find` parameter instead of line-based replacement
-- Changed `EditOperation` interface to use `find` parameter for scoped find/replace operations instead of `line` and `endLine` parameters
-- Changed `EditParams` documentation to remove mention of scheduling reordering for line-scoped groups
-- Simplified native build pipeline by removing `--dev` flag support; debug builds no longer available through npm scripts
-- Updated native module loader to check `XDG_DATA_HOME` environment variable for native addon location before falling back to `~/.omp/natives`
-- Removed native binding validation function that checked for required exports at load time
-- Refactored build pipeline to use napi-rs generated bindings instead of hand-written TypeScript wrappers
-- Updated `build-native.ts` to generate runtime enum exports after native compilation
-- Updated `embed-native.ts` to output JavaScript instead of TypeScript for embedded addon metadata
-
-### Removed
-
-- Removed `dev:native` npm script — use `build:native` for all build scenarios
-- Removed inline pi-utils helpers and dependency on `@oh-my-pi/pi-utils` from native module loader
-- Removed `logger.time()` wrapper calls from native module loading
-- Removed all TypeScript wrapper modules from `src/` directory (appearance, ast, chunk, clipboard, glob, grep, highlight, html, image, keys, projfs, ps, pty, shell, text, work)
-- Removed `src/bindings.ts` and `src/index.ts` entry points
-- Removed `src/search-db.ts` and `src/search-db-types.ts`
-
-Older entries are archived in [packages/natives/CHANGELOG.md@f60496f40d41](https://github.com/can1357/oh-my-pi/blob/f60496f40d4137c5029cdf82a767744b0d2adbbf/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@c8c16c38bce7](https://github.com/can1357/oh-my-pi/blob/c8c16c38bce7ac649c4227f382191ffecfee8274/packages/natives/CHANGELOG.md).

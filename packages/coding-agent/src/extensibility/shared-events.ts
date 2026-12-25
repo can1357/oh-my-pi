@@ -26,6 +26,7 @@ import type { EditToolDetails } from "../tools/details/edit";
 import type { GlobToolDetails } from "../tools/details/glob";
 import type { GrepToolDetails } from "../tools/details/grep";
 import type { ReadToolDetails } from "../tools/details/read";
+import type { WriteToolDetails } from "../tools/details/write";
 
 // ============================================================================
 // Session Events
@@ -408,7 +409,7 @@ export interface EditToolResultEvent extends ToolResultEventBase {
 /** Tool result event for write tool */
 export interface WriteToolResultEvent extends ToolResultEventBase {
 	toolName: "write";
-	details: undefined;
+	details: WriteToolDetails | undefined;
 }
 
 /** Tool result event for grep tool */
@@ -556,8 +557,8 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under a
-	 * one-token output cap the wire enforces). Absent when the request cannot be refreshed: refreshing would
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under the
+	 * API's minimum output cap). Absent when the request cannot be refreshed: refreshing would
 	 * change its cache key, or the endpoint refuses its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;

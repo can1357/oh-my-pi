@@ -2,7 +2,7 @@
 export type PatchInputDialect = "sloppy" | "historical_sloppy" | "apply_patch";
 
 // Only the first section selects a dialect. Later markers of other dialects can be literal source.
-const COLON_START = /^(?:[ \t]*\r?\n)*@@:(?:begin(?=\r?\n|$)|open(?= |\r?\n|$))/;
+const COLON_START = /^(?:[ \t]*\r?\n)*@@:open(?= |\r?\n|$)/;
 const STARRED_START =
 	/^(?:[ \t]*\r?\n)*(?:\*{3}[ \t]+Begin Patch[ \t]*\r?\n(?:[ \t]*\r?\n)*)?\*{3}[ \t]+(Edit|Add|Update|Delete)[ \t]+File:/i;
 // Like the apply_patch parser: an optional `<<EOF` wrapper (its closing `EOF` may still be streaming), then
@@ -38,8 +38,7 @@ export function sloppyOpenPath(line: string): string | undefined {
 export function* patchInputPaths(input: string, dialect = patchInputDialect(input)): Generator<string, undefined> {
 	if (dialect === "sloppy") {
 		// JS multiline anchors also recognize bare CR, U+2028 and U+2029. Only LF separates edit rows.
-		for (const match of input.matchAll(/(?:^|\n)(@@:open [^\n]*|@@:end\r?(?=\n|$))/g)) {
-			if (match[1].startsWith("@@:end")) break;
+		for (const match of input.matchAll(/(?:^|\n)(@@:open [^\n]*)/g)) {
 			const path = sloppyOpenPath(match[1]);
 			if (path !== undefined) yield path;
 		}

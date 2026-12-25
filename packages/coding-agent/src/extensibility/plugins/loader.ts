@@ -32,8 +32,8 @@ installLegacyPiSpecifierShim();
 
 const enabledPluginsCache = new Map<string, Promise<ScopedInstalledPlugin[]>>();
 
-function enabledPluginsCacheKey(cwd: string, home?: string): string {
-	return `${path.resolve(cwd)}\0${home === undefined ? "" : path.resolve(home)}`;
+function enabledPluginsCacheKey(cwd: string, home: string | undefined, skipInvalid: boolean): string {
+	return `${path.resolve(cwd)}\0${home === undefined ? "" : path.resolve(home)}\0${skipInvalid ? 1 : 0}`;
 }
 
 function clearEnabledPluginsCache(): void {
@@ -67,10 +67,13 @@ async function loadRuntimeConfig(home?: string): Promise<PluginRuntimeConfig> {
 /**
  * Load project-local plugin overrides (checks .omp and .pi directories).
  */
-async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides> {
+async function loadProjectOverrides(cwd: string, skipInvalid = false): Promise<ProjectPluginOverrides> {
 	for (const overridesPath of getConfigDirPaths("plugin-overrides.json", { user: false, cwd })) {
 		try {
-			return await Bun.file(overridesPath).json();
+			const overrides: ProjectPluginOverrides = await Bun.file(overridesPath).json();
+			// Read as collectPluginsAtRoot does, so a file of the wrong shape is ignored like a malformed one.
+			if (skipInvalid) overrides.disabled?.includes("");
+			return overrides;
 		} catch (err) {
 			if (isEnoent(err)) continue;
 			// Malformed or unreadable overrides would otherwise silently act
@@ -91,7 +94,7 @@ async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides
  * a denied path — not a broken configuration. Skip the root with a warning:
  * rethrowing aborts plugin tool-path collection, which fails agent and
  * subagent startup outright, and no plugin is worth that. A malformed manifest
- * still throws, because that one is the user's to fix.
+ * still throws unless `skipInvalid` is set, because that one is the user's to fix.
  *
  * On Windows, a process under the RedirectionGuard mitigation (inherited from
  * Tern, sshd, …) is refused traversal of user-created junctions and symlinks
@@ -108,12 +111,15 @@ function isUnreadableRoot(err: unknown): err is FsError {
  * Per-root enumeration of plugins from `<root>/node_modules`,
  * `<root>/package.json#dependencies`, and `<root>/omp-plugins.lock.json#plugins`.
  * Honors `projectOverrides.disabled` and `projectOverrides.features`. Returns an
- * empty array when the root has no `node_modules` yet.
+ * empty array when the root has no `node_modules` yet. With `skipInvalid`, a
+ * malformed plugin manifest skips that plugin, and a malformed `package.json` or
+ * lockfile of the root, which say what is installed and disabled, skips the root.
  */
 async function collectPluginsAtRoot(
 	root: string,
 	projectOverrides: ProjectPluginOverrides,
 	scope: ScopedInstalledPlugin["scope"],
+	skipInvalid: boolean,
 ): Promise<ScopedInstalledPlugin[]> {
 	const nodeModulesPath = path.join(root, "node_modules");
 	if (!fs.existsSync(nodeModulesPath)) return [];
@@ -128,8 +134,8 @@ async function collectPluginsAtRoot(
 	} catch (err) {
 		// Linked-only setups may have no `<root>/package.json` yet — that's
 		// fine, the lockfile still records the link.
-		if (isUnreadableRoot(err)) {
-			logger.warn("plugins: skipping unreadable plugin root", { root, path: pkgJsonPath });
+		if (isUnreadableRoot(err) || (skipInvalid && !isEnoent(err))) {
+			logger.warn("plugins: skipping unreadable plugin root", { root, path: pkgJsonPath, error: String(err) });
 			return [];
 		}
 		if (!isEnoent(err)) throw err;
@@ -140,8 +146,8 @@ async function collectPluginsAtRoot(
 	try {
 		runtimeConfig = normalizePluginRuntimeConfig(await Bun.file(lockPath).json());
 	} catch (err) {
-		if (isUnreadableRoot(err)) {
-			logger.warn("plugins: skipping unreadable plugin root", { root, path: lockPath });
+		if (isUnreadableRoot(err) || (skipInvalid && !isEnoent(err))) {
+			logger.warn("plugins: skipping unreadable plugin root", { root, path: lockPath, error: String(err) });
 			return [];
 		}
 		if (!isEnoent(err)) throw err;
@@ -183,8 +189,11 @@ async function collectPluginsAtRoot(
 		}
 		const pluginPkgPath = path.join(nodeModulesPath, name, "package.json");
 		let pluginPkg: { version: string; omp?: PluginManifest; pi?: PluginManifest };
+		let manifest: PluginManifest | undefined;
 		try {
 			pluginPkg = await Bun.file(pluginPkgPath).json();
+			manifest = pluginPkg.omp || pluginPkg.pi;
+			if (manifest) manifest.version = pluginPkg.version;
 		} catch (err) {
 			// Lockfile entry without a corresponding node_modules tree means the
 			// link was deleted out from under us; skip silently.
@@ -192,24 +201,22 @@ async function collectPluginsAtRoot(
 			// One unreadable plugin does not invalidate its siblings, so skip
 			// just this one — loudly, because unlike a deleted link it is a
 			// plugin the user still expects to load.
-			if (isUnreadableRoot(err)) {
+			if (skipInvalid || isUnreadableRoot(err)) {
 				logger.warn("plugins: skipping unreadable plugin", {
 					name,
 					root,
 					path: pluginPkgPath,
-					code: err.code,
+					error: String(err),
 				});
 				continue;
 			}
 			throw err;
 		}
 
-		const manifest: PluginManifest | undefined = pluginPkg.omp || pluginPkg.pi;
 		if (!manifest) {
 			// Not an omp plugin, skip
 			continue;
 		}
-		manifest.version = pluginPkg.version;
 
 		const runtimeState = runtimeConfig.plugins[name];
 
@@ -253,14 +260,20 @@ async function collectPluginsAtRoot(
  * The optional `home` parameter pins the user plugins root for callers that
  * need to enumerate plugins relative to a non-default home (tests with a
  * tempdir, discovery loaders threaded with `LoadContext.home`).
+ *
+ * A malformed manifest rejects, unless `skipInvalid` is set: then it is skipped
+ * with a warning ({@link collectPluginsAtRoot}).
  */
-export async function getEnabledPlugins(cwd: string, opts: { home?: string } = {}): Promise<ScopedInstalledPlugin[]> {
-	const { home } = opts;
-	const cacheKey = enabledPluginsCacheKey(cwd, home);
+export async function getEnabledPlugins(
+	cwd: string,
+	opts: { home?: string; skipInvalid?: boolean } = {},
+): Promise<ScopedInstalledPlugin[]> {
+	const { home, skipInvalid = false } = opts;
+	const cacheKey = enabledPluginsCacheKey(cwd, home, skipInvalid);
 	const cached = enabledPluginsCache.get(cacheKey);
 	if (cached) return cached;
 
-	const loadPromise = loadEnabledPlugins(cwd, home);
+	const loadPromise = loadEnabledPlugins(cwd, home, skipInvalid);
 	enabledPluginsCache.set(cacheKey, loadPromise);
 	try {
 		return await loadPromise;
@@ -272,18 +285,22 @@ export async function getEnabledPlugins(cwd: string, opts: { home?: string } = {
 	}
 }
 
-async function loadEnabledPlugins(cwd: string, home?: string): Promise<ScopedInstalledPlugin[]> {
-	const projectOverrides = await loadProjectOverrides(cwd);
+async function loadEnabledPlugins(
+	cwd: string,
+	home: string | undefined,
+	skipInvalid: boolean,
+): Promise<ScopedInstalledPlugin[]> {
+	const projectOverrides = await loadProjectOverrides(cwd, skipInvalid);
 
 	const userRoot = getPluginsDir(home);
-	const userPlugins = await collectPluginsAtRoot(userRoot, projectOverrides, "user");
+	const userPlugins = await collectPluginsAtRoot(userRoot, projectOverrides, "user", skipInvalid);
 
 	let projectPlugins: ScopedInstalledPlugin[] = [];
 	const projectRegistryPath = await resolveActiveProjectRegistryPath(cwd);
 	if (projectRegistryPath) {
 		const projectRoot = path.dirname(projectRegistryPath);
 		if (normalizePathForComparison(projectRoot) !== normalizePathForComparison(userRoot)) {
-			projectPlugins = await collectPluginsAtRoot(projectRoot, projectOverrides, "project");
+			projectPlugins = await collectPluginsAtRoot(projectRoot, projectOverrides, "project", skipInvalid);
 		}
 	}
 

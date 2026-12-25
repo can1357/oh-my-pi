@@ -6,9 +6,13 @@
  * jobs  3 done  1 failed` (or `5 jobs settled`, `2 running agents — no
  * jobs`) over one wrapping row of job tiles (running first, then failed,
  * cancelled, done; longest first) and a row per agent outside job control.
- * A wait cut short by a message says so; a wait with nothing to show says
- * why. A click on a command or eval job's tile shows its output under the
- * tiles in a run box (live while the job runs, its result once it settled;
+ * A single job other than a subagent instead lends its name to the disclosure and its output to
+ * the body, without a tile; a subagent keeps its tile, which opens its chat. A wait cut short by a
+ * message says so; a wait with nothing to show says
+ * why, unless it just ran out its time (`expired`): its card has no body and
+ * the head strikes its icon through. A click on a command or eval job's tile
+ * shows its output under the tiles in a run box (live while the job runs, its
+ * result once it settled;
  * the card's open console, `openJob`, lives on its tool call), and closes
  * it again; a task's tile or an agent row opens that agent's chat
  * (`fleet.open=<id>`).
@@ -32,9 +36,9 @@ import type { FleetView, JobRun } from "../fleet/types";
 import { countText, ErrorText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
-import { type JobTile, JobTiles, type TileClick } from "./jobs/widget";
+import { type JobTile, JobTiles, type TileClick, tileTitle } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
-import { NoteText, RunBox, RunFoot, RunOutput, type RunState } from "./run";
+import { NoteText, RunBox, RunFoot, RunOutput, RunSource, type RunState, runSourceLabel } from "./run";
 
 /** Tiles a wait card shows before it counts the rest. */
 const TILES_SHOWN = 9;
@@ -149,20 +153,48 @@ function tileClick(job: JobSnapshot, context: WaitContext): TileClick | undefine
 	};
 }
 
-/** A job's console: the executing shell step, output tail and status. Untraced jobs show no command header. */
-function JobConsole(props: { readonly job: JobSnapshot; readonly run: JobRun; readonly live: boolean }): JSXNode {
-	const { job, run, live } = props;
+/** A task's user-facing output rather than its model-facing result envelope. */
+export function unwrapTaskResult(text: string): string {
+	if (!text.startsWith("<task-result")) return text;
+	const body = /<(output|preview|error)(?:\s[^>]*)?>\n?([\s\S]*?)\n?<\/\1>/.exec(text)?.[2];
+	return body?.trim() || text;
+}
+
+/** The live console when the manager still holds the job, else the wait's saved snapshot. */
+function jobRun(job: JobSnapshot, fleet: FleetView | undefined): JobRun {
+	return (
+		fleet?.job(job.id) ?? {
+			status: job.status,
+			step: job.step,
+			output: job.resultText ?? job.errorText ?? "",
+			...(job.exitCode === undefined ? {} : { exitCode: job.exitCode }),
+			durationMs: job.durationMs,
+		}
+	);
+}
+
+/** A job's output (or the stream it writes, under its name), with command and status only when opened from a tile. */
+function JobConsole(props: {
+	readonly job: JobSnapshot;
+	readonly run: JobRun;
+	readonly live: boolean;
+	readonly outputOnly?: boolean;
+}): JSXNode {
+	const { job, run, live, outputOnly } = props;
 	const state = !live && run.status === "running" ? "cancelled" : RUN_STATE[run.status];
 	const output = run.output.trimEnd();
 	return (
 		<RunBox nodeKey={`console:${job.id}`} tone={state === "failed" ? "error" : undefined}>
-			{run.step && <code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />}
+			{!outputOnly && run.step && (
+				<code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />
+			)}
+			{run.source && <RunSource label={runSourceLabel(run.source)} role="omp.wait.source" />}
 			{output ? (
 				<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
 			) : (
 				<NoteText text={run.status === "running" ? "No output yet" : "(no output)"} />
 			)}
-			<RunFoot state={state} exitCode={run.exitCode} elapsedMs={run.durationMs} facts={[job.id]} />
+			{!outputOnly && <RunFoot state={state} exitCode={run.exitCode} elapsedMs={run.durationMs} facts={[job.id]} />}
 		</RunBox>
 	);
 }
@@ -216,27 +248,29 @@ function RunReport(props: { readonly report: AsyncNotifyReport }): JSXNode {
 
 /**
  * `view` as the card of wait run `run`: the waits counted in its head, the jobs' output leading its
- * body. Never folded, even while it waits: the output stays in view as the notices it replaced did.
+ * body. Reports stay visible as the notices they replaced did, except for the single-job disclosure,
+ * which keeps its output behind the fold. A run without reports leaves the view's shape as it was.
  */
 function withRun(view: ToolView, run: WaitRun | undefined): ToolView {
 	if (!run) return view;
 	const label: readonly TspSpan[] = typeof view.label === "string" ? [{ t: view.label }] : (view.label ?? []);
-	return {
+	const counted: ToolView = {
 		...view,
 		label: run.waits > 1 ? [...label, { s: "muted", t: ` · ${countText(run.waits, "wait")}` }] : label,
-		inline: false,
-		folded: false,
-		// Each output box clamps itself, as a job's console does.
-		preview: "children",
-		body: [...run.reports.map(report => <RunReport report={report} />), ...[view.body].flat()],
 		term: { ...view.term, run },
+	};
+	if (run.reports.length === 0) return counted;
+	return {
+		...counted,
+		...(view.preview === "none" ? {} : { inline: false, folded: false, preview: "children" }),
+		body: [...run.reports.map(report => <RunReport report={report} />), ...[view.body].flat()],
 	};
 }
 
 function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewState): ToolView {
 	const run = (state.renderContext as WaitContext | undefined)?.run;
 	// The job output that cut the wait short is the card's own: no "interrupted by message".
-	if (run && result.details?.interrupted && !result.isError) {
+	if (run && run.reports.length > 0 && result.details?.interrupted && !result.isError) {
 		return withRun({ label: waitHead(), tone: "info", term: { look: "wait", wait: { kind: "run" } } }, run);
 	}
 	return withRun(jobsView(result, state), run);
@@ -265,6 +299,10 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 		};
 	}
 	if (jobs.length === 0 && agents.length === 0) {
+		// Ran out with nothing to show: the struck icon says so, with no body to unfold.
+		if (details?.expired) {
+			return { label: waitHead(), expired: true, term: { look: "wait", spinning, wait: jobsTerm(result) } };
+		}
 		return {
 			label: waitHead(),
 			tone: "warning",
@@ -275,6 +313,21 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 	}
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
 	for (const job of jobs) counts[job.status]++;
+	const tone: TspTone = counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
+	const context = (state.renderContext ?? {}) as WaitContext;
+	const term = { look: "wait", spinning, wait: jobsTerm(result) };
+	const single = jobs.length === 1 && agents.length === 0 ? jobs[0] : undefined;
+	if (single && single.type !== "task") {
+		return {
+			label: tileTitle(jobTile(single, live)),
+			tone,
+			preview: "none",
+			...(live ? { folded: true } : {}),
+			inline: false,
+			body: <JobConsole job={single} run={jobRun(single, context.fleet)} live={live} outputOnly />,
+			term,
+		};
+	}
 	const head: TspSpan[] = [{ s: "toolTitle strong", t: waitTitle(jobs, agents) }];
 	if (counts.completed > 0) head.push({ s: "success", t: ` ${counts.completed} done` });
 	if (counts.failed > 0) head.push({ s: "error", t: ` ${counts.failed} failed` });
@@ -282,19 +335,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 	const sorted = sortJobs(jobs);
 	const shown = sorted.slice(0, TILES_SHOWN);
 	const rest = sorted.length - TILES_SHOWN;
-	const context = (state.renderContext ?? {}) as WaitContext;
 	const open = shown.find(job => job.id === context.openJob && job.type !== "task");
-	// The console reads the job live while the manager holds it, else as the wait saw it.
-	const run: JobRun | undefined =
-		open &&
-		(context.fleet?.job(open.id) ?? {
-			status: open.status,
-			step: open.step,
-			output: open.resultText ?? open.errorText ?? "",
-			...(open.exitCode === undefined ? {} : { exitCode: open.exitCode }),
-			durationMs: open.durationMs,
-		});
-	const tone: TspTone = counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
 	return {
 		label: head,
 		tone,
@@ -315,7 +356,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 					open={open?.id}
 				/>
 			) : undefined,
-			open && run ? <JobConsole job={open} run={run} live={live} /> : undefined,
+			open ? <JobConsole job={open} run={jobRun(open, context.fleet)} live={live} /> : undefined,
 			rest > 0 ? (
 				<text
 					role="omp.wait.more"
@@ -324,7 +365,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 			) : undefined,
 			...agents.map(agent => <AgentRow agent={agent} live={live} />),
 		],
-		term: { look: "wait", spinning, wait: jobsTerm(result) },
+		term,
 	};
 }
 

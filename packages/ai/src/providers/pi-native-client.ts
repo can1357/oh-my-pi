@@ -16,6 +16,7 @@
  * itself stays credential-free.
  */
 import * as os from "node:os";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
@@ -51,8 +52,10 @@ function isPiNativeProgressEvent(event: unknown): boolean {
  * other key, so sending server-tier values (callbacks, `providerOptions`, the
  * fallback-credit replay body) only inflates the request. `apiKey` is server
  * tier too: the client's is the gateway bearer, sent in `Authorization`.
+ * `maxTokens` stays home for a model that cannot take an output cap: a strict
+ * gateway answers 400 to it.
  */
-function buildWireOptions(options: SimpleStreamOptions | undefined): Record<string, unknown> {
+function buildWireOptions(model: Model<Api>, options: SimpleStreamOptions | undefined): Record<string, unknown> {
 	if (!options) return {};
 	const wire: Record<string, unknown> = {};
 	for (const k in options) {
@@ -60,6 +63,7 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 		const v: unknown = Reflect.get(options, k);
 		if (v !== undefined) wire[k] = v;
 	}
+	if (wire.maxTokens !== undefined && !supportsOutputTokenLimit(model)) delete wire.maxTokens;
 	return wire;
 }
 
@@ -105,6 +109,14 @@ function resolveStreamUrl(model: Model<Api>): string {
 		);
 	}
 	return `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`;
+}
+
+/**
+ * The delta tunnel of the gateway a pi-native model streams through (`GET /v1/tunnel`), which carries
+ * its `/v1/pi/stream` turns when the request asks for it; undefined without a `baseUrl`.
+ */
+export function piNativeTunnelUrl(model: Model<Api>): string | undefined {
+	return model.baseUrl ? `${model.baseUrl.replace(/\/+$/, "")}/v1/tunnel` : undefined;
 }
 
 function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
@@ -184,7 +196,7 @@ export function streamPiNative<TApi extends Api>(
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
 				context,
-				options: buildWireOptions(options),
+				options: buildWireOptions(model as Model<Api>, options),
 				stream: true,
 			});
 

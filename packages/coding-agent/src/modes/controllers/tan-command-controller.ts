@@ -183,7 +183,7 @@ export class TanCommandController {
 		const mountedToolNames = session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
-		const ownerTools = session.agent.normalizedTools();
+		const ownerWire = session.agent.wireTools;
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -210,6 +210,11 @@ export class TanCommandController {
 		// large-paste writes and `local://` reads use — notably the Windows
 		// short-root fallback keys `%TEMP%/omp-local/<id>` off this id.
 		const parentLocalSessionId = this.ctx.sessionManager.getSessionId();
+		// The clone writes its spills through the parent's manager, not one of its own:
+		// `localProtocolOptions` below resolves `local://<N>.log` against the parent's
+		// root, so a clone-local manager would mint ids from 0 in `<parent>/<cloneId>/local`
+		// and every spill would read back as the parent's unrelated file or not at all.
+		const parentArtifactManager = this.ctx.sessionManager.getArtifactManager();
 		const localProtocolOptions = {
 			getArtifactsDir: () => parentArtifactsDir,
 			getSessionId: () => parentLocalSessionId,
@@ -226,7 +231,6 @@ export class TanCommandController {
 		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();
 		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
-		this.ctx.showStatus("Naming background tan…", feedback.state);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -257,6 +261,9 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			// Share the parent's spill root and id space, as a subagent does, so the
+			// clone's own spills are the files `local://<N>.log` reads.
+			cloneManager.adoptArtifactManager(parentArtifactManager);
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
 
 			jobId = manager.register(
@@ -336,7 +343,7 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
-						clone.agent.inheritToolDescriptions(ownerTools);
+						if (ownerWire) clone.adoptWireTools(ownerWire);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,

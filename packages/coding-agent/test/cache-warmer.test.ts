@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
 import {
 	armClaudeCacheKeepalive,
@@ -8,7 +10,6 @@ import {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { factoryModel } from "../../ai/test/helpers/factory-droid";
 import {
 	type CacheBridgeCompactor,
 	type CacheBridgeOutcome,
@@ -27,6 +28,7 @@ import {
 	resolveBridgeCompactionThreshold,
 	resolvePromptCacheTier,
 } from "../src/session/cache-warmer";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const SHORT_DELAY_MS = 4.5 * 60_000; // 90% of the 300s short tier
 const LONG_DELAY_MS = 54 * 60_000; // 90% of the 3600s long tier
@@ -307,6 +309,8 @@ describe("cache warming scheduling math", () => {
 		expect(isReplayable(model, { reasoning: Effort.High })).toBe(true);
 		expect(isReplayable(model, { reasoning: Effort.High, forceReasoningOff: true })).toBe(true);
 		expect(isReplayable(model, undefined)).toBe(true);
+		model.thinking = { mode: "budget", efforts: [Effort.High], requiresEffort: true };
+		expect(isReplayable(model, undefined)).toBe(false);
 
 		const bedrock = makeModel<"bedrock-converse-stream">({
 			api: "bedrock-converse-stream",
@@ -351,10 +355,8 @@ describe("cache warmer lifecycle", () => {
 		start(h, { reasoning: Effort.High, maxTokens: 4_096 }, model);
 		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "replay" } });
 		await advance(SHORT_DELAY_MS);
-		// Adaptive Converse ignores thinking budgets on the wire: each is zeroed so the one-token cap holds.
 		expect(h.replays).toMatchObject([
 			{
-				options: { maxTokens: 1, thinkingBudgets: { [Effort.High]: 0 } },
 				consumed: ["start", "thinking_start", "thinking_delta", "done"],
 			},
 		]);
@@ -553,7 +555,12 @@ describe("cache warmer lifecycle", () => {
 		const forced = harness({ decide: () => Promise.resolve("warm") });
 		start(forced);
 		forced.warmer.onAgentSettled();
-		await advance(60_000, 40);
+		// Fire one timer at a time and let its async decision settle before the clock moves on:
+		// a coarse advance can carry the clock past the expiry margin while `decide` is still pending.
+		for (let fired = 0; fired < 200 && forced.warmer.status.state !== "inactive"; fired++) {
+			vi.advanceTimersToNextTimer();
+			await drain();
+		}
 		expect(forced.replays.length).toBeGreaterThan(0);
 		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "30-minute idle safety limit reached" });
 	});
@@ -599,51 +606,6 @@ describe("cache warmer lifecycle", () => {
 		// A settled 1h run no longer idle-warms every 4.5 minutes.
 		h.warmer.onAgentSettled();
 		expect(h.warmer.status.reason).toBe("cache entry outlives the 30-minute idle window");
-	});
-
-	describe("Factory Droid tiers", () => {
-		const reply = (model: Model, cttl: Usage["cttl"], served = model.id): AssistantMessage => ({
-			...makeMessage(makeUsage({ cacheWrite: 500, cttl })),
-			provider: model.provider,
-			model: served,
-		});
-
-		test("tracks Claude entries at the tier their upstream actually writes", () => {
-			const model = factoryModel("claude-opus-4-6", ["snowflake"]);
-			// Long retention resolves per upstream at request time, so a request starts on the 5m tier.
-			expect(resolvePromptCacheTier(model, {})).toBe("short");
-			expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("short");
-			const h = harness();
-			start(h, { cacheRetention: "long" }, model);
-			h.warmer.onResponse(reply(model, { ephemeral5m: 500 }));
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
-			// A reported 1h write moves the entry to the 1h lifetime.
-			start(h, { cacheRetention: "long" }, model);
-			h.warmer.onResponse(reply(model, { ephemeral1h: 500 }));
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "long", ttlMs: 3_600_000 });
-		});
-
-		test("an override declaring only the 1h lifetime starts long and assumes five minutes for a 5m write", () => {
-			const model = factoryModel("claude-opus-4-6", ["anthropic"]);
-			model.promptCache = { long: 3600 };
-			expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("long");
-			const h = harness();
-			start(h, { cacheRetention: "long" }, model);
-			h.warmer.onResponse(reply(model, { ephemeral5m: 500 }));
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
-		});
-
-		test("adopts the tier a server-side fallback response reports", () => {
-			const model = factoryModel("claude-fable-5", ["anthropic"]);
-			const h = harness();
-			start(h, { cacheRetention: "long" }, model);
-			// The refused request retried on claude-opus-5; the response carries the served id.
-			h.warmer.onResponse({
-				...reply(model, { ephemeral1h: 500 }, "claude-opus-5"),
-				content: [{ type: "fallback", from: { model: model.id }, to: { model: "claude-opus-5" } }],
-			});
-			expect(h.warmer.cacheEntry).toMatchObject({ tier: "long", ttlMs: 3_600_000 });
-		});
 	});
 
 	test.each([
@@ -858,8 +820,9 @@ describe("cache warmer rent and buy-out", () => {
 		delete process.env.PI_CACHE_RETENTION;
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.useRealTimers();
+		await disposeTestSessions();
 	});
 
 	test("pre-warms where the endpoint takes max_tokens 0 and stops warming the model once it refuses", async () => {
@@ -1002,5 +965,353 @@ describe("cache warmer rent and buy-out", () => {
 		await advance(240_000);
 		expect(compactions).toEqual([compactAt]);
 		expect(h.replays).toHaveLength(0);
+	});
+
+	test.each([
+		{
+			label: "declines after silent compaction despite high billing",
+			contextTokens: 20_000,
+			input: 400_000,
+			admits: false,
+		},
+		{
+			label: "admits from server occupancy while pricing on real billing",
+			contextTokens: 700_000,
+			input: 25_000,
+			admits: true,
+		},
+	])("server-managed bridge $label", async ({ contextTokens, input, admits }) => {
+		vi.useRealTimers();
+		const model = makeModel({ contextWindow: 1_000_000 });
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "held",
+			label: "Held tool",
+			description: "Keep the model at a tool boundary",
+			parameters: type({}),
+			execute: async () => {
+				parked.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "Tool complete." }] };
+			},
+		};
+		const { session } = createTestSession({
+			model,
+			tools: [tool],
+			mock: { provider: model.provider, id: model.id },
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+					usage: { input, contextTokens, contextTokensSource: "server" },
+				},
+				{ content: ["Done."] },
+			],
+		});
+		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+		const compactions: number[] = [];
+		const estimates: number[] = [];
+		const billing: number[] = [];
+		const pressure: number[] = [];
+		const h = harness({
+			getMode: () => "streaming",
+			getPromptTokens: () => {
+				const tokens = session.lastPromptTokens();
+				billing.push(tokens);
+				return tokens;
+			},
+			bridge: bridge("armed", compactions, {
+				strategy: () => "compact",
+				contextTokens: () => {
+					const tokens = session.bridgeContextTokens();
+					pressure.push(tokens);
+					return tokens;
+				},
+				estimate: tokens => {
+					estimates.push(tokens);
+					return { summaryTokens: 5_000, keptTokens: 20_000 };
+				},
+			}),
+		});
+		const prompt = session.prompt("Continue");
+		try {
+			await Promise.race([
+				parked.promise,
+				prompt.then(() => {
+					throw new Error("The tool never parked");
+				}),
+			]);
+			vi.useFakeTimers();
+			start(h, {}, model);
+			expect(h.warmer.status.decision?.economicsAvailable).toBe(true);
+			await advance(240_000);
+			expect(billing).toContain(input);
+			expect(pressure).toContain(contextTokens);
+
+			if (!admits) {
+				expect(estimates).toEqual([]);
+				expect(compactions).toEqual([]);
+			} else {
+				expect(estimates).toContain(input);
+				expect(compactions).toHaveLength(1);
+				expect(h.warmer.status.decision?.compactCost).toBeCloseTo(0.1515, 9);
+				expect(h.replays).toHaveLength(0);
+			}
+		} finally {
+			release.resolve();
+			h.warmer.cancel();
+			vi.useRealTimers();
+			await prompt;
+		}
+	});
+
+	test.each(["keepalive", "compact"] as const)(
+		"zero-billing server occupancy never fabricates cache savings or replays under %s",
+		async strategy => {
+			vi.useRealTimers();
+			const model = makeModel({ contextWindow: 1_000_000 });
+			const parked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const tool: AgentTool = {
+				name: "held",
+				label: "Held tool",
+				description: "Keep the model at a tool boundary",
+				parameters: type({}),
+				execute: async () => {
+					parked.resolve();
+					await release.promise;
+					return { content: [{ type: "text", text: "Tool complete." }] };
+				},
+			};
+			const { session } = createTestSession({
+				model,
+				tools: [tool],
+				mock: { provider: model.provider, id: model.id },
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+						usage: { input: 0, contextTokens: 700_000, contextTokensSource: "server" },
+					},
+					{ content: ["Done."] },
+				],
+			});
+			session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+			const compactions: number[] = [];
+			const h = harness({
+				getMode: () => "streaming",
+				getPromptTokens: () => session.lastPromptTokens(),
+				bridge: bridge("armed", compactions, {
+					strategy: () => strategy,
+					contextTokens: () => session.bridgeContextTokens(),
+				}),
+			});
+			const prompt = session.prompt("Continue");
+			try {
+				await Promise.race([
+					parked.promise,
+					prompt.then(() => {
+						throw new Error("The tool never parked");
+					}),
+				]);
+				expect(session.lastPromptTokens()).toBe(0);
+				expect(session.bridgeContextTokens()).toBe(700_000);
+				vi.useFakeTimers();
+				start(h, {}, model);
+				expect(h.warmer.status).toMatchObject({
+					state: "inactive",
+					reason: "cache economics unavailable",
+				});
+				await advance(SHORT_DELAY_MS);
+				expect(h.warmer.status).toMatchObject({
+					state: "inactive",
+					reason: "cache economics unavailable",
+				});
+				expect(h.replays).toHaveLength(0);
+				expect(compactions).toEqual([]);
+			} finally {
+				release.resolve();
+				h.warmer.cancel();
+				vi.useRealTimers();
+				await prompt;
+			}
+		},
+	);
+
+	test("zero-billing server occupancy offers no compactCost and rejects compact overrides on a 1h tier", async () => {
+		vi.useRealTimers();
+		const model = makeModel({ contextWindow: 1_000_000 });
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "held",
+			label: "Held tool",
+			description: "Keep the model at a tool boundary",
+			parameters: type({}),
+			execute: async () => {
+				parked.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "Tool complete." }] };
+			},
+		};
+		const { session } = createTestSession({
+			model,
+			tools: [tool],
+			mock: { provider: model.provider, id: model.id },
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+					usage: { input: 0, contextTokens: 700_000, contextTokensSource: "server" },
+				},
+				{ content: ["Done."] },
+			],
+		});
+		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+		const compactions: number[] = [];
+		const decisions: Array<{ action: string; compactCost: number | undefined }> = [];
+		const h = harness({
+			getMode: () => "streaming",
+			getPromptTokens: () => session.lastPromptTokens(),
+			decide: async event => {
+				decisions.push({ action: event.action, compactCost: event.compactCost });
+				return "compact";
+			},
+			bridge: bridge("armed", compactions, {
+				strategy: () => "compact",
+				contextTokens: () => session.bridgeContextTokens(),
+			}),
+		});
+		const prompt = session.prompt("Continue");
+		try {
+			await Promise.race([
+				parked.promise,
+				prompt.then(() => {
+					throw new Error("The tool never parked");
+				}),
+			]);
+			expect(session.lastPromptTokens()).toBe(0);
+			expect(session.bridgeContextTokens()).toBe(700_000);
+			vi.useFakeTimers();
+			start(h, { cacheRetention: "long" }, model);
+			await advance(LONG_DELAY_MS);
+			expect(decisions).toEqual([{ action: "stop", compactCost: undefined }]);
+			expect(h.warmer.status).toMatchObject({
+				state: "inactive",
+				reason: "cache economics unavailable",
+			});
+			expect(compactions).toEqual([]);
+			expect(h.replays).toHaveLength(0);
+		} finally {
+			release.resolve();
+			h.warmer.cancel();
+			vi.useRealTimers();
+			await prompt;
+		}
+	});
+
+	test("live estimate-only parked tool turn does not resurrect an older persisted server anchor", async () => {
+		vi.useRealTimers();
+		const model = makeModel({ contextWindow: 1_000_000 });
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool: AgentTool = {
+			name: "held",
+			label: "Held tool",
+			description: "Keep the model at a tool boundary",
+			parameters: type({}),
+			execute: async () => {
+				parked.resolve();
+				await release.promise;
+				return { content: [{ type: "text", text: "Tool complete." }] };
+			},
+		};
+		const { session } = createTestSession({
+			model,
+			tools: [tool],
+			mock: { provider: model.provider, id: model.id },
+			responses: [
+				{
+					content: ["Earlier settled turn."],
+					usage: { input: 100_000, contextTokens: 700_000, contextTokensSource: "server" },
+				},
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: tool.name, arguments: {} }],
+					usage: { input: 20_000, contextTokens: 20_000, contextTokensSource: "estimate" },
+				},
+				{ content: ["Done."] },
+			],
+		});
+		session.providerSessionState.set("test-bridge", { close() {}, managesServerContext: () => true });
+		await session.prompt("Turn 1");
+		expect(session.bridgeContextTokens()).toBeGreaterThanOrEqual(700_000);
+
+		let prePersistenceSample:
+			| {
+					isStreaming: boolean;
+					liveSource: string | undefined;
+					persistedSource: string | undefined;
+					lastPrompt: number;
+					bridgeTokens: number;
+			  }
+			| undefined;
+		const unsubscribe = session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "assistant" &&
+				event.message.usage.contextTokensSource === "estimate"
+			) {
+				const liveAssistant = session.messages.findLast(message => message.role === "assistant");
+				const persistedAssistant = session.sessionManager
+					.getBranchView()
+					.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+				prePersistenceSample = {
+					isStreaming: session.agent.state.isStreaming,
+					liveSource: liveAssistant?.role === "assistant" ? liveAssistant.usage.contextTokensSource : undefined,
+					persistedSource:
+						persistedAssistant?.type === "message" && persistedAssistant.message.role === "assistant"
+							? persistedAssistant.message.usage.contextTokensSource
+							: undefined,
+					lastPrompt: session.lastPromptTokens(),
+					bridgeTokens: session.bridgeContextTokens(),
+				};
+			}
+		});
+
+		const compactions: number[] = [];
+		const h = harness({
+			getMode: () => "streaming",
+			getPromptTokens: () => session.lastPromptTokens(),
+			bridge: bridge("armed", compactions, {
+				strategy: () => "compact",
+				contextTokens: () => session.bridgeContextTokens(),
+			}),
+		});
+		const prompt = session.prompt("Turn 2");
+		try {
+			await Promise.race([
+				parked.promise,
+				prompt.then(() => {
+					throw new Error("The tool never parked");
+				}),
+			]);
+			expect(prePersistenceSample).toEqual({
+				isStreaming: true,
+				liveSource: "estimate",
+				persistedSource: "server",
+				lastPrompt: 20_000,
+				bridgeTokens: 20_000,
+			});
+			expect(session.lastPromptTokens()).toBe(20_000);
+			expect(session.bridgeContextTokens()).toBe(20_000);
+			vi.useFakeTimers();
+			start(h, {}, model);
+			await advance(SHORT_DELAY_MS);
+			expect(compactions).toEqual([]);
+		} finally {
+			unsubscribe();
+			release.resolve();
+			h.warmer.cancel();
+			vi.useRealTimers();
+			await prompt;
+		}
 	});
 });

@@ -42,6 +42,7 @@ import type {
 	StoredOAuthRefreshOptions,
 	StoredOAuthRefreshResult,
 	UsageApi,
+	UsageHeaderIngestOptions,
 	UsageProvider,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
@@ -397,7 +398,8 @@ class RemoteSessions
 	}
 }
 
-class RemoteUsage
+/** Main-owned usage accounting, including ordered writes that don't need a reply. */
+export class RemoteUsage
 	extends remoteClass<AuthStorageProtocol>()(
 		{
 			invalidate: "call",
@@ -432,14 +434,15 @@ class RemoteUsage
 			baseUrls: baseUrlTable(this.#availability, options?.baseUrlResolver, options?.provider),
 		});
 	}
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean {
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
 		// Once per response; without a stored OAuth credential main ingests nothing.
 		if (!this.#availability.of(provider).oauth) return false;
 		return this.#remote.callSync("usage.ingestHeaders", provider, headers, options);
+	}
+
+	/** Record response limits before later calls on this link, without blocking on the write. */
+	recordHeaders(provider: Provider, headers: Record<string, string>, options: UsageHeaderIngestOptions): void {
+		if (this.#availability.of(provider).oauth) this.#remote.notify("usage.ingestHeaders", provider, headers, options);
 	}
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
 		assertWorkerUsageProvider(provider, usageProvider);

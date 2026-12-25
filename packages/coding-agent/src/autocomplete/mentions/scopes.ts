@@ -38,7 +38,7 @@ export const MENTION_SCOPES: readonly MentionScopeDef[] = [
 	defineScope("models", "Models", "cpu", "m"),
 	defineScope("chat", "Chat", "message", "chat"),
 	defineScope("git", "Git", "git-branch", "git"),
-	defineScope("integrations", "Integrations", "mcp", "int"),
+	defineScope("integrations", "Integrations", "link", "int"),
 	defineScope("ssh", "SSH", "host", "ssh"),
 	defineScope("secrets", "Secrets", "lock", "s"),
 ];

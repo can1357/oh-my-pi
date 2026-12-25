@@ -101,7 +101,8 @@ export interface OutputSinkOptions {
 	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
-	 * `dump()` body never exceeds it (plus the elision marker).
+	 * `dump()` body never exceeds it (plus the elision marker). Output that
+	 * fits stays whole; output above it is cut to the head and tail windows.
 	 */
 	spillThreshold?: number;
 	/**
@@ -111,6 +112,16 @@ export interface OutputSinkOptions {
 	 * least half the inline budget. Default 0 = tail-only behavior.
 	 */
 	headBytes?: number;
+	/**
+	 * Bytes of the tail window kept inline once output exceeds
+	 * `spillThreshold`. Default: whatever the head window leaves of it.
+	 */
+	tailBytes?: number;
+	/**
+	 * Lines kept inline in each of the head and tail windows once output
+	 * exceeds `spillThreshold`. Default unbounded.
+	 */
+	tailLines?: number;
 	/**
 	 * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are
 	 * truncated with an ellipsis at write time; remaining bytes up to the next
@@ -211,6 +222,27 @@ function countNewlines(text: string): number {
 		pos = text.indexOf(NL, pos + 1);
 	}
 	return count;
+}
+
+/** The first `maxLines` lines of `text`, each with its newline. */
+function firstLines(text: string, maxLines: number): string {
+	let pos = -1;
+	for (let i = 0; i < maxLines; i++) {
+		pos = text.indexOf(NL, pos + 1);
+		if (pos === -1) return text;
+	}
+	return text.slice(0, pos + 1);
+}
+
+/** The last `maxLines` lines of `text`; a trailing newline ends the last line rather than starting another. */
+function lastLines(text: string, maxLines: number): string {
+	let pos = text.endsWith(NL) ? text.length - 1 : text.length;
+	for (let i = 0; i < maxLines; i++) {
+		if (pos <= 0) return text;
+		pos = text.lastIndexOf(NL, pos - 1);
+		if (pos === -1) return text;
+	}
+	return text.slice(pos + 1);
 }
 
 /** Zero-copy view of a Uint8Array as a Buffer (copies only if already a Buffer). */
@@ -934,12 +966,15 @@ export class TailBuffer {
 export class OutputSink {
 	#buffer = "";
 	#bufferBytes = 0;
+	/** Set once the tail window dropped bytes, i.e. the output exceeded the spill threshold; cleared by `replace()`. */
+	#tailOverflowed = false;
 	/** The overflowed tail window may exceed its budget until {@link #trimTail} runs. */
 	#tailUntrimmed = false;
 	#head = "";
 	#headBytes = 0;
 	#headLines = 0; // newline count inside #head
-	#headRetentionDisabled = false;
+	/** Set once bytes went past the head window (to the tail, or via `replace()`); later bytes must not refill it. */
+	#headClosed = false;
 	#totalLines = 0; // newline count
 	#totalBytes = 0;
 	#sawData = false;
@@ -982,6 +1017,10 @@ export class OutputSink {
 	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
+	/** Tail window kept once output overflows `#spillThreshold`; `Infinity` keeps the whole rolling buffer. */
+	readonly #tailWindowBytes: number;
+	/** Lines kept per head/tail window once output overflows; `Infinity` = unbounded. */
+	readonly #windowLines: number;
 	readonly #onChunk?: (chunk: string) => void;
 	readonly #chunkThrottleMs: number;
 	readonly #maxColumns: number;
@@ -1010,6 +1049,8 @@ export class OutputSink {
 			sanitizeOutput,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
+			tailBytes = Number.POSITIVE_INFINITY,
+			tailLines = Number.POSITIVE_INFINITY,
 			maxColumns = 0,
 			onChunk,
 			chunkThrottleMs = 0,
@@ -1020,6 +1061,8 @@ export class OutputSink {
 		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
+		this.#tailWindowBytes = Math.max(0, tailBytes);
+		this.#windowLines = Math.max(0, tailLines);
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
@@ -1137,7 +1180,7 @@ export class OutputSink {
 		// exhausted, then forward any leftover to the tail buffer.
 		let tailChunk = capped;
 		let tailBytes = cappedBytes;
-		if (this.#headLimit > 0 && !this.#headRetentionDisabled && this.#headBytes < this.#headLimit) {
+		if (this.#headLimit > 0 && !this.#headClosed && this.#headBytes < this.#headLimit) {
 			const room = this.#headLimit - this.#headBytes;
 			if (cappedBytes <= room) {
 				this.#head += capped;
@@ -1145,7 +1188,10 @@ export class OutputSink {
 				this.#headLines += countNewlines(capped);
 				return;
 			}
-			// Split: head takes a UTF-8-safe prefix; remainder flows to tail.
+			// Split: head takes a UTF-8-safe prefix; remainder flows to tail. The
+			// head is then closed even with room left (a multi-byte char did not
+			// fit), so later chunks cannot slot in ahead of bytes already in the tail.
+			this.#headClosed = true;
 			const headSlice = truncateHeadBytes(capped, room);
 			if (headSlice.bytes > 0) {
 				this.#head += headSlice.text;
@@ -1275,6 +1321,7 @@ export class OutputSink {
 		}
 
 		// Overflow: keep only a tail window in memory.
+		this.#tailOverflowed = true;
 		this.#truncated = true;
 
 		// Avoid creating a giant intermediate string when chunk alone dominates.
@@ -1507,7 +1554,8 @@ export class OutputSink {
 		this.#head = "";
 		this.#headBytes = 0;
 		this.#headLines = 0;
-		this.#headRetentionDisabled = true;
+		this.#headClosed = true;
+		this.#tailOverflowed = false;
 		this.#totalBytes = Buffer.byteLength(text, "utf-8");
 		this.#totalLines = countNewlines(text);
 		this.#sawData = text.length > 0;
@@ -1612,10 +1660,34 @@ export class OutputSink {
 	} {
 		this.#trimTail();
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
-		const headBytes = this.#headBytes;
-		const tailBuf = this.#buffer;
-		const tailBytes = this.#bufferBytes;
-		const headLines = this.#headLines + (headBytes > 0 && !this.#head.endsWith("\n") ? 1 : 0);
+		let headWin = this.#head;
+		let headBytes = this.#headBytes;
+		let headLines = this.#headLines + (headBytes > 0 && !headWin.endsWith("\n") ? 1 : 0);
+		let tailBuf = this.#buffer;
+		let tailBytes = this.#bufferBytes;
+		/** The tail window is known to start on a line boundary, so its first line is whole. */
+		let tailStartsLine = false;
+		if (this.#tailOverflowed) {
+			// Output exceeded the spill threshold: cut both windows to their configured budgets.
+			const lines = this.#windowLines;
+			const head = Number.isFinite(lines) ? firstLines(headWin, lines) : headWin;
+			if (head !== headWin) {
+				headWin = head;
+				headBytes = Buffer.byteLength(head, "utf-8");
+				headLines = countNewlines(head);
+			}
+			let tail = tailBuf;
+			if (tailBytes > this.#tailWindowBytes) tail = truncateTailBytes(tail, this.#tailWindowBytes).text;
+			if (Number.isFinite(lines)) {
+				const cut = lastLines(tail, lines);
+				tailStartsLine = cut !== tail;
+				tail = cut;
+			}
+			if (tail !== tailBuf) {
+				tailBuf = tail;
+				tailBytes = Buffer.byteLength(tail, "utf-8");
+			}
+		}
 		const tailLines = tailBuf.length > 0 ? countNewlines(tailBuf) + 1 : 0;
 
 		// Bytes that survived the column cap. Middle elision operates on these,
@@ -1626,13 +1698,13 @@ export class OutputSink {
 			// Middle was elided. Emit head + marker + tail, each window cut back to whole lines (a window that is one
 			// line fragment stays as is): a line split at the marker reads as two lines, and the counts below would
 			// no longer name the source lines shown.
-			const headCut = this.#head.endsWith("\n") ? -1 : this.#head.lastIndexOf("\n");
-			const head = headCut >= 0 ? this.#head.slice(0, headCut + 1) : this.#head;
-			const tailCut = tailBuf.indexOf("\n");
+			const headCut = headWin.endsWith("\n") ? -1 : headWin.lastIndexOf("\n");
+			const head = headCut >= 0 ? headWin.slice(0, headCut + 1) : headWin;
+			const tailCut = tailStartsLine ? -1 : tailBuf.indexOf("\n");
 			const tail = tailCut >= 0 && tailCut < tailBuf.length - 1 ? tailBuf.slice(tailCut + 1) : tailBuf;
-			const keptHeadBytes = head === this.#head ? headBytes : Buffer.byteLength(head, "utf-8");
+			const keptHeadBytes = head === headWin ? headBytes : Buffer.byteLength(head, "utf-8");
 			const keptTailBytes = tail === tailBuf ? tailBytes : Buffer.byteLength(tail, "utf-8");
-			const keptHeadLines = head === this.#head ? headLines : countNewlines(head);
+			const keptHeadLines = head === headWin ? headLines : countNewlines(head);
 			const keptTailLines = tail === tailBuf ? tailLines : countNewlines(tail) + 1;
 			const elidedBytes = Math.max(0, effectiveTotalBytes - keptHeadBytes - keptTailBytes);
 			const elidedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);
@@ -1650,7 +1722,7 @@ export class OutputSink {
 		}
 		if (headBytes > 0) {
 			// Head + tail combine into the full buffered output (no overlap or elision).
-			const body = `${this.#head}${tailBuf}`;
+			const body = `${headWin}${tailBuf}`;
 			return {
 				body,
 				outputBytes: headBytes + tailBytes,

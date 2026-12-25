@@ -16,14 +16,36 @@ const UNITS: Record<string, number> = { B: 1, KiB: 1024, MiB: 1024 * 1024 };
 const SIZE = String.raw`(0(?![.\d])(?:\s+[A-Za-z]+)?|\d+(?:\.\d+)?(?:\s+[A-Za-z]+)?)`;
 const BIN_S_LINE = new RegExp(String.raw`^\s*bin\s+S\s+\d+\s*:\s*${SIZE}\s*${SIZE}\s*${SIZE}`);
 
+/** The largest block size Bun ≤1.4 reported as a small (`bin S`) bin. */
+const SMALL_BLOCK_MAX = 10 * 1024;
+/** A Bun ≥1.5 dump row: block size (or `huge`), then peak, total and current block counts. */
+const BLOCK_ROW = /^\s*(\d+|huge)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/;
+
 /**
- * Sums the `current` column (the third size) of a mimalloc dump's `bin S` lines. Any unknown format throws, so
- * a changed Bun dump format fails the test rather than silently passing.
+ * Live bytes in a mimalloc dump's small blocks. Bun ≤1.4 prints `bin S` lines whose third size is the current
+ * bytes; Bun 1.5 prints a `blocks of size` table of block counts, summed here as size × current over the same
+ * small range. Any unknown format throws, so a changed Bun dump format fails the test rather than silently passing.
  */
 function smallBinBytes(dump: string): number {
+	const lines = dump.split(/\r?\n/);
+	const header = lines.findIndex(line => /^\s*blocks of size\s+peak\s+total\s+current\s*$/.test(line));
+	if (header !== -1) {
+		let total = 0;
+		let rows = 0;
+		// The table ends at the first blank line; process-wide counters follow.
+		for (const line of lines.slice(header + 1)) {
+			if (!line.trim()) break;
+			const row = BLOCK_ROW.exec(line);
+			if (!row) throw new Error(`malformed mimalloc block line: ${line}`);
+			rows++;
+			if (row[1] !== "huge" && Number(row[1]) <= SMALL_BLOCK_MAX) total += Number(row[1]) * Number(row[4]);
+		}
+		if (rows === 0) throw new Error("mimalloc dump contained no block rows");
+		return total;
+	}
 	let total = 0;
 	let bins = 0;
-	for (const line of dump.split(/\r?\n/)) {
+	for (const line of lines) {
 		if (!/^\s*bin\s+S\s+\d+\s*:/.test(line)) continue;
 		const current = BIN_S_LINE.exec(line)?.[3];
 		if (current === undefined) throw new Error(`malformed mimalloc bin S line: ${line}`);

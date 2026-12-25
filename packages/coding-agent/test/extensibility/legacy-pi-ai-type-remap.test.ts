@@ -19,6 +19,7 @@ import {
 	__resetLegacyPiResolutionCache,
 	installLegacyPiSpecifierShim,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { ptree } from "@oh-my-pi/pi-utils";
 import { assistant } from "../helpers/t-coding-agen-1";
 import { loadLegacy, src, useFixtureDirs } from "../helpers/tcodingagen27";
 
@@ -52,6 +53,28 @@ afterEach(() => {
 });
 
 describe("legacy-pi @(scope)/pi-ai root `Type` remap (issue #1437)", () => {
+	it("loads streamSimple from a legacy extension before the host shim is cached", async () => {
+		const dir = await writeDir({ "index.ts": 'export { streamSimple } from "@earendil-works/pi-ai";' });
+		const compatPath = import.meta.resolve("../../src/extensibility/plugins/legacy-pi-compat.ts");
+		// The parent already imported the shim, so it cannot reproduce a cold load.
+		const result = await ptree.exec(
+			[
+				process.execPath,
+				"-e",
+				`import { installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};
+installLegacyPiSpecifierShim();
+const { streamSimple } = await loadLegacyPiModule(${JSON.stringify(path.join(dir, "index.ts"))});
+// Do not preload the host entry before exercising the extension's first import.
+const canonical = await import("@oh-my-pi/pi-ai/index.js");
+if (typeof streamSimple !== "function" || streamSimple !== canonical.streamSimple) {
+	throw new Error("Legacy extension did not receive the host streamSimple");
+}`,
+			],
+			{ cwd: path.join(import.meta.dir, "../.."), timeout: 15_000, allowNonZero: true },
+		);
+		expect(result.exitCode, result.stderr).toBe(0);
+	});
+
 	it('redirects `import { Type } from "@earendil-works/pi-ai"` to the TypeBox shim', async () => {
 		const loaded = await loadSource<{ probe: unknown; schema: Schema }>(
 			'import { Type } from "@earendil-works/pi-ai";',
@@ -155,6 +178,7 @@ describe("legacy pi package root remaps (issue #1474)", () => {
 	});
 
 	it("falls back to legacy-scoped subpath peers for direct plugin imports", async () => {
+		__resetLegacyPiResolutionCache();
 		failResolve("@oh-my-pi/pi-ai/oauth");
 		const dir = await writeDir({
 			"node_modules/@mariozechner/pi-ai/package.json": JSON.stringify({

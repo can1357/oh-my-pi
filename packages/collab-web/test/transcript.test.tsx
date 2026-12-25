@@ -104,7 +104,7 @@ it("recomputes visible compaction titles from recorded metadata without displayi
 			{ ...delta, id: "old-delta", data: { edits: [] } },
 		],
 	});
-	expect(html).toContain("🔦 Spotlighted · 600 → 50 tokens · Limited savings");
+	expect(html).toContain("🔦 Spotlit · 600 → 50 tokens · Limited savings");
 	expect(html).toContain("📦 Compacted · 600 tokens");
 	expect(html).toContain("🪶 Soft compacted ❄️ · 500 → 80 tokens");
 	expect(html).toContain("🫨 Shaken · 90 → 40 tokens");

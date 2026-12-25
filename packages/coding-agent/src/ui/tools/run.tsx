@@ -19,6 +19,7 @@ import {
 	stripTrailingNotice,
 } from "../../tools/output-meta-format";
 import { shortenPath } from "../../utils/render-utils";
+import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 
 /** Drawn lines of a run's input before its "N more lines" button. */
 export const RUN_INPUT_PREVIEW_LINES = 6;
@@ -136,6 +137,16 @@ export function RunBox(props: {
 			{props.children}
 		</col>
 	);
+}
+
+/** A job's output source (`JobRun.source`: a redirected file, or a pipe `producer | consumer`) on one line, home as `~`. */
+export function runSourceLabel(source: string): string {
+	return sanitizeDisplayLine(shortenPath(source));
+}
+
+/** Where the output under it comes from when not the run's own output: its {@link runSourceLabel}, muted. */
+export function RunSource(props: { readonly label: string; readonly role: string }): JSXNode {
+	return <text key="source" role={props.role} spans={[{ s: "muted", t: props.label }]} wrap="none" truncate="end" />;
 }
 
 /** Muted placeholder (`(no output)`), word-wrapped. */

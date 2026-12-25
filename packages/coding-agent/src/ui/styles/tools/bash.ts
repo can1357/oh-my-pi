@@ -2,7 +2,9 @@
  * `bash`: a shell call as one rounded frame.
  *
  * The command (dim `$ cd … && ENV=…` prefix, highlighted command) on top,
- * an `Output` section with the output's tail, and the facts in the bottom
+ * an `Output` section (named for the pipe or redirected file it shows instead,
+ * `term.source`) with the cards of the tool commands the run invoked
+ * and then the output's tail, and the facts in the bottom
  * edge: the live clock while running, then wall time / timeout, job and
  * service state, exit code. A call still waiting is tinted and accent-ruled;
  * a settled run is ruled by its outcome.
@@ -12,6 +14,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
+import { offsetBlock, stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
@@ -31,7 +34,7 @@ import {
 } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 import { shellVizRows } from "./shell-viz";
-import { toolCommandRows } from "./tool-command";
+import { toolCommandBlock } from "./tool-command";
 
 /** A child of `node` by key, searched depth-first. */
 export function findChild(node: UiNode, key: string): UiNode | undefined {
@@ -133,18 +136,21 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 
 	const run = node.children()[0];
-	// Tool commands the run invoked lead the output.
-	const cards: string[] = [];
+	// The output section: tool commands the run invoked lead what it printed.
+	const commands: Block[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		cards.push(...toolCommandRows(child, cx, frameInner(width), expanded));
+		commands.push(toolCommandBlock(child, cx, frameInner(width), expanded));
 	}
+	const nested = stack(commands, 0);
+	const shown = [...nested.rows];
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
 	const outputLines = output.trim().length > 0 ? ansiLines(output).map(line => theme.fg("toolOutput", line)) : [];
 	const limit = Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS);
-	const shown = expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width));
+	if (shown.length > 0 && outputLines.length > 0) shown.push("");
+	shown.push(...(expanded ? outputLines : tailRows(theme, outputLines, limit, frameInner(width))));
 	if (term.warning) shown.push(theme.fg("warning", bracketed(theme, term.warning)));
 	const stats = (term.stats ?? []).map(stat => statText(theme, stat));
 	if (term.liveClock) {
@@ -154,7 +160,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 	const border =
 		outcome === "error" ? "error" : outcome === "warning" ? "warning" : outcome === "running" ? "accent" : "dim";
-	return named(
+	const block = named(
 		frameRows(
 			theme,
 			width,
@@ -162,10 +168,9 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 				head: header,
 				sections: [
 					command,
-					...(cards.length > 0 ? [{ lines: cards }] : []),
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
-						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),
+						: [{ label: theme.fg("toolTitle", term.source ?? "Output"), lines: shown, tags: ["nested"] }]),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,
@@ -173,6 +178,9 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 			tags,
 		),
 	);
+	if (!nested.hits) return block;
+	// The nested cards' rows, painted at the inner width, take one framed row each, after the `│ ` rule.
+	return { ...block, ...offsetBlock(nested, tags.indexOf("nested"), 2) };
 }
 
 defineToolLook("bash", { paint: paintBash, margin: true });

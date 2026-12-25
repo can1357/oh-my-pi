@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { SERVICE_TIER_UNAVAILABLE_FEATURE, streamSimple } from "@oh-my-pi/pi-ai";
 import type { ApiKeyResolveContext } from "@oh-my-pi/pi-ai/auth-retry";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { type AuthApiKeyOptions, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
@@ -82,6 +82,26 @@ describe("service-tier credential selection", () => {
 		store.close();
 	});
 
+	async function selectWithPendingUsage(provider: string, request: AuthApiKeyOptions, pendingAccount: string) {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		usageHold = { accountId: pendingAccount, started, release: release.promise };
+		try {
+			const plain = await authStorage.keys.getWithCredential(provider, "s", { modelId: request.modelId });
+			await started.promise;
+			const tiered = authStorage.keys.getWithCredential(provider, "s", request);
+			// Keep the report pending through the next background usage snapshot,
+			// then deliver it at the following event-loop check.
+			const afterSnapshot = Promise.withResolvers<void>();
+			setImmediate(() => setImmediate(afterSnapshot.resolve));
+			await afterSnapshot.promise;
+			release.resolve();
+			return { plain, tiered: await tiered };
+		} finally {
+			release.resolve();
+		}
+	}
+
 	describe("Codex accounts with different tier entitlements", () => {
 		const MODEL = "gpt-5.6-terra";
 		const ultrafast = {
@@ -91,7 +111,7 @@ describe("service-tier credential selection", () => {
 		} as const;
 
 		/** `acct-plus` is the ordinary ranking winner: its weekly window must drain fastest. */
-		function setCodexUsage(proWeeklyUsed: number): void {
+		function setCodexUsage(proWeeklyUsed: number, planTypes?: Readonly<Record<string, string>>): void {
 			const report = (accountId: string, weeklyUsed: number): UsageReport => ({
 				provider: "openai-codex",
 				fetchedAt: Date.now(),
@@ -99,7 +119,12 @@ describe("service-tier credential selection", () => {
 					window("openai-codex", "openai-codex:primary", "5h", 5 * HOUR_MS, 0.1),
 					window("openai-codex", "openai-codex:secondary", "7d", WEEK_MS, weeklyUsed),
 				],
-				metadata: { accountId, allowed: weeklyUsed < 1, limitReached: weeklyUsed >= 1 },
+				metadata: {
+					accountId,
+					allowed: weeklyUsed < 1,
+					limitReached: weeklyUsed >= 1,
+					planType: planTypes?.[accountId],
+				},
 			});
 			usageByAccount.set("acct-pro", report("acct-pro", proWeeklyUsed));
 			usageByAccount.set("acct-plus", report("acct-plus", 0.05));
@@ -130,6 +155,17 @@ describe("service-tier credential selection", () => {
 			expect(before?.apiKey).toBe("oauth-acct-plus");
 			expect(during?.apiKey).toBe("oauth-acct-pro");
 			expect(after?.apiKey).toBe("oauth-acct-pro");
+		});
+
+		test("Ultrafast waits for its discovered account's pending plan report before using a standard account", async () => {
+			setCodexUsage(0.6, { "acct-pro": "pro", "acct-plus": "plus" });
+			const request = { ...ultrafast, modelId: "gpt-6.2-sol" };
+
+			const { plain, tiered } = await selectWithPendingUsage("openai-codex", request, "acct-pro");
+
+			expect(plain?.apiKey).toBe("oauth-acct-plus");
+			expect(tiered?.apiKey).toBe("oauth-acct-pro");
+			expect(tiered?.serviceTierUnavailable).toBeUndefined();
 		});
 
 		test("the tier's account keeps serving on paid overage that ordinary requests would avoid", async () => {
@@ -246,21 +282,37 @@ describe("service-tier credential selection", () => {
 		const MODEL = "claude-opus-5-5";
 		const fast = { modelId: MODEL, serviceTier: "priority" } as const;
 
-		async function setUp(fastMode: boolean): Promise<void> {
-			await authStorage.credentials.set("anthropic", [
-				oauth("acct-max"),
-				{ type: "api_key", key: "sk-ant-api-console", source: "login" },
-			]);
-			usageByAccount.set("acct-max", {
+		function setClaudeUsage(accountId: string, fastMode: boolean): void {
+			usageByAccount.set(accountId, {
 				provider: "anthropic",
 				fetchedAt: Date.now(),
 				limits: [
 					window("anthropic", "anthropic:5h", "5h", 5 * HOUR_MS, 0.1),
 					window("anthropic", "anthropic:7d", "7d", WEEK_MS, 0.1),
 				],
-				metadata: { accountId: "acct-max", fastMode },
+				metadata: { accountId, fastMode },
 			});
 		}
+
+		async function setUp(fastMode: boolean): Promise<void> {
+			await authStorage.credentials.set("anthropic", [
+				oauth("acct-max"),
+				{ type: "api_key", key: "sk-ant-api-console", source: "login" },
+			]);
+			setClaudeUsage("acct-max", fastMode);
+		}
+
+		test("Fast switches an automatically pinned session once a sibling's pending entitlement is known", async () => {
+			await authStorage.credentials.set("anthropic", [oauth("acct-standard"), oauth("acct-fast")]);
+			setClaudeUsage("acct-standard", false);
+			setClaudeUsage("acct-fast", true);
+
+			const { plain, tiered } = await selectWithPendingUsage("anthropic", fast, "acct-fast");
+
+			expect(plain?.apiKey).toBe("oauth-acct-standard");
+			expect(tiered?.apiKey).toBe("oauth-acct-fast");
+			expect(tiered?.serviceTierUnavailable).toBeUndefined();
+		});
 
 		test("the API key serves fast requests only while the subscription cannot", async () => {
 			await setUp(false);
@@ -275,12 +327,7 @@ describe("service-tier credential selection", () => {
 
 		test("an environment API key serves fast requests, and a refusal without a stored row sidelines it", async () => {
 			await authStorage.credentials.set("anthropic", [oauth("acct-max")]);
-			usageByAccount.set("acct-max", {
-				provider: "anthropic",
-				fetchedAt: Date.now(),
-				limits: [window("anthropic", "anthropic:5h", "5h", 5 * HOUR_MS, 0.1)],
-				metadata: { accountId: "acct-max", fastMode: false },
-			});
+			setClaudeUsage("acct-max", false);
 			const refusal = { serviceTier: "priority", modelId: MODEL } as const;
 
 			await withEnv({ ANTHROPIC_API_KEY: "sk-ant-api-env", ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
@@ -291,7 +338,7 @@ describe("service-tier credential selection", () => {
 				expect(tiered?.credentialId).toBeUndefined();
 
 				expect(await authStorage.limits.markServiceTierUnavailable("anthropic", refusal)).toBe(true);
-				expect(await authStorage.limits.markServiceTierUnavailable("anthropic", refusal)).toBe(false);
+				expect(await authStorage.limits.markServiceTierUnavailable("anthropic", refusal)).toBe(true);
 				const refused = await authStorage.keys.getWithCredential("anthropic", "s", fast);
 				expect(refused?.apiKey).toBe("oauth-acct-max");
 				expect(refused?.serviceTierUnavailable).toBe(true);
@@ -317,9 +364,12 @@ describe("service-tier credential selection", () => {
 			if (apiKeyRow === undefined) throw new Error("expected the API key row to serve the fast request");
 			const refusal = { credentialId: apiKeyRow, serviceTier: "priority", modelId: MODEL } as const;
 
-			expect(await authStorage.limits.markServiceTierUnavailable("anthropic", refusal)).toBe(true);
-			// A refusal already on record cannot steer selection any further.
-			expect(await authStorage.limits.markServiceTierUnavailable("anthropic", refusal)).toBe(false);
+			expect(
+				await Promise.all([
+					authStorage.limits.markServiceTierUnavailable("anthropic", refusal),
+					authStorage.limits.markServiceTierUnavailable("anthropic", refusal),
+				]),
+			).toEqual([true, true]);
 
 			const refused = await authStorage.keys.getWithCredential("anthropic", "s", fast);
 			expect(refused?.apiKey).toBe("oauth-acct-max");

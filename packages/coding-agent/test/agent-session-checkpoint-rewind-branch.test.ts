@@ -17,6 +17,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { RewindTool, toolCommandDispatches } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -273,22 +274,14 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		expect(hasToolResult(session.sessionManager.buildSessionContext().messages, "task")).toBe(true);
 	});
 
-	it("records the prompt a rewound sibling reply was produced under on the rewind branch", async () => {
-		const promptChangingCheckpoint: AgentTool<typeof goalSchema, { startedAt: string }> = {
-			...checkpointTool,
-			async execute(...args) {
-				// The exploration after the checkpoint runs under a different prompt.
-				session.agent.setSystemPrompt(["Changed"]);
-				return checkpointTool.execute(...args);
-			},
-		};
+	it("records the live head on the rewind branch before the next request", async () => {
 		const { session } = await createHarness(
 			[checkpoint("checkpoint"), siblingTurn("investigation complete"), DONE],
-			[promptChangingCheckpoint as AgentTool, rewindTool as AgentTool, taskTool as AgentTool],
+			[checkpointTool as AgentTool, rewindTool as AgentTool, taskTool as AgentTool],
 		);
-		const recordedPromptBefore = (entryId: string): unknown => {
+		const recordedHeadBefore = (entryId: string): unknown => {
 			for (let entry = session.sessionManager.getEntry(entryId); entry;) {
-				if (entry.type === "custom" && entry.customType === "system-prompt-digest") return entry.data;
+				if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) return entry.id;
 				entry = entry.parentId ? session.sessionManager.getEntry(entry.parentId) : undefined;
 			}
 			return undefined;
@@ -307,8 +300,12 @@ describe("AgentSession checkpoint rewind branch context", () => {
 			reply.message.content.some(block => block.type === "toolCall" && block.id === id);
 		const rewindReply = replies.find(callsTool("rewind"))!;
 		const reparentedReply = replies.find(reply => reply !== rewindReply && callsTool("task")(reply))!;
-		expect(recordedPromptBefore(reparentedReply.id)).toBe(recordedPromptBefore(rewindReply.id));
-		expect(recordedPromptBefore(reparentedReply.id)).not.toBe(recordedPromptBefore(replies[0]!.id));
+		// The reply after the rewind is preceded by a head entry written on the rewind branch.
+		const finalReply = replies.at(-1)!;
+		expect(finalReply).not.toBe(reparentedReply);
+		const head = recordedHeadBefore(finalReply.id);
+		expect(head).toBeDefined();
+		expect(head).not.toBe(recordedHeadBefore(rewindReply.id));
 	});
 
 	it("activates the checkpoint with a transient reminder that the rewind branch-cuts away", async () => {

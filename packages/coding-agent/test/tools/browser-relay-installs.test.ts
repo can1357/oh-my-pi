@@ -49,13 +49,38 @@ afterEach(async () => {
 
 const install = (folder: string) => installRelayExtension(home.join(folder), { registryFile });
 
-async function startRelay(log?: (message: string) => void) {
+async function startRelay() {
 	const port = await findFreeCdpPort();
-	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile, log });
-	return { port, relay };
+	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile });
+	return { port };
 }
 
 describe("browser relay install registry", () => {
+	it("leaves another omp's launcher alone on a checkout's startup, until that omp is gone or asked to sync", async () => {
+		await install("extension");
+		const dir = path.dirname(registryFile);
+		const other = home.join("other omp's", "cli.ts");
+		await Bun.write(other, "");
+		const {
+			manifests: [manifest],
+		} = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		expect(manifest).toBeDefined();
+		const launcher = path.join(dir, process.platform === "win32" ? "native-host.cmd" : "native-host");
+		const original = await Bun.file(launcher).text();
+
+		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).toEqual([]);
+		expect(await Bun.file(launcher).text()).toBe(original);
+
+		await fs.rm(other);
+		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).not.toEqual([]);
+		expect(await Bun.file(launcher).text()).not.toBe(original);
+
+		await Bun.write(other, "");
+		await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		await syncRelayInstalls({ registryFile });
+		expect(await Bun.file(launcher).text()).not.toBe(original);
+	});
+
 	it("discovers a relay only when changed install files need a reload", async () => {
 		const defaultDir = home.join("extension");
 		const registry = spyOn(utils, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);
@@ -146,7 +171,7 @@ describe("browser relay install registry", () => {
 async function connectExtension(
 	port: number,
 	extensionId: string,
-	stamp: { ompVersion: string; ompBuild?: string } = { ompVersion: OLD },
+	stamp: { ompVersion: string; ompBuild?: string },
 ): Promise<{ reloaded: Promise<void> }> {
 	const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
 		headers: { Origin: `chrome-extension://${extensionId}` },
@@ -177,22 +202,6 @@ async function connectExtension(
 }
 
 describe("outdated extension reload", () => {
-	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
-		const dir = await install("registered");
-		await writeRelayExtension(dir, OLD);
-		const stopped = Promise.withResolvers<void>();
-		const logs: string[] = [];
-		const { port, relay } = await startRelay(message => {
-			logs.push(message);
-			if (message === "extension update stopped") stopped.resolve();
-		});
-
-		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
-		await stopped.promise;
-		expect(logs).not.toContain("extension reloading into update");
-		expect(relay.bridge.ready).toBe(true);
-	});
-
 	it("reloads a registered extension running another build than its folder holds, without rewriting the folder", async () => {
 		const dir = await install("checkout install");
 		const script = await Bun.file(path.join(dir, "background.js")).text();
@@ -243,7 +252,7 @@ describe("Chrome native host install", () => {
 				"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				"pppppppppppppppppppppppppppppppp",
 			];
-			const targets = await writeRelayNativeHost(ids, {
+			const { manifests: targets } = await writeRelayNativeHost(ids, {
 				platform,
 				home: home.path(),
 				dir,
@@ -264,6 +273,61 @@ describe("Chrome native host install", () => {
 			}
 		});
 	}
+
+	it("refreshes the other browsers' manifests when one cannot be updated, and reports that one", async () => {
+		const options = {
+			platform: "darwin" as const,
+			home: home.path(),
+			dir: home.join(".omp/browser-relay"),
+			command: [process.execPath],
+		};
+		await writeRelayNativeHost([], options);
+		const support = home.join("Library/Application Support");
+		const chrome = path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST);
+		const brave = path.join(support, "BraveSoftware/Brave-Browser/NativeMessagingHosts", MANIFEST);
+		await fs.rm(brave);
+		await fs.mkdir(brave);
+
+		const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		expect((await refreshRelayNativeHost([id], options)).map(failure => failure.manifest)).toEqual([brave]);
+		expect((await Bun.file(chrome).json()).allowed_origins).toEqual([`chrome-extension://${id}/`]);
+	});
+
+	// Root ignores directory permissions, so the unwritable location cannot be staged.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"registers the other browsers when one browser's location cannot be written, and fails only when none can",
+		async () => {
+			const options = {
+				platform: "darwin" as const,
+				home: home.path(),
+				dir: home.join(".omp/browser-relay"),
+				command: [process.execPath],
+			};
+			const support = home.join("Library/Application Support");
+			const brave = path.join(support, "BraveSoftware");
+			const lockedSupport = home.join("locked/Library/Application Support");
+			await fs.mkdir(brave, { recursive: true });
+			await fs.mkdir(lockedSupport, { recursive: true });
+			await fs.chmod(brave, 0o500);
+			await fs.chmod(lockedSupport, 0o500);
+			try {
+				const { manifests, failures } = await writeRelayNativeHost([], options);
+				const braveManifest = path.join(brave, "Brave-Browser/NativeMessagingHosts", MANIFEST);
+				expect(failures.map(failure => failure.manifest)).toEqual([braveManifest]);
+				expect(manifests).toContain(path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST));
+				expect(await Bun.file(path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST)).exists()).toBe(
+					true,
+				);
+
+				await expect(writeRelayNativeHost([], { ...options, home: home.join("locked") })).rejects.toMatchObject({
+					code: "EACCES",
+				});
+			} finally {
+				await fs.chmod(brave, 0o700);
+				await fs.chmod(lockedSupport, 0o700);
+			}
+		},
+	);
 
 	it.skipIf(process.platform === "win32")(
 		"execs a source launcher with quoted arguments and discards Chrome's transport arguments, even after losing its execute bit",

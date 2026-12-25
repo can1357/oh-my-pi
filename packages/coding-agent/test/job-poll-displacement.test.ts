@@ -14,7 +14,7 @@ import {
 	type AsyncNotifyDetails,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { isSettled, isUiNode } from "@oh-my-pi/pi-tui";
+import { isSettled, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
@@ -135,7 +135,7 @@ const STRIKE_THEME: Theme = {
 };
 
 /** A 12-row terminal drawing the fixture's transcript; `replays` counts scrollback rewrites. */
-function attachTerminal(fixture: Fixture) {
+function attachTerminal(fixture: Pick<Fixture, "ctx">) {
 	const transcript = fixture.ctx.shell.transcript;
 	const term = createTestTerminal(() => ({ main: transcript.nodes }), {
 		columns: 80,
@@ -245,6 +245,7 @@ describe("wait and todo displacement", () => {
 		expect(shown(fixture, first)).toBe(false);
 		expect(shown(fixture, second)).toBe(true);
 		expect(displaceableBy(first)).toBeUndefined();
+		expect(second.call?.run?.waits).toBe(2);
 		expect(renderTranscript(fixture.ctx).join("\n").split("waiting on 2 jobs")).toHaveLength(2);
 	});
 
@@ -458,8 +459,25 @@ const notify = (lines: string[]): CustomMessage<AsyncNotifyDetails> => ({
 	timestamp: Date.now(),
 });
 
+/** A reply wait that ran out with nothing to show. */
+const expired = {
+	content: [{ type: "text" as const, text: "No reply within 5.0s." }],
+	details: { op: "wait" as const, jobs: [], expired: true },
+};
+
 /** The transcript's rows holding `text`. */
 const rowsWith = (rows: readonly string[], text: string) => rows.filter(row => row.includes(text)).length;
+
+/** The `tool` node `tool`'s block shows. */
+function toolNode(tool: PendingTool): UiNode<"tool"> {
+	const find = (node: UiNode): UiNode | undefined =>
+		node.kind === "tool"
+			? node
+			: node.children().reduce<UiNode | undefined>((hit, child) => hit ?? find(child), undefined);
+	const node = find(tool.block.node);
+	if (!node) throw new Error("no tool node");
+	return node as UiNode<"tool">;
+}
 
 describe("wait runs", () => {
 	let fixture: Fixture;
@@ -505,6 +523,42 @@ describe("wait runs", () => {
 		expect(lines[1]).toBeGreaterThan(lines[0]!);
 	});
 
+	it("lets output after parallel waits interrupted together reach scrollback, the last wait still open", async () => {
+		using attached = attachTerminal(fixture);
+		const ids = ["w1", "w2", "w3", "w4"];
+		const waits: PendingTool[] = [];
+		for (const id of ids) waits.push(await start(fixture, id, "wait", {}));
+		for (const id of ids) await end(fixture, id, "wait", interrupted);
+		// Only the last card can still take in the output that woke the waits.
+		expect(waits.map(displaceableBy)).toEqual([undefined, undefined, undefined, "wait"]);
+		await report(["KNOB deps-opt0"]);
+		await runOutputs(fixture, 8);
+		attached.term.render();
+
+		expect(waits.every(wait => shown(fixture, wait))).toBe(true);
+		const history = attached.term.history();
+		expect(rowsWith(history, "interrupted by message")).toBe(3);
+		expect(rowsWith(history, "KNOB deps-opt0")).toBe(1);
+		expect(rowsWith(history, "out-0")).toBe(1);
+	});
+
+	it("lets output after a wait whose result came before its card reach scrollback", async () => {
+		using attached = attachTerminal(fixture);
+		await end(fixture, "w1", "wait", interrupted);
+		await fixture.controller.handleEvent({
+			type: "tool_execution_start",
+			toolCallId: "w1",
+			toolName: "wait",
+			args: {},
+		});
+		await runOutputs(fixture, 8);
+		attached.term.render();
+
+		const history = attached.term.history();
+		expect(rowsWith(history, "interrupted by message")).toBe(1);
+		expect(rowsWith(history, "out-0")).toBe(1);
+	});
+
 	it("keeps a wait an IRC message landed below as history with its own output", async () => {
 		const first = await run(fixture, "w1", "wait", {}, interrupted);
 		await report(["KNOB debug=2-split-off"]);
@@ -525,6 +579,73 @@ describe("wait runs", () => {
 		expect(isSettled(first.block.node)).toBe(true);
 		expect(second.call?.run).toBeUndefined();
 		expect(rowsWith(renderTranscript(fixture.ctx), "debug=2-split-off")).toBe(1);
+	});
+
+	it("re-arms an expired wait: the next wait takes its card, counting the waits and carrying their time", async () => {
+		setSystemTime(0);
+		const first = await start(fixture, "w1", "wait", { i: "Await reply" });
+		setSystemTime(5_000);
+		await end(fixture, "w1", "wait", expired);
+		expect(toolNode(first).props()).toMatchObject({ expired: true, collapsible: false, took: 5_000 });
+		setSystemTime(6_000);
+		const second = await start(fixture, "w2", "wait", { i: "Await reply" });
+		setSystemTime(9_000);
+		await end(fixture, "w2", "wait", expired);
+
+		expect(shown(fixture, first)).toBe(false);
+		expect(second.call?.run).toEqual({ waits: 2, earlierMs: 5_000, reports: [] });
+		// 5s and 3s waited, not the 1s between them.
+		expect(second.call?.state().elapsedMs).toBe(8_000);
+		const props = toolNode(second).props();
+		expect(props).toMatchObject({ expired: true, collapsible: false, took: 8_000 });
+		expect(props.preview).toBeUndefined();
+		expect(rowsWith(renderTranscript(fixture.ctx), "2 waits")).toBe(1);
+	});
+
+	it("re-arms a wait cut short by a message that showed nothing", async () => {
+		const first = await run(fixture, "w1", "wait", {}, interrupted);
+		const second = await run(fixture, "w2", "wait", {}, expired);
+
+		expect(shown(fixture, first)).toBe(false);
+		expect(second.call?.run?.waits).toBe(2);
+		expect(rowsWith(renderTranscript(fixture.ctx), "interrupted by message")).toBe(0);
+	});
+
+	it.each([
+		{
+			between: "a peer message",
+			land: (f: Fixture) =>
+				f.controller.handleEvent({
+					type: "irc_message",
+					message: {
+						role: "custom",
+						customType: "irc:incoming",
+						content: "Ready",
+						display: true,
+						details: { from: "0-Main", message: "Ready" },
+						timestamp: Date.now(),
+					},
+				}),
+		},
+		// Job output after a wait gave up woke nothing: it is its own block, not the expired card's.
+		{ between: "job output", land: () => report(["KNOB late-line"]) },
+	])("keeps an expired wait apart from the next when $between lands between them", async ({ land }) => {
+		const first = await run(fixture, "w1", "wait", {}, expired);
+		await land(fixture);
+		const second = await run(fixture, "w2", "wait", {}, expired);
+
+		expect(shown(fixture, first)).toBe(true);
+		expect(isSettled(first.block.node)).toBe(true);
+		expect(first.call?.run).toBeUndefined();
+		expect(second.call?.run).toBeUndefined();
+	});
+
+	it("keeps a failed wait as its own card", async () => {
+		const first = await run(fixture, "w1", "wait", {}, { content: [{ type: "text", text: "boom" }], isError: true });
+		const second = await run(fixture, "w2", "wait", {}, expired);
+
+		expect(shown(fixture, first)).toBe(true);
+		expect(second.call?.run).toBeUndefined();
 	});
 });
 
@@ -641,6 +762,39 @@ describe("UiHelpers.renderSessionContext folds wait runs", () => {
 			}
 		},
 	);
+});
+
+describe("UiHelpers.renderSessionContext replays parallel waits", () => {
+	beforeAll(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(() => resetSettingsForTest());
+
+	it("lets replies after waits interrupted together reach scrollback", async () => {
+		const { ctx, helpers } = replayContext();
+		using attached = attachTerminal({ ctx });
+		const ids = ["w1", "w2", "w3", "w4"];
+		const replies = Array.from(
+			{ length: 12 },
+			(_, i) => ({ ...assistantCalls([]), content: [{ type: "text", text: `reply-${i}.` }] }) as AgentMessage,
+		);
+		helpers.renderSessionContext({
+			messages: [
+				assistantCalls(ids.map(id => ({ id, name: "wait", arguments: {} }))),
+				...ids.map(id => toolResult(id, "wait", interrupted)),
+				...replies,
+			],
+		} as SessionContext);
+		// Presented blocks settle on a microtask.
+		await Promise.resolve();
+		attached.term.render();
+
+		const rows = [...attached.term.history(), ...attached.term.screen()];
+		expect(rowsWith(rows, "interrupted by message")).toBe(4);
+		expect(replies.map((_, i) => rowsWith(rows, `reply-${i}.`))).toEqual(replies.map(() => 1));
+	});
 });
 
 describe("UiHelpers.renderSessionContext collapses repeated todo snapshots", () => {

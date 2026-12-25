@@ -9,7 +9,7 @@ export const COMPACTION_LABELS = {
 	snapcompact: { pending: "Snapcompact", running: "Snapcompacting", done: "Snapcompacted" },
 	handoff: { pending: "Handoff", running: "Handing off", done: "Handed off" },
 	soft: { pending: "Soft compaction", running: "Soft compacting", done: "Soft compacted" },
-	spotlight: { pending: "Spotlight", running: "Spotlighting", done: "Spotlighted" },
+	spotlight: { pending: "Spotlight", running: "Spotlighting", done: "Spotlit" },
 	shake: { pending: "Shake", running: "Shaking", done: "Shaken" },
 	smolscan: { pending: "Smolscan", running: "Smolscanning", done: "Smolscanned" },
 } satisfies Record<CompactionMethod, { pending: string; running: string; done: string }>;

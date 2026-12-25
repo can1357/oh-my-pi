@@ -80,8 +80,8 @@ function missingBrowserMessage(preference: RelayBrowserPreference): string {
 }
 
 /**
- * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. Quits gracefully and gives up
- * rather than kill a browser held open by a "Leave site?" dialog.
+ * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. A browser that does not quit
+ * gracefully is killed; its tabs are restored all the same.
  */
 async function runChill(): Promise<void> {
 	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
@@ -91,14 +91,7 @@ async function runChill(): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
-	let restarted: boolean;
-	try {
-		restarted = await stopBrowser(browser, { timeoutMs: 20_000, force: false });
-	} catch (error) {
-		console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
-		return;
-	}
+	const restarted = await stopBrowser(browser);
 	await startBrowser(browser, [SILENT_DEBUGGER_SWITCH, "--restore-last-session"]);
 	const deadline = Date.now() + 10_000;
 	while (!browserRunsWith(browser, SILENT_DEBUGGER_SWITCH)) {
@@ -117,7 +110,11 @@ async function runChill(): Promise<void> {
 async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
 	const dir = await installRelayExtension(args.dir ?? defaultRelayExtensionDir());
-	await registerRelayNativeHost(await registeredRelayExtensionIds());
+	for (const { manifest, error } of await registerRelayNativeHost(await registeredRelayExtensionIds())) {
+		console.error(
+			`Skipped the native host manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 	console.log(`Installed the omp extension to ${dir}`);
 	const extensionId = extensionIdForPath(dir);
 	const browserName = preference === "auto" ? "Chrome" : relayBrowserName(preference);

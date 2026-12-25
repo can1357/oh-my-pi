@@ -14,7 +14,7 @@
  * raw candidates being reverts — hence the explicit revert rejection.
  */
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
-import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
+import { diffLineRuns, diffLineRunsWithin, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
@@ -30,6 +30,12 @@ import { cfgEditAutoRepairEnabled } from "./settings";
 const CONTEXT_LINES = 6;
 /** Largest repair region worth sending to a small model. */
 const MAX_REGION_LINES = 150;
+/**
+ * Added plus removed lines up to which an edit is diffed to localize its breakage. Myers takes
+ * `O((N + M) · D)` synchronously on the JS thread, so a rewrite of a large file would block input
+ * and timers for minutes; a larger edit falls back to the plain parse warning.
+ */
+const MAX_DIFF_EDITS = 1024;
 /** Hunk count above which the O(n²) pair search is skipped for the O(n) greedy peel. */
 const MAX_PAIR_SEARCH_HUNKS = 24;
 /** Initial attempt plus one feedback retry. */
@@ -62,8 +68,10 @@ export interface RepairRegion {
 	language: string;
 }
 
-function buildHunks(prev: string, next: string): { hunks: EditHunk[]; a: string[]; b: string[] } {
-	const runs = diffLineRuns(prev, next);
+/** Changed line runs of `prev → next`; `undefined` past {@link MAX_DIFF_EDITS}. */
+function buildHunks(prev: string, next: string): { hunks: EditHunk[]; a: string[]; b: string[] } | undefined {
+	const runs = diffLineRunsWithin(prev, next, MAX_DIFF_EDITS);
+	if (!runs) return undefined;
 	const a = prev.split("\n");
 	const b = next.split("\n");
 	const hunks: EditHunk[] = [];
@@ -174,7 +182,9 @@ interface ComputedRegion {
 
 function computeRegion(snapshot: AppliedEditSnapshot): ComputedRegion | undefined {
 	const { path, prev, next } = snapshot;
-	const { hunks, a, b } = buildHunks(prev, next);
+	const diff = buildHunks(prev, next);
+	if (!diff) return undefined;
+	const { hunks, a, b } = diff;
 	const culprits = isolateCulpritHunks(path, a, b, hunks);
 	if (!culprits) return undefined;
 
@@ -408,6 +418,7 @@ export async function attemptEditAutoRepair(options: {
 						maxTokens: COMPLETION_MAX_TOKENS,
 						disableReasoning: true,
 						signal,
+						oneOff: true,
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);

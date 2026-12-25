@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	isEnoent,
 	isRecord,
@@ -17,7 +18,12 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
-import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
+import {
+	applyWorkspaceEdit,
+	type ExecutedWorkspaceChange,
+	flattenWorkspaceTextEdits,
+	type RecordFileChange,
+} from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
@@ -70,6 +76,9 @@ export class LspResponseError extends Error {
 		this.name = "LspResponseError";
 	}
 }
+
+/** JSON-RPC `ContentModified`: the server's state changed while it computed its answer. */
+export const LSP_CONTENT_MODIFIED = -32801;
 
 /** A request the server did not answer within its timeout; it may still be computing the answer. */
 export class LspRequestTimeoutError extends Error {
@@ -994,10 +1003,69 @@ async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Pr
 	return checkout;
 }
 
+/**
+ * The object store a git checkout reads: the one it borrows through `objects/info/alternates`
+ * (an isolated copy such as an ovnfs checkout), else its common dir's own. Linked worktrees
+ * share a common dir, so every checkout of one repository names the same store.
+ */
+async function gitObjectStore(dir: string): Promise<string | undefined> {
+	const commonDir = vcs.gitInfo(dir)?.commonDir;
+	if (!commonDir) return undefined;
+	const objects = path.join(commonDir, "objects");
+	let alternates = "";
+	try {
+		alternates = await Bun.file(path.join(objects, "info", "alternates")).text();
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const borrowed = alternates
+		.split("\n")
+		.map(line => line.trim())
+		.find(line => line.length > 0 && !line.startsWith("#"));
+	return realPathOf(borrowed ? path.resolve(objects, borrowed) : objects);
+}
+
+/**
+ * Root for a client serving `filePath` in place of `client`: the checkout holding the file when
+ * `client`'s server cannot be told about it ({@link unservedCheckout}) and it is another checkout
+ * of the repository holding the client's root (a linked worktree, or a copy borrowing its objects).
+ * Where the client's root is a subdirectory of its checkout, the same subdirectory of the other
+ * checkout, when it holds the file. Unrelated checkouts get none: no server is started for them.
+ */
+async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
+	const checkout = await unservedCheckout(client, filePath);
+	if (!checkout) return undefined;
+	const cwd = await realPathOf(client.cwd);
+	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
+	if (!ownStore || ownStore !== otherStore) return undefined;
+	const ownRoot = await findRepoRoot(cwd);
+	const mirrored = ownRoot ? path.join(checkout, path.relative(ownRoot, cwd)) : checkout;
+	return isPathInsideWorkspace(await realPathOf(filePath), mirrored) ? mirrored : checkout;
+}
+
+/**
+ * The client for `config` to serve `filePath` with: the one rooted at `cwd`, or one rooted at the
+ * file's checkout when that is another checkout of the same repository the server cannot load
+ * ({@link siblingCheckoutRoot}). The checkout's client is idle-reaped like any other.
+ */
+export async function getClientForFile(
+	config: ServerConfig,
+	cwd: string,
+	filePath: string,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	const client = await getOrCreateClient(config, cwd, undefined, signal);
+	const root = await siblingCheckoutRoot(client, filePath);
+	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+}
+
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
 export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
 	const resolved = await realPathOf(filePath);
-	return resolved !== filePath && (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
+	if (resolved === filePath) return filePath;
+	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}).
+	if (!isPathInsideWorkspace(filePath, cwd) && isPathInsideWorkspace(resolved, cwd)) return resolved;
+	return (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
 }
 
 /**
@@ -1099,8 +1167,39 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 	await sendResponse(client, message.id, result, "workspace/configuration");
 }
 
+/** A `workspace/executeCommand` request awaiting its response. */
+interface RunningCommand {
+	recordFileChange: RecordFileChange | undefined;
+}
+
+const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
+
 /**
- * Handle workspace/applyEdit requests from the server.
+ * Run a server command for an agent. The server makes the command's edits by sending
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ */
+export async function executeCommand(
+	client: LspClient,
+	params: unknown,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+): Promise<unknown> {
+	let running = runningCommands.get(client);
+	if (!running) {
+		running = new Set();
+		runningCommands.set(client, running);
+	}
+	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	running.add(command);
+	try {
+		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
+	} finally {
+		running.delete(command);
+	}
+}
+
+/**
+ * Handle workspace/applyEdit requests from the server. The request does not name the command it
+ * belongs to, so its edits are journaled only while a single command runs on the client.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1115,7 +1214,9 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		const [command, ...others] = runningCommands.get(client) ?? [];
+		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1199,16 +1300,21 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
+ * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	signal?: AbortSignal,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
 ): Promise<string[]> {
+	const { signal, recordFileChange } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
+		({ applied } = await applyWorkspaceEdit(edit, cwd, {
+			onExecuted: change => executed.push(change),
+			recordFileChange,
+		}));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.
@@ -1910,9 +2016,12 @@ export async function getOrCreateClient(
 			throw new Error(message, { cause: err });
 		} finally {
 			clearTimeout(startupTimer);
-			if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 		}
-	})();
+	})().finally(() => {
+		// Cleared on every settlement, including failures before `initialize` (a cancelled
+		// shared-server attach), so a later call starts afresh instead of inheriting this rejection.
+		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
+	});
 
 	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
 	return clientPromise;
@@ -2272,6 +2381,33 @@ export async function reconcileOpenFilesFromDisk(
 		if (await syncOpenFileFromDisk(client, uriToFile(uri), uri, unreadable, signal)) reconciled++;
 	}
 	return reconciled;
+}
+
+/**
+ * Opens every existing file a workspace edit changes text in that the client
+ * does not hold open; `true` when any was opened.
+ *
+ * A server answers for an unopened file from its own index, which trails an
+ * edit made outside OMP until the file watcher reports it, so its ranges can
+ * land on unrelated text (#23553). An opened document carries the disk text
+ * and {@link reconcileOpenFilesFromDisk} keeps it current: a caller that gets
+ * `true` re-issues its request to get ranges computed against disk.
+ */
+export async function openEditedDocuments(
+	client: LspClient,
+	edit: WorkspaceEdit,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	let opened = false;
+	for (const editedUri of flattenWorkspaceTextEdits(edit).keys()) {
+		if (!editedUri.startsWith("file://")) continue;
+		const filePath = uriToFile(editedUri);
+		const uri = fileToUri(filePath);
+		if (client.openFiles.has(uri)) continue;
+		await ensureFileOpen(client, filePath, signal);
+		if (client.openFiles.has(uri)) opened = true;
+	}
+	return opened;
 }
 
 /**
@@ -2731,6 +2867,11 @@ export async function shutdownClient(key: string): Promise<boolean> {
 
 /** Default timeout for LSP requests when no abort signal is provided (30 seconds) */
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+/**
+ * Pauses before each retry of a request the server cancelled with ContentModified. The first
+ * retry starts right after the change and usually beats the next one; the rest outlast a burst.
+ */
+const CONTENT_MODIFIED_RETRY_DELAYS_MS = [0, 50, 100, 200, 400, 800];
 
 /**
  * Send an LSP request and wait for response.
@@ -2752,36 +2893,40 @@ export async function sendRequest(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
-	const started = Date.now();
-	try {
-		return await sendRequestOnce(client, method, params, signal, timeoutMs);
-	} catch (err) {
-		// A server indexing a checkout added with didChangeWorkspaceFolders cancels
-		// requests with ContentModified (-32801); LSP asks clients to retry them. A
-		// command is never re-run: the server may have acted on it before cancelling.
-		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
-		if (!contentModified || method === "workspace/executeCommand" || !workspaceFolderStates.get(client)?.added.size) {
-			throw err;
-		}
-		// The retry spends what is left of the first attempt's budget, the default included.
-		const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
-		const deadline = budget === undefined ? undefined : started + budget;
-		const deadlineReached = Promise.withResolvers<void>();
-		const deadlineTimer =
-			deadline === undefined ? undefined : setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+	const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
+	const deadline = budget === undefined ? undefined : Date.now() + budget;
+	let remaining = timeoutMs;
+	for (let retry = 0; ; retry++) {
 		try {
-			await untilAborted(signal, Promise.race([client.projectLoaded, deadlineReached.promise]));
-		} finally {
-			clearTimeout(deadlineTimer);
+			return await sendRequestOnce(client, method, params, signal, remaining);
+		} catch (err) {
+			// A server cancels a request with ContentModified when its state changed
+			// under it: another document was synced, a watched file changed, or a checkout
+			// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
+			// them, and while files keep changing a retry can be cancelled too. A command is
+			// never re-run: the server may have acted on it before cancelling.
+			const contentModified = err instanceof LspResponseError && err.code === LSP_CONTENT_MODIFIED;
+			const delay = CONTENT_MODIFIED_RETRY_DELAYS_MS[retry];
+			if (!contentModified || method === "workspace/executeCommand" || delay === undefined) throw err;
+			// Each retry also waits out a project load in progress and spends what is left of
+			// the first attempt's budget, the default included.
+			const paused = Promise.withResolvers<void>();
+			const deadlineReached = Promise.withResolvers<void>();
+			const pauseTimer = setTimeout(paused.resolve, delay);
+			const deadlineTimer =
+				deadline === undefined
+					? undefined
+					: setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+			try {
+				const ready = paused.promise.then(() => client.projectLoaded);
+				await untilAborted(signal, Promise.race([ready, deadlineReached.promise]));
+			} finally {
+				clearTimeout(pauseTimer);
+				clearTimeout(deadlineTimer);
+			}
+			if (deadline !== undefined && Date.now() >= deadline) throw err;
+			remaining = deadline === undefined ? undefined : deadline - Date.now();
 		}
-		if (deadline !== undefined && Date.now() >= deadline) throw err;
-		return await sendRequestOnce(
-			client,
-			method,
-			params,
-			signal,
-			deadline === undefined ? undefined : deadline - Date.now(),
-		);
 	}
 }
 

@@ -85,16 +85,16 @@ Named-service calls omit the rules whose suggested tool is `bash`, so service co
 
 ## 3) CWD validation and timeout resolution
 
-A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there. Client-terminal routing is skipped for a virtual cwd.
+A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there.
 
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when a supplied `timeout` differs from the resolved one.
 
 ## 4) Artifact allocation
 
-Local finite-command execution allocates an artifact path/id (best-effort) for truncated output storage; managed jobs allocate inside the job. Service logs use the broker, and client-terminal output uses the final inline-cap recovery path instead.
+Local finite-command execution allocates an artifact path/id (best-effort) for truncated output storage; managed jobs allocate inside the job. Service logs use the broker.
 
 - artifact allocation failure is non-fatal (execution continues without artifact spill file),
 - artifact id/path are passed into execution path for full-output persistence on truncation.
@@ -111,7 +111,7 @@ If `pty` is requested but unavailable, the call falls back to non-PTY and append
 
 A pty command runs as a shell process (`src/exec/shell-process.ts`): the embedded engine with the tool profile in a process of its own, leading the overlay's pseudo-terminal, so its programs own that terminal (`/dev/tty`, terminal signals, resize). It starts from the session shell's exports, functions and aliases, and its `local://` (spills included), `skill://` and `attachment://` paths resolve to the session's host files; other schemes are missing there.
 
-A client that supplies a terminal capability and `createTerminal` can run a non-PTY tool call remotely. The call streams terminal updates, kills on timeout, and uses the client’s exit status. Otherwise a non-PTY command runs on the embedded engine. Client terminals and PTYs do not publish shell-child IDs.
+A non-PTY command always runs on the embedded engine, also under ACP: a client's `terminal` capability is ignored. An ACP client that advertises `_meta.terminal_output` gets each output chunk for a display-only terminal (`src/modes/acp/acp-display-terminals.ts`); others get text. PTYs do not publish shell-child IDs.
 
 Print mode and non-UI RPC/tool contexts cannot use the local interactive overlay. Named services have their own broker-owned PTY and do not require a TUI.
 
@@ -175,7 +175,7 @@ The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's sha
 Session-level bang-command executions pass the session ID captured when execution starts, preserving result ownership across a branch or session transition.
 
 Tool calls use the initiating session’s persistent shell even when a command outlasts its foreground window. Variables, functions and shell options carry across calls. A session key isolates shell state; without one, reuse falls back to shell config/snapshot/env.
-Concurrent commands on one session run on separate shells. A busy session gives the next command a fork of its state before the running command. At completion, changes to variables, functions, aliases, options and traps carry back; if both calls set one name, the last finisher wins. Jobs stay in the shell that created them. A surviving fork job is still waitable and cancellable through its own `proc://` ID.
+Concurrent commands on one session run on separate shells. A busy session gives the next command a fork of its state before the running command. At completion, changes to variables, functions, aliases, options and traps carry back; if both calls set one name, the last finisher wins. Jobs stay in the shell that created them, so later calls' `wait`, `jobs` and `%N` miss a surviving fork job, and the result that left it running says so. It is still waitable and cancellable through its own `proc://` ID.
 
 `exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; `exit` and errexit mark the tool result with `[ended by exit/errexit]`, which names how the call ended without claiming what was left, so the model can tell the abort from a plain exit status. A timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
 
@@ -211,7 +211,7 @@ A `python`, `python3` or `python3.N` command does not wait for Python to start: 
 A waiting interpreter serves a command for the same interpreter binary, options and environment; per-command variables (`PI_*`, `OMP_*`, `PWD`, `OLDPWD`) may differ. These start Python the ordinary way instead:
 
 - the first command for an interpreter and environment, and one that arrives while the next interpreter is still starting;
-- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims);
+- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims) or a program that starts another interpreter (mise shims);
 - interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
 - a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
 - `ulimit` limits, and Linux while file-change tracking is on;
@@ -287,10 +287,11 @@ Both PTY and non-PTY paths use `OutputSink`.
 
 ## OutputSink semantics
 
-The bash executor builds the sink with `headBytes` and `maxColumns` from settings (`resolveOutputSinkHeadBytes` / `resolveOutputMaxColumns`).
+The bash executor builds the sink with its inline windows and `maxColumns` from settings (`resolveOutputSinkWindows` / `resolveOutputMaxColumns`).
 
-- keeps the inline body within `spillThreshold` (`DEFAULT_MAX_BYTES`, 50 KiB by default), using UTF-8-safe boundaries,
+- keeps the inline body within `spillThreshold` (`tools.artifactSpillThreshold`, 50 KiB by default), using UTF-8-safe boundaries,
 - when `headBytes > 0` (`tools.artifactHeadBytes`, default 20 KiB) it reserves a **head** window within that same budget and uses the remainder for a rolling **tail**; head retention is capped at half the total budget, and `dump()` splices in a middle-elision marker when necessary,
+- once output exceeds `spillThreshold`, the inline tail is cut to `tailBytes` (`tools.artifactTailBytes`, default 20 KiB) and each of the head and tail windows to `tailLines` lines (`tools.artifactTailLines`, default 500),
 - per-line column cap: when `maxColumns > 0` (`tools.outputMaxColumns`, default 768 bytes) over-wide lines are ellipsis-truncated at write time and the rest of the line is dropped,
 - tracks total bytes/lines seen,
 - mirrors the sanitized, uncapped text stream to the artifact file when output overflows, a column cap dropped bytes, or the file is already active; the artifact file is capped at `tools.artifactMaxBytes` (default 16 MB: the first 3 MB plus a rolling tail, joined by an `[ARTIFACT TRUNCATED: …]` notice; `0` = unbounded),
@@ -310,7 +311,7 @@ The bash executor builds the sink with `headBytes` and `maxColumns` from setting
 
 ### Long-output caveat
 
-Runtime truncation is byte-threshold based in `OutputSink` (50 KiB shared head/tail budget by default, plus marker text). It does not enforce a hard line-count cap in this code path.
+Runtime truncation is threshold based in `OutputSink`: output up to `tools.artifactSpillThreshold` stays whole; past it, the head and tail windows above (plus marker text) are kept inline.
 
 Kitty direct-image and Sixel frames are extracted before text sanitization/truncation and returned as image content. Their control bytes are not preserved as ordinary artifact text.
 

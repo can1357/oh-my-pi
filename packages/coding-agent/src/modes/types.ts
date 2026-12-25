@@ -3,7 +3,7 @@ import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
-import type { RichTextPart, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
 import type { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
@@ -35,6 +35,7 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
+import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
@@ -73,6 +74,7 @@ import type {
 	WorkingSpec,
 } from "../ui/dock";
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
 	BlockOptions,
@@ -92,6 +94,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
+import type { BtwAsideStage, BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
@@ -311,8 +314,8 @@ export interface PresentAssistantOptions {
 	readonly contentOffset?: number;
 	/** Mount before this block instead of at the transcript's end. */
 	readonly before?: TranscriptBlock;
-	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
-	readonly tone?: TspTone;
+	/** The voice model's spoken words, rather than a written reply. */
+	readonly spoken?: boolean;
 }
 
 /** A tool call about to get its transcript block. */
@@ -536,6 +539,13 @@ export interface InteractiveModeContext {
 	readonly sessionName: string | undefined;
 	/** Session the transcript/editor/status are attached to: the focused agent's, else `session`. */
 	readonly viewSession: AgentViewSession;
+	/**
+	 * The session a session-scoped command (`/session`, `/context`, `/tools`, `/dump`, …) acts on:
+	 * {@link viewSession} when it is homed on this thread (main, or a focused in-process subagent), so a
+	 * focused view runs the same command against the agent it shows. Warns and returns undefined while a
+	 * worker-homed subagent is focused: its full session lives on that worker.
+	 */
+	commandSession(): AgentSession | undefined;
 	/** Bind idle maintenance to the given view (default: the current one), or release the UI activity binding on null. */
 	syncIdleMaintenanceView(target?: AgentViewSession | null): void;
 	/** Id of the focused agent, undefined when the main session is attached. */
@@ -686,7 +696,8 @@ export interface InteractiveModeContext {
 	 * thinking content.
 	 */
 	readonly effectiveHideThinkingBlock: boolean;
-	readonly assistantImagesVisible: boolean;
+	/** The view's settings for figures in answers. */
+	readonly figureDisplay: FigureDisplay;
 	/** Whether the viewed session's tables get charts: the main session's do, a focused subagent's do not. */
 	readonly tableChartsVisible: boolean;
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
@@ -920,7 +931,7 @@ export interface InteractiveModeContext {
 	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
 	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
 	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
-	 * the turn already produced output; the caller then stops it the ordinary way.
+	 * the turn already produced output or no user prompt started it; the caller then stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
@@ -1023,8 +1034,11 @@ export interface InteractiveModeContext {
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
-	/** Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in place). */
-	rebuildChatFromMessages(): void;
+	/**
+	 * Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in
+	 * place). `reuseRows`: in Tern, keep the rows whose message and presentation did not change (a compaction).
+	 */
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;
@@ -1075,7 +1089,7 @@ export interface InteractiveModeContext {
 	/** Space-bar push-to-talk into `target`: a recognized hold starts dictation and its release stops
 	 *  it. Gated on `stt.enabled`, so a disabled STT leaves the space bar typing normally. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
-	/** Start or stop the Codex-backed realtime voice session. */
+	/** Start or stop the realtime voice session. */
 	handleLiveCommand(): Promise<void>;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
@@ -1119,7 +1133,13 @@ export interface InteractiveModeContext {
 	showSessionPinSelector(): Promise<void>;
 	showResetUsageSelector(): Promise<void>;
 	showProviderSetup(): Promise<void>;
-	showHookConfirm(title: string, message: string, dialogOptions?: InteractiveSelectorDialogOptions): Promise<boolean>;
+	/** A yes/no question; it reports a `permission` (blocked) unless `extra.kind` says otherwise (`user`: the user asked for it). */
+	showHookConfirm(
+		title: string,
+		message: string,
+		dialogOptions?: InteractiveSelectorDialogOptions,
+		extra?: { kind?: DialogKind },
+	): Promise<boolean>;
 	showDebugSelector(): Promise<void>;
 	/** Run debug tool `id` directly (`/debug <tool>`); warns when no tool has that id. */
 	runDebugTool(id: string): Promise<void>;
@@ -1150,6 +1170,8 @@ export interface InteractiveModeContext {
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
+	/** Whether an ask waits above the composer: a plain message sent then skips it, or with `interruptMode: wait` stays queued until it ends. */
+	readonly isAskWaiting: boolean;
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */
 	focusAsk(): boolean;
 	/** Cancels the ask waiting above the composer, as its Cancel does; false when none waits. */
@@ -1160,6 +1182,10 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** Optimistically stages a mid-turn aside card immediately on Enter while allowing double-Enter bypass. */
+	stageBtwAside?(message: BtwSpanMessage): BtwAsideStage | undefined;
+	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
+	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
@@ -1177,6 +1203,12 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
+	/** The fold key (`app.btw.fold`, Alt+S): fold the newest mid-turn aside or /btw note, or open it again. */
+	handleBtwFoldKey(): boolean;
+	/** Tab on an empty draft: fold the newest open mid-turn aside (`steeringTarget: aside`); false when Tab is the composer's. */
+	handleBtwTabKey(): boolean;
+	/** Fold the run's latest mid-turn aside once answered (as an ask or approval prompt opens). */
+	foldAnsweredAside?(): void;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,
@@ -1276,6 +1308,8 @@ export interface InteractiveModeContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined>;
+	/** Ask how to keep a pasted secret: protect it (named or for this session) or paste it as text. */
+	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined>;
 	invalidateSecretsAutocomplete(): void;
 	hideHookInput(): void;
 	showHookEditor(

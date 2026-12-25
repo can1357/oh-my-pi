@@ -28,6 +28,14 @@ export interface OwnerWake {
 	readonly agents: readonly string[];
 }
 
+/** A known answer, or which owner-side sources can still wake the session. */
+export type PendingWake = boolean | "jobs" | "jobs-or-agents";
+
+/** Evaluate a pending-wake decision over the owner-side sources that the session allows. */
+export function hasOwnerWake(wake: OwnerWake, sources: "jobs" | "jobs-or-agents"): boolean {
+	return wake.jobsWake || (sources === "jobs-or-agents" && wake.agents.length > 0);
+}
+
 const NO_WAKE: OwnerWake = { jobs: [], jobsWake: false, agents: [] };
 
 /**

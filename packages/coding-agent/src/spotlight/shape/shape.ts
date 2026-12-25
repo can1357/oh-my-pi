@@ -10,10 +10,9 @@
  * of lines already seen that pay for their marker.
  */
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
+import { countNewlines, spillUrl, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
 import { isMarkdownPath } from "../../utils/lang-from-path";
-import { splitPathAndSel } from "../../tools/details/read";
 import shapeIntentProbe from "../../prompts/spotlight/shape-intent-probe.md" with { type: "text" };
 import shapeProbe from "../../prompts/spotlight/shape-probe.md" with { type: "text" };
 import shapeRule from "../../prompts/spotlight/shape-rule.md" with { type: "text" };
@@ -47,6 +46,7 @@ import { type CallCuts, noteCall, noteShown, type ShapeState } from "./state";
 import { shapeTestRun } from "./test-runs";
 import { fileSpans, runSpan, type SourcePeak, type Span, type View } from "./view";
 import {
+	diffHeaders,
 	fillSmallGaps,
 	foldDividers,
 	keepCommitHeaders,
@@ -60,6 +60,8 @@ import {
 	isDiff,
 	isGrid,
 	keepHeadings,
+	tableOf,
+	tableStructure,
 	type Window,
 	witnessedRuns,
 } from "./window";
@@ -123,12 +125,13 @@ const VALVE_OVER = 3_900;
 const PROGRAM_SCALE = 2;
 /**
  * Results shaped earlier, source reads, sub-agent reports, edit results, and pull request and issue threads are left
- * whole up to this size; a source read this short is not outlined either.
+ * whole up to this size; a source read this short is not outlined either. A multi-line `:raw` read past it shows its
+ * first lines ({@link truncateRaw}).
  */
 const EXEMPT_MAX = 12_000;
 /**
  * A source `read` is shown whole up to this size; a longer whole-file read is outlined (bodies the conversation names
- * stay open), while a longer ranged or `:raw` read is cut against the call's intent without double-stacking an outline.
+ * stay open), while a longer ranged read is cut against the call's intent without double-stacking an outline.
  */
 const READ_WHOLE = 3_000;
 /** An outlined whole-file read longer than this is cut to the window like any long result. */
@@ -148,9 +151,46 @@ const SHORT_LINES = 40;
 export const MIN_SAVED_TOKENS = 100;
 /** Higher floor for `read` window/outline cuts: small read cuts trigger re-reads that outweigh minor token savings. */
 const READ_MIN_SAVED_TOKENS = 250;
-/** Lines longer than this keep their first {@link LINE_KEEP} characters. */
+/** Lines longer than this keep {@link LINE_KEEP} characters plus a marker for the omitted text. */
 const MAX_LINE = 400;
 const LINE_KEEP = 280;
+const LINE_MARKER = 36;
+
+/**
+ * Line `i` cut to {@link LINE_KEEP} characters, naming its own line `at` in the gap. A Git header keeps its filename,
+ * and a rename or copy also the directory that changed, behind a gap of its own.
+ */
+function capLine(lines: readonly string[], i: number, at: number, gitHeader: boolean): string {
+	const line = lines[i];
+	const marker = (n: number) => (n ? ` …[+${n.toLocaleString("en-US")} chars: line ${at}]` : "");
+	const gap = line.length - LINE_KEEP;
+	if (!gitHeader) return line.slice(0, LINE_KEEP) + marker(gap);
+
+	const tail = Math.max(line.length - 256, line.lastIndexOf("/"));
+	const head = tail - gap;
+	const move = /^(?:\d+\|)?(?:rename|copy) (from|to) /.exec(line);
+	const other = move && lines[i + (move[1] === "from" ? 1 : -1)];
+	if (move && other) {
+		let last = line.length - 1;
+		while (last >= head && line[last] === other.at(last - line.length)) last--;
+		const prefix = move[0].length - 1;
+		const room = head - prefix - LINE_MARKER;
+		if (last >= head && last < tail && room > 0) {
+			// The gap would swallow the last difference: spend the head on its directory, less the second marker.
+			const start = Math.min(Math.max(line.lastIndexOf("/", last), last - room + 1), tail - room);
+			const end = start + room;
+			return (
+				line.slice(0, prefix) +
+				marker(start - prefix) +
+				line.slice(start, end) +
+				marker(tail - end) +
+				line.slice(tail)
+			);
+		}
+	}
+	return line.slice(0, head) + marker(gap) + line.slice(tail);
+}
+
 /** A numpy scalar's repr (`np.float64(103.6)`), printed as its number. */
 const NP_SCALAR = /np\.(?:float|int|uint)\d*\(([-+\d.e]+|nan|inf)\)/g;
 /** The verbatim-copy pointer at the end of a compaction header, dropped when the valve cuts the result again. */
@@ -166,16 +206,31 @@ const INSTRUCTION_DOC = /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI|SKILL|CONTRIBUTING)\.md
 const THREAD_READ = /^(?:pr|issue):\/\/(?:[^?#]*\/)?(?<!diff\/)\d+(?:[?#].*)?$/i;
 
 /**
- * Whether a `:raw` read bypasses shaping completely: short verbatim snippets (≤ {@link READ_WHOLE}), single-line wide
- * reads (`:raw:N-N`, zero newlines), or raw HTTP/HTTPS fetches. Wider multi-line local `:raw` reads still run through
- * seen-collapse and the Spotlight valve (without outlining or column-capping) so `:raw` cannot act as an unlimited
- * bypass, while narrow recoveries/re-asks still come back whole.
+ * A `:raw` read too wide to show whole: its first whole lines within {@link EXEMPT_MAX} characters (at least one),
+ * exactly as read, then a note naming the lines shown and the next range a `:raw` read shows whole. `:raw` is never
+ * cut by relevance, and a wide read cannot stand in for a whole unshaped file. Undefined when the read fits, holds one
+ * line (`:raw:N-N`, which line-width notices point at), or fetched a URL.
  */
-function isRawBypass(input: ShapeInput): boolean {
-	if (input.raw !== true) return false;
-	if (input.text.length <= READ_WHOLE) return true;
-	if (countNewlines(input.text) === 0) return true;
-	return /^https?:\/\//i.test((input.path ?? "").trim());
+function truncateRaw(input: ShapeInput): string | undefined {
+	const target = (input.path ?? "").trim();
+	if (input.text.length <= EXEMPT_MAX || countNewlines(input.text) === 0 || /^https?:\/\//i.test(target)) {
+		return undefined;
+	}
+	const block = subjectOf(input);
+	const lines = block?.view.lines ?? input.text.split("\n");
+	// The end of the longest run of whole lines from `from` within EXEMPT_MAX characters, at least one line.
+	const fit = (from: number) => {
+		let end = from + 1;
+		let chars = lines[from].length;
+		while (end < lines.length && chars + 1 + lines[end].length <= EXEMPT_MAX) chars += 1 + lines[end++].length;
+		return end;
+	};
+	const shown = fit(0);
+	if (shown === lines.length) return undefined;
+	const first = input.read?.firstLine ?? 1;
+	const file = splitPathAndSel(target).path;
+	const note = `[:raw truncated at ${EXEMPT_MAX} chars: lines ${first}-${first + shown - 1} of ${first}-${first + lines.length - 1} shown verbatim. Read on with ${file}:${first + shown}-${first + fit(shown) - 1}:raw.]`;
+	return `${block?.before ?? ""}${lines.slice(0, shown).join("\n")}\n${note}${block?.after ?? ""}`;
 }
 
 /**
@@ -250,21 +305,14 @@ async function base(run: Run, subject: Subject): Promise<Base> {
 	if (input.read) {
 		let recovery = false;
 		if (SOURCE_PATH.test(input.read.path)) {
-			if (input.raw) {
-				// Wide `:raw` reads skip outlining (verbatim lines) and go straight to seen-collapse + Spotlight window.
-				recovery = await trackReadRecovery(run);
-			} else {
-				const o = await outlineRead(run, READ_WHOLE);
-				if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
-				recovery = o.recovery;
-			}
+			const o = await outlineRead(run, READ_WHOLE);
+			if (o.view) return { view: o.view, steps: ["outline"], recovery: false };
+			recovery = o.recovery;
 		}
-		if (!input.raw) {
-			const doc = await foldReadDoc(run);
-			if (doc) return { view: doc, steps: ["docs"], recovery };
-			const dump = await shapeDumpRead(run);
-			if (dump) return { view: dump, steps: ["dump"], recovery };
-		}
+		const doc = await foldReadDoc(run);
+		if (doc) return { view: doc, steps: ["docs"], recovery };
+		const dump = await shapeDumpRead(run);
+		if (dump) return { view: dump, steps: ["dump"], recovery };
 		return { view: subject.view, steps: [], recovery };
 	}
 	const command = input.command ?? "";
@@ -408,15 +456,16 @@ const cutFooter = (url: string) => `[cut: ${url}]`;
  * Lines the call's intent names, which a cut chooses first: those holding a word of the intent that few lines hold
  * (the agent asked for that line now, beside this result) and, for a word too common to name one, its first and last
  * lines. A seen-collapse still hides them: the agent has them in its context already, and re-showing seen lines an
- * intent named cost more than the reads it spared.
+ * intent named cost more than the reads it spared. A table's structure names none: column names say what the rows
+ * hold, and the window shows them with the rows ({@link tableOf}).
  */
-function intentLines(run: Run, lines: readonly string[]): boolean[] {
+function intentLines(run: Run, lines: readonly string[], table: readonly number[]): boolean[] {
 	const named = Array.from<boolean>({ length: lines.length }).fill(false);
 	const asked = words(run.ctx.intent);
 	if (!asked.size) return named;
 	const hits = new Map<string, number[]>();
 	lines.forEach((line, i) => {
-		if (MARKER.test(line)) return;
+		if (MARKER.test(line) || tableStructure(table, i)) return;
 		for (const w of words(line)) {
 			if (!asked.has(w)) continue;
 			const at = hits.get(w);
@@ -454,7 +503,7 @@ function seenKeeps(run: Run, lines: readonly string[]): boolean[] {
 /** Qualify passages by their witnessed pairs, then charge one marker per contiguous omission. */
 function payingRuns(run: Run, view: View, minRun: number, keep: readonly boolean[]): boolean[] {
 	const { lines } = view;
-	const mask = witnessedRuns(lines, run.state.context, run.state.provisional, minRun, keep);
+	const mask = witnessedRuns(lines, [run.state.context, run.state.provisional, run.wrote], minRun, keep);
 	for (let i = 0; i < lines.length;) {
 		if (!mask[i]) {
 			i++;
@@ -532,8 +581,13 @@ async function shapeSubject(
 	const keep = seenKeeps(run, lines);
 	const witnessed = payingRuns(run, view, short ? SHORT_SEEN_RUN : SEEN_RUN, keep);
 	if (short && !witnessed.includes(true)) return { view, steps };
-	const capLines = !short && !input.raw;
-	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
+	// Count a previously seen file header with the new changes that still need it, before testing the exemption.
+	const raw = input.read?.lines ?? lines;
+	const diff = isDiff(raw);
+	// Renames, mode changes and binary diffs can name files without any unified hunks.
+	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
+	const capLines = !short;
+	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + LINE_MARKER : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {
 		if (!witnessed[i]) shown += width[i] + 1;
@@ -561,7 +615,6 @@ async function shapeSubject(
 	// A diff is reviewed whole: each cut one a review needed its hidden lines (4 of 4). Searches and filtered commands
 	// get no such pass: cut, 2% of `grep` results and 11% of filtered commands were read back, costing a fraction of
 	// what showing them whole up to 12k added.
-	const diff = isDiff(input.read?.lines ?? lines);
 	const search =
 		!input.read &&
 		!program &&
@@ -569,11 +622,11 @@ async function shapeSubject(
 		!diff &&
 		(SEARCH_TOOLS.has(input.tool) || (input.tool === "bash" && isSearch(command)));
 	// Clean outlines/docs stay intact up to OUTLINE_WHOLE (avoiding outline+window clawbacks on both whole and ranged
-	// source reads); unoutlined picked ranges, wide `:raw` reads, and shell-printed source stay whole up to READ_WHOLE.
+	// source reads); unoutlined picked ranges and shell-printed source stay whole up to READ_WHOLE.
 	const exemptMax =
 		input.read && folded
 			? OUTLINE_WHOLE
-			: input.read?.selected || input.raw || (sourceRead && !input.read)
+			: input.read?.selected || (sourceRead && !input.read)
 				? READ_WHOLE
 				: EXEMPT_MAX;
 	const exempt = ((folded || sourceRead || report || diff) && shown <= exemptMax) || isGrid(lines);
@@ -591,8 +644,9 @@ async function shapeSubject(
 		const spot = b.view.scores ?? (await scoreLines(run, lines, origin));
 		const { density, order } = rankLines(lines, spot ?? headTail(lines.length));
 		uniform = input.read || source?.length ? undefined : uniformShape(lines, witnessed);
+		const table = tableOf(lines);
 		// The lines the call asks for: those its intent names and command output's last line.
-		const asked = intentLines(run, lines).map((named, i) => named || keep[i]);
+		const asked = intentLines(run, lines, table).map((named, i) => named || keep[i]);
 		const forced = lines.map(
 			(l, i) =>
 				(MARKER.test(l) && l.length < 200) ||
@@ -627,6 +681,8 @@ async function shapeSubject(
 			ctx: uniform ? 0 : 1,
 			head: 3,
 			tail: 4,
+			table,
+			diff: headers,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {
@@ -685,9 +741,8 @@ async function shapeSubject(
 			const l = lines[i];
 			if (capLines && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
-				out.push(
-					`${l.slice(0, LINE_KEEP)} …[+${(l.length - LINE_KEEP).toLocaleString("en-US")} chars: line ${at}]`,
-				);
+				const header = headers?.[i];
+				out.push(capLine(lines, i, at, !!header && i <= header.end));
 				shortened++;
 			} else out.push(l);
 			outSpans.push(spans?.[i] ?? null);
@@ -829,7 +884,8 @@ export async function shapeBlock(
 	// Another tool's command is its arguments as JSON, which may name an artifact in passing: its `path` decides.
 	const target = shapesItself(input.tool) ? (input.command ?? input.path) : input.path;
 	const pageBack = isPageBack(target ?? "");
-	const rawRead = !pageBack && isRawBypass(input);
+	const rawRead = !pageBack && input.raw === true;
+	const rawHead = rawRead ? truncateRaw(input) : undefined;
 	const seenOnly = !pageBack && !rawRead && isSeenOnlyRead(input);
 	const wholeRead = !pageBack && !rawRead && !seenOnly && isWholeRead(input);
 	const shortChars = SEARCH_TOOLS.has(input.tool) ? SEARCH_VALVE_OVER : SHORT_CHARS;
@@ -855,12 +911,18 @@ export async function shapeBlock(
 		hid: new Set(),
 		collapsed: new Set(),
 		folds: new Map(),
+		wrote: cuts.wrote,
 	};
 	let text = input.text;
 	let steps: string[] = [];
 	if (pageBack) bump(run, "pageBacks");
-	else if (rawRead) bump(run, "rawReads");
-	else if (wholeRead) bump(run, "wholeReads");
+	else if (rawRead) {
+		bump(run, "rawReads");
+		if (rawHead !== undefined) {
+			text = rawHead;
+			steps = ["raw-truncated"];
+		}
+	} else if (wholeRead) bump(run, "wholeReads");
 	else if (subject) {
 		if (short) bump(run, "short");
 		const shaped = await shapeSubject(
@@ -877,7 +939,8 @@ export async function shapeBlock(
 			else if (seenOnly) bump(run, "wholeReads");
 		}
 	} else if (input.read) bump(run, "unlocated");
-	if (!subject && input.read && state.folded.size) await trackReadRecovery(run);
+	// A truncated `:raw` read shows only its head: the folded spans it would recover stay open.
+	if (!subject && rawHead === undefined && input.read && state.folded.size) await trackReadRecovery(run);
 	// A changed command output leads with how the command ended: a cut can hide the lines that say so.
 	if (text !== input.text && input.exitCode !== undefined && !input.read) {
 		text = `[exit code ${input.exitCode}]\n${text}`;

@@ -68,6 +68,7 @@ function setup(
 			overlays,
 			focused,
 			focus: (node: UiNode | null) => focused.set(node ?? home),
+			native: () => false,
 			size: () => ({ columns: 120, rows: 40 }),
 		},
 		collabGuest: { agentRegistry: agents, hubRemote: undefined },

@@ -146,7 +146,7 @@ fn now() -> Duration {
 
 /// The session's last input tick, from any source.
 #[cfg(target_os = "windows")]
-fn last_input_tick() -> Option<u32> {
+pub(super) fn last_input_tick() -> Option<u32> {
 	let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
 	// SAFETY: `info` is writable and its size is set.
 	(unsafe { GetLastInputInfo(&raw mut info) } != 0).then_some(info.dwTime)
@@ -181,7 +181,7 @@ impl Sending {
 
 /// The newest input that was not OMP's.
 #[cfg(target_os = "windows")]
-fn last_input() -> CoreResult<Option<Duration>> {
+pub(super) fn last_input() -> CoreResult<Option<Duration>> {
 	let mut history = HISTORY.lock();
 	let tick = last_input_tick().ok_or_else(|| {
 		DesktopError::input_failed(
@@ -195,7 +195,7 @@ fn last_input() -> CoreResult<Option<Duration>> {
 /// Whether a mouse button or modifier reads as held down, which would change
 /// what the takeover's own input does.
 #[cfg(target_os = "windows")]
-fn input_held() -> bool {
+pub(super) fn input_held() -> bool {
 	[
 		VK_LBUTTON,
 		VK_RBUTTON,

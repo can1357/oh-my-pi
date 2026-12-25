@@ -7,12 +7,24 @@ import {
 	type UsageResetCredits,
 } from "@oh-my-pi/pi-ai";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { formatKwh, formatRemaining } from "../slash-commands/helpers/usage-amounts";
 import { previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
 
 const ULTRA = "google-ai-ultra";
 
-/** Show both sides of the pooled allowance, preserving the last 0.1% before exhaustion. */
+/** Show both sides of the allowance; Ultra's pooled one preserves the last 0.1% before exhaustion. */
 export function formatAllowance(limit: UsageLimit): string | undefined {
+	if (limit.scope.provider === "neuralwatt") {
+		const { used, limit: total, remaining, unit } = limit.amount;
+		if (remaining === undefined) return undefined;
+		const left = formatRemaining(remaining, unit);
+		if (used === undefined || total === undefined) return left;
+		const spent =
+			unit === "usd"
+				? `$${used.toFixed(2)} / $${total.toFixed(2)}`
+				: `${Number(used.toFixed(4))} / ${formatKwh(total)}`;
+		return `${spent} · ${left}`;
+	}
 	if (limit.scope.provider !== ULTRA) return undefined;
 	const fraction = resolveUsedFraction(limit);
 	if (fraction === undefined) return undefined;

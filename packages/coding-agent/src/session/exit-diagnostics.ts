@@ -185,8 +185,10 @@ interface UnfinishedTurn {
  * was retrying (after Esc and `/retry`) still counts as unfinished, and so does a custom
  * message prompt (an extension's `triggerTurn`, which is a `custom_message` entry, not a
  * `message`) before or after the snapshot. A custom message after an answer with no
- * snapshot is not the tail, as before. A `/clear` boundary ends the scan like such a
- * finished answer: earlier entries never form the tail.
+ * snapshot is not the tail, as before. A command the user ran (`!`, `$`) is never the
+ * tail: it neither starts nor ends a turn, so a turn that had finished before it stays
+ * finished (`!omp update` then `/restart` reruns nothing). A `/clear` boundary ends the
+ * scan like such a finished answer: earlier entries never form the tail.
  */
 function findTailIndex(entries: readonly SessionEntry[]): number {
 	let snapshotIndex = -1;
@@ -199,6 +201,7 @@ function findTailIndex(entries: readonly SessionEntry[]): number {
 			continue;
 		}
 		if (entry.type !== "message") continue;
+		if (entry.message.role === "bashExecution" || entry.message.role === "pythonExecution") continue;
 		if (isEvalStateContext(entry.message)) {
 			if (snapshotIndex < 0) snapshotIndex = index;
 			continue;
@@ -593,23 +596,18 @@ export function describePendingToolCalls(entries: readonly SessionEntry[]): stri
 	return `Previous session ended while ${pending.length} ${noun} remained pending: ${formatted}. The prior OMP process exited before recording tool result(s).`;
 }
 
-interface InterruptedBashJob {
-	id: string;
-	label: string;
-}
-
 function isSettledJobStatus(status: unknown): boolean {
 	return status === "completed" || status === "failed" || status === "cancelled";
 }
 
-function forgetSettledJob(value: unknown, running: Map<string, InterruptedBashJob>, delivered = false): void {
+function forgetSettledJob(value: unknown, running: Map<string, string>, delivered = false): void {
 	if (!isObject(value)) return;
 	const id = typeof value.id === "string" ? value.id : typeof value.jobId === "string" ? value.jobId : undefined;
 	if (id && (delivered || isSettledJobStatus(value.status))) running.delete(id);
 }
 
 /** Remove jobs whose persisted delivery/snapshot already established a terminal outcome. */
-function forgetSettledJobDetails(details: unknown, running: Map<string, InterruptedBashJob>, delivered = false): void {
+function forgetSettledJobDetails(details: unknown, running: Map<string, string>, delivered = false): void {
 	if (!isObject(details)) return;
 	if (Array.isArray(details.jobs)) {
 		for (const job of details.jobs) forgetSettledJob(job, running, delivered);
@@ -637,7 +635,7 @@ export function restoreTerminatedBashJobs(
 	ownerId: string | undefined,
 ): void {
 	const commands = new Map<string, string>();
-	const running = new Map<string, InterruptedBashJob>();
+	const running = new Map<string, string>();
 	const start = entries.findLastIndex(entry => entry.type === "reset_boundary") + 1;
 	for (let index = start; index < entries.length; index++) {
 		const entry = entries[index]!;
@@ -660,14 +658,23 @@ export function restoreTerminatedBashJobs(
 		}
 		if (message.role === "toolResult") {
 			const details = message.details;
-			if (message.toolName === "bash" && isObject(details) && isObject(details.async)) {
+			if ((message.toolName === "bash" || message.toolName === "eval") && isObject(details)) {
+				if (Array.isArray(details.backgroundJobs)) {
+					for (const job of details.backgroundJobs) {
+						if (isObject(job) && typeof job.id === "string") {
+							running.set(job.id, typeof job.label === "string" && job.label ? job.label : job.id);
+						}
+					}
+				}
 				const async = details.async;
-				if (async.type === "bash" && typeof async.jobId === "string") {
+				if (
+					message.toolName === "bash" &&
+					isObject(async) &&
+					async.type === "bash" &&
+					typeof async.jobId === "string"
+				) {
 					if (async.state === "running") {
-						running.set(async.jobId, {
-							id: async.jobId,
-							label: commands.get(message.toolCallId) ?? async.jobId,
-						});
+						running.set(async.jobId, commands.get(message.toolCallId) ?? async.jobId);
 					} else if (isSettledJobStatus(async.state)) {
 						running.delete(async.jobId);
 					}
@@ -681,13 +688,13 @@ export function restoreTerminatedBashJobs(
 		}
 	}
 
-	for (const job of running.values()) {
-		if (manager.getJob(job.id)) continue;
+	for (const [id, label] of running) {
+		if (manager.getJob(id)) continue;
 		manager.publishFailed(
 			"bash",
-			job.label,
-			`Previous OMP process exited before background job ${job.id} delivered its final result; its outcome is unknown. Its subprocess may still be running or may have partially completed — verify before rerunning.`,
-			{ id: job.id, ownerId },
+			label,
+			`Previous OMP process exited before background job ${id} delivered its final result; its outcome is unknown. Its subprocess may still be running or may have partially completed — verify before rerunning.`,
+			{ id, ownerId },
 		);
 	}
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildParams, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -103,7 +104,7 @@ async function capture(
 		return sse([chatChunk({ content: "ok" }, null), chatChunk({}, "stop")], "data: [DONE]\n\n");
 	};
 	const stream = surfaces[surface] as typeof streamSimple;
-	await finish(stream(model, requestContext, { apiKey: "test-key", ...options, fetch }));
+	await finish(stream(model, requestContext, { apiKey: "test-key", textToolCalls: true, ...options, fetch }));
 	expect(requests).toHaveLength(1);
 	return requests[0]!;
 }
@@ -320,11 +321,13 @@ describe("OpenRouter Responses request shape", () => {
 });
 
 describe("OpenRouter Responses leaked tool-call healing", () => {
+	// OpenRouter has native tool calls, so no rule heals there: each model opts in through `compat`,
+	// as a custom provider on a server without a tool parser does.
 	// Each grammar's call arrives split mid-token, as streamed deltas do.
 	it.each([
 		{
 			grammar: "DeepSeek DSML",
-			model: () => pseudoModel({ id: "deepseek/deepseek-v4.1-flash" }),
+			model: () => pseudoModel({ id: "deepseek/deepseek-v4.1-flash" }, { streamMarkupHealingPattern: "dsml" }),
 			deltas: [
 				"Checking the build.\n<｜DSML｜tool_",
 				'calls>\n<｜DSML｜invoke name="bash">\n<｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜par',
@@ -335,7 +338,7 @@ describe("OpenRouter Responses leaked tool-call healing", () => {
 		},
 		{
 			grammar: "Kimi section tokens",
-			model: () => pseudoModel({ id: "moonshotai/kimi-k2" }),
+			model: () => pseudoModel({ id: "moonshotai/kimi-k2" }, { streamMarkupHealingPattern: "kimi" }),
 			deltas: [
 				"I'll read it. <|tool_calls_section_begin|><|tool_call_be",
 				'gin|>functions.read:0<|tool_call_argument_begin|>{"path":"src/in',
@@ -353,7 +356,9 @@ describe("OpenRouter Responses leaked tool-call healing", () => {
 		},
 	])("turns a leaked $grammar tool call into a live structured call", async ({ model, deltas, text, call }) => {
 		const fetch: FetchImpl = async () => textResponse(deltas);
-		const { message, events } = await finish(streamSimple(model(), context, { apiKey: "test-key", fetch }));
+		const { message, events } = await finish(
+			streamSimple(model(), context, { apiKey: "test-key", fetch, textToolCalls: true }),
+		);
 
 		expect(message.stopReason).toBe("toolUse");
 		expect(message.content).toEqual([

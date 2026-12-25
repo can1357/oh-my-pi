@@ -801,6 +801,59 @@ describe("spotlight shaping", () => {
 		expect(out.text).toContain('"gen:rpc": "bun scripts/gen-rpc/index.ts"');
 	});
 
+	it("cuts per-case tables to the hot rows, each under its title and column names, within the window", async () => {
+		// Every table repeats the same long column names, which hold every word the intent names.
+		const columns =
+			"| framework | fps | CPU / frame (ms) | CPU (% of a core) | X server CPU / frame (ms) | interval p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | GPU busy (%) | > 1.5× p50 (%) | > 25 ms (%) | peak PSS (MiB) | launch → first frame (ms) | processes | threads | valid / runs | noisy |";
+		const rule = `| --- |${" ---: |".repeat(17)}`;
+		const cases = ["list", "list-idiomatic", "text", "grid", "anim"];
+		const tables = cases.map((name, c) => ({
+			name,
+			rows: ["StencilKit", "Electron", "GPUI", "Rune"].map((framework, k) => {
+				const cells = Array.from({ length: 17 }, (_, v) => {
+					const x = ((c * 131 + k * 17 + v * 7) % 900) + 10;
+					return `${x}.${v % 10} [${x - 1}–${x + 1}]`;
+				});
+				return `| ${framework} | ${cells.join(" | ")} |`;
+			}),
+		}));
+		const text = [
+			"# ui-bench 2026-12-19 on xeon.internal (unthrottled)",
+			"",
+			"Median [p25–p75] over the valid measured runs; warmups excluded.",
+			"",
+			...tables.flatMap(t => [`## ${t.name}`, "", columns, rule, ...t.rows, ""]),
+		].join("\n");
+		const hot = tables[3].rows[3];
+
+		const out = await shape(bash("cat results.md", text), {
+			ctx: {
+				intent: "Pull the results and read the per-case tables (fps, CPU/frame, memory, launch, noisy/valid flags)",
+			},
+			rank: item => (item === hot ? 1 : item === columns ? 0.9 : item.startsWith("| ") ? 0.5 : 0.1),
+		});
+
+		const shown = out.text.split("\n");
+		expect(shown).toContain(hot);
+		let titled = 0;
+		for (const t of tables) {
+			const rows = t.rows.map(row => shown.indexOf(row)).filter(at => at >= 0);
+			if (!rows.length) continue;
+			titled++;
+			for (const at of rows) {
+				const title = shown.lastIndexOf(`## ${t.name}`, at);
+				expect(title).toBeGreaterThanOrEqual(0);
+				const above = shown.slice(title + 1, at);
+				expect(above.filter(line => line.startsWith("## "))).toEqual([]);
+				expect(above).toContain(columns);
+				expect(above).toContain(rule);
+			}
+		}
+		// Column names never show on their own, and what they cost stays inside the window.
+		expect(shown.filter(line => line === columns)).toHaveLength(titled);
+		expect(out.text.length).toBeLessThan(3_200);
+	});
+
 	it("counts the lines that differ in uniform output by their own shapes", async () => {
 		const lines = Array.from({ length: 1500 }, (_, k) => {
 			const i = k + 1;
@@ -907,6 +960,155 @@ describe("spotlight shaping", () => {
 		expect(diff(260).length).toBeGreaterThan(8_000);
 		expect((await run("git diff master -- quickjs.c", diff(260))).text).toBe(diff(260));
 		expect((await run("git diff master -- quickjs.c", diff(500))).text).not.toBe(diff(500));
+	});
+
+	it("traces capped output even when a NumPy scalar in the omitted text was shortened", async () => {
+		const lines = rows(6).map(row => `${row}${"1.2, ".repeat(100)}np.float64(3.4)`);
+		const out = await shape(bash("python simulation.py", lines.join("\n")));
+		expect(out.text).not.toContain("np.float64");
+		expect(out.lines?.map.slice(0, lines.length)).toEqual([1, 2, 3, 4, 5, 6]);
+	});
+
+	it("keeps a cut diff's selected changes under their own file, including both paths of a rename", async () => {
+		const changes = rows(90);
+		const lines = ["cache", "queue", "worker"].flatMap(name => {
+			const old = name === "queue" ? "jobs" : name;
+			return [
+				`diff --git a/${old}.ts b/${name}.ts`,
+				...(old === name ? [] : ["similarity index 80%", "rename from jobs.ts", "rename to queue.ts"]),
+				"index 1234567..abcdef0 100644",
+				`--- a/${old}.ts`,
+				`+++ b/${name}.ts`,
+				"@@ -1 +1,91 @@",
+				"", // Blank context with diff.suppressBlankEmpty.
+				...changes.map(row => `+${name} ${row}`),
+			];
+		});
+		const hot = `+queue ${changes[45]}`;
+		const out = await shape(bash("git diff", lines.join("\n")), { rank: item => (item === hot ? 1 : 0.1) });
+		const trace = traceOf(out, lines);
+		expect(trace.pairs).toEqual(hiddenRuns(trace.kept));
+		expect(out.text.length).toBeLessThan(3_200);
+		expect(out.text).toContain(hot);
+		expect(out.text).toContain("rename from jobs.ts\nrename to queue.ts");
+		expect(out.text).toContain("--- a/jobs.ts\n+++ b/queue.ts");
+		let file = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("diff --git ")) file = line;
+			const row = /^\+(\w+) row /.exec(line);
+			if (row) expect(file).toEndWith(` b/${row[1]}.ts`);
+		}
+	});
+
+	it("keeps ordinary index rows after a mode change out of the Git header", async () => {
+		const lines = [
+			"diff --git a/run b/run",
+			"old mode 100644",
+			"new mode 100755",
+			...rows(300).map(row => `index ${row}`),
+		];
+		const out = await shape(bash("git diff; cat report", lines.join("\n")), { rank: 0.1 });
+		expect(out.text).toContain("new mode 100755");
+		expect(out.text).toContain(lines.at(-1)!);
+	});
+
+	it("shows a selected rename with both paths even in a patch without hunks", async () => {
+		const lines = rows(150).flatMap((_, i) => [
+			`diff --git a/old${i} b/new${i}`,
+			"similarity index 100%",
+			`rename from old${i}`,
+			`rename to new${i}`,
+		]);
+		const out = await shape(bash("git diff", lines.join("\n")), {
+			rank: line => (line === "rename to new75" ? 1 : 0.1),
+		});
+		expect(out.text).toContain(
+			"diff --git a/old75 b/new75\nsimilarity index 100%\nrename from old75\nrename to new75",
+		);
+	});
+
+	it("keeps a selected binary patch payload under its own file header", async () => {
+		const lines = rows(100).flatMap((_, i) => [
+			`diff --git a/${i}.dat b/${i}.dat`,
+			"index 1111111..2222222 100644",
+			"GIT binary patch",
+			"literal 6",
+			"Fkcm1(_>BMn",
+			"",
+			"delta 5",
+			`Fkcm1(_${String(i).padStart(4, "0")}`,
+			"",
+		]);
+		const hot = "Fkcm1(_0050";
+		const out = await shape(bash("git diff --binary", lines.join("\n")), { rank: item => (item === hot ? 1 : 0.1) });
+		expect(out.text).toContain(hot);
+		const file = out.text.split(hot)[0].split("diff --git ").at(-1);
+		expect(file).toStartWith("a/50.dat b/50.dat\n");
+		expect(file).toContain("GIT binary patch");
+	});
+
+	it("reserves the following command's output before fitting complete rename headers", async () => {
+		const patch = (path: string) => [
+			`diff --git a/${path}old b/${path}new`,
+			"similarity index 80%",
+			`rename from ${path}old`,
+			`rename to ${path}new`,
+			`--- a/${path}old`,
+			`+++ b/${path}new`,
+			"@@ -0,0 +1,300 @@",
+			...rows(300).map(row => `+${row.slice(0, 48)}`),
+		];
+		const first = patch("nested/".repeat(60));
+		for (const [path, status] of [
+			["second/".repeat(60), " M unrelated.ts"],
+			["second/".repeat(30) + "x/", "STATUS: clean"],
+		]) {
+			const lines = [...first, ...patch(path), status];
+			const out = await shape(bash("git diff; git status --short", lines.join("\n")), { rank: 0.1 });
+			expect(out.text).toContain(status);
+			expect(out.text).toMatch(/^rename from nested\/.*\/old$/m);
+			expect(out.text).toMatch(/^rename to nested\/.*\/new$/m);
+			expect(out.lines?.map.slice(0, 6)).toEqual([1, 2, 3, 4, 5, 6]);
+			const rank = out.lines?.rank;
+			if (!rank) throw new Error("expected a windowed diff");
+			expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);
+		}
+	});
+
+	it("shows the directory that changed when a long rename keeps the same basename", async () => {
+		const path = (dir: string) => `packages/${"shared/".repeat(40)}${dir}/${"implementation/".repeat(28)}queue.ts`;
+		const from = path("old-module");
+		const to = path("new-module");
+		const lines = [
+			`diff --git a/${from} b/${to}`,
+			"similarity index 99%",
+			`rename from ${from}`,
+			`rename to ${to}`,
+			`--- a/${from}`,
+			`+++ b/${to}`,
+			"@@ -1,300 +1,300 @@",
+			...rows(299).map(row => ` ${row}`),
+			"-return base;",
+			"+return delay;",
+		];
+		const out = await shape(bash("git diff -M", lines.join("\n")));
+		expect(out.text).toContain("+return delay;");
+		expect(out.text).toMatch(/^rename from .*old-module.*\/queue\.ts$/m);
+		expect(out.text).toMatch(/^rename to .*new-module.*\/queue\.ts$/m);
+		expect(out.lines?.map.slice(2, 4)).toEqual([3, 4]);
+	});
+
+	it("keeps a previously seen file header above a new change while collapsing the repeated hunk", async () => {
+		const header = ["diff --git a/queue.ts b/queue.ts", "--- a/queue.ts", "+++ b/queue.ts"];
+		const first = [...header, "@@ -1,0 +2,40 @@", ...rows(40).map(row => `+${row}`)];
+		const state = await sawDryRun(first);
+		const change = "+  return Math.min(base, remaining);";
+		const lines = [...first, "@@ -71 +111 @@", "-  return base;", change];
+		const out = await shape(bash("git diff", lines.join("\n")), { state });
+
+		expect(out.text).toContain(header.join("\n"));
+		expect(out.text).toContain(change);
+		expect(traceOf(out, lines).pairs).toEqual([[header.length + 1, first.length]]);
 	});
 
 	it("shows the signature above a C function's lone opening brace when a cut keeps the brace", async () => {
@@ -1159,10 +1361,98 @@ describe("spotlight shaping", () => {
 		}
 	});
 
-	it("shapes wide multi-line local :raw reads via window without capping line width, while narrow retries stay whole", async () => {
+	it("keeps an empty cell in its column when a fixed-width table becomes delimited rows", async () => {
+		// 42 rows of four 2-character cells at offsets 0, 24, 48, 72; row 02 leaves its second cell blank.
+		const row = (cells: string[]) => cells.map((c, k) => (k < cells.length - 1 ? c.padEnd(24) : c)).join("");
+		const table = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return row([id, i === 1 ? "" : "aa", "bb", "cc"]);
+		});
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("01|aa|bb|cc");
+		expect(shown).toContain("02||bb|cc");
+		expect(shown).toContain("42|aa|bb|cc");
+	});
+
+	it("keeps a leading empty cell when every row's first field is blank", async () => {
+		// 42 rows of four 24-character fields whose first cell is blank on every row.
+		const row = " ".repeat(24) + "aa".padEnd(24) + "bb".padEnd(24) + "cc";
+		const table = Array.from({ length: 42 }, () => row);
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc");
+	});
+
+	it("does not shift cells when one row overflows its fixed-width column", async () => {
+		// 41 aligned rows plus one name longer than its 26-column field, which pushes the rest of that row right.
+		const aligned = "file0.txt".padEnd(26) + "aa".padEnd(12) + "bb".padEnd(12) + "cc";
+		const overflow = "a_much_longer_name_than_width.txt  aa          bb          cc";
+		const table = [...Array.from({ length: 41 }, () => aligned), overflow];
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("file0.txt|aa|bb|cc");
+		expect(shown).toContain("a_much_longer_name_than_width.txt|aa|bb|cc");
+		expect(shown.filter(line => line.endsWith("aa|bb|cc|"))).toEqual([]);
+	});
+
+	it("does not split a fixed-width column at padding its header and values do not share", async () => {
+		// COUNT is left-aligned in its 24-column field while the values are right-aligned, so the blank runs above
+		// and below the digits are intra-column padding, not column boundaries.
+		const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - text.length));
+		const header = pad("ID", 24) + pad("NAME", 24) + pad("COUNT", 24) + "STATE";
+		const rows = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return pad(id, 24) + pad("aa", 24) + String(i % 10).padStart(22) + "  ok";
+		});
+		const out = await shape(bash("./report.sh", [header, ...rows].join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("ID|NAME|COUNT|STATE");
+		expect(shown).toContain("01|aa|0|ok");
+		expect(shown).not.toContain("ID|NAME|COUNT||STATE");
+		expect(shown).not.toContain("01|aa||0|ok");
+	});
+
+	it("does not read a row's empty first cell as a value in the first column", async () => {
+		// 41 rows start with a 46-character value that overflows its 22-column field, so the shared edges sit past the
+		// empty-first row's columns; that row must keep its empty first cell rather than shift its values left.
+		const long = "x".repeat(46);
+		const row = (cells: string[]) => cells.map(c => c.padEnd(22)).join("  ");
+		const table = Array.from({ length: 42 }, (_, i) =>
+			row(i === 1 ? ["", "aa", "bb", "cc"] : [long, "aa", "bb", "cc"]),
+		);
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc|");
+	});
+
+	it("shows a :raw read exactly up to ~12k chars, and a wider multi-line one as its verbatim head with the range that reads on", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
 		const state = newShapeState();
-		const first = await shape(
+		// 20 rows of ~480 chars: past the ~3k a picked range stays whole up to, still exact under `:raw`.
+		const rows = lines.slice(40, 60);
+		const exact = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:41-60:raw",
+				raw: true,
+				text: rows.join("\n"),
+				read: { path: "src/wide.ts", lines: rows, shown: rows, firstLine: 41, selected: true },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		expect(exact.text).toBe(rows.join("\n"));
+		expect(exact.steps).toEqual(["none"]);
+
+		const head = await shape(
 			{
 				tool: "read",
 				path: "src/wide.ts:raw",
@@ -1171,28 +1461,13 @@ describe("spotlight shaping", () => {
 				read: { path: "src/wide.ts", lines, shown: lines, firstLine: 1, selected: false },
 				cwd: "/nonexistent",
 			},
-			{ state, rank: item => (item.includes("row 42") ? 1 : 0.05) },
-		);
-		expect(first.steps).toEqual(["window"]);
-		expect(first.text).toContain(lines[42]);
-		expect(first.text).not.toContain("chars: line");
-		expect(first.text.length).toBeLessThan(lines.join("\n").length / 4);
-
-		// A narrow `:raw` retry bringing back hidden lines (≤12k chars) comes back whole.
-		const retryLines = lines.slice(60, 75);
-		const retry = await shape(
-			{
-				tool: "read",
-				path: "src/wide.ts:61-75:raw",
-				raw: true,
-				text: retryLines.join("\n"),
-				read: { path: "src/wide.ts", lines: retryLines, shown: retryLines, firstLine: 61, selected: true },
-				cwd: "/nonexistent",
-			},
 			{ state, rank: 0.1 },
 		);
-		expect(retry.text).toBe(retryLines.join("\n"));
-		expect(retry.steps).toEqual(["none"]);
+		// 24 rows fit in 12k chars (4,789 for rows 0-9, 481 each after); the next 24 fit again.
+		expect(head.steps).toEqual(["raw-truncated"]);
+		expect(head.text).toBe(
+			`${lines.slice(0, 24).join("\n")}\n[:raw truncated at 12000 chars: lines 1-24 of 1-120 shown verbatim. Read on with src/wide.ts:25-48:raw.]`,
+		);
 	});
 
 	it("keeps skills and instruction docs whole on first load and collapses them as seen when reloaded", async () => {

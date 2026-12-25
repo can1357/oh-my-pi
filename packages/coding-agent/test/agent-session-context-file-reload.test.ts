@@ -22,7 +22,7 @@ async function expectContextReload(reset: (session: AgentSession) => Promise<unk
 			.categories.find(category => category.id === "instruction-files")!
 			.entries.map(entry => entry.text)
 			.join("\n");
-	await session.refreshBaseSystemPrompt();
+	await session.proposeHeadRefresh();
 	expect(promptText(session)).toContain("ORIGINAL_RULES");
 	expect(instructionText()).toContain("ORIGINAL_RULES");
 
@@ -47,7 +47,7 @@ describe("AgentSession context-file reload on session reset", () => {
 				if (id === "rules") throw new Error("Rule discovery failed");
 				return await loadCapability(id, options);
 			});
-			await expect(session.refreshBaseSystemPrompt()).rejects.toThrow("Rule discovery failed");
+			await expect(session.proposeHeadRefresh()).rejects.toThrow("Rule discovery failed");
 			expect(session.systemPrompt).toEqual(previousPrompt);
 			discovery.mockRestore();
 			return await session.resetSessionContext();
@@ -142,7 +142,7 @@ describe("workspace tree in the system prompt", () => {
 		await withTreeSession(async (session, kit) => {
 			await Bun.write(kit.dir.join("project", "old_pkg", "AGENTS.md"), "old");
 			// Same transcript: the cached prefix must stay byte-stable.
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			expect(promptText(session)).not.toContain("old_pkg");
 			expect(await session.resetSessionContext()).toBeTruthy();
 			expect(promptText(session)).toContain("old_pkg/AGENTS.md");
@@ -150,7 +150,7 @@ describe("workspace tree in the system prompt", () => {
 			await Bun.write(kit.dir.join("moved", "moved_entry.txt"), "x");
 			await Bun.write(kit.dir.join("moved", "new_pkg", "AGENTS.md"), "new");
 			session.sessionManager.setCwdWithoutRelocation(kit.dir.join("moved"));
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			const prompt = promptText(session);
 			expect(prompt).toContain("moved_entry.txt");
 			expect(prompt).toContain("new_pkg/AGENTS.md");
@@ -172,7 +172,7 @@ describe("workspace tree in the system prompt", () => {
 				expect(await session.resetSessionContext()).toBeTruthy();
 				await Bun.write(kit.dir.join("moved", "moved_entry.txt"), "x");
 				session.sessionManager.setCwdWithoutRelocation(kit.dir.join("moved"));
-				await session.refreshBaseSystemPrompt();
+				await session.proposeHeadRefresh();
 				expect(promptText(session)).toContain("supplied_entry.txt");
 				expect(promptText(session)).not.toContain("moved_entry.txt");
 			},

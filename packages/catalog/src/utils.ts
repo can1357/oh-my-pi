@@ -1,4 +1,5 @@
 import { type FetchImpl, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import rules from "./compat/rules.json";
 
 export { isRecord } from "@oh-my-pi/pi-utils";
 
@@ -83,12 +84,26 @@ const AUTHOR_PREFIX = /^[A-Za-z][A-Za-z0-9 .+&'-]{0,23}: /;
  */
 const NOISE_TAGS = /\s*\((?:latest|\$+|>?\d+% off|retires [^)]*)\)/g;
 
+let displayTokens: { pattern: RegExp; spelling: Map<string, string> } | undefined;
+
+/** Respell `display-token` brands (`taxonomy/_discovery.kdl`) canonically: `Glm 5.3` → `GLM 5.3`. */
+function respellDisplayTokens(name: string): string {
+	if (!displayTokens) {
+		const spelling = new Map(rules.taxonomy.discovery.displayTokens.map(token => [token.toLowerCase(), token]));
+		const pattern = new RegExp(`(?<![A-Za-z])(?:${[...spelling.keys()].join("|")})(?![A-Za-z])`, "gi");
+		displayTokens = { pattern, spelling };
+	}
+	const { pattern, spelling } = displayTokens;
+	return spelling.size > 0 ? name.replace(pattern, token => spelling.get(token.toLowerCase()) ?? token) : name;
+}
+
 /**
  * Normalize a model display name: drop the gateway author prefix and
- * model-extrinsic decorations. Returns the input verbatim when nothing
- * matches (or when stripping would leave an empty name).
+ * model-extrinsic decorations, and respell brand tokens canonically
+ * (`Glm 5.3` → `GLM 5.3`). Returns the input verbatim when stripping would
+ * leave an empty name.
  */
 export function cleanModelName(name: string): string {
 	const cleaned = name.replace(AUTHOR_PREFIX, "").replace(NOISE_TAGS, "").replace(/ {2,}/g, " ").trim();
-	return cleaned.length > 0 ? cleaned : name;
+	return cleaned.length > 0 ? respellDisplayTokens(cleaned) : name;
 }

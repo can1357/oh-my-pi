@@ -6,9 +6,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Tool, ToolSession } from "../tools";
+import { mcpCommandTools, resolveMCPCommand } from "../tools/mcp-commands";
 import { specialToolCommands } from "../tools/resolve";
 import {
 	dispatchToolCommand,
+	mcpCommandMemberSummary,
+	mountedMCPCommands,
 	resolveMountedToolCommand,
 	type ToolCommandDispatch,
 	type ToolCommandState,
@@ -114,11 +117,18 @@ function commandTransportActive(session: ToolSession): boolean {
 	return session.toolCommands !== undefined && session.isToolActive?.("bash") === true;
 }
 
-/** Mounted tools plus special commands while `bash` is active in a session with tool-command state; `[]` otherwise. */
+/**
+ * Mounted tools outside every MCP command, the `mcp-<base>` MCP commands, and special commands
+ * while `bash` is active in a session with tool-command state; `[]` otherwise.
+ */
 export function toolCommandNames(session: ToolSession): string[] {
 	const state = session.toolCommands;
 	if (!state || !commandTransportActive(session)) return [];
-	const names = new Set(state.mountedNames);
+	const commands = mountedMCPCommands(state);
+	const grouped = new Set(commands.flatMap(command => mcpCommandTools(command).map(tool => tool.name)));
+	const names = new Set<string>();
+	for (const name of state.mountedNames) if (!grouped.has(name)) names.add(name);
+	for (const command of commands) names.add(command.name);
 	for (const special of specialToolCommands(session)) names.add(special.name);
 	return [...names];
 }
@@ -156,14 +166,42 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 	return { stdout: text + images, stderr: "", exitCode: 0 };
 }
 
+/** Why a background job's tool command cannot ask for approval: the call that started it returned. */
+const JOB_APPROVAL_UNAVAILABLE =
+	"a background job cannot ask once the call that started it has returned; run it in a call that waits for it, or allow the tool (`tools.approval`)";
+
+/**
+ * Context for the tool commands a background job runs after the call that started it returned: nobody
+ * waits on that call, so a tool needing approval fails instead of opening a prompt; grants and allow
+ * policies still apply. `context` falls back to the session's.
+ */
+export function backgroundJobToolContext(
+	session: ToolSession,
+	context: AgentToolContext | undefined,
+	parentToolCallId: string | undefined,
+): AgentToolContext | undefined {
+	const base = context ?? session.getToolContext?.();
+	return (
+		base && {
+			...base,
+			parentToolCallId,
+			approvalUnavailable: JOB_APPROVAL_UNAVAILABLE,
+			awaitingApproval: undefined,
+			awaitingVerdict: undefined,
+		}
+	);
+}
+
 /**
  * Per-run handler: resolves the live tool, parses argv with runToolCli, validates,
  * approves, executes, encodes image blocks as kitty graphics on stdout, and reports
- * each dispatch in order. Catalog and schema are resolved on every call, so mounts
- * never go stale. Every dispatch runs `programmatic`: its stdout feeds pipes and
- * redirects, so it carries the tool's whole result; the caller's own output sink
- * (bash, eval `sh()`) caps what reaches the display. Without a caller `context`
- * (an SDK or extension running the tool directly) dispatches run in the session's.
+ * each dispatch in order. An `mcp-<base>` MCP command first maps its subcommand
+ * words onto one member tool, which then runs the same way under its full command
+ * path. Catalog and schema are resolved on every call, so mounts never go stale.
+ * Every dispatch runs `programmatic`: its stdout feeds pipes and redirects, so it
+ * carries the tool's whole result; the caller's own output sink (bash, eval `sh()`)
+ * caps what reaches the display. Without a caller `context` (an SDK or extension
+ * running the tool directly) dispatches run in the session's.
  */
 export function createToolCommandHandler(options: {
 	session: ToolSession;
@@ -179,32 +217,25 @@ export function createToolCommandHandler(options: {
 	const base = options.context ?? session.getToolContext?.();
 	const context = base && { ...base, programmatic: true };
 	let invocations = 0;
-	return async request => {
-		throwIfAborted(signal);
-		const index = invocations++;
-		const invocationId = `${toolCallId}:cmd:${index}`;
+
+	/** Run one resolved tool for `request` (named by its command path) and report its dispatch as invocation `index`. */
+	async function runTool(
+		tool: Tool,
+		dispatchState: ToolCommandState,
+		request: ShellCommandRequest,
+		index: number,
+	): Promise<ShellCommandResult> {
 		const name = request.name;
+		const invocationId = `${toolCallId}:cmd:${index}`;
 		const fallback: ToolCommandDispatch = {
-			tool: name,
+			tool: tool.name,
 			mode: requestsToolHelp(request.argv) ? "help" : "execute",
 			exitCode: 1,
 		};
-
-		const state = session.toolCommands;
-		const special = commandTransportActive(session)
-			? specialToolCommands(session).find(tool => tool.name === name)
-			: undefined;
-		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
-		if (!state || !tool) {
-			onDispatch?.(fallback, index);
-			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };
-		}
-		const dispatchState = special ? specialCommandState(state, special) : state;
-
 		let dispatch: ToolCommandDispatch | undefined;
 		const host: ToolCliHost = {
 			async definition() {
-				return { name: tool.name, description: tool.description, schema: toolWireSchema(tool) };
+				return { name, description: tool.description, schema: toolWireSchema(tool) };
 			},
 			async call(_name, args) {
 				throwIfAborted(signal);
@@ -245,5 +276,30 @@ export function createToolCommandHandler(options: {
 		onDispatch?.({ ...(dispatch ?? fallback), exitCode: result.exitCode }, index);
 		throwIfAborted(signal);
 		return result;
+	}
+
+	return async request => {
+		throwIfAborted(signal);
+		const index = invocations++;
+		const name = request.name;
+
+		const state = session.toolCommands;
+		const special = commandTransportActive(session)
+			? specialToolCommands(session).find(tool => tool.name === name)
+			: undefined;
+		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
+		if (state && tool) return runTool(tool, special ? specialCommandState(state, special) : state, request, index);
+
+		const command = state ? mountedMCPCommands(state).find(candidate => candidate.name === name) : undefined;
+		if (!state || !command) {
+			onDispatch?.({ tool: name, mode: requestsToolHelp(request.argv) ? "help" : "execute", exitCode: 1 }, index);
+			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };
+		}
+		const resolution = resolveMCPCommand(command, request.argv, mcpCommandMemberSummary);
+		if ("result" in resolution) {
+			onDispatch?.({ tool: name, mode: "help", exitCode: resolution.result.exitCode }, index);
+			return resolution.result;
+		}
+		return runTool(resolution.tool, state, { ...request, name: resolution.path, argv: resolution.argv }, index);
 	};
 }

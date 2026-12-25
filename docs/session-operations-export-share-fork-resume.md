@@ -236,8 +236,8 @@ keeping the conversation you can see.
   abort it first.
 - Closes every cached provider-session state entry (server-side conversation /
   prompt-cache handles) and reports how many were pruned.
-- Mints a fresh provider session id, re-keys memory state, and invalidates the
-  append-only context so the next turn rebuilds from the local conversation.
+- Mints a fresh provider session id and re-keys memory state, so the next turn
+  rebuilds from the local conversation.
 - Leaves the local transcript, session file, and OMP session-manager identity
   unchanged; the provider-facing `AgentSession.sessionId` changes.
 
@@ -260,9 +260,9 @@ command aborts it and waits for it to stop before resetting.
   state, checkpoint/rewind and deferred tool state, and session-stop
   continuation state. It also cancels this agent's queued continuation work and
   async bash/task jobs.
-- Rotates provider-side session state, re-primes advisors, invalidates
-  append-only model context, and resets memory promotion so the next turn
-  rebuilds from the base system prompt and current project instructions.
+- Rotates provider-side session state, re-primes advisors, and resets memory
+  promotion so the next turn rebuilds from the base system prompt and current
+  project instructions.
 - Retains the session id, title, cwd, model, settings, active plan path, and
   transcript file.
 - Appends `reset_boundary` through the normal persistence pipeline. For an
@@ -414,6 +414,15 @@ Startup `--fork` is resolved before normal session creation:
 5. Full-context forks automatically seed `providerPromptCacheKey` from the source header's inherited key, falling back to the source session id. Startup drops that automatic inheritance for explicit `--model`, `--thinking`, `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--tools`, or `--no-tools` overrides, or an applicable scoped-model override.
 
 Use `--prompt-cache-key <key>` to pin the provider prompt-cache identity explicitly and independently from both the OMP session id and `--provider-session-id`. `--provider-session-id` continues to control provider session/routing headers and sticky credential selection; `--prompt-cache-key` controls the OpenAI Responses `prompt_cache_key` payload where supported.
+
+By default, Codex forks send the inherited prompt-cache key as `session-id`
+on HTTP requests and WebSocket handshakes, including prewarmed connections
+and compaction.
+This applies to in-memory and on-disk forks, terminal splits and resumed forks.
+An explicit `--provider-session-id` takes precedence for routing and
+`x-client-request-id` while leaving the prompt-cache key unchanged.
+Each fork keeps its own thread metadata and response chain. Disabling caching
+restores the fork's own provider route.
 
 ## Resume and continue
 

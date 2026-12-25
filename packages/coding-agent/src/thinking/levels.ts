@@ -6,6 +6,7 @@ import {
 	clampThinkingLevelForModel,
 	getSupportedEfforts,
 	getSupportedStandardEfforts,
+	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -142,8 +143,15 @@ export function takesPerMessageEffort(model: Model): boolean {
 	);
 }
 
+/** Whether `model` can run with thinking off; the others think at their lowest effort instead. */
+export function canTurnThinkingOff(model: Model | undefined): boolean {
+	const thinking = model?.thinking;
+	return !thinking?.requiresEffort || thinking.suppressWhenOff === true;
+}
+
 /**
- * Resolves a selector against the current model while preserving explicit "off".
+ * Resolves a selector against the current model while preserving explicit "off",
+ * which becomes the lowest effort on a model that cannot turn thinking off.
  */
 export function resolveThinkingLevelForModel(
 	model: Model | undefined,
@@ -153,7 +161,8 @@ export function resolveThinkingLevelForModel(
 		return undefined;
 	}
 	if (level === ThinkingLevel.Off) {
-		return ThinkingLevel.Off;
+		if (!model || canTurnThinkingOff(model)) return ThinkingLevel.Off;
+		return getSupportedEfforts(model)[0] ?? ThinkingLevel.Off;
 	}
 	return clampThinkingLevelForModel(model, level);
 }
@@ -389,6 +398,24 @@ export function effortCeilingFor(
 	model: Model | undefined,
 ): Effort | undefined {
 	return typeof ceiling === "function" ? ceiling(model) : ceiling;
+}
+
+/**
+ * `ceiling` further capped at `parent`, the spawning session's effective effort, so a subagent never thinks
+ * harder than the agent that spawned it. On a model whose lowest effort is above `parent` the cap is that floor:
+ * unlike a `task.maxEffort` breach, the child runs as low as its model allows instead of failing or skipping it.
+ */
+export function capEffortCeilingAtParent(
+	ceiling: ThinkingLevelCeiling | undefined,
+	parent: Effort,
+): ThinkingLevelCeiling {
+	return model => {
+		const floor = model && minimumSupportedEffort(model);
+		const cap =
+			floor !== undefined && THINKING_EFFORTS.indexOf(floor) > THINKING_EFFORTS.indexOf(parent) ? floor : parent;
+		const own = effortCeilingFor(ceiling, model);
+		return own !== undefined && THINKING_EFFORTS.indexOf(own) < THINKING_EFFORTS.indexOf(cap) ? own : cap;
+	};
 }
 
 /**

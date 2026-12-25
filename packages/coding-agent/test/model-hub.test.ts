@@ -122,6 +122,7 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 	const getAll = overrides.getAll ?? models;
 	return {
 		refreshIfStale: overrides.refreshIfStale ?? (async () => false),
+		onCatalogLanded: () => () => {},
 		refreshProvider: overrides.refreshProvider ?? (async () => {}),
 		getError: () => undefined,
 		getAvailable: overrides.getAvailable ?? models,
@@ -497,9 +498,9 @@ describe("ModelHub", () => {
 		test("while searching, the hop skips Roles and providers without matches", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "other")]);
 			press(hub, ..."z-ai", LEFT, DOWN); // sidebar focus; DOWN skips custom-provider (0 matches)
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 			press(hub, UP, UP); // back to All models, then past Roles, wrapping to the last provider with matches
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 		});
 
 		test("keeps focus on a surviving provider when the focused entry vanishes on refresh", async () => {
@@ -570,7 +571,7 @@ describe("ModelHub", () => {
 			});
 			await settle();
 			expect(screen(hub)).toContain("prov-a");
-			expect(screen(hub).includes("lm-studio")).toBe(visible);
+			expect(screen(hub).includes("LM Studio")).toBe(visible);
 		});
 
 		test.each([true, false])("open-time refresh re-probes a hidden local once (up: %p)", async up => {
@@ -585,7 +586,7 @@ describe("ModelHub", () => {
 			});
 			await settle();
 			expect(refreshIfStale).toHaveBeenCalledTimes(1);
-			expect(screen(hub).includes("lm-studio")).toBe(up);
+			expect(screen(hub).includes("LM Studio")).toBe(up);
 			expect(screen(hub).includes("local-model")).toBe(up);
 		});
 
@@ -1088,7 +1089,7 @@ describe("ModelHub", () => {
 		test("search inside a provider scope keeps that provider's model (#4522) until it loses every match", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "glm-5.2")]);
 			press(hub, DOWN, DOWN); // All models → custom-provider → openrouter
-			expect(screen(hub)).toContain("openrouter ·");
+			expect(screen(hub)).toContain("OpenRouter ·");
 			press(hub, ..."glm-5.2", ENTER);
 			expect(footer(hub)).toContain("z-ai/glm-5.2 →");
 			press(hub, ESC, ..."-missing"); // close the strip; the scope then falls back to All models
@@ -1127,7 +1128,7 @@ describe("ModelHub", () => {
 				registry: { getAvailable: () => [] },
 			});
 			press(hub, DOWN); // All models → locked anthropic (separator skipped)
-			expectText(screen(hub), ["anthropic has no credentials configured", "claude-locked-test"]);
+			expectText(screen(hub), ["Anthropic has no credentials configured", "claude-locked-test"]);
 			press(hub, ENTER);
 			expect(onLoginRequest).toHaveBeenCalledWith("anthropic");
 			expect(screen(hub)).not.toContain("All available models");

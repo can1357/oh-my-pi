@@ -8,6 +8,7 @@ import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
+import type { Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
 import {
@@ -31,6 +32,7 @@ import {
 	unsubscribeFromResources,
 } from "./client";
 import {
+	applyExaApiKeyEnv,
 	isBrowserMCPServer,
 	type LoadMCPConfigsOptions,
 	type LoadMCPConfigsResult,
@@ -253,6 +255,8 @@ export interface MCPDiscoverOptions {
 	builtinTransforms?: MCPTransformContext;
 	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
 	allowedServers?: readonly string[];
+	/** The session's settings, to tell whether its native Exa search covers an Exa MCP server; see `LoadMCPConfigsOptions`. */
+	settings?: Settings;
 	/** Called when MCP server connection state changes. */
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
@@ -465,8 +469,8 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
-	 * Id of this manager: owner of its handshake-era units (one server process per manager, kept across
-	 * re-attaches) and issuer of its tool grants.
+	 * Id of this manager: owner of its handshake-era remote units (one server session per manager, kept
+	 * across re-attaches) and issuer of its tool grants.
 	 */
 	readonly #owner = Bun.randomUUIDv7();
 	#connections = new Map<string, HostedMCPConnection>();
@@ -920,6 +924,7 @@ export class MCPManager implements MCPManagerApi {
 				extensionRoots: options?.extensionRoots,
 				builtinTransforms: options?.builtinTransforms,
 				allowedServers: options?.allowedServers,
+				settings: options?.settings,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -960,9 +965,19 @@ export class MCPManager implements MCPManagerApi {
 		return merged;
 	}
 
-	/** Load configs and remember which servers built-in transforms dropped. */
+	/**
+	 * Load configs, hand any key a folded Exa server carried to native search, and remember
+	 * which servers built-in transforms dropped. Every manager discovery — startup, reload, and
+	 * the live project-config and browser-filter reconciles — goes through here, so no caller
+	 * can fold an Exa server away and lose its key.
+	 */
 	async #discoverConfigs(options: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
-		const loaded = await this.loadConfigs(this.cwd, options);
+		// The session's own credentials, as the OAuth lookups below use them.
+		const loaded = await this.loadConfigs(this.cwd, {
+			...options,
+			authStorage: this.#authStorage ?? undefined,
+		});
+		applyExaApiKeyEnv(loaded.exaApiKeys);
 		this.#builtinDrops.clear();
 		const dropped = loaded.dropped ?? {};
 		for (const name in dropped) {
@@ -1007,6 +1022,7 @@ export class MCPManager implements MCPManagerApi {
 			extensionRoots: options.extensionRoots,
 			builtinTransforms: options.builtinTransforms,
 			allowedServers: options.allowedServers,
+			settings: options.settings,
 		});
 		// Every server whose resolution depends on the flag: project-level ones
 		// known now, plus project-level ones the enabled load resolves.
@@ -1044,6 +1060,7 @@ export class MCPManager implements MCPManagerApi {
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
 			allowedServers: options?.allowedServers,
+			settings: options?.settings,
 		});
 		const browserConfigs: Record<string, MCPServerConfig> = {};
 		const browserSources: Record<string, SourceMeta> = {};
@@ -2118,8 +2135,8 @@ export class MCPManager implements MCPManagerApi {
 	 *   and tool-call retry paths MUST NOT set it: a modern upstream is shared
 	 *   with other sessions.
 	 * @param options.staleSession - The server lost the protocol session it
-	 *   held for this manager. A handshake-era upstream, which no other manager
-	 *   uses, is restarted so the retry starts a new session.
+	 *   held for this manager. A handshake-era upstream is restarted so the
+	 *   retry starts a new session.
 	 */
 	async reconnectServer(
 		name: string,

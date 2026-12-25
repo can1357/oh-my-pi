@@ -3,7 +3,9 @@
  * soft line breaks; the block renderer wraps it).
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { languageKey } from "../../theme/symbols";
 import { SgrState, sgrParams } from "../ansi";
+import { languageFromPath } from "../lang";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { visibleWidth } from "../width";
 import { INLINE_TAGS, type InlineTagToken, type LocationToken, type MathToken, type Token, type Tokens } from "./lexer";
@@ -36,7 +38,7 @@ export interface InlineEnvironment {
 	readonly marks?: readonly TspSpan[];
 	/** Options forwarded to inline LaTeX rendering (color depth, italics support). */
 	readonly latex?: LatexOptions;
-	/** Inside a link's label: file:line chips draw as the text they were written as. */
+	/** Inside a link's label: file:line and commit chips draw as the text they were written as. */
 	readonly inLink?: boolean;
 }
 
@@ -64,6 +66,8 @@ export function decodeEntities(text: string): string {
 /** A hex color written in prose: 6 digits, or 3 digits with at least one letter; not part of a word. */
 const PROSE_HEX = /(^|[^\w#&])(#(?:[\da-f]{6}|(?=[\da-f]{0,2}[a-f])[\da-f]{3}))(?![\w-])/gi;
 const CODE_HEX = /^#(?:[\da-f]{6}|(?=[\da-f]{0,2}[a-f])[\da-f]{3})$/i;
+/** A commit hash: 7–40 lowercase hex digits, at least one a digit and one a letter (`deadbeef`, `1234567` stay code). */
+const CODE_COMMIT = /^(?=[\da-f]*\d)(?=[\da-f]*[a-f])[\da-f]{7,40}$/;
 
 function rgbOf(hex: string): [number, number, number] {
 	const digits = hex.length === 4 ? hex.slice(1).replace(/./g, "$&$&") : hex.slice(1);
@@ -83,7 +87,16 @@ function swatch(env: InlineEnvironment, hex: string): string {
 	return `\x1b[38;2;${r};${g};${b}m${glyph}\x1b[39m \x1b[48;2;${r};${g};${b}m\x1b[38;2;${ink}m${hex}\x1b[39m\x1b[49m`;
 }
 
-/** Plain text with marks applied. */
+/** A code span: a hex color's swatch, a commit hash's chip (the commit glyph, then the hash, as a link), else code. */
+function codeSpan(env: InlineEnvironment, code: string): string {
+	if (CODE_HEX.test(code)) return swatch(env, code);
+	if (env.inLink || !CODE_COMMIT.test(code)) return env.styles.code(code);
+	const glyph = env.styles.theme.symbols.symbol("icon.commit");
+	// A no-break space: the glyph wraps with the hash.
+	return env.styles.link(glyph ? `${glyph}\u00a0${code}` : code);
+}
+
+/** Plain text with marks applied: the first match, the longest of those that start there. */
 function markedText(env: InlineEnvironment, ctx: InlineContext, text: string): string {
 	const marks = env.marks;
 	if (!marks || marks.length === 0) return ctx.text(text);
@@ -91,7 +104,8 @@ function markedText(env: InlineEnvironment, ctx: InlineContext, text: string): s
 	for (const mark of marks) {
 		if (mark.t === "") continue;
 		const at = text.indexOf(mark.t);
-		if (at !== -1 && (best === undefined || at < best.at)) best = { at, mark };
+		if (at === -1) continue;
+		if (!best || at < best.at || (at === best.at && mark.t.length > best.mark.t.length)) best = { at, mark };
 	}
 	if (!best) return ctx.text(text);
 	const before = text.slice(0, best.at);
@@ -328,7 +342,7 @@ export function renderInline(
 				break;
 			case "codespan": {
 				const code = decodeEntities((token as Tokens.Codespan).text);
-				out += (CODE_HEX.test(code) ? swatch(env, code) : styles.code(code)) + restoreStyle(ctx, sgr);
+				out += codeSpan(env, code) + restoreStyle(ctx, sgr);
 				break;
 			}
 			case "link":
@@ -351,7 +365,8 @@ export function renderInline(
 						: activeCtx().text(location.text);
 					break;
 				}
-				const glyph = styles.theme.symbols.symbol("icon.file");
+				const language = languageKey(languageFromPath(location.path));
+				const glyph = styles.theme.symbols.symbol(language === undefined ? "icon.file" : `lang.${language}`);
 				const target = env.hyperlinks ? env.linkTarget?.(location.text) : undefined;
 				// A no-break space: the glyph wraps with the start of its label.
 				const chip = styles.code(glyph ? `${glyph}\u00a0${location.text}` : location.text);

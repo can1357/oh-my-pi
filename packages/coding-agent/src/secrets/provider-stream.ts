@@ -20,6 +20,10 @@ type DeltaEvent = Extract<AssistantMessageEvent, { delta: string }>;
 
 const projectedStreams = new WeakSet<AssistantMessageEventStream>();
 
+// Each partial revisits completed blocks. Remember only the absence of readable details,
+// never a redaction decision: later events can reveal new secrets or replace a signature.
+const signaturesWithoutDetails = new WeakMap<Extract<Block, { type: "thinking" }>, string>();
+
 /**
  * Source growth that advances a streaming block's cut: at least this many
  * characters and a 64th of the block so far, so re-redacting the growing
@@ -141,6 +145,7 @@ class StreamProjector {
 	readonly #complete = new Map<number, Block>();
 	readonly #pending = new Map<number, DeltaEvent["type"]>();
 	readonly #live = new Map<number, LiveBlock>();
+	readonly #normalize: (text: string) => string;
 	readonly #redact: (text: string) => string;
 	#lastIndex = -1;
 
@@ -149,8 +154,17 @@ class StreamProjector {
 		readonly out: AssistantMessageEventStream,
 		readonly canonicalize?: (text: string) => string,
 	) {
-		const normalize = canonicalize ?? ((text: string) => canonicalizeSecretWireReferences(obfuscator, text));
-		this.#redact = text => obfuscator.obfuscate(normalize(text));
+		this.#normalize = canonicalize ?? (text => canonicalizeSecretWireReferences(obfuscator, text));
+		this.#redact = text => obfuscator.obfuscate(this.#normalize(text));
+	}
+
+	/**
+	 * What a redacted block's deltas spell out. A thinking signature arrives after
+	 * the text, so thinking deltas always spell secret aliases canonically, even
+	 * where the signed block keeps them as received.
+	 */
+	#deltaText(block: Block | undefined): string | undefined {
+		return block?.type === "thinking" ? this.#normalize(block.thinking) : deltaSource(block);
 	}
 
 	push(event: Extract<AssistantMessageEvent, { partial: AssistantMessage }>): void {
@@ -163,12 +177,14 @@ class StreamProjector {
 			return;
 		}
 		const { contentIndex, partial } = event;
-		this.#lastIndex = Math.max(this.#lastIndex, contentIndex);
+		this.#discardFrom(partial.content.length);
+		this.#lastIndex = Math.max(this.#lastIndex, Math.min(contentIndex, partial.content.length - 1));
 		const source = partial.content[contentIndex];
 		switch (event.type) {
 			case "text_delta":
 			case "thinking_delta":
 			case "toolcall_delta":
+				if (source === undefined) return;
 				this.#pending.set(contentIndex, event.type);
 				this.#stream(event.type, contentIndex, partial);
 				return;
@@ -178,35 +194,51 @@ class StreamProjector {
 				this.out.push({ ...event, partial: this.#partial(partial) });
 				return;
 			case "text_end": {
-				const view = this.#completeBlock(partial, contentIndex, {
+				const { view, block } = this.#completeBlock(partial, contentIndex, {
 					...(source?.type === "text" ? source : undefined),
 					type: "text",
 					text: event.content,
 				});
-				const block = view.content[contentIndex] as Extract<Block, { type: "text" }>;
-				this.out.push({ ...event, content: block.text, partial: view });
+				this.out.push({ ...event, content: (block as Extract<Block, { type: "text" }>).text, partial: view });
 				return;
 			}
 			case "thinking_end": {
-				const view = this.#completeBlock(partial, contentIndex, {
+				const { view, block } = this.#completeBlock(partial, contentIndex, {
 					...(source?.type === "thinking" ? source : undefined),
 					type: "thinking",
 					thinking: event.content,
 				});
-				const block = view.content[contentIndex] as Extract<Block, { type: "thinking" }>;
-				this.out.push({ ...event, content: block.thinking, partial: view });
+				this.out.push({
+					...event,
+					content: (block as Extract<Block, { type: "thinking" }>).thinking,
+					partial: view,
+				});
 				return;
 			}
 			case "toolcall_end": {
-				const view = this.#completeBlock(partial, contentIndex, { ...event.toolCall });
-				this.out.push({ ...event, toolCall: view.content[contentIndex] as ToolCall, partial: view });
+				const { view, block } = this.#completeBlock(partial, contentIndex, { ...event.toolCall });
+				this.out.push({ ...event, toolCall: block as ToolCall, partial: view });
 				return;
 			}
 			case "image_end": {
-				const view = this.#completeBlock(partial, contentIndex, event.content);
-				this.out.push({ ...event, content: view.content[contentIndex] as typeof event.content, partial: view });
+				const { view, block } = this.#completeBlock(partial, contentIndex, event.content);
+				this.out.push({ ...event, content: block as typeof event.content, partial: view });
 			}
 		}
+	}
+
+	/**
+	 * Forget blocks past `length`. A provider that retries in place (Codex)
+	 * balances the abandoned attempt's open blocks, then truncates its live
+	 * message before this projector reads those events; the replay reuses the
+	 * indexes, so state kept for the abandoned blocks would shadow it.
+	 */
+	#discardFrom(length: number): void {
+		if (this.#lastIndex < length) return;
+		for (const map of [this.#complete, this.#pending, this.#live]) {
+			for (const index of map.keys()) if (index >= length) map.delete(index);
+		}
+		this.#lastIndex = length - 1;
 	}
 
 	/** Send the part of a streaming block that later text can no longer redact differently. */
@@ -216,7 +248,10 @@ class StreamProjector {
 		if (source === undefined || text === undefined) return;
 		let live = this.#live.get(index);
 		if (live === undefined) this.#live.set(index, (live = { source: "", cut: 0, sent: "" }));
-		if (live.held || text.length - live.source.length < Math.max(MIN_STREAM_STEP, text.length >> 6)) return;
+		const titles = source.type === "thinking" && source.titles === true;
+		if (live.held || (!titles && text.length - live.source.length < Math.max(MIN_STREAM_STEP, text.length >> 6))) {
+			return;
+		}
 		if (!text.startsWith(live.source)) {
 			live.held = true;
 			return;
@@ -226,7 +261,7 @@ class StreamProjector {
 		if (settled === undefined) return;
 		live.block = settled.block;
 		const partial = this.#partial(message);
-		const shown = settled.json ?? deltaSource(partial.content[index]);
+		const shown = settled.json ?? this.#deltaText(partial.content[index]);
 		if (shown === undefined || !shown.startsWith(live.sent)) {
 			live.held = true;
 			return;
@@ -248,7 +283,12 @@ class StreamProjector {
 			live.open = open;
 			return json === live.sent ? undefined : { block: pendingCall(source, parseStreamingJson(json)), json };
 		}
-		const cut = this.obfuscator.streamPrefixEnd(text, live.cut);
+		// Each thinking title arrives as a whole line and the next may be seconds away: a finished line is
+		// redacted like a finished block, not held in case it grows into a secret.
+		const cut =
+			source.type === "thinking" && source.titles
+				? text.lastIndexOf("\n") + 1
+				: this.obfuscator.streamPrefixEnd(text, live.cut);
 		if (cut === live.cut) return undefined;
 		live.cut = cut;
 		const prefix = text.slice(0, cut);
@@ -257,7 +297,13 @@ class StreamProjector {
 				return { block: { type: "text", text: prefix } };
 			case "thinking":
 				return {
-					block: { type: "thinking", thinking: prefix, summary: source.summary, narration: source.narration },
+					block: {
+						type: "thinking",
+						thinking: prefix,
+						summary: source.summary,
+						narration: source.narration,
+						titles: source.titles,
+					},
 				};
 			case "toolCall":
 				return { block: pendingCall(source, { input: prefix }) };
@@ -295,7 +341,13 @@ class StreamProjector {
 					content.push({ type: "text", text: "" });
 					break;
 				case "thinking":
-					content.push({ type: "thinking", thinking: "", summary: block.summary, narration: block.narration });
+					content.push({
+						type: "thinking",
+						thinking: "",
+						summary: block.summary,
+						narration: block.narration,
+						titles: block.titles,
+					});
 					break;
 				case "toolCall":
 					content.push(pendingCall(block, {}));
@@ -304,13 +356,7 @@ class StreamProjector {
 					content.push(block);
 			}
 		}
-		const masked = this.obfuscator.withOutputRedaction(() =>
-			maskAssistantMessage(
-				this.obfuscator,
-				{ ...message, content, providerPayload: undefined, fallbackCreditHandle: undefined },
-				this.canonicalize,
-			),
-		);
+		const masked = this.#mask(message, content);
 		// Masking drops a call's raw streamed JSON. A call still streaming carries the redacted prefix
 		// sent so far instead: consumers read a call without one as holding its final arguments.
 		let streaming: Block[] | undefined;
@@ -324,17 +370,37 @@ class StreamProjector {
 		return streaming ? { ...masked, content: streaming } : masked;
 	}
 
-	#completeBlock(message: AssistantMessage, index: number, block: Block): AssistantMessage {
-		this.#complete.set(index, block);
+	/** Mask `content` as the content of `message`, without its byte-exact replay copies. */
+	#mask(message: AssistantMessage, content: Block[]): AssistantMessage {
+		return this.obfuscator.withOutputRedaction(() =>
+			maskAssistantMessage(
+				this.obfuscator,
+				{ ...message, content, providerPayload: undefined, fallbackCreditHandle: undefined },
+				this.canonicalize,
+			),
+		);
+	}
+
+	/**
+	 * Settle a block at its end event: the projected message and the block's
+	 * masked form. A block past the end of `message` belongs to an attempt the
+	 * provider already discarded; it is masked on its own and leaves no state.
+	 */
+	#completeBlock(message: AssistantMessage, index: number, block: Block): { view: AssistantMessage; block: Block } {
 		const sent = this.#live.get(index)?.sent ?? "";
 		this.#live.delete(index);
-		const partial = this.#partial(message);
+		if (index >= message.content.length) {
+			this.#pending.delete(index);
+			return { view: this.#partial(message), block: this.#mask(message, [block]).content[0] };
+		}
+		this.#complete.set(index, block);
+		const view = this.#partial(message);
 		const deltaType =
 			this.#pending.get(index) ??
 			(block.type === "text" ? "text_delta" : block.type === "thinking" ? "thinking_delta" : undefined);
 		this.#pending.delete(index);
-		if (deltaType !== undefined) this.#emitDelta(deltaType, index, partial, true, sent);
-		return partial;
+		if (deltaType !== undefined) this.#emitDelta(deltaType, index, view, true, sent);
+		return { view, block: view.content[index] };
 	}
 
 	/**
@@ -351,7 +417,7 @@ class StreamProjector {
 	): void {
 		const block = partial.content[contentIndex];
 		if (block?.type === "toolCall" && !complete) return;
-		const shown = deltaSource(block);
+		const shown = this.#deltaText(block);
 		if (shown !== undefined && shown.length > sent.length && shown.startsWith(sent)) {
 			this.#send(type, contentIndex, partial, shown, sent);
 		}
@@ -494,9 +560,10 @@ export function maskAssistantMessage(
 	if (!Array.isArray(raw.content)) raw = { ...raw, content: [] };
 	return obfuscator.batch(() => {
 		const normalize = canonicalize ?? ((text: string) => canonicalizeSecretWireReferences(obfuscator, text));
-		const content = transformAssistantReplayText(raw.content, normalize);
+		const content = transformAssistantReplayText(raw.content, normalize, { keepSignedThinking: true });
 		const canonical = transformNativeReplayText(content === raw.content ? raw : { ...raw, content }, normalize);
 		const message = obfuscateMessages(obfuscator, [canonical])[0] as AssistantMessage;
+		const mask = (text: string): string => obfuscator.obfuscate(text);
 		const redact = (text: string): string => obfuscator.obfuscate(normalize(text));
 		const redactData = <T>(value: T): T => mapJsonStrings(value as JsonValue, redact) as T;
 		let result = message;
@@ -505,12 +572,19 @@ export function maskAssistantMessage(
 			let projected = block;
 			switch (block.type) {
 				case "thinking": {
-					const envelope = parseReasoningDetailsSignature(block.thinkingSignature);
+					const signature = block.thinkingSignature;
+					if (!signature || signaturesWithoutDetails.get(block) === signature) break;
+					const envelope = parseReasoningDetailsSignature(signature);
+					if (!envelope?.reasoningDetails) {
+						signaturesWithoutDetails.set(block, signature);
+						break;
+					}
+					// Signed bytes: an alias in them is already redacted, so only a real secret voids the envelope.
 					if (
-						envelope?.reasoningDetails?.some(detail =>
+						envelope.reasoningDetails.some(detail =>
 							detail.type === "reasoning.text"
-								? maskTextFields(detail, ["text"], redact) !== detail
-								: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], redact) !== detail,
+								? maskTextFields(detail, ["text"], mask) !== detail
+								: detail.type === "reasoning.summary" && maskTextFields(detail, ["summary"], mask) !== detail,
 						)
 					) {
 						projected = { ...block, thinkingSignature: envelope.field };
@@ -582,11 +656,6 @@ export function maskAssistantMessage(
 		switch (providerPayload?.type) {
 			case "cursorHistory":
 				if (providerPayload.records.some(record => cursorRecordHasSecret(record, hasSecret))) {
-					providerPayload = undefined;
-				}
-				break;
-			case "geminiNativeContent":
-				if (providerPayload.content.parts.some(part => geminiPartHasSecret(part, hasSecret))) {
 					providerPayload = undefined;
 				}
 				break;
@@ -689,16 +758,5 @@ function cursorRecordHasSecret(record: string, hasSecret: (value: unknown) => bo
 					return false;
 			}
 		})
-	);
-}
-
-function geminiPartHasSecret(part: Record<string, unknown>, hasSecret: (value: unknown) => boolean): boolean {
-	return (
-		hasSecret(part.text) ||
-		(isRecord(part.functionCall) && hasSecret(part.functionCall.args)) ||
-		(isRecord(part.functionResponse) && hasSecret(part.functionResponse.response)) ||
-		(isRecord(part.executableCode) && hasSecret(part.executableCode.code)) ||
-		(isRecord(part.codeExecutionResult) && hasSecret(part.codeExecutionResult.output)) ||
-		(isRecord(part.fileData) && hasSecret(part.fileData.fileUri))
 	);
 }
