@@ -600,6 +600,30 @@ describe("bash services via proc://", () => {
 		}
 	});
 
+	it.each([
+		{ when: "failed before readiness", state: "failed", readyAt: undefined, exitCode: 7, isError: true },
+		{ when: "failed after readiness", state: "failed", readyAt: 1, exitCode: 7, isError: false },
+		{ when: "exited cleanly before readiness", state: "exited", readyAt: undefined, exitCode: 0, isError: false },
+	] as const)("reports a service that $when with isError $isError", async ({ state, readyAt, exitCode, isError }) => {
+		const unit = serviceUnit("brief", { state, readyAt, exitCode });
+		const client = stubClient(async operation => {
+			if (operation.op === "open") return { unit, lease: "lease-1", created: true };
+			if (operation.op === "logs") return { text: "READY\n", terminalOutput: "", cursor: 6, unit };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const result = await new BashTool(toolSession()).execute("brief", {
+				name: "brief",
+				command: "./serve",
+				ready: { log: "READY" },
+			});
+			expect(result.isError === true).toBe(isError);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("keeps the settled service result when a steer arrives during log retrieval", async () => {
 		const now = Date.now();
 		const daemon = serviceUnit("ready-service", { state: "starting", pids: [12345], owner: "Main" });
