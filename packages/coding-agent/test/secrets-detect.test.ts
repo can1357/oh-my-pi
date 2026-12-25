@@ -117,9 +117,10 @@ test.each([
 	"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
 	"blob:sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-	"db-prod-01.internal.example.com:5432",
 	"db-prod-01.internal.example.com.:5432",
 	"1.2.3-rc.1+build.202312061430",
+	"15.4.0-canary.119+sha.5114f85",
+	"7.0.0-nightly.20261201.g1a2b3c4d",
 	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYsrN7iZA6dA4e4XLaeTpuedVg5ff5vQWKEqKAQz7W+kZRCg==",
 	"Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",
 	"为什么我的Docker容器启动之后马上就退出了",
@@ -130,9 +131,15 @@ test.each([
 test.each([
 	"token:9f86d081884c7d659a2feaa0c55ad015",
 	"sha256:9f86d081884c7d659a2feaa0c55ad015",
+	"blob:token:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
 	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYsrN7iZA6dA4e4XLaeTpuedVg5ff5vQWKEqKAQz7W+kZRCg=",
-])("keeps unrelated labels and malformed digests protected: %s", value => {
-	expect(detectPastedSecrets(value)).toEqual([expect.objectContaining({ kind: "high-entropy", value })]);
+	"sha512-Tf9Oo0DwqCPxXT9PAati6uDl2lecy4Ufjbnf6ExYs",
+	"aB9kL2mN8pQ4rT7vW1xZ3.com:5432",
+	"1.2.3-aB9kL2mN8pQ4rT7vW1xZ3",
+	"1.2.3-rc.1+aB9kL2mN8pQ4rT7vW1xZ3",
+	"1.2.3-key.9f86d081.884c7d65.9a2feaa0",
+])("protects a credential shaped like a digest, address, or version: %s", value => {
+	expect(detectPastedSecrets(value).map(span => [span.kind, span.value])).toEqual([["high-entropy", value]]);
 });
 
 test("rejects values repasted as names, even after normalization", () => {

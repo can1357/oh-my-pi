@@ -36,11 +36,11 @@ const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
 /** Content digest labels must identify the algorithm and its exact hex length. */
 const LABELLED_DIGEST_RE =
 	/^(?:md5:[a-f0-9]{32}|sha1:[a-f0-9]{40}|sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128})$/i;
-/** A DNS name with a port, including an optional root dot. */
-const HOST_PORT_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.?:\d{1,5}$/i;
 /** SRI hashes have algorithm-specific encoded lengths and padding. */
 const INTEGRITY_RE =
 	/^(?:sha1-[A-Za-z0-9+/]{27}=?|sha256-[A-Za-z0-9+/]{43}=?|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}(?:==)?)$/;
+/** An abbreviated commit hash in a version (`canary.119+sha.5114f85`, `nightly.20261201.g1a2b3c4d`), not a date. */
+const VERSION_COMMIT_RE = /[-.+]g?(?=\d*[a-f])[a-f0-9]{7,12}(?=[-.+]|$)/;
 /**
  * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
  * mixed-case word of 4+ letters (`getUserId`, `XMLHttpRequest`), each optionally ending in a number (`v2`, `Q4`,
@@ -107,9 +107,8 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		isHexDigest(value) ||
 		LABELLED_DIGEST_RE.test(value) ||
 		parseBlobRef(value) !== null ||
-		HOST_PORT_RE.test(value) ||
-		SEMVER_RE.test(value) ||
 		INTEGRITY_RE.test(value) ||
+		isReadableVersion(value) ||
 		// An `@` file mention is as readable as the name it mentions.
 		isReadableName(value.startsWith("@") ? value.slice(1) : value)
 	) {
@@ -166,6 +165,14 @@ function isReadableName(value: string): boolean {
 		worded ||= NAME_WORD_RE.test(segment);
 	}
 	return worded;
+}
+
+/**
+ * A SemVer string whose prerelease and build parts read as a name, apart from one commit hash. SemVer alone proves
+ * nothing: `1.2.3-<any alphanumeric key>` is valid.
+ */
+function isReadableVersion(value: string): boolean {
+	return SEMVER_RE.test(value) && isReadableName(value.replace(VERSION_COMMIT_RE, "").replace("+", "-"));
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {
