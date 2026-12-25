@@ -1342,7 +1342,7 @@ impl AxBackend for MacAx {
 			if replace_native_text(element, pid, started_in_background, value)? {
 				return Ok(());
 			}
-			let before = copy_string(element, "AXValue");
+			let before = value_before_write(copy_attribute_result(element, "AXValue"));
 			// The probes above can block; a run cancelled meanwhile, or an app
 			// the user used meanwhile ([`control::intervention::check_press`]),
 			// gets nothing written.
@@ -2286,6 +2286,16 @@ fn set_string_value(element: &AXUIElement, name: &str, text: &str) -> CoreResult
 		unsafe { element.set_attribute_value(&attribute, &value) },
 		format!("setting {name} failed; delivery may be partial, do not blindly repeat the text"),
 	)
+}
+
+/// A field's value as read right before a write: a field that answers it has
+/// none is empty, while a failed read says nothing.
+fn value_before_write(read: Result<Option<CFRetained<CFType>>, AXError>) -> Option<String> {
+	match read {
+		Ok(Some(value)) => Some(value.downcast::<CFString>().ok()?.to_string()),
+		Ok(None) | Err(AXError::NoValue) => Some(String::new()),
+		Err(_) => None,
+	}
 }
 
 fn verify_text_value(
@@ -3890,7 +3900,7 @@ mod tests {
 		number_reached, number_readback, parse_number, perform_choosing, replace_utf16_selection,
 		replace_whole_value, required_string, secure_subrole, select_attached, shows_secure_mask,
 		standard_window_subrole, stringify_number, stringify_value, takes_inserted_text,
-		target_window, value_kind, window_records_of, write_number,
+		target_window, value_before_write, value_kind, window_records_of, write_number,
 	};
 	use crate::desktop::error::{CoreResult, DesktopError, ErrorCode};
 
@@ -5358,12 +5368,17 @@ mod tests {
 		let appkit = |count: usize| "\u{F79A}".repeat(count);
 		let secure = Ok(Subrole::Named("AXSecureTextField".to_owned()));
 		assert!(shows_secure_mask(&secure, Some(""), Some(&appkit(8)), "fakepw12"));
+		assert!(shows_secure_mask(&secure, Some(""), Some(&appkit(11)), "pässwörd-🔑"));
 		assert!(!shows_secure_mask(&secure, Some(""), Some(&appkit(7)), "fakepw12"));
+		assert!(!shows_secure_mask(&secure, Some(""), Some("otherpw1"), "fakepw12"));
 		// A mask that was or may have been there already does not show the write
 		// landed.
-		for before in [Some(&*appkit(8)), None] {
-			assert!(!shows_secure_mask(&secure, before, Some(&appkit(8)), "fakepw12"));
+		for before in [Some(appkit(8)), value_before_write(Err(AXError::CannotComplete))] {
+			assert!(!shows_secure_mask(&secure, before.as_deref(), Some(&appkit(8)), "fakepw12"));
 		}
+		// An empty field may answer that it has no value.
+		let empty = value_before_write(Err(AXError::NoValue));
+		assert!(shows_secure_mask(&secure, empty.as_deref(), Some(&appkit(8)), "fakepw12"));
 		// An unreadable subrole still hides the read-back but confirms nothing,
 		// and a plain field has to read back the text itself.
 		for subrole in [Err(AXError::CannotComplete), Ok(Subrole::Malformed), Ok(Subrole::Absent)] {
