@@ -535,6 +535,40 @@ describe("snapcompact archive read by another model", () => {
 		}
 	});
 
+	it("falls back to text-only models that fit the archive's text, not the frames the last reply was billed for", async () => {
+		const glmFlash = getBundledModel("fireworks", "glm-5.3-flash");
+		const sessionManager = SessionManager.inMemory();
+		const filler = "the quick brown fox jumps over the lazy dog. ".repeat(50);
+		await seedArchive(sessionManager, undefined, glmFlash, filler);
+		// Mostly the archive's frames.
+		const input = 70_000;
+		const billed = gptReply([{ type: "text", text: "Read the frames." }]);
+		sessionManager.appendMessage({
+			...billed,
+			provider: glmFlash.provider,
+			model: glmFlash.id,
+			usage: { ...billed.usage, input, totalTokens: input },
+		});
+		// The second fallback is judged once the first is active, though it never replied.
+		const { session, mock } = startSession(sessionManager, glmFlash, {
+			"retry.enabled": true,
+			"retry.baseDelayMs": 1,
+			"compaction.reserveTokens": 140_000, // Leaves ~63K of the fallbacks' 203K windows.
+			"retry.fallbackChains": { "fireworks/glm-5.3-flash": ["fireworks/glm-5", "fireworks/glm-5.1"] },
+		});
+		const failed: (string | undefined)[] = [];
+		const overloaded = () => {
+			failed.push(session.model?.id);
+			return { throw: "overloaded_error: provider returned error 503" };
+		};
+		mock.push(overloaded);
+		mock.push(overloaded);
+
+		await session.prompt("Continue.");
+		await session.waitForIdle();
+		expect([...failed, session.model?.id]).toEqual(["glm-5.3-flash", "glm-5", "glm-5.1"]);
+	});
+
 	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
 		const sessionManager = SessionManager.inMemory();
 		await seedArchive(sessionManager);

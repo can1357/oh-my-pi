@@ -708,6 +708,8 @@ export interface RoleModelCycle {
 export interface ContextUsageBreakdown {
 	contextWindow: number;
 	anchored: boolean;
+	/** The reply whose billed usage `usedTokens` rests on, also through an in-flight snapshot; absent for a local count. */
+	anchor?: AssistantMessage;
 	usedTokens: number;
 	systemPromptTokens: number;
 	systemToolsTokens: number;
