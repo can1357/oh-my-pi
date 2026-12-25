@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { RpcClosedError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import type { SpotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import type { TspEvent, TspPickerProps } from "@oh-my-pi/pi-wire";
-import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { assistantMessage, createAssistantMessage } from "../helpers/agent-session-setup";
 import { setSymbolPreset, setTerminalSymbolPreset } from "../../src/ui/theme/service";
 import { type NativeNode, type NativeSurface, nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
@@ -28,8 +34,13 @@ describe("Spotlight results of a work run", () => {
 	const harness = useModeHarness({ setToolUIContext: () => {}, terminal: { columns: 120, rows: 32 } });
 
 	/** A trace saving `saved` tokens; `original` keeps its text in the session, else names a spill that is gone. */
-	async function shaped(saved: number, original: string | null, extra: Partial<SpotlightDetails> = {}) {
-		const id = original === null ? "999" : await harness.session.sessionManager.saveArtifact(original);
+	async function shaped(
+		saved: number,
+		original: string | null,
+		extra: Partial<SpotlightDetails> = {},
+		sessionManager: SessionManager = harness.session.sessionManager,
+	) {
+		const id = original === null ? "999" : await sessionManager.saveArtifact(original);
 		const spotlight: SpotlightDetails = {
 			tool: "bash",
 			steps: ["window"],
@@ -109,6 +120,29 @@ describe("Spotlight results of a work run", () => {
 			},
 		});
 		vi.spyOn(harness.mode, "viewSession", "get").mockReturnValue(viewed);
+	}
+
+	/** A saved session with one answered turn. */
+	async function savedSession(name: string): Promise<SessionManager> {
+		const sessionManager = SessionManager.create(harness.dir, `${harness.dir}/${name}`);
+		sessionManager.appendMessage({ role: "user", content: name, timestamp: 1 });
+		sessionManager.appendMessage(assistantMessage(`${name} answered`));
+		await sessionManager.ensureOnDisk();
+		return sessionManager;
+	}
+
+	/** Hold the next transcript rebuild before it starts: `reached` once it is asked for, `release` lets it run. */
+	function holdRebuild() {
+		const { mode } = harness;
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const render = mode.renderInitialMessages.bind(mode);
+		vi.spyOn(mode, "renderInitialMessages").mockImplementationOnce(async options => {
+			reached.resolve();
+			await gate.promise;
+			await render(options);
+		});
+		return { reached: reached.promise, release: gate.resolve };
 	}
 
 	/** A spill lookup of a session whose worker is gone. */
@@ -321,6 +355,132 @@ describe("Spotlight results of a work run", () => {
 			await until(() => overlays(ui).length === 0);
 			ui.type("next");
 			expect(ui.node("editor").p.text).toBe("next");
+		});
+
+		it("closes the chooser when the viewed subagent's session moves off its replaced file", async () => {
+			await using ui = await openChooser();
+			ui.type("\x1b");
+			await until(() => overlays(ui).length === 0);
+			const agent = await savedSession("agent");
+			viewAnother(agent);
+			call("bash", "a1", { command: "a one" }, await shaped(100, "agent one\nrest", {}, agent));
+			call("bash", "a2", { command: "a two" }, await shaped(50, "agent two\nrest", {}, agent));
+			clickTotal(ui, notes(ui).slice(2));
+			await shows(ui, "picker");
+			const before = agent.getSessionId();
+			await Bun.write(agent.getSessionFile()!, "not this session\n");
+			await agent.rewriteEntries();
+			expect(agent.getSessionId()).not.toBe(before);
+			expect(overlays(ui)).toEqual([]);
+			// The move took the originals along: the total opens them under the new id.
+			clickTotal(ui, notes(ui).slice(2));
+			await shows(ui, "picker");
+			pick(ui, "bash · a two");
+			await shows(ui, "omp.overlay.spotlight");
+			expect(JSON.stringify(ui.node("code").p)).toContain("agent two");
+			await agent.close();
+		});
+
+		it("closes the chooser when the viewed worker-homed session gets a new id", async () => {
+			await using ui = await openChooser();
+			ui.type("\x1b");
+			await until(() => overlays(ui).length === 0);
+			const remote = new RemoteAgentSession({
+				key: "w1:1",
+				home: "w1",
+				agentId: "W1",
+				host: { remote: { call: async () => "/still/there" } } as never,
+				state: { sessionId: "first", pendingToolCalls: [] } as never,
+				messages: [],
+			});
+			vi.spyOn(harness.mode, "viewSession", "get").mockReturnValue(remote as AgentViewSession);
+			call("bash", "a1", { command: "a one" }, await shaped(100, null));
+			call("bash", "a2", { command: "a two" }, await shaped(50, null));
+			clickTotal(ui, notes(ui).slice(2));
+			await shows(ui, "picker");
+			remote.applyPatch({ cwd: "/elsewhere" });
+			expect(overlays(ui)).toEqual(["picker"]);
+			remote.applyPatch({ sessionId: "second" });
+			expect(overlays(ui)).toEqual([]);
+		});
+
+		it("opens the run still shown after a fork, whose originals went along", async () => {
+			await using ui = await openChooser();
+			await harness.session.fork();
+			await until(() => overlays(ui).length === 0);
+			clickTotal(ui);
+			await shows(ui, "picker");
+			pick(ui, "bash · two");
+			await shows(ui, "omp.overlay.spotlight");
+			expect(JSON.stringify(ui.node("code").p)).toContain("main two");
+		});
+
+		it("opens nothing from the old transcript while a resumed session's is built", async () => {
+			const { mode, session, authStorage } = harness;
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			await using ui = await openChooser();
+			// The saved session has spills of the same names.
+			const saved = await savedSession("saved");
+			await saved.saveArtifact("saved one\nrest");
+			await saved.saveArtifact("saved two\nrest");
+			const file = saved.getSessionFile()!;
+			await saved.close();
+			const rebuild = holdRebuild();
+			const resumed = mode.handleResumeSession(file);
+			await rebuild.reached;
+			expect(session.sessionManager.getSessionFile()).toBe(file);
+			expect(notes(ui)).toHaveLength(2);
+			clickTotal(ui);
+			// Long enough for the originals' lookups, after which the chooser would open.
+			await Bun.sleep(100);
+			expect(overlays(ui)).toEqual([]);
+			rebuild.release();
+			await resumed;
+			expect(notes(ui)).toHaveLength(0);
+			expect(overlays(ui)).toEqual([]);
+
+			call("bash", "c1", { command: "three" }, await shaped(100, "saved three\nrest"));
+			clickTotal(ui);
+			await shows(ui, "omp.overlay.spotlight");
+			expect(JSON.stringify(ui.node("code").p)).toContain("saved three");
+		});
+
+		it("opens nothing from the main transcript while a focused agent's is built, and again once back", async () => {
+			const { mode, session, modelRegistry, model } = harness;
+			await using ui = await openChooser();
+			const sessionManager = await savedSession("agent");
+			// As a subagent's does, it stores its spills beside its parent's.
+			sessionManager.adoptArtifactManager(session.sessionManager.getArtifactManager());
+			const agent = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager,
+				settings: Settings.isolated(),
+				modelRegistry,
+			});
+			const registry = AgentRegistry.global();
+			registry.register({ id: "Viewed", displayName: "Viewed", kind: "sub", session: agent, status: "running" });
+			const rebuild = holdRebuild();
+			try {
+				const focused = mode.focusAgentSession("Viewed");
+				await rebuild.reached;
+				expect(mode.viewSession).toBe(agent);
+				clickTotal(ui);
+				await Bun.sleep(100);
+				expect(overlays(ui)).toEqual([]);
+				rebuild.release();
+				await focused;
+				expect(overlays(ui)).toEqual([]);
+
+				await mode.unfocusSession();
+				call("bash", "c3", { command: "three" }, await shaped(50, "main three\nrest"));
+				clickTotal(ui);
+				await shows(ui, "picker");
+			} finally {
+				rebuild.release();
+				await mode.unfocusSession();
+				registry.unregister("Viewed");
+				await agent.dispose();
+			}
 		});
 
 		it("keeps the chooser through a rebuild of the same session's transcript", async () => {

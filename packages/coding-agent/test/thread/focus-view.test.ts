@@ -375,6 +375,23 @@ describe("focused view of a worker-homed agent session", () => {
 		unsubscribe();
 	});
 
+	it("reports a new session id of the worker session that no event announces", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const { sessionManager } = mirrorOf("W1");
+		const seen: string[] = [];
+		const stop = sessionManager.onSessionIdChanged(() => seen.push(sessionManager.getSessionId()));
+
+		const second = await probe.renew("W1");
+		await waitFor(() => seen.length > 0);
+		expect(seen).toEqual([second]);
+
+		stop();
+		const third = await probe.renew("W1");
+		await waitFor(() => sessionManager.getSessionId() === third);
+		expect(seen).toEqual([second]);
+	});
+
 	it("persists todo HUD writes into the worker session and serves the child's settings on main", async () => {
 		const probe = await startWorker();
 		await probe.open("W1", await mainRegistry(), { "tasks.todoClearDelay": 7 });

@@ -1117,6 +1117,7 @@ interface SessionManagerStateSnapshot {
 	fallbackRuntimeOnly: boolean;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
+	spillStoreId: number;
 	header: SessionHeader;
 	entries: SessionEntry[];
 }
@@ -1217,6 +1218,9 @@ interface SessionFileBody {
 	bytes: number;
 	stamp: SessionBodyStamp;
 }
+
+/** Spill stores numbered so far in this thread ({@link SessionManager.getSpillStoreId}). */
+let spillStores = 0;
 
 const bodyDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
@@ -1331,6 +1335,8 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	/** See {@link getSpillStoreId}. */
+	#spillStoreId = ++spillStores;
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
@@ -1477,6 +1483,7 @@ export class SessionManager {
 	 * back to the most-recent session instead of being treated as a fresh crumb.
 	 */
 	#breadcrumbFresh = false;
+	#sessionIdChangedCallbacks = new Set<() => void>();
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
@@ -1854,7 +1861,7 @@ export class SessionManager {
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
-		this.#sessionId = mintSessionId();
+		this.#setSessionId(mintSessionId());
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		// The marker goes before the carried-over fields: the session listing
@@ -2740,7 +2747,8 @@ export class SessionManager {
 			this.#storage.ensureDirSync(this.#sessionDir);
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
-		this.#sessionId = options?.sessionId ?? mintSessionId();
+		this.#setSessionId(options?.sessionId ?? mintSessionId());
+		this.#spillStoreId = ++spillStores;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -2804,7 +2812,7 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = entries;
 		this.#cold = undefined;
-		this.#sessionId = header.id;
+		this.#setSessionId(header.id);
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = header.timestamp;
@@ -2992,6 +3000,7 @@ export class SessionManager {
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
+			spillStoreId: this.#spillStoreId,
 			// Entries are snapshotted by reference (switch/reload replaces the
 			// array wholesale). The header is cloned: moveTo mutates it in place
 			// (cwd, additionalDirectories), so a by-reference capture would let
@@ -3040,6 +3049,7 @@ export class SessionManager {
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
+		this.#spillStoreId = snapshot.spillStoreId;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
@@ -3257,6 +3267,8 @@ export class SessionManager {
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 
+		// Spill names lead to the target's from here on, before its id is adopted below.
+		if (resolvedSessionFile !== this.#sessionFile) this.#spillStoreId = ++spillStores;
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
@@ -3450,7 +3462,7 @@ export class SessionManager {
 		this.#verbatimEntryLines = this.#currentFileEntryLines(oldSessionFile);
 
 		const timestamp = nowIso();
-		this.#sessionId = mintSessionId();
+		this.#setSessionId(mintSessionId());
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
@@ -4345,6 +4357,39 @@ export class SessionManager {
 		return this.#sessionId;
 	}
 
+	#setSessionId(id: string): void {
+		if (id === this.#sessionId) return;
+		this.#sessionId = id;
+		// Delivered once the synchronous change around this is complete, so a listener never reads half of it.
+		if (this.#sessionIdChangedCallbacks.size > 0) queueMicrotask(() => this.#notifySessionIdListeners());
+	}
+
+	#notifySessionIdListeners(): void {
+		for (const callback of Array.from(this.#sessionIdChangedCallbacks)) {
+			try {
+				callback();
+			} catch (err) {
+				logger.warn("SessionManager: session id change hook failed", { error: String(err) });
+			}
+		}
+	}
+
+	/** Subscribe to every change of {@link getSessionId}: a new, resumed, forked or branched session, or a moved file. */
+	onSessionIdChanged(cb: () => void): () => void {
+		this.#sessionIdChangedCallbacks.add(cb);
+		return () => {
+			this.#sessionIdChangedCallbacks.delete(cb);
+		};
+	}
+
+	/**
+	 * Which spills this session's `local://<id>.log` names lead to: the same while each name keeps its text (a fork
+	 * or a move off the session file copies them), another once the names may stand for other texts.
+	 */
+	getSpillStoreId(): number {
+		return this.#spillStoreId;
+	}
+
 	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
@@ -4410,6 +4455,7 @@ export class SessionManager {
 
 	adoptArtifactManager(manager: ArtifactManagerApi): void {
 		this.#adoptedArtifactManager = manager;
+		this.#spillStoreId = ++spillStores;
 	}
 
 	getArtifactManager(): ArtifactManagerApi {
@@ -5534,7 +5580,7 @@ export class SessionManager {
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
-		this.#sessionId = newSessionId;
+		this.#setSessionId(newSessionId);
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -5542,6 +5588,8 @@ export class SessionManager {
 		this.#hasTitleSlot = true;
 		this.#index.rebuild(this.#entries);
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
+		// Without a copy the new session numbers its spills from the start.
+		if (!this.#persist || !options?.copyArtifacts) this.#spillStoreId = ++spillStores;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;

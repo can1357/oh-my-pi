@@ -242,6 +242,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
+	/** Which spills the session's `local://<id>.log` names lead to; another once a name may stand for another text. */
+	getSpillStoreId(): number;
+	/** Subscribe to every change of the session id; returns the unsubscribe function. */
+	onSessionIdChanged(listener: () => void): () => void;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */

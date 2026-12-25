@@ -279,6 +279,8 @@ export interface PublishedSessionState extends Omit<
 	SessionMirrorState,
 	"sessionStats" | "effectiveExtensionRoots" | "hasPendingWake"
 > {
+	/** {@link AgentViewSessionManager.getSpillStoreId} of the session. */
+	spillStoreId: number;
 	/** Locally decided, or which of main's wake sources can make the session act again. */
 	pendingWake: PendingWake;
 	/** `getSessionStats()` without `aiu`, whose subagent-tree part main sums from its registry. */

@@ -1482,8 +1482,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#planReviewOverlayHandle: OverlayHandle | undefined;
 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
 	#spotlightSheetHandle: OverlayHandle | undefined;
-	/** The chooser last opened, and whether the session it was opened under is still the one in view. */
-	#spotlightPicker: { readonly handle: OverlayHandle; readonly inView: () => boolean } | undefined;
+	/** The chooser last opened. */
+	#spotlightPicker: OverlayHandle | undefined;
 	#jobsSheetHandle: OverlayHandle | undefined;
 	#jobsSheetTimer: NodeJS.Timeout | undefined;
 	/** The last frame presented (seeds a new recorder or stream viewer). */
@@ -1680,7 +1680,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void {
 		this.#hideSessionInfo();
 		// Its results' originals belong to the session in view.
-		this.#spotlightPicker?.handle.close();
+		this.#spotlightPicker?.close();
 		this.#working.clear();
 		this.#presenter.clearPendingExecRuns();
 		this.hud.queue.groups.set([]);
@@ -2640,18 +2640,13 @@ export class InteractiveMode implements InteractiveModeContext {
 					`Session persistence failed: ${detail}. Unsaved entries remain in memory; persistence will retry on the next entry.`,
 				);
 			}),
-			this.sessionManager.onPersistenceNotice(notice => {
-				// The session moved to a sibling file under a new id.
-				this.#closeStaleSpotlightPicker();
-				this.showWarning(formatPersistenceNotice(notice));
-			}),
+			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice))),
 			this.sessionManager.onSessionNameChanged(() => {
 				setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 				this.#handleSessionAccentInputsChanged();
 			}),
 			// Fork and branch adopt a new session file without retitling.
 			this.session.registerSessionChangeCallback(() => {
-				this.#closeStaleSpotlightPicker();
 				reportTernSession();
 				void this.#syncSessionPinned();
 			}),
@@ -7375,8 +7370,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Whether the session in view now is still the one in view, for work that outlasts a view change. */
 	#spotlightView(): () => boolean {
 		const session = this.viewSession;
-		const id = session.sessionManager.getSessionId();
-		return () => this.viewSession === session && session.sessionManager.getSessionId() === id;
+		const { sessionManager } = session;
+		const id = sessionManager.getSessionId();
+		// A switch to another file leads spill names there before it adopts the new id.
+		const spills = sessionManager.getSpillStoreId();
+		return () =>
+			this.viewSession === session &&
+			sessionManager.getSessionId() === id &&
+			sessionManager.getSpillStoreId() === spills;
 	}
 
 	/**
@@ -7399,12 +7400,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			summary,
 		);
 		// None opens over another dialog, which may be the chooser already up: a view change still has to close that one.
-		if (handle) this.#spotlightPicker = { handle, inView };
-	}
-
-	/** Close the chooser once the session it was opened under has a new id: its rows would open nothing. */
-	#closeStaleSpotlightPicker(): void {
-		if (this.#spotlightPicker?.inView() === false) this.#spotlightPicker.handle.close();
+		if (handle) this.#spotlightPicker = handle;
 	}
 
 	/** Open the shaped results of a whole work run: the only one with an original left, or a choice among several. */

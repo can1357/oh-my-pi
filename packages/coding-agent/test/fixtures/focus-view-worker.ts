@@ -56,6 +56,8 @@ export interface FocusProbe {
 	endRequest(id: string): Promise<void>;
 	/** Whether the session's live request is marked as restarting. */
 	restarting(id: string): Promise<boolean>;
+	/** Start a new session in the session's manager, which emits no event; returns its id. */
+	renew(id: string): Promise<string>;
 	/** Record an event on the session's raw SSE capture. */
 	recordRawSse(id: string, data: string): Promise<void>;
 }
@@ -196,6 +198,11 @@ const probe: FocusProbe = {
 	},
 	endRequest: async id => {
 		local(id).requests.release();
+	},
+	renew: async id => {
+		const { sessionManager } = local(id);
+		await sessionManager.newSession();
+		return sessionManager.getSessionId();
 	},
 	restarting: async id => local(id).requests.live?.restarting ?? false,
 	recordRawSse: async (id, data) => {

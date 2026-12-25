@@ -115,6 +115,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		sessionId: read.sessionId(session),
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
+		spillStoreId: session.sessionManager.getSpillStoreId(),
 		usageStatistics: read.usageStatistics(session),
 		forkBaseline: read.forkBaseline(session),
 		ownSessionStats: toWireData(session.getSessionStatsWithoutAiu()),
@@ -225,6 +226,7 @@ export class SessionPublisher {
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSpeculationState: () => void;
+	readonly #unsubscribeSessionId: () => void;
 	readonly #unsubscribeRequests: () => void;
 	/** The request whose facts main mirrors; undefined when no request is live. */
 	#requestTrace: RequestTrace | undefined;
@@ -267,6 +269,8 @@ export class SessionPublisher {
 		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
 		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
 		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
+		// A move off a replaced session file changes the id without an event.
+		this.#unsubscribeSessionId = session.sessionManager.onSessionIdChanged(() => this.schedule());
 		this.#unsubscribeRequests = session.requests.subscribe(trace => this.#onRequestBegin(trace));
 		session.addDisposer(() => this.close());
 	}
@@ -397,6 +401,7 @@ export class SessionPublisher {
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();
 		this.#unsubscribeSpeculationState();
+		this.#unsubscribeSessionId();
 		this.#stopFollowingRequest();
 		this.#unsubscribeRequests();
 		this.#toolBases.clear();

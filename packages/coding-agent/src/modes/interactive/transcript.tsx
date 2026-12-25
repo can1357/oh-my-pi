@@ -946,7 +946,8 @@ export class TranscriptPresenter {
 			this.#watchPresentation(() => block, answer);
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const shaped = computed(() => callItems(call));
-			const run = this.#spotlightRun(shaped);
+			const ownSpills = this.#ownSpills();
+			const run = this.#spotlightRun(shaped, ownSpills);
 			const notice = (): JSXNode => {
 				const item = shaped()[0];
 				if (!item) return undefined;
@@ -955,7 +956,9 @@ export class TranscriptPresenter {
 						noticeKey={noticeKey}
 						spotlight={item.spotlight}
 						hidden={() => display.toolActivity() === "hidden"}
-						onOpen={() => this.#host.openSpotlight?.(item.spotlight, item.reduced)}
+						onOpen={() => {
+							if (ownSpills()) this.#host.openSpotlight?.(item.spotlight, item.reduced);
+						}}
 						{...run}
 					/>
 				);
@@ -1139,12 +1142,17 @@ export class TranscriptPresenter {
 			// One inventory of the group's shaped results feeds both its one notice (Tern rolls it into its work fold)
 			// and, natively, the marks on its rows (a read of several paths: on its first), each opening that read's
 			// own sheet.
+			const ownSpills = this.#ownSpills();
 			const openers: SpotlightOpeners = {
-				onOpen: (spotlight, reduced) => this.#host.openSpotlight?.(spotlight, reduced),
-				onChoose: items => this.#host.openSpotlightGroup?.(items),
+				onOpen: (spotlight, reduced) => {
+					if (ownSpills()) this.#host.openSpotlight?.(spotlight, reduced);
+				},
+				onChoose: items => {
+					if (ownSpills()) this.#host.openSpotlightGroup?.(items);
+				},
 			};
 			const items = computed(() => groupItems(group));
-			const run = this.#spotlightRun(items);
+			const run = this.#spotlightRun(items, ownSpills);
 			const notice = (): JSXNode => (
 				<GroupedSpotlightNotice
 					noticeKey={noticeKey}
@@ -1186,10 +1194,22 @@ export class TranscriptPresenter {
 	}
 
 	/**
-	 * What the notice of a block's shaped results `items` offers for its whole work run. It is in while one of them
-	 * has an original whose saved texts exist: a run with none left keeps a plain total.
+	 * Whether the session in view still has the spills that the results of the block mounted now name. Not so for a
+	 * block still shown while another session's transcript is built: the same names may be other results' there.
 	 */
-	#spotlightRun(items: Accessor<readonly SpotlightGroupItem[]>): SpotlightRunProps {
+	#ownSpills(): () => boolean {
+		const host = this.#host;
+		const session = host.viewSession;
+		const store = session.sessionManager.getSpillStoreId();
+		return () => host.viewSession === session && session.sessionManager.getSpillStoreId() === store;
+	}
+
+	/**
+	 * What the notice of a block's shaped results `items` offers for its whole work run, opened only while the block
+	 * has its `ownSpills`. It is in while one of them has an original whose saved texts exist: a run with none left
+	 * keeps a plain total.
+	 */
+	#spotlightRun(items: Accessor<readonly SpotlightGroupItem[]>, ownSpills: () => boolean): SpotlightRunProps {
 		const host = this.#host;
 		const gone = signal<ReadonlySet<SpotlightDetails>>(new Set());
 		const checked = new Set<SpotlightDetails>();
@@ -1209,7 +1229,11 @@ export class TranscriptPresenter {
 		});
 		return {
 			inRun: () => items().some(({ spotlight }) => spotlight.original !== undefined && !gone().has(spotlight)),
-			onRun: host.openSpotlightRun && (keys => host.openSpotlightRun?.(untrack(() => this.#runItems(keys)))),
+			onRun:
+				host.openSpotlightRun &&
+				(keys => {
+					if (ownSpills()) host.openSpotlightRun?.(untrack(() => this.#runItems(keys)));
+				}),
 		};
 	}
 

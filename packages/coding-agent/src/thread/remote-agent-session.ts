@@ -199,6 +199,7 @@ function emptyPublishedState(): PublishedSessionState {
 	const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...rest } = emptyMirrorState();
 	return {
 		...rest,
+		spillStoreId: 0,
 		pendingWake: hasPendingWake,
 		ownSessionStats: sessionStats,
 		extensionRoots: effectiveExtensionRoots,
@@ -336,6 +337,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
+	readonly #sessionIdListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -415,6 +417,13 @@ export class RemoteAgentSession implements AgentViewSession {
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
+			getSpillStoreId: () => this.#state.spillStoreId,
+			onSessionIdChanged: listener => {
+				this.#sessionIdListeners.add(listener);
+				return () => {
+					this.#sessionIdListeners.delete(listener);
+				};
+			},
 		};
 	}
 
@@ -1003,17 +1012,19 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: merge a state patch from the publisher. */
 	applyPatch(patch: Partial<PublishedSessionState>): void {
 		if (this.#closed !== undefined) return;
+		const { sessionId } = this.#state;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+		if (this.#state.sessionId !== sessionId) this.#emitChange(this.#sessionIdListeners, "session id");
 	}
 
-	#emitSpeculationChange(): void {
+	#emitChange(listeners: ReadonlySet<() => void>, what: string): void {
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
-		for (const listener of [...this.#speculationStateListeners]) {
+		for (const listener of [...listeners]) {
 			try {
 				listener();
 			} catch (error) {
-				logger.warn("RemoteAgentSession speculation listener threw", {
+				logger.warn(`RemoteAgentSession ${what} listener threw`, {
 					key: this.instanceKey,
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -1044,7 +1055,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#syncViewDerived(state);
 		this.tokenRate.apply(tokenRate);
 		if (this.#view.compactionSpeculation !== prevSpeculation) {
-			this.#emitSpeculationChange();
+			this.#emitChange(this.#speculationStateListeners, "speculation");
 		}
 	}
 
@@ -1057,7 +1068,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
 		this.#syncViewDerived(patch);
 		if (this.#view.compactionSpeculation !== prevSpeculation) {
-			this.#emitSpeculationChange();
+			this.#emitChange(this.#speculationStateListeners, "speculation");
 		}
 	}
 
@@ -1154,6 +1165,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
+		this.#sessionIdListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

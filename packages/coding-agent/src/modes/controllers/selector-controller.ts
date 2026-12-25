@@ -472,9 +472,16 @@ export class SelectorController {
 	#showInEditorArea(
 		build: (done: () => void) => JSXNode,
 		focus: OverlayOptions["focus"] = pickerFocus,
+		onClose?: () => void,
 	): OverlayHandle {
 		const done = (): void => handle.close();
-		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus, onClose: () => stopDismiss() });
+		const handle = this.ctx.showEditorAreaDialog(() => build(done), {
+			focus,
+			onClose: () => {
+				stopDismiss();
+				onClose?.();
+			},
+		});
 		const { shell, composer } = this.ctx;
 		const stopDismiss = createRoot(dispose => {
 			effect(() => {
@@ -815,7 +822,8 @@ export class SelectorController {
 
 	/**
 	 * Choose among a read group's shaped files, or a whole run's results under its `summary` (`selected` first, the
-	 * one last viewed); `onPick` gets the chosen one once the picker closed. Returns the open picker, if any.
+	 * one last viewed); `onPick` gets the chosen one once the picker closed. It closes when the session in view gets a
+	 * new id. Returns the open picker, if any.
 	 */
 	showSpotlightPicker(
 		items: readonly SpotlightGroupItem[],
@@ -825,18 +833,23 @@ export class SelectorController {
 	): OverlayHandle | undefined {
 		// The picker takes the composer's place, which would close the dialog holding it unanswered.
 		if (this.ctx.editorAreaDialogOpen()) return undefined;
-		return this.#showInEditorArea(done =>
-			SpotlightPicker({
-				items,
-				summary,
-				selected,
-				onPick: item => {
-					done();
-					onPick(item);
-				},
-				onCancel: done,
-			}),
+		const stopWatching = this.ctx.viewSession.sessionManager.onSessionIdChanged(() => handle.close());
+		const handle = this.#showInEditorArea(
+			done =>
+				SpotlightPicker({
+					items,
+					summary,
+					selected,
+					onPick: item => {
+						done();
+						onPick(item);
+					},
+					onCancel: done,
+				}),
+			pickerFocus,
+			stopWatching,
 		);
+		return handle;
 	}
 
 	/**
@@ -2047,6 +2060,7 @@ export class SelectorController {
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
 		const shown = this.ctx.transcriptMessages();
+		const spills = this.ctx.sessionManager.getSpillStoreId();
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
@@ -2056,7 +2070,10 @@ export class SelectorController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		if (!this.ctx.keepTranscriptPrefix(shown)) await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		// Rows kept in place would name spills that a fork of an unsaved session leaves behind.
+		const keepsSpills = this.ctx.sessionManager.getSpillStoreId() === spills;
+		if (!keepsSpills || !this.ctx.keepTranscriptPrefix(shown))
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
 		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(

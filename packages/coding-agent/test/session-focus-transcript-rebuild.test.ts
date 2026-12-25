@@ -220,6 +220,7 @@ function makeSession(
 			getEntriesView: () => messages,
 			getLeafId: () => null,
 			getSessionId: () => "fixture",
+			getSpillStoreId: () => 0,
 			bodyRevision: 0,
 			getConversationTip: () => undefined,
 		},
