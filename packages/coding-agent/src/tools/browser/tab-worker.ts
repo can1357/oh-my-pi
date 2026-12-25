@@ -273,11 +273,14 @@ import {
 	resolveFrame,
 } from "./frames";
 import {
+	awaitBody,
 	isNavigatedContextError,
 	type NavigationWaitUntil,
 	navigateMainFrame,
+	parsedHtmlInPage,
 	parseUrlPattern,
 	pushState,
+	readBody,
 	reloadPage,
 	traverseHistory,
 	waitForMainFrameDocument,
@@ -2007,6 +2010,8 @@ interface ActiveRun {
 	rejectionOwner: object;
 	floatingRejections: unknown[];
 	floatingFailure: { promise: Promise<never>; reject(reason?: unknown): void };
+	/** When the cell's budget ends (`Date.now()` ms). */
+	deadline: number;
 	/** Helper invocations currently awaiting the page/network, keyed by op id. */
 	inflight: Map<number, InflightOp>;
 	opCounter: number;
@@ -2694,6 +2699,7 @@ export class WorkerCore {
 			rejectionOwner: {},
 			floatingRejections: [],
 			floatingFailure,
+			deadline: Date.now() + msg.timeoutMs,
 			inflight: new Map(),
 			opCounter: 0,
 			codeStarted: false,
@@ -3254,6 +3260,8 @@ export class WorkerCore {
 		if (!webmcp) throw new ToolError("Tab worker WebMCP handling is not initialized");
 		const { budgetBound, quickOpMs, actionOpMs } = resolveOpTimeouts(timeoutMs);
 		const waitMs = (explicit?: number): number => resolveWaitTimeout(timeoutMs, explicit);
+		// The other ceilings assume the call starts the cell; a wait for a `<body>` starts late as easily as early.
+		const bodyWaitMs = (): number => resolveOpTimeouts(active.deadline - Date.now()).quickOpMs;
 		const INF = Number.POSITIVE_INFINITY;
 		const shots: ScreenshotRun = { session, output, screenshots, pointer: this.#pointerSpace };
 		const op = <T>(
@@ -3406,8 +3414,12 @@ export class WorkerCore {
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
 			extract: async (formatArg, optsArg) => {
 				const { format, opts } = extractArgs(formatArg, optsArg);
-				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
-					const html = (await untilAborted(sig, () => page.content())) as string;
+				const label = `tab.extract(${JSON.stringify(format)})`;
+				return await read(label, quickOpMs, async sig => {
+					const html = await awaitBody(
+						{ label, signal: sig, remainingMs: bodyWaitMs },
+						async () => (await untilAborted(sig, () => page.evaluate(parsedHtmlInPage))) ?? undefined,
+					);
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
 						throw new ToolError(
@@ -3762,6 +3774,7 @@ export class WorkerCore {
 						zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS,
 						normalizeSelector,
 						waitMs,
+						bodyWaitMs,
 						op,
 						act: input,
 						captureScreenshot: (target, selector, screenshotSignal) =>
@@ -3881,14 +3894,22 @@ export class WorkerCore {
 					throwIfAborted(sig);
 					return this.#requireDownloads().list();
 				}),
-			text: (selector = "body") =>
-				read(`tab.text(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryText(page, normalizeSelector(selector), sig),
-				),
-			html: (selector = "body") =>
-				read(`tab.html(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryHtml(page, normalizeSelector(selector), sig),
-				),
+			text: (selector = "body") => {
+				const label = `tab.text(${JSON.stringify(selector)})`;
+				return read(label, quickOpMs, sig => {
+					const readText = () => queryText(page, normalizeSelector(selector), sig);
+					if (selector !== "body") return readText();
+					return readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, readText);
+				});
+			},
+			html: (selector = "body") => {
+				const label = `tab.html(${JSON.stringify(selector)})`;
+				return read(label, quickOpMs, sig => {
+					const readHtml = () => queryHtml(page, normalizeSelector(selector), sig);
+					if (selector !== "body") return readHtml();
+					return readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, readHtml);
+				});
+			},
 			value: selector =>
 				read(`tab.value(${JSON.stringify(selector)})`, quickOpMs, sig =>
 					queryValue(page, normalizeSelector(selector), sig),

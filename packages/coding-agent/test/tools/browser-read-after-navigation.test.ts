@@ -10,12 +10,44 @@ const PAGES: Record<string, string> = {
 	"/next": `<title>Next</title><main><h1>New page</h1></main>`,
 	"/unload": `<title>Unload</title><h1>Unload page</h1><a href="/next">Leave</a>
 		<script>addEventListener("beforeunload", event => { event.preventDefault(); event.returnValue = ""; });</script>`,
+	"/statements": `<title>Statements</title><a href="/held">Statement</a>`,
+	"/framed": `<title>Framed</title><h1>Outer page</h1><iframe name="inner" src="/held"></iframe>`,
 };
+
+/** Sends the rest of the last `/held` page, whose response stops before its `<body>`. */
+let releaseHeld = () => {};
+function heldPage(): Response {
+	const { promise: released, resolve } = Promise.withResolvers<void>();
+	releaseHeld = resolve;
+	const body = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			const encoder = new TextEncoder();
+			controller.enqueue(
+				encoder.encode("<!doctype html><head><title>Held</title><script>parent.held = true</script>"),
+			);
+			await released;
+			controller.enqueue(encoder.encode("</head><body><h1>Balance 42</h1></body>"));
+			controller.close();
+		},
+	});
+	return new Response(body, { headers: { "content-type": "text/html" } });
+}
 
 const server = Bun.serve({
 	port: 0,
 	fetch(request) {
-		const page = PAGES[new URL(request.url).pathname];
+		const { pathname } = new URL(request.url);
+		if (pathname === "/held") return heldPage();
+		if (pathname === "/release") {
+			releaseHeld();
+			return new Response("released");
+		}
+		if (pathname === "/drawing.svg") {
+			return new Response(`<svg xmlns="http://www.w3.org/2000/svg"/>`, {
+				headers: { "content-type": "image/svg+xml" },
+			});
+		}
+		const page = PAGES[pathname];
 		if (page === undefined) return new Response("not found", { status: 404 });
 		return new Response(page, { headers: { "content-type": "text/html" } });
 	},
@@ -108,6 +140,141 @@ describe("browser calls after a click that navigates", () => {
 			const { refused, thrown } = result as { refused: string; thrown: string };
 			expect(refused).toContain("Execution context was destroyed");
 			expect(thrown).toContain("Cannot find context with specified id");
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"read the whole page once the new document has a <body>",
+		async () => {
+			const result = await runOnPage(`
+				await tab.goto("${origin}/statements");
+				await tab.click("text/Statement");
+				const reads = [tab.text(), tab.html(), tab.extract("text")];
+				// Answered after the reads above have looked at the document, which has no <body> until the release.
+				const bodies = await tab.count("body");
+				await fetch("${origin}/release");
+				return { bodies, reads: await Promise.all(reads) };
+			`);
+			expect(result).toEqual({
+				bodies: 0,
+				reads: ["Balance 42", "<h1>Balance 42</h1>", expect.stringContaining("Balance 42")],
+			});
+		},
+		45_000,
+	);
+});
+
+describe("whole-page reads", () => {
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"stop waiting for a <body> within what is left of the cell",
+		async () => {
+			const result = await runOnPage(`
+				await tab.goto("${origin}/statements");
+				await tab.click("text/Statement");
+				const now = Date.now;
+				let late;
+				// Work before the read has used all but half a second of the cell's 30.
+				Date.now = () => now() + 29_500;
+				try {
+					const read = tab.text().catch(error => error.message);
+					// Answered after the read's first look; only then may the <body> arrive.
+					await tab.count("body");
+					await fetch("${origin}/release");
+					late = await read;
+				} finally {
+					Date.now = now;
+				}
+				return { late, next: await tab.text() };
+			`);
+			expect(result).toEqual({ late: expect.stringContaining('tab.text("body") timed out'), next: "Balance 42" });
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"extract the finished document they judged, not the one that replaces it",
+		async () => {
+			const extracted = await runOnPage(`
+				await tab.evaluate(() => document.body.replaceWith(document.querySelector("main")));
+				const client = page.mainFrame().client;
+				const send = client.send;
+				let calls = 0;
+				// A page still without its <body> is there once a second look at the finished one has been answered.
+				client.send = async function (method, ...rest) {
+					const answer = await send.call(this, method, ...rest);
+					if (method === "Runtime.callFunctionOn" && ++calls === 2) {
+						await page.evaluate(url => { location.href = url; }, "${origin}/held");
+						await page.waitForFunction(() => globalThis.held);
+					}
+					return answer;
+				};
+				try {
+					return await tab.extract("text").catch(error => error.message);
+				} finally {
+					client.send = send;
+					await fetch("${origin}/release");
+				}
+			`);
+			expect(extracted).toContain("Old page");
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"read the new page when it replaces the old one in the middle of the read",
+		async () => {
+			const result = await runOnPage(`
+				const client = page.mainFrame().client;
+				const send = client.send;
+				const replaced = Promise.withResolvers();
+				let calls = 0;
+				// The read's first call is answered by the old page; the new one is there before its second.
+				client.send = async function (method, ...rest) {
+					const answer = await send.call(this, method, ...rest);
+					if (method === "Runtime.callFunctionOn" && calls++ === 0) {
+						await page.evaluate(url => { location.href = url; }, "${origin}/held");
+						await page.waitForFunction(() => globalThis.held);
+						replaced.resolve();
+					}
+					return answer;
+				};
+				try {
+					const read = tab.text();
+					await replaced.promise;
+					const bodies = await tab.count("body");
+					await fetch("${origin}/release");
+					return { bodies, read: await read };
+				} finally {
+					client.send = send;
+				}
+			`);
+			expect(result).toEqual({ bodies: 0, read: "Balance 42" });
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"read a frame once its document has a <body>",
+		async () => {
+			const result = await runOnPage(`
+				await tab.goto("${origin}/framed", { waitUntil: "domcontentloaded" });
+				await page.waitForFunction(() => globalThis.held);
+				const frame = await tab.frame("inner");
+				const read = frame.text();
+				const bodies = await frame.count("body");
+				await fetch("${origin}/release");
+				return { bodies, read: await read };
+			`);
+			expect(result).toEqual({ bodies: 0, read: "Balance 42" });
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"return null for a document that ends without a <body>",
+		async () => {
+			expect(await runOnPage(`await tab.goto("${origin}/drawing.svg"); return await tab.text();`)).toBeNull();
 		},
 		45_000,
 	);
