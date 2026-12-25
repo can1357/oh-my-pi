@@ -2073,7 +2073,7 @@ export class Agent {
 			throw new AgentBusyError();
 		}
 
-		const model = this.requireModel();
+		this.requireModel();
 
 		let msgs: AgentMessage[];
 		let promptOptions: AgentPromptOptions | undefined;
