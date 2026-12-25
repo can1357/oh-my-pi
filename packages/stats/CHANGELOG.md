@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the `omp stats` dashboard missing new requests from running sessions on macOS until the 5-minute resync; they now show within about a second
+- Fixed the `omp stats` dashboard missing new requests from running sessions on macOS until the 5-minute resync; they now show within about a second ([#24433](https://github.com/can1357/oh-my-pi/pull/24433) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
