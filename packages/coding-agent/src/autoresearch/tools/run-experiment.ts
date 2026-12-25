@@ -123,6 +123,7 @@ export function createRunExperimentTool(
 					env: sessionShellEnv({
 						id: ctx.sessionManager.getSessionId(),
 						file: ctx.sessionManager.getSessionFile(),
+						parentId: ctx.parentSessionId,
 					}),
 					logPath: benchmarkLogPath,
 					timeoutMs,

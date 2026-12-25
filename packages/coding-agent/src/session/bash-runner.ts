@@ -64,7 +64,7 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
-	parentSessionId?(): string | undefined;
+	parentSessionId(): string | undefined;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
@@ -154,7 +154,7 @@ export class BashRunner {
 						...sessionShellEnv({
 							id: target.sessionId,
 							file: this.#host.sessionManager.getSessionFile(),
-							parentId: this.#host.parentSessionId?.(),
+							parentId: this.#host.parentSessionId(),
 						}),
 					},
 					useUserShell: options?.useUserShell,

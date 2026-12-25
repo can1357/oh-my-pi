@@ -976,6 +976,8 @@ export class ExtensionRunner {
 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
+		/** Id of the session that spawned this runner's session as a subagent; undefined at top level. */
+		private readonly parentSessionId?: string,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
@@ -2201,6 +2203,7 @@ export class ExtensionRunner {
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
+			parentSessionId: this.parentSessionId,
 			modelRegistry: this.modelRegistry,
 			isProjectTrusted: () => true,
 			agent,

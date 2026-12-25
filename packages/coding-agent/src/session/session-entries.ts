@@ -542,6 +542,11 @@ export interface PersistedSessionInit {
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/**
+	 * Id of the session that spawned this subagent, recorded so a cold revive exposes the same
+	 * `PI_PARENT_SESSION_ID` after the spawning parent subagent has been parked. Absent on older files.
+	 */
+	parentSessionId?: string;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */

@@ -72,7 +72,11 @@ import {
  * direct parent session of a subagent (`parentId`) and is likewise always set,
  * empty for a top-level session.
  */
-export function sessionShellEnv(session: { id?: string | null; file?: string | null; parentId?: string | null }): {
+export function sessionShellEnv(session: {
+	id?: string | null;
+	file?: string | null;
+	parentId: string | null | undefined;
+}): {
 	PI_SESSION_ID: string;
 	PI_SESSION_FILE: string;
 	PI_PARENT_SESSION_ID: string;

@@ -350,6 +350,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),
+							parentSessionId: parentLocalSessionId,
 						});
 						const abortClone = () => {
 							void clone?.abort();

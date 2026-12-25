@@ -551,6 +551,19 @@ describe("persisted subagent revival", () => {
 		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
 	});
 
+	it("restores the spawning session id after the parent subagent is parked", async () => {
+		const cwd = makeTempDir();
+		const ref = {
+			...createRef(await createPersistedSession(cwd, { parentSessionId: "spawn-parent-session" })),
+			parentId: "parked-parent",
+		};
+		const created = stubCreate();
+		await (
+			await reviverFor(cwd, ref)
+		)(ref);
+		expect(created.options?.parentSessionId).toBe("spawn-parent-session");
+	});
+
 	it("cold-revives an `mcp: none` subagent without any MCP manager", async () => {
 		MCPManager.setInstance(fakeMcpManager(() => [{ name: "mcp__alpha_read", label: "alpha/read" }]));
 		const none = stubCreate();
