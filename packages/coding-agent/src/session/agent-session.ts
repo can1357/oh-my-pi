@@ -11153,7 +11153,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return {
 			role: "custom",
 			customType: TUTOR_MODE_CONTEXT_MESSAGE_TYPE,
-			content: renderTutorContext(course),
+			content: renderTutorContext(course, this.getActiveToolNames().includes("ask")),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),

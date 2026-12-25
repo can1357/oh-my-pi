@@ -488,8 +488,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "compass",
 		description: "Learn a topic by guided questioning; bare opens your courses",
 		subcommands: subcommands({
-			off: "Leave tutor mode",
+			new: ["Shape a course in a short interview before it starts", "[rough topic]"],
+			terms: "Show the terms defined so far: this course's in a lesson, every course's outside one",
 			map: "Fold or unfold the subskill rows of the progress map",
+			off: "Leave tutor mode",
 		}),
 		subcommandOptional: true,
 		inlineHint: "[topic]",

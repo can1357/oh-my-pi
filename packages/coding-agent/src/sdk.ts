@@ -3169,6 +3169,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setTutorCourse: course => {
 				if (session?.getTutorCourse()?.id === course.id) session.setTutorCourse(course, { known: true });
 			},
+			// The interview's run goes straight on to the first lesson, so the rules join it as a steer.
+			startTutorCourse: course => {
+				session?.setTutorCourse(course);
+				session
+					?.sendTutorModeContext({ deliverAs: "steer" })
+					.catch((error: unknown) => logger.warn("Tutor context steer failed", { error: String(error) }));
+			},
 			getUsageStatistics: () => sessionManager.getUsageStatistics(),
 			getTurnBudget: () => sessionManager.getTurnBudget(),
 			recordEvalSubagentUsage: output => sessionManager.recordEvalSubagentOutput(output),

@@ -21,6 +21,16 @@ export interface TutorSubskill {
 	name: string;
 	level: number;
 	group?: string;
+	/** What the user did that earned the current level, in one line. */
+	evidence?: string;
+}
+
+/** A word the course defined, once the user needed it. */
+export interface TutorTerm {
+	term: string;
+	meaning: string;
+	/** Subskill that introduced it. */
+	subskill?: string;
 }
 
 /** A course, as stored in one markdown file: front matter for the fields below, `notes` as the body. */
@@ -28,6 +38,8 @@ export interface TutorCourse {
 	/** File name without `.md`. */
 	id: string;
 	topic: string;
+	/** What the user wants to be able to do at the end, in their words. */
+	goal?: string;
 	target: number;
 	/** Folder the course was started in. */
 	cwd?: string;
@@ -35,6 +47,7 @@ export interface TutorCourse {
 	created: string;
 	updated: string;
 	subskills: TutorSubskill[];
+	terms: TutorTerm[];
 	/** Standing requests about format, pace, scope or style, in the user's words. */
 	preferences: string[];
 	/** What has been covered, as markdown. */
@@ -67,7 +80,25 @@ export function parseCourse(id: string, content: string): TutorCourse | undefine
 			const name = text(record.name);
 			if (!name) continue;
 			const group = text(record.group);
-			subskills.push({ name, level: clampLevel(record.level, 0), ...(group ? { group } : {}) });
+			const evidence = text(record.evidence);
+			subskills.push({
+				name,
+				level: clampLevel(record.level, 0),
+				...(group ? { group } : {}),
+				...(evidence ? { evidence } : {}),
+			});
+		}
+	}
+	const terms: TutorTerm[] = [];
+	if (Array.isArray(frontmatter.terms)) {
+		for (const entry of frontmatter.terms) {
+			if (!entry || typeof entry !== "object") continue;
+			const record = entry as Record<string, unknown>;
+			const term = text(record.term);
+			const meaning = text(record.meaning);
+			if (!term || !meaning) continue;
+			const subskill = text(record.subskill);
+			terms.push({ term, meaning, ...(subskill ? { subskill } : {}) });
 		}
 	}
 	const preferences = Array.isArray(frontmatter.preferences)
@@ -77,11 +108,13 @@ export function parseCourse(id: string, content: string): TutorCourse | undefine
 	return {
 		id,
 		topic,
+		goal: text(frontmatter.goal),
 		target: Math.max(1, clampLevel(frontmatter.target, TUTOR_DEFAULT_TARGET)),
 		cwd: text(frontmatter.cwd),
 		created,
 		updated: text(frontmatter.updated) ?? created,
 		subskills,
+		terms,
 		preferences,
 		notes: body,
 	};
@@ -92,6 +125,7 @@ export function serializeCourse(course: TutorCourse): string {
 	const frontmatter = YAML.stringify(
 		{
 			topic: course.topic,
+			...(course.goal ? { goal: course.goal } : {}),
 			target: course.target,
 			...(course.cwd ? { cwd: course.cwd } : {}),
 			created: course.created,
@@ -100,6 +134,12 @@ export function serializeCourse(course: TutorCourse): string {
 				name: skill.name,
 				level: skill.level,
 				...(skill.group ? { group: skill.group } : {}),
+				...(skill.evidence ? { evidence: skill.evidence } : {}),
+			})),
+			terms: course.terms.map(entry => ({
+				term: entry.term,
+				meaning: entry.meaning,
+				...(entry.subskill ? { subskill: entry.subskill } : {}),
 			})),
 			preferences: course.preferences,
 		},

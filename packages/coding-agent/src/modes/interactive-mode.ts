@@ -430,7 +430,8 @@ import {
 import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
-import { renderTutorKickoff } from "../tutor/context";
+import { renderTutorInterview, renderTutorKickoff } from "../tutor/context";
+import { TutorTerms, tutorTermGroups } from "../ui/overlays/panels/tutor-terms";
 import type { TutorCourse } from "../tutor/course";
 import { cfgTutorEnabled } from "../tutor/settings";
 import { createCourse, deleteCourse, listCourses, loadCourse } from "../tutor/store";
@@ -2800,7 +2801,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
 			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
-			this.session.subscribeTutorCourse(course => this.hud.tutor.course.set(course)),
+			this.session.subscribeTutorCourse(course => this.#onTutorCourseChanged(course)),
 			this.session.subscribeCommandMetadataChanged(() => {
 				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
@@ -5173,9 +5174,77 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!this.session.getEnabledToolNames().includes("tutor")) return false;
 			this.#tutorToolAddedByMode = true;
 		}
-		this.session.setTutorCourse(course);
+		// Before the course reaches the session: its listener journals a course that turns the mode on by itself.
 		this.tutorModeEnabled = true;
+		this.session.setTutorCourse(course);
 		return true;
+	}
+
+	/**
+	 * Draw the session's course in the docked map and mark the subskill the lesson is on. A course that
+	 * arrives while the mode is off was created by the `/tutor new` interview: the mode starts here.
+	 */
+	#onTutorCourseChanged(course: TutorCourse | undefined): void {
+		const map = this.hud.tutor;
+		const previous = map.course.peek();
+		map.course.set(course);
+		if (!course) {
+			map.focus.set(undefined);
+			return;
+		}
+		const before = previous?.id === course.id ? previous.subskills : undefined;
+		const moved = course.subskills.find(skill => {
+			const was = before?.find(entry => entry.name === skill.name);
+			return was !== undefined && (was.level !== skill.level || was.evidence !== skill.evidence);
+		});
+		const shown = course.subskills.some(skill => skill.name === map.focus.peek());
+		if (moved) map.focus.set(moved.name);
+		else if (!before || !shown) map.focus.set(course.subskills.find(skill => skill.level < course.target)?.name);
+		if (this.tutorModeEnabled) return;
+		this.tutorModeEnabled = true;
+		this.sessionManager.appendModeChange("tutor", { courseId: course.id });
+		this.showStatus(`Tutor mode on: ${course.topic}`, feedback.state);
+	}
+
+	/** `/tutor new`: have the agent interview the user, then create the course with the `tutor` tool. */
+	async #startTutorInterview(initial: string): Promise<void> {
+		if (this.tutorModeEnabled) {
+			this.showWarning("Leave the current course first (/tutor off).");
+			return;
+		}
+		// The interview ends with `tutor create`; leaving the mode drops only the tool this added.
+		const enabledTools = this.session.getEnabledToolNames();
+		if (!enabledTools.includes("tutor")) {
+			await this.session.setActiveToolsByName([...enabledTools, "tutor"], { modeSwitch: true });
+			if (!this.session.getEnabledToolNames().includes("tutor")) {
+				this.showWarning("Tutor mode needs a new session after tutor.enabled is turned on.");
+				return;
+			}
+			this.#tutorToolAddedByMode = true;
+		}
+		// A hidden brief, queued behind a run in flight; the interview itself is the visible conversation.
+		const kickoff = renderTutorInterview(initial, this.session.getActiveToolNames().includes("ask"));
+		if (this.session.isStreaming) {
+			await this.session.followUp(kickoff, undefined, { synthetic: true });
+			return;
+		}
+		try {
+			await this.session.prompt(kickoff, { synthetic: true });
+		} catch (error) {
+			if (!(error instanceof AgentBusyError)) throw error;
+			await this.session.followUp(kickoff, undefined, { synthetic: true });
+		}
+	}
+
+	/** `/tutor terms`: the current course's glossary in a lesson, every course's outside one. */
+	async #showTutorTerms(): Promise<void> {
+		const active = this.session.getTutorCourse();
+		const courses = active ? [active] : await listCourses(this.settings.getAgentDir());
+		const groups = tutorTermGroups(courses, !active);
+		this.showCommandReport({
+			title: active ? `Terms · ${active.topic}` : "Terms · all courses",
+			body: () => TutorTerms({ groups }),
+		});
 	}
 
 	/** Take the course and tutor mode's own tool change back out of the session. */
@@ -5192,21 +5261,29 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * `/tutor`: bare opens the course dashboard, `off` leaves the mode, `map` folds or unfolds the docked
-	 * subskill rows, anything else names a topic, resuming the course on it or starting one. Returns the
-	 * message that opens the lesson.
+	 * `/tutor`: bare opens the course dashboard, `new` interviews the user before creating a course, `off`
+	 * leaves the mode, `map` folds or unfolds the docked subskill rows, `terms` shows the glossary, and
+	 * anything else names a topic, resuming the course on it or starting one. Returns the message that
+	 * opens the lesson.
 	 */
 	async handleTutorCommand(args: string): Promise<string | undefined> {
 		using _hold = this.#holdModeChanges();
 		const topic = args.trim();
+		const [verb = "", ...words] = topic.split(/\s+/);
 		if (topic.toLowerCase() === "off") {
-			if (!this.tutorModeEnabled) {
-				this.showStatus("Tutor mode is not on.");
-				return undefined;
-			}
-			await this.#deactivateTutor();
-			this.sessionManager.appendModeChange("none");
-			this.showStatus("Tutor mode off.", feedback.state);
+			if (this.tutorModeEnabled) {
+				await this.#deactivateTutor();
+				this.sessionManager.appendModeChange("none");
+				this.showStatus("Tutor mode off.", feedback.state);
+			} else if (this.#tutorToolAddedByMode) {
+				// An interview that has not created its course yet.
+				await this.#deactivateTutor();
+				this.showStatus("Tutor interview cancelled.", feedback.state);
+			} else this.showStatus("Tutor mode is not on.");
+			return undefined;
+		}
+		if (topic.toLowerCase() === "terms") {
+			await this.#showTutorTerms();
 			return undefined;
 		}
 		if (topic.toLowerCase() === "map") {
@@ -5217,6 +5294,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const refusal = this.#tutorModeRefusal();
 		if (refusal) {
 			this.showWarning(refusal);
+			return undefined;
+		}
+		if (verb.toLowerCase() === "new") {
+			await this.#startTutorInterview(words.join(" "));
 			return undefined;
 		}
 		const agentDir = this.settings.getAgentDir();

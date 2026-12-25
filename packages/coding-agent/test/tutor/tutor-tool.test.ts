@@ -11,9 +11,13 @@ async function harness(agentDir: string, options: { active?: boolean } = {}) {
 	const id = course.id;
 	if (options.active === false) course = undefined;
 	const session = {
+		cwd: "/work",
 		settings: { getAgentDir: () => agentDir },
 		getTutorCourse: () => course,
 		setTutorCourse: (next: TutorCourse) => {
+			course = next;
+		},
+		startTutorCourse: (next: TutorCourse) => {
 			course = next;
 		},
 	} as unknown as ToolSession;
@@ -78,6 +82,22 @@ describe("tutor tool", () => {
 		expect(stored?.notes).toBe("- Handshake: traced by hand");
 	});
 
+	it("keeps every change when the model sends several calls at once", async () => {
+		using dir = TempDir.createSync("omp-tutor-tool-");
+		const t = await harness(dir.path());
+		await t.run({ op: "outline", subskills: [{ name: "Handshake" }, { name: "Windowing" }] });
+		await Promise.all([
+			t.run({ op: "define", term: "SYN", text: "the segment that opens a connection" }),
+			t.run({ op: "define", term: "ACK", text: "the number of the next byte expected" }),
+			t.run({ op: "level", subskill: "Handshake", level: 2 }),
+			t.run({ op: "note", text: "Handshake: traced by hand" }),
+		]);
+		const stored = await t.stored();
+		expect(stored?.terms.map(entry => entry.term)).toEqual(["SYN", "ACK"]);
+		expect(stored?.subskills[0]).toEqual({ name: "Handshake", level: 2 });
+		expect(stored?.notes).toBe("- Handshake: traced by hand");
+	});
+
 	it("records a preference once", async () => {
 		using dir = TempDir.createSync("omp-tutor-tool-");
 		const t = await harness(dir.path());
@@ -90,5 +110,52 @@ describe("tutor tool", () => {
 		using dir = TempDir.createSync("omp-tutor-tool-");
 		const t = await harness(dir.path(), { active: false });
 		await expect(t.run({ op: "get" })).rejects.toThrow("not active");
+	});
+
+	it("creates the interview's course with its outline, goal and preferences, and only while none is active", async () => {
+		using dir = TempDir.createSync("omp-tutor-tool-");
+		const t = await harness(dir.path(), { active: false });
+		await t.run({
+			op: "create",
+			topic: "Rust lifetimes",
+			goal: "read borrow-checker errors without guessing",
+			target: 5,
+			subskills: [{ name: "Borrowing" }, { name: "Elision", group: "Annotations" }],
+			preferences: ["typed answers", "typed answers", "no exercises"],
+		});
+		const started = t.active();
+		expect(started).toMatchObject({
+			topic: "Rust lifetimes",
+			goal: "read borrow-checker errors without guessing",
+			target: 5,
+			cwd: "/work",
+			subskills: [
+				{ name: "Borrowing", level: 0 },
+				{ name: "Elision", level: 0, group: "Annotations" },
+			],
+			preferences: ["typed answers", "no exercises"],
+		});
+		expect(await loadCourse(started!.id, dir.path())).toEqual(started);
+		await expect(t.run({ op: "create", topic: "Again", subskills: [{ name: "x" }] })).rejects.toThrow(
+			"already active",
+		);
+	});
+
+	it("reports a level step with its reason, keeps the reason on the subskill, and stores a term once", async () => {
+		using dir = TempDir.createSync("omp-tutor-tool-");
+		const t = await harness(dir.path());
+		await t.run({ op: "outline", subskills: [{ name: "Handshake" }] });
+		const stepped = await t.run({ op: "level", subskill: "Handshake", level: 3, because: "traced SYN/ACK by hand" });
+		expect(stepped.details?.change).toEqual({
+			subskill: "Handshake",
+			from: 0,
+			to: 3,
+			because: "traced SYN/ACK by hand",
+		});
+		await t.run({ op: "define", term: "MSS", text: "largest segment a side accepts", subskill: "handshake" });
+		await t.run({ op: "define", term: "mss", text: "largest payload one segment may carry" });
+		const stored = await t.stored();
+		expect(stored?.subskills).toEqual([{ name: "Handshake", level: 3, evidence: "traced SYN/ACK by hand" }]);
+		expect(stored?.terms).toEqual([{ term: "mss", meaning: "largest payload one segment may carry" }]);
 	});
 });

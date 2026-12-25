@@ -17,6 +17,7 @@ const course: TutorCourse = {
 	updated: "",
 	notes: "",
 	preferences: [],
+	terms: [],
 	subskills: [
 		{ name: "Reflection", level: 2, group: "Light" },
 		{ name: "Lenses", level: 5 },
@@ -37,33 +38,69 @@ function paint(model: TutorMapModel, width = 80): string[] {
 test("inactive course leaves the dock empty", () => {
 	expect(paint(new TutorMapModel())).toEqual([]);
 });
-test("map shows grouped levels, target attainment and capped overall progress", () => {
+test("unfolded map shows grouped levels, target attainment and capped overall progress", () => {
 	const model = new TutorMapModel();
-	model.course.set(course);
+	model.expanded.set(true);
+	model.course.set({ ...course, terms: [{ term: "ray", meaning: "light path" }] });
 	const [header, heading, first, second, last] = paint(model);
-	expect(header).toMatch(/Tutor Optics .*50%/);
-	expect(heading).toBe("Light");
-	expect(first).toMatch(/Reflection .*2\/5$/);
-	expect(second).toMatch(/Dispersion .*0\/5$/);
-	expect(last).toMatch(/Lenses .*5\/5 .+/);
+	expect(header).toMatch(/Tutor Optics .*50% .*1 of 3 at target · 1 term/);
+	expect(heading.trim()).toBe("Light");
+	expect(first).toMatch(/Reflection .*2\/5 +follows along/);
+	expect(second).toMatch(/Dispersion .*0\/5 +new to it/);
+	expect(last).toMatch(/Lenses .*5\/5 \S+ +teaches it/);
+	const column = (line: string) => visibleWidth(line.split(/[━─]/, 1)[0]);
+	expect([column(first), column(second)]).toEqual([column(last), column(last)]);
 });
 test("narrow maps truncate wide user text without losing the level", () => {
 	const model = new TutorMapModel();
 	const name = "Long\t技能".repeat(12);
+	model.expanded.set(true);
 	model.course.set({ ...course, subskills: [{ name, level: 3 }] });
 	const rows = paint(model, 30);
 	for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(30);
 	expect(rows[1]).toMatch(/Long.*… .*3\/5$/);
 	expect(rows[1]).not.toContain("\t");
+	expect(rows[0]).toContain("75%");
 });
-test("collapsed maps show only overall progress", () => {
+test("by default the map is its header plus the subskill in focus and its evidence; unfolding shows the rest", () => {
+	const model = new TutorMapModel();
+	model.course.set({
+		...course,
+		subskills: [{ ...course.subskills[0], evidence: "Measured\nangles" }, ...course.subskills.slice(1)],
+	});
+	model.focus.set("Reflection");
+	const compact = paint(model);
+	expect(compact).toHaveLength(3);
+	expect(compact[0]).toMatch(/Tutor Optics .*50%/);
+	expect(compact[1]).toMatch(/› Reflection .*2\/5/);
+	expect(compact[2].trim()).toBe("Measured angles");
+	model.expanded.set(true);
+	const rows = paint(model);
+	const active = rows.findIndex(line => line.includes("› Reflection"));
+	expect(rows[active + 1].trim()).toBe("Measured angles");
+	expect(rows.some(line => line.includes("Dispersion"))).toBe(true);
+	expect(rows.some(line => line.includes("Lenses"))).toBe(true);
+});
+test("long outlines show ten adjacent skills around the focus and count the rest", () => {
+	const model = new TutorMapModel();
+	model.expanded.set(true);
+	model.course.set({ ...course, subskills: Array.from({ length: 24 }, (_, i) => ({ name: `Skill ${i}`, level: 1 })) });
+	model.focus.set("Skill 20");
+	const rows = paint(model);
+	expect(rows.filter(row => row.includes("1/5"))).toHaveLength(10);
+	expect(rows.join("\n")).toMatch(/Skill 19[^\n]*\n.*› Skill 20[^\n]*\n.*Skill 21/);
+	expect(rows.at(-1)?.trim()).toBe("+14 more · /tutor for all");
+});
+test("a folded map with no subskill in focus shows only overall progress", () => {
 	const model = new TutorMapModel();
 	model.course.set(course);
-	model.expanded.set(false);
 	expect(paint(model)).toEqual([expect.stringMatching(/Tutor Optics .*50%/)]);
 });
 test("course without an outline shows a pending note", () => {
 	const model = new TutorMapModel();
 	model.course.set({ ...course, subskills: [] });
-	expect(paint(model)).toEqual([expect.stringMatching(/Tutor Optics .*0%/), "outline pending"]);
+	expect(paint(model)).toEqual([
+		expect.stringMatching(/Tutor Optics .*0%/),
+		expect.stringMatching(/outline pending$/),
+	]);
 });

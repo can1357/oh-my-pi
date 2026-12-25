@@ -45,15 +45,36 @@ export async function listCourses(agentDir?: string): Promise<TutorCourse[]> {
 		.sort((a, b) => b.updated.localeCompare(a.updated));
 }
 
+/** Staging files written by this process, so two saves in flight never share one. */
+let stagingCount = 0;
+
 /** Store `course` with a fresh `updated` time and return it. The file is replaced whole. */
 export async function saveCourse(course: TutorCourse, agentDir?: string): Promise<TutorCourse> {
 	if (!isCourseId(course.id)) throw new Error(`Invalid course id: ${course.id}`);
 	const saved = { ...course, updated: new Date().toISOString() };
 	const target = coursePath(course.id, agentDir);
-	const staging = `${target}.${process.pid}.tmp`;
+	const staging = `${target}.${process.pid}.${stagingCount++}.tmp`;
 	await Bun.write(staging, serializeCourse(saved));
 	await fs.rename(staging, target);
 	return saved;
+}
+
+/** The last read-change-write in flight for each course file. */
+const courseUpdates = new Map<string, Promise<unknown>>();
+
+/**
+ * Run `update` after every earlier update of the same course in this process has finished. The
+ * model sends several `tutor` calls at once; each must build on what the one before it stored.
+ */
+export function updateCourseInTurn<T>(id: string, agentDir: string | undefined, update: () => Promise<T>): Promise<T> {
+	const key = coursePath(id, agentDir);
+	const run = (courseUpdates.get(key) ?? Promise.resolve()).then(update, update);
+	const settled = run.catch(() => {});
+	courseUpdates.set(key, settled);
+	void settled.then(() => {
+		if (courseUpdates.get(key) === settled) courseUpdates.delete(key);
+	});
+	return run;
 }
 
 /** Start an empty course on `topic` under an id no other course has. */
@@ -71,6 +92,7 @@ export async function createCourse(topic: string, cwd: string | undefined, agent
 			created: now,
 			updated: now,
 			subskills: [],
+			terms: [],
 			preferences: [],
 			notes: "",
 		};

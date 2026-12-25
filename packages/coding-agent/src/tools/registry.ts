@@ -509,6 +509,8 @@ export interface ToolSession {
 	getTutorCourse?: () => TutorCourse | undefined;
 	/** Replace the active course after the `tutor` tool stored a change. */
 	setTutorCourse?: (course: TutorCourse) => void;
+	/** Turn tutor mode on for a course the `tutor` tool created at the end of the `/tutor new` interview. */
+	startTutorCourse?: (course: TutorCourse) => void;
 	/** Get cumulative session usage statistics (input/output tokens, cost). */
 	getUsageStatistics?: () => UsageStatistics;
 	/** Current per-turn token budget {total, spent, hard} for the eval `budget` helper. */

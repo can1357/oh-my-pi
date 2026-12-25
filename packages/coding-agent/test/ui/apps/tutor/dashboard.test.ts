@@ -15,6 +15,7 @@ function course(id: string, skill: string, level: number): TutorCourse {
 		id,
 		topic: id,
 		subskills: [{ name: skill, level, group: "Basics" }],
+		terms: [],
 		target: 4,
 		created: "2026-03-02",
 		updated: "2026-03-03",
