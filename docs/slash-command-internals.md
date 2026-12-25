@@ -335,7 +335,9 @@ than a byte-for-byte native provider transcript.
   panel is restored rather than leaving it hidden in the background.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
-- `c` copies the completed inline answer, or the selected topic's latest nonempty answer.
+- `Alt+C` copies the completed inline answer while the main editor is empty and focused;
+  selected transcript text is copied instead when there is any. In history, `c` copies
+  the selected topic's latest nonempty answer.
 - With `btw.inject` on (`/settings` → Interaction → "/btw Steering Inject"), a side
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The
@@ -460,7 +462,7 @@ record reopens as `Interrupted` and is never automatically resubmitted.
 History remains attached to the session artifacts and follows operations that
 copy or remove those artifacts; it does not move the conversation leaf.
 
-The existing inline `b` action promotes a completed single-turn answer to a chat
+The inline `Alt+J` action promotes a completed single-turn answer to a chat
 branch only when the original session/leaf is unchanged and the main session is
 idle. Focused-subagent answers cannot be promoted to a main-session branch.
 Multi-turn side conversations remain in BTW history; promoting only their
