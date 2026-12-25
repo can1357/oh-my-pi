@@ -1,8 +1,17 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
-import { AuthStorage, type CredentialBlockStatus, type SessionRestrictionLease } from "@oh-my-pi/pi-ai";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import {
+	AuthStorage,
+	type CredentialBlockStatus,
+	type ProviderResponseMetadata,
+	type SessionRestrictionLease,
+} from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
+import { SessionManager } from "../../src/session/session-manager";
+import { SessionStatsTracker } from "../../src/session/session-stats";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
@@ -13,6 +22,7 @@ export interface AuthProbe {
 	key(provider: string, sessionId: string): Promise<string | undefined>;
 	keyError(provider: string, sessionId: string): Promise<{ missingApiKey: boolean; message: string }>;
 	accountId(provider: string, sessionId: string): Promise<string | undefined>;
+	recordClaudeHeaders(registry: ModelRegistry, response: ProviderResponseMetadata): Promise<void>;
 	restrict(provider: string, sessionId: string, identityKeys: string[]): Promise<number>;
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
@@ -66,6 +76,22 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			}
 		},
 		accountId: async (provider, sessionId) => storage.oauth.identity(provider, sessionId)?.accountId,
+		recordClaudeHeaders: async (modelRegistry, response) => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const sessionManager = SessionManager.inMemory();
+			try {
+				const tracker = new SessionStatsTracker({
+					agent: new Agent(),
+					session: {},
+					modelRegistry,
+					sessionManager,
+					model: () => model,
+				});
+				tracker.ingestProviderUsageHeaders(response, model);
+			} finally {
+				await sessionManager.close();
+			}
+		},
 		restrict: async (provider, sessionId, identityKeys) =>
 			leases.push(storage.sessions.restrict(provider, sessionId, identityKeys)) - 1,
 		unrestrict: async (provider, sessionId, handle) => {

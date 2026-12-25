@@ -628,6 +628,7 @@ export class SessionStatsTracker {
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
 			credentialId: response.credentialId,
+			envUsageIdentity: response.envUsageIdentity,
 		};
 		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
 		else usage.ingestHeaders(provider, response.headers, options);

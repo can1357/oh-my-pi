@@ -473,8 +473,13 @@ export class UsageCache {
 		}
 	}
 
+	/** A setup-token may receive quota only from inference headers. A probe cannot recreate it. */
+	#keepHeaderReport(key: string): boolean {
+		return key.includes(":api_key|") && this.lastGood(key)?.metadata?.source === "ratelimit-headers";
+	}
+
 	/**
-	 * Drop report snapshots for a user-requested refresh so a failed probe
+	 * Drop endpoint snapshots for a user-requested refresh so a failed probe
 	 * cannot replay the pre-invalidation last-good value. The persisted marker
 	 * makes the next same-provider refresh serial rather than a cold fan-out.
 	 *
@@ -490,7 +495,7 @@ export class UsageCache {
 		this.#manualEpoch += 1;
 		this.#bumpRefreshEpoch(provider);
 		const now = Date.now();
-		if (this.#store.deleteCachePrefix) {
+		if (this.#store.deleteCachePrefix && this.#store.listCacheKeys) {
 			// Held endpoints come from the holds the store has, so a configured base
 			// URL counts and no credential is resolved. The store spares their rows
 			// in the delete itself: nothing is copied back over a concurrent write.
@@ -498,22 +503,27 @@ export class UsageCache {
 			const throttles = `${USAGE_CACHE_PREFIX}${USAGE_THROTTLE_KEY_PREFIX}`;
 			const reports = `${USAGE_CACHE_PREFIX}${USAGE_REPORT_KEY_PREFIX}`;
 			const spared: string[] = [];
-			for (const key of this.#store.listCacheKeys?.(`${throttles}${scope}`) ?? []) {
+			for (const key of this.#store.listCacheKeys(`${throttles}${scope}`)) {
 				const endpoint = key.slice(throttles.length);
 				if (!this.#holdRefresh(endpoint, now)) continue;
 				// The account identity opens with the credential type; naming it keeps
 				// `host:port` endpoints from matching a hold on `host`.
 				spared.push(`${reports}${endpoint}:oauth|`, `${reports}${endpoint}:api_key|`);
 			}
+			for (const key of this.#store.listCacheKeys(`${reports}${scope}`)) {
+				if (this.#keepHeaderReport(key.slice(USAGE_CACHE_PREFIX.length))) spared.push(key);
+			}
 			this.#store.deleteCachePrefix(`${reports}${scope}`, spared);
 		} else {
-			// Third-party stores may not support prefix deletion. Clear every active
+			// Third-party stores may not support listing or prefix deletion. Clear every active
 			// request key instead, including API-key and environment credentials.
 			for (const request of await collectRequests()) {
 				if (provider && request.provider !== provider) continue;
 				if (this.#usageProviders(request.provider)?.minRefreshIntervalMs) continue;
 				if (this.#holdRefresh(this.#endpointKey(request), now)) continue;
-				this.set(this.reportKey(request), {
+				const key = this.reportKey(request);
+				if (this.#keepHeaderReport(key)) continue;
+				this.set(key, {
 					value: null,
 					expiresAt: 0,
 				});

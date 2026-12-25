@@ -435,14 +435,15 @@ export class RemoteUsage
 		});
 	}
 	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
-		// Once per response; without a stored OAuth credential main ingests nothing.
-		if (!this.#availability.of(provider).oauth) return false;
+		if (!options?.envUsageIdentity && !this.#availability.of(provider).oauth) return false;
 		return this.#remote.callSync("usage.ingestHeaders", provider, headers, options);
 	}
 
 	/** Record response limits before later calls on this link, without blocking on the write. */
 	recordHeaders(provider: Provider, headers: Record<string, string>, options: UsageHeaderIngestOptions): void {
-		if (this.#availability.of(provider).oauth) this.#remote.notify("usage.ingestHeaders", provider, headers, options);
+		if (options.envUsageIdentity || this.#availability.of(provider).oauth) {
+			this.#remote.notify("usage.ingestHeaders", provider, headers, options);
+		}
 	}
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
 		assertWorkerUsageProvider(provider, usageProvider);
