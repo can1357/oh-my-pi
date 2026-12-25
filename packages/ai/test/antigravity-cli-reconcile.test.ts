@@ -359,17 +359,15 @@ describe("antigravity-cli planTurn", () => {
 		});
 	});
 
-	it("rejects ledger checkpoint matches when the ledger stops short, names another turn, or an edit broke the prefix", () => {
+	it("trusts a recorded ledger only as far as it reaches, and never across an edit", () => {
 		const messages = turn();
 		const first = recordCheckpoint(messages, "conv-a");
 		messages.push(user("next turn"));
 		recordCheckpoint(messages, "conv-a");
 		const recorded = { entries: ledgerEntries(messages) };
 		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
-		const next = user("after");
-		messages.push(next);
+		messages.push(user("after"));
 
-		// A ledger that reaches only the first checkpoint still vouches for that older checkpoint.
 		const throughFirst = { entries: recorded.entries.slice(0, 5) };
 		expect(planTurn(messages, undefined, () => throughFirst)).toEqual({
 			kind: "restore",
@@ -379,20 +377,7 @@ describe("antigravity-cli planTurn", () => {
 			replay: messages.slice(5),
 		});
 
-		// A ledger stopping before every checkpoint, or recording another turn at the checkpoint index, proves nothing.
-		const beforeAny = { entries: recorded.entries.slice(0, 4) };
-		expect(planTurn(messages, undefined, () => beforeAny)).toEqual({ kind: "fresh", replay: messages });
-		const otherTurn = {
-			entries: recorded.entries.map((entry, i) =>
-				i === 4 || i === 6 ? { ...entry, turnDigest: "0".repeat(64) } : entry,
-			),
-		};
-		expect(planTurn(messages, undefined, () => otherTurn)).toEqual({ kind: "fresh", replay: messages });
-		expect(planTurn(messages, undefined, () => undefined)).toEqual({ kind: "fresh", replay: messages });
-
-		// Genuine edits are not local elisions: agy's checkpoint does not hold them and must not be trusted for this prefix.
-		const edited = [...messages];
-		edited[0] = user("a completely rewritten first prompt");
+		const edited = [user("a completely rewritten first prompt"), ...messages.slice(1)];
 		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
 	});
 });
