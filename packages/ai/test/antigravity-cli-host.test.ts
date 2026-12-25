@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -33,12 +34,13 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type {
-	ContentBlock,
-	PromptRequest,
-	PromptResponse,
-	SessionConfigOption,
-	Usage as AgyUsage,
+import {
+	type ContentBlock,
+	type PromptRequest,
+	type PromptResponse,
+	RequestError,
+	type SessionConfigOption,
+	type Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -539,6 +541,51 @@ it("prices a turn's reported usage at the model's list rates", () => {
 	expect(cost.cacheRead).toBeCloseTo(0.0015, 9);
 	expect(cost.total).toBeCloseTo(0.071508, 9);
 });
+
+it.each(["not logged in", "unauthenticated", "authentication required"])(
+	"classifies %j from newSession as a retryable 401 auth error",
+	async reason => {
+		const source = RequestError.internalError(undefined, reason);
+		const state = await fixture({
+			startTransport: async input => {
+				const fake = new FakeAgy(input);
+				fake.connection.newSession = async () => {
+					throw source;
+				};
+				return fake;
+			},
+		});
+		let thrown: unknown;
+		try {
+			await state.host.step(
+				model,
+				{ messages: [user("hello")] },
+				{ geminiDir: state.dir, credentialVersion: "v1" },
+				new StepWriter(model, new AssistantMessageEventStream()),
+			);
+		} catch (error) {
+			thrown = error;
+		}
+		const finalized = await AIError.finalize(thrown, {
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+		});
+		expect({
+			message: finalized.message,
+			status: finalized.status,
+			authFailed: AIError.is(finalized.id, AIError.Flag.AuthFailed),
+			retryable: AIError.isAuthRetryableError(thrown),
+			cause: thrown instanceof Error ? thrown.cause : undefined,
+		}).toEqual({
+			message: "Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.",
+			status: 401,
+			authFailed: true,
+			retryable: true,
+			cause: source,
+		});
+	},
+);
 
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
