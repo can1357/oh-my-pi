@@ -420,7 +420,7 @@ export class GuardController implements GuardStateView, ApprovalReviewer {
 
 	/** Ask the model, turning every way it can fail to answer into a `failure` verdict. */
 	async #consult(
-		context: string,
+		context: GuardInput["context"],
 		status: GuardModelStatus,
 		timeout: AbortSignal,
 		signal?: AbortSignal,

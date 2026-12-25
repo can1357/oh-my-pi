@@ -1,10 +1,11 @@
 /** The requests behind one review: which model gets them, and which one answers when a provider is slow or fails. */
 import { expect, it, vi } from "bun:test";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type TextContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createGuardModel, type GuardModelDeps } from "@oh-my-pi/pi-coding-agent/guard/model";
+import { createGuardModel, type GuardModelDeps, reviewMessages } from "@oh-my-pi/pi-coding-agent/guard/model";
 
 registerMockApi();
 
@@ -30,7 +31,7 @@ async function reviewer(roles: Record<string, MockModel>, deps: Partial<GuardMod
 		...deps,
 	});
 	return (signal = new AbortController().signal) =>
-		guard.complete({ system: "Judge.", context: "An action." }, signal);
+		guard.complete({ system: "Judge.", history: ["The task.", "A step."], request: "An action." }, signal);
 }
 
 const says = (text: string, delayMs = 0) => ({ content: [text], delayMs });
@@ -93,8 +94,21 @@ it.each([
 	const { provider, calls } = roles[expected];
 	const ask = await reviewer(roles, { metadataResolver: provider => ({ provider }) });
 	expect(await ask()).toEqual({ text: expected, model: nameOf(roles[expected]) });
-	const messages = [{ role: "user", content: "An action." }];
+	const messages = [["The task.", "A step."], ["An action."]].map(texts => ({
+		role: "user",
+		content: texts.map(text => ({ type: "text", text })),
+	}));
 	expect(calls[0].context).toMatchObject({ systemPrompt: ["Judge."], messages });
 	const credentials = { apiKey: `${provider}-key`, sessionId: "session", metadata: { provider } };
 	expect(calls[0].options).toMatchObject({ ...credentials, preferWebsockets: false });
+});
+
+it.each<[string, Api, string[][]]>([
+	["Claude", "anthropic-messages", [["The task.", "A step."], ["An action."]]],
+	["OpenAI", "openai-codex-responses", [["The task.", "A step."], ["An action."]]],
+	["a local server", "openai-completions", [["The task.", "A step.", "An action."]]],
+])("sends %s the history where its cache can reuse it", (_name, api, expected) => {
+	const request = { system: "Judge.", history: ["The task.", "A step."], request: "An action." };
+	const messages = reviewMessages({ api } as Model, request);
+	expect(messages.map(({ content }) => (content as TextContent[]).map(({ text }) => text))).toEqual(expected);
 });

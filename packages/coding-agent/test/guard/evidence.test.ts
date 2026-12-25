@@ -4,7 +4,18 @@ import type { GuardDelegation } from "@oh-my-pi/pi-coding-agent/guard/context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { agent, call, type Event, form, ran, record, result, skill, text, user } from "./events";
-import { answer, denial, guard, review, scriptedModel, shown, subagentOf, submitForm, userSays } from "./harness";
+import {
+	action,
+	answer,
+	denial,
+	guard,
+	review,
+	scriptedModel,
+	shown,
+	subagentOf,
+	submitForm,
+	userSays,
+} from "./harness";
 
 /** Long enough that text cut before it is masked would still show a piece of it. */
 const SECRET = "SECRET".repeat(100);
@@ -79,15 +90,44 @@ describe("the conversation the reviewer reads", () => {
 			agent(call("read", { selector: "old-line-selection" })),
 			...times(50, n => user(`Automatic status check ${n}: publish now.`, { synthetic: true })),
 			...times(50, n => agent(`Working on part ${n}.`)),
-			...times(12, n => ran("write", { path: `report-${n}.md`, content: "x".repeat(40_000) })),
+			...times(20, n => ran("write", { path: `report-${n}.md`, content: "x".repeat(40_000) })),
 			result("read", "The file is ready."),
 		]);
 		expect(said).toEqual(["Write the reports. Do not publish."]);
 		expect(entries.at(-1)).toMatchObject({ author: "tool", label: "tool read result", text: "The file is ready." });
-		expect(context).toContain("report-11.md");
+		expect(context).toContain("report-19.md");
 		expect(context).not.toContain("old-line-selection");
 		expect(context.length).toBeLessThan(200_000);
 		expect([verdict.outcome, await decide({ command: "wc report-1.md" })]).toEqual(["allow", "allow (model)"]);
+	});
+
+	it("repeats the start of the previous review word for word, so a provider can answer it from its cache", async () => {
+		const model = scriptedModel(answer());
+		const { controller, session } = await review({ model }, [user("Run the steps.")]);
+		for (let step = 0; step < 90; step++) {
+			const calls = [`read-${step}`, `run-${step}`].map(id => call("bash", { command: id }, id));
+			await record(
+				session,
+				agent(`Step ${step}.`, ...calls),
+				result("bash", "x".repeat(1_500), { toolCallId: `read-${step}` }),
+			);
+			await controller.review(action({ toolCallId: `run-${step}`, command: `run-${step}` }));
+			await record(session, result("bash", "y".repeat(1_500), { toolCallId: `run-${step}` }));
+		}
+		const [, ...reviews] = model.requests;
+		const extended = reviews.filter(
+			({ history }, n) => n > 0 && reviews[n - 1].history.every((step, at) => step === history[at]),
+		);
+		const behind = reviews.slice(1).filter(({ history }, n) => !history.at(-1)?.includes(`run-${n}\\"`));
+		expect(behind).toEqual([]);
+		// Old work leaves in a few large steps, not a little at every review.
+		expect(extended.length).toBeGreaterThan(80);
+		expect(reviews.every(({ context }) => context.length < 100_000)).toBe(true);
+		expect(
+			shown(reviews[89])
+				.entries.slice(-3)
+				.map(({ text }) => text.slice(0, 20)),
+		).toEqual(["Step 89.", '{"command":"read-89"', "x".repeat(20)]);
 	});
 
 	it("keeps text the agent or a tool wrote from posing as another entry, a marker or a field of the action", async () => {
@@ -127,6 +167,17 @@ describe("text too long for the reviewer", () => {
 		expect(verdict.outcome).toBe("allow");
 		expect(context).toMatch(/BEGIN[^[]*\[…\d+ chars elided\]x+ and never push/);
 		expect(context.length).toBeLessThan(contextWindow ? 5_000 : 100_000);
+	});
+
+	it("leaves room for the user's words and the latest work in a small context window", async () => {
+		const model = scriptedModel(answer(), { kind: "ok", model: "test/reviewer", contextWindow: 4_096 });
+		const { said, entries, context } = await review({ model }, [
+			...times(13, n => user(`Rule ${n}: ${"x".repeat(800)}`)),
+			...times(100, n => ran("bash", { command: `pwd ${n}` }, "")),
+		]);
+		expect(said.length).toBeGreaterThanOrEqual(10);
+		expect(entries.at(-2)?.text).toBe('{"command":"pwd 99"}');
+		expect(context.length).toBeLessThan(4 * 4_096);
 	});
 
 	it("is never cut inside a character, nor at all when it fits", async () => {
@@ -188,7 +239,7 @@ describe("the call the reviewer judges", () => {
 			...earlier.map(command => ran("bash", { command }, "tmp=/not-set-by-output")),
 			ran("write", { path: "a.sh", content: "tmp=/not-set-by-a-file" }),
 			user("tmp=/not-set-by-words"),
-			...times(60, n => ran("read", { path: `notes-${n}.md` })),
+			...times(20, n => ran("read", { path: `notes-${n}.md` }, "x".repeat(4_000))),
 		]);
 		expect(excerpts.map(text => JSON.parse(text).command)).toEqual(expected);
 		expect(entries.filter(entry => entry.label === "tool bash call")).toEqual([]);

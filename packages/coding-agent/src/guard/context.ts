@@ -10,6 +10,7 @@ import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, prompt, sanitizeText, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import helperNote from "../prompts/guard/helper.md" with { type: "text" };
+import historyTemplate from "../prompts/guard/history.md" with { type: "text" };
 import reviewTemplate from "../prompts/guard/review.md" with { type: "text" };
 import { deepWalkStrings } from "../secrets/placeholder-scan";
 import type { SessionEntry } from "../session/session-entries";
@@ -92,17 +93,27 @@ export interface GuardInput {
 	evidence: string;
 	/** One sanitized line naming the action, for lists; named secrets masked. */
 	summary: string;
-	/** The reviewer's prompt. */
-	context: string;
+	context: GuardReviewContext;
 }
 
-const MESSAGE_MAX_CHARS = 20_000;
-const MESSAGES_BUDGET_CHARS = 80_000;
-const TOOL_ENTRY_MAX_CHARS = 4_000;
-const TOOLS_BUDGET_CHARS = 40_000;
-const RECENT_ENTRIES = 40;
-/** What the user said is never dropped to make room for anything else, only for the reviewer's window. */
-const TRUSTED_BUDGET_CHARS = 240_000;
+/** What the reviewer is shown, split where a provider's prompt cache can reuse it. */
+export interface GuardReviewContext {
+	/** The session before the pending step, one text per step. The next review repeats them and adds new ones. */
+	history: readonly string[];
+	/** The pending step so far, then the action. */
+	request: string;
+}
+
+/** The most characters shown of one entry, and of all entries of its kind. */
+const LIMITS = {
+	/** What the user said is never dropped to make room for anything else, only for the reviewer's window. */
+	trusted: { entry: 20_000, total: 240_000 },
+	message: { entry: 20_000, total: 60_000 },
+	tool: { entry: 4_000, total: 60_000 },
+};
+type EntryKind = keyof typeof LIMITS;
+/** What an entry's author, index and label take, so that many tiny entries count too. */
+const ENTRY_FRAME_CHARS = 80;
 const MENTIONS_BUDGET_CHARS = 24_000;
 const MENTION_CHARS = 1_200;
 /** Each name or variable can cost a search of the whole session, on the UI thread. */
@@ -163,6 +174,8 @@ function submittedAnswers(details: unknown): SubmittedAnswer[] | undefined {
 
 interface Conversation {
 	entries: GuardTranscriptEntry[];
+	/** Where each step starts: a message with the results of its calls. The pending call belongs to the last one. */
+	steps: number[];
 	epoch: string;
 	lastWrite: string;
 }
@@ -175,6 +188,7 @@ function readConversation(
 ): Conversation {
 	const reset = entries.findLastIndex(entry => entry.type === "reset_boundary");
 	const conversation: GuardTranscriptEntry[] = [];
+	const steps: number[] = [];
 	const submissions = new Map<string, GuardTranscriptEntry>();
 	const calls = new Map<string, string>();
 	const made = new Map<string, ToolCall>();
@@ -223,6 +237,7 @@ function readConversation(
 			said(entry, titleTextFromSkillPrompt({ role: "custom", ...entry }));
 		} else if (entry.type === "message") {
 			const message = entry.message;
+			if (!pending && message.role !== "toolResult") steps.push(conversation.length);
 			if (message.role === "user") {
 				if (message.synthetic) continue;
 				const text = contentText(message.content);
@@ -261,7 +276,7 @@ function readConversation(
 	if (standing) {
 		epoch = new Bun.CryptoHasher("sha256").update(epoch).update(standing).digest("hex");
 	}
-	return { entries: conversation, epoch, lastWrite };
+	return { entries: conversation, steps, epoch, lastWrite };
 }
 
 /** Where a session stood at a review: the user's latest word and the latest file write. */
@@ -293,9 +308,14 @@ function standingEntries(sources: GuardContextSources): GuardTranscriptEntry[] {
 
 const isTrusted = ({ author }: GuardTranscriptEntry): boolean => author === "user" || author === "developer";
 
+const entryKind = (entry: GuardTranscriptEntry): EntryKind =>
+	isTrusted(entry) ? "trusted" : entry.label.startsWith("tool ") ? "tool" : "message";
+
 /**
- * The entries that fit, by their position: everything trusted, then the newest of the rest. Tool traffic and
- * messages have separate room, so a long log cannot push out what was said.
+ * The entries that fit, by their position. Tool traffic and messages have separate room, so a long log cannot push out
+ * what was said. Either one loses its older half at once when it outgrows its room: dropping one entry per review would
+ * change the start of every prompt, and the provider could reuse nothing after it. What the user said goes only when,
+ * and as far as, it must.
  */
 function selectEntries(
 	entries: readonly GuardTranscriptEntry[],
@@ -303,29 +323,29 @@ function selectEntries(
 	window = FULL_WINDOW_TOKENS,
 ): Map<number, GuardTranscriptEntry> {
 	const scale = windowScale(window);
-	const room = {
-		trusted: TRUSTED_BUDGET_CHARS * scale,
-		message: MESSAGES_BUDGET_CHARS * scale,
-		tool: TOOLS_BUDGET_CHARS * scale,
-	};
-	let recent = RECENT_ENTRIES;
-	const kept: [number, GuardTranscriptEntry][] = [];
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		const kind = isTrusted(entry) ? "trusted" : entry.label.startsWith("tool ") ? "tool" : "message";
-		if (kind !== "trusted" && recent <= 0) continue;
-		const max = (kind === "tool" ? TOOL_ENTRY_MAX_CHARS : MESSAGE_MAX_CHARS) * scale;
-		// Masking secrets is slow, so an entry that has no room left is not cleaned first.
-		if (Math.min(entry.text.length, max) > room[kind]) continue;
-		const text = clip(sanitizeText(redact(entry.text)), max);
-		if (text.length > room[kind]) continue;
-		room[kind] -= text.length;
-		// What the user says takes from the room for messages, but is kept regardless of it.
-		if (kind === "trusted") room.message -= text.length;
-		else recent--;
-		kept.push([index, { ...entry, label: sanitizeText(redact(entry.label)), text }]);
+	const shown: Record<EntryKind, { index: number; size: number }[]> = { trusted: [], message: [], tool: [] };
+	const used = { trusted: 0, message: 0, tool: 0 };
+	for (const [index, entry] of entries.entries()) {
+		const kind = entryKind(entry);
+		const { entry: max, total } = LIMITS[kind];
+		const size = Math.min(entry.text.length, max * scale) + ENTRY_FRAME_CHARS;
+		shown[kind].push({ index, size });
+		used[kind] += size;
+		const room = total * scale;
+		if (used[kind] <= room) continue;
+		const left = kind === "trusted" ? room : room / 2;
+		while (used[kind] > left) used[kind] -= shown[kind].shift()?.size ?? used[kind];
 	}
-	return new Map(kept.reverse());
+	const kept = Object.values(shown)
+		.flat()
+		.sort((a, b) => a.index - b.index);
+	return new Map(
+		kept.map(({ index }) => {
+			const entry = entries[index];
+			const text = clip(sanitizeText(redact(entry.text)), LIMITS[entryKind(entry)].entry * scale);
+			return [index, { ...entry, label: sanitizeText(redact(entry.label)), text }];
+		}),
+	);
 }
 
 const windowScale = (window = FULL_WINDOW_TOKENS): number => Math.min(1, window / FULL_WINDOW_TOKENS);
@@ -431,6 +451,28 @@ const renderEntries = (entries: Iterable<readonly [number, GuardTranscriptEntry]
 		JSON.stringify({ author, index: index + 1, label, text }),
 	).join("\n");
 
+/** The entries before the pending step, rendered step by step, and those of the pending step. */
+function splitSteps(
+	kept: Iterable<readonly [number, GuardTranscriptEntry]>,
+	starts: readonly number[],
+): { history: string[]; pending: string } {
+	const history = [historyTemplate];
+	let step: (readonly [number, GuardTranscriptEntry])[] = [];
+	let next = 0;
+	const finishStepsBefore = (index: number): void => {
+		for (; next < starts.length && starts[next] <= index; next++) {
+			if (step.length > 0) history.push(`${renderEntries(step)}\n`);
+			step = [];
+		}
+	};
+	for (const item of kept) {
+		finishStepsBefore(item[0]);
+		step.push(item);
+	}
+	finishStepsBefore(Number.POSITIVE_INFINITY);
+	return { history, pending: renderEntries(step) };
+}
+
 /** What a subagent spawned from this root session inherits, as the session stands now. */
 export function guardDelegation(sources: GuardContextSources): GuardDelegation {
 	const conversation = readConversation(sources);
@@ -486,8 +528,12 @@ export function buildGuardInput(sources: GuardContextSources, action: GuardActio
 		: standingEntries(sources);
 	const entries = [...inherited, ...conversation.entries];
 	const kept = selectEntries(entries, redact, reviewerWindow);
-	const context = prompt.render(reviewTemplate, {
-		transcript: renderEntries(kept),
+	const { history, pending } = splitSteps(
+		kept,
+		conversation.steps.map(start => start + inherited.length),
+	);
+	const request = prompt.render(reviewTemplate, {
+		transcript: pending,
 		omitted: kept.size < entries.length,
 		mentions: renderEntries(earlierMentions(kept, entries, action, redact, reviewerWindow)),
 		action: plannedAction(action, redact, reviewerWindow),
@@ -501,8 +547,12 @@ export function buildGuardInput(sources: GuardContextSources, action: GuardActio
 		epoch: conversation.epoch,
 		lastWrite: conversation.lastWrite,
 		// A rewrite can leave the visible excerpt unchanged once it ages out of recent history.
-		evidence: new Bun.CryptoHasher("sha256").update(conversation.lastWrite).update(context).digest("hex"),
+		evidence: new Bun.CryptoHasher("sha256")
+			.update(conversation.lastWrite)
+			.update(history.join(""))
+			.update(request)
+			.digest("hex"),
 		summary: actionSummary(action, redact),
-		context,
+		context: { history, request },
 	};
 }

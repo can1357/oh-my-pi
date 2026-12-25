@@ -2,11 +2,11 @@
  * The chat model behind the reviewer: the `guard` model role, which follows the `judge` role
  * and its fallback chain when unset, then the session's own model.
  */
-import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, completeSimple, retryTransientCompletion, type UserMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
@@ -69,6 +69,19 @@ function replyText(message: AssistantMessage): string {
 	return text.trim();
 }
 
+/** Local servers use these, and some of their chat templates reject two user messages in a row. */
+const ONE_USER_MESSAGE: ReadonlySet<Api> = new Set(["openai-completions", "ollama-chat"]);
+
+/** Claude and OpenAI cache up to the end of a message, so the history gets its own, with a block for each step. */
+export function reviewMessages(model: Model, { history, request }: GuardCompletionRequest): UserMessage[] {
+	const messages = ONE_USER_MESSAGE.has(model.api) ? [[...history, request]] : [history, [request]];
+	return messages.map(texts => ({
+		role: "user",
+		content: texts.map(text => ({ type: "text", text })),
+		timestamp: Date.now(),
+	}));
+}
+
 /** The reviewer model a session's guard consults. */
 export function createGuardModel(deps: GuardModelDeps): GuardModel {
 	const ask = async (
@@ -90,7 +103,7 @@ export function createGuardModel(deps: GuardModelDeps): GuardModel {
 					model,
 					{
 						systemPrompt: [request.system],
-						messages: [{ role: "user", content: request.context, timestamp: Date.now() }],
+						messages: reviewMessages(model, request),
 					},
 					{
 						apiKey: deps.registry.resolver(model, sessionId),

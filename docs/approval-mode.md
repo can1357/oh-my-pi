@@ -139,6 +139,8 @@ The agent can edit a project's files, so an `AGENTS.md` or `CLAUDE.md` in a proj
 
 What you said is kept first. The rest is cut to the newest entries that fit, and long text loses its middle, with a marker where something is missing. Named secrets are masked before review and in the displayed or saved rationale.
 
+Each review repeats the start of the previous one word for word, so the provider can answer most of it from its prompt cache.
+
 ### Reviewer model
 
 Guard needs no special model: any everyday chat model works. It was tuned on a small one at low effort.
@@ -146,6 +148,8 @@ Guard needs no special model: any everyday chat model works. It was tuned on a s
 The model first rates only the call's risk. A call of low or medium risk runs at once, so most calls wait for one short reply. Any other call gets a full assessment from the same model, which also weighs what you approved, and that decides. After a refusal the model is asked twice more, and the call runs only if both answers allow it.
 
 The reviewer runs on the `guard` model role. Unset, the role follows the `judge` role and its fallback chain (`@tiny`, `@smol`, `@default`), drawing only chat models, then the session's own model. It uses the role's effort, `low` by default. Model roles and the `guard.*` settings are read from your own configuration only; a project's config cannot change them. The model is checked when guard turns on and at session start.
+
+A ChatGPT sign-in can start about 100 reviews a minute; OpenAI holds the rest for up to a minute. If you run dozens of agents at once, give the role a model from another provider, for example `modelRoles.guard: anthropic/claude-haiku-5-5`.
 
 ### Denial limits
 

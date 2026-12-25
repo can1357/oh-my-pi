@@ -10,11 +10,16 @@ import type { ReviewableApproval } from "@oh-my-pi/pi-coding-agent/tools/approva
 import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import type { Event } from "./events";
 
-type Reply = (request: GuardCompletionRequest, signal: AbortSignal) => string | Promise<string>;
+export interface ScriptedRequest extends GuardCompletionRequest {
+	/** All the reviewer is shown, as it reads it. */
+	context: string;
+}
+
+type Reply = (request: ScriptedRequest, signal: AbortSignal) => string | Promise<string>;
 
 export interface ScriptedModel extends GuardModel {
 	/** Every completion the reviewer asked for, in order. */
-	readonly requests: GuardCompletionRequest[];
+	readonly requests: ScriptedRequest[];
 }
 
 /** A reviewer model that answers each completion with `reply`; pass an `unavailable` status for no model. */
@@ -22,11 +27,12 @@ export function scriptedModel(
 	reply: string | Reply,
 	status: GuardModelStatus = { kind: "ok", model: "test/reviewer" },
 ): ScriptedModel {
-	const requests: GuardCompletionRequest[] = [];
+	const requests: ScriptedRequest[] = [];
 	return {
 		requests,
 		status: () => status,
-		async complete(request, signal) {
+		async complete(asked, signal) {
+			const request = { ...asked, context: [...asked.history, asked.request].join("") };
 			requests.push(request);
 			return { text: typeof reply === "string" ? reply : await reply(request, signal), model: "test/reviewer" };
 		},
@@ -153,10 +159,11 @@ export function transcript(context: string): GuardTranscriptEntry[] {
 }
 
 /** What a request showed the reviewer, taken apart. */
-export function shown({ context }: GuardCompletionRequest) {
+export function shown({ context }: ScriptedRequest) {
 	const entries = transcript(context);
 	const [earlier, request] = context.split("\n</transcript>\n")[1].split("\n<action>\n");
-	const [planned, afterAction] = request.split("\n</action>");
+	const [planned, rest] = request.split("\n</action>");
+	const [afterAction] = rest.split("\n\nYou must not run");
 	/** What it takes for the user's own words, oldest first; a form gives its questions and answers. */
 	const said = entries
 		.filter(entry => entry.author === "user")

@@ -2,11 +2,16 @@
 import { isRecord, prompt, sanitizeText, tryParseJson, untilAborted } from "@oh-my-pi/pi-utils";
 import noteTemplate from "../prompts/guard/note.md" with { type: "text" };
 import policyPrompt from "../prompts/guard/policy.md" with { type: "text" };
+import questionTemplate from "../prompts/guard/question.md" with { type: "text" };
+import type { GuardReviewContext } from "./context";
 import type { GuardAuthorization, GuardModelStatus, GuardRisk, GuardVerdict } from "./types";
 
 export interface GuardCompletionRequest {
+	/** The same for every review, as is most of `history`: a provider can reuse both from its cache. */
 	system: string;
-	context: string;
+	history: readonly string[];
+	/** The pending action, then what to answer about it. */
+	request: string;
 }
 
 export interface GuardCompletion {
@@ -117,11 +122,16 @@ export function guardFailure(note: GuardNote, model?: string): GuardJudgment {
  *
  * @throws whatever `model.complete` throws (no model, provider error, abort), unless it already refused.
  */
-export async function runGuardReview(model: GuardModel, context: string, signal: AbortSignal): Promise<GuardJudgment> {
+export async function runGuardReview(
+	model: GuardModel,
+	{ history, request }: GuardReviewContext,
+	signal: AbortSignal,
+): Promise<GuardJudgment> {
 	const assess = async (riskOnly: boolean): Promise<GuardJudgment> => {
-		const request = { system: prompt.render(policyPrompt, { riskOnly }), context };
+		const question = prompt.render(questionTemplate, { riskOnly });
+		const prompts = { system: policyPrompt.trim(), history, request: `${request.trimEnd()}\n\n${question.trim()}` };
 		// Raced against the signal too, so a model that ignores it cannot hold the call.
-		const reply = await untilAborted(signal, () => model.complete(request, signal));
+		const reply = await untilAborted(signal, () => model.complete(prompts, signal));
 		const assessment = parseAssessment(reply.text, riskOnly);
 		if (!assessment) return guardFailure({ kind: "invalid" }, reply.model);
 		const { effect, risk_level, user_authorization, rationale } = assessment;

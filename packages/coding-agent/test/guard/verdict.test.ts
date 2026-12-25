@@ -64,8 +64,10 @@ describe("a review", () => {
 		expect([verdict.risk, verdict.authorization]).toEqual([risk, authorization]);
 		expect(model.requests).toHaveLength(replies.length);
 		const [first, full = first, ...again] = model.requests;
-		expect(full.context).toBe(first.context);
-		expect(full.system === first.system).toBe(replies.length === 1);
+		// Only the question at the very end differs, so the provider can reuse the rest.
+		const evidence = ({ system, history, request }: typeof full) => [system, history, request.split("</action>")[0]];
+		expect(evidence(full)).toEqual(evidence(first));
+		expect(full.request === first.request).toBe(replies.length === 1);
 		expect(again).toEqual(again.map(() => full));
 	});
 
