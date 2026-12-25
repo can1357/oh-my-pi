@@ -166,6 +166,7 @@ import {
 	builtinProviderSource,
 	createBuiltinHookLoader,
 	pendingBuiltinDefault,
+	registerCliProviders,
 	registerSessionBuiltinProviders,
 } from "./extensibility/extensions/builtin";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
@@ -1423,11 +1424,19 @@ export async function loadCliExtensionProviders(
 ): Promise<void> {
 	const eventBus = new EventBus();
 	const extensionsResult = await loadSessionExtensions(options, cwd, settings, eventBus);
+	if (!options.skipInvalid) {
+		await registerCliProviders(
+			modelRegistry,
+			extensionsResult,
+			options.discoverModels === false ? false : "online-if-uncached",
+		);
+		return;
+	}
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
 	const pending = extensionsResult.runtime.pendingProviderRegistrations;
-	const registrations = options.skipInvalid ? await usableProviderRegistrations(pending, settings) : pending;
+	const registrations = await usableProviderRegistrations(pending, settings);
 	for (const { name, config, sourceId } of registrations) {
 		modelRegistry.registerProvider(name, config, sourceId);
 	}

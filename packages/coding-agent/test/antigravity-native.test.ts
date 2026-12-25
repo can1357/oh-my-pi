@@ -49,27 +49,7 @@ test("uses the explicit CLI cwd and binds each SDK request to its own root or ch
 		path.join(home, ".gemini", "antigravity-accounts", "accounts.json"),
 		`${JSON.stringify([{ id: accountId, email: "probe@example.com", home: accountHome }])}\n`,
 	);
-	const fakeAgy = tmp.join("fake-agy.ts");
-	await Bun.write(
-		fakeAgy,
-		`#!/usr/bin/env bun
-const args = Bun.argv.slice(2);
-if (args[0] === "models") {
-  process.stdout.write("gemini-4-carbon-low\\tGemini Carbon (Low)\\ngemini-4-carbon-medium\\tGemini Carbon (Medium)\\ngemini-4-carbon-high\\tGemini Carbon (High)\\n");
-  process.exit(0);
-}
-if (args[0] === "usage") {
-  process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }));
-  process.exit(0);
-}
-const input = await Bun.stdin.text();
-const sawSystem = input.includes("System prompt");
-const text = input.includes("session_owner") ? process.cwd().split(/[\\\\/]/).at(-1) + (input.includes(":replaced") ? ":replaced" : "") : "CLI_OK:" + sawSystem;
-process.stdout.write(JSON.stringify({ event: "init", conversation_id: "11111111-1111-4111-8111-111111111111" }) + "\\n");
-process.stdout.write(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", state: "DONE", text_delta: text } }) + "\\n");
-process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", conversation_id: "11111111-1111-4111-8111-111111111111", response: text, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } }) + "\\n");
-`,
-	);
+	const fakeAgy = path.join(import.meta.dir, "fixtures", "antigravity-print.ts");
 	await fs.chmod(fakeAgy, 0o755);
 	const probe = path.join(import.meta.dir, "fixtures", "antigravity-cli-probe.ts");
 	const child = Bun.spawn(["bun", probe], {

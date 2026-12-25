@@ -1,64 +1,74 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { expect, test } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-interface Scenario {
-	previous?: string;
-	image?: boolean;
-	cancelOnText?: boolean;
-	exitCode?: number;
+interface AcpEvent {
+	type: string;
+	method?: string;
+	params: { configId?: string; value?: string };
 }
 
-async function run(events: unknown[], options: Scenario = {}) {
-	await using tmp = await TempDir.create("antigravity-runner-");
-	const executable = tmp.join("agy.ts");
-	await Bun.write(
-		executable,
-		`#!/usr/bin/env bun
-const { message } = await Bun.stdin.json();
-const { events, exitCode = 0 } = JSON.parse(message.content);
-process.stdout.write(events.map(event => JSON.stringify(event)).join("\\n"));
-process.exitCode = exitCode;
-`,
-	);
-	await fs.chmod(executable, 0o755);
+interface Scenario {
+	prompts: string[];
+	efforts?: string[];
+	previous?: string;
+	image?: boolean;
+	retain?: boolean;
+	stateKeys?: string[];
+	replacePrevious?: string;
+	freshSecond?: boolean;
+	closeAfterFirst?: boolean;
+	cancelOnText?: boolean;
+	missingId?: boolean;
+}
+
+async function run(options: Scenario) {
+	await using tmp = await TempDir.create("antigravity-acp-runner-");
+	if (options.missingId) await Bun.write(tmp.join("missing-id"), "1");
 	const child = Bun.spawn(
 		[
 			process.execPath,
 			"-e",
-			`import { runCli } from "./src/antigravity/native";
-const { events, previous, image, cancelOnText, exitCode } = await Bun.stdin.json();
+			`import { runAcp } from "./src/antigravity/native";
+const options = await Bun.stdin.json();
 const home = process.env.HOME;
-const controller = new AbortController();
-const deltas = [], sessions = [], tools = [];
-try {
-	const result = await runCli({
-		account: { home, id: "probe", email: "probe@example.com" },
-		cwd: home, model: "test-model", previous, signal: controller.signal,
-		prompt: JSON.stringify({ events, exitCode }),
-		onSession(id) { sessions.push(id); },
-		onImageTool: image ? state => tools.push(state) : undefined,
-		onText(delta) {
-			deltas.push(delta);
-			if (cancelOnText) controller.abort(new Error("cancelled by reader"));
-		},
-	});
-	console.log(JSON.stringify({ result, deltas, sessions, tools }));
-} catch (error) {
-	console.log(JSON.stringify({ error: error.message, deltas, sessions, tools }));
-}`,
+const sessions = new Map();
+const turns = [];
+let previous = options.previous;
+for (let index = 0; index < options.prompts.length; index++) {
+	const controller = new AbortController();
+	const deltas = [], sessionIds = [], tools = [];
+	try {
+		const result = await runAcp({
+			account: { home, id: "probe", email: "probe@example.com" },
+			cwd: home, model: "test-model", effort: options.efforts?.[index] ?? "high",
+			previous, stateKey: options.stateKeys?.[index] ?? "runner", sessions: options.retain ? sessions : undefined,
+			signal: controller.signal, prompt: options.prompts[index],
+			onSession(id) { sessionIds.push(id); },
+			onImageTool: options.image ? state => tools.push(state) : undefined,
+			onText(delta) { deltas.push(delta); if (options.cancelOnText) controller.abort(new Error("cancelled by reader")); },
+		});
+		turns.push({ result, deltas, sessionIds, tools });
+		previous = options.freshSecond ? undefined : options.replacePrevious ?? result.sessionId;
+		if (options.closeAfterFirst) for (const host of sessions.values()) host.close();
+	} catch (error) {
+		turns.push({ error: error.message, deltas, sessionIds, tools });
+		break;
+	}
+}
+console.log(JSON.stringify({ turns, retained: sessions.size }));
+for (const host of sessions.values()) host.close();`,
 		],
 		{
 			cwd: path.resolve(import.meta.dir, ".."),
 			env: {
-				AGY_BIN: executable,
+				AGY_BIN: path.join(import.meta.dir, "fixtures", "antigravity-print.ts"),
 				HOME: tmp.path(),
 				PATH: path.dirname(process.execPath),
 				PI_CODING_AGENT_DIR: tmp.join("agent"),
 				PI_TEST_RUNTIME: "1",
 			},
-			stdin: Buffer.from(JSON.stringify({ events, ...options })),
+			stdin: Buffer.from(JSON.stringify(options)),
 			stdout: "pipe",
 			stderr: "pipe",
 			timeout: 5_000,
@@ -69,68 +79,85 @@ try {
 		Bun.readableStreamToText(child.stdout),
 		Bun.readableStreamToText(child.stderr),
 	]);
-	if (code !== 0) throw new Error(`Runner probe exited with ${code}: ${stderr}`);
-	return JSON.parse(stdout);
+	if (code !== 0) throw new Error(`ACP runner exited with ${code}: ${stderr}`);
+	const text = await Bun.file(tmp.join("acp-events.jsonl"))
+		.text()
+		.catch(() => "");
+	const events: AcpEvent[] = text.trim()
+		? text
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line))
+		: [];
+	const parsed = JSON.parse(stdout) as { turns: any[]; retained: number };
+	return { turns: parsed.turns, retained: parsed.retained, events };
 }
 
-const init = { event: "init", conversation_id: "one" };
-const delta = { event: "step_update", step_update: { step_type: "agent_response", text_delta: "hello" } };
-const success = { event: "result", result: { status: "SUCCESS", conversation_id: "one", response: "hello" } };
-const done = { event: "result", result: { status: "SUCCESS" } };
+test("persistent ACP reuses one host and applies new effort on a warm turn", async () => {
+	const outcome = await run({ prompts: ["first", "second"], efforts: ["high", "low"], retain: true });
+	expect(outcome.retained).toBe(1);
+	expect(outcome.turns).toHaveLength(2);
+	expect(outcome.events.filter(event => event.type === "spawn")).toHaveLength(1);
+	expect(outcome.events.filter(event => event.method === "session/prompt")).toHaveLength(2);
+	expect(outcome.events.filter(event => event.method === "session/load")).toHaveLength(0);
+	const effort = outcome.events.filter(
+		event => event.method === "session/set_config_option" && event.params.configId === "thought_level",
+	);
+	expect(effort.map(event => event.params.value)).toEqual(["high", "low"]);
+});
 
-test("a result-only turn supplies its conversation and text, ignoring events after the terminal result", async () => {
-	const terminal = { event: "result", result: { ...success.result, response: "answer", finish_reason: "max_tokens" } };
-	expect(await run([terminal, delta])).toMatchObject({
-		result: { sessionId: "one", stopReason: "length" },
-		deltas: ["answer"],
-		sessions: ["one"],
+test("ephemeral turns respawn and load history without emitting it again", async () => {
+	const outcome = await run({ prompts: ["first", "second"] });
+	expect(outcome.events.filter(event => event.type === "spawn")).toHaveLength(2);
+	expect(outcome.events.filter(event => event.method === "session/load")).toHaveLength(1);
+	expect(outcome.turns[1]?.deltas).not.toContain("HISTORY_MUST_NOT_REPEAT");
+});
+
+test("side turns retain independent hosts", async () => {
+	const outcome = await run({
+		prompts: ["main", "side"],
+		retain: true,
+		stateKeys: ["main", "side"],
+		freshSecond: true,
 	});
+	expect(outcome.retained).toBe(2);
+	expect(outcome.events.filter(event => event.type === "spawn")).toHaveLength(2);
+	expect(outcome.events.filter(event => event.method === "session/new")).toHaveLength(2);
 });
 
-test("a final snapshot only adds the missing suffix and does not repeat streamed text", async () => {
-	const final = { event: "result", result: { ...success.result, response: "hello world" } };
-	expect(await run([init, delta, final])).toMatchObject({ deltas: ["hello", " world"], sessions: ["one"] });
-	expect(await run([init, delta, success])).toMatchObject({ deltas: ["hello"], result: { sessionId: "one" } });
-	expect(await run([init, delta, done])).toMatchObject({ deltas: ["hello"], result: { sessionId: "one" } });
+test("a compacted conversation replaces its host instead of reusing stale state", async () => {
+	const outcome = await run({ prompts: ["first", "second"], retain: true, replacePrevious: "compacted" });
+	expect(outcome.retained).toBe(1);
+	expect(outcome.events.filter(event => event.type === "spawn")).toHaveLength(2);
+	expect(outcome.events.filter(event => event.method === "session/load")).toHaveLength(1);
 });
 
-test("no result or empty successful chat cannot finish a turn", async () => {
-	expect(await run([init, delta])).toMatchObject({ error: expect.stringContaining("no result"), deltas: ["hello"] });
-	expect(await run([init, done])).toMatchObject({ error: expect.stringContaining("empty chat"), deltas: [] });
+test("provider-state close releases the host and permits a clean replacement", async () => {
+	const outcome = await run({ prompts: ["first", "second"], retain: true, closeAfterFirst: true });
+	expect(outcome.retained).toBe(0);
+	expect(outcome.events.filter(event => event.type === "spawn")).toHaveLength(2);
 });
 
-test("completed image tools need no chat text and can report the conversation on a step", async () => {
-	const image = {
-		event: "step_update",
-		step_update: { step_type: "tool", tool_name: "generate_image", state: "DONE", conversation_id: "one" },
-	};
-	expect(await run([image, done], { image: true })).toMatchObject({
-		result: { sessionId: "one" },
-		deltas: [],
-		sessions: ["one"],
-		tools: ["completed"],
-	});
+test("empty chat and token limits retain their distinct outcomes", async () => {
+	expect((await run({ prompts: ["EMPTY_RESPONSE"] })).turns[0]?.error).toContain("empty chat response");
+	const limited = await run({ prompts: ["MAX_TOKENS"] });
+	expect(limited.turns[0]).toMatchObject({ result: { stopReason: "length" }, deltas: ["limited"] });
 });
 
-test("missing or inconsistent conversation IDs never publish a resumable success", async () => {
-	const missing = { event: "result", result: { status: "SUCCESS", response: "answer" } };
-	const foreignStep = { event: "step_update", step_update: { ...delta.step_update, conversation_id: "two" } };
-	const foreignResult = { event: "result", result: { ...success.result, conversation_id: "two" } };
-	const rejected = { error: expect.stringContaining("conversation ID"), deltas: [] };
-	expect(await run([missing])).toMatchObject(rejected);
-	expect(await run([init, foreignStep, success])).toMatchObject(rejected);
-	expect(await run([init, foreignResult])).toMatchObject(rejected);
-	expect(await run([init, success], { previous: "two" })).toMatchObject(rejected);
+test("image completion needs no chat text and reports native tool states", async () => {
+	const outcome = await run({ prompts: ["image"], image: true });
+	expect(outcome.turns[0]).toMatchObject({ deltas: [], tools: ["started", "completed"] });
+	expect(outcome.turns[0]?.result.sessionId).toBeTruthy();
 });
 
-test("a terminal failure is not replaced by later output or by a missing ID error", async () => {
-	const failure = { event: "result", result: { status: "ERROR", message: "conversation not found" } };
-	expect(await run([failure, delta, success])).toMatchObject({ error: "conversation not found", deltas: [] });
-	expect(await run([success], { exitCode: 1 })).toMatchObject({ error: expect.any(String), deltas: [] });
+test("unexpected native tools, quota notices, and missing session IDs fail closed", async () => {
+	expect((await run({ prompts: ["Unexpected native event"] })).turns[0]?.error).toContain("unexpected native tool");
+	expect((await run({ prompts: ["quota"] })).turns[0]?.error).toContain("429");
+	expect((await run({ prompts: ["missing"], missingId: true })).turns[0]?.error).toContain("no conversation ID");
 });
 
-test("cancellation during a callback stops buffered deltas and prevents terminal success", async () => {
-	const cancelled = { error: "cancelled by reader", deltas: ["hello"] };
-	expect(await run([init, delta, delta, success], { cancelOnText: true })).toMatchObject(cancelled);
-	expect(await run([success], { cancelOnText: true })).toMatchObject(cancelled);
+test("cancelling streamed text cannot produce terminal success", async () => {
+	const outcome = await run({ prompts: ["first"], cancelOnText: true });
+	expect(outcome.turns[0]?.error).toBe("cancelled by reader");
+	expect(outcome.turns[0]?.result).toBeUndefined();
 });

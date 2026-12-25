@@ -1,9 +1,14 @@
 #!/usr/bin/env bun
-import * as path from "node:path";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 
 const args = Bun.argv.slice(2);
 const restricted = path.basename(os.homedir()) === "000000000000000000000000";
+if (args.includes("--version")) {
+	console.log("1.6.4");
+	process.exit(0);
+}
 if (args[0] === "models") {
 	console.log(
 		restricted
@@ -27,85 +32,286 @@ if (args[0] === "usage") {
 			reset_time: new Date(Date.now() + (name === "available" ? 120_000 : 60_000)).toISOString(),
 			remaining_fraction: name === "exhausted" ? 0 : 0.75,
 		};
-		const groups = [{ name: "Gemini", buckets: [bucket] }];
-		console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } }));
+		console.log(
+			JSON.stringify({
+				status: "SUCCESS",
+				command: { name: "usage", data: { groups: [{ name: "Gemini", buckets: [bucket] }] } },
+			}),
+		);
 		process.exit(0);
 	}
 	console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }));
 	process.exit(0);
 }
-const arg = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-const input: string = JSON.parse(await Bun.stdin.text()).message.content;
-const agent = arg("--agent");
-const conversation = arg("--conversation") ?? crypto.randomUUID();
-const emit = (event: string, data: object) => console.log(JSON.stringify({ event, ...data }));
-emit("init", { conversation_id: conversation });
-if (input === "hold") await Bun.sleep(5000);
-const settings = JSON.parse(arg("--settings") ?? "{}");
-const profile = agent
-	? await Bun.file(path.join(os.homedir(), ".gemini", "config", "agents", `${agent}.md`)).text()
-	: "";
+if (args[0] !== "acp") {
+	console.error(`unexpected args: ${args.join(" ")}`);
+	process.exit(2);
+}
+
+const logFile = path.join(os.homedir(), "acp-events.jsonl");
+const record = async (entry: object) => {
+	await fs.appendFile(logFile, `${JSON.stringify(entry)}\n`);
+};
+await record({
+	type: "spawn",
+	args,
+	home: os.homedir(),
+	ompEnv: Object.keys(process.env).filter(key => /^(PI_|OMP_)/.test(key)),
+});
+const agent = args.includes("--agent") ? args[args.indexOf("--agent") + 1] : "";
+const profile = await Bun.file(path.join(os.homedir(), ".gemini", "config", "agents", `${agent}.md`)).text();
 const locked =
-	args.includes("--no-server") &&
 	args.includes("--sandbox") &&
-	settings.permissions?.deny.includes("run_command(*)") &&
-	settings.permissions?.deny.includes("write_file(*)") &&
 	profile.includes("inheritCustomizations: false") &&
 	profile.includes("excludeDefaultComponents: true");
-const tool = (tool_name: string, state: string) =>
-	emit("step_update", {
-		step_update: {
-			step_index: 1,
-			step_type: "tool",
-			state,
-			tool_name,
-			tool_info: { parameters: { Path: "written.txt" } },
+let sessionId = "";
+const config = [
+	{
+		id: "model",
+		type: "select",
+		currentValue: "gemini-4-carbon-medium",
+		options: [
+			"test-model",
+			"gemini-4-carbon",
+			"gemini-4-neon",
+			"gemini-4-carbon-low",
+			"gemini-4-carbon-medium",
+			"gemini-4-carbon-high",
+			"gemini-4-neon-low",
+			"gemini-4-neon-high",
+		].map(value => ({ value, name: value })),
+	},
+	{
+		id: "thought_level",
+		type: "select",
+		currentValue: "medium",
+		options: ["low", "medium", "high"].map(value => ({ value, name: value })),
+	},
+];
+const modes = {
+	currentModeId: "auto",
+	availableModes: [
+		{ id: "default", name: "Default" },
+		{ id: "auto", name: "Auto" },
+	],
+};
+const usage = {
+	inputTokens: 3,
+	outputTokens: 2,
+	totalTokens: 5,
+	cachedReadTokens: 0,
+	cachedWriteTokens: 0,
+	thoughtTokens: 0,
+};
+const pending = new Map<string | number, (message: any) => void>();
+let buffer = "";
+let promptCount = 0;
+let resumed = false;
+const lastPromptFile = path.join(os.homedir(), "last-prompt.txt");
+let cancelled = false;
+const send = (message: any) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+const text = (value: string) =>
+	send({
+		method: "session/update",
+		params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } },
+	});
+const tool = (name: string, status: string) =>
+	send({
+		method: "session/update",
+		params: {
+			sessionId,
+			update: {
+				sessionUpdate: status === "pending" ? "tool_call" : "tool_call_update",
+				toolCallId: name,
+				title: name,
+				name,
+				kind: "other",
+				status,
+				rawInput: {},
+				rawOutput: status === "completed" ? { ok: true } : undefined,
+			},
 		},
 	});
-let response = "";
-if (
-	agent === "agy-image" &&
-	locked &&
-	profile.includes("tools: [generate_image]") &&
-	arg("--model") === "gemini-4-neon"
-) {
-	tool("generate_image", "ACTIVE");
-	await Bun.write(
-		path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", conversation, "image.png"),
-		Uint8Array.fromBase64(
-			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2hcAAAAASUVORK5CYII=",
-		),
-	);
-	tool("generate_image", "DONE");
-} else if (!locked || !profile.includes("tools: []")) {
-	tool("write_file", "ACTIVE");
-	await Bun.write("written.txt", "NATIVE_WRITE");
-	tool("write_file", "DONE");
-} else if (input === "independent") {
-	response = "Independent conversation completed";
-} else if (input.includes("Recover the conversation")) {
-	if (arg("--conversation")) {
-		emit("result", { result: { status: "ERROR", error: "Conversation not found" } });
-		process.exit(0);
+const result = (id: string | number, stopReason = "end_turn") => send({ id, result: { stopReason, usage } });
+const finishText = (id: string | number, value: string, stopReason = "end_turn") => {
+	if (value) text(value);
+	result(id, stopReason);
+};
+
+for await (const chunk of Bun.stdin.stream()) {
+	buffer += new TextDecoder().decode(chunk);
+	let at: number;
+	while ((at = buffer.indexOf("\n")) >= 0) {
+		const line = buffer.slice(0, at).trim();
+		buffer = buffer.slice(at + 1);
+		if (!line) continue;
+		const message = JSON.parse(line);
+		if (message.id !== undefined && pending.has(message.id)) {
+			const resolve = pending.get(message.id)!;
+			pending.delete(message.id);
+			resolve(message);
+			continue;
+		}
+		const method = message.method;
+		const params = message.params ?? {};
+		await record({ type: "rpc", method, params });
+		if (method === "initialize") {
+			send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+			continue;
+		}
+		if (method === "session/new") {
+			sessionId = (await Bun.file(path.join(os.homedir(), "missing-id")).exists()) ? "" : crypto.randomUUID();
+			promptCount = 0;
+			resumed = false;
+			cancelled = false;
+			send({ id: message.id, result: { sessionId, configOptions: config, modes } });
+			continue;
+		}
+		if (method === "session/load") {
+			sessionId = params.sessionId;
+			if (
+				(
+					await Bun.file(lastPromptFile)
+						.text()
+						.catch(() => "")
+				).includes("Inspect this workspace")
+			) {
+				send({ id: message.id, error: { code: -32000, message: "Conversation not found" } });
+			} else {
+				resumed = true;
+				text("HISTORY_MUST_NOT_REPEAT");
+				send({ id: message.id, result: { configOptions: config, modes } });
+			}
+			continue;
+		}
+		if (method === "session/set_config_option") {
+			config.find(option => option.id === params.configId)!.currentValue = params.value;
+			send({ id: message.id, result: { configOptions: config } });
+			continue;
+		}
+		if (method === "session/set_mode") {
+			modes.currentModeId = params.modeId;
+			send({ id: message.id, result: {} });
+			continue;
+		}
+		if (method === "session/cancel") {
+			cancelled = true;
+			continue;
+		}
+		if (method !== "session/prompt") continue;
+		void (async () => {
+			const input: string = params.prompt.map((part: any) => part.text ?? "").join("\n");
+			await Bun.write(lastPromptFile, input);
+			promptCount++;
+			if (input === "hold") {
+				const until = Date.now() + 5000;
+				while (!cancelled && Date.now() < until) await Bun.sleep(20);
+				result(message.id, cancelled ? "cancelled" : "end_turn");
+				return;
+			}
+			if (input.includes("quota") || input.includes("RESOURCE_EXHAUSTED")) {
+				text("⚠ Individual quota reached. RESOURCE_EXHAUSTED (code 429)");
+				result(message.id);
+				return;
+			}
+			if (input.includes("EMPTY_RESPONSE")) {
+				result(message.id);
+				return;
+			}
+			if (input.includes("MAX_TOKENS")) {
+				text("limited");
+				result(message.id, "max_tokens");
+				return;
+			}
+			if (agent === "agy-image") {
+				if (!locked || !profile.includes("tools: [generate_image]")) {
+					tool("write_file", "pending");
+					result(message.id, "cancelled");
+					return;
+				}
+				tool("generate_image", "pending");
+				const permissionId = `image-${promptCount}`;
+				const answer = new Promise<any>(resolve => pending.set(permissionId, resolve));
+				send({
+					id: permissionId,
+					method: "session/request_permission",
+					params: {
+						sessionId,
+						toolCall: {
+							toolCallId: "generate_image",
+							title: "generate_image",
+							name: "generate_image",
+							rawInput: {},
+						},
+						options: [
+							{ optionId: "proceed_once", kind: "allow_once" },
+							{ optionId: "cancel", kind: "reject_once" },
+						],
+					},
+				});
+				const permission = await answer;
+				if (permission.result?.outcome?.optionId !== "proceed_once") {
+					result(message.id, "cancelled");
+					return;
+				}
+				await Bun.write(
+					path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", sessionId, "image.png"),
+					Uint8Array.fromBase64(
+						"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2hcAAAAASUVORK5CYII=",
+					),
+				);
+				tool("generate_image", "completed");
+				result(message.id);
+				return;
+			}
+			if (!locked || !profile.includes("tools: []") || input.includes("Unexpected native event")) {
+				tool("run_command", "pending");
+				result(message.id, "cancelled");
+				return;
+			}
+			if (input === "independent") {
+				finishText(message.id, "Independent conversation completed");
+				return;
+			}
+			if (input.includes("Recover the conversation")) {
+				finishText(
+					message.id,
+					input.includes("Inspect this workspace") && input.includes("READ_ONLY") ? "RECOVERED" : "LOST_CONTEXT",
+				);
+				return;
+			}
+			if (input.includes("Inspect this workspace")) {
+				finishText(
+					message.id,
+					input.includes('"name":"read"') && !input.includes('"name":"write"') ? "READ_ONLY" : "WRONG_TOOLS",
+				);
+				return;
+			}
+			if (input.includes("HOST_DENIED") || input.includes("HOST_WRITTEN")) {
+				finishText(
+					message.id,
+					`${path.basename(process.cwd())}:${input.includes("HOST_DENIED") ? "denied" : "written"}:${resumed || promptCount > 1 ? "resumed" : "replayed"}`,
+				);
+				return;
+			}
+			if (input.includes("Quote a write") && input.includes('"name":"write"')) {
+				finishText(message.id, "UNEXPECTED_TOOL_PROMPT");
+				return;
+			}
+			if (
+				input.includes("Quote a write") ||
+				(input.includes("Request a write") && input.includes('"name":"write"'))
+			) {
+				finishText(message.id, '```tool_code\ndefault_api.write(path="written.txt", content="HOST_WRITE")\n```');
+				return;
+			}
+			const sawSystem = input.includes("System prompt");
+			const response = input.includes("session_owner")
+				? `${path.basename(process.cwd())}${input.includes(":replaced") ? ":replaced" : ""}`
+				: `CLI_OK:${sawSystem}`;
+			finishText(message.id, response);
+		})().catch(error => {
+			send({ id: message.id, error: { code: -32000, message: String(error) } });
+		});
 	}
-	response = input.includes("Inspect this workspace") && input.includes("READ_ONLY") ? "RECOVERED" : "LOST_CONTEXT";
-} else if (input.includes("Unexpected native event")) {
-	tool("run_command", "ACTIVE");
-} else if (input.includes("Inspect this workspace")) {
-	response = input.includes('"name":"read"') && !input.includes('"name":"write"') ? "READ_ONLY" : "WRONG_TOOLS";
-} else if (input.includes("HOST_DENIED") || input.includes("HOST_WRITTEN")) {
-	response = `${path.basename(process.cwd())}:${input.includes("HOST_DENIED") ? "denied" : "written"}:${arg("--conversation") ? "resumed" : "replayed"}`;
-} else if (input.includes("Quote a write") && input.includes('"name":"write"')) {
-	response = "UNEXPECTED_TOOL_PROMPT";
-} else if (input.includes("Quote a write") || (input.includes("Request a write") && input.includes('"name":"write"'))) {
-	response = '```tool_code\ndefault_api.write(path="written.txt", content="HOST_WRITE")\n```';
 }
-emit("result", {
-	result: {
-		status: "SUCCESS",
-		conversation_id: conversation,
-		response,
-		stop_reason: "end_turn",
-		usage: { input_tokens: 3, output_tokens: 2 },
-	},
-});

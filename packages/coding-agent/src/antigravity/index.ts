@@ -17,7 +17,7 @@ import { accountsAdvertising, fetchDynamicModels, models } from "./catalog";
 import { provider } from "./cli";
 import { isAuthFailure, isMissingConversation, isRateLimited, markToolStarted } from "./errors";
 import { generateImage } from "./image";
-import { runCli } from "./native";
+import { runAcp } from "./native";
 import { api, type ChatRequest, preparePrompt, streamChat } from "./stream";
 import { invalidateUsage, nativeUsage, rankAccounts, rateLimitDelay } from "./usage";
 
@@ -37,7 +37,7 @@ function isRequestOwner(value: unknown): value is RequestOwner {
 	);
 }
 
-// A worker owns the extension context even when the shared CLI transport runs on main.
+// A worker owns the extension context even when the shared ACP transport runs on main.
 // Only the user event and non-secret routing data cross the link.
 export function installAntigravityHooks(pi: Pick<ExtensionAPI, "on">) {
 	pi.on("before_provider_request", ({ payload }, ctx) => {
@@ -161,7 +161,7 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 			let emitted = false;
 			let permissionDenied = false;
 			try {
-				const result = await runCli({
+				const result = await runAcp({
 					account,
 					cwd,
 					model: model.id,
@@ -170,6 +170,8 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 					prompt: content,
 					attachmentDir: input.attachmentDir,
 					previous,
+					stateKey: prefix,
+					sessions: options.providerSessionState,
 					onText(delta) {
 						emitted = true;
 						request.text(delta);

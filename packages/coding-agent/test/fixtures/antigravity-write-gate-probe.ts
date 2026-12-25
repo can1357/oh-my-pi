@@ -9,7 +9,7 @@ import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { ProviderConfig } from "../../src/extensibility/extensions/types";
 import { registerAntigravityProvider } from "../../src/antigravity";
 import { ensureAccounts } from "../../src/antigravity/accounts";
-import { runCli } from "../../src/antigravity/native";
+import { runAcp } from "../../src/antigravity/native";
 
 const config: ProviderConfig = {};
 registerAntigravityProvider({ registerProvider: (_, value) => Object.assign(config, value) });
@@ -115,7 +115,7 @@ const imageResult = await generateImage(image, { prompt: "a single pixel" }, { a
 const started = Promise.withResolvers<void>();
 const controller = new AbortController();
 const request = { model: model.id, cwd: path.resolve("granted"), account, onText() {} };
-const running = runCli({
+const running = runAcp({
 	...request,
 	previous: "one",
 	prompt: "hold",
@@ -127,11 +127,11 @@ let conflict = "";
 let independent = "";
 try {
 	try {
-		await runCli({ ...request, previous: "one", prompt: "conflicting" });
+		await runAcp({ ...request, previous: "one", prompt: "conflicting" });
 	} catch (error) {
 		if (error instanceof Error) conflict = error.message;
 	}
-	independent = (await runCli({ ...request, previous: "two", prompt: "independent" })).sessionId;
+	independent = (await runAcp({ ...request, previous: "two", prompt: "independent" })).sessionId;
 } finally {
 	controller.abort();
 	await running.catch(error => {

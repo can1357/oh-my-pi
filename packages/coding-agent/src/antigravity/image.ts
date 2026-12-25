@@ -18,7 +18,7 @@ import { accountsAdvertising, cost, imageChatModel, imageModel } from "./catalog
 import { isAuthFailure, isRateLimited } from "./errors";
 import imageRequestTemplate from "./image-request.md" with { type: "text" };
 import { stageImage } from "./media";
-import { runCli } from "./native";
+import { runAcp } from "./native";
 import { invalidateUsage, rankAccounts, rateLimitDelay } from "./usage";
 
 async function generatedImage(brain: string): Promise<GeneratedImage> {
@@ -112,7 +112,7 @@ export const generateImage: NonNullable<ProviderConfig["generateImage"]> = async
 			let succeeded = false;
 			let toolStarted = false;
 			try {
-				const result = await runCli({
+				const result = await runAcp({
 					account,
 					cwd: directory,
 					prompt: text,
