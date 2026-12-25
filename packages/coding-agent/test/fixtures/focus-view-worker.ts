@@ -52,7 +52,9 @@ export interface FocusProbe {
 	dropFollowUps(id: string): Promise<void>;
 	/** Begin a request trace on the session and record one frame (the fixture's stream does not trace). */
 	beginRequest(id: string): Promise<void>;
-	/** End the session's live request trace. */
+	/** End the live request trace as stream settlement does, before the reply finishes. */
+	endTrace(id: string): Promise<void>;
+	/** Release the session's live request trace, as a loop exiting before message_end does. */
 	endRequest(id: string): Promise<void>;
 	/** Whether the session's live request is marked as restarting. */
 	restarting(id: string): Promise<boolean>;
@@ -193,6 +195,9 @@ const probe: FocusProbe = {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("bundled model missing");
 		local(id).requests.begin(model).instrument({}).onSseEvent?.({ event: "message_start", data: "{}", raw: [] });
+	},
+	endTrace: async id => {
+		local(id).requests.live!.end();
 	},
 	endRequest: async id => {
 		local(id).requests.release();

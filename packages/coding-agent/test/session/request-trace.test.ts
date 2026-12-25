@@ -48,7 +48,7 @@ describe("RequestMonitor.finish", () => {
 	it("records the provider's retries and a minute-long silence on the reply, forwarding every hook", () => {
 		const onSseEvent = vi.fn();
 		const onProviderRetry = vi.fn();
-		const { monitor, hooks, at } = begin({ onSseEvent, onProviderRetry });
+		const { monitor, trace, hooks, at } = begin({ onSseEvent, onProviderRetry });
 		const retry: ProviderRetry = { at: T + 2_000, attempt: 1, maxAttempts: 11, status: 529, delayMs: 1_000 };
 		at(1_000);
 		hooks.onSseEvent?.(frame("message_start"));
@@ -59,6 +59,12 @@ describe("RequestMonitor.finish", () => {
 		at(70_000);
 		hooks.onSseEvent?.(frame("content_block_delta"));
 		at(71_000);
+		trace.end();
+		expect(monitor.live).toBeUndefined();
+		expect(trace.restart()).toBe(false);
+
+		// Finishing the reply after a longer local wait must preserve the real gap.
+		at(161_000);
 		const message = reply();
 		monitor.finish(message);
 
