@@ -136,7 +136,7 @@ function urlLabel(target: string, maxPath?: number): string {
 
 /** The terminal head's `domain /path` (path cut to 50) and the URL it links to. */
 function termLabel(target: string): Pick<ReadUrlTerm, "description" | "link"> {
-	return target ? { description: urlLabel(target, 50), link: target } : { description: "" };
+	return target ? { description: urlLabel(plain(target), 50), link: target } : { description: "" };
 }
 
 function urlHead(target: string, meta: readonly string[] = []): ToolHead {

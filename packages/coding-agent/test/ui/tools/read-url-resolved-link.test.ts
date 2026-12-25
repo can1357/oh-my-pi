@@ -42,6 +42,11 @@ test("a resolved query keeps the minutes even without a path", () => {
 	expectLink(result("https://example.com?at=08:30"), "?at=08:30");
 });
 
+test("a pending query shows without its terminal control sequences", () => {
+	const path = "https://example.com?q=\x1b[31mred";
+	expect(readPresenter.call?.({ path }, state)?.term).toMatchObject({ link: path, description: "example.com ?q=red" });
+});
+
 test("a failed redirect links to the literal URL that failed", () => {
 	expectLink(result("https://example.org/start", "https://example.com/doc?at=08:30", true), "/doc?at=08:30");
 });
