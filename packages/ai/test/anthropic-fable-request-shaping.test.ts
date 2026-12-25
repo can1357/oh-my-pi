@@ -401,22 +401,33 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		it.each([
 			["the official endpoint with a model that predates the blocks", official],
 			["a custom endpoint", custom],
-		])("stays declared and deferred on %s", async (_, spec) => {
+		])("leaves unreferenced deferred tools declared when the caller changes none on %s", async (_, spec) => {
 			expect(await captureTools(spec)).toEqual([
+				["read", false],
+				["lookup", true],
+				["search", true],
+			]);
+		});
+
+		it.each([
+			["the official endpoint with a model that predates the blocks", official],
+			["a custom endpoint", custom],
+		])("stays declared and deferred on %s", async (_, spec) => {
+			expect(await captureTools(spec, { removed: ["search"] })).toEqual([
 				["read", false],
 				["lookup", true],
 			]);
 		});
 
 		it("is matched by the name sent on the wire", async () => {
-			expect(await captureTools(official, { isOAuth: true, reference: "_lookup" })).toEqual([
+			expect(await captureTools(official, { isOAuth: true, reference: "_lookup", removed: ["search"] })).toEqual([
 				["_read", false],
 				["_lookup", true],
 			]);
 		});
 
 		it("is found in a result that is a bare list of references", async () => {
-			expect(await captureTools(custom, { bareList: true })).toEqual([
+			expect(await captureTools(custom, { bareList: true, removed: ["search"] })).toEqual([
 				["read", false],
 				["lookup", true],
 			]);

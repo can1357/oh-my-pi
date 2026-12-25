@@ -3886,8 +3886,9 @@ function searchedToolNames(messages: readonly AnthropicMessageParam[]): Set<stri
 }
 
 /**
- * The plain list for a request that sends no tool-change blocks: the tools left active by the deferrals and
- * changes a caller wrote itself (an Anthropic Messages client of the auth gateway), in declaration order.
+ * The plain list for a request that sends no tool-change blocks. Without changes a caller wrote itself (an
+ * Anthropic Messages client of the auth gateway) it is `tools` as declared, deferred ones included: a tool search
+ * can still find those. With changes it is the tools they and the deferrals leave active, in declaration order.
  * An inactive tool that a tool-search result in `wireMessages` references stays as declared, even after a
  * removal: the API rejects a reference without a definition.
  * `ignoreDeferral` starts from every tool: the beta kill switch sends deferred tools as ordinary ones.
@@ -3910,11 +3911,11 @@ function foldCallerToolChanges(
 			else active.delete(change.name);
 		}
 	}
-	if (!active && !tools.some(tool => tool.deferLoading)) return tools;
+	if (!active) return tools;
 	const folded: Tool[] = [];
 	let searched: Set<string> | undefined;
 	for (const tool of tools) {
-		const isActive = active ? active.has(tool.name) : ignoreDeferral || !tool.deferLoading;
+		const isActive = active.has(tool.name);
 		if (!isActive) {
 			searched ??= searchedToolNames(wireMessages);
 			if (!searched.has(wireName(tool.name))) continue;
