@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph.
+- Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.13] - 2026-12-24
 
