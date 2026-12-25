@@ -49,9 +49,11 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMark, TspSpan } from "@oh-my-pi/pi-wire";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
 import type { BranchVariantPath, RewindOpen } from "../../../modes/view-model/overlays/rewind-selector";
+import { isCold, readColdTransiently } from "../../../session/cold-store";
 import {
 	isUserTurnEntry,
 	recentTranscriptEntries,
+	selectorMessages,
 	type SessionMessageEntryLike,
 	type TranscriptEntryLike,
 	userTurnLabel,
@@ -107,13 +109,12 @@ export interface RewindTarget {
 	/** The entry that opened the turn: sibling branches diverge there. */
 	readonly turnId: string;
 	readonly isUserTurn: boolean;
-	/** The turn's text, as the filter searches it. */
-	readonly text: string;
 	/** What the turn draws: its prompt, or its reply and the reply's tool results. */
-	readonly messages: readonly AgentMessage[];
+	readonly messages: readonly Extract<AgentMessage, { role: "user" | "assistant" | "toolResult" }>[];
 }
 
-function textOf(content: unknown): string {
+function textOf(message: RewindTarget["messages"][number]): string {
+	const content = readColdTransiently(() => message.content);
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
@@ -150,7 +151,6 @@ function rewindTargets(entries: readonly TranscriptEntryLike[]): RewindTarget[] 
 				entryId: entry.id,
 				turnId: entry.id,
 				isUserTurn: message.role === "user",
-				text: textOf(message.content),
 				messages: [message],
 			});
 		} else if (entry.type === "message" && entry.message.role === "toolResult" && targets.length > 0) {
@@ -160,7 +160,6 @@ function rewindTargets(entries: readonly TranscriptEntryLike[]): RewindTarget[] 
 			targets.push({
 				...last,
 				entryId: entry.id,
-				text: `${last.text}\n${textOf(message.content)}`,
 				messages: [...last.messages, message],
 			});
 		}
@@ -211,7 +210,10 @@ interface TurnLane {
 	readonly page?: Accessor<PageItems>;
 	/** Whether turn `index` shows anything (reactive); one that does not is stepped over. */
 	shows(index: number): boolean;
-	/** Lowercased text of turn `index`, as the filter searches it. */
+	/**
+	 * Lowercased text of turn `index`, as the filter searches it. Read once and kept while the selector is
+	 * open, so a keystroke searches memory; the stowed messages themselves stay stowed.
+	 */
 	text(index: number): string;
 	/** Whether turn `index` spans entry `entryId`. */
 	holds(index: number, entryId: string): boolean;
@@ -219,7 +221,7 @@ interface TurnLane {
 
 /** The terminal look's lane: a turn whose blocks draw nothing (the empty reply an interrupt leaves) is stepped over. */
 function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane {
-	const texts = targets.map(target => target.text.toLowerCase());
+	const texts: string[] = [];
 	return {
 		turns: targets,
 		targets,
@@ -227,7 +229,7 @@ function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane 
 			const target = targets[index];
 			return target !== undefined && views.blocks(target.entryId, target.messages).some(showsAnything);
 		},
-		text: index => texts[index] ?? "",
+		text: index => (texts[index] ??= targets[index]!.messages.map(textOf).join("\n").toLowerCase()),
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
 	};
 }
@@ -274,7 +276,7 @@ function pageItems(replica: TranscriptReplica): PageItems {
 		const head = turn.entries[0];
 		const message = head?.type === "message" ? head.message : undefined;
 		if (head && message?.role === "assistant") {
-			const content = message.content;
+			const content = readColdTransiently(() => message.content);
 			const lastPart = content.findLastIndex(meaningfulPart);
 			const item = (node: UiNode, top: UiNode, part: number): void => {
 				owners.set(node, items.length);
@@ -338,7 +340,7 @@ function pageItems(replica: TranscriptReplica): PageItems {
 
 function pageLane(replica: TranscriptReplica): TurnLane {
 	const page = computed(() => pageItems(replica));
-	const texts: (string | undefined)[] = [];
+	const texts: string[] = [];
 	return {
 		get turns() {
 			return page().items;
@@ -351,8 +353,15 @@ function pageLane(replica: TranscriptReplica): TurnLane {
 		},
 		text: index => {
 			const item = page().items[index];
-			const turn = item && replica.turns[item.turn];
-			return turn ? (texts[item.turn] ??= turnSearchText(turn.entries)) : "";
+			if (!item) return "";
+			if (texts[item.turn] !== undefined) return texts[item.turn];
+			let { entries } = replica.turns[item.turn]!;
+			// Only the opening message contributes both whole-turn text and inner blocks: share its transient read.
+			const first = entries[0];
+			if (first?.type === "message" && isCold(first.message, "content")) {
+				entries = [{ ...first, message: selectorMessages()(first.message) }, ...entries.slice(1)];
+			}
+			return (texts[item.turn] = turnSearchText(entries));
 		},
 		holds: (index, entryId) => {
 			const item = page().items[index];
@@ -502,20 +511,25 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 				.map(path => {
 					// A sibling branch below a fork leaves the turns above it out.
 					const lane = laneOf(path.entries, path.entries[0]!.parentId !== null);
-					const firstUser = path.entries.find(isUserTurnEntry);
-					const label = replay
-						? (firstUser && userTurnLabel(firstUser)) || path.rootId
-						: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
+					const label = readColdTransiently(() => {
+						if (replay) {
+							const firstUser = path.entries.find(isUserTurnEntry);
+							return (firstUser && userTurnLabel(firstUser)) || path.rootId;
+						}
+						const first = lane.targets?.[0]?.messages[0];
+						return first ? textOf(first).split("\n", 1)[0]! : "";
+					});
 					return { rootId: path.rootId, label: counted(label, path.rootId), lane };
 				});
 			forks.set(turn.turnId, found);
 		}
 		return found;
 	});
+	const query = computed(() => filter()?.text ?? "");
 	/** The turns of the current path the filter shows; every one that shows anything without a query. */
 	const matches = computed((): readonly number[] => {
 		const lane = main();
-		const patterns = filterPatterns(filter()?.text ?? "");
+		const patterns = filterPatterns(query());
 		const shown: number[] = [];
 		for (let index = 0; index < lane.turns.length; index++) {
 			if (lane.shows(index) && patterns.every(pattern => pattern.test(lane.text(index)))) shown.push(index);
