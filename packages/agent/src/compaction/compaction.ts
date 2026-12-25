@@ -108,6 +108,7 @@ import {
 	escapeSummaryBoundaryTags,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
+	prepareSummaryTranscript,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
 } from "./utils";
@@ -1008,9 +1009,11 @@ async function foldSummary(
 	const prefix = request.kind === "compaction_turn_prefix";
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
-	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
-	const dialect = preferredDialect(model.id);
-	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const transcript = prepareSummaryTranscript(
+		(options?.convertToLlm ?? defaultConvertToLlm)(currentMessages),
+		preferredDialect(model.id),
+		resolveCatalogPolicy(model).classifierCotExtraction === true,
+	);
 	const tokenizer = new Tokenizer(model);
 	let carriedSummary = previousSummary;
 	let start = 0;
@@ -1020,18 +1023,15 @@ async function foldSummary(
 	function nextWindow(budgetTokens: number) {
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputBudget === catalogBudget) {
-			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
+			const text = transcript.serialize();
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
-			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+			if (budget.fits || transcript.length <= 1) return { text, budget, end: transcript.length };
 		}
 		messageTokens ??= [];
 		let tokens = 0;
 		let end = start;
-		while (end < llmMessages.length) {
-			const count = (messageTokens[end] ??= tokenizer.countTokens(
-				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
-				"strict",
-			));
+		while (end < transcript.length) {
+			const count = (messageTokens[end] ??= tokenizer.countTokens(transcript.serialize(end, end + 1), "strict"));
 			if (end > start && tokens + count > budgetTokens) break;
 			tokens += count;
 			end++;
@@ -1039,7 +1039,7 @@ async function foldSummary(
 		// Separators can make the packed conversation larger than the sum of
 		// its parts. Split at a message boundary rather than discard its tail.
 		for (;;) {
-			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
+			const text = transcript.serialize(start, end);
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
 			if (budget.fits || end <= start + 1) return { text, budget, end };
 			end--;
@@ -1091,7 +1091,7 @@ async function foldSummary(
 		}
 		if (!carriedSummary.trim()) throw new Error(`${summaryLabel(request.kind)} failed: empty summary`);
 		start = end;
-	} while (start < llmMessages.length);
+	} while (start < transcript.length);
 	return carriedSummary ?? "";
 }
 
@@ -1172,13 +1172,11 @@ async function summarizeConversationWindow(
 ): Promise<string> {
 	const { kind, maxTokens, customInstructions } = request;
 	const prefix = kind === "compaction_turn_prefix";
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (prefix) {
-		basePrompt = TURN_PREFIX_SUMMARIZATION_PROMPT;
-	} else if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
+	// A later prefix window no longer contains the original request. Use
+	// the existing update instructions so it builds on the carried summary.
+	let basePrompt = prefix ? TURN_PREFIX_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (escapedPreviousSummary) basePrompt = UPDATE_SUMMARIZATION_PROMPT;
+	if (!prefix && options?.promptOverride) basePrompt = options.promptOverride;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}

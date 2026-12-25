@@ -152,9 +152,23 @@ export function escapeSummaryBoundaryTags(text: string): string {
  * `dropThinking` is the summarizer's resolved `classifier-cot-extraction` policy.
  */
 export function serializeConversationForSummary(messages: Message[], dialect?: Dialect, dropThinking = false): string {
-	const conversation = serializeConversation(messages, dialect, dropThinking);
-	const escaped = dialect === "harmony" ? escapeHarmonyControlTokens(conversation) : conversation;
-	return escapeSummaryBoundaryTags(escaped);
+	return prepareSummaryTranscript(messages, dialect, dropThinking).serialize();
+}
+
+/**
+ * Resolve tool pairs across the entire region before counting or slicing
+ * messages. A call and its result can land in different summary windows.
+ */
+export function prepareSummaryTranscript(messages: Message[], dialect?: Dialect, dropThinking = false) {
+	const visible = prepareTranscriptMessages(messages, !!dialect && dropThinking);
+	return {
+		length: visible.length,
+		serialize(start = 0, end = visible.length): string {
+			const window = start === 0 && end === visible.length ? visible : visible.slice(start, end);
+			const text = renderTranscript(window, dialect);
+			return escapeSummaryBoundaryTags(dialect === "harmony" ? escapeHarmonyControlTokens(text) : text);
+		},
+	};
 }
 
 /**
@@ -166,6 +180,10 @@ export function serializeConversationForSummary(messages: Message[], dialect?: D
  * "reasoning_extraction"). Reasoning is ephemeral and low-signal for a summary.
  */
 export function serializeConversation(messages: Message[], dialect?: Dialect, dropThinking = false): string {
+	return renderTranscript(prepareTranscriptMessages(messages, !!dialect && dropThinking), dialect);
+}
+
+function prepareTranscriptMessages(messages: Message[], dropThinking: boolean): Message[] {
 	// Tool results flagged contextually useless (and their paired calls) are
 	// dropped from the serialized text: the source region is discarded after
 	// summarization anyway, so excluding them costs nothing and keeps garbage
@@ -176,29 +194,30 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 			uselessCallIds.add(msg.toolCallId);
 		}
 	}
-	if (dialect) {
-		const processed: Message[] = [];
-		for (const msg of messages) {
-			if (msg.role === "assistant") {
-				const content = msg.content.filter(
-					block =>
-						(block.type !== "toolCall" || !uselessCallIds.has(block.id)) &&
-						(!dropThinking || block.type !== "thinking"),
-				);
-				if (content.length > 0) processed.push(content.length === msg.content.length ? msg : { ...msg, content });
-				continue;
-			}
-			if (msg.role === "toolResult") {
-				if (uselessCallIds.has(msg.toolCallId)) continue;
-				const text = toolResultSummaryText(msg.content);
-				if (!text) continue;
-				processed.push({ ...msg, content: [{ type: "text", text }] });
-				continue;
-			}
-			processed.push(msg);
+	const processed: Message[] = [];
+	for (const msg of messages) {
+		if (msg.role === "assistant") {
+			const content = msg.content.filter(
+				block =>
+					(block.type !== "toolCall" || !uselessCallIds.has(block.id)) &&
+					(!dropThinking || block.type !== "thinking"),
+			);
+			if (content.length > 0) processed.push(content.length === msg.content.length ? msg : { ...msg, content });
+			continue;
 		}
-		return getDialectDefinition(dialect).renderTranscript(processed);
+		if (msg.role === "toolResult") {
+			if (uselessCallIds.has(msg.toolCallId)) continue;
+			const text = toolResultSummaryText(msg.content);
+			if (text) processed.push({ ...msg, content: [{ type: "text", text }] });
+			continue;
+		}
+		processed.push(msg);
 	}
+	return processed;
+}
+
+function renderTranscript(messages: Message[], dialect?: Dialect): string {
+	if (dialect) return getDialectDefinition(dialect).renderTranscript(messages);
 
 	const parts: string[] = [];
 	for (const msg of messages) {
@@ -216,7 +235,6 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 				} else if (block.type === "thinking") {
 					thinkingParts.push(block.thinking);
 				} else if (block.type === "toolCall") {
-					if (uselessCallIds.has(block.id)) continue;
 					toolCalls.push(block);
 				}
 			}
@@ -231,9 +249,7 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 				parts.push(`[Tool Call]: ${renderToolCalls(toolCalls)}`);
 			}
 		} else if (msg.role === "toolResult") {
-			if (uselessCallIds.has(msg.toolCallId)) continue;
-			const text = toolResultSummaryText(msg.content);
-			if (text) parts.push(`[Tool Result]: ${text}`);
+			parts.push(`[Tool Result]: ${joinTextContent(msg.content, "")}`);
 		}
 	}
 
