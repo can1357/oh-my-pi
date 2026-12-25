@@ -6,6 +6,8 @@
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- Fixed macOS `el.press()` in Electron 35 to 44 apps reporting success while the page received nothing: it now sends the element's click ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `el.click()` on a control scrolled out of view in a Chromium page reporting success after clicking nothing, or whatever was drawn at the view's edge: it is scrolled into view first ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 

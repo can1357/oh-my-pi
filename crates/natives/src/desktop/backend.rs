@@ -667,6 +667,10 @@ pub trait AxBackend {
 			 on Linux for a combo box's options",
 		))
 	}
+	/// Whether the app would answer a press of `h` with success and drop it.
+	fn drops_press(&mut self, _h: &AxHandle) -> bool {
+		false
+	}
 	fn set_value(&mut self, h: &AxHandle, value: &str) -> CoreResult<()>;
 	fn focus(&mut self, h: &AxHandle) -> CoreResult<()>;
 	/// Selects the text `request` names in the element's value, leaving the
