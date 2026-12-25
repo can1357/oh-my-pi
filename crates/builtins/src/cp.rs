@@ -1697,6 +1697,16 @@ fn copy_attributes(
 		attributes.mode
 	};
 
+	// A new directory whose mode need not match the source's keeps the setgid
+	// bit it inherited from its parent.
+	let inherited_setgid = if dest_is_freshly_created_dir
+		&& !matches!(attributes.mode, Preserve::Yes { .. })
+	{
+		filesystem.metadata(&dest_fs).map_or(0, |metadata| metadata.mode() & 0o2000)
+	} else {
+		0
+	};
+
 	// Ownership must be changed first to avoid interfering with mode change.
 	handle_preserve(host, attributes.ownership, || {
 		// A provider without owners has nothing to carry over.
@@ -1715,7 +1725,8 @@ fn copy_attributes(
 		// chmod cannot change a symbolic link, and every link has the same
 		// permissions anyway.
 		if !dest_is_symlink && !mode_in_place {
-			set_mode(&filesystem, &dest_fs, dest, source_metadata.permissions())?;
+			let mode = source_metadata.permissions().mode() | inherited_setgid;
+			set_mode(&filesystem, &dest_fs, dest, Permissions::from_mode(mode))?;
 		}
 		Ok(())
 	})?;
@@ -1725,7 +1736,8 @@ fn copy_attributes(
 	if dest_is_freshly_created_dir && mode_explicitly_disabled {
 		let umask = host.umask();
 		handle_preserve(host, Preserve::Yes { required: false }, || {
-			set_mode(&filesystem, &dest_fs, dest, Permissions::from_mode(0o777 & !umask))
+			let mode = (0o777 & !umask) | inherited_setgid;
+			set_mode(&filesystem, &dest_fs, dest, Permissions::from_mode(mode))
 		})?;
 	}
 
@@ -3813,6 +3825,38 @@ mod tests {
 		let modified = |name: &str| fs::metadata(fixture.path().join(name)).unwrap().modified().unwrap();
 		assert_eq!(modified("kept"), past);
 		assert_ne!(modified("fresh"), past);
+	}
+
+	/// Directories copied under a setgid parent inherit its setgid bit, and so
+	/// pass its group on, unless `-p` asks for the source's exact mode.
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn recursive_copy_keeps_the_inherited_setgid_bit() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let fixture = tempdir().unwrap();
+		let path = |name: &str| fixture.path().join(name);
+		let set_mode =
+			|name: &str, mode| fs::set_permissions(path(name), fs::Permissions::from_mode(mode)).unwrap();
+		fs::create_dir_all(path("src/sub")).unwrap();
+		set_mode("src", 0o750);
+		set_mode("src/sub", 0o700);
+		fs::create_dir(path("shared")).unwrap();
+		set_mode("shared", 0o2770);
+
+		let default = 0o2777 & !crate::host::process_umask();
+		for (flags, dest, modes) in [
+			(&["-r"][..], "shared/plain", [0o2750, 0o2700]),
+			(&["-r", "--no-preserve=mode"], "shared/default", [default, default]),
+			(&["-rp"], "shared/exact", [0o750, 0o700]),
+		] {
+			let argv = [flags, &["src", dest]].concat();
+			let (code, capture) = run_util::<Cp>(&argv, "", fixture.path());
+			assert_eq!(code, 0, "{}", capture.err());
+			let copied = [dest.to_owned(), format!("{dest}/sub")]
+				.map(|dir| fs::metadata(path(&dir)).unwrap().permissions().mode() & 0o7777);
+			assert_eq!(copied, modes, "{flags:?}");
+		}
 	}
 
 	/// Under a default ACL the parent's ACL, not the umask, shapes a new

@@ -625,8 +625,8 @@ async fn native_read_async(scope: &Scope, path: &Path) -> io::Result<Vec<u8>> {
 
 /// Creates a host directory under the facade's creation mask: each directory
 /// it creates gets exactly its requested mode (`0o777` by default) less the
-/// mask, set again after creation as in [`native_open`]. Existing ones keep
-/// their modes.
+/// mask, set again after creation as in [`native_open`], plus the setgid bit
+/// it inherits from a setgid parent. Existing ones keep their modes.
 fn native_create_dir(
 	scope: &Scope,
 	path: &Path,
@@ -644,11 +644,18 @@ fn native_create_dir(
 	}
 }
 
-/// Creates one directory with exactly `mode`.
+/// Creates one directory with exactly `mode`, plus the setgid bit the kernel
+/// passes on from a setgid parent.
 fn create_dir_exact(path: &Path, mode: u32) -> io::Result<()> {
 	native::create_dir(path, Some(mode), false)?;
 	// Best effort, as for files.
-	let _ = native::set_permissions(path, Permissions::from_mode(mode));
+	if let Ok(metadata) = native::symlink_metadata(path) {
+		let current = metadata.mode() & 0o7777;
+		let wanted = mode | (current & 0o2000);
+		if wanted != current {
+			let _ = native::set_permissions(path, Permissions::from_mode(wanted));
+		}
+	}
 	Ok(())
 }
 

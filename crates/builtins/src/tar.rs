@@ -2081,10 +2081,16 @@ impl Extractor {
 	}
 
 	/// Applies directory modes and mtimes, deepest first, once their contents
-	/// are in place.
+	/// are in place. Without `-p` a directory keeps the setgid bit it has, as
+	/// inherited from a setgid parent.
 	fn finish(&mut self, host: &mut Host, config: &Config) {
 		for dir in std::mem::take(&mut self.directories).into_iter().rev() {
-			self.set_mode(host, &dir.name, &dir.path, dir.mode);
+			let setgid = if config.preserve {
+				0
+			} else {
+				self.fs.metadata(&dir.path).map_or(0, |metadata| metadata.mode() & 0o2000)
+			};
+			self.set_mode(host, &dir.name, &dir.path, dir.mode | setgid);
 			self.set_mtime(host, config, &dir.name, &dir.path, dir.mtime, true);
 		}
 	}
@@ -2443,6 +2449,32 @@ mod tests {
 		assert_eq!(mode(), 0o777 & !crate::host::process_umask());
 		run(&["-xpf", "a.tar", "--no-same-owner"], "", tree.path());
 		assert_eq!(mode(), 0o777);
+	}
+
+	/// Without `-p`, directories keep the setgid bit: one inherited from the
+	/// extraction root, and the root's own when the archive names it (`./`).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn directories_keep_the_setgid_bit_unless_modes_are_preserved() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let tree = tempfile::tempdir().unwrap();
+		let mut builder = ::tar::Builder::new(Vec::new());
+		for name in [&b"./"[..], b"./x/", b"./x/y/"] {
+			raw_entry(&mut builder, name, EntryType::Directory, 0o700, b"", b"");
+		}
+		fs::write(tree.path().join("a.tar"), builder.into_inner().unwrap()).unwrap();
+
+		for (flags, out, wanted) in [("-xf", "plain", 0o2700), ("-xpf", "exact", 0o700)] {
+			let root = tree.path().join(out);
+			fs::create_dir(&root).unwrap();
+			fs::set_permissions(&root, fs::Permissions::from_mode(0o2770)).unwrap();
+			let (code, capture) = run(&[flags, "a.tar", "-C", out], "", tree.path());
+			assert_eq!((code, capture.err()), (0, String::new()));
+			for dir in [root.clone(), root.join("x"), root.join("x/y")] {
+				assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o7777, wanted, "{}", dir.display());
+			}
+		}
 	}
 
 	#[cfg(unix)]

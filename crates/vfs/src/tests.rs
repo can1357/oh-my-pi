@@ -502,6 +502,34 @@ fn creation_mask_clears_bits_from_host_creations() {
 	assert_eq!(mode(&dir.0.join("fifo")), 0o666);
 }
 
+/// A creation mask leaves the setgid bit new directories inherit in place, so
+/// a whole new tree keeps the shared parent's group.
+#[cfg(target_os = "linux")]
+#[test]
+fn creation_mask_keeps_the_inherited_setgid_bit() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let dir = TempDir::new("setgid");
+	std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o2770)).unwrap();
+	let mode = |name: &str| {
+		std::fs::metadata(dir.0.join(name))
+			.unwrap()
+			.permissions()
+			.mode()
+			& 0o7777
+	};
+
+	// One mask tighter and one looser than any usual process umask.
+	for (mask, name, wanted) in [(0o077, "tight", 0o2700), (0, "loose", 0o2777)] {
+		let fs = Fs::native().with_creation_mask(Some(mask)).blocking();
+		fs.create_dir(dir.0.join(name)).unwrap();
+		fs.create_dir_all(dir.0.join(name).join("deep/er")).unwrap();
+		assert_eq!(mode(name), wanted);
+		assert_eq!(mode(&format!("{name}/deep")), wanted);
+		assert_eq!(mode(&format!("{name}/deep/er")), wanted);
+	}
+}
+
 #[test]
 fn descriptor_overlay_shares_the_pinned_file() {
 	let dir = TempDir::new("mount");

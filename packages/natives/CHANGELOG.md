@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed the built-in `cp -r` and `tar x` dropping the setgid bit new folders inherit, which left files copied or extracted into a group-shared folder in the user's primary group ([#24361](https://github.com/can1357/oh-my-pi/issues/24361)).
 
 ## [19.8.13] - 2026-12-24
 
