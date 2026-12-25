@@ -2916,8 +2916,8 @@ export class TernTab implements InProcessRunTab {
 
 	/**
 	 * Run `read`, again while it finds no page `<body>` and the document has not ended without one. Only that wait has
-	 * the quick-read deadline, so a page that is there is read however little of the cell is left. A frame is read once:
-	 * WebKit never answers script sent to a frame whose document has no `<body>` yet.
+	 * the quick-read deadline; the first look keeps the read's own. A frame is read once: WebKit never answers script
+	 * sent to a frame whose document has no `<body>` yet.
 	 */
 	async #readBody<T>(
 		label: string,
