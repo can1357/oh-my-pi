@@ -43,8 +43,10 @@
  *    all the reasoning and the notice asks for a tool call instead. Gemini
  *    only, on the first attempt of a request; `loopGuard.toolCallReminder:
  *    false` turns it off.
- *
- * A reply can also repeat one tool call. {@link RepeatedToolCallDetector} cuts it. The check runs at every level except `off`.
+ * 5. **Repeated tool calls** — one identical call emitted over and over in one
+ *    reply ({@link RepeatedToolCallDetector}, limit 16 in a row). The flood
+ *    repeats none of the model's own words, so the cut keeps all of them. The
+ *    check runs at every level except `off`.
  *
  * The semantic heuristics (2, 3) judge prose only: code-shaped lines are dropped
  * before analysis because legitimate code repeats one keyword skeleton with
@@ -504,16 +506,47 @@ export class GeminiHeaderRunDetector {
 const TOOL_CALL_REPEAT_LIMIT = 16;
 
 /**
- * Counts identical tool calls that follow each other inside one reply. A call is judged when the
- * next one starts. Chat-completions streams finish each call only at the end of the reply.
+ * Counts identical tool calls that follow each other inside one reply. Each call is judged once,
+ * at its `toolcall_end` when the provider sends one (Anthropic-style, including calls that stream
+ * no arguments) or, on chat-completions streams that hold every call open until the reply ends, at
+ * the next call's start. `seenCursorExec` reports whether the attempt already ended a call Cursor
+ * executed server-side. Such a call has a result buffered out of band, and a cut after it would
+ * strand the pair.
  */
 class RepeatedToolCallDetector {
+	/** The current call's block, waiting to be judged at its end or the next start. */
+	#pending: AssistantMessage["content"][number] | undefined;
 	#index: number | undefined;
 	#args = "";
 	#last = "";
 	#run = 0;
 	/** Turns off when arguments arrive for an earlier call. Interleaved calls are incomplete when judged. */
 	#armed = true;
+	/** True once this attempt already ended a call Cursor executed server-side. */
+	#cursorExec = false;
+
+	get seenCursorExec(): boolean {
+		return this.#cursorExec;
+	}
+
+	/** The judged call's comparison key, built from its name and full arguments. A call that is
+	 *  still streaming arguments, or one Cursor already ran (cutting it strands its buffered
+	 *  result), does not count. */
+	#key(block: AssistantMessage["content"][number] | undefined, ended: boolean): string {
+		if (block?.type !== "toolCall" || isCursorExecResolved(block)) return "";
+		if (this.#args) return `${block.name}\0${this.#args}`;
+		// Anthropic-style calls stream no arguments; an ended call carries the parsed arguments
+		// on the block. Object arguments compare equal to the same arguments streamed as a
+		// delta only for keys plain JSON orders the same.
+		return ended ? `${block.name}\0${JSON.stringify(block.arguments)}` : "";
+	}
+
+	/** Counts one judged call. An empty key (exempt or still-open call) breaks the run. */
+	#judge(block: AssistantMessage["content"][number] | undefined, ended: boolean): void {
+		const key = this.#key(block, ended);
+		this.#run = key !== "" && key === this.#last ? this.#run + 1 : 1;
+		this.#last = key;
+	}
 
 	push(event: AssistantMessageEvent): string | null {
 		if (!this.#armed) return null;
@@ -522,16 +555,21 @@ class RepeatedToolCallDetector {
 			else this.#armed = false;
 			return null;
 		}
-		if (event.type !== "toolcall_start") return null;
-		const block = this.#index === undefined ? undefined : event.partial.content[this.#index];
-		// Calls still streaming arguments are not counted. Calls Cursor already ran are not cut, because cutting one strands its result.
-		const key =
-			block?.type === "toolCall" && this.#args && !isCursorExecResolved(block) ? `${block.name}\0${this.#args}` : "";
-		this.#run = key !== "" && key === this.#last ? this.#run + 1 : 1;
-		this.#last = key;
-		this.#index = event.contentIndex;
-		this.#args = "";
-		return this.#run >= TOOL_CALL_REPEAT_LIMIT ? `${this.#run} identical tool calls in a row` : null;
+		if (event.type === "toolcall_start") {
+			if (this.#pending !== undefined) this.#judge(this.#pending, false);
+			this.#pending = event.partial.content[event.contentIndex];
+			this.#index = event.contentIndex;
+			this.#args = "";
+			return this.#run >= TOOL_CALL_REPEAT_LIMIT ? `${this.#run} identical tool calls in a row` : null;
+		}
+		if (event.type === "toolcall_end") {
+			// Calls Cursor already ran are not counted, because cutting one strands its result.
+			if (isCursorExecResolved(event.toolCall)) this.#cursorExec = true;
+			this.#pending = undefined;
+			this.#judge(event.toolCall, true);
+			return this.#run >= TOOL_CALL_REPEAT_LIMIT ? `${this.#run} identical tool calls in a row` : null;
+		}
+		return null;
 	}
 }
 
@@ -733,7 +771,7 @@ async function pumpAttempt(
 				detail = textDetector.push(event.delta);
 				inThinking = false;
 			}
-		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
+		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
 			textArmed = false;
 			detail = toolCallDetector.push(event);
 			inThinking = false;
@@ -746,12 +784,27 @@ async function pumpAttempt(
 				inThinking = false;
 			}
 		}
-		if (detail) {
-			const progress = (
-				inThinking ? thinking.slice(0, thinkingDetector.loopStart) : text.slice(0, textDetector.loopStart)
-			).trimEnd();
+		if (detail && !(detail.endsWith("identical tool calls in a row") && toolCallDetector.seenCursorExec)) {
+			// A tool-call flood repeats none of what the model wrote; unlike a prose loop, all of it
+			// stays useful. Keep the full answer text, or the full reasoning when there is no text,
+			// unless a thinking/text detector set the cut point too.
+			const toolCallCut = detail.endsWith("identical tool calls in a row");
+			const progress = toolCallCut
+				? (text.trimEnd() || thinking.trimEnd()).trimEnd()
+				: (inThinking
+						? thinking.slice(0, thinkingDetector.loopStart)
+						: text.slice(0, textDetector.loopStart)
+					).trimEnd();
 			const notice = prompt.render(continuationPrompt, { progress: progress !== "" });
-			return { detail, progress, inThinking, notice, snapshot, firstDeltaAt };
+			return {
+				detail,
+				progress,
+				// With no answer text, the kept progress is reasoning and must survive abandon().
+				inThinking: toolCallCut ? text.trimEnd() === "" : inThinking,
+				notice,
+				snapshot,
+				firstDeltaAt,
+			};
 		}
 		outer.push(prior ? behindCut(event, prior) : event);
 		if (outer.done) return undefined;
