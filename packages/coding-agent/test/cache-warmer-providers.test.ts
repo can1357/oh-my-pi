@@ -155,7 +155,10 @@ function startWarmer(model: Model, stream: CacheWarmerDeps["stream"], options: S
 	const warmed: AssistantMessage[] = [];
 	const warmer = new CacheWarmer({ stream, getPromptTokens: () => PROMPT_TOKENS, getMode: () => "streaming" });
 	warmers.add(warmer);
-	warmer.onWarmed = message => warmed.push(message);
+	warmer.onWarmed = message => {
+		warmed.push(message);
+		return true;
+	};
 	warmer.onRefreshEnd = refreshEnded.resolve;
 	warmer.start({ model, context: CONTEXT, options }, () => undefined);
 	return { warmer, refreshEnded: refreshEnded.promise, warmed };

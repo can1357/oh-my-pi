@@ -187,6 +187,27 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 
+		it("counts a refresh for a reopened session when a rename lands before its reply", async () => {
+			session.setCacheWarmingMode("idle");
+			user();
+			const sentAt = send();
+			append(usage({ cacheWrite: 50_000 }));
+			const response = Promise.withResolvers<void>();
+			responseGate = response.promise;
+			await tick();
+			await session.setSessionName("New title", "user");
+			response.resolve();
+			await tick(0);
+
+			// Rebuilt messages leave only the branch to go by, as reopening the session does.
+			session.agent.replaceMessages(session.messages.map(message => ({ ...message })));
+			expectStatus(sentAt + SHORT_TTL_MS, {
+				state: "warm",
+				inferred: true,
+				touchedAt: sentAt + REFRESH_DELAY_MS,
+			});
+		});
+
 		it("records no refresh outcome for a failed refresh or one the conversation moved on from", async () => {
 			session.setCacheWarmingMode("idle");
 			user();
