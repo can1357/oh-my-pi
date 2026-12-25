@@ -181,6 +181,7 @@ Nested groups are supported: write the project as `group/subgroup/project`.
 | `github.cache.enabled` | `true` | Caches issue, PR, and MR views and diffs on disk. |
 | `github.cache.softTtlSec` | `300` | Seconds a cached view is reused before it is checked again. |
 | `github.cache.hardTtlSec` | `604800` | Maximum age of cached data, in seconds. |
+| `github.prCheckoutHooks` | `false` | Runs the new PR worktree's `post-checkout` hook from `pr_checkout`, and again on later `pr_checkout` calls until it exits 0. Skipped for fork PRs and when the hooks directory is inside the worktree. `gl_mr_checkout` runs no hook. |
 | `worktree.base` | `~/.omp/wt` | Where PR and MR worktrees are created. `OMP_WORKTREE_DIR` overrides it. |
 | `worktree.clone` | `true` | Starts a PR worktree as a copy-on-write clone of your checkout, so ignored files such as `node_modules` and `.env` carry over. |
 
