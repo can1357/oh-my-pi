@@ -403,6 +403,13 @@ export function samePromptBlocks(left: readonly string[], right: readonly string
 	return left.length === right.length && left.every((block, index) => block === right[index]);
 }
 
+/** Whether two lists of unique tool names hold the same names, in any order. */
+function sameToolNames(left: readonly string[], right: readonly string[]): boolean {
+	if (left.length !== right.length) return false;
+	const names = new Set(right);
+	return left.every(name => names.has(name));
+}
+
 /** Tool names added/removed by one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message. */
 interface ToolRosterNoticeDetails {
 	added: string[];
@@ -2005,10 +2012,8 @@ export class SessionTools {
 		} else {
 			if (changed) this.#headDrift = true;
 			// A carried removal moves the head's roster but not its signature, so a tool that returns matches it again.
-			const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-			if (changed || (head && !samePromptBlocks(head.activeToolNames, validToolNames))) {
-				this.#commitHead(undefined, "tool-change", true);
-			}
+			if (changed) this.#commitHead(undefined, "tool-change", true);
+			else this.#carryRoster();
 		}
 		this.#stepNoticesDue = true;
 	}
@@ -2181,6 +2186,16 @@ export class SessionTools {
 	}
 
 	/**
+	 * Carries the live roster onto the current head when it declares other tools, on a model that takes tool
+	 * changes mid-conversation; a no-op on any other model.
+	 */
+	#carryRoster(): void {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head || sameToolNames(head.activeToolNames, this.getActiveToolNames())) return;
+		this.#commitHead(undefined, "tool-change", true);
+	}
+
+	/**
 	 * Schema hashes of each live tool; names `kept` declares keep the hashes they were declared with, also while
 	 * withdrawn: a carried removal leaves the tool declared, so it returns with that schema.
 	 */
@@ -2317,7 +2332,7 @@ export class SessionTools {
 
 	/**
 	 * Folds held drift when that has become allowed: called before each model call, after a model
-	 * change and after a forced event. A no-op while the head is current or the change must stay held.
+	 * change and after a forced event. While the change must stay held, only the roster is carried.
 	 */
 	reconcileHead(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -2336,7 +2351,11 @@ export class SessionTools {
 				this.#commitHead(undefined, "start");
 				return;
 			}
-			if (!this.#headDrift || !this.#headFoldAllowed(false)) return;
+			if (!this.#headDrift || !this.#headFoldAllowed(false)) {
+				// The roster may have moved while another model was current, or before a resume.
+				this.#carryRoster();
+				return;
+			}
 			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
 		});
 	}
@@ -2550,11 +2569,13 @@ export class SessionTools {
 	 * difference.
 	 */
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head) return undefined;
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
 		// request's model call: it declares the live roster itself, so there is nothing to tell.
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
+		// A roster the reconcile before this request's model call would carry is no news either.
+		this.#carryRoster();
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head) return undefined;
 		const declared = new Set(head.activeToolNames);
 		const liveTools = this.#host.agent.state.tools;
 		const live = liveTools.map(tool => tool.name);

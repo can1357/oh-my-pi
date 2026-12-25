@@ -75,6 +75,8 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	/** Tools active from construction on. Default `read`. */
+	startupTools?: string[];
 }
 
 const FIRST_MODEL = createModel();
@@ -121,7 +123,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		initialState: {
 			model,
 			systemPrompt: ["initial"],
-			tools: [read],
+			tools: (options.startupTools ?? ["read"]).map(name => toolRegistry.get(name)!),
 			// A resumed session restores the transcript before it is constructed (sdk.ts).
 			messages: options.sessionManager ? options.sessionManager.buildSessionContext().messages : [],
 		},
@@ -722,6 +724,38 @@ describe("tool roster changes against a warm prompt cache", () => {
 			// The removal left it declared, so it returns with the schema the prefix holds.
 			expect(harness.wireSchemas[1]?.bash).toEqual(harness.wireSchemas[0]?.bash);
 			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["bash"] } }]);
+		});
+
+		it("offers a tool that returned while another model was current after the switch back", async () => {
+			const harness = await removedAfterFirstTurn();
+			await harness.session.prompt("removed");
+			harness.session.agent.setModel(SECOND_MODEL);
+			await harness.session.prompt("on the second model");
+			await roster(harness);
+			await harness.session.prompt("returned on the second model");
+			const before = notices(harness).length;
+
+			harness.session.agent.setModel(CARRYING_MODEL);
+			await harness.session.prompt("back on the first");
+
+			expect(harness.wireTools.at(-1)).toEqual(BOTH);
+			expect(harness.wireSchemas.at(-1)?.bash).toEqual(harness.wireSchemas[0]?.bash);
+			expect(harness.systemPrompts.at(-1)).toEqual(harness.systemPrompts[0]);
+			expect(notices(harness)).toHaveLength(before);
+		});
+
+		it("offers a removed tool that is back when the session resumes, without a notice", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const live = await removedAfterFirstTurn(sessionManager);
+			await live.session.prompt("removed");
+
+			const resumed = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: BOTH });
+			resumed.session.getToolByName("bash")!.parameters = parameters(PATH_FIRST);
+			await resumed.session.prompt("returned");
+
+			expect(resumed.wireTools).toEqual([BOTH]);
+			expect(resumed.wireSchemas[0]?.bash).toEqual(live.wireSchemas[0]?.bash);
+			expect(notices(resumed)).toHaveLength(0);
 		});
 
 		it("takes back a changed-parameters notice when the tool returns as declared after a carried removal", async () => {
