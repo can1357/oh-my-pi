@@ -996,6 +996,20 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined("Long task", kept));
 	});
 
+	it("behind the prompt an extension command branches from", async () => {
+		await working();
+		await ask("");
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		const manager = h.session.sessionManager;
+		const prompt = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user")!;
+		const left = manager.getSessionId();
+		const context = h.session.extensionRunner!.createCommandContext();
+		expect(await context.branch(prompt.id)).toEqual({ cancelled: false });
+		await h.term.settle();
+		expect(manager.getSessionId()).not.toBe(left);
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+	});
+
 	it.each(["kept", "deleted"])("with its image %s when a rewind is picked again", async how => {
 		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
 		const image = { type: "image" as const, data: "aGk=", mimeType: "image/png" };

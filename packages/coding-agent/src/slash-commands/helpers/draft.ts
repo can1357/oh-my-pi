@@ -9,6 +9,26 @@ export function clearSubmittedText(runtime: TuiSlashCommandRuntime): void {
 	if (!runtime.inline && !runtime.draftDetached) runtime.ctx.composer.clearDraft({ recall: false });
 }
 
+/** A piece of a composer draft, with the images and recordings its text refers to. */
+export interface ComposerDraft {
+	readonly richText: RichText;
+	readonly images?: readonly ImageContent[];
+	readonly links?: readonly (string | undefined)[];
+	readonly audios?: readonly AudioContent[];
+	readonly audioLinks?: readonly (string | undefined)[];
+}
+
+/** What `composer` holds now. */
+export function composerDraft(composer: Composer) {
+	return {
+		richText: composer.richText(),
+		images: composer.pendingImages.slice(),
+		links: composer.pendingImageLinks.slice(),
+		audios: composer.pendingAudios.slice(),
+		audioLinks: composer.pendingAudioLinks.slice(),
+	} satisfies ComposerDraft;
+}
+
 /**
  * Return a submission that already left the editor without replacing a draft
  * typed while it awaited dispatch. Its image and audio slots append after the

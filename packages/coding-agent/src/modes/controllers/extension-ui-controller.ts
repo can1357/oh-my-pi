@@ -53,6 +53,7 @@ import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOp
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { composerDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
@@ -469,7 +470,15 @@ export class ExtensionUiController {
 				this.ctx.eventController.resetTranscriptAnchors();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
-				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
+				// The composer holds the asides the switch returned: the prompt goes in front.
+				const { composer } = this.ctx;
+				const held = composerDraft(composer);
+				composer.setDraft(result.selectedText, result.selectedImages);
+				if (held.richText.length > 0) {
+					const prompt = composerDraft(composer);
+					composer.setRichText(held.richText, held.images, held.links, held.audios, held.audioLinks);
+					restoreDetachedDraft(composer, prompt.richText, prompt.images, prompt.links);
+				}
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
