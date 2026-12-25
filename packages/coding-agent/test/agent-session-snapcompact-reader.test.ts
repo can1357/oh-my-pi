@@ -4,17 +4,21 @@
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, createAssistantMessageEventStream, type Message, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import * as harness from "./helpers/t-agent-session-7";
 
 const REASONING = "PRIVATE-REASONING";
@@ -535,21 +539,28 @@ describe("snapcompact archive read by another model", () => {
 		}
 	});
 
-	it("falls back to text-only models that fit the archive's text, not the frames the last reply was billed for", async () => {
+	it.each([
+		// The second fallback is judged once the first is active, though it never replied.
+		["tries text-only fallbacks that fit its text", "mostly archive frames", 70_000, ["glm-5", "glm-5.1"]],
+		[
+			"skips text-only fallbacks that its text does not make fit",
+			"mostly other history",
+			110_000,
+			["glm-5.3-flash", "glm-5.3-flash"],
+		],
+	] as const)("%s, after a reply billed for %s", async (_, _billedFor, input, retriedOn) => {
 		const glmFlash = getBundledModel("fireworks", "glm-5.3-flash");
 		const sessionManager = SessionManager.inMemory();
 		const filler = "the quick brown fox jumps over the lazy dog. ".repeat(50);
-		await seedArchive(sessionManager, undefined, glmFlash, filler);
-		// Mostly the archive's frames.
-		const input = 70_000;
+		const { archive } = await seedArchive(sessionManager, undefined, glmFlash, filler);
 		const billed = gptReply([{ type: "text", text: "Read the frames." }]);
 		sessionManager.appendMessage({
 			...billed,
 			provider: glmFlash.provider,
 			model: glmFlash.id,
 			usage: { ...billed.usage, input, totalTokens: input },
+			contextSnapshot: { promptTokens: input, nonMessageTokens: 0, archiveFrames: archive.frames.length },
 		});
-		// The second fallback is judged once the first is active, though it never replied.
 		const { session, mock } = startSession(sessionManager, glmFlash, {
 			"retry.enabled": true,
 			"retry.baseDelayMs": 1,
@@ -566,7 +577,59 @@ describe("snapcompact archive read by another model", () => {
 
 		await session.prompt("Continue.");
 		await session.waitForIdle();
-		expect([...failed, session.model?.id]).toEqual(["glm-5.3-flash", "glm-5", "glm-5.1"]);
+		expect([...failed, session.model?.id]).toEqual(["glm-5.3-flash", ...retriedOn]);
+	});
+
+	it("credits a text-only fallback only the archive frames the billed request carried", async () => {
+		const glmFlash = getBundledModel("openrouter", "z-ai/glm-5.3-flash"); // Takes 90 images.
+		await using kit = new LeanSessionKit("pi-snapcompact-sent-frames-", { keys: ["openrouter", "fireworks"] });
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		await seedArchive(
+			sessionManager,
+			undefined,
+			glmFlash,
+			"the quick brown fox jumps over the lazy dog. ".repeat(300),
+		);
+		const requested: string[] = [];
+		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockReturnValue(model => {
+			requested.push(model.id);
+			const { api, provider, id } = model;
+			const reply = { ...createAssistantMessage("ok"), api, provider, model: id };
+			const stream = createAssistantMessageEventStream();
+			if (requested.length === 1) {
+				const usage = { ...reply.usage, input: 280_000, totalTokens: 280_000 };
+				stream.push({ type: "done", reason: "stop", message: { ...reply, usage } });
+			} else {
+				const error = {
+					...reply,
+					content: [],
+					stopReason: "error" as const,
+					errorMessage: "overloaded_error: 503",
+				};
+				stream.push({ type: "error", reason: "error", error });
+			}
+			return stream;
+		});
+		const session = await kit.start({
+			sessionManager,
+			model: glmFlash,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 1,
+				"retry.fallbackChains": { "openrouter/z-ai/glm-5.3-flash": ["fireworks/glm-5"] },
+			}),
+		});
+
+		// These push the oldest images, archive frames, out of the request; the session keeps them all.
+		const images = Array.from({ length: 20 }, (_, seed) => ({
+			...IMAGE,
+			data: Buffer.from(encodeRawPng(new Uint8Array(3).fill(seed), 1, 1, 3, 0)).toString("base64"),
+		}));
+		await session.prompt("Compare these.", { images });
+		await session.prompt("Continue.");
+		await session.waitForIdle();
+		expect(requested).toEqual([glmFlash.id, glmFlash.id, glmFlash.id]);
 	});
 
 	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {

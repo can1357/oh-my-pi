@@ -5979,13 +5979,14 @@ export class SessionMaintenance {
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
 		const sentMessages = this.#messagesAsRead(messages, branch, model);
+		const usage = this.#host.getContextBreakdown({ contextWindow });
 		const residualTokens = compactionContextTokens(
 			Math.max(
 				0,
-				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+				(usage?.usedTokens ?? 0) -
 					providerExcludedTokens +
 					replayedReasoningShift +
-					this.#archiveTextShift(messages, sentMessages, branch, model, tokenizer),
+					this.#archiveTextShift(messages, sentMessages, branch, model, tokenizer, usage?.anchor),
 			),
 			Math.max(0, this.#estimateStoredContextTokens([], tokenizer, sentMessages) - storedExcludedTokens),
 		);
@@ -5995,7 +5996,8 @@ export class SessionMaintenance {
 	/**
 	 * Tokens to add to the session's usage for the snapcompact archives it priced in another form than `sentMessages`,
 	 * `messages` as `model`, a reader of text in place of frames, reads them: each at `model`'s count, less the form
-	 * the usage priced. Zero for a reader of frames.
+	 * the usage priced. Usage billed for `anchor` priced the frames its request carried, which image limits may have cut;
+	 * an archive whose sent frames were not recorded moves nothing. Zero for a reader of frames.
 	 */
 	#archiveTextShift(
 		messages: AgentMessage[],
@@ -6003,20 +6005,30 @@ export class SessionMaintenance {
 		branch: readonly SessionEntry[],
 		model: Model,
 		tokenizer: Tokenizer,
+		anchor: AssistantMessage | undefined,
 	): number {
 		if (!archiveReader(model).withoutFrames) return 0;
 		if (!messages.some(message => message.role === "compactionSummary" && mayHoldArchive(message))) return 0;
-		// Billed usage priced what the replying model read, which need not be the active one (a fallback that failed
-		// without replying). A local count priced the messages as they stand.
-		const reply = this.#host.getContextBreakdown()?.anchor;
-		const biller = reply && (this.#host.modelRegistry.find(reply.provider, reply.model) ?? this.#model);
+		// The replying model need not be the active one (a fallback that failed without replying). A local count priced
+		// the messages as they stand.
+		const biller = anchor && (this.#host.modelRegistry.find(anchor.provider, anchor.model) ?? this.#model);
 		const pricedMessages = biller ? this.#messagesAsRead(messages, branch, biller) : messages;
 		const pricedBy = biller && !this.#tokenizer.countsAlike(biller) ? new Tokenizer(biller) : this.#tokenizer;
 		let shift = 0;
 		for (const [index, sent] of sentMessages.entries()) {
-			const priced = pricedMessages[index]!;
+			let priced = pricedMessages[index]!;
 			// Readers with other text budgets get separate copies, equal when neither cut the text.
 			if (sent === priced || Bun.deepEquals(sent, priced)) continue;
+			if (anchor && priced.role === "compactionSummary" && priced.images?.length) {
+				const carried = anchor.contextSnapshot?.archiveFrames;
+				if (carried === undefined) continue;
+				let unsent = priced.images.length - carried;
+				if (unsent > 0) {
+					const images = priced.images.slice(unsent);
+					const blocks = priced.blocks?.filter(block => block.type !== "image" || unsent-- <= 0);
+					priced = { ...priced, images, blocks };
+				}
+			}
 			shift += tokenizer.countMessage(sent) - pricedBy.countMessage(priced);
 		}
 		return shift;

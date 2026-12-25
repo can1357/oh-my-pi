@@ -69,10 +69,7 @@ function maintenance(
 		providerSessionState: options.providerSessionState,
 		sessionManager,
 		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
-		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
-			options.usageTokens === undefined
-				? undefined
-				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 },
+		getContextBreakdown: () => (options.usageTokens === undefined ? undefined : { usedTokens: options.usageTokens }),
 	} as unknown as SessionMaintenanceHost;
 	return new SessionMaintenance(host);
 }
