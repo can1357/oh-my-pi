@@ -1979,9 +1979,13 @@ export class SessionTools {
 			this.#headSignature = signature;
 			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
 			this.#commitHead(undefined, foldCause ?? "roster");
-		} else if (changed) {
-			this.#headDrift = true;
-			this.#commitHead(undefined, "tool-change", true);
+		} else {
+			if (changed) this.#headDrift = true;
+			// A carried removal moves the head's roster but not its signature, so a tool that returns matches it again.
+			const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+			if (changed || (head && !samePromptBlocks(head.activeToolNames, validToolNames))) {
+				this.#commitHead(undefined, "tool-change", true);
+			}
 		}
 		this.#stepNoticesDue = true;
 	}
@@ -2153,11 +2157,16 @@ export class SessionTools {
 		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
 	}
 
-	/** {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with. */
+	/**
+	 * {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with, also while
+	 * withdrawn: a carried removal leaves the tool declared, so it returns with that schema.
+	 */
 	#liveParameterHashes(kept?: ReadonlyMap<string, string>): Map<string, string> {
-		return new Map(
-			this.#host.agent.state.tools.map(tool => [tool.name, kept?.get(tool.name) ?? parameterHash(tool)]),
-		);
+		const hashes = new Map(kept);
+		for (const tool of this.#host.agent.state.tools) {
+			if (!hashes.has(tool.name)) hashes.set(tool.name, parameterHash(tool));
+		}
+		return hashes;
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {

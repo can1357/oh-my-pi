@@ -656,6 +656,58 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
 	});
 
+	describe("on a model that carries tool changes", () => {
+		const CARRYING_MODEL = {
+			...FIRST_MODEL,
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...FIRST_MODEL.compat, supportsAdditionalTools: true },
+		} as Model;
+
+		async function removedAfterFirstTurn(sessionManager = SessionManager.inMemory()) {
+			const harness = fixture({ model: CARRYING_MODEL, sessionManager });
+			await roster(harness);
+			await harness.session.prompt("first");
+			await roster(harness, READ);
+			return harness;
+		}
+
+		it("offers a tool again when it returns after a carried removal", async () => {
+			const harness = await removedAfterFirstTurn();
+			await harness.session.prompt("removed");
+			await roster(harness);
+			await harness.session.prompt("returned");
+
+			expect(harness.wireTools).toEqual([BOTH, READ, BOTH]);
+			expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
+			expect(notices(harness)).toHaveLength(0);
+		});
+
+		it("offers a tool again when it returned while the session was closed", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const live = await removedAfterFirstTurn(sessionManager);
+			await live.session.prompt("removed");
+
+			const resumed = fixture({ model: CARRYING_MODEL, sessionManager });
+			await roster(resumed);
+			await resumed.session.prompt("returned");
+
+			expect(resumed.wireTools).toEqual([BOTH]);
+			expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
+			expect(notices(resumed)).toHaveLength(0);
+		});
+
+		it("tells the model when a tool returns with other parameters after a carried removal", async () => {
+			const harness = await removedAfterFirstTurn();
+			harness.session.getToolByName("bash")!.parameters = type({ path: "string" }) as never;
+			await roster(harness);
+			await harness.session.prompt("returned");
+
+			// The removal left it declared, so it returns with the schema the prefix holds.
+			expect(harness.wireSchemas[1]?.bash).toEqual(harness.wireSchemas[0]?.bash);
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["bash"] } }]);
+		});
+	});
+
 	it("stops carrying tool changes once OpenAI refuses additional_tools", async () => {
 		const harness = await firstTurn();
 		const model = harness.session.agent.state.model!;
