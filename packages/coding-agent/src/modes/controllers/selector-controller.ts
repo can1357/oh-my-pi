@@ -4,10 +4,10 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
-import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { type ComposerDraft, composerDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -331,18 +331,9 @@ export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 	ctx.shell.focus(null);
 }
 
-/** A piece of a composer draft, with the images and recordings its text refers to. */
-interface ReturnedDraft {
-	readonly richText: RichText;
-	readonly images?: readonly ImageContent[];
-	readonly links?: readonly (string | undefined)[];
-	readonly audios?: readonly AudioContent[];
-	readonly audioLinks?: readonly (string | undefined)[];
-}
-
-/** Asides a rewind returned to the composer before its picker opened again, and the draft right after. */
+/** Asides a rewind returned to the composer, and the draft right after. */
 interface ReturnedAsides {
-	readonly asides: readonly ReturnedDraft[];
+	readonly asides: readonly ComposerDraft[];
 	readonly text: string;
 	readonly images: readonly ImageContent[];
 }
@@ -1808,23 +1799,19 @@ export class SelectorController {
 		const composer = this.ctx.composer;
 		// A run paused on background work is not busy, yet its asides must not reach the branch moved to.
 		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot || this.ctx.session.isRunActive;
-		const composerDraft = () => ({
-			richText: composer.richText(),
-			images: composer.pendingImages.slice(),
-			links: composer.pendingImageLinks.slice(),
-			audios: composer.pendingAudios.slice(),
-			audioLinks: composer.pendingAudioLinks.slice(),
-		});
 		// Once the user edited, sent or deleted any of them, only the composer knows which are left: keep all it holds.
-		const { returned } = options;
-		const untouched =
-			returned?.text === composer.text() &&
-			returned.images.length === composer.pendingImages.length &&
-			returned.images.every((image, i) => image === composer.pendingImages[i]);
-		const earlier = untouched ? returned.asides : returned && composer.text().trim() ? [composerDraft()] : [];
+		const left = (returned: ReturnedAsides | undefined): readonly ComposerDraft[] => {
+			if (!returned) return [];
+			const untouched =
+				returned.text === composer.text() &&
+				returned.images.length === composer.pendingImages.length &&
+				returned.images.every((image, i) => image === composer.pendingImages[i]);
+			return untouched ? returned.asides : composer.text().trim() ? [composerDraft(composer)] : [];
+		};
+		const earlier = left(options.returned);
 		// The stop below would return them too, but into a draft that is then replaced.
 		const stopped = stops ? this.ctx.returnAsides() : [];
-		const asides: readonly ReturnedDraft[] = [
+		const asides: readonly ComposerDraft[] = [
 			...earlier,
 			...stopped.map(({ draft, images }) => ({
 				richText: draft.richText ?? draft.text,
@@ -1832,18 +1819,23 @@ export class SelectorController {
 				links: draft.imageLinks,
 			})),
 		];
-		/** Replaces the draft with the prompt, `asides` behind it; Retry sends the prompt alone. */
-		const restorePrompt = (rich: RichText, images: readonly ImageContent[] = [], links?: (string | undefined)[]) => {
+		const draft = composerDraft(composer);
+		const reopened = asides.length > 0 ? { asides, text: composer.text(), images: draft.images } : undefined;
+		/** Replaces the draft with the prompt, `behind` it the asides; Retry sends the prompt alone. */
+		const restorePrompt = (
+			rich: RichText,
+			images: readonly ImageContent[],
+			links: (string | undefined)[] | undefined,
+			behind: readonly ComposerDraft[],
+		) => {
 			composer.setRichText(rich, images, links);
 			if (turn === "retry") composer.submit();
-			if (asides.length === 0) return;
+			if (behind.length === 0) return;
 			if (turn !== "retry") composer.setRichText([], []);
-			for (const aside of asides.toReversed())
+			for (const aside of behind.toReversed())
 				restoreDetachedDraft(composer, aside.richText, aside.images, aside.links, aside.audios, aside.audioLinks);
 			if (turn !== "retry") restoreDetachedDraft(composer, rich, images, links);
 		};
-		const draft = composerDraft();
-		const reopened = asides.length > 0 ? { asides, text: composer.text(), images: draft.images } : undefined;
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		try {
@@ -1876,8 +1868,10 @@ export class SelectorController {
 					await this.#rebuildEditedTranscript();
 					restorePrompt(
 						target.richText ?? legacyTextToRichText(target.text, { imageCount: target.images?.length ?? 0 }),
-						target.images,
+						target.images ?? [],
 						target.imageLinks,
+						// The stop may have put this very prompt back in front of them.
+						asides,
 					);
 				}
 				done();
@@ -2002,7 +1996,7 @@ export class SelectorController {
 						later.audios,
 						later.audioLinks,
 					);
-				} else restorePrompt(restoredRich ?? [], restoredImages);
+				} else restorePrompt(restoredRich ?? [], restoredImages, undefined, left(reopened));
 			}
 			done();
 			if (result.askReanswerCommitted) {

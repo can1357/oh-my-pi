@@ -1010,6 +1010,29 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
 	});
 
+	it.each([
+		["one was edited and one deleted", "first aside, edited"],
+		["all were deleted", ""],
+	])("as the user left them when a rewind's summary completes after %s", async (_what, left) => {
+		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+		await working();
+		await ask("");
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		await h.mode.showTreeSelector();
+		await h.term.waitFor(shows("Session Tree"));
+		const summary = Promise.withResolvers<MockResponse>();
+		sideReply = summary.promise;
+		h.term.feed("\x1b[13;2u");
+		await h.term.waitFor(shows("Summarizing branch"));
+		await h.term.waitFor(() => sideReply === undefined);
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside"));
+		h.mode.composer.setText(left);
+		summary.resolve({ content: ["Summary"] });
+		await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("Long task", left));
+	});
+
 	it.each(["kept", "deleted"])("with its image %s when a rewind is picked again", async how => {
 		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
 		const image = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
