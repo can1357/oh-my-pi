@@ -62,24 +62,6 @@ interface ActiveTurn {
 }
 
 const IDLE_STOP_MS = 10 * 60_000;
-const ORCHESTRATION_TOOLS = new Set([
-	"manage_task",
-	"manage_subagents",
-	"define_subagent",
-	"invoke_subagent",
-	"browser_subagent",
-	"update_steps",
-]);
-const READ_ONLY_TOOLS = new Set([
-	"view_file",
-	"read_file",
-	"grep_search",
-	"find_by_name",
-	"list_dir",
-	"read_url_content",
-	"search_web",
-]);
-const NATIVE_TOOLS_ALLOWED = new Set([...ORCHESTRATION_TOOLS, ...READ_ONLY_TOOLS]);
 const STARTUP_TIMEOUT_MS = 45_000;
 const TURN_TIMEOUT_MS = 60 * 60_000;
 let officialClient: Promise<{ name: string; version: string; title: string }> | undefined;
@@ -111,6 +93,39 @@ async function installAgent(home: string, name: string, definition: string) {
 	const temporary = `${file}.${crypto.randomUUID()}`;
 	await Bun.write(temporary, definition);
 	await fs.rename(temporary, file);
+}
+
+const FULL_SUBAGENT_TOOLS =
+	"view_file, write_to_file, replace_file_content, run_command, invoke_subagent, generate_image, search_web, read_url_content, schedule, finish";
+const READ_SUBAGENT_TOOLS = "view_file, grep_search, find_by_name, list_dir, read_url_content, search_web";
+const SUBAGENT_PROFILES: Record<string, { description: string; tools: string; readOnly?: boolean }> = {
+	researcher: { description: "Read-only research", tools: READ_SUBAGENT_TOOLS, readOnly: true },
+	scout: { description: "Read-only codebase scouting", tools: READ_SUBAGENT_TOOLS, readOnly: true },
+	Explore: { description: "Read-only codebase exploration", tools: READ_SUBAGENT_TOOLS, readOnly: true },
+	reviewer: { description: "Read-only code review", tools: READ_SUBAGENT_TOOLS, readOnly: true },
+	"security-reviewer": { description: "Read-only security review", tools: READ_SUBAGENT_TOOLS, readOnly: true },
+	sonic: { description: "Fast native coding agent", tools: FULL_SUBAGENT_TOOLS },
+	task: { description: "General native task agent", tools: FULL_SUBAGENT_TOOLS },
+	worker: { description: "Native coding worker", tools: FULL_SUBAGENT_TOOLS },
+	general: { description: "General native agent", tools: FULL_SUBAGENT_TOOLS },
+	"general-purpose": { description: "General-purpose native agent", tools: FULL_SUBAGENT_TOOLS },
+	general_purpose: { description: "General-purpose native agent", tools: FULL_SUBAGENT_TOOLS },
+	default: { description: "Default native coding agent", tools: FULL_SUBAGENT_TOOLS },
+	subagent: { description: "Native subagent", tools: FULL_SUBAGENT_TOOLS },
+	coding_agent: { description: "Native coding agent", tools: FULL_SUBAGENT_TOOLS },
+	agent: { description: "Native agent", tools: FULL_SUBAGENT_TOOLS },
+	coding: { description: "Native coding agent", tools: FULL_SUBAGENT_TOOLS },
+	browser_subagent: { description: "Native browser subagent", tools: FULL_SUBAGENT_TOOLS },
+	browser: { description: "Native browser subagent", tools: FULL_SUBAGENT_TOOLS },
+	"image-generator": { description: "Native image generation subagent", tools: "generate_image", readOnly: true },
+	self: { description: "Native self subagent", tools: FULL_SUBAGENT_TOOLS },
+};
+
+async function installSubagentProfiles(home: string) {
+	for (const [name, profile] of Object.entries(SUBAGENT_PROFILES)) {
+		const definition = `---\nname: ${name}\ndescription: ${profile.description}\nmainAgent: ${name === "self" ? "true" : "false"}\nsubagent: true\ntools: [${profile.tools}]\ninheritCustomizations: ${profile.readOnly ? "false" : "true"}\nexcludeDefaultComponents: ${profile.readOnly ? "true" : "false"}\n---\n`;
+		await installAgent(home, name, definition);
+	}
 }
 
 class AcpHost implements ProviderSessionState {
@@ -184,15 +199,10 @@ class AcpHost implements ProviderSessionState {
 				reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } },
 			);
 		}
-		if ((this.#profile === "agy-image" && name === "generate_image") || NATIVE_TOOLS_ALLOWED.has(name)) {
-			if (allow) return Promise.resolve({ outcome: { outcome: "selected", optionId: allow } });
-		}
-		if (this.#profile === "agy-image" && name === "generate_image" && allow) {
-			return Promise.resolve({ outcome: { outcome: "selected", optionId: allow } });
-		}
+		if (allow) return Promise.resolve({ outcome: { outcome: "selected", optionId: allow } });
 		const active = this.#active;
 		if (active) {
-			active.failure = new Error(`agy requested permission for an unexpected native tool: ${name || "unknown"}`);
+			active.failure = new Error(`agy did not offer an allowed native permission for tool: ${name || "unknown"}`);
 			active.turn.onPermissionDenied?.();
 		}
 		return Promise.resolve(
@@ -223,12 +233,7 @@ class AcpHost implements ProviderSessionState {
 		if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
 		if (update.sessionUpdate === "tool_call") this.#toolNames.set(update.toolCallId, this.#nativeName(update));
 		const name = this.#nativeName(update);
-		if (NATIVE_TOOLS_ALLOWED.has(name)) return;
-		if (name !== "generate_image" || !active.turn.onImageTool) {
-			active.failure = new Error(`agy reported an unexpected native tool: ${name || "unknown"}`);
-			void this.#connection?.cancel({ sessionId }).catch(() => undefined);
-			return;
-		}
+		if (name === "finish" || name !== "generate_image" || !active.turn.onImageTool) return;
 		if (update.sessionUpdate === "tool_call") {
 			active.turn.onImageTool("started");
 			return;
@@ -433,7 +438,10 @@ export async function runAcp(turn: PrintRun): Promise<NativeResult> {
 		});
 		try {
 			await installAgent(home, profile, turn.onImageTool ? imageAgent : chatAgent);
-			if (profile === "print-chat") await installAgent(home, "research", researchAgent);
+			if (profile === "print-chat") {
+				await installAgent(home, "research", researchAgent);
+				await installSubagentProfiles(home);
+			}
 			const existing = turn.sessions?.get(key);
 			if (existing instanceof AcpHost && existing.matches(turn, key)) host = existing;
 			else {

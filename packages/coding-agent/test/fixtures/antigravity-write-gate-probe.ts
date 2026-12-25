@@ -155,5 +155,8 @@ console.log(
 		tokens: imageResult.usage.totalTokens,
 		conflict,
 		independent,
+		profiles: (await fs.readdir(path.join(account.home, ".gemini", "config", "agents")))
+			.map(file => file.replace(/\.md$/, ""))
+			.sort(),
 	}),
 );

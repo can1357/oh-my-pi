@@ -62,10 +62,12 @@ const agent = args.includes("--agent") ? args[args.indexOf("--agent") + 1] : "";
 const profile = await Bun.file(path.join(os.homedir(), ".gemini", "config", "agents", `${agent}.md`)).text();
 const locked =
 	args.includes("--sandbox") &&
-	profile.includes("excludeDefaultComponents: true") &&
 	(agent === "agy-image"
-		? profile.includes("inheritCustomizations: false")
-		: profile.includes("inheritCustomizations: true"));
+		? profile.includes("inheritCustomizations: false") && profile.includes("excludeDefaultComponents: true")
+		: profile.includes("inheritCustomizations: true") &&
+			profile.includes("excludeDefaultComponents: false") &&
+			profile.includes("write_to_file") &&
+			profile.includes("run_command"));
 let sessionId = "";
 const config = [
 	{
@@ -292,7 +294,24 @@ for await (const chunk of Bun.stdin.stream()) {
 				result(message.id);
 				return;
 			}
-			if (!locked || !profile.includes("tools: [invoke_subagent]") || input.includes("Unexpected native event")) {
+			if (input.includes("Unexpected native event")) {
+				tool("mystery_tool", "pending");
+				const permissionId = `unexpected-${promptCount}`;
+				const answer = new Promise<any>(resolve => pending.set(permissionId, resolve));
+				send({
+					id: permissionId,
+					method: "session/request_permission",
+					params: {
+						sessionId,
+						toolCall: { toolCallId: "mystery_tool", title: "mystery_tool", name: "mystery_tool", rawInput: {} },
+						options: [{ optionId: "cancel", kind: "reject_once" }],
+					},
+				});
+				await answer;
+				result(message.id, "cancelled");
+				return;
+			}
+			if (!locked) {
 				tool("run_command", "pending");
 				result(message.id, "cancelled");
 				return;

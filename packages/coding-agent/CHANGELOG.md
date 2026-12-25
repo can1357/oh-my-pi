@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Added harness-neutral prompting and all native subagent types, including coding aliases, browser, image-generator, and self through the equivalent coding profile ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 - Fixed Antigravity chat rejecting `manage_task` and `invoke_subagent` by allowing orchestration and read-only tools, with an explicit read-only research subagent profile ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))

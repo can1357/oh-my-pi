@@ -118,8 +118,6 @@ export function streamChat(
 	const tools = requestedTools(context, options);
 	const dialect = preferredDialect(model.id);
 	const stream = new AssistantMessageEventStream();
-	// Only the host parses and executes calls. A fabricated result is discarded, but
-	// drain the CLI before handing the turn back so a continuation can take its lease.
 	const output = tools?.length ? wrapInbandToolStream(stream, tools, dialect, undefined, false, model) : stream;
 	const answer: AssistantMessage = {
 		role: "assistant",
@@ -145,15 +143,10 @@ export function streamChat(
 	void (async () => {
 		const wire = tools?.length
 			? {
-					systemPrompt: inbandSystemPrompt(
-						context.systemPrompt ?? [],
-						renderInbandToolPrompt(tools, dialect),
-						dialect,
-						model,
-					),
+					systemPrompt: inbandSystemPrompt([], renderInbandToolPrompt(tools, dialect), dialect, model),
 					messages: encodeInbandToolHistory(context.messages, dialect, tools, model),
 				}
-			: context;
+			: { ...context, systemPrompt: [] };
 		await execute({
 			model,
 			context: wire,

@@ -64,7 +64,7 @@ test("uses the explicit CLI cwd and binds each SDK request to its own root or ch
 		Bun.readableStreamToText(child.stderr as ReadableStream<Uint8Array>),
 	]);
 	if (code !== 0) throw new Error(`Antigravity CLI probe exited with ${code}: ${stderr}`);
-	expect(stdout).toContain("TEXT:CLI_OK:true");
+	expect(stdout).toContain("TEXT:CLI_OK:false");
 	expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
 		roots: ["parent-root", "child-root", "parent-root", "child-root", "parent-root:replaced"],
 		forbidden: expect.stringContaining("No linked Antigravity account"),
@@ -154,7 +154,7 @@ test("only the host executes approved writes; simultaneous sessions and images s
 		readonly: [expect.objectContaining({ type: "text", text: "READ_ONLY" })],
 		recovered: [expect.objectContaining({ type: "text", text: "RECOVERED" })],
 		attempts: ["resume", "replay"],
-		unexpected: expect.stringContaining("unexpected native tool"),
+		unexpected: expect.stringContaining("did not offer an allowed native permission"),
 		pinned: expect.stringContaining("requested model"),
 		pinnedImage: expect.stringContaining("image driver"),
 		unsupportedDispatch: false,
@@ -162,6 +162,28 @@ test("only the host executes approved writes; simultaneous sessions and images s
 		tokens: 5,
 		conflict: expect.stringContaining("already running"),
 		independent: "two",
+		profiles: expect.arrayContaining([
+			"research",
+			"researcher",
+			"scout",
+			"Explore",
+			"reviewer",
+			"sonic",
+			"task",
+			"worker",
+			"general",
+			"general-purpose",
+			"general_purpose",
+			"default",
+			"subagent",
+			"coding_agent",
+			"agent",
+			"coding",
+			"browser_subagent",
+			"browser",
+			"image-generator",
+			"self",
+		]),
 	});
 });
 
