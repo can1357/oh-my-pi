@@ -8,9 +8,17 @@
 
 ### Fixed
 
+- Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
+- Claude models behind OpenAI-compatible gateways no longer get stuck on `Invalid signature in thinking block` after the system prompt, tools or earlier messages change: thinking from the refused message on is dropped and the request is retried, as on direct Anthropic and Bedrock connections ([#24119](https://github.com/can1357/oh-my-pi/pull/24119) by [@nopnoppwn](https://github.com/nopnoppwn)).
+- Fixed a reply that repeats one tool call until the output limit. The loop guard now cuts it after 16 identical calls in a row and continues the turn ([#24320](https://github.com/can1357/oh-my-pi/pull/24320) by [@nick-maderight](https://github.com/nick-maderight))
+- Antigravity CLI now continues the live conversation after shake shortens a long earlier message, instead of replaying the whole chat and possibly failing on the replay size limit ([#24174](https://github.com/can1357/oh-my-pi/pull/24174) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed Antigravity CLI failing with an oversized-replay error after local history elisions instead of restoring a recorded checkpoint ([#24220](https://github.com/can1357/oh-my-pi/pull/24220) by [@eggpeat](https://github.com/eggpeat))
+- Fixed Antigravity CLI sign-in errors so expired credentials are refreshed or rotated instead of failing immediately ([#24172](https://github.com/can1357/oh-my-pi/pull/24172) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed the 21st image in a Claude conversation shrinking earlier images over 2,000 px, which re-billed the conversation at uncached rates ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 - A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
+- A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
+- A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 
 ## [19.8.13] - 2026-12-24
 
