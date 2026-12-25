@@ -87,17 +87,19 @@ describe("Enter while main works", () => {
 		expect(t.session.prompt).toHaveBeenCalledTimes(1);
 	});
 
-	it("stages an optimistic aside immediately on Enter and cancels it without committing on double-Enter", async () => {
+	it("stages an optimistic aside immediately on Enter and steers it without committing on double-Enter", async () => {
 		const staged = Promise.withResolvers<void>();
 		const cancel = vi.fn();
-		const commit = vi.fn(async () => true);
+		const commit = vi.fn(async () => {});
+		const steer = vi.fn(async () => {});
 		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => {
 			staged.resolve();
 			return {
-				runEnded: Promise.withResolvers<"finished" | "stopped">().promise,
-				returned: false,
+				runEnded: Promise.withResolvers<void>().promise,
+				taken: false,
 				cancel,
 				commit,
+				steer,
 			};
 		});
 		const t = createInputContext({
@@ -114,51 +116,23 @@ describe("Enter while main works", () => {
 
 		await submitDraft(t.editor, "");
 		await first;
-		expect(cancel).toHaveBeenCalledTimes(1);
-		expect(commit).not.toHaveBeenCalled();
-		expect(t.session.prompt).toHaveBeenCalledTimes(1);
-		expect(t.session.prompt.mock.calls[0]![0]).toBe("also add new arrivals");
-	});
-
-	it("lets go of a staged aside the stopped run already returned to the composer", async () => {
-		const runEnded = Promise.withResolvers<"finished" | "stopped">();
-		const cancel = vi.fn();
-		const commit = vi.fn(async () => true);
-		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => ({
-			runEnded: runEnded.promise,
-			returned: true,
-			cancel,
-			commit,
-		}));
-		const t = createInputContext({
-			ctx: { settings: Settings.isolated({ steeringTarget: "aside" }), stageBtwAside },
-			session: { isStreaming: true },
-		});
-		new InputController(t.ctx).setupEditorSubmitHandler();
-
-		const first = submitDraft(t.editor, "also add new arrivals");
-		await Promise.resolve();
-		runEnded.resolve("stopped");
-		await first;
+		expect(steer).toHaveBeenCalledTimes(1);
 		expect(commit).not.toHaveBeenCalled();
 		expect(t.session.prompt).not.toHaveBeenCalled();
-		expect(t.editor.text()).toBe("");
 	});
 
-	it("wakes immediately and prompts main when the run finishes during the double-Enter window", async () => {
-		const staged = Promise.withResolvers<void>();
-		const runEnded = Promise.withResolvers<"finished" | "stopped">();
+	it("lets go of a staged aside the end of the run already took", async () => {
+		const runEnded = Promise.withResolvers<void>();
 		const cancel = vi.fn();
-		const commit = vi.fn(async () => true);
-		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => {
-			staged.resolve();
-			return {
-				runEnded: runEnded.promise,
-				returned: false,
-				cancel,
-				commit,
-			};
-		});
+		const commit = vi.fn(async () => {});
+		const steer = vi.fn(async () => {});
+		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => ({
+			runEnded: runEnded.promise,
+			taken: true,
+			cancel,
+			commit,
+			steer,
+		}));
 		const t = createInputContext({
 			ctx: { settings: Settings.isolated({ steeringTarget: "aside" }), stageBtwAside },
 			session: { isStreaming: true },
@@ -167,13 +141,14 @@ describe("Enter while main works", () => {
 
 		const start = Date.now();
 		const first = submitDraft(t.editor, "also add new arrivals");
-		await staged.promise;
-		t.session.isStreaming = false;
-		runEnded.resolve("finished");
+		await Promise.resolve();
+		runEnded.resolve();
 		await first;
+		// It does not wait out the double-Enter window.
 		expect(Date.now() - start).toBeLessThan(250);
-		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(steer).not.toHaveBeenCalled();
 		expect(commit).not.toHaveBeenCalled();
-		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
 	});
 });

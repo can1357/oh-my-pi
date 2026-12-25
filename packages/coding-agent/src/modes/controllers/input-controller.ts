@@ -2056,7 +2056,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
 				// answers without interrupting and steers the agent only with what it must act on. It is held
-				// briefly first: a second Enter steers it, as does a message no side turn took.
+				// briefly first: a second Enter steers it.
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
 					const sessionId = this.ctx.sessionManager.getSessionId();
 					const spanMessage: BtwSpanMessage = {
@@ -2067,28 +2067,30 @@ export class InputController {
 					// Optimistically show the aside card immediately (no dead air) while allowing a quick
 					// second Enter to cancel it without firing a side turn and steer straight to main.
 					const stage = this.ctx.stageBtwAside?.(spanMessage);
-					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
+					const racers: Promise<"direct" | "aside" | "ended">[] = [
 						doubleEnter.pressed.then(() => "direct"),
 						doubleEnter.held.then(() => "aside"),
 					];
-					if (stage) racers.push(stage.runEnded);
+					if (stage) racers.push(stage.runEnded.then(() => "ended"));
 					const outcome = await Promise.race(racers);
-					// The hold is long enough for the session to change, the run to end or compaction to start. A stop or a
-					// session change already returned a staged message, in order with the other asides.
-					if (stage?.returned) return;
+					// The hold is long enough for the session to change, the run to end or compaction to start. The end of
+					// the run already sent or returned a staged message, in order with the other asides.
+					if (stage?.taken) return;
 					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+						stage?.cancel();
 						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 						return;
 					}
-					if (this.ctx.session.isCompacting) {
-						stage?.cancel();
+					const { isStreaming, isCompacting } = this.ctx.session;
+					const aside = outcome === "aside" && isStreaming && !isCompacting;
+					// Aside or steered, the side conversation keeps it until the agent has recorded it, so leaving the
+					// session returns it.
+					if (stage) return aside ? stage.commit() : stage.steer();
+					if (isCompacting) {
 						this.ctx.queueCompactionMessage(text, "steer", images, { richText, preserveDraft: true });
 						return;
 					}
-					if (outcome === "aside" && this.ctx.session.isStreaming) {
-						if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(spanMessage)) return;
-					}
-					stage?.cancel();
+					if (aside && (await this.ctx.askBtwWhileWorking(spanMessage))) return;
 				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has

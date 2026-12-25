@@ -23,7 +23,7 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as ternPane from "@oh-my-pi/pi-coding-agent/tools/browser/tern/kind";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { getProjectDir, postmortem, setProjectDir } from "@oh-my-pi/pi-utils";
 import { legacyTextToRichText } from "../../src/atoms";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
@@ -959,27 +959,292 @@ describe("undecided asides return to the prompt once", () => {
 		send.resolve(true);
 	});
 
-	it("when /tree moves a run that waits for a background job", async () => {
-		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
-		const job = Promise.withResolvers<string>();
-		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+	it.each(["the current point", "an earlier point"])(
+		"when /tree picks %s while the run waits for background work, which goes on",
+		async point => {
+			const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+			const signals: AbortSignal[] = [];
+			const build = Promise.withResolvers<string>();
+			const subagent = Promise.withResolvers<string>();
+			const work = (result: Promise<string>) => (run: { signal: AbortSignal }) => {
+				signals.push(run.signal);
+				return result;
+			};
+			const ids = [
+				jobs.register("bash", "build", work(build.promise), { ownerId: "Main" }),
+				jobs.register("task", "subagent", work(subagent.promise), { ownerId: "Main" }),
+			];
+			const { finish } = await working();
+			await ask("my draft");
+			finish();
+			await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
+			expect(h.session.isBusyForSnapshot).toBe(false);
+			const sent = vi.spyOn(h.session, "prompt");
+			const status = vi.spyOn(h.mode, "showStatus");
+			await h.mode.showTreeSelector();
+			await h.term.waitFor(shows("Session Tree"));
+			if (point === "an earlier point") {
+				h.term.press("up");
+				await h.term.settle();
+			}
+			h.term.press("enter");
+			if (point === "an earlier point") await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
+			else await h.term.waitFor(() => status.mock.calls.some(([text]) => text === "Already at this point"));
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(
+				point === "an earlier point"
+					? joined("Long task", "first aside", "second aside")
+					: joined("first aside", "second aside", "my draft"),
+			);
+			expect(signals.map(({ aborted }) => aborted)).toEqual([false, false]);
+			expect(ids.map(id => jobs.getJob(id)?.status)).toEqual(["running", "running"]);
+			expect(sent).not.toHaveBeenCalled();
+			// Their results still reach the agent.
+			build.resolve("build result");
+			subagent.resolve("subagent result");
+			await h.term.waitFor(() => {
+				const messages = JSON.stringify(h.session.messages);
+				return messages.includes("build result") && messages.includes("subagent result");
+			});
+		},
+	);
+
+	/** Sends "held note" with Enter and waits until it is held for a second one. */
+	async function hold(): Promise<{ sent: Promise<void> }> {
+		const sent = Promise.resolve(h.mode.composer.onSubmit?.("held note", ["held note"]));
+		await h.term.waitFor(() => /held note[^]*Enter again to steer/.test(h.term.screen().join("\n")));
+		return { sent };
+	}
+
+	const queuedNote = () => h.session.agent.peekSteeringQueue().length === 1;
+
+	it.each(["/new", "resume", "quit"])("on %s, for one held for a second Enter when the run finished", async how => {
+		const manager = h.session.sessionManager;
+		await manager.ensureOnDisk();
+		const first = manager.getSessionFile()!;
+		if (how === "resume") await h.mode.handleNewCommand();
 		const { finish } = await working();
-		await ask("my draft");
+		await ask("", ["first aside"]);
+		const { sent } = await hold();
+		h.mode.composer.setText("my draft");
+		const setup = heldSetup();
 		finish();
-		await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
-		expect(h.session.isBusyForSnapshot).toBe(false);
-		const sent = vi.spyOn(h.session, "prompt");
-		const moved = vi.spyOn(h.session, "navigateTree");
-		await h.mode.showTreeSelector();
-		await h.term.waitFor(shows("Session Tree"));
-		h.term.press("up");
+		await setup.entered();
+		await sent;
+		await h.term.waitFor(queuedNote);
+		expect(await leave(how, first)).toBe(joined("first aside", "held note", "my draft"));
+		setup.answer("test-key");
 		await h.term.settle();
-		h.term.press("enter");
-		await h.term.waitFor(() => moved.mock.calls.length > 0 && h.mode.composer.text().startsWith("Long task"));
-		job.resolve("done");
-		await idle();
-		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
-		expect(sent).not.toHaveBeenCalled();
+		expect(JSON.stringify(h.session.messages)).not.toContain("held note");
+	});
+
+	it.each(["/new", "resume", "quit"])("on %s, for one steered because its side turn cannot start", async how => {
+		const manager = h.session.sessionManager;
+		await manager.ensureOnDisk();
+		const first = manager.getSessionFile()!;
+		if (how === "resume") await h.mode.handleNewCommand();
+		await working();
+		vi.spyOn(BtwHistoryStore, "open").mockRejectedValue(new Error("unreadable"));
+		const { sent } = await hold();
+		h.mode.composer.setText("my draft");
+		await sent;
+		await h.term.waitFor(queuedNote);
+		expect(await leave(how, first)).toBe(joined("held note", "my draft"));
+	});
+
+	it.each(["/new", "quit"])(
+		"on %s, for one held for a second Enter when the run began to wait for a job",
+		async how => {
+			const job = Promise.withResolvers<string>();
+			jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+			const { finish } = await working();
+			await hold();
+			h.mode.composer.setText("my draft");
+			const setup = heldSetup();
+			finish();
+			await setup.entered();
+			expect(await leave(how)).toBe(joined("held note", "my draft"));
+			setup.answer("test-key");
+			await h.term.settle();
+			expect(JSON.stringify(h.session.messages)).not.toContain("held note");
+			job.resolve("done");
+		},
+	);
+
+	it.each(["its end", "its cancel", "/new", "quit"])(
+		"or go to the agent once, for one held for a second Enter when a compaction started, on %s",
+		async how => {
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			extensions.push(
+				await loadExtensionFromFactory(
+					pi =>
+						pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => {
+							entered.resolve();
+							await gate.promise;
+							return { compaction: { summary: "Summary.", firstKeptEntryId, tokensBefore } };
+						}),
+					h.dir,
+					h.eventBus,
+					new ExtensionRuntime(),
+				),
+			);
+			const reply = Promise.withResolvers<MockResponse>();
+			mainReply = reply.promise;
+			void h.session.prompt("Long task").catch(() => {});
+			await h.term.waitFor(() => h.session.isRunActive);
+			const { sent } = await hold();
+			h.mode.composer.setText("my draft");
+			reply.resolve({ content: ["Done."], usage: { input: 199_000, output: 10, totalTokens: 199_010 } });
+			await entered.promise;
+			expect(h.session.isCompacting).toBe(true);
+			await Promise.race([sent, h.term.waitFor(queuedNote)]);
+			// One compaction is enough: cancelled, it would start over.
+			cfgCompactionEnabled.set(h.session.settings, false);
+			if (how === "/new" || how === "quit") {
+				const manager = h.session.sessionManager;
+				await manager.ensureOnDisk();
+				const left = manager.getSessionFile()!;
+				const leaving = leave(how);
+				gate.resolve();
+				const draft = await leaving;
+				await manager.flush();
+				// `/new` cancels the compaction first, so the run may still take the message in before it is left.
+				const recorded = /"role":"user".*held note/.test(await Bun.file(left).text());
+				expect(draft).toBe(joined(recorded ? "" : "held note", "my draft"));
+				return;
+			}
+			if (how === "its cancel") h.session.abortCompaction();
+			gate.resolve();
+			const notes = () =>
+				h.session.messages.filter(
+					({ role, ...rest }) => role === "user" && JSON.stringify(rest).includes("held note"),
+				);
+			await h.term.waitFor(() => notes().length > 0);
+			await h.term.settle();
+			expect(notes()).toHaveLength(1);
+			expect(h.mode.composer.text()).toBe("my draft");
+		},
+	);
+
+	it.each(["/new", "quit"])("on %s, for one a second Enter steered", async how => {
+		await working();
+		const { sent } = await hold();
+		await h.mode.composer.onSubmit?.("", []);
+		await sent;
+		await h.term.waitFor(queuedNote);
+		h.mode.composer.setText("my draft");
+		expect(sideCalls).toBe(0);
+		expect(await leave(how)).toBe(joined("held note", "my draft"));
+	});
+
+	describe.each(["held", "starting", "queued", "in setup", "recorded"])("for a message that is %s", state => {
+		/** Brings "held note" into `state`; `release` ends what holds it there. */
+		async function reach(): Promise<{ release: () => void }> {
+			const { finish } = await working();
+			if (state === "held") {
+				await hold();
+				return { release: () => {} };
+			}
+			if (state === "starting") {
+				const disk = Promise.withResolvers<void>();
+				const start = vi.spyOn(h.session.sessionManager, "ensureOnDisk").mockImplementationOnce(() => disk.promise);
+				void h.mode.askBtwWhileWorking({ question: "held note", draft: { text: "held note" } });
+				await h.term.waitFor(() => start.mock.calls.length > 0);
+				return { release: disk.resolve };
+			}
+			if (state === "queued") {
+				const open = vi.spyOn(BtwHistoryStore, "open").mockRejectedValueOnce(new Error("unreadable"));
+				await (
+					await hold()
+				).sent;
+				await h.term.waitFor(queuedNote);
+				open.mockRestore();
+				return { release: () => {} };
+			}
+			await ask("", ["held note"]);
+			const setup = heldSetup();
+			finish();
+			await setup.entered();
+			if (state === "in setup") return { release: () => setup.answer("test-key") };
+			setup.answer("test-key");
+			await h.term.waitFor(() => JSON.stringify(h.session.messages).includes("held note"));
+			return { release: () => {} };
+		}
+
+		const userTexts = (lines: string) =>
+			lines.split("\n").filter(line => /"role":"user".*held note/.test(line)).length;
+
+		it.each(["/new", "resume", "/fork", "/move", "/tree", "/rewind", "quit"])(
+			"%s keeps it exactly once",
+			async how => {
+				const manager = h.session.sessionManager;
+				await manager.ensureOnDisk();
+				const first = manager.getSessionFile()!;
+				await h.mode.handleNewCommand();
+				await manager.ensureOnDisk();
+				const { release } = await reach();
+				const left = manager.getSessionFile()!;
+				const task = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user")!;
+				const save = vi.spyOn(manager, "saveDraft");
+				const cwd = getProjectDir();
+				const target = path.join(h.dir, "moved");
+				await fs.mkdir(target);
+				const status = vi.spyOn(h.mode, "showStatus");
+				const act = async (): Promise<void> => {
+					if (how === "/new") return h.mode.handleNewCommand();
+					if (how === "resume") return h.mode.handleResumeSession(first);
+					if (how === "/fork") return h.mode.handleForkCommand();
+					if (how === "/move") return h.mode.handleMoveCommand(target);
+					if (how === "quit") return teardown!(postmortem.Reason.SIGTERM);
+					if (how === "/tree") await h.mode.showTreeSelector();
+					else await h.mode.showUserMessageSelector({ startAt: task.id });
+					await h.term.settle();
+					h.term.press("enter");
+					await h.term.settle();
+					release();
+					await h.term.waitFor(() =>
+						how === "/tree"
+							? status.mock.calls.some(([text]) => text === "Already at this point") ||
+								h.mode.composer.text().includes("held note")
+							: h.mode.composer.text().startsWith("Long task"),
+					);
+				};
+				try {
+					const acting = act();
+					await h.term.settle();
+					// A picker holds the message where it is until the pick itself.
+					if (how !== "/tree" && how !== "/rewind") release();
+					await acting;
+					await h.term.settle();
+					const now = manager.getSessionFile()!;
+					await manager.flush();
+					// A fork copies what the session it leaves recorded.
+					const files = new Set(how === "/new" || how === "resume" ? [left, now] : [now]);
+					let kept = 0;
+					// Picking the recorded message itself takes it off the branch, into the prompt.
+					if (how === "/tree")
+						kept += userTexts(
+							manager
+								.getBranch()
+								.map(entry => JSON.stringify(entry))
+								.join("\n"),
+						);
+					else for (const file of files) kept += userTexts(await Bun.file(file).text());
+					const queued = [...h.session.agent.peekSteeringQueue(), ...h.session.agent.peekFollowUpQueue()];
+					kept += queued.filter(message => JSON.stringify(message).includes("held note")).length;
+					const draft = how === "quit" ? save.mock.calls[0]![0] : h.mode.composer.text();
+					kept += draft.split("held note").length - 1;
+					expect(kept).toBe(1);
+					// What the agent recorded is not typed again; what a left session did not record is.
+					if (state === "recorded") {
+						if (how !== "/tree") expect(draft).not.toContain("held note");
+					} else if (how !== "/move") expect(draft).toContain("held note");
+				} finally {
+					setProjectDir(cwd);
+				}
+			},
+		);
 	});
 
 	it.each(["the turn is stopped", "Esc withdraws a turn without output"])(

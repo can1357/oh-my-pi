@@ -2072,7 +2072,7 @@ describe("BtwController while working", () => {
 
 		const committed = controller.stageAside(said("second thought"))!;
 		expect(heldCard(ctx)).toContain("second thought");
-		expect(await committed.commit()).toBe(true);
+		await committed.commit();
 		await controller.flush();
 		await drain();
 		expect(turn).toHaveBeenCalledTimes(1);

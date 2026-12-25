@@ -1797,8 +1797,6 @@ export class SelectorController {
 			options.done?.();
 		};
 		const composer = this.ctx.composer;
-		// A run paused on background work is not busy, yet its asides must not reach the branch moved to.
-		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot || this.ctx.session.isRunActive;
 		// Once the user edited, sent or deleted any of them, only the composer knows which are left: keep all it holds.
 		const left = (returned: ReturnedAsides | undefined): readonly ComposerDraft[] => {
 			if (!returned) return [];
@@ -1809,8 +1807,10 @@ export class SelectorController {
 			return untouched ? returned.asides : composer.text().trim() ? [composerDraft(composer)] : [];
 		};
 		const earlier = left(options.returned);
-		// The stop below would return them too, but into a draft that is then replaced, and drops those main has queued.
-		const stopped = stops ? this.ctx.returnAsides({ unrecorded: true }) : [];
+		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot;
+		// A run that only waits for background work goes on, yet its asides must not reach the branch moved to. The stop
+		// below would return them too, but into a draft that is then replaced, and drops those main has queued.
+		const stopped = stops || this.ctx.session.isRunActive ? this.ctx.returnAsides({ unrecorded: true }) : [];
 		const asides: readonly ComposerDraft[] = [
 			...earlier,
 			...stopped.map(({ draft, images }) => ({

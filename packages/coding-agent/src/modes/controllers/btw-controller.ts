@@ -95,13 +95,15 @@ export interface BtwSpanMessage {
 /** Optimistic mid-turn aside preview shown immediately on Enter while allowing a double-Enter direct steer. */
 export interface BtwAsideStage {
 	/** Resolves if main's run ends before the double-Enter window expires. */
-	readonly runEnded: Promise<"finished" | "stopped">;
-	/** The run was stopped or its session left: the message is back in the composer, so its sender must let it go. */
-	readonly returned: boolean;
-	/** Cancel the staged preview without firing a side model turn (double-Enter bypass, session move, run end). */
+	readonly runEnded: Promise<void>;
+	/** Main's run ended first: the message is on its way to main or back in the composer, so its sender lets it go. */
+	readonly taken: boolean;
+	/** Drops the staged preview; the message is its sender's again. */
 	cancel(): void;
-	/** Commit the staged message into the active working span. */
-	commit(): Promise<boolean>;
+	/** Commits the staged message into the active working span. */
+	commit(): Promise<void>;
+	/** Sends the staged message to main as is. It returns to the composer if main leaves before recording it. */
+	steer(): Promise<void>;
 }
 
 /** Completed main turns after an aside settles before it counts as stale in a long run. */
@@ -145,8 +147,7 @@ interface TimedSpanMessage {
 }
 
 interface StagedSpanTurn extends TimedSpanMessage {
-	returned: boolean;
-	readonly resolveRunEnded: (outcome: "finished" | "stopped") => void;
+	readonly resolveRunEnded: () => void;
 }
 
 /** A message sent to main as is, and the turn of a span's card that shows it, if any. */
@@ -296,8 +297,6 @@ export class BtwController {
 	#span: BtwSpan | undefined;
 	/** Spans whose run ended while a turn of theirs was still starting: their messages are on their way to main. */
 	readonly #closing = new Set<BtwSpan>();
-	/** Times the view was closed from outside, which makes a side turn still starting give up. */
-	#disposals = 0;
 	/** The composer's text once messages went back to an empty one: while it is still that, the user has no draft. */
 	#returnedText: string | undefined;
 
@@ -691,7 +690,7 @@ export class BtwController {
 
 	/**
 	 * Optimistically mounts/appends a mid-turn `aside` card immediately on Enter (zero dead air) while
-	 * waiting out the brief double-Enter window. `cancel()` removes the preview with zero LLM call;
+	 * waiting out the brief double-Enter window. `cancel()` and `steer()` remove the preview with zero side turns;
 	 * `commit()` starts or queues the side turn in the run's unified span card.
 	 */
 	stageAside(message: BtwSpanMessage): BtwAsideStage | undefined {
@@ -699,70 +698,61 @@ export class BtwController {
 		const span = this.#ensureSpan();
 		const createdAt = this.now();
 		this.#ensureSpanCard(span, message.question, message.images, createdAt);
-		const { promise: runEnded, resolve: resolveRunEnded } = Promise.withResolvers<"finished" | "stopped">();
-		const entry: StagedSpanTurn = { message, createdAt, returned: false, resolveRunEnded };
+		const { promise: runEnded, resolve: resolveRunEnded } = Promise.withResolvers<void>();
+		const entry: StagedSpanTurn = { message, createdAt, resolveRunEnded };
 		span.staged.push(entry);
 		this.#syncSpanCard(span);
-		let settled = false;
+		/** False once the message was cancelled, sent or taken by the end of the run. */
+		const unstage = (): boolean => {
+			const idx = span.staged.indexOf(entry);
+			if (idx < 0) return false;
+			span.staged.splice(idx, 1);
+			return true;
+		};
 		return {
 			runEnded,
-			get returned() {
-				return entry.returned;
+			get taken() {
+				return !span.staged.includes(entry);
 			},
 			cancel: () => {
-				if (settled) return;
-				settled = true;
-				const idx = span.staged.indexOf(entry);
-				if (idx >= 0) span.staged.splice(idx, 1);
-				this.#syncSpanCard(span);
+				if (unstage()) this.#syncSpanCard(span);
 			},
 			commit: async () => {
-				if (settled) return false;
-				settled = true;
-				const idx = span.staged.indexOf(entry);
-				if (idx >= 0) span.staged.splice(idx, 1);
-				if (span.ended || span.sessionId !== this.ctx.sessionManager.getSessionId()) {
-					this.#syncSpanCard(span);
-					return false;
-				}
-				return this.#enqueueInSpan(span, message, createdAt);
+				if (unstage()) await this.#enqueueInSpan(span, message, createdAt);
+			},
+			steer: async () => {
+				if (!unstage()) return;
+				this.#syncSpanCard(span);
+				await this.#sendVerbatim({ message });
 			},
 		};
 	}
 
 	/**
 	 * Answers a message sent while main works (`steeringTarget: aside`) in the run's unified side card:
-	 * opened by the first message, followed up by later ones inside the same card. False when no turn
-	 * started and nothing queued behind it: the caller steers the message instead.
+	 * opened by the first message, followed up by later ones inside the same card. False when the message cannot be
+	 * an aside: the caller steers it instead.
 	 */
 	async askWhileWorking(message: BtwSpanMessage): Promise<boolean> {
 		if (!message.question.trim() || this.ctx.focusedAgentId || this.ctx.collabGuest) return false;
 		const span = this.#ensureSpan();
 		const createdAt = this.now();
 		this.#ensureSpanCard(span, message.question, message.images, createdAt);
-		return this.#enqueueInSpan(span, message, createdAt);
+		await this.#enqueueInSpan(span, message, createdAt);
+		return true;
 	}
 
-	async #enqueueInSpan(span: BtwSpan, message: BtwSpanMessage, createdAt: number): Promise<boolean> {
+	/** Starts a side turn for `message` or queues it for one; when none starts, it goes to main with those behind it. */
+	async #enqueueInSpan(span: BtwSpan, message: BtwSpanMessage, createdAt: number): Promise<void> {
 		if (span.answering) {
 			span.queue.push({ message, createdAt });
 			this.#syncSpanCard(span);
-			return true;
+			return;
 		}
-		const disposals = this.#disposals;
-		if (await this.#askInSpan(span, message, createdAt)) return true;
-		// The caller cannot return a message it steers if main then leaves the session, so while that may be under way
-		// it is sent from here.
-		const leaving = this.#transitionCount > 0 || disposals !== this.#disposals;
-		if (span.queue.length === 0 && !leaving) {
-			// The caller steers it: drop the empty card if nothing else lives in it.
-			this.#syncSpanCard(span);
-			return false;
-		}
+		if (await this.#askInSpan(span, message, createdAt)) return;
 		const batch = [message, ...span.queue.splice(0).map(item => item.message)].map(item => ({ message: item }));
 		this.#syncSpanCard(span);
-		void this.#sendAllToMain(batch);
-		return true;
+		await this.#sendAllToMain(batch);
 	}
 
 	/**
@@ -818,18 +808,15 @@ export class BtwController {
 	}
 
 	/**
-	 * Ends `span`: wakes any staged previews, hands back what it has not judged, stops a turn still answering,
+	 * Ends `span`: takes over any staged previews, hands back what it has not judged, stops a turn still answering,
 	 * marks any withdrawn steer as back in the editor, and folds & places its card (or drops it on session move).
 	 */
 	#closeSpan(span: BtwSpan, outcome: "finished" | "stopped"): BtwSpanMessage[] {
 		span.ended = outcome;
 		for (const staged of span.staged.splice(0)) {
-			// Stopped: it goes back with the rest, behind them. Finished: its sender prompts main with it.
-			if (outcome === "stopped") {
-				staged.returned = true;
-				span.queue.push(staged);
-			}
-			staged.resolveRunEnded(outcome);
+			// It goes where the rest goes, behind them.
+			span.queue.push(staged);
+			staged.resolveRunEnded();
 		}
 		const moved = span.sessionId !== this.ctx.sessionManager.getSessionId();
 		// Fold before anything below can settle the card.
@@ -876,8 +863,8 @@ export class BtwController {
 
 	/**
 	 * {@link returnAsides}, and the messages on their way to main it has not recorded: those a run that ended left
-	 * behind, a side turn still starting, and every send. The caller stops main's run next. A request main refused
-	 * keeps its retry.
+	 * behind, a side turn still starting, and every send. The caller stops main's run next, unless that only waits for
+	 * background work. A request main refused keeps its retry.
 	 */
 	returnUnrecorded(): BtwSpanMessage[] {
 		return this.#returnAll({ aborting: true });
@@ -1753,7 +1740,6 @@ export class BtwController {
 	 * until it is certain ({@link leaveSession}, {@link sessionChanged}).
 	 */
 	async dispose(): Promise<void> {
-		this.#disposals++;
 		await this.#closeView();
 	}
 
