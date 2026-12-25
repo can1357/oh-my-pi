@@ -40,9 +40,12 @@ export function isRemainingOnlyAbsoluteAmount(limit: UsageLimit): boolean {
 const compactAmount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 const fractionalAmount = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
 
-/** `"$9.20 left"`, or `"$1.50 debt"` for an overdrawn dollar balance. */
+/** `"$9.20 left"` / `"¥9.20 left"`, or `"$1.50 debt"` for an overdrawn dollar/yuan balance. */
 export function formatRemaining(value: number, unit: UsageLimit["amount"]["unit"]): string {
-	if (unit === "usd") return value < 0 ? `$${(-value).toFixed(2)} debt` : `$${value.toFixed(2)} left`;
+	if (unit === "usd" || unit === "cny") {
+		const symbol = unit === "usd" ? "$" : "¥";
+		return value < 0 ? `${symbol}${(-value).toFixed(2)} debt` : `${symbol}${value.toFixed(2)} left`;
+	}
 	if (unit === "kwh") return `${formatKwh(value)} left`;
 	const formatted = (Math.abs(value) < 1 ? fractionalAmount : compactAmount).format(value);
 	return `${formatted} ${unit} left`;

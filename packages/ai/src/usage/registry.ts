@@ -6,6 +6,7 @@ import { claudeRankingStrategy, claudeUsageProvider } from "./claude";
 import { clinePassUsageProvider } from "./cline-pass";
 import { commandCodeRankingStrategy, commandCodeUsageProvider } from "./commandcode";
 import { cursorRankingStrategy, cursorUsageProvider } from "./cursor";
+import { deepseekUsageProvider } from "./deepseek";
 import { devinRankingStrategy, devinUsageProvider } from "./devin";
 import { fireworksNexusRankingStrategy, fireworksNexusUsageProvider } from "./fireworks-nexus";
 import { githubCopilotUsageProvider } from "./github-copilot";
@@ -44,6 +45,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	zaiUsageProvider,
 	umansUsageProvider,
 	opencodeGoUsageProvider,
+	deepseekUsageProvider,
 	githubCopilotUsageProvider,
 	cursorUsageProvider,
 	googleAiUltraUsageProvider,
