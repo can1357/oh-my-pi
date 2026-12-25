@@ -12,7 +12,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
@@ -24,6 +24,7 @@ const MODEL_ID = "zai-org/GLM-5.2";
 
 describe("goal tool activation while the prompt cache is warm", () => {
 	let tempDir: TempDir;
+	let originalProject: string;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
@@ -33,6 +34,10 @@ describe("goal tool activation while the prompt cache is warm", () => {
 		initTheme();
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("pi-goal-warm-cache-");
+		// The in-memory session takes the project dir as its cwd, and the status line reads that dir's repository:
+		// move it first, or the mode reads the checkout running the tests.
+		originalProject = getProjectDir();
+		setProjectDir(tempDir.path());
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime(PROVIDER, "test-key");
@@ -83,12 +88,18 @@ describe("goal tool activation while the prompt cache is warm", () => {
 	});
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
-		mode.stop();
-		await session.dispose();
-		authStorage.close();
-		tempDir.removeSync();
-		resetSettingsForTest();
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			vi.restoreAllMocks();
+			mode.stop();
+			await session.dispose();
+			authStorage.close();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			tempDir.removeSync();
+		}
 	});
 
 	it.each([

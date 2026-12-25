@@ -5,7 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const STOP = "stop after the first session";
@@ -26,6 +26,11 @@ async function runStartup(
 	const parsed = parseArgs(argv);
 	// Keep startup in memory: a persistent manager would leave a draft ownership claim behind.
 	Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noLsp: true, noSession: true });
+	// Startup reads the project dir's repository and tree (repository context, advisor configs, slash commands,
+	// `.omp` prompts): a temp dir keeps it off the checkout running the tests.
+	using project = TempDir.createSync("omp-print-project-");
+	const originalProject = getProjectDir();
+	setProjectDir(project.path());
 	try {
 		await expect(
 			runRootCommand(parsed, argv, {
@@ -38,6 +43,8 @@ async function runStartup(
 			}),
 		).rejects.toThrow(STOP);
 	} finally {
+		// setProjectDir chdir'd into the temp dir; Windows cannot delete the process cwd.
+		setProjectDir(originalProject);
 		authStorage.close();
 	}
 }
