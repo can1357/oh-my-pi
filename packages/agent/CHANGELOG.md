@@ -7,6 +7,10 @@
 - Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- Background notices waiting when a continued run re-runs cut-off tool calls now reach the model in its next request instead of a step later. ([#24343](https://github.com/can1357/oh-my-pi/pull/24343) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
