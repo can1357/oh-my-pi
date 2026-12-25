@@ -34,21 +34,20 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		if (!target) throw new ToolError(`Invalid help:// URL: ${url.href}. Use help://<tool-name>/<topic>.`);
 		const { tool, topic } = target;
 		if (!tool) throw new ToolError("help:// needs a tool and topic: use help://<tool>/<topic>.");
-		const content = topic === null ? this.#listTopics(session, tool) : this.#topic(session, tool, topic);
+		const topics = this.#topics(session, tool, context?.readDocTopics);
+		const content = topic === null ? this.#listTopics(topics, tool) : this.#topic(topics, tool, topic);
 		return { url: url.href, content, contentType: "text/plain", size: Buffer.byteLength(content) };
 	}
 
 	/** `help://<tool>`: one line per doc topic, each `help://<tool>/<topic>`. */
-	#listTopics(session: ToolSession, name: string): string {
-		const topics = this.#topics(session, name);
+	#listTopics(topics: Readonly<Record<string, string>>, name: string): string {
 		const lines: string[] = [];
 		for (const topic in topics) lines.push(`help://${name}/${topic}`);
 		return lines.join("\n");
 	}
 
 	/** `help://<tool>/<topic>`: one named doc topic. */
-	#topic(session: ToolSession, name: string, topic: string): string {
-		const topics = this.#topics(session, name);
+	#topic(topics: Readonly<Record<string, string>>, name: string, topic: string): string {
 		const doc = topics[topic];
 		if (doc === undefined) {
 			const available: string[] = [];
@@ -59,10 +58,11 @@ export class HelpProtocolHandler implements ProtocolHandler {
 	}
 
 	/** A tool's doc topics; a session without eval still serves the eval docs its assignments link. */
-	#topics(session: ToolSession, name: string): Readonly<Record<string, string>> {
+	#topics(session: ToolSession, name: string, readDocTopics: ResolveContext["readDocTopics"]) {
 		const tool = session.getToolByName?.(name);
 		const topics =
 			tool?.docTopics?.() ??
+			(name === "read" ? readDocTopics?.() : undefined) ??
 			(name === "eval" && !tool
 				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
 				: undefined);

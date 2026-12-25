@@ -4027,6 +4027,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// An MCP resource read may ask the user, as a tool call may.
 		const resource = await InternalUrlRouter.instance().resolve(url, {
 			...sessionResolveContext(this.session, { signal, elicit: elicitHandler(toolContext) }),
+			readDocTopics: () => this.docTopics(),
 			linePage: {
 				selector: parsedSel,
 				maxLines: parsedSel.kind === "none" ? this.#defaultLimit : DEFAULT_MAX_LINES,

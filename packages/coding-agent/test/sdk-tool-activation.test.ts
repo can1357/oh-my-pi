@@ -320,6 +320,23 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		);
 	});
 
+	it.each(["static", "session_start"])("serves read help through a %s extension override", async timing => {
+		const register = timing === "static" ? staticExt : lateExt;
+		const wrapper = register({
+			...def("read"),
+			parameters: type({ path: "string" }),
+			async execute(_id, _params, _signal, _onUpdate, ctx) {
+				if (!ctx.invokeTool) throw new Error("Missing native read");
+				return ctx.invokeTool({ path: "help://read/urls" });
+			},
+		});
+		const session = await open({ extensions: [wrapper] });
+		await initExtensions(session);
+		// Only the wrapper maps this path to the native topic.
+		const result = await session.getToolByName("read")!.execute("read-help", { path: "url-reference" });
+		expect(toolResultText(result)).toContain("git://status");
+	});
+
 	it("leaves tool commands off when a registered bash has no native tool behind it (#18339)", async () => {
 		const session = await open({
 			toolNames: ["read", "grep", "glob"],

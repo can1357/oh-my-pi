@@ -298,6 +298,8 @@ export interface InternalUrl extends URL {
  * happens to be registered first in the global `AgentRegistry`.
  */
 export interface ResolveContext {
+	/** The executing reader's own help, for standalone reads and wrappers that delegate to it. */
+	readDocTopics?: () => Readonly<Record<string, string>>;
 	/** A line-indexed device can page at the source instead of materializing its entire contents. */
 	linePage?: { selector: ParsedSelector; maxLines: number; numbered: boolean };
 	/** Working directory of the calling session. */
