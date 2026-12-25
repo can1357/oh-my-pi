@@ -1,7 +1,7 @@
 import * as path from "node:path";
 
 const ENTRYPOINT = path.resolve(import.meta.dir, "../src/eval/js/standalone-process-entry.ts");
-/** The module Windows compiled-binary builds replace; null on disk. */
+/** The module compiled-binary builds replace; null on disk. */
 const PLACEHOLDER = path.resolve(import.meta.dir, "../src/eval/js/embedded-standalone-worker.ts");
 const EMBEDDED_ZST = path.resolve(import.meta.dir, "../src/eval/js/standalone-worker.generated.mjs.zst");
 
@@ -28,9 +28,9 @@ async function buildStandaloneJsEvalWorker(repoRoot: string): Promise<{ compress
 }
 
 /**
- * Bun.build `files` that embed a standalone JS eval worker bundle into Windows compiled binaries
+ * Bun.build `files` that embed a standalone JS eval worker bundle into compiled binaries
  * as a zstd-compressed asset. Spawning that extracted script with `BUN_BE_BUN=1` avoids Bun's
- * Windows standalone-executable resolver bug for packages whose entry lives in a subdirectory.
+ * standalone-executable resolver bug for packages whose entry lives in a subdirectory.
  */
 export async function embeddedJsEvalWorkerFiles(repoRoot: string): Promise<Record<string, string | Uint8Array>> {
 	generated ??= buildStandaloneJsEvalWorker(repoRoot);

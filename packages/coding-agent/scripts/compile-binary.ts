@@ -71,7 +71,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
-				...(isWindowsTarget ? await embeddedJsEvalWorkerFiles(options.repoRoot) : {}),
+				...(await embeddedJsEvalWorkerFiles(options.repoRoot)),
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),

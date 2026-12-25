@@ -10,13 +10,21 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { getAgentCacheDir, isCompiledBinary, isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import {
+	getAgentCacheDir,
+	isCompiledBinary,
+	isRecord,
+	logger,
+	raiseOomScore,
+	Snowflake,
+	TempDir,
+	workerHostEntry,
+} from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
 	listenWorkerErrors,
 	logWorkerMessage,
-	resolveExecutablePath,
 	resolveWorkerSpawnCmd,
 	workerEnvFromParent,
 } from "../../subprocess/worker-client";
@@ -80,7 +88,7 @@ export interface VmRunState {
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
 export interface JsEvalWorkerHandle {
 	mode: "process" | "worker";
-	/** True when this subprocess booted via the extracted Windows standalone worker bundle. */
+	/** True when this subprocess booted via the extracted compiled-binary standalone worker bundle. */
 	standalone?: boolean;
 	send(msg: WorkerInbound): void;
 	onMessage(handler: (msg: WorkerOutbound) => void): () => void;
@@ -422,12 +430,23 @@ export async function disposeVmContextsByOwner(ownerId: string, options?: Dispos
  * `omp --smoke-test` so binary / source / tarball installs all exercise it.
  */
 export async function smokeTestJsEvalWorker(): Promise<void> {
+	using smokeDir = TempDir.createSync("omp-smoke-js-eval-");
+	const smokeCwd = smokeDir.path();
+	fs.writeFileSync(path.join(smokeCwd, "package.json"), JSON.stringify({ private: true, type: "module" }));
+	const pkgDir = path.join(smokeCwd, "node_modules", "omp-smoke-subpkg");
+	fs.mkdirSync(path.join(pkgDir, "lib"), { recursive: true });
+	fs.writeFileSync(
+		path.join(pkgDir, "package.json"),
+		JSON.stringify({ name: "omp-smoke-subpkg", version: "1.0.0", main: "lib/index.js" }),
+	);
+	fs.writeFileSync(path.join(pkgDir, "lib", "index.js"), 'export const VERSION = "smoke-subpkg-ok";\n');
+
 	const worker = spawnJsWorker();
 	const session: JsSession = {
 		sessionKey: "smoke",
 		sessionId: "smoke",
 		kernelId: `js-${Snowflake.next()}`,
-		cwd: process.cwd(),
+		cwd: smokeCwd,
 		worker,
 		state: "alive",
 		stateSessions: new Set(),
@@ -436,9 +455,12 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		hasFallbackOwner: false,
 	};
 	try {
-		await initWorker(session, { cwd: process.cwd(), sessionId: "smoke" }, WORKER_INIT_TIMEOUT_MS);
+		await initWorker(session, { cwd: smokeCwd, sessionId: "smoke" }, WORKER_INIT_TIMEOUT_MS);
 		if (worker.mode !== "process") {
 			throw new Error("JS eval worker smoke fell back from the isolated subprocess");
+		}
+		if (isCompiledBinary() && embeddedJsEvalWorkerZstPath && embeddedJsEvalWorkerHash && !worker.standalone) {
+			throw new Error("JS eval worker smoke did not boot the embedded standalone worker in a compiled binary");
 		}
 		// `bun` in the kernel must be a real bun or the stub that says bun is missing, never
 		// this executable: in a compiled omp with no bun on PATH, Bun's shell would otherwise
@@ -462,6 +484,21 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		if (!realBun && !stub) {
 			throw new Error(
 				`JS eval worker smoke: \`bun --version\` in the kernel reached neither bun nor the bun stub: ${JSON.stringify(probe)}`,
+			);
+		}
+		const bareOutput = await smokeRun(session, {
+			runId: "smoke-bare-import",
+			code: 'import { VERSION } from "omp-smoke-subpkg"; console.log(JSON.stringify({ version: VERSION, bunBeBun: process.env.BUN_BE_BUN ?? null }));',
+		});
+		const bareProbe: unknown = JSON.parse(bareOutput.trim().split("\n").at(-1) ?? "null");
+		if (!isRecord(bareProbe) || bareProbe.version !== "smoke-subpkg-ok") {
+			throw new Error(
+				`JS eval worker smoke: bare import of subdirectory-entry package failed: ${JSON.stringify(bareProbe)}`,
+			);
+		}
+		if (worker.standalone && bareProbe.bunBeBun !== null) {
+			throw new Error(
+				`JS eval worker smoke: BUN_BE_BUN leaked into eval cell environment: ${JSON.stringify(bareProbe.bunBeBun)}`,
 			);
 		}
 	} finally {
@@ -1053,20 +1090,20 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 let standaloneWorkerFailed = false;
 
 /**
- * Extract the embedded standalone JS eval worker once per build hash on Windows compiled binaries
+ * Extract the embedded standalone JS eval worker once per build hash on compiled binaries
  * so the subprocess can boot under `BUN_BE_BUN=1` (normal Bun runtime resolver).
  */
-// ponytail: works around Bun's Windows compiled-binary resolver bug where bare package imports
+// ponytail: works around Bun's compiled-binary resolver bug where bare package imports
 // whose entry lives in a subdirectory fail without BUN_BE_BUN=1; delete once Bun fixes it upstream.
-function ensureWindowsStandaloneWorkerScript(): string | null {
-	if (standaloneWorkerFailed || process.platform !== "win32" || !isCompiledBinary()) return null;
+function ensureStandaloneWorkerScript(): string | null {
+	if (standaloneWorkerFailed || !isCompiledBinary()) return null;
 	if (!embeddedJsEvalWorkerZstPath || !embeddedJsEvalWorkerHash) return null;
 	const dir = path.join(getAgentCacheDir(), "eval-js");
 	const target = path.join(dir, `worker-${embeddedJsEvalWorkerHash}.mjs`);
 	if (fs.existsSync(target)) return target;
-	fs.mkdirSync(dir, { recursive: true });
 	const tmp = path.join(dir, `worker-${embeddedJsEvalWorkerHash}.${process.pid}.${Date.now()}.tmp`);
 	try {
+		fs.mkdirSync(dir, { recursive: true });
 		const compressed = fs.readFileSync(embeddedJsEvalWorkerZstPath);
 		fs.writeFileSync(tmp, Bun.zstdDecompressSync(compressed));
 		fs.renameSync(tmp, target);
@@ -1074,16 +1111,22 @@ function ensureWindowsStandaloneWorkerScript(): string | null {
 		try {
 			fs.unlinkSync(tmp);
 		} catch {}
-		if (!fs.existsSync(target)) throw error;
+		if (!fs.existsSync(target)) {
+			standaloneWorkerFailed = true;
+			logger.warn("Failed to extract standalone JS eval worker; falling back to default subprocess", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return null;
+		}
 	}
 	return target;
 }
 
 function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 	const baseSpawn = resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true });
-	const standaloneWorker = ensureWindowsStandaloneWorkerScript();
+	const standaloneWorker = ensureStandaloneWorkerScript();
 	const spawnCommand = standaloneWorker
-		? { cmd: [resolveExecutablePath(), standaloneWorker], cwd: baseSpawn.cwd }
+		? { cmd: [baseSpawn.cmd[0], standaloneWorker], cwd: baseSpawn.cwd }
 		: baseSpawn;
 	const baseEnv = jsKernelEnv(workerEnvFromParent());
 	const env = standaloneWorker ? { ...baseEnv, BUN_BE_BUN: "1" } : baseEnv;
