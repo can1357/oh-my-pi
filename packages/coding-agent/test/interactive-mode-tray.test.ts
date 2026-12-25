@@ -14,7 +14,7 @@ import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/reg
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -633,6 +633,59 @@ describe("InteractiveMode tray", () => {
 		expect(mode.focusedAgentId).toBe("TrayOld");
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
 		expect(dockNode("omp.composer.send")).toBeDefined();
+	});
+
+	it("shows no Stop over an idle subagent when the main session's loop submits its next iteration", async () => {
+		const mode = await open();
+		sub("TrayOld", { session: childSession(new ModelRegistry(authStorage)) });
+		await mode.focusAgentSession("TrayOld");
+		mode.loopModeEnabled = true;
+		mode.loopPrompt = "check progress";
+
+		// The loop's own timer submits it.
+		const input = await mode.getUserInput();
+		expect(input.text).toBe("check progress");
+		expect(mode.focusedAgentId).toBe("TrayOld");
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+		expect(dockNode("omp.working.stop")).toBeUndefined();
+		mode.finishPendingSubmission(input);
+	});
+
+	it("shows no Stop over an idle subagent for the main session's skill prompt or maintenance", async () => {
+		const mode = await open();
+		sub("TrayOld", { session: childSession(new ModelRegistry(authStorage)) });
+		await mode.focusAgentSession("TrayOld");
+
+		mode.renderOptimisticSkillMessage({
+			role: "custom",
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "run the skill",
+			display: true,
+			attribution: "user",
+			details: { name: "test-skill", path: "/skills/test-skill/SKILL.md", lineCount: 12 },
+			timestamp: 1,
+		});
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+		expect(dockNode("omp.working.stop")).toBeUndefined();
+		mode.clearOptimisticSkillMessage();
+
+		mode.showWorking("maintenance", { label: "Running post-checkout hook…", startedAt: Date.now() });
+		expect(dockNode("omp.working")).toBeDefined();
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+		expect(dockNode("omp.working.stop")).toBeUndefined();
+	});
+
+	it("keeps a running subagent's Stop when a submission of the main session settles", async () => {
+		const mode = await open();
+		const agent = childSession(new ModelRegistry(authStorage));
+		Object.defineProperty(agent, "isStreaming", { configurable: true, get: () => true });
+		sub("TrayNext", { session: agent, status: "running" });
+		await mode.focusAgentSession("TrayNext");
+		expect(dockNode("omp.working.stop")).toBeDefined();
+
+		mode.finishPendingSubmission(mode.startPendingSubmission({ text: "main work" }));
+		expect(dockNode("omp.working.stop")).toBeDefined();
+		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
 	});
 
 	it("never kills an agent that runs elsewhere when a host asks to stop its turn, and says why", async () => {
