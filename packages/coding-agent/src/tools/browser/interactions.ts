@@ -927,7 +927,7 @@ const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: strin
 
 /**
  * Verify the live control after its event handlers have run. Resolves to what the field shows when the page formatted
- * the value. Do not include field contents in errors.
+ * the value, which `exact` refuses. Do not include field contents in errors.
  */
 async function confirmFieldValue(
 	handle: ElementHandle,
@@ -935,6 +935,7 @@ async function confirmFieldValue(
 	expected: string,
 	label: string,
 	signal?: AbortSignal,
+	exact = false,
 ): Promise<FormattedField | undefined> {
 	const numeric = kind === "number" && isNumberText(expected);
 	const { result, exceptionDetails } = await untilAborted(signal, () =>
@@ -949,7 +950,7 @@ async function confirmFieldValue(
 	if (outcome?.state === "matched") return undefined;
 	if (outcome?.state === "mismatch") {
 		const field = { requested: expected, shown: outcome.shown };
-		if (isFormattedValue(kind, field)) return field;
+		if (!exact && isFormattedValue(kind, field)) return field;
 		throw new ToolError(`${label}: the field did not retain the requested value`);
 	}
 	throw new ToolError(
@@ -1188,7 +1189,8 @@ async function confirmTypedText(
 				: undefined;
 	if (expected === undefined) return undefined;
 	try {
-		return await confirmFieldValue(handle, kind, expected, label, signal);
+		// Text left in the field may carry the page's own separators, so `expected` is not a value anyone asked for.
+		return await confirmFieldValue(handle, kind, expected, label, signal, expected !== text);
 	} catch (error) {
 		if (signal?.aborted) {
 			throw new TypingInterruptedError("the text was already sent and may have reached the field", {

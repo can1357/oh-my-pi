@@ -89,15 +89,25 @@ function splitSeparators(text: string): { characters: string; separators: Map<nu
 	return { characters: characters + text.slice(end), separators };
 }
 
-/** The same characters in the same order: the page may change their case and add separators, or restyle one between digits. */
+/**
+ * The same characters in the same order: the page may change their case and add separators, or restyle one between
+ * digits. Digits asked for with separators between them keep their groups: `12/2026` cut to `12/20/26` is another date.
+ */
 function isSameText(requested: string, shown: string): boolean {
 	const wanted = splitSeparators(requested);
 	const actual = splitSeparators(shown);
 	if (!wanted.characters || actual.characters.toLowerCase() !== wanted.characters.toLowerCase()) return false;
+	const betweenDigits = (index: number) => /^\d\d$/.test(wanted.characters.slice(Math.max(0, index - 1), index + 1));
+	let grouped = false;
 	for (const [index, separator] of wanted.separators) {
 		const now = actual.separators.get(index);
 		if (now === undefined) return false;
-		if (now !== separator && !/^\d\d$/.test(wanted.characters.slice(Math.max(0, index - 1), index + 1))) return false;
+		if (betweenDigits(index)) grouped = true;
+		else if (now !== separator) return false;
+	}
+	if (!grouped) return true;
+	for (const index of actual.separators.keys()) {
+		if (!wanted.separators.has(index) && betweenDigits(index)) return false;
 	}
 	return true;
 }
@@ -113,8 +123,9 @@ export function isFormattedValue(kind: string, { requested, shown }: FormattedFi
 		case "search": {
 			const wanted = readAmount(requested);
 			const actual = wanted && readAmount(shown);
-			// Two amounts compare as amounts only: as text, the minus in `CHF-50` would pass for a separator.
-			return actual ? isSameAmount(wanted, actual) : isSameText(requested, shown);
+			// An amount with a currency compares as an amount only, as two amounts do: as text, the minus in `CHF-50` or
+			// `CHF - 50` would pass for a separator.
+			return actual ? isSameAmount(wanted, actual) : !wanted?.unit && isSameText(requested, shown);
 		}
 		case "email":
 			return shown !== "" && shown.toLowerCase() === requested.toLowerCase();

@@ -1142,6 +1142,7 @@ return {
 <input id="undotted" data-to="Number(d).toLocaleString('en-US')">
 <input id="points" data-to="d.replace(/^(.)(...)/, '$1.$2.')">
 <input id="commas" data-to="d.replace(/^(.)(...)/, '$1,$2,')">
+<input id="month" data-to="d.replace(/^(..)(..)/, '$1/$2/')">
 <input id="range" data-to="v.replaceAll('.', '-')">
 <input id="unsigned" data-to="v.replace('-', '')">
 <input id="negative" data-to="'(' + v + ')'">
@@ -1169,7 +1170,7 @@ await tab.fill("#mail", "Ann@Example.com");
 await tab.fill("#key", "topsecret");
 const changed = {};
 for (const [id, value] of Object.entries({
-  cents: "1000", thousandths: "1234", undotted: "70000.00", points: "123456", commas: "12345", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
+  cents: "1000", thousandths: "1234", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
   country: "4155550123", cut: "4242424242424242", secret: "hunter",
 })) changed[id] = await tab.fill("#" + id, value).then(() => "", error => error.message);
 return changed;`;
@@ -1192,6 +1193,7 @@ return changed;`;
 				undotted: mismatch,
 				points: mismatch,
 				commas: mismatch,
+				month: mismatch,
 				range: mismatch,
 				unsigned: mismatch,
 				negative: mismatch,
