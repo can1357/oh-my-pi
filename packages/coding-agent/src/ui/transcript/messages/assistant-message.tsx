@@ -78,7 +78,14 @@ import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
-import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
+import {
+	type DirectiveRun,
+	FigureDirective,
+	figureSegments,
+	holdPartialEmbed,
+	mightHaveFigures,
+	SvgFence,
+} from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
@@ -213,6 +220,7 @@ export function renderAssistantText(
 
 /** One rendered part of the reply, by slot (its node key). */
 type Part =
+	| DirectiveRun
 	| {
 			kind: "text";
 			source: string;
@@ -590,7 +598,15 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					continue;
 				}
 				const text = streaming && renderEmbeds ? holdPartialEmbed(rendered) : rendered;
-				const figures = figureSegments(text, { charts: false, showImages, renderSvg, renderEmbeds });
+				const figures = figureSegments(text, {
+					charts: false,
+					showImages,
+					renderSvg,
+					renderEmbeds,
+					directives: true,
+					streaming,
+					linked,
+				});
 				if (figures.every(figure => figure.kind === "md")) {
 					if (text.trim()) markdown(text, streaming);
 					continue;
@@ -600,6 +616,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
 					if (!picture) pictures = undefined;
 					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
+					else if (figure.kind === "directive") out.set(`directive:${figure.token.name}:${slot()}`, figure);
 					else if (figure.kind === "svg" && !showFigureImages())
 						markdown("SVG figure · `/copy` for source", false);
 					else if (picture) {
@@ -914,6 +931,22 @@ function ReplyPart(props: {
 	const initial = untrack(props.part);
 	const kind = initial?.kind;
 	const slot = props.slot;
+	if (initial?.kind === "directive") {
+		return (
+			<FigureDirective
+				nodeKey={slot}
+				run={() => {
+					const part = props.part();
+					return part?.kind === "directive" ? part : initial;
+				}}
+				showImages={props.showFigureImages}
+				host={props.embedHost}
+				cell={props.figureCell}
+				maxRows={props.figureRows}
+				theme={currentTheme}
+			/>
+		);
+	}
 	if (kind === "spoken") {
 		return (
 			<text

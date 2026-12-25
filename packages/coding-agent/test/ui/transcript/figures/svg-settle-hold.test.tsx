@@ -64,6 +64,27 @@ describe("svg figure settle hold", () => {
 		expect(isSettled(block.node)).toBe(true);
 	});
 
+	test("standalone Markdown waits for a nested SVG, but leaves an unclosed fence literal", async () => {
+		const transcript = new Transcript();
+		try {
+			const text = signal(`:::note Evidence\n\`\`\`svg\n${FIGURE}`);
+			const block = transcript.append(() => (
+				<FigureMarkdown text={text} charts={false} showImages cell={DEFAULT_FIGURE_CELL} />
+			));
+			const figures = block.node.children()[0]!;
+			expect(figures.children()[0]?.kind).toBe("md");
+			text.set(`${text()}\n\`\`\`\n:::`);
+			transcript.settle(block);
+			expect(isSettled(block.node)).toBe(false);
+			await figureWorkSettled();
+			expect(isSettled(block.node)).toBe(true);
+			const panel = figures.children()[0]?.children()[0];
+			expect(panel?.children()[0]?.kind).toBe("image");
+		} finally {
+			transcript.clear();
+		}
+	});
+
 	test("a source that never draws releases the block once it fails", async () => {
 		const transcript = new Transcript();
 		const block = figureBlock(transcript, "<svg><rect width='x' </svg>");

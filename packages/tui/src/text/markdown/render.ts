@@ -117,6 +117,7 @@ interface LiteralRow {
 
 /** A content row: styled text placed by its containers, or a literal code row. */
 type Row = string | LiteralRow;
+export type { Row as MarkdownRow };
 
 /** `rows` with `first` before the first text row and `rest` before the others; literal rows pass through. */
 function prefixRows(rows: readonly Row[], first: string, rest: string): Row[] {
@@ -139,6 +140,8 @@ const MIN_CARD_WIDTH = 20;
 const SGR_RESET = "\x1b[0m";
 
 interface Renderer {
+	/** Mounted panel contents, when a reply includes non-Markdown children. */
+	readonly panel?: (index: number, width: number, cellsOnly: boolean) => readonly Row[] | undefined;
 	readonly options: MarkdownOptions;
 	readonly styles: MarkdownStyles;
 	readonly inline: InlineEnvironment;
@@ -300,6 +303,24 @@ function styledInline(r: Renderer, tokens: readonly Token[], style: (text: strin
 	return style(renderInline(r.inline, tokens, { text: text => text, restore: stylePrefix(style) }));
 }
 
+/** Leave literal code rows intact until the outermost directive applies its padding. */
+export function renderMountedProse(source: string, width: number, fullWidth: number, options: MarkdownOptions): Row[] {
+	const tokens = lexMarkdown(source);
+	const r = createRenderer(tokens, fullWidth, options);
+	return renderBlocks(r, tokens, width, r.prose, false);
+}
+
+/** Draw a directive around mounted children. A child that cannot share cells requests a stacked layout. */
+export function renderMountedDirective(
+	token: DirectiveToken,
+	width: number,
+	options: MarkdownOptions,
+	panel: NonNullable<Renderer["panel"]>,
+): Row[] {
+	const r = { ...createRenderer([], width, options), panel };
+	return renderDirective(r, token, width, r.prose);
+}
+
 function renderDirective(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
 	switch (DIRECTIVES[token.name].kind) {
 		case "callout":
@@ -337,7 +358,7 @@ function renderCallout(r: Renderer, token: DirectiveToken, width: number, ctx: I
 	const icon = options.theme.symbols.symbol(`md.${token.name}`);
 	const label = token.title ? styledInline(r, token.titleTokens, headStyle) : headStyle(spec.label);
 	const rows: Row[] = wrap(icon ? `${headStyle(icon)} ${label}` : label, inner);
-	for (const row of renderBlocks(r, token.tokens, inner, ctx, false)) rows.push(row);
+	for (const row of r.panel?.(0, inner, false) ?? renderBlocks(r, token.tokens, inner, ctx, false)) rows.push(row);
 	return rows.map(row => (typeof row === "string" ? bar + row : row));
 }
 
@@ -349,7 +370,8 @@ function renderFold(r: Renderer, token: DirectiveToken, width: number, ctx: Inli
 		? styledInline(r, token.titleTokens, styles.bold)
 		: styles.bold(DIRECTIVES.details.label);
 	const rows: Row[] = wrap(`${styles.bold(chevron)} ${summary}`, width);
-	const body = renderBlocks(r, token.tokens, Math.max(1, width - FOLD_INDENT), ctx, false);
+	const inner = Math.max(1, width - FOLD_INDENT);
+	const body = r.panel?.(0, inner, false) ?? renderBlocks(r, token.tokens, inner, ctx, false);
 	const pad = spaces(FOLD_INDENT);
 	for (const row of prefixRows(body, pad, pad)) rows.push(row);
 	return rows;
@@ -366,7 +388,7 @@ interface Panel {
  * before the first join the first). A lone member (`member` undefined) is a
  * group of one. Undefined when the body holds no member.
  */
-function groupPanels(token: DirectiveToken, member: DirectiveName | undefined): Panel[] | undefined {
+export function groupPanels(token: DirectiveToken, member: DirectiveName | undefined): Panel[] | undefined {
 	if (member === undefined) return [{ member: token, blocks: token.tokens }];
 	const panels: Panel[] = [];
 	const leading: Token[] = [];
@@ -406,7 +428,7 @@ function renderTabs(
 		if (index > 0) out.push("");
 		const head = panelHead(r, panel, index);
 		if (head !== undefined) out.push(...wrap(head, width));
-		out.push(...renderBlocks(r, panel.blocks, width, ctx, false));
+		out.push(...(r.panel?.(index, width, false) ?? renderBlocks(r, panel.blocks, width, ctx, false)));
 	});
 	return out;
 }
@@ -430,12 +452,17 @@ function renderColumns(
 	if (count === 1 || columnWidth < MIN_COLUMN_WIDTH) return renderTabs(r, token, member, width, ctx);
 	const inColumn = boxedRenderer(r);
 	const titled = panels.some(panel => panel.member.title !== "");
-	const cells = panels.map((panel, index) => {
+	const cells: string[][] = [];
+	for (const [index, panel] of panels.entries()) {
 		const rows: string[] = [];
 		if (titled) rows.push(...wrap(panelHead(r, panel, index) ?? "", columnWidth));
-		for (const row of renderBlocks(inColumn, panel.blocks, columnWidth, ctx, false)) rows.push(rowText(row));
-		return rows;
-	});
+		const body = r.panel
+			? r.panel(index, columnWidth, true)
+			: renderBlocks(inColumn, panel.blocks, columnWidth, ctx, false);
+		if (!body) return renderTabs(r, token, member, width, ctx);
+		for (const row of body) rows.push(rowText(row));
+		cells.push(rows);
+	}
 	return sideBySide(cells, columnWidth);
 }
 
@@ -494,13 +521,18 @@ function renderCards(
 	const inColumn = boxedRenderer(r);
 	const titleStyle = (text: string): string => styles.tone("accent", styles.bold(text));
 	let natural = MIN_CARD_WIDTH;
-	const cards = panels.map(panel => {
-		const body = renderBlocks(inColumn, panel.blocks, Math.max(1, limit - 4), ctx, false).map(rowText);
+	const cards = [];
+	for (const [index, panel] of panels.entries()) {
+		const inner = Math.max(1, limit - 4);
+		const body = r.panel
+			? r.panel(index, inner, true)?.map(rowText)
+			: renderBlocks(inColumn, panel.blocks, inner, ctx, false).map(rowText);
+		if (!body) return renderTabs(r, token, member, width, ctx);
 		const title = panel.member.title ? styledInline(r, panel.member.titleTokens, titleStyle) : "";
 		for (const row of body) natural = Math.max(natural, visibleWidth(row) + 4);
 		if (title) natural = Math.max(natural, visibleWidth(title) + 6);
-		return { title, body };
-	});
+		cards.push({ title, body });
+	}
 	const boxWidth = Math.min(limit, natural);
 	const boxes = cards.map(card => cardBox(r, card.title, card.body, boxWidth));
 	const out: Row[] = [];

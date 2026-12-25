@@ -261,6 +261,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			deferredAt = Math.min(deferredAt, rows.length);
 			afterFigure = rendered;
 		} else if (
+			role === "omp.directive" ||
 			role === "omp.embed" ||
 			role === "omp.figure.svg" ||
 			role === "omp.figure.code" ||
@@ -269,6 +270,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const figure = cx.paint(child, cx.width);
 			if (figure.rows.length > 0) {
 				if (rendered) rows.push("");
+				for (const hit of figure.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
 				rows.push(...figure.rows);
 				rendered = true;
 				afterFigure = true;
