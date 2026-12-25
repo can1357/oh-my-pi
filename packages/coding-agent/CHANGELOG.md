@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- When image URLs are enabled, the public Litterbox upload host now requires explicit opt-in in `images.urls.backends`; the default chain is provider files, Tailscale, and Cloudflare, and images stay inline when no remaining backend can publish them. Existing explicit Litterbox entries keep working and users still on the old default are asked once ([#24268](https://github.com/can1357/oh-my-pi/issues/24268), [#24272](https://github.com/can1357/oh-my-pi/pull/24272) by [@koeria](https://github.com/koeria)).
+
 ### Fixed
 
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
