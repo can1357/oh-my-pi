@@ -1168,11 +1168,9 @@ pub fn kill_process_group(pgid: i32, signal: i32) -> bool {
 	platform_kill_process_group(pgid, signal)
 }
 
-/// True when `pgid` must never be signalled. Non-positive ids resolve to the
-/// caller's own process group under `kill(0)` / `kill(-1)` semantics, and pgid
-/// 1 would broadcast via `kill(-1, signal)` to every permitted process,
-/// including the harness. Kept as a pure predicate so the boundary can be
-/// regression-tested without ever issuing a real signal.
+/// Whether signalling `pgid` would hit the harness or, for 1 (`kill(-1)`),
+/// every permitted process. A predicate of its own so tests can check the guard
+/// without sending a signal.
 fn is_protected_pgid(pgid: i32) -> bool {
 	pgid <= 1 || is_self_process_group(pgid)
 }
@@ -1480,13 +1478,8 @@ mod tests {
 	/// `kill_process_group` is the last line of defense: even if a future
 	/// caller manages to feed the harness's own pgid into the signal path,
 	/// this wrapper must refuse to deliver the signal.
-	///
-	/// The protected-pgid boundary itself is asserted against the pure
-	/// [`is_protected_pgid`] predicate instead of by calling
-	/// `kill_process_group`: if the guard ever regressed, a call with pgid 0
-	/// or 1 would really run `kill(0)` / `kill(-1)` and signal this test
-	/// process (or everything it may signal), which must never be a test
-	/// side effect.
+	/// Checked through the predicate: a regressed guard must not signal the test
+	/// run.
 	#[cfg(unix)]
 	#[test]
 	fn protected_pgid_boundary_rejects_own_and_broadcast_groups() {
@@ -1495,11 +1488,7 @@ mod tests {
 		let self_pgid = unsafe { libc::getpgid(0) };
 		assert!(self_pgid > 0, "getpgid(0) failed");
 		for pgid in [-1, 0, 1, self_pgid] {
-			assert!(
-				is_protected_pgid(pgid),
-				"is_protected_pgid must refuse pgid {pgid}: kill(-pgid) would target this process \
-				 or every permitted process",
-			);
+			assert!(is_protected_pgid(pgid), "pgid {pgid} must be refused");
 		}
 	}
 
