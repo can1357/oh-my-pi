@@ -826,6 +826,28 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
 		});
 
+		it.each([
+			["open", false],
+			["closed", true],
+		])("tells a removal that comes with another tool's changed parameters (session %s)", async (_label, resumes) => {
+			const sessionManager = SessionManager.inMemory();
+			let harness = await firstTurn({ model: CARRYING_MODEL, sessionManager });
+			await roster(harness);
+			await harness.session.prompt("added");
+			if (resumes) {
+				harness = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: READ });
+				harness.session.seedHeadSignature();
+			}
+			harness.session.getToolByName("read")!.parameters = parameters({ url: { type: "string" } });
+			await roster(harness, READ);
+			await harness.session.prompt("removed");
+			await roster(harness, READ);
+			await harness.session.prompt("still removed");
+
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: ["read"] } }]);
+			expect(harness.wireTools.at(-1)).toEqual(BOTH);
+		});
+
 		it("takes back a told removal when the tool returns to a model that cannot take a tool back", async () => {
 			const harness = await firstTurn({ model: CARRYING_MODEL });
 			await roster(harness);

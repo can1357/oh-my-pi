@@ -410,6 +410,14 @@ function sameToolNames(left: readonly string[], right: readonly string[]): boole
 	return left.every(name => names.has(name));
 }
 
+/** Starts the input-schema segment, the last one, of an applied-tool signature. */
+const SIGNATURE_SCHEMAS = "\u000b";
+
+/** An applied-tool signature without the tools' input schemas. */
+function signatureWithoutSchemas(signature: string | undefined): string | undefined {
+	return signature?.slice(0, signature.lastIndexOf(SIGNATURE_SCHEMAS));
+}
+
 /** Tool names added/removed by one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message. */
 interface ToolRosterNoticeDetails {
 	added: string[];
@@ -1990,8 +1998,9 @@ export class SessionTools {
 		} else {
 			if (changed) this.#headDrift = true;
 			// A carried removal moves the head's roster but not its signature, so a tool that returns matches it again.
-			if (changed) this.#commitHead(undefined, "tool-change", true);
-			else this.#carryRoster();
+			// Changed schemas alone move no roster either, so a removal that lands with them is still told.
+			if (signatureWithoutSchemas(signature) === signatureWithoutSchemas(this.#headSignature)) this.#carryRoster();
+			else this.#commitHead(undefined, "tool-change", true);
 		}
 		this.#stepNoticesDue = true;
 	}
@@ -3522,8 +3531,9 @@ export class SessionTools {
 		// the rebuild fires and the new tool list reaches the API.
 		const nameSegment = toolNames.join("\u0001");
 		const describeTool = (tool: AgentTool): string =>
-			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}|${parameterHash(tool)}`;
+			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
 		const descriptionSegment = tools.map(describeTool).join("\u0002");
+		const schemaSegment = tools.map(parameterHash).join("\u0002");
 		// MCP inputs come from the surface in scope, so a trigger can hold the committed ones.
 		const surface = this.#promptSurfaceScope.getStore() ?? this.#promptSurface;
 		const mountedMCPRouteSegment = surface.mcpRoutes;
@@ -3545,7 +3555,7 @@ export class SessionTools {
 			.sort()
 			.join("\u0002");
 		const securitySegment = surface.securityEnabled ? "1" : "0";
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}${SIGNATURE_SCHEMAS}${schemaSegment}`;
 	}
 
 	/**
