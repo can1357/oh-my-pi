@@ -12,7 +12,7 @@ import {
 	BtwController,
 	type BtwSpanMessage,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
-import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import { flattenRichText, type RichText, type TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { cfgBtwInject, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { Composer } from "../../../src/ui/composer/composer";
 import { actionKey } from "../../../src/ui/keys/hints";
@@ -22,6 +22,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { propsOf } from "@oh-my-pi/pi-coding-agent/ui/styles/panels/common";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
@@ -2441,7 +2442,11 @@ describe("BtwController inject", () => {
 		expect(note.text()).toContain(BTW_INJECT_LABEL);
 		expect(note.menu).toContain("btw-inject");
 		// One menu offers both sends, so each says how much it sends.
-		expect(note.menuLabels).toEqual(expect.arrayContaining(["Send whole side chat", "Send this request"]));
+		const menuLabels = note.node
+			.children()
+			.flatMap(child => propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(child).actions?.menu ?? [])
+			.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry.label] : []));
+		expect(menuLabels).toEqual(expect.arrayContaining(["Send whole side chat", "Send this request"]));
 		expect(note.clicks("btw-inject")).toContain("omp.btw.inject.action");
 		note.press("btw-inject");
 		note.press("btw-inject");

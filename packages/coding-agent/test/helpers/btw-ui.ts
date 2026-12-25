@@ -104,8 +104,6 @@ export interface NoteView {
 	readonly folded: boolean;
 	/** The ids of its right-click entries. */
 	readonly menu: string[];
-	/** The labels of its right-click entries. */
-	readonly menuLabels: (string | undefined)[];
 	/** Its `outside` action: what Tern sends on a press outside it. */
 	readonly outside: string | undefined;
 	/** The roles of its parts whose click sends `act`, in tree order. */
@@ -146,10 +144,6 @@ function noteView(getRoot: () => UiNode | undefined, block?: TranscriptBlock): N
 		if (!node) throw new Error("Expected a side card");
 		return node;
 	};
-	const entries = () => {
-		const menu = propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(noteHead(current())!).actions?.menu ?? [];
-		return menu.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry] : []));
-	};
 	return {
 		block,
 		get node() {
@@ -163,10 +157,9 @@ function noteView(getRoot: () => UiNode | undefined, block?: TranscriptBlock): N
 			return head !== undefined && (clickOf(head) === "btw-expand" || roleOf(head) === "omp.btw.aside.folded");
 		},
 		get menu() {
-			return entries().map(entry => entry.id);
-		},
-		get menuLabels() {
-			return entries().map(entry => entry.label);
+			const menu =
+				propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(noteHead(current())!).actions?.menu ?? [];
+			return menu.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry.id] : []));
 		},
 		get outside() {
 			return propsOf<{ actions?: { outside?: string } }>(current()).actions?.outside;
