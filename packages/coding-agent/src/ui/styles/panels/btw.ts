@@ -1,11 +1,11 @@
 /** Side-answer look (`omp.btw.inject`) and shared boxed sheet painter (`paintSheet` for `/omfg` and `/cleanse`). */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { imageRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
+import { appendPictures } from "./btw-pictures";
 import { boxRows, hintText, plainText, propsOf, roleOf, termOf } from "./common";
 
 defineRolePainter("col", "omp.btw.inject", (node, cx): Block => {
@@ -68,17 +68,7 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 	}
 	const title = `${(term.title ?? "").replace(/[\r\n]+/g, " ")}${term.copied ? " ✓ Copied" : ""}`;
 	const rows = boxRows(theme, title, content, width);
-	if (!cx.images || !strip) return { rows };
-	const pictures = strip.children();
-	for (const [index, image] of pictures.entries()) {
-		const room = cx.height === undefined ? undefined : cx.height - rows.length;
-		if (room !== undefined && room < 2) break;
-		const height = room === undefined ? undefined : Math.max(1, Math.floor(room / (pictures.length - index)) - 1);
-		const area: PaintContext = height === undefined ? cx : Object.create(cx, { height: { value: height } });
-		const preview = imageRows(image, area, "");
-		if (preview && preview.state !== "fallback") rows.push("", ...preview.rows);
-	}
-	return { rows, fittable: true };
+	return appendPictures(node, cx, rows) ? { rows, fittable: true } : { rows };
 }
 
 defineRolePainter("col", "omp.overlay.btw", paintSheet);
