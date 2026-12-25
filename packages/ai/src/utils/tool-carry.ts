@@ -23,10 +23,12 @@ export function sendsAdditionalTools(model: Model): boolean {
  * Whether `model` sends Anthropic's `tool_addition`/`tool_removal` blocks: its rules allow them, and the request
  * reaches the official endpoint or the provider's own catalog host, or its configuration vouches for the endpoint.
  * Any other endpoint may refuse the block, or drop it with a 200 and leave the model with the old tools.
+ * A `pi-native` client's `baseUrl` is its gateway, which makes this check itself against the real upstream.
  */
 export function sendsAnthropicToolChanges(model: Model): boolean {
 	const compat = model.compat as { supportsMidConversationToolChanges?: boolean } | undefined;
 	if (compat?.supportsMidConversationToolChanges !== true) return false;
+	if (model.transport === "pi-native") return true;
 	const configured = model.compatConfig as { supportsMidConversationToolChanges?: boolean } | undefined;
 	return (
 		configured?.supportsMidConversationToolChanges === true ||

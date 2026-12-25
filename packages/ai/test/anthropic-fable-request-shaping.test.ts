@@ -224,6 +224,12 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			undefined,
 			true,
 		],
+		[
+			"a pi-native gateway, which checks its own upstream",
+			{ baseUrl: "https://gateway.example", transport: "pi-native" },
+			undefined,
+			true,
+		],
 	])(
 		"sends tool changes as message blocks only where they are known to work: %s",
 		async (_, spec, reroute, carried) => {
