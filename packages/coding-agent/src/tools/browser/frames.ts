@@ -261,23 +261,21 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
 			matchOptions(selector),
 		);
-	/** {@link evalFirst} for the frame's content: a read of its `<body>` waits while the document may still get one. */
+	/**
+	 * {@link evalFirst} for the frame's content: a read of its `<body>` waits while the document may still get one. That
+	 * wait takes no {@link matchOptions}, whose fast-fail and timeout hint count matches in the top document.
+	 */
 	const evalContent = (label: string, selector: string, read: (element: Element) => string) =>
 		selector !== "body"
 			? evalFirst(label, selector, read)
-			: hooks.op(
-					label,
-					hooks.quickOpMs,
-					async signal => {
-						const content = await readBody(frame, signal, async () => {
-							const body = await first(selector, signal);
-							return body && (await withHandle(body, found => untilAborted(signal, () => found.evaluate(read))));
-						});
-						// A document that ended without one gets `$eval`'s own refusal, as any selector without a match.
-						return content ?? (await untilAborted(signal, () => frame.$eval(selector, read)));
-					},
-					matchOptions(selector),
-				);
+			: hooks.op(label, hooks.quickOpMs, async signal => {
+					const content = await readBody(frame, signal, async () => {
+						const body = await first(selector, signal);
+						return body && (await withHandle(body, found => untilAborted(signal, () => found.evaluate(read))));
+					});
+					// A document that ended without one gets `$eval`'s own refusal, as any selector without a match.
+					return content ?? (await untilAborted(signal, () => frame.$eval(selector, read)));
+				});
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
 	const actOn = <T>(
 		label: string,
