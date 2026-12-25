@@ -48,7 +48,7 @@
 - Empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them; a clean diagnostics result is retained as verification evidence.
 - No streaming updates, artifact URIs, or background jobs. The inline TUI renderer merges call and result, adds action-aware formatting, and supports collapsed/expanded views.
 - The tool is discoverable rather than eagerly loaded. Read-only actions (`diagnostics`, navigation, hover, symbols, `status`, `capabilities`) request read approval; `rename`, `rename_file`, `code_actions`, `reload`, and `request` request write approval regardless of `apply`.
-- Many validation failures are returned as ordinary text results with `details.success: false`; aborts throw `ToolAbortError` instead.
+- Many validation failures are returned as text results with `details.success: false`, marked `isError`; aborts throw `ToolAbortError` instead.
 
 ## Flow
 
@@ -361,6 +361,8 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 ## Errors
 
+- Every result with `details.success: false` is marked `isError`, so `lsp` run as a shell command exits 1 with the message on stderr.
+- `diagnostics` fails when none of its targets has a server or every server it tried failed. Workspace `reload` and `capabilities` fail when no server responds, except a `reload` that only stops servers the config no longer has. `code_actions` with `apply: true` fails when it applies nothing.
 - Missing or invalid inputs are usually returned as text with `details.success: false`, not thrown:
    - missing `file`/`query`/`new_name`
    - invalid JSON in `payload`
