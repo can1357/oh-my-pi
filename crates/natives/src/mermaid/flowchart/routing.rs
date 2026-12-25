@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-	AsciiEdge, AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection,
+	AsciiEdge, AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection, SubgraphId,
 	grid::get_node_subgraph,
 	pathfinder::{get_path, get_path_avoiding, is_staircase, merge_path, path_cells, straighten},
 };
-use crate::mermaid::text::display_width;
+use crate::mermaid::text::{display_width, max_line_width};
 
 /// Grid distance between adjacent ranks (a 3-cell node block plus one gap).
 const RANK_PITCH: i32 = 4;
@@ -420,6 +420,37 @@ fn required_column_width(
 		needed_half.saturating_mul(2).max(target_span)
 	} else {
 		target_span
+	}
+}
+
+/// Widen a column of a subgraph whose title is wider than its frame.
+pub fn widen_for_title(graph: &mut AsciiGraph, id: SubgraphId) {
+	let sg = &graph.subgraphs[id];
+	let width = |x| graph.column_width.get(&x).copied().unwrap_or(0);
+	let mut starts = vec![0];
+	for x in 0..=graph.column_width.keys().copied().max().unwrap_or(0) {
+		starts.push(starts[x as usize] + width(x));
+	}
+	let boxes = sg.nodes.iter().filter_map(|node| {
+		let first = graph.nodes[*node].grid_coord?.x;
+		let left = starts[first as usize] + width(first) / 2;
+		let right = left + width(first) + width(first + 1);
+		// Subgraphs come before those inside them, whose frames take two cells a
+		// side.
+		let inner = graph.subgraphs[id + 1..].iter();
+		let frames = 2 * inner.filter(|sg| sg.nodes.contains(node)).count() as i32;
+		Some((first, first + 2, left - frames, right + frames))
+	});
+	let Some((first, last, left, right)) =
+		boxes.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)))
+	else {
+		return;
+	};
+	// The title may also take the cell beside the boxes on each side.
+	let lacking = max_line_width(&sg.name) as i32 - (right - left + 3);
+	if lacking > 0 {
+		let column = label_column(graph, first, last);
+		*graph.column_width.entry(column).or_insert(0) += lacking;
 	}
 }
 

@@ -658,6 +658,36 @@ mod tests {
 		);
 	}
 
+	/// A subgraph widens for a title that does not fit, and only as far as it
+	/// needs.
+	#[test]
+	fn subgraph_titles_stay_whole() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let long = "A title wider than any box";
+		for (source, title, cells) in [
+			("LR\nsubgraph S[TITLE]\nA([x]) --> B\nend", long, 26),
+			("TD\nsubgraph S[TITLE]\nA\nend", "界界界界<br>x", 8),
+			("TD\nsubgraph O[Outer]\nsubgraph S[TITLE]\nA\nend\nend\nA --> B", long, 26),
+			("LR\nsubgraph O[TITLE]\nA\nsubgraph S[Inner]\nB\nend\nend\nA --> B", long, 26),
+			(
+				"TD\nsubgraph P[TITLE]\nsubgraph O[Mid]\nsubgraph S[Inner]\nA\nend\nend\nend",
+				"Outer name fits",
+				15,
+			),
+			("LR\nsubgraph O[TITLE]\nA\nsubgraph S[TITLE]\nB\nend\nend\nA --> B", long, 38),
+		] {
+			let source = format!("flowchart {}", source.replace("TITLE", title));
+			let art = render(&source, &options).unwrap();
+			for line in title.split("<br>") {
+				assert!(art.contains(line), "{art}");
+			}
+			let first = title.split("<br>").next().unwrap();
+			let border = art.lines().take_while(|row| !row.contains(first)).last();
+			let top = format!("┌{}┐", "─".repeat(cells));
+			assert!(border.unwrap().contains(&top), "{cells} cells in\n{art}");
+		}
+	}
+
 	/// #16773: a rerouted parallel edge keeps clear of the other edges at both
 	/// of its nodes, whatever the declaration order and layout direction.
 	#[test]
