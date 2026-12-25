@@ -932,7 +932,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				];
 		const selected = rows[rowIndex];
 		return {
-			title: "Agents",
+			title: "Agent settings",
 			subtitle: notice ?? undefined,
 			icon: "users",
 			noun: "agents",
@@ -1425,7 +1425,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		sheetMode() ? (
 			<picker
 				{...handlers}
-				title="Agents"
+				title="Agent settings"
 				subtitle={() => pickerProps().subtitle}
 				icon="users"
 				noun="agents"
@@ -1453,7 +1453,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				}}
 			</picker>
 		) : (
-			<card {...handlers} head="Agents" role="omp.hub.agents">
+			<card {...handlers} head="Agent settings" role="omp.hub.agents">
 				{() => {
 					revision();
 					return untrack(cardChildren);

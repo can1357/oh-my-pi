@@ -357,7 +357,15 @@ function paintAgentsHub(node: UiNode, cx: PaintContext): Block {
 	});
 	const footer = footerRow(theme, term.footer, width - 4);
 	for (const chip of footer.chips) hits.push({ ...chip, row: contentRows + 2, node });
-	const rows = hubFrameRows(theme, width, "Agents", sidebar, body.slice(0, contentRows), footer.row, geometry.sidebar);
+	const rows = hubFrameRows(
+		theme,
+		width,
+		"Agent settings",
+		sidebar,
+		body.slice(0, contentRows),
+		footer.row,
+		geometry.sidebar,
+	);
 	return { rows, hits: [{ row: 0, col: 0, width, height: rows.length, node }, ...hits] };
 }
 

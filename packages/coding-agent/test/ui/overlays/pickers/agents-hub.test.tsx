@@ -110,6 +110,11 @@ async function showHub(host: AgentsHubDeps) {
 	return { ui, reload: () => hub.reload(), [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
 }
 
+test("native /agents is titled for what it configures, apart from the Agent Hub", async () => {
+	await using shown = await showHub(deps("normal"));
+	expect(shown.ui.node("picker").p.title).toBe("Agent settings");
+});
+
 test("native /agents selection targets the clicked agent in its fullscreen menu", async () => {
 	const changed: string[] = [];
 	const host = deps("normal");
