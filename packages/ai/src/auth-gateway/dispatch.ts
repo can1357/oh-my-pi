@@ -194,6 +194,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 	format: string,
 	peer: string,
 	serviceTier: ServiceTier | undefined,
+	onRotation: ((siblingRetryAtMs: number | undefined) => void) | undefined,
 ): Promise<ResolvedApiKey | undefined> {
 	const rotation = await storage.limits.rotate(provider, sessionId, {
 		error,
@@ -202,6 +203,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 		apiKey: oldKey,
 		signal,
 	});
+	onRotation?.(rotation.retryAtMs);
 	logger.debug("auth-gateway rotated credential after provider error", {
 		format,
 		provider,
@@ -247,7 +249,8 @@ function modelKeyOptions(model: Model<Api>, signal: AbortSignal, serviceTier?: S
  * credential session when `opts.client` binds the provider, so refresh,
  * blocking and sibling rotation stay inside its accounts. `onResolvedKey`
  * observes every rotation; routes that retain provider session state use it
- * to re-key the account lease, one-shot routes pass `undefined`.
+ * to re-key the account lease, one-shot routes pass `undefined`. `onRotation`
+ * receives every step (c)'s `CredentialRotation.retryAtMs`.
  */
 export function buildGatewayApiKeyResolver(
 	opts: AuthGatewayCredentialOptions,
@@ -258,6 +261,7 @@ export function buildGatewayApiKeyResolver(
 	format: string,
 	peer: string,
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
+	onRotation?: (siblingRetryAtMs: number | undefined) => void,
 ): ApiKeyResolver {
 	const { storage } = opts;
 	let lastKey = initialKey.apiKey;
@@ -304,6 +308,7 @@ export function buildGatewayApiKeyResolver(
 			format,
 			peer,
 			serviceTier,
+			onRotation,
 		);
 		provenance.record(next);
 		lastKey = next?.apiKey ?? lastKey;

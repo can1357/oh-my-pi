@@ -368,6 +368,8 @@ interface GatewayTurn {
 	stream: boolean;
 	modelId: string;
 	apiKey: ResolvedApiKey;
+	/** When the last rotation left the turn no free account, the epoch ms the first other one it may use unblocks. */
+	siblingRetryAtMs: () => number | undefined;
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
@@ -378,7 +380,8 @@ interface GatewayTurn {
 
 /**
  * A failed turn in its wire's envelope. A 429 whose provider said when to retry, in `message` or in
- * the headers of the thrown `error`, repeats that wait as `Retry-After`.
+ * the headers of the thrown `error`, repeats that wait as `Retry-After`, or the time until another
+ * account the turn may use unblocks when that is sooner.
  */
 function turnErrorResponse(
 	turn: GatewayTurn,
@@ -390,8 +393,9 @@ function turnErrorResponse(
 	const response = turn.wire.errorResponse(status, type, message);
 	if (status === 429) {
 		const detail = appendRetryAfterHint(message, getHeadersFromError(error));
-		const retryAfterMs = extractProviderRetryHint(turn.model.provider, detail, turn.model.baseUrl) ?? 0;
-		const seconds = Math.ceil(retryAfterMs / 1000);
+		const providerWaitMs = extractProviderRetryHint(turn.model.provider, detail, turn.model.baseUrl) ?? 0;
+		const siblingWaitMs = (turn.siblingRetryAtMs() ?? Number.POSITIVE_INFINITY) - Date.now();
+		const seconds = Math.ceil(Math.min(providerWaitMs, siblingWaitMs) / 1000);
 		// Provider text can name any number; `Retry-After` only takes decimal digits.
 		if (seconds > 0 && Number.isSafeInteger(seconds)) response.headers.set("Retry-After", String(seconds));
 	}
@@ -641,6 +645,7 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
+	let siblingRetryAtMs: number | undefined;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -650,6 +655,9 @@ async function handleFormatEndpoint(
 		route.label,
 		peer,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		retryAtMs => {
+			siblingRetryAtMs = retryAtMs;
+		},
 	);
 
 	return runGatewayTurn({
@@ -661,6 +669,7 @@ async function handleFormatEndpoint(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		siblingRetryAtMs: () => siblingRetryAtMs,
 		lease,
 		controller,
 		requestId,
@@ -760,6 +769,7 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	let siblingRetryAtMs: number | undefined;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -769,6 +779,9 @@ async function handlePiNative(
 		"pi-native",
 		peer,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
+		retryAtMs => {
+			siblingRetryAtMs = retryAtMs;
+		},
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
 		delete streamOpts.temperature;
@@ -792,6 +805,7 @@ async function handlePiNative(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		siblingRetryAtMs: () => siblingRetryAtMs,
 		lease,
 		controller,
 		requestId,
