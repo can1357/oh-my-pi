@@ -60,8 +60,12 @@ await record({
 });
 const agent = args.includes("--agent") ? args[args.indexOf("--agent") + 1] : "";
 const profile = await Bun.file(path.join(os.homedir(), ".gemini", "config", "agents", `${agent}.md`)).text();
-const locked = args.includes("--sandbox") && profile.includes("excludeDefaultComponents: true") &&
-	(agent === "agy-image" ? profile.includes("inheritCustomizations: false") : profile.includes("inheritCustomizations: true"));
+const locked =
+	args.includes("--sandbox") &&
+	profile.includes("excludeDefaultComponents: true") &&
+	(agent === "agy-image"
+		? profile.includes("inheritCustomizations: false")
+		: profile.includes("inheritCustomizations: true"));
 let sessionId = "";
 const config = [
 	{
