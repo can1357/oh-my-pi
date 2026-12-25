@@ -8,6 +8,7 @@ import * as modesSettings from "../modes/settings";
 import * as sessionSettings from "../session/settings";
 import * as advisorSettings from "../advisor/settings";
 import * as configModelSettings from "./model-settings";
+import * as judgmentSettings from "../judgment/settings";
 import * as sessionContextSettings from "../session/context-settings";
 import * as memoryBackendSettings from "../memory-backend/settings";
 import * as memoriesSettings from "../memories/settings";
@@ -51,6 +52,7 @@ import * as auxiliaryModelPolicy from "./auxiliary-model-policy";
 
 const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	configModelSettings,
+	judgmentSettings,
 	modesSettings,
 	sessionSettings,
 	telemetrySettings,

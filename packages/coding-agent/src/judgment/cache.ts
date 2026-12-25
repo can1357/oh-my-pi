@@ -7,10 +7,11 @@
  * provider request. Questions are answered independently of their siblings,
  * so a later request that re-asks any question about an identical state under
  * the same model is answered locally for free, and only its unanswered
- * questions reach the provider. The daemon keeps the newest `JUDGMENT_SAMPLES_PER_QUESTION`
- * answers for each question across all models. Once a journaled state's last answer ages out, its hash may no longer
- * resolve. Billed requests for retained states keep their original `results`, even when some
- * referenced answers have been pruned.
+ * questions reach the provider. Unless `judgment.pruneCache` is off, the daemon keeps the newest
+ * `JUDGMENT_SAMPLES_PER_QUESTION` answers for each question across all models. Once a journaled
+ * state's last answer ages out, its hash may no longer resolve. Billed requests for retained states
+ * keep their `results` even when some referenced answers have been pruned; requests migrated from
+ * v1 omit answers that were already missing.
  *
  * ```text
  * judgment_state    (id, hash = sha256(canonical state), content = zstd(canonical state), created_at)

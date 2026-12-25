@@ -88,7 +88,8 @@ async function printEntries(entries: [AnySetting, unknown][], json: boolean | un
 	if (json) {
 		const result: Record<string, { value?: unknown; redacted?: true; type: string; description: string }> = {};
 		for (const [setting, value] of entries) {
-			const meta = { type: setting.type, description: setting.ui?.description ?? "" };
+			const note = setting.definition.note?.();
+			const meta = { type: setting.type, description: setting.ui?.description ?? "", ...(note ? { note } : {}) };
 			result[setting.id] = isRedacted(setting, value) ? { redacted: true, ...meta } : { value, ...meta };
 		}
 		await writeStdout(`${JSON.stringify(result, null, 2)}\n`);
@@ -96,8 +97,17 @@ async function printEntries(entries: [AnySetting, unknown][], json: boolean | un
 	}
 	for (const [setting, value] of entries) {
 		const valueStr = isRedacted(setting, value) ? REDACTED : formatValue(value);
-		console.log(`  ${chalk.white(setting.id)} = ${valueStr} ${chalk.dim(typeDisplay(setting))}`);
+		const note = setting.definition.note?.();
+		console.log(
+			`  ${chalk.white(setting.id)} = ${valueStr} ${chalk.dim(note ? `${typeDisplay(setting)} ${note}` : typeDisplay(setting))}`,
+		);
 	}
+}
+
+/** Says on stderr, keeping stdout to the value, when `setting` is read from one fixed config (`note` in its definition). */
+function warnNote(setting: AnySetting): void {
+	const note = setting.definition.note?.();
+	if (note) console.error(chalk.yellow(note));
 }
 
 export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
@@ -170,7 +180,13 @@ function handleGet(key: string | undefined, json: boolean | undefined): void {
 	if (json) {
 		console.log(
 			JSON.stringify(
-				{ key: setting.id, value, type: setting.type, description: setting.ui?.description ?? "" },
+				{
+					key: setting.id,
+					value,
+					type: setting.type,
+					description: setting.ui?.description ?? "",
+					note: setting.definition.note?.(),
+				},
 				null,
 				2,
 			),
@@ -178,6 +194,7 @@ function handleGet(key: string | undefined, json: boolean | undefined): void {
 		return;
 	}
 	console.log(formatValue(value));
+	warnNote(setting);
 }
 
 async function writeSetting(write: () => void): Promise<void> {
@@ -199,12 +216,15 @@ async function handleSet(key: string | undefined, value: string | undefined, jso
 	const saved = layerValue(settings.getGlobalSettings(), setting);
 	const shadow = shadowingSource(setting);
 	if (json) {
-		console.log(JSON.stringify({ key: setting.id, value: saved, ...shadow?.json }));
+		console.log(
+			JSON.stringify({ key: setting.id, value: saved, ...shadow?.json, note: setting.definition.note?.() }),
+		);
 		return;
 	}
 	const { symbols } = currentTheme();
 	console.log(chalk.green(`${symbols.symbol("status.success")} Set ${setting.id} = ${formatValue(saved)}`));
 	if (shadow) console.log(chalk.yellow(`${symbols.symbol("status.warning")} ${shadow.message}`));
+	warnNote(setting);
 }
 
 /** Where the effective value comes from when it is not the global config (or the default), if anywhere. */
@@ -233,9 +253,11 @@ async function handleReset(key: string | undefined, json: boolean | undefined): 
 	const value = setting.get(settings);
 	const redacted = isRedacted(setting, value);
 	if (json) {
-		console.log(JSON.stringify(redacted ? { key: setting.id, redacted: true } : { key: setting.id, value }));
+		const shown = redacted ? { redacted: true } : { value };
+		console.log(JSON.stringify({ key: setting.id, ...shown, note: setting.definition.note?.() }));
 		return;
 	}
 	const shown = redacted ? REDACTED : formatValue(value);
 	console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} Reset ${setting.id} to ${shown}`));
+	warnNote(setting);
 }

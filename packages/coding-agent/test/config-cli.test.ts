@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import * as path from "node:path";
 import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { expectConfigExit, runConfig, runConfigJson, useTempAgentDir } from "./helpers/ucodingagen22";
 
 const agentDir = useTempAgentDir("omp-config-cli-");
@@ -160,5 +163,30 @@ describe("config list --scope", () => {
 
 	it("rejects --scope on actions other than list", async () => {
 		await expectConfigExit({ action: "set", key: "compaction.enabled", value: "false", flags: { scope: "project" } });
+	});
+});
+
+describe("a setting read from one fixed config", () => {
+	const key = "judgment.pruneCache";
+	// The daemon falls back to config.yaml; naming config.yml alone would make its users shadow their config.
+	const note = expect.stringContaining(
+		`${path.join(os.homedir(), ".omp", "agent", "config.yml")} (or config.yaml when that is missing)`,
+	);
+
+	it("names that file when another agent directory or an overlay supplies the value, and stays out of the panel", async () => {
+		// This agent directory is not the config root's own, so the saved value does not count.
+		expect(await runConfigJson({ action: "set", key, value: "true", flags: {} })).toEqual({ key, value: true, note });
+		expect(await Bun.file(path.join(agentDir(), "config.yml")).text()).toContain("pruneCache: true");
+
+		resetSettingsForTest();
+		const overlay = path.join(agentDir(), "overlay.yml");
+		await Bun.write(overlay, "judgment:\n  pruneCache: false\n");
+		expect(await runConfigJson({ action: "get", key, flags: { config: [overlay] } })).toMatchObject({
+			value: false,
+			note,
+		});
+		const listed = await runConfigJson({ action: "list", flags: {} });
+		expect(listed[key]).toMatchObject({ value: false, note });
+		expect(createSettingsHost().entries.map(entry => entry.path)).not.toContain(key);
 	});
 });

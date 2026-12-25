@@ -5,9 +5,10 @@
  * Each batch of at most {@link BATCH_SIZE} rows is one `BEGIN IMMEDIATE` transaction that copies,
  * remaps legacy answer ids through `judgment_legacy_answer`, and deletes the source rows, checking
  * that every deleted row was copied: an aborted run loses nothing and resumes where it stopped.
- * Answers go first, then billed requests (their `results` rewritten through the map), then states no
- * row references. Once v1 is empty its tables are dropped and one full `VACUUM` switches the file to
- * incremental auto-vacuum (`judgment_vacuum_pending` marks that step as owed across restarts).
+ * Answers go first, then billed requests (their `results` rewritten through the map, without ids whose
+ * legacy answer is missing), then states no row references. Once v1 is empty its tables are dropped and
+ * one full `VACUUM` switches the file to incremental auto-vacuum (`judgment_vacuum_pending` marks that
+ * step as owed across restarts).
  */
 import { Database } from "bun:sqlite";
 import {
@@ -68,14 +69,7 @@ function drainBatch(db: Database): boolean {
 	const usage = batchEnd(db, "usage", "id");
 	if (usage !== null) {
 		copyStates(db, "s.id IN (SELECT state FROM usage WHERE id<=?)", usage);
-		// Don't silently discard a billed result if its legacy answer is missing.
-		if (
-			db
-				.query(`SELECT 1 FROM usage u, json_each(u.results) r WHERE u.id<=? AND NOT EXISTS
- (SELECT 1 FROM judgment_legacy_answer WHERE legacy=r.value) LIMIT 1`)
-				.get(usage)
-		)
-			throw new Error("legacy judgment usage references a missing answer");
+		// The join drops ids whose legacy answer is missing; the billed request itself is still copied.
 		const copied = db
 			.query(`INSERT INTO judgment_usage(state,results,provider,model,input_tokens,output_tokens,price,created_at)
  SELECT s.id,(SELECT json_group_array(m.answer ORDER BY r.key) FROM json_each(u.results) r JOIN judgment_legacy_answer m ON m.legacy=r.value),
@@ -99,8 +93,11 @@ CREATE TABLE IF NOT EXISTS judgment_vacuum_pending (id INTEGER PRIMARY KEY)`);
 	return false;
 }
 
-/** Daemon maintenance only. Every batch is restartable, including the final disk-space reclamation. */
-export async function migrateJudgmentCache(dbPath: string): Promise<void> {
+/**
+ * Daemon maintenance only. Every batch is restartable, including the final disk-space reclamation.
+ * `prune` applies the retention limits (`judgment.pruneCache`); without it no state or billing row is deleted.
+ */
+export async function migrateJudgmentCache(dbPath: string, prune: boolean): Promise<void> {
 	if (!(await Bun.file(dbPath).exists())) return;
 	using db = new Database(dbPath, { readwrite: true, create: false });
 	await workerBatch(() => initializeJudgmentCache(db));
@@ -108,7 +105,7 @@ export async function migrateJudgmentCache(dbPath: string): Promise<void> {
 	while (await workerBatch(batch.immediate)) await Bun.sleep(0);
 
 	await workerBatch(() => db.run(JUDGMENT_SAMPLE_INDEX_SQL));
-	await pruneJudgmentCache(db);
+	await pruneJudgmentCache(db, prune);
 	if (vacuumPending(db)) {
 		const mode = db.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()!.auto_vacuum;
 		if (mode !== 2) await workerBatch(() => db.run("PRAGMA auto_vacuum=INCREMENTAL; VACUUM"));
