@@ -2040,7 +2040,7 @@ describe("BtwController while working", () => {
 		await controller.flush();
 		await drain();
 
-		// The aside card has full menu/tools: manual "Steer with this" escape hatch when model did not emit <inject>.
+		// The aside card has full menu/tools: manual "Send whole side chat" escape hatch when model did not emit <inject>.
 		const asideNote = notesIn(ctx.shell).find(card => card.text().includes("is foo updated?"))!;
 		expect(asideNote.menu).toContain("btw-steer");
 		expect(asideNote.menu).toContain("btw-reply");
@@ -2440,6 +2440,8 @@ describe("BtwController inject", () => {
 		const note = noteIn(ctx.shell);
 		expect(note.text()).toContain(BTW_INJECT_LABEL);
 		expect(note.menu).toContain("btw-inject");
+		// One menu offers both sends, so each says how much it sends.
+		expect(note.menuLabels).toEqual(expect.arrayContaining(["Send whole side chat", "Send this request"]));
 		expect(note.clicks("btw-inject")).toContain("omp.btw.inject.action");
 		note.press("btw-inject");
 		note.press("btw-inject");
