@@ -18,7 +18,7 @@ import {
 	startConsoleInputReader,
 } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import { isDarkBackground } from "../caps/color";
+import { isDarkBackground, type Rgb } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
@@ -36,7 +36,7 @@ import type {
 	TerminalPort,
 	TerminalStdinListenerMap,
 } from "../io";
-import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
+import { isOrcaPane, isTernPane, TERMINAL_PROFILES } from "../caps/identity";
 import { windowsTerminalCellAspect } from "../caps/windows-terminal";
 import {
 	type Env,
@@ -223,13 +223,22 @@ const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
 /**
- * Bounded re-queries after the macOS appearance notification: it reaches the
- * observer and Terminal.app's profile switch at the same moment, so the first
- * OSC 11 reply can still describe the old background.
+ * Bounded re-queries after an appearance switch whose OSC 11 answer may lag it:
+ * the macOS notification reaches the observer and Terminal.app's profile switch
+ * at the same moment, and Orca's viewer pushes its new colors to the PTY owner
+ * apart from the CSI ?997 it sends, so the first reply can still describe the
+ * old background.
  */
-const MACOS_APPEARANCE_REPROBE_DELAYS_MS = [25, 50, 100, 250, 500, 1000] as const;
+const APPEARANCE_REPROBE_DELAYS_MS = [25, 50, 100, 250, 500, 1000] as const;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
 const WINDOWS_APPEARANCE_POLL_MS = 30_000;
+/**
+ * Orca drops a pane's Mode 2031 subscription when the pane reattaches or parks and never
+ * notifies a hidden pane, so its background is polled too. Its PTY owner answers OSC 11
+ * itself (no round trip to the viewer), which makes a shorter interval than Windows
+ * Terminal's cheap.
+ */
+const ORCA_APPEARANCE_POLL_MS = 12_000;
 const CPR_TIMEOUT_MS = 500;
 /**
  * WezTerm sizes emoji presentation selectors only from Unicode 14 on: save its
@@ -283,6 +292,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #ptyOwnsSize: boolean;
 	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
 	readonly #windowsTerminal: boolean;
+	/** An Orca pane: Mode 2031 works but its DECRQM says not, and notifications get lost (see `ORCA_APPEARANCE_POLL_MS`). */
+	readonly #orcaPane: boolean;
 	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
 	readonly #macAppearanceWatcher: MacAppearanceWatcherFactory;
 	#baseline: TerminalCapabilities;
@@ -344,7 +355,12 @@ export class ProcessTerminalInput implements TerminalInput {
 	#reportedDark: boolean | null = null;
 	/** Native appearance watcher for macOS terminals without Mode 2031 notifications (Terminal.app). */
 	#macAppearance: MacAppearanceWatcher | undefined;
-	#macAppearanceReprobes: Array<() => void> = [];
+	#appearanceReprobes: Array<() => void> = [];
+	/**
+	 * The re-query burst after an Orca CSI ?997: an OSC 11 answer that contradicts the reported mode may
+	 * predate the switch, so the latest such answer is held, and published only if the burst ends on it.
+	 */
+	#schemeBurst: { readonly dark: boolean; held: Rgb | null; final: boolean } | null = null;
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
@@ -410,6 +426,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#tmux = options.tmux ?? spawnTmux;
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
 		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
+		this.#orcaPane = isOrcaPane(env);
 		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
 		this.#macAppearanceWatcher = options.macAppearance ?? watchMacAppearance;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
@@ -542,7 +559,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	/**
 	 * Leave echo off and keep consuming bytes after the last frame and surface close.
 	 * Only TSP has asynchronous frame acks: fence it with DA1, behind all older
-	 * probe sentinels. A plain terminal needs no new query (or reply) on exit.
+	 * probe sentinels. A plain terminal needs no new query (or reply) on exit, but
+	 * an Orca pane's appearance query still in flight (it is polled) is waited out:
+	 * its replies would land in the next program as text.
 	 */
 	drainInput(flush: () => Promise<void>): Promise<void> {
 		if (this.#drain) return this.#drain.promise;
@@ -551,7 +570,9 @@ export class ProcessTerminalInput implements TerminalInput {
 			return flush();
 		}
 		const fence = this.#capabilities.tsp || this.tspExpected;
-		let pending = fence ? this.#unansweredDa1 + 1 : 0;
+		const appearanceQuery = this.#orcaPane ? this.#backgroundQuery : null;
+		let pending = appearanceQuery ? this.#sentinels.indexOf(appearanceQuery) + 1 : 0;
+		if (fence) pending = this.#unansweredDa1 + 1;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let flushed = false;
 		let finished = false;
@@ -994,6 +1015,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#rearmPasteOnInput = false;
 			this.#port.write("\x1b[?2004h");
 		}
+		// Orca may have shown this pane after a switch it never reported: catch up on focus.
+		if (event.type === "focus" && event.focused && this.#orcaPane && this.#reportFocus) {
+			void this.#queryBackground();
+		}
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -1127,8 +1152,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);
-		if (pollable && !this.#colorSchemeReports) this.#pollAppearance();
-		if (this.#platform === "darwin" && !this.#colorSchemeReports) this.#startMacAppearanceFallback();
+		if (this.#orcaPane) this.#pollAppearance(ORCA_APPEARANCE_POLL_MS);
+		else if (pollable && !this.#colorSchemeReports) this.#pollAppearance(WINDOWS_APPEARANCE_POLL_MS);
+		if (this.#platform === "darwin" && !this.#notifiesAppearance) this.#startMacAppearanceFallback();
 		if (this.#emojiProbeNeeded()) this.#probeEmojiWidth();
 	}
 
@@ -1192,10 +1218,16 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#decoder.cprPending = this.#cpr !== null || probing;
 	}
 
-	#pollAppearance(): void {
-		this.#schedule(WINDOWS_APPEARANCE_POLL_MS, () => {
+	/** Mode 2031 notifications reach us dependably (Orca loses some; see `ORCA_APPEARANCE_POLL_MS`). */
+	get #notifiesAppearance(): boolean {
+		return this.#colorSchemeReports && !this.#orcaPane;
+	}
+
+	/** Re-query the background every `ms` until stop (`#schedule` timers are cancelled there). */
+	#pollAppearance(ms: number): void {
+		this.#schedule(ms, () => {
 			void this.#queryBackground();
-			this.#pollAppearance();
+			this.#pollAppearance(ms);
 		});
 	}
 
@@ -1207,7 +1239,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	 * first reply can still describe the old background.
 	 */
 	#startMacAppearanceFallback(): void {
-		if (this.#macAppearance || this.#platform !== "darwin" || this.#colorSchemeReports) return;
+		if (this.#macAppearance || this.#platform !== "darwin" || this.#notifiesAppearance) return;
 		let active = true;
 		let initial = true;
 		try {
@@ -1217,7 +1249,7 @@ export class ProcessTerminalInput implements TerminalInput {
 					initial = false;
 					return;
 				}
-				this.#reprobeMacAppearance();
+				this.#reprobeAppearance();
 			});
 			this.#macAppearance = {
 				stop: () => {
@@ -1233,7 +1265,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	#stopMacAppearanceFallback(): void {
-		this.#cancelMacAppearanceReprobes();
+		this.#cancelAppearanceReprobes();
 		const observer = this.#macAppearance;
 		this.#macAppearance = undefined;
 		if (!observer) return;
@@ -1246,22 +1278,25 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 	}
 
-	#cancelMacAppearanceReprobes(): void {
-		for (const cancel of this.#macAppearanceReprobes) cancel();
-		this.#macAppearanceReprobes = [];
+	#cancelAppearanceReprobes(): void {
+		for (const cancel of this.#appearanceReprobes) cancel();
+		this.#appearanceReprobes = [];
+		this.#schemeBurst = null;
 	}
 
-	#reprobeMacAppearance(): void {
-		this.#cancelMacAppearanceReprobes();
+	#reprobeAppearance(): void {
+		this.#cancelAppearanceReprobes();
 		if (!this.#started) return;
 		this.refreshAppearance();
-		for (const delay of MACOS_APPEARANCE_REPROBE_DELAYS_MS) {
+		for (const delay of APPEARANCE_REPROBE_DELAYS_MS) {
 			const cancel = this.#schedule(delay, () => {
-				const index = this.#macAppearanceReprobes.indexOf(cancel);
-				if (index >= 0) this.#macAppearanceReprobes.splice(index, 1);
+				const index = this.#appearanceReprobes.indexOf(cancel);
+				if (index >= 0) this.#appearanceReprobes.splice(index, 1);
+				// The answer to the last re-query ends a scheme burst.
+				if (this.#appearanceReprobes.length === 0 && this.#schemeBurst) this.#schemeBurst.final = true;
 				if (this.#started) this.refreshAppearance();
 			});
-			this.#macAppearanceReprobes.push(cancel);
+			this.#appearanceReprobes.push(cancel);
 		}
 	}
 
@@ -1276,6 +1311,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			if (this.#backgroundQueued) {
 				this.#backgroundQueued = false;
 				void this.#queryBackground();
+			} else if (this.#schemeBurst?.final) {
+				const { held } = this.#schemeBurst;
+				this.#schemeBurst = null;
+				if (held) this.#update({ background: held, dark: isDarkBackground(held) });
 			}
 		});
 		this.#backgroundQuery = this.#sentinels.at(-1) ?? null;
@@ -1367,12 +1406,23 @@ export class ProcessTerminalInput implements TerminalInput {
 			case "color": {
 				if (reply.index !== 11 || !reply.rgb || !this.#backgroundTrusted) return;
 				// A multiplexer's own CSI ?997 report outranks the host background's luminance.
-				this.#update({ background: reply.rgb, dark: this.#reportedDark ?? isDarkBackground(reply.rgb) });
+				const dark = this.#reportedDark ?? isDarkBackground(reply.rgb);
+				const burst = this.#schemeBurst;
+				if (burst) {
+					burst.held = dark === burst.dark ? null : reply.rgb;
+					if (burst.held) return;
+				}
+				this.#update({ background: reply.rgb, dark });
 				return;
 			}
 			case "colorScheme": {
 				if (this.#schemeOwner) this.#reportedDark = reply.dark;
 				this.#update({ dark: reply.dark });
+				if (this.#orcaPane) {
+					this.#reprobeAppearance();
+					this.#schemeBurst = { dark: reply.dark, held: null, final: false };
+					return;
+				}
 				this.#schemeDebounce?.();
 				this.#schemeDebounce = this.#schedule(SCHEME_DEBOUNCE_MS, () => {
 					this.#schemeDebounce = null;
@@ -1469,9 +1519,10 @@ export class ProcessTerminalInput implements TerminalInput {
 				}
 				return;
 			case 2031:
-				if (on && !this.#colorSchemeReports) {
+				// Orca implements Mode 2031 but answers its DECRQM with 0.
+				if ((on || this.#orcaPane) && !this.#colorSchemeReports) {
 					this.#colorSchemeReports = true;
-					this.#stopMacAppearanceFallback();
+					if (this.#notifiesAppearance) this.#stopMacAppearanceFallback();
 					this.#port.write("\x1b[?2031h");
 				}
 				return;

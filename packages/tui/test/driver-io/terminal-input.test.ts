@@ -34,6 +34,7 @@ const DA1 = "\x1b[?62;22c";
 const KITTY = { KITTY_WINDOW_ID: "1" };
 const TMUX = { TMUX: "/tmp/t,1,0" };
 const WIN32 = { conpty: true, nativeWindowsConsole: true, platform: "win32" } as const;
+const ORCA = { env: { TERM_PROGRAM: "Orca", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, platform: "linux" } as const;
 
 /** A controllable macOS appearance watcher that records starts and stops. */
 function macWatcher() {
@@ -556,6 +557,170 @@ describe("ProcessTerminalInput probe replies", () => {
 		const before = h.backgroundQueries();
 		h.clock.advance(30_000);
 		expect(h.backgroundQueries()).toBe(before + 1);
+	});
+
+	it("subscribes to Mode 2031 in an Orca pane though its DECRQM answers 0, and unsubscribes on stop", async () => {
+		const h = begin(ORCA);
+		h.feed("\x1b[?2031;0$y");
+		expect(h.out()).toContain("\x1b[?2031h");
+		h.writes.length = 0;
+		await h.input.stop();
+		expect(h.out()).toContain("\x1b[?2031l");
+
+		const other = begin({ platform: "linux" });
+		other.feed("\x1b[?2031;0$y");
+		expect(other.out()).not.toContain("\x1b[?2031h");
+		other.writes.length = 0;
+		await other.input.stop();
+		expect(other.out()).not.toContain("\x1b[?2031l");
+	});
+
+	it("polls the background in an Orca pane despite Mode 2031, until stopped", async () => {
+		const h = begin(ORCA);
+		h.feed("\x1b[?2031;0$y");
+		h.settle();
+		const before = h.backgroundQueries();
+		h.clock.advance(11_999);
+		expect(h.backgroundQueries()).toBe(before);
+		h.clock.advance(1);
+		expect(h.backgroundQueries()).toBe(before + 1);
+		h.feed(DA1);
+		h.clock.advance(12_000);
+		expect(h.backgroundQueries()).toBe(before + 2);
+		h.feed(DA1);
+		await h.input.stop();
+		h.clock.advance(10 * 60_000);
+		expect(h.backgroundQueries()).toBe(before + 2);
+
+		// Windows Terminal, the other polled terminal, stops being polled once it reports Mode 2031.
+		const other = begin({ platform: "win32", env: { WT_SESSION: "x" }, conpty: true, nativeWindowsConsole: false });
+		other.feed("\x1b[?2031;2$y");
+		other.settle();
+		const otherBefore = other.backgroundQueries();
+		other.clock.advance(10 * 60_000);
+		expect(other.backgroundQueries()).toBe(otherBefore);
+	});
+
+	it("keeps the macOS appearance fallback in an Orca pane after subscribing to Mode 2031", async () => {
+		const watcher = macWatcher();
+		const h = setup({ ...ORCA, platform: "darwin", macAppearance: watcher.macAppearance });
+		const starting = h.input.start();
+		h.feed("\x1b[?2031;0$y", DA1, DA1, DA1);
+		await starting;
+		expect(h.out()).toContain("\x1b[?2031h");
+		expect(watcher.starts()).toBe(1);
+		h.input.stop();
+		expect(watcher.stops()).toBe(1);
+	});
+
+	it("re-queries the background on focus-in in an Orca pane that reports focus", async () => {
+		const h = await started(ORCA);
+		const before = h.backgroundQueries();
+		h.feed("\x1b[I");
+		expect(h.backgroundQueries()).toBe(before);
+		h.input.setMouse("off", true);
+		h.feed("\x1b[O");
+		expect(h.backgroundQueries()).toBe(before);
+		h.feed("\x1b[I");
+		expect(h.backgroundQueries()).toBe(before + 1);
+
+		const other = await started({ platform: "linux" });
+		other.input.setMouse("off", true);
+		const otherBefore = other.backgroundQueries();
+		other.feed("\x1b[I");
+		expect(other.backgroundQueries()).toBe(otherBefore);
+	});
+
+	describe("after an Orca Mode 2031 notification", () => {
+		const DARK = "\x1b]11;rgb:0000/0000/0000\x07";
+		const LIGHT = "\x1b]11;rgb:ffff/ffff/ffff\x07";
+		const BURST_DELAYS = [25, 50, 100, 250, 500, 1000];
+
+		/** Started in an Orca pane on a dark background; `darks()` lists the published appearances since. */
+		async function orcaPane() {
+			const h = await started(ORCA);
+			h.feed(DA1); // Settle the startup emoji-width probe sentinel.
+			h.feed(DARK);
+			const from = h.capabilities.length;
+			const darks = () => {
+				const published: boolean[] = [];
+				for (const { dark } of h.capabilities.slice(from)) if (published.at(-1) !== dark) published.push(dark);
+				return published;
+			};
+			return { ...h, darks };
+		}
+
+		it("re-queries the background in a bounded burst and never republishes the stale appearance", async () => {
+			const h = await orcaPane();
+			const before = h.backgroundQueries();
+			h.feed("\x1b[?997;2n");
+			let queries = before + 1;
+			expect(h.backgroundQueries()).toBe(queries);
+			// Orca's PTY owner can still answer with the old background before the viewer's colors reach it.
+			h.feed(DARK, DA1);
+			for (const [i, delay] of BURST_DELAYS.entries()) {
+				h.clock.advance(delay);
+				queries++;
+				expect(h.backgroundQueries()).toBe(queries);
+				h.feed(i < 2 ? DARK : LIGHT, DA1);
+			}
+			expect(h.darks()).toEqual([false]);
+			expect(h.input.capabilities.background).toEqual({ r: 255, g: 255, b: 255 });
+			// Bounded: nothing more until the regular poll (12 s after start).
+			h.clock.advance(10_000);
+			expect(h.backgroundQueries()).toBe(queries);
+		});
+
+		it("settles on the background once every answer of the burst contradicts the notification", async () => {
+			const h = await orcaPane();
+			h.feed("\x1b[?997;2n", DARK, DA1);
+			for (const [i, delay] of BURST_DELAYS.entries()) {
+				h.clock.advance(delay);
+				h.feed(DARK);
+				expect(h.input.capabilities.dark).toBe(false);
+				h.feed(DA1);
+				expect(h.input.capabilities.dark).toBe(i === BURST_DELAYS.length - 1);
+			}
+			expect(h.darks()).toEqual([false, true]);
+		});
+	});
+
+	it("waits at handoff for the DA1 reply of an appearance poll still in flight", async () => {
+		const h = await started(ORCA);
+		h.feed(DA1); // Settle the startup emoji-width probe sentinel.
+		const before = h.backgroundQueries();
+		h.clock.advance(12_000);
+		expect(h.backgroundQueries()).toBe(before + 1);
+		let drained = false;
+		const draining = h.input
+			.drainInput(async () => {})
+			.then(() => {
+				drained = true;
+			});
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		h.clock.advance(100);
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(drained).toBe(false);
+		h.feed("\x1b]11;rgb:0000/0000/0000\x07", DA1);
+		h.clock.advance(50);
+		await draining;
+		expect(h.received).toEqual([]);
+	});
+
+	it("drains a plain terminal that ignores DA1 after the quiet window, appearance query or not", async () => {
+		const h = begin({ platform: "linux" });
+		h.clock.advance(250); // Start gives up on the unanswered probes.
+		h.input.refreshAppearance();
+		let drained = false;
+		void h.input
+			.drainInput(async () => {})
+			.then(() => {
+				drained = true;
+			});
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		h.clock.advance(50);
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(drained).toBe(true);
 	});
 
 	it("applies DEC 2048 in-band resize reports and the cell size they imply", () => {

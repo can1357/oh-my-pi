@@ -15,6 +15,7 @@ import { detectTerminal } from "../../src/driver/caps/detect";
 import {
 	detectTerminalId,
 	emojiSupportFor,
+	isOrcaPane,
 	replaysPromptMarks,
 	resolveJamoWidth,
 	type TerminalId,
@@ -129,6 +130,38 @@ describe("terminal identity", () => {
 	] as const)("replays prompt marks for %j: %s", (env, expected) => {
 		const { identity } = detectTerminal(env, { platform: "darwin", tmux: () => null });
 		expect(replaysPromptMarks(identity)).toBe(expected);
+	});
+
+	it.each([
+		[{ TERM_PROGRAM: "Orca", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, true],
+		[{ TERM_PROGRAM: "Orca" }, true],
+		[{ ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, true],
+		// An emulator launched from an Orca shell inherits the pane ids, and TERM_PROGRAM unless it sets its own.
+		[{ TERM_PROGRAM: "vscode", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, false],
+		[
+			{ KITTY_WINDOW_ID: "1", TERM: "xterm-kitty", TERM_PROGRAM: "Orca", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" },
+			false,
+		],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-kitty", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, false],
+		[
+			{
+				ALACRITTY_WINDOW_ID: "1",
+				TERM: "alacritty",
+				TERM_PROGRAM: "Orca",
+				ORCA_PANE_KEY: "p",
+				ORCA_WORKTREE_ID: "w",
+			},
+			false,
+		],
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "alacritty", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, false],
+		[{ TERM: "xterm-256color", COLORTERM: "truecolor", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, true],
+		// tmux in an Orca pane answers for itself.
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, false],
+		[{ TERM: "tmux-256color", ORCA_PANE_KEY: "p", ORCA_WORKTREE_ID: "w" }, false],
+		[{ ORCA_PANE_KEY: "p" }, false],
+		[{}, false],
+	] as const)("Orca pane for %j: %s", (env, expected) => {
+		expect(isOrcaPane(env)).toBe(expected);
 	});
 });
 
