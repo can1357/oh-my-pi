@@ -34,13 +34,13 @@ export function describeFallbackCause(cause: RetryFallbackCause): string | undef
  * side as its model and effort, then its reason as a sanitized, bounded preview.
  */
 export function describeFallbackApplied(
-	event: { from: string; fromLabel?: string; to: string; reason?: string },
+	event: { from: string; fromLabel?: string; to: string; toLabel?: string; reason?: string },
 	modelLookup: Pick<RetryFallbackModelLookup, "find">,
 ): string {
 	const reason = event.reason
 		? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 		: "";
-	const to = formatRetryFallbackSelectorLabel(event.to, modelLookup);
+	const to = event.toLabel ?? formatRetryFallbackSelectorLabel(event.to, modelLookup);
 	return `Fallback: ${event.fromLabel ?? event.from} -> ${to}${reason}`;
 }
 

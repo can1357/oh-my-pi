@@ -39,6 +39,7 @@ import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil }
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import { formatModelSelectorLabel } from "../config/model-selector";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -2870,6 +2871,14 @@ export class TurnRecovery {
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
+		// Read back what the session applied: it clamps the level to the model and its ceiling. A usage or
+		// credential switch can come before `auto` is classified for the turn, so its notice says `auto`.
+		const appliedLevel = this.#host.thinkingLevel();
+		const failedTurn = options.cause.trigger === "request-error" || options.cause.trigger === "agent-loop";
+		const toLabel = formatModelSelectorLabel(
+			candidateSelector,
+			appliedLevel === undefined || failedTurn ? appliedLevel : this.#host.configuredThinkingLevel(),
+		);
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
@@ -2889,6 +2898,7 @@ export class TurnRecovery {
 			from: source.selector,
 			fromLabel: source.label,
 			to: selector.raw,
+			toLabel,
 			role,
 			reason: describeFallbackCause(options.cause),
 		});
@@ -3232,12 +3242,14 @@ export class TurnRecovery {
 			fallback: { from: source.selector, ...cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
+		const toLabel = retryFallbackSource(baseModel, this.#host.thinkingLevel()).label;
 		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
 			from: source.selector,
 			fromLabel: source.label,
 			to: baseSelector,
+			toLabel,
 			role: "fireworks-fast",
 			// The loop, not the Fast tier, ended the turn: say why, and that the tier still changes.
 			reason:

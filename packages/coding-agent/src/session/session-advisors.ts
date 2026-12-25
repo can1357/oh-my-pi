@@ -2517,6 +2517,7 @@ export class SessionAdvisors {
 					from: currentSelector,
 					fromLabel: source.label,
 					to: selector.raw,
+					toLabel: retryFallbackSource(candidate, nextThinkingLevel).label,
 					role,
 					reason: `Advisor request failed: ${message}`,
 				});

@@ -96,7 +96,10 @@ export type AgentSessionEvent =
 			from: string;
 			/** `from` as notices print it, its model and effort apart. In-process only: the wires leave it out. */
 			fromLabel?: string;
+			/** The entry the switch follows, as written. The effort it asks for may not be the one that runs. */
 			to: string;
+			/** The model and effort the switch put in place, as notices print them. In-process only, like `fromLabel`. */
+			toLabel?: string;
 			role: string;
 			reason?: string;
 	  }

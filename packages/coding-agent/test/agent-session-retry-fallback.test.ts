@@ -55,6 +55,7 @@ import {
 	type Reply,
 	transportErrorAfterToolCallStream,
 	recordEvents,
+	type SessionEventOf,
 	thinkingLoopErrorStream,
 } from "./helpers/retry-fallback-harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
@@ -744,6 +745,92 @@ describe("AgentSession retry fallback", () => {
 		expect(describeFallbackApplied(event, h.registry).split("\n")[0]).toBe(
 			`Fallback: ${router} · high -> openai/gpt-5.5 · low`,
 		);
+	});
+
+	const firstLine = (event: SessionEventOf<"retry_fallback_applied">) =>
+		describeFallbackApplied(event, h.registry).split("\n")[0];
+
+	it.each([
+		{ name: "an effort clamped to the model", entry: "openai/gpt-5.5:max", session: Effort.Low, runs: "xhigh" },
+		{ name: "the session's effort", entry: "openai/gpt-5.5", session: Effort.High, runs: "high" },
+		{ name: "no effort on a model without thinking", entry: `${GPT4O}:high`, session: Effort.High, runs: undefined },
+	])("names the effort a fallback runs at: $name", async ({ entry, session: thinkingLevel, runs }) => {
+		const { session, events } = h.fallback({
+			chains: [entry],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+			session: { thinkingLevel },
+		});
+
+		await turn(session);
+
+		expect(session.thinkingLevel).toBe(runs as Effort | undefined);
+		const [event] = events("retry_fallback_applied");
+		expect(event).toMatchObject({ from: `${SONNET}:${thinkingLevel}`, to: entry });
+		const target = sel(session.model!);
+		expect(firstLine(event)).toBe(
+			`Fallback: ${SONNET} · ${thinkingLevel} -> ${runs ? `${target} · ${runs}` : target}`,
+		);
+	});
+
+	it("names the effort a Fireworks Standard degrade keeps", async () => {
+		const fast = "fireworks/kimi-k3-fast";
+		const { session, events } = h.fallback({
+			model: fast,
+			respond: { [fast]: RATE_LIMITED },
+			session: { thinkingLevel: Effort.High },
+		});
+
+		await turn(session);
+
+		expect(session.thinkingLevel).toBe(Effort.High);
+		const [event] = events("retry_fallback_applied");
+		expect(event.to).toBe("fireworks/kimi-k3");
+		expect(firstLine(event)).toBe(`Fallback: ${fast} · high -> fireworks/kimi-k3 · high`);
+	});
+
+	it("names the level an auto session retries at after a failed turn", async () => {
+		const { session, events } = h.fallback({
+			chains: ["openai/gpt-5.5"],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+		session.setThinkingLevel("auto");
+
+		await turn(session);
+
+		expect(session.configuredThinkingLevel()).toBe("auto");
+		expect(session.thinkingLevel).toBeDefined();
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> openai/gpt-5.5 · ${session.thinkingLevel}`);
+	});
+
+	it("names auto when a usage fallback switches before the turn's level is classified", async () => {
+		spyReserveForModel(h, bundled(SONNET).id);
+		const { session, events } = h.fallback({ chains: ["openai/gpt-5.5"], settings: RESERVE_AUTO });
+		session.setThinkingLevel("auto");
+
+		await turn(session);
+
+		expect(sel(session.model!)).toBe("openai/gpt-5.5");
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
+	});
+
+	it.each([
+		{ name: "clamps", entry: "openai/gpt-5.5:max", runs: "xhigh" },
+		{ name: "carries over", entry: "openai/gpt-5.5", runs: "high" },
+	])("names the effort an advisor fallback $name", async ({ entry, runs }) => {
+		const { session, events } = advisorRun(h, {
+			chains: { advisor: [entry] },
+			roles: { advisor: ADVISOR_HIGH },
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+		const recovered = untilEvent(session, isFallbackSucceeded);
+
+		await turn(session, "Complete one primary turn");
+		await recovered;
+
+		expect(session.getAdvisorAgent()!.state.thinkingLevel).toBe(runs as Effort);
+		const [event] = events("retry_fallback_applied");
+		expect(event).toMatchObject({ from: ADVISOR_HIGH, to: entry });
+		expect(firstLine(event)).toBe(`Fallback: ${SONNET} · high -> openai/gpt-5.5 · ${runs}`);
 	});
 
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
@@ -1528,7 +1615,7 @@ describe("AgentSession retry fallback", () => {
 		expect(advisor.requested).toEqual([SONNET, FLASH]);
 		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(FLASH);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted"),
+			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted", `${FLASH}:high`),
 		]);
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: `${FLASH}:high`, role: "advisor" },
@@ -1845,7 +1932,7 @@ describe("AgentSession retry fallback", () => {
 		expect(advisor.requested).toEqual([SONNET, FLASH, GPT4O]);
 		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(GPT4O);
 		expect(events("retry_fallback_applied")).toEqual([
-			applied(ADVISOR_HIGH, FLASH, "advisor", OVERLOADED_503),
+			applied(ADVISOR_HIGH, FLASH, "advisor", OVERLOADED_503, `${FLASH}:high`),
 			applied(`${FLASH}:high`, GPT4O, FLASH, OVERLOADED_503),
 		]);
 	});

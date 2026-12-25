@@ -184,7 +184,7 @@ export function formatRetryFallbackSelector(model: Model, thinkingLevel: Thinkin
 	return formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel);
 }
 
-/** The model and effort a fallback leaves. */
+/** A model and effort a fallback leaves or moves to. */
 export interface RetryFallbackSource {
 	/** {@link formatRetryFallbackSelector}: the text lookups, cooldowns and storage use. */
 	selector: string;
@@ -192,7 +192,7 @@ export interface RetryFallbackSource {
 	label: string;
 }
 
-/** Names the model and effort a fallback leaves, for lookups and for notices. */
+/** Names a model and effort a fallback leaves or moves to, for lookups and for notices. */
 export function retryFallbackSource(model: Model, thinkingLevel: ThinkingLevel | undefined): RetryFallbackSource {
 	const base = formatModelStringWithRouting(model);
 	return {

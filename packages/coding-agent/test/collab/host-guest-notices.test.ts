@@ -41,11 +41,12 @@ it("tells every guest what the host terminal says when a retry fallback switches
 		type: "retry_fallback_applied",
 		from: "anthropic/claude-sonnet-4-5:high",
 		fromLabel: "anthropic/claude-sonnet-4-5 · high",
-		to: "openai/gpt-4o",
+		to: "openai/gpt-5.5:max",
+		toLabel: "openai/gpt-5.5 · xhigh",
 		role: "default",
 		reason: "Request failed: 503 overloaded\n\u001b[31mtry later\u001b[0m",
 	});
-	emit({ type: "retry_fallback_succeeded", model: "openai/gpt-4o", role: "default" });
+	emit({ type: "retry_fallback_succeeded", model: "openai/gpt-5.5:xhigh", role: "default" });
 	// A guest gets frames in the order they were sent: once this one is there, anything sent for the events above is.
 	ctx.session.emitNotice("info", "end of the fallback events", "test");
 	await waitFor(() => closed(phone.frames) && closed(laptop.frames), "a guest did not get the closing notice");
@@ -55,7 +56,7 @@ it("tells every guest what the host terminal says when a retry fallback switches
 		type: "notice",
 		level: "warning",
 		message:
-			"Fallback: anthropic/claude-sonnet-4-5 · high -> openai/gpt-4o\nRequest failed: 503 overloaded try later",
+			"Fallback: anthropic/claude-sonnet-4-5 · high -> openai/gpt-5.5 · xhigh\nRequest failed: 503 overloaded try later",
 	} as const;
 	expect(fallbackNotices(phone.frames)).toStrictEqual([warning]);
 	expect(fallbackNotices(laptop.frames)).toStrictEqual([warning]);

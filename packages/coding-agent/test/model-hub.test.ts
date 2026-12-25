@@ -1101,6 +1101,38 @@ describe("ModelHub", () => {
 			expect(rowWith(hub, "↳", 80)).toMatch(/↳ openrouter\/z-ai\/glm\S*…\s+\S+ high\b/);
 		});
 
+		describe.each(["idle", "selected", "hovered"])("a narrow %s fallback row", state => {
+			test.each([
+				["test/model-a:high", "test/model-a"],
+				["openrouter/z-ai/glm-4.7:high@fireworks", routed],
+				["test/a:high", "test/a"],
+			])("keeps its arrow and model before the effort: %s", (entry, model) => {
+				const { hub } = rolesHub([MODEL_A, ...glm, makeModel("test", "a")], { default: [entry] });
+				if (state === "selected") press(hub, DOWN);
+				// Below 48 columns the pane itself has no room for a readable model.
+				for (let width = 48; width <= 120; width++) {
+					if (state === "hovered") {
+						const frame = lines(hub, width);
+						const y = frame.findIndex(line => line.includes("DEFAULT")) + 1;
+						press(hub, `\x1b[<35;${width - 4};${y + 1}M`);
+					}
+					const row = rowWith(hub, "↳", width);
+					const [shown = "", ...effort] = row
+						.slice(row.indexOf("↳") + 1)
+						.split("│")[0]!
+						.trim()
+						.split(/\s+/);
+					const start = shown.replace(/…$/, "");
+					expect(start.length).toBeGreaterThanOrEqual(4);
+					expect(model).toStartWith(start);
+					if (effort.length === 0) continue;
+					expect(effort.at(-1)).toBe("high");
+					expect(shown.length).toBeGreaterThanOrEqual(Math.min(8, model.length));
+				}
+				expect(rowWith(hub, "↳", 120)).toMatch(new RegExp(`↳ ${RegExp.escape(model)}\\s+\\S+ high\\b`));
+			});
+		});
+
 		test("reordering and removing entries writes the untouched ones back as authored", () => {
 			const authored = ["test/model-a:high", "openrouter/z-ai/glm-4.7:high@fireworks", "test/model-b"];
 			const { hub, onFallbackChainChange } = rolesHub([MODEL_A, ...glm, MODEL_B], { default: authored });

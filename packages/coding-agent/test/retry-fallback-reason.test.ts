@@ -42,6 +42,13 @@ test("names a literal target id ending in an effort word whole, and splits an al
 	expect(notice("test/tier:max")).toBe("Fallback: test/source -> test/tier · max");
 });
 
+test("names the effort that runs over the one the target entry asks for", () => {
+	const event = { from: "test/source", to: "test/target:max", toLabel: "test/target · xhigh" };
+	expect(describeFallbackApplied(event, { find: () => undefined })).toBe(
+		"Fallback: test/source -> test/target · xhigh",
+	);
+});
+
 test("does not describe plan-ineligible accounts as exhausted quota", () => {
 	// Health drops plan-ineligible accounts before computing the depleted state.
 	const reason = describeUsageFallback({ state: "depleted", accounts: [] }, 30);

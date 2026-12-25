@@ -25,8 +25,8 @@ export type WireAgentEnd = AgentEndEvent & {
 
 type RetryFallbackAppliedEvent = Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>;
 
-/** A fallback switch as the wires carry it: raw selectors, without the label the terminal prints. */
-export type WireRetryFallbackApplied = Omit<RetryFallbackAppliedEvent, "fromLabel">;
+/** A fallback switch as the wires carry it: raw selectors, without the labels the terminal prints. */
+export type WireRetryFallbackApplied = Omit<RetryFallbackAppliedEvent, "fromLabel" | "toLabel">;
 
 /** A session event as the wires carry it. */
 export type WireSessionEvent =
@@ -34,9 +34,9 @@ export type WireSessionEvent =
 	| WireAgentEnd
 	| WireRetryFallbackApplied;
 
-/** Drop a fallback switch's display label for a wire. */
+/** Drop a fallback switch's display labels for a wire. */
 export function toWireRetryFallbackApplied(event: RetryFallbackAppliedEvent): WireRetryFallbackApplied {
-	const { fromLabel: _fromLabel, ...wire } = event;
+	const { fromLabel: _fromLabel, toLabel: _toLabel, ...wire } = event;
 	return wire;
 }
 
