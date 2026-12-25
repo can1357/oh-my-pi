@@ -8,9 +8,24 @@
  */
 import { describe, expect, it } from "bun:test";
 import { agentsModule } from "../../src/daemon/modules/agents";
-import { AGENT_MESH_VERSION } from "../../src/irc/mesh-protocol";
+import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import type { MeshDown, MeshUp } from "../../src/irc/mesh-protocol";
 import type { ModuleContext, ModuleTunnel, ModuleUnit } from "../../src/daemon/module";
+
+/** A `ModuleContext` stub: the room unit never touches the daemon core. */
+const context: ModuleContext = {
+	stateDir: "/tmp/test-agents-room",
+	spawn() {
+		throw new Error("the agents room spawns no children");
+	},
+	adoptChild() {
+		return undefined;
+	},
+	changed() {},
+	unit() {
+		return undefined;
+	},
+};
 
 /** One simulated instance's tunnel end; records every `MeshDown` the room emits. */
 function memberTunnel(pid: number, inbox: MeshDown[]): ModuleTunnel {
@@ -49,33 +64,41 @@ function unitEndFor(unit: ModuleUnit, pid: number): { send: (message: MeshUp) =>
 		},
 		close() {},
 	};
-	unit.attach(tunnel);
+	unit.attach(tunnel, undefined);
 	return { send: message => toUnit?.(encoder.encode(`${JSON.stringify(message)}\n`)) };
 }
 
 describe("agents room forwards the wake relay mark", () => {
-	const open = agentsModule.open as (context: ModuleContext, request: unknown) => ModuleUnit;
-
 	it("keeps wakeRelay on a cross-instance delivery, and omits it when unset", async () => {
-		const unit = open({} as ModuleContext, { unitId: "room", scope: "global", key: "room", params: undefined, client: { connectionId: "opener", pid: 1, build: "test" } });
-		const a: MeshDown[] = [];
-		const b: MeshDown[] = [];
-		unit.attach(memberTunnel(111, a));
-		unit.attach(memberTunnel(222, b));
-		const sender = unitEndFor(unit, 111);
+		const unit: ModuleUnit = await agentsModule.open(context, {
+			unitId: "room",
+			scope: GLOBAL_SCOPE,
+			key: "room",
+			params: undefined,
+			client: { connectionId: "opener", pid: 1, build: "test" },
+		});
+		try {
+			const a: MeshDown[] = [];
+			const b: MeshDown[] = [];
+			unit.attach(memberTunnel(111, a), undefined);
+			unit.attach(memberTunnel(222, b), undefined);
+			const sender = unitEndFor(unit, 111);
 
-		sender.send({ t: "send", id: "one", toPid: 222, to: "B", from: "A", body: "Done.", wakeRelay: true });
-		await Bun.sleep(0);
-		const delivered = b.filter((message): message is Extract<MeshDown, { t: "deliver" }> => message.t === "deliver");
-		expect(delivered).toHaveLength(1);
-		expect(delivered[0].body).toBe("Done.");
-		expect(delivered[0].wakeRelay).toBe(true);
+			sender.send({ t: "send", id: "one", toPid: 222, to: "B", from: "A", body: "Done.", wakeRelay: true });
+			await Bun.sleep(0);
+			const delivered = b.filter((message): message is Extract<MeshDown, { t: "deliver" }> => message.t === "deliver");
+			expect(delivered).toHaveLength(1);
+			expect(delivered[0].body).toBe("Done.");
+			expect(delivered[0].wakeRelay).toBe(true);
 
-		sender.send({ t: "send", id: "two", toPid: 222, to: "B", from: "A", body: "A plain message." });
-		await Bun.sleep(0);
-		const plain = b.filter((message): message is Extract<MeshDown, { t: "deliver" }> => message.t === "deliver");
-		expect(plain).toHaveLength(2);
-		expect(plain[1].wakeRelay).toBeUndefined();
-		expect(AGENT_MESH_VERSION).toBeNumber();
+			sender.send({ t: "send", id: "two", toPid: 222, to: "B", from: "A", body: "A plain message." });
+			await Bun.sleep(0);
+			const plain = b.filter((message): message is Extract<MeshDown, { t: "deliver" }> => message.t === "deliver");
+			expect(plain).toHaveLength(2);
+			expect(plain[1].wakeRelay).toBeUndefined();
+		} finally {
+			// Clears the pending forwards (and their 30s receipt timers) even on failure.
+			await unit.stop("test done");
+		}
 	});
 });
