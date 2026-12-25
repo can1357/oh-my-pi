@@ -1,6 +1,5 @@
 /** Registers every built-in tool presenter (each module registers itself on import). */
 import "./bash";
-import "./tool-command";
 import "./ask";
 import "./grep";
 import "./glob";

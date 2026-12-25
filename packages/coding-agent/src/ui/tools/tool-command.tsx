@@ -214,8 +214,3 @@ export function ToolCommandNode(props: {
 		</col>
 	);
 }
-
-/** The `tools/tool-command` presenter: a dispatch input as the call's args. */
-export const toolCommandPresenter: ToolPresenter<ToolCommandInput> = {
-	call: (input, state) => toolCommandView(input, state),
-};
