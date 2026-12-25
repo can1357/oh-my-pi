@@ -2,13 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Set `judgment.pruneCache: false` in `~/.omp/agent/config.yml` to turn off the judgment cache's per-question answer limit and its cleanup of old billing rows; the cache then grows without a limit ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
-
-### Fixed
-
-- Upgrading an older judgment cache no longer stalls when billed requests reference missing answers, so pruning and compaction can finish ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
 ### Fixed
 
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
@@ -19,6 +12,7 @@
 - A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Upgrading an older judgment cache no longer stalls when billed requests reference missing answers, so pruning and compaction can finish ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
 ### Added
 
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
@@ -26,6 +20,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Set `judgment.pruneCache: false` in `~/.omp/agent/config.yml` to turn off the judgment cache's per-question answer limit and its cleanup of old billing rows; the cache then grows without a limit ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 
