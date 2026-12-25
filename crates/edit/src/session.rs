@@ -38,6 +38,11 @@ pub struct SessionConfig {
 	/// tool cuts lines). Without recorded read provenance, hashline anchors on
 	/// longer lines are rejected because their display may have been cut.
 	pub max_columns:        usize,
+	/// Longest line, in UTF-8 bytes, that a `:raw` read of one line shows in
+	/// full (0: no limit), counted on the file's bytes between LFs, so a BOM
+	/// and a `\r` count. An unseen hashline anchor on a longer line is rejected
+	/// with a change outside the edit tool instead of a read request.
+	pub max_raw_line_bytes: usize,
 	/// The payload is not JSON (custom-format tool): the buffer is `input`.
 	pub raw_input:          bool,
 }
@@ -159,6 +164,7 @@ impl Session {
 			config.fuzzy_threshold,
 			config.enforce_seen_lines,
 			config.max_columns,
+			config.max_raw_line_bytes,
 		);
 		let files = FileCache::new(config.policy.clone());
 		Self {
@@ -654,6 +660,7 @@ mod tests {
 			fuzzy_threshold:    0.95,
 			enforce_seen_lines: false,
 			max_columns:        0,
+			max_raw_line_bytes: 0,
 			raw_input:          false,
 		};
 		let mut session = Session::new(config, EditStore::new());

@@ -17,7 +17,11 @@ async fn patcher_apply_cases() {
 
 #[test]
 fn matcher_paths_accept_partial_sections_and_header_noise() {
-	let engine = HashlineEngine { enforce_seen_lines: false, max_columns: 512 };
+	let engine = HashlineEngine {
+		enforce_seen_lines: false,
+		max_columns:        512,
+		max_raw_line_bytes: 51200,
+	};
 	let inspected = engine.inspect(&ArgSnapshot {
 		input: Some(
 			"[one.ts#ABCD]\nPUT 1.=1:\n+one\n[*** Update File: dir with spaces/two.ts#1234]\nPUT \
@@ -766,6 +770,26 @@ async fn header_only_reply_records_nothing_so_the_resend_meets_the_unread_guard(
 		.await
 		.expect("a short line applies under the returned tag");
 	assert_eq!(workspace.read("a.txt").unwrap(), format!("ALPHA\n{wide}\ngamma\n"));
+}
+
+#[tokio::test]
+async fn unretained_oversized_line_is_not_asked_to_be_read_raw() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	// One byte over the limit only with the CR a `:raw` read counts.
+	let wide = "x".repeat(workspace.config.max_raw_line_bytes);
+	let text = format!("alpha\r\n{wide}\r\n");
+	workspace.write("a.txt", &text);
+	let current = omp_edit::store::file_hash(&text.replace("\r\n", "\n"));
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(&json!({ "input": format!("[a.txt#{current}]\nPUT 2.=2:\n+y\n") }), &writer)
+		.await
+		.expect_err("an oversized line no read showed whole")
+		.to_string();
+	assert!(error.contains("another read will not help"), "{error}");
+	assert!(!error.contains(":2:raw"), "{error}");
+	assert!(writer.requests.lock().is_empty());
 }
 
 #[tokio::test]

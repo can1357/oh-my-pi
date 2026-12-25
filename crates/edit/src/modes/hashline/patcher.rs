@@ -15,7 +15,7 @@ use super::{
 	messages::{
 		HEADTAIL_DRIFT_WARNING, anchored_context_lines, format_context_rows,
 		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
-		unverified_wide_lines_message, wide_unseen_lines_message,
+		unshowable_line_message, unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
 		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
@@ -517,7 +517,44 @@ fn possibly_cut_anchors(
 	Ok(wide)
 }
 
-/// `text` is the content `expected` names.
+/// The reply for the first of `lines` that no `:raw` read can show, if any
+/// (`max_raw_line_bytes` 0: every line can be shown).
+///
+/// A line's size is what `lineByteLength` in the coding agent's `read.ts`
+/// counts for a one-line `:raw` read: the file's bytes between LFs, so line 1's
+/// BOM and a CRLF's `\r` are included. `raw` numbers its lines as the
+/// normalized text does, since `normalize_to_lf` leaves a lone `\r` inside its
+/// line. `raw` is walked once, however many `lines` there are.
+fn unshowable_line_rejection(
+	section: &PatchSection,
+	raw: &str,
+	lines: &[u32],
+	max_raw_line_bytes: usize,
+) -> Option<EditError> {
+	if max_raw_line_bytes == 0 {
+		return None;
+	}
+	// In file order, so sorted by line number.
+	let long = (1u32..)
+		.zip(raw.split('\n'))
+		.filter_map(|(number, text)| {
+			(text.len() > max_raw_line_bytes).then_some((number, text.len()))
+		})
+		.collect::<Vec<_>>();
+	lines.iter().find_map(|&line| {
+		let at = long
+			.binary_search_by_key(&line, |&(number, _)| number)
+			.ok()?;
+		let len = long[at].1;
+		Some(EditError::rejected(
+			Rejection::UnseenLines,
+			unshowable_line_message(section.path.as_str(), line, len, max_raw_line_bytes),
+		))
+	})
+}
+
+/// `text` is the content `expected` names; `raw` is the live file's bytes (a
+/// notebook's editable text).
 ///
 /// When that tag is stale, `current` is the live file: a reply that asks for a
 /// read then names the lines' current numbers and tag, because a read at the
@@ -530,7 +567,9 @@ fn assert_seen_lines(
 	store: &EditStore,
 	text: &str,
 	current: Option<&str>,
+	raw: &str,
 	max_columns: usize,
+	max_raw_line_bytes: usize,
 ) -> Result<(), EditError> {
 	let Some(snapshot) = store.by_content(canonical, text) else {
 		// No retained read (restart, store eviction): the tag still matches the
@@ -540,6 +579,9 @@ fn assert_seen_lines(
 		let wide = possibly_cut_anchors(section, blocks, text, max_columns)?;
 		if wide.is_empty() {
 			return Ok(());
+		}
+		if let Some(rejection) = unshowable_line_rejection(section, raw, &wide, max_raw_line_bytes) {
+			return Err(rejection);
 		}
 		return Err(EditError::rejected(
 			Rejection::UnseenLines,
@@ -595,18 +637,46 @@ fn assert_seen_lines(
 		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
-					section, &unseen, &guarded, expected, canonical, store, text, current, true,
+					section,
+					&unseen,
+					&guarded,
+					expected,
+					canonical,
+					store,
+					text,
+					current,
+					true,
+					raw,
+					max_raw_line_bytes,
 				));
 			}
-			return Err(EditError::rejected(
-				Rejection::UnseenLines,
-				wide_unseen_lines_message(section.path.as_str(), &unseen),
-			));
+			// Asking for a `:raw` read of a line longer than one can show
+			// would loop.
+			return Err(
+				unshowable_line_rejection(section, raw, &unseen, max_raw_line_bytes).unwrap_or_else(
+					|| {
+						EditError::rejected(
+							Rejection::UnseenLines,
+							wide_unseen_lines_message(section.path.as_str(), &unseen),
+						)
+					},
+				),
+			);
 		}
 	}
 	if truncated && let Some(current) = current {
 		return Err(stale_unseen_rejection(
-			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
+			section,
+			&unseen,
+			&guarded,
+			expected,
+			canonical,
+			store,
+			text,
+			current,
+			cut,
+			raw,
+			max_raw_line_bytes,
 		));
 	}
 	let marked = &unseen[..unseen.len().min(SEEN_LINE_REVEAL_CAP)];
@@ -652,6 +722,9 @@ fn assert_seen_lines(
 /// `guarded` anchors: the earlier read displayed them, and a line the map
 /// carries over holds the same text. Without them the edit reissued after the
 /// requested read meets the guard again on an anchor nobody can read away.
+///
+/// `ask_raw` asks for a `:raw` read, unless a live line is too long for one
+/// (`live_raw` holds `current`'s bytes).
 fn stale_unseen_rejection(
 	section: &PatchSection,
 	unseen: &[u32],
@@ -661,7 +734,9 @@ fn stale_unseen_rejection(
 	store: &EditStore,
 	text: &str,
 	current: &str,
-	raw: bool,
+	ask_raw: bool,
+	live_raw: &str,
+	max_raw_line_bytes: usize,
 ) -> EditError {
 	let map = current_line_map(text, current);
 	let Some(live) = unseen
@@ -671,6 +746,12 @@ fn stale_unseen_rejection(
 	else {
 		return mismatch(section, canonical, current, expected, store);
 	};
+	if ask_raw
+		&& let Some(rejection) =
+			unshowable_line_rejection(section, live_raw, &live, max_raw_line_bytes)
+	{
+		return rejection;
+	}
 	let unseen_set: BTreeSet<u32> = unseen.iter().copied().collect();
 	let live_tag = record_reply_provenance(store, canonical, current, || {
 		guarded
@@ -681,7 +762,14 @@ fn stale_unseen_rejection(
 	});
 	EditError::rejected(
 		Rejection::UnseenLines,
-		stale_unseen_lines_message(section.path.as_str(), unseen, expected, &live, &live_tag, raw),
+		stale_unseen_lines_message(
+			section.path.as_str(),
+			unseen,
+			expected,
+			&live,
+			&live_tag,
+			ask_raw,
+		),
 	)
 }
 
@@ -711,8 +799,10 @@ fn record_reply_provenance(
 	store.record(canonical, text, Some(&lines))
 }
 
-/// `seen_line_guard` enables the displayed-line guard with its column cap
-/// (see [`crate::session::SessionConfig::max_columns`]); `None` disables it.
+/// `seen_line_guard` enables the displayed-line guard with its column cap,
+/// raw-read line budget (see [`crate::session::SessionConfig::max_columns`] and
+/// [`crate::session::SessionConfig::max_raw_line_bytes`]) and the file's bytes
+/// behind `normalized` (a notebook's editable text); `None` disables it.
 pub(crate) fn apply_with_recovery(
 	section: &PatchSection,
 	canonical: &Location,
@@ -720,7 +810,7 @@ pub(crate) fn apply_with_recovery(
 	edits: &[Edit],
 	clipboard: &mut Clipboard,
 	store: &EditStore,
-	seen_line_guard: Option<usize>,
+	seen_line_guard: Option<(usize, usize, &str)>,
 ) -> Result<ApplyResult, EditError> {
 	let expected = section.file_hash.as_deref().unwrap_or_default();
 	let live_matches = file_hash(normalized).eq_ignore_ascii_case(expected);
@@ -763,7 +853,7 @@ pub(crate) fn apply_with_recovery(
 	};
 	validate_clipboard_sequence(&resolved, clipboard)?;
 	if live_matches {
-		if let Some(max_columns) = seen_line_guard {
+		if let Some((max_columns, max_raw_line_bytes, raw)) = seen_line_guard {
 			assert_seen_lines(
 				section,
 				&block_resolutions,
@@ -772,7 +862,9 @@ pub(crate) fn apply_with_recovery(
 				store,
 				normalized,
 				None,
+				raw,
 				max_columns,
+				max_raw_line_bytes,
 			)?;
 		}
 		let mut result = apply_edits(normalized, &resolved, ApplyOptions {
@@ -818,7 +910,9 @@ pub(crate) fn apply_with_recovery(
 		// that version's seen lines gets the reveal a live tag would get. The
 		// check waits for recovery to succeed, so a tag that cannot be
 		// recovered keeps its mismatch reply instead of a reveal of old content.
-		if let (Some(max_columns), Some(snapshot)) = (seen_line_guard, &stored) {
+		if let (Some((max_columns, max_raw_line_bytes, raw)), Some(snapshot)) =
+			(seen_line_guard, &stored)
+		{
 			assert_seen_lines(
 				section,
 				&block_resolutions,
@@ -827,7 +921,9 @@ pub(crate) fn apply_with_recovery(
 				store,
 				&snapshot.text,
 				Some(normalized),
+				raw,
 				max_columns,
+				max_raw_line_bytes,
 			)?;
 		}
 		resolve_warnings.extend(recovered.warnings);
@@ -949,10 +1045,11 @@ pub fn stage_patch(
 	raw_input: &str,
 	enforce_seen_lines: bool,
 	max_columns: usize,
+	max_raw_line_bytes: usize,
 	files: &mut dyn FileSource,
 	store: &EditStore,
 ) -> Result<Vec<StagedFile>, EditError> {
-	let seen_line_guard = enforce_seen_lines.then_some(max_columns);
+	let seen_line_guard = enforce_seen_lines.then_some((max_columns, max_raw_line_bytes));
 	let mut clipboard = store.start_clipboard_batch();
 	let mut staged = Vec::with_capacity(patch.sections.len());
 	let mut canonical_paths = HashMap::<Location, String>::new();
@@ -1009,7 +1106,7 @@ pub fn stage_patch(
 /// Stage one section of [`stage_patch`].
 fn stage_section(
 	original: &PatchSection,
-	seen_line_guard: Option<usize>,
+	seen_line_guard: Option<(usize, usize)>,
 	files: &mut dyn FileSource,
 	store: &EditStore,
 	clipboard: &mut Clipboard,
@@ -1068,6 +1165,12 @@ fn stage_section(
 		}
 	}
 	let edits = parsed.edits.as_slice();
+	// A notebook's JSON numbers its lines differently from the text edited.
+	let raw = if read.is_notebook {
+		&read.text
+	} else {
+		&read.raw
+	};
 	let mut apply = apply_with_recovery(
 		section,
 		&read.canonical,
@@ -1075,7 +1178,7 @@ fn stage_section(
 		edits,
 		clipboard,
 		store,
-		seen_line_guard,
+		seen_line_guard.map(|(columns, raw_line_bytes)| (columns, raw_line_bytes, raw.as_str())),
 	)?;
 	// A REM section's cuts only fill registers; the file is deleted whole.
 	if matches!(parsed.file_op, Some(FileOp::Rem)) {
@@ -1130,6 +1233,21 @@ fn stage_section(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn unshowable_reply_names_the_first_over_limit_line_in_list_order() {
+		let section = PatchSection::new("a.txt".to_owned(), None, String::new());
+		// Line 1 is over 5 bytes only with both its BOM and its `\r`.
+		let raw = "\u{feff}ab\r\ncd\nxxxxxx\nyy\nzzzzzzz";
+		let reply = |lines: &[u32]| {
+			unshowable_line_rejection(&section, raw, lines, 5).map(|error| error.to_string())
+		};
+		let names = |line, len| Some(unshowable_line_message("a.txt", line, len, 5));
+		assert_eq!(reply(&[5, 3]), names(5, 7));
+		assert_eq!(reply(&[2, 2, 3, 5, 3]), names(3, 6));
+		assert_eq!(reply(&[0, 6, 2, 4, 2]), None);
+		assert_eq!(reply(&[0, 6, 1]), names(1, 6));
+	}
 
 	#[test]
 	fn shifted_images_maps_through_insertions() {
@@ -1287,6 +1405,7 @@ mod lifecycle {
 					fuzzy_threshold:    0.0,
 					enforce_seen_lines: true,
 					max_columns:        MAX_COLUMNS,
+					max_raw_line_bytes: 51200,
 					raw_input:          true,
 				},
 				self.store.clone(),
