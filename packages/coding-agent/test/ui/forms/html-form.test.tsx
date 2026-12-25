@@ -1190,6 +1190,17 @@ test.each([
 	},
 );
 
+test.each([
+	{ kind: "radio", form: choice("radio", "r", "us", "US"), open: ["n"] },
+	{ kind: "dropdown", form: REGION, open: ["space", "alt+n"] },
+])("a short $kind option's note row says Escape discards the edits, uncut at 80 columns", ({ form, open }) => {
+	using f = formTerm(`<form>${form}</form>`, { columns: 80, rows: 24 });
+	for (const key of open) f.term.press(key);
+	const row = f.term.screen().find(line => line.includes("Note for US"));
+	// The hint comes last in the row, so only padding before the border means none of it was cut.
+	expect(row).toMatch(/ · esc discard +│/);
+});
+
 test("Escape discards dropdown note edits and saving a blank removes the note without picking the option", () => {
 	using f = formTerm(`<form>${REGION}</form>`, { rows: 24 });
 	const { term, model } = f;

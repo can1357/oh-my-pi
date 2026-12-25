@@ -144,6 +144,7 @@ describe("swipe deck in Tern", () => {
 		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
 		ui.click("button", "note");
 		const editor = ui.node("editor", "input");
+		expect(JSON.stringify(ui.tree(ui.node("button", "keep-note").id))).toContain("Discard changes");
 		ui.send({ ev: "edit", sf: ui.sf, id: editor.id, from: 0, to: 0, len: 0, text: "ship it", cursor: 7 });
 		ui.click("button", "yes");
 		expect(() => ui.node("editor", "input")).toThrow();
@@ -227,6 +228,7 @@ describe("swipe deck in the terminal", () => {
 		const open = rows(76);
 		expect(open.some(row => row.includes("✎ ship it"))).toBe(true);
 		expect(open.some(row => row.includes("save · blank removes · "))).toBe(true);
+		expect(open.some(row => row.includes("discard changes"))).toBe(true);
 		press("enter");
 		expect(rows(76).some(row => row.includes("✎ ship it"))).toBe(true);
 		press("right");
