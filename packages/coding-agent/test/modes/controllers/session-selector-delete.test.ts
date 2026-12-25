@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { initTheme } from "../../../src/ui/theme/service";
 import { mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
 
@@ -25,7 +26,6 @@ function mount(result: () => Promise<boolean>) {
 describe("session picker delete confirmation", () => {
 	it.each([
 		["Delete", "delete", async () => true, false, undefined],
-		["Backspace on an empty query (macOS Fn+Backspace)", "backspace", async () => true, false, undefined],
 		["Delete when delete is canceled upstream", "delete", async () => false, true, undefined],
 		[
 			"Delete when the delete fails",
@@ -52,6 +52,35 @@ describe("session picker delete confirmation", () => {
 		expect(screen).not.toContain("Delete session?");
 		if (error) expect(screen).toContain(error);
 		else expect(screen).not.toContain("Error:");
+	});
+
+	it("Backspace on an empty query (macOS Fn+Backspace) asks with No chosen, so Enter keeps the session", async () => {
+		const { picker, onDelete, deletes } = mount(async () => true);
+		picker.press("backspace");
+		expect(picker.screen()).toContain("Delete session?");
+		picker.press("enter");
+		expect(onDelete).not.toHaveBeenCalled();
+		expect(picker.screen()).toContain("Alpha");
+
+		picker.press("backspace", "up", "enter");
+		await deletes();
+		expect(onDelete).toHaveBeenCalledTimes(1);
+		expect(picker.screen()).not.toContain("Alpha");
+	});
+
+	it("Backspace on an empty query never asks in Tern, where Enter would confirm; Delete does", async () => {
+		const { picker, onDelete, deletes } = mount(async () => true);
+		setNativeRenderingForTest(true);
+		try {
+			picker.press("backspace", "enter");
+			expect(onDelete).not.toHaveBeenCalled();
+			expect(picker.picked.map(session => session.id)).toEqual(["session-a"]);
+			picker.press("delete", "enter");
+			await deletes();
+			expect(onDelete).toHaveBeenCalledTimes(1);
+		} finally {
+			setNativeRenderingForTest(false);
+		}
 	});
 
 	it("Backspace with a non-empty search query edits the query, not the session", async () => {
