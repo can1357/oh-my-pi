@@ -1325,6 +1325,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				<text spans={[{ t: label, s: "muted" }]} />
 			</row>
 		);
+		const deleteKeys = nativeDeleteKeys();
 		return (
 			<card
 				head={props.title ?? (props.scopeLabel ? `Resume Session (${props.scopeLabel})` : "Resume Session")}
@@ -1361,7 +1362,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					</col>
 				</card>
 				<row key="hints" gap="md" role="omp.overlay.hints" wrap={true}>
-					{hint(nativeDeleteKeys().map(kbdOf), "delete")}
+					{deleteKeys.length > 0 && hint(deleteKeys.map(kbdOf), "delete")}
 					{hint([["f2"]], "rename")}
 					{hint([actionKbd("app.session.pin", "alt+k")], "pin")}
 					{hint([confirmKbd()], "select")}
