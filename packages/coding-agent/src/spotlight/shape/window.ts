@@ -284,7 +284,9 @@ export function labelsOf(
 	diff: readonly (DiffHeader | undefined)[] | undefined,
 	witnessed: boolean[],
 ): number[] | undefined {
-	const runs = lines.map((line, i) => (diff?.[i] ? undefined : LABEL.exec(line)?.[1]));
+	// A patch without `diff --git` lines has no headers here: its `-` lines are old paths and deletions.
+	const patch = !diff && lines.some((line, i) => line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ "));
+	const runs = lines.map((line, i) => (diff?.[i] || (patch && line[0] === "-") ? undefined : LABEL.exec(line)?.[1]));
 	const uses = new Map<string, { text: number; blank: number }>();
 	for (const [i, run] of runs.entries()) {
 		if (run === undefined) continue;
@@ -363,16 +365,22 @@ export function frameLines(
 		for (const j of unit) if (why[j] === "b") chars += width[j] + 1;
 		return chars;
 	};
-	const frame = [...open.slice(0, k.head), ...open.slice(-k.tail)];
-	// Reserve unrelated output before a long rename can spend its share of the frame.
-	for (const i of frame) {
-		if (!k.diff?.[i]) for (const j of passage(k, i, i)) take(j, "s");
+	const head = open.slice(0, k.head);
+	const tail = open.slice(-k.tail);
+	// A frame row can bring a long label: leave a third of the window to the lines the call asks for and their labels.
+	const frameBudget = k.labels ? (k.budget * 2) / 3 : k.budget;
+	// Reserve unrelated output, the last line first, before a long rename can spend its share of the frame.
+	for (const i of [...tail.toReversed(), ...head]) {
+		if (k.diff?.[i]) continue;
+		const unit = passage(k, i, i);
+		if (k.labels && used + hidden(unit) > frameBudget) continue;
+		for (const j of unit) take(j, "s");
 	}
 	if (k.diff) {
-		for (const i of frame) {
+		for (const i of [...head, ...tail]) {
 			if (!k.diff[i] || why[i] !== "b") continue;
 			const unit = passage(k, i, i);
-			if (used + hidden(unit) > k.budget) continue;
+			if (used + hidden(unit) > frameBudget) continue;
 			for (const j of unit) take(j, "s");
 		}
 	}
@@ -761,23 +769,20 @@ export function keepCommitHeaders(
 	const open = (i: number) => {
 		if (why[i] === "b" || why[i] === "r") why[i] = "s";
 	};
+	const ends = (i: number) => COMMIT.test(lines[i]) || labels?.[i] === i;
 	let header = -1;
 	let pulled = -1;
 	for (let i = 0; i < lines.length; i++) {
-		if (labels?.[i] === i) {
-			header = -1;
-			continue;
-		}
-		if (COMMIT.test(lines[i])) {
-			header = i;
+		if (ends(i)) {
+			header = COMMIT.test(lines[i]) ? i : -1;
 			continue;
 		}
 		if (header < 0 || header === pulled || !lines[i].trim() || !shows(i)) continue;
 		let h = header;
 		for (; h === header || COMMIT_HEADER.test(lines[h] ?? ""); h++) open(h);
 		while (h < lines.length && !lines[h].trim()) h++;
-		if (h < lines.length && !COMMIT.test(lines[h])) open(h);
-		for (let end = h + 1; end < lines.length && !COMMIT.test(lines[end]) && labels?.[end] !== end; end++) {
+		if (h < lines.length && !ends(h)) open(h);
+		for (let end = h; end < lines.length && !ends(end); end++) {
 			if (!STAT_TOTAL.test(lines[end])) continue;
 			open(end);
 			break;
