@@ -11177,6 +11177,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return changed ? out : [...images];
 	}
 
+	/**
+	 * Ready a custom message for the agent. The attachments of a user's `/skill:` prompt get what `prompt()` gives a
+	 * typed one: a kept copy of each video, session-wide numbers, and the hidden notices that name their files.
+	 */
+	async #prepareCustomMessage<T>(
+		message: CustomMessage<T>,
+	): Promise<{ message: CustomMessage<T>; notices: CustomMessage[] }> {
+		const { content } = message;
+		const images =
+			isUserInvokedSkillPrompt(message) && typeof content !== "string"
+				? content.filter((part): part is ImageContent => part.type === "image")
+				: [];
+		if (typeof content === "string" || images.length === 0) {
+			return { message: await this.#normalizeAgentMessageImages(message), notices: [] };
+		}
+		// The editor's atoms are numbered already; this adds the attachments its draft does not mention.
+		const details = readSkillPromptDetails(message.details);
+		const { richText, imageRefs } = this.#atomRefs.bindSubmission(details?.richText, images);
+		const kept = (await this.#ensureKeptVideoFiles(images)) ?? images;
+		let next = 0;
+		const prepared = {
+			...message,
+			content: content.map(part => (part.type === "image" ? kept[next++]! : part)),
+			...(richText && { details: { ...message.details, richText } as T }),
+		};
+		return {
+			message: await this.#normalizeAgentMessageImages(prepared),
+			notices: this.#createAttachmentSourceNotices(kept, message.timestamp, imageRefs),
+		};
+	}
+
 	#createAttachmentSourceNotices(
 		images: readonly ImageContent[] | undefined,
 		timestamp: number,
@@ -12039,7 +12070,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			Array.isArray(customMessage.content) &&
 			customMessage.content.some(part => part.type === "image");
 		const preparationGeneration = this.#promptGeneration;
-		const preparedMessage = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
+		const { message: preparedMessage, notices } = hasSkillImages
+			? await this.#prepareCustomMessage(customMessage)
+			: { message: customMessage, notices: [] };
 		// Same drop as #dispatchPrompt: abort() during normalization must not publish
 		// the skill or start a turn afterwards.
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
@@ -12060,10 +12093,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
-			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
+			const queued = await this.#queueCustomMessage(preparedMessage, streamingBehavior, {
 				queueChipText: options?.queueChipText,
-				preprocessed: { content: preparedMessage.content },
-				prependMessages: queuedNotices,
+				preparedAt: preparedMessage.timestamp,
+				prependMessages: [...queuedNotices, ...notices],
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -12079,7 +12112,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
-			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
+			prependMessages: keywordNotices.length + notices.length > 0 ? [...keywordNotices, ...notices] : undefined,
 		});
 		outcome.sessionClaimed = dispatchResult === true;
 		if (dispatchResult !== true) {
@@ -13865,8 +13898,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		deliverAs: "steer" | "followUp" | "aside",
 		options?: {
 			queueChipText?: string;
-			/** Content already normalized by the caller; skips re-normalizing. */
-			preprocessed?: { content: CustomMessage<T>["content"] };
+			/** Timestamp of a message `#prepareCustomMessage` already prepared, notices included; skips preparing it again. */
+			preparedAt?: number;
 			/** Hidden notices published immediately before this message, in the same synchronous group. */
 			prependMessages?: readonly CustomMessage[];
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
@@ -13894,22 +13927,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			display: message.display,
 			details,
 			attribution: message.attribution ?? "agent",
-			timestamp: Date.now(),
+			timestamp: options?.preparedAt ?? Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
-		const preprocessed = options?.preprocessed;
-		const prependMessages = options?.prependMessages ?? [];
+		const { message: preparedMessage, notices } =
+			options?.preparedAt === undefined
+				? await this.#prepareCustomMessage(appMessage)
+				: { message: appMessage, notices: [] };
+		const group: AgentMessage[] = [...(options?.prependMessages ?? []), ...notices, preparedMessage];
 		const onPromptAdmitted = options?.onPromptAdmitted;
 		const onPromptQueued = options?.onPromptQueued;
-		const normalizedAppMessage = preprocessed
-			? { ...appMessage, content: preprocessed.content }
-			: await this.#normalizeAgentMessageImages(appMessage);
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
-			this.#irc.queueAside([...prependMessages, normalizedAppMessage]);
+			this.#irc.queueAside(group);
 			onPromptAdmitted?.();
 			// The image-normalization await above can span the run's settle, so the run may
 			// already be idle by the time the record lands in the aside queue with no loop
@@ -13919,15 +13952,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		this.#allowQueuedMessageDrainRetry();
-		// Keyword notices and their user message must enter the queue in one synchronous phase.
+		// Hidden notices and their user message must enter the queue in one synchronous phase.
 		if (deliverAs === "followUp") {
-			for (const notice of prependMessages) this.agent.followUp(notice);
-			this.agent.followUp(normalizedAppMessage);
+			for (const queued of group) this.agent.followUp(queued);
 		} else {
-			for (const notice of prependMessages) this.agent.steer(notice);
-			this.agent.steer(normalizedAppMessage);
+			for (const queued of group) this.agent.steer(queued);
 		}
-		onPromptQueued?.([...prependMessages, normalizedAppMessage]);
+		onPromptQueued?.(group);
 		onPromptAdmitted?.();
 		this.#scheduleIdleQueueDrain();
 		return true;
