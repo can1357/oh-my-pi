@@ -130,11 +130,11 @@ export async function collectElapsedTails(
 		const picks: TailPick[] = [];
 		const rows: ElapsedJobTail[] = [];
 		for (const job of jobs) {
-			if (job.status !== "running") continue;
+			if (job.status !== "running" || !job.outputs) continue;
 			const jobId = job.id;
 			const key = (streamId: number) => ({ readerId, jobId, generation: job.generation, streamId });
 			const after = (id: number) => store.consumed(key(id));
-			const sources = job.type === "bash" || job.type === "eval" ? await jobOutputSources(job) : [];
+			const sources = await jobOutputSources(job);
 			signal?.throwIfAborted();
 			const source = primaryOutputSource(sources, after);
 			const others: string[] = [];
