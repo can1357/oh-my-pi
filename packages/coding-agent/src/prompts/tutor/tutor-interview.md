@@ -34,7 +34,11 @@ Then propose the course for approval, in one last {% if askAvailable %}form{% el
 
 On approval:
 1. `tutor({op:"create", topic, goal, target, subskills, preferences})`.
-2. Set starting levels from what they told you with `tutor({op:"level"})`; `because` states what they reported. Reported experience is enough here: NEVER run placement questions after this interview.
-3. Open the first lesson at the first subskill below the target.
+2. Run the diagnostic: trust what they claimed, then verify it. Tell them you are checking the subskills they said they know. Teach nothing until it is done.
+   - One form per claimed subskill, about two questions in it: the first at the level they claimed, the second harder. Each makes them do something (predict a concrete case, find the flaw, choose between options and defend it), never recite a definition.
+   - A subskill they did not claim is not probed and stays at 0.
+   - The first question does not bear the claim out? Stop probing that subskill and set it from what they showed.
+3. Set each probed subskill with `tutor({op:"level"})` from what they did, never from what they said; `because` cites it.
+4. Say in two or three lines where they stand and where you suggest starting; let them move the start. Then open the first lesson there.
 
 User declines or drops the interview: NEVER call `tutor`.
