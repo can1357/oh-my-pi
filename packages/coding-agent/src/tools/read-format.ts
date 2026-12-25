@@ -1,8 +1,9 @@
-import { type ElidedRange, formatSingleLine } from "./details/read";
+import { type ElidedRange, formatSingleLine, kReadRows } from "./details/read";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { countNewlines } from "@oh-my-pi/pi-utils";
-import { getEditStore } from "../edit/store";
+import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
 import { isMarkdownPath } from "../utils/lang-from-path";
@@ -101,10 +102,7 @@ function recordFullHashlineContext(
 	if (!absolutePath || !path.isAbsolute(absolutePath)) return undefined;
 	// An excerpt must never replace the backing file's full edit snapshot.
 	const normalized = sourceStartLine === undefined ? normalizeToLF(fullText) : undefined;
-	const tag =
-		normalized === undefined
-			? getEditStore(session).recordSnapshotFile(absolutePath)
-			: getEditStore(session).recordSnapshot(absolutePath, normalized);
+	const tag = recordUnseenSnapshot(getEditStore(session), absolutePath, normalized);
 	if (!tag) return undefined;
 	return {
 		header: formatReadHashlineHeader(displayPath, tag),
@@ -227,21 +225,61 @@ export function lineNumbersFromSpans(spans: readonly { startLine: number; endLin
 	return lines;
 }
 
-function recordInMemorySeenLines(
+/**
+ * Note the source `lines` a raw read of an editable file returned as `body`. A raw read emits no header, but a
+ * same-content hashline tag inherits them. `text` is the whole file, read from disk when absent.
+ */
+export function noteRawRows(
 	session: ToolSession,
-	absolutePath: string | undefined,
-	fullText: string,
-	seenLines: readonly number[] | undefined,
-	sourceStartLine?: number,
+	details: ReadToolDetails,
+	absolutePath: string,
+	text: string | undefined,
+	body: string,
+	lines: number[],
 ): void {
-	if (!absolutePath || !path.isAbsolute(absolutePath) || !seenLines || seenLines.length === 0) return;
-	if (sourceStartLine !== undefined) {
-		getEditStore(session).recordSnapshotFile(
-			absolutePath,
-			seenLines.map(line => line + sourceStartLine - 1),
-		);
+	if (!path.isAbsolute(absolutePath) || lines.length === 0) return;
+	const tag = recordUnseenSnapshot(getEditStore(session), absolutePath, text);
+	if (tag) details[kReadRows] = [{ path: absolutePath, tag, at: 0, body, lines }];
+}
+
+/**
+ * The rows a read noted on its result, placed in the call's text, where the result's text starts at line `start`.
+ * Where Spotlight cut the text, only the rows it left whole remain: a numbered row is told by its number, and a cut raw
+ * text keeps its first rows.
+ */
+export function placeReadRows(result: AgentToolResult<ReadToolDetails>, start = 0): OutputRows[] {
+	const files = result.details?.[kReadRows];
+	if (!files?.length) return [];
+	const text = joinTextContent(result.content);
+	return files.map(file => {
+		const offset = text.indexOf(file.body);
+		if (offset >= 0) return { ...file, at: start + countNewlines(text.slice(0, offset)) };
+		const own = file.body.split("\n");
+		const shown = text.split("\n");
+		if (file.lines) {
+			const cut = own.findIndex((row, i) => row !== shown[i]);
+			return { ...file, at: start, lines: file.lines.slice(0, cut) };
+		}
+		const rows = new Set(own);
+		return { ...file, at: start, body: shown.map(row => (rows.has(row) ? row : "")).join("\n") };
+	});
+}
+
+/** {@link noteRawRows} for lines of an in-memory text, which may be an excerpt of its file. */
+function noteInMemoryRawRows(
+	session: ToolSession,
+	details: ReadToolDetails,
+	text: string,
+	{ sourcePath, sourceStartLine, immutable }: Omit<InMemoryTextOptions, "ignoreResultLimits">,
+	body: string,
+	lines: number[],
+): void {
+	if (!sourcePath || immutable) return;
+	if (sourceStartLine === undefined) {
+		noteRawRows(session, details, sourcePath, normalizeToLF(text), body, lines);
 	} else {
-		getEditStore(session).recordSnapshot(absolutePath, normalizeToLF(fullText), [...seenLines]);
+		const fileLines = lines.map(line => line + sourceStartLine - 1);
+		noteRawRows(session, details, sourcePath, undefined, body, fileLines);
 	}
 }
 
@@ -276,14 +314,6 @@ function inMemoryRowFormat(
 				)
 			: undefined;
 	return { hashLines, lineNumbers, hashContext };
-}
-
-function lineNumbersFromEntries(entries: readonly LineEntry[]): number[] {
-	const lines: number[] = [];
-	for (const entry of entries) {
-		if (entry.kind === "line") lines.push(entry.lineNumber);
-	}
-	return lines;
 }
 
 /** Sample ranges shown in the footer to demonstrate the multi-range syntax. */
@@ -495,7 +525,6 @@ export async function buildInMemoryTextResult(
 		hashContext,
 	} = inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
-	let seenLines: number[] | undefined;
 	let rawSeenLines: number[] | undefined;
 	// Callers pass the displayed line count: raw content keeps its last line's terminator,
 	// so the count cannot be derived from the text.
@@ -506,7 +535,6 @@ export async function buildInMemoryTextResult(
 			startLine: startNum,
 			lineNumbers: Array.from({ length: lineCount }, (_, i) => startNum + i),
 		};
-		if (shouldAddHashLines) seenLines = contiguousLineNumbers(startNum, lineCount);
 		const formatted = formatTextWithMode(content, startNum, shouldAddHashLines, shouldAddLineNumbers);
 		if (!hashContext || emittedHashlineHeader) return formatted;
 		emittedHashlineHeader = true;
@@ -522,7 +550,6 @@ export async function buildInMemoryTextResult(
 			startLine: firstLine?.kind === "line" ? firstLine.lineNumber : startNum,
 			lineNumbers: entries.map(entry => (entry.kind === "line" ? entry.lineNumber : null)),
 		};
-		if (shouldAddHashLines) seenLines = lineNumbersFromEntries(entries);
 		const formatted = formatLineEntriesWithMode(entries, shouldAddHashLines, shouldAddLineNumbers);
 		if (!hashContext || emittedHashlineHeader) return formatted;
 		emittedHashlineHeader = true;
@@ -603,12 +630,11 @@ export async function buildInMemoryTextResult(
 		}
 	}
 
-	if (hashContext?.tag && options.sourcePath && seenLines) {
-		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
+	if (hashContext && options.sourcePath) {
+		details[kReadRows] = [{ path: options.sourcePath, tag: hashContext.tag, at: 0, body: outputText }];
 	}
-	if (options.raw === true && options.sourcePath && options.immutable !== true && rawSeenLines) {
-		recordInMemorySeenLines(session, options.sourcePath, text, rawSeenLines, options.sourceStartLine);
-	}
+	if (options.raw === true && rawSeenLines)
+		noteInMemoryRawRows(session, details, text, options, outputText, rawSeenLines);
 	resultBuilder.text(outputText);
 	// Like filesystem pages, converted documents and URL text can be re-read by source
 	// line. Preserve that continuation rather than spilling an already bounded page.
@@ -652,7 +678,6 @@ export async function buildInMemoryMultiRangeResult(
 	} = inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 
-	let seenLines: number[] | undefined;
 	const resultBuilder = toolResult(details);
 	if (options.sourcePath) resultBuilder.sourcePath(options.sourcePath);
 	if (options.sourceUrl) resultBuilder.sourceUrl(options.sourceUrl);
@@ -700,7 +725,6 @@ export async function buildInMemoryMultiRangeResult(
 			),
 			(options.sourceStartLine ?? 1) - 1,
 		);
-		if (shouldAddHashLines) seenLines = lineNumbersFromEntries(entries);
 		const firstLine = entries.find(entry => entry.kind === "line");
 		if (firstLine?.kind === "line") {
 			details.displayContent = {
@@ -729,17 +753,11 @@ export async function buildInMemoryMultiRangeResult(
 			options.programmatic,
 		);
 	}
-	if (hashContext?.tag && options.sourcePath && seenLines) {
-		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
+	if (hashContext && options.sourcePath) {
+		details[kReadRows] = [{ path: options.sourcePath, tag: hashContext.tag, at: 0, body: outputText }];
 	}
-	if (options.raw === true && options.sourcePath && options.immutable !== true && visibleSpans.length > 0) {
-		recordInMemorySeenLines(
-			session,
-			options.sourcePath,
-			text,
-			lineNumbersFromSpans(visibleSpans),
-			options.sourceStartLine,
-		);
+	if (options.raw === true) {
+		noteInMemoryRawRows(session, details, text, options, outputText, lineNumbersFromSpans(visibleSpans));
 	}
 	resultBuilder.text(outputText);
 	return resultBuilder.done();

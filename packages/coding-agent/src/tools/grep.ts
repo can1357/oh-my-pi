@@ -22,7 +22,7 @@ import {
 	parseArchivePathCandidates,
 } from "@oh-my-pi/pi-utils/ar";
 import { normalizeToLF } from "../edit/normalize";
-import { getEditStore, NO_FULL_LINE, recordFullySeenRows } from "../edit/store";
+import { getEditStore, recordUnseenSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -35,7 +35,8 @@ import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { type FileMatchSection, formatFileMatches, groupedOutputRows } from "./grouped-file-output";
+import { creditOutputRows } from "./output-meta";
 import { formatMatchLine } from "./match-line-format";
 import { findHintVisible } from "./jfind";
 import {
@@ -409,7 +410,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		const st = stats[index];
 		if (!st) {
 			stamps.delete(filePath);
-			return store.recordSnapshotFile(filePath);
+			return recordUnseenSnapshot(store, filePath);
 		}
 		const prior = stamps.get(filePath);
 		if (
@@ -422,7 +423,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		) {
 			return prior.tag;
 		}
-		const tag = store.recordSnapshotFile(filePath);
+		const tag = recordUnseenSnapshot(store, filePath);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
 		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
 			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });
@@ -887,7 +888,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								projected.matches.map(match => ({ ...match, path: notebookPath })),
 							);
 							const tag = baseDisplayMode.hashLines
-								? getEditStore(this.session).recordSnapshot(absolute, text)
+								? recordUnseenSnapshot(getEditStore(this.session), absolute, text)
 								: null;
 							projectedNotebooks.set(notebookPath, { tag, path: absolute });
 						}
@@ -1168,7 +1169,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					matchesByFile.get(relativePath)!.push(match);
 				}
 				const displayLines: string[] = [];
-				const hashContexts = new Map<string, { tag: string; path: string }>();
+				const hashContexts = new Map<string, { tag: string; path: string; cutLines?: Set<number> }>();
 				if (baseDisplayMode.hashLines) {
 					// Notebook JSON lines never anchor an edit; projected notebooks got their tag above.
 					const candidates = fileList.filter(
@@ -1200,14 +1201,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
 					}
 				}
-				// Rows count as seen only once the byte cap below has kept them.
-				const seenSections: Array<{
-					relativePath: string;
-					path: string;
-					tag: string;
-					rows: string[];
-					cutLines: Set<number> | undefined;
-				}> = [];
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 					const modelOut: string[] = [];
 					const displayOut: string[] = [];
@@ -1270,15 +1263,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						}
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 					}
-					if (hashContext?.tag) {
-						seenSections.push({
-							relativePath,
-							path: hashContext.path,
-							tag: hashContext.tag,
-							rows: modelOut,
-							cutLines,
-						});
-					}
+					if (hashContext) hashContext.cutLines = cutLines;
 					return { model: modelOut, display: displayOut, tag: hashContext?.tag };
 				};
 				const matchOutput = formatFileMatches(fileList, isDirectory || isMultiScope, renderMatchesForFile);
@@ -1323,22 +1308,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					suffix = trailer(shownCapped);
 					// Fewer files named can still mean longer names; re-cut until the notice fits its room.
 					if (Buffer.byteLength(suffix) <= reserved) break;
-				}
-				// The byte cap keeps whole lines from the top: record only the rows of each file it kept.
-				const editStore = getEditStore(this.session);
-				for (const section of seenSections) {
-					const end = matchOutput.modelEnds.get(section.relativePath);
-					if (end === undefined) continue;
-					const firstRow = end - section.rows.length;
-					// Dropped with its header: this output never showed the tag.
-					if (keptLines < firstRow) continue;
-					const keptRows = section.rows.slice(0, keptLines - firstRow);
-					if (keptRows.length === 0) {
-						// Only the header survived: it shows the tag, so record provenance that anchors no line.
-						editStore.recordSeenLines(section.path, section.tag, [NO_FULL_LINE]);
-					} else {
-						recordFullySeenRows(editStore, section.path, section.tag, keptRows.join("\n"), section.cutLines);
-					}
 				}
 				const output = truncation.content + suffix;
 				const displayText = displayLines.join("\n");
@@ -1391,7 +1360,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (truncation.truncated) {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
-				return resultBuilder.done();
+				const capped = resultBuilder.done();
+				const rows = groupedOutputRows(matchOutput, hashContexts, keptLines);
+				creditOutputRows(this, capped, getEditStore(this.session), rows);
+				return capped;
 			} finally {
 				await cleanupArchiveScratch();
 			}
