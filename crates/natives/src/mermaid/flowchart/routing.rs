@@ -5,7 +5,10 @@ use super::{
 	grid::get_node_subgraph,
 	pathfinder::{get_path, get_path_avoiding, is_staircase, merge_path, path_cells, straighten},
 };
-use crate::mermaid::text::display_width;
+use crate::{mermaid::text::display_width, utils::Fx};
+
+/// Grid cells routes cross, looked up for each cell a search reaches.
+type CellSet = HashSet<GridCoord, Fx>;
 
 /// Grid distance between adjacent ranks (a 3-cell node block plus one gap).
 const RANK_PITCH: i32 = 4;
@@ -119,28 +122,47 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 		return;
 	};
 
-	let preferred_from = from.offset(preferred);
-	let preferred_to = to.offset(preferred_end);
-	let preferred_path = get_path(&graph.grid, preferred_from, preferred_to).map(merge_path);
-	// Equal ports find the same route, and ties go to the preferred one.
-	let alternative_path = if (alternative, alternative_end) == (preferred, preferred_end) {
-		None
-	} else {
-		get_path(&graph.grid, from.offset(alternative), to.offset(alternative_end)).map(merge_path)
+	// The fewest points a route between two ports can have. It meets both boxes
+	// head-on, so the sides alone fix whether it turns an odd or even number of
+	// times. Boxes in every way to turn at most once cost it two more turns.
+	let fewest_points = |(start_dir, end_dir)| {
+		let sideways = |dir| matches!(dir, Dir::Left | Dir::Right);
+		let odd = sideways(start_dir) != sideways(end_dir);
+		let (start, end) = (from.offset(start_dir), to.offset(end_dir));
+		let blocked = |corner| {
+			path_cells(&[start, corner, end])
+				.any(|cell| cell != start && cell != end && graph.grid.contains_key(&cell))
+		};
+		let detour =
+			blocked(GridCoord::new(end.x, start.y)) && blocked(GridCoord::new(start.x, end.y));
+		2 + usize::from(odd) + 2 * usize::from(detour)
 	};
+	// Routes rank by points, then by the order of these ports.
+	let ports = [(preferred, preferred_end), (alternative, alternative_end)];
+	let mut candidates: Vec<_> = (0..)
+		.zip(ports)
+		.map(|(order, ports)| ((fewest_points(ports), order), ports))
+		.collect();
+	// Equal ports find the same route.
+	candidates.dedup_by_key(|&mut (_, ports)| ports);
+	candidates.sort_unstable_by_key(|&(rank, _)| rank);
 
-	let (mut start_dir, mut end_dir, mut path) = match (preferred_path, alternative_path) {
-		(Some(preferred_path), Some(alternative_path)) => {
-			if preferred_path.len() <= alternative_path.len() {
-				(preferred, preferred_end, preferred_path)
-			} else {
-				(alternative, alternative_end, alternative_path)
-			}
-		},
-		(Some(path), None) => (preferred, preferred_end, path),
-		(None, Some(path)) => (alternative, alternative_end, path),
-		(None, None) => (preferred, preferred_end, vec![preferred_from, preferred_to]),
-	};
+	let mut best = ((usize::MAX, 0), ports[0], Vec::new());
+	for ((fewest, order), (start_dir, end_dir)) in candidates {
+		// Ports that cannot beat the best route need no search.
+		if (fewest, order) < best.0
+			&& let Some(path) =
+				get_path(&graph.grid, from.offset(start_dir), to.offset(end_dir)).map(merge_path)
+			&& (path.len(), order) < best.0
+		{
+			best = ((path.len(), order), (start_dir, end_dir), path);
+		}
+	}
+	let (_, (mut start_dir, mut end_dir), mut path) = best;
+	if path.is_empty() {
+		// No route: join the preferred ports directly.
+		path = vec![from.offset(start_dir), to.offset(end_dir)];
+	}
 
 	// Another edge joining the same two nodes may already run along this
 	// route; drawing both on the same cells would merge their lines and
@@ -193,10 +215,10 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 			let leaves_end_port = graph.edges.iter().enumerate().any(|(id, other)| {
 				id != edge && !other.path.is_empty() && other.from == to_id && other.start_dir == end
 			});
-			let separated_end: HashSet<GridCoord> = if leaves_end_port && candidate.len() >= 3 {
+			let separated_end: CellSet = if leaves_end_port && candidate.len() >= 3 {
 				path_cells(&candidate[candidate.len() - 2..]).collect()
 			} else {
-				HashSet::new()
+				CellSet::default()
 			};
 			let other_shared = path_cells(&candidate)
 				.filter(|cell| other_taken.contains(cell) && !separated_end.contains(cell))
@@ -264,8 +286,8 @@ pub fn straighten_routes(graph: &mut AsciiGraph) {
 }
 
 /// Every grid cell crossed by the routed edges other than `edge`.
-fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
-	let mut cells = HashSet::new();
+fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> CellSet {
+	let mut cells = CellSet::default();
 	for (id, other) in graph.edges.iter().enumerate() {
 		if id != edge && !other.path.is_empty() {
 			cells.extend(path_cells(&other.path));
@@ -276,8 +298,8 @@ fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
 
 /// Every grid cell crossed by the routed edges that do not join the same two
 /// nodes as `edge`.
-fn other_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
-	let mut cells = HashSet::new();
+fn other_route_cells(graph: &AsciiGraph, edge: EdgeId) -> CellSet {
+	let mut cells = CellSet::default();
 	let Some(this) = graph.edges.get(edge) else {
 		return cells;
 	};
@@ -291,8 +313,8 @@ fn other_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
 
 /// Every grid cell crossed by the already-routed edges that join the same two
 /// nodes as `edge` (in either direction).
-fn parallel_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
-	let mut cells = HashSet::new();
+fn parallel_route_cells(graph: &AsciiGraph, edge: EdgeId) -> CellSet {
+	let mut cells = CellSet::default();
 	let Some(this) = graph.edges.get(edge) else {
 		return cells;
 	};
@@ -310,7 +332,7 @@ fn parallel_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> 
 /// Sort key for a merged `path` against cells other routes already use:
 /// `(entirely hidden under them, shared cell count, point count)`. A hidden
 /// route draws nothing of its own, so any partly visible one beats it.
-fn route_rank(path: &[GridCoord], cells: &HashSet<GridCoord>) -> (bool, usize, usize) {
+fn route_rank(path: &[GridCoord], cells: &CellSet) -> (bool, usize, usize) {
 	let (mut total, mut shared) = (0, 0);
 	for cell in path_cells(path) {
 		total += 1;

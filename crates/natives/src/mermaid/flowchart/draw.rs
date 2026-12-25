@@ -7,10 +7,13 @@ use super::{
 	routing::determine_direction,
 	shapes::{LabelArea, ShapeDimensions, corners::corners, shape_attachment_point},
 };
-use crate::mermaid::{
-	ansi::CharRole,
-	canvas::{Canvas, Cell, CellSurface, DrawingCoord, Layer, RoleCanvas, to_cells},
-	text::{LABEL_SPACE, display_width, grapheme_width, split_lines},
+use crate::{
+	mermaid::{
+		ansi::CharRole,
+		canvas::{Canvas, Cell, CellSurface, DrawingCoord, Layer, RoleCanvas, to_cells},
+		text::{LABEL_SPACE, display_width, grapheme_width, split_lines},
+	},
+	utils::Fx,
 };
 
 /// Draw a node in the dimensions allocated to its grid cell.
@@ -469,7 +472,7 @@ fn shift_stem(
 /// Cells a port in the center column (or row) `at` can move toward `dir`
 /// before it reaches the box corner on that side, or up to the corner's line
 /// with `in_line`.
-fn room(sizes: &HashMap<i32, i32>, at: i32, dir: i32, in_line: bool) -> i32 {
+fn room(sizes: &HashMap<i32, i32, Fx>, at: i32, dir: i32, in_line: bool) -> i32 {
 	let size = |i| sizes.get(&i).copied().unwrap_or(0);
 	let (border, center) = (size(at - 1), size(at));
 	// Offsets from the border column's start: a node box is drawn from the
@@ -1361,11 +1364,12 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			lines.push(path);
 			corners.push(edge_corners);
 			box_starts.push(box_start);
-			if processed_bundles.insert(bundle_id) {
+			let first = processed_bundles.insert(bundle_id);
+			if first {
 				let (shared_path, shared_corners) = draw_bundle_shared_path(graph, bundle);
 				lines.push(shared_path);
 				corners.push(shared_corners);
-				if bundle.kind == BundleKind::FanIn {
+				if bundle.kind == BundleKind::FanIn && edge.has_arrow_end {
 					arrow_ends.push(draw_bundle_arrowhead(
 						graph,
 						&bundle.shared_path,
@@ -1376,6 +1380,13 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			}
 			if bundle.kind == BundleKind::FanOut && edge.has_arrow_end {
 				arrow_ends.push(draw_bundle_arrowhead(graph, &edge.path_to_junction, edge.to));
+			}
+			// Edges that fan out meet at their start, which needs one arrowhead.
+			if edge.has_arrow_start
+				&& (first || bundle.kind == BundleKind::FanIn)
+				&& let Some(port) = node_attachment_point(graph, edge.from, edge.start_dir)
+			{
+				arrow_starts.push(draw_arrow_head(graph, &[port], reverse_direction(edge.start_dir)));
 			}
 		} else {
 			let drawing_path = edge_drawing_path(graph, edge);
@@ -1551,9 +1562,9 @@ mod tests {
 			edges:        Vec::new(),
 			canvas:       Canvas::new(5, 5),
 			role_canvas:  RoleCanvas::new(5, 5),
-			grid:         HashMap::new(),
-			column_width: HashMap::new(),
-			row_height:   HashMap::new(),
+			grid:         HashMap::default(),
+			column_width: HashMap::default(),
+			row_height:   HashMap::default(),
 			subgraphs:    Vec::new(),
 			config:       AsciiConfig {
 				use_ascii,

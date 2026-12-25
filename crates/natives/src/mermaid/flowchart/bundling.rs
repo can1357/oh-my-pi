@@ -1,10 +1,13 @@
 use super::{
-	AsciiGraph, BundleId, BundleKind, Dir, EdgeBundle, EdgeId, GridCoord, LayoutDirection,
+	AsciiEdge, AsciiGraph, BundleId, BundleKind, Dir, EdgeBundle, EdgeId, GridCoord,
+	LayoutDirection,
 	grid::get_node_subgraph,
 	pathfinder::{get_path, merge_path},
 };
 
-fn can_bundle(edges: &[EdgeId], graph: &AsciiGraph) -> bool {
+/// Whether `edges` can share a line. They must agree on `shared_head`, the
+/// arrowhead at the node they share, as it is drawn once.
+fn can_bundle(edges: &[EdgeId], graph: &AsciiGraph, shared_head: fn(&AsciiEdge) -> bool) -> bool {
 	let Some(first) = edges.first().and_then(|&edge| graph.edges.get(edge)) else {
 		return false;
 	};
@@ -22,6 +25,7 @@ fn can_bundle(edges: &[EdgeId], graph: &AsciiGraph) -> bool {
 		let to_subgraph = get_node_subgraph(graph, edge.to);
 		edge.style == first.style
 			&& edge.text.is_empty()
+			&& shared_head(edge) == shared_head(first)
 			&& from_subgraph == first_from_subgraph
 			&& to_subgraph == first_to_subgraph
 			&& from_subgraph == to_subgraph
@@ -76,7 +80,7 @@ pub fn analyze_edge_bundles(graph: &mut AsciiGraph) {
 	}
 
 	for (target, edges) in edges_by_target {
-		if !can_bundle(&edges, graph) || edges.iter().any(|&edge| claimed[edge]) {
+		if !can_bundle(&edges, graph, |edge| edge.has_arrow_end) {
 			continue;
 		}
 		// Keep skipped fan-in edges out of source groups, where they would
@@ -112,7 +116,9 @@ pub fn analyze_edge_bundles(graph: &mut AsciiGraph) {
 	}
 
 	for (source, edges) in edges_by_source {
-		if !can_bundle(&edges, graph) || !edges.iter().all(|&id| below_top_row(graph.edges[id].to)) {
+		if !can_bundle(&edges, graph, |edge| edge.has_arrow_start)
+			|| !edges.iter().all(|&id| below_top_row(graph.edges[id].to))
+		{
 			continue;
 		}
 		let bundle_id = graph.bundles.len();
@@ -356,9 +362,9 @@ mod tests {
 			edges: vec![edge(0, 2), edge(1, 2)],
 			canvas: Canvas::new(1, 1),
 			role_canvas: RoleCanvas::new(1, 1),
-			grid: HashMap::new(),
-			column_width: HashMap::new(),
-			row_height: HashMap::new(),
+			grid: HashMap::default(),
+			column_width: HashMap::default(),
+			row_height: HashMap::default(),
 			subgraphs: Vec::new(),
 			config: AsciiConfig {
 				use_ascii: false,

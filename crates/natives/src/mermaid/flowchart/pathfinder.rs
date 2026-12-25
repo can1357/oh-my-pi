@@ -163,7 +163,8 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 
 	// Fx, not `SipHash`: hashing was most of the search time, and the expansion
 	// budget caps how many cells colliding keys could slow down.
-	let mut cells: HashMap<GridCoord, Cell, Fx> = HashMap::default();
+	let mut cells: HashMap<GridCoord, Cell, Fx> =
+		HashMap::with_capacity_and_hasher(grid.len(), Fx::default());
 	cells.insert(from, Cell { cost: 0, step: None, blocked: false, avoided: false });
 	let mut expansions = 0;
 
