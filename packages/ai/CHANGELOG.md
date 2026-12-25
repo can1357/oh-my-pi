@@ -5,14 +5,13 @@
 ### Added
 
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- Added `createSoundClient` for generating, extending and re-fetching clips with OpenAI Sound through a ChatGPT login ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
 ### Fixed
 
+- Fixed the 21st image in a Claude conversation shrinking earlier images over 2,000 px, which re-billed the conversation at uncached rates ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
-
-### Added
-
-- Added `createSoundClient` for generating, extending and re-fetching clips with OpenAI Sound through a ChatGPT login ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
+- A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.13] - 2026-12-24
 
