@@ -190,6 +190,62 @@ describe("GitlabTool approval matrix & host trust", () => {
 	});
 });
 
+describe("GitlabTool repo_view", () => {
+	it.each([
+		["acme/api", "main", "-/blob/main/README.rst", "README.rst", undefined],
+		["acme/api", "release/2026", "-/blob/release/2026/README.md", "README.md", undefined],
+		["org/blob", "main", "-/blob/main/docs/README.md", "docs/README.md", undefined],
+		["acme/api", "release/2026", "-/blob/release/2026/docs/README.md", "docs/README.md", "other"],
+		["blob/team/api", "main", "blob/main/docs/blob/README.md", "docs/blob/README.md", undefined],
+		["acme/api", "release/2026", "-/blob/release%2F2026/docs/README.rst", "docs/README.rst", "preview"],
+	])("reads %s on default branch %s from %s", async (project, branch, route, file, ref) => {
+		const repo = `gitlab.example.com/${project}`;
+		const endpoint = `projects/${encodeURIComponent(project)}`;
+		spyEndpoints((request, args) => {
+			if (request === endpoint) return { default_branch: branch, readme_url: `https://${repo}/${route}` };
+			if (
+				request === `${endpoint}/repository/files/${encodeURIComponent(file)}` &&
+				args.includes(`ref=${ref ?? branch}`)
+			) {
+				return { encoding: "base64", content: Buffer.from("Project guide").toString("base64") };
+			}
+		});
+		const { text } = await run(createTool(), { op: "repo_view", repo, ref });
+		expect(text).toContain("Project guide");
+	});
+
+	it("keeps a self-managed GitLab base path out of the README file request", async () => {
+		const webUrl = "https://gitlab.example.com/gitlab/acme/api";
+		spyEndpoints(endpoint => {
+			if (endpoint === PROJECT) {
+				return { web_url: webUrl, default_branch: "main", readme_url: `${webUrl}/-/blob/main/docs/README.rst` };
+			}
+			if (endpoint === `${PROJECT}/repository/files/docs%2FREADME.rst`) {
+				return { encoding: "base64", content: Buffer.from("Nested guide").toString("base64") };
+			}
+		});
+		expect((await run(createTool(), { op: "repo_view" })).text).toContain("Nested guide");
+	});
+
+	it.each([
+		null,
+		"not a URL",
+		`https://${REPO}/-/blob/release/20260/docs/README.rst`,
+		`https://${REPO}/-/blob/release/2026`,
+		`https://${REPO}/-/blob/release/2026/docs/bad%20name.md`,
+		`https://${REPO}/-/blob/release/2026/docs%2FREADME.md`,
+		`https://${REPO}/-/blob/release%ZZ2026/README.rst`,
+	])("falls back to README.md for %s", async readmeUrl => {
+		spyEndpoints(endpoint => {
+			if (endpoint === PROJECT) return { default_branch: "release/2026", readme_url: readmeUrl };
+			if (endpoint === `${PROJECT}/repository/files/README.md`) {
+				return { encoding: "base64", content: Buffer.from("Root guide").toString("base64") };
+			}
+		});
+		expect((await run(createTool(), { op: "repo_view" })).text).toContain("Root guide");
+	});
+});
+
 describe("GitlabTool file_read", () => {
 	it("decodes UTF-8 files, detects binary files, falls back to directory tree on 404, and rejects leading /", async () => {
 		const tool = createTool();
