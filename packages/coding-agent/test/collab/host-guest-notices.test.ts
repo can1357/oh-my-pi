@@ -40,6 +40,7 @@ it("tells every guest what the host terminal says when a retry fallback switches
 	emit({
 		type: "retry_fallback_applied",
 		from: "anthropic/claude-sonnet-4-5:high",
+		fromLabel: "anthropic/claude-sonnet-4-5 · high",
 		to: "openai/gpt-4o",
 		role: "default",
 		reason: "Request failed: 503 overloaded\n\u001b[31mtry later\u001b[0m",

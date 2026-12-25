@@ -184,13 +184,30 @@ export function formatRetryFallbackSelector(model: Model, thinkingLevel: Thinkin
 	return formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel);
 }
 
+/** The model and effort a fallback leaves. */
+export interface RetryFallbackSource {
+	/** {@link formatRetryFallbackSelector}: the text lookups, cooldowns and storage use. */
+	selector: string;
+	/** What notices print. Never parsed back from `selector`, whose text can equal another model's id. */
+	label: string;
+}
+
+/** Names the model and effort a fallback leaves, for lookups and for notices. */
+export function retryFallbackSource(model: Model, thinkingLevel: ThinkingLevel | undefined): RetryFallbackSource {
+	const base = formatModelStringWithRouting(model);
+	return {
+		selector: formatModelSelectorValue(base, thinkingLevel),
+		label: formatModelSelectorLabel(base, thinkingLevel),
+	};
+}
+
 /** Formats the model-only portion of a parsed fallback selector (`provider/id`, no thinking level). */
 export function formatRetryFallbackBaseSelector(selector: RetryFallbackSelector): string {
 	return `${selector.provider}/${selector.id}`;
 }
 
 /**
- * A fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`. It parses like the
+ * A configured fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`. It parses like the
  * `/models` Roles rows (a literal id first, then `@upstream` routing in either authored order), so both
  * name an entry alike; text that does not parse stays as written.
  */

@@ -91,6 +91,7 @@ describe("EventController error banner", () => {
 		const showWarning = vi.spyOn(ctx, "showWarning");
 		await emit(controller, "retry_fallback_applied", {
 			from: "source/model@cerebras:xhigh",
+			fromLabel: `source/model@cerebras · ${getConfiguredThinkingLevelMetadata(ThinkingLevel.XHigh).label}`,
 			to: "target/model:high@fireworks",
 			role: "default",
 		});

@@ -21,6 +21,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { describeFallbackApplied } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-reason";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -725,6 +726,26 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("names the model a fallback left when its selector with the effort is another model's id", async () => {
+		const router = "nanogpt/nanogpt/coding-router";
+		expect(sel(bundled(`${router}:high`))).toBe(`${router}:high`);
+		h.authStorage.keys.setRuntime("nanogpt", "nanogpt-test-key");
+		const { session, events } = h.fallback({
+			model: router,
+			chains: ["openai/gpt-5.5:low"],
+			respond: { [router]: { throw: OVERLOADED_503 } },
+		});
+		session.setThinkingLevel(Effort.High);
+
+		await turn(session, "Recover from an overloaded router");
+
+		const [event] = events("retry_fallback_applied");
+		expect(event.from).toBe(`${router}:high`);
+		expect(describeFallbackApplied(event, h.registry).split("\n")[0]).toBe(
+			`Fallback: ${router} · high -> openai/gpt-5.5 · low`,
+		);
+	});
+
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");
 		const opus = "anthropic/claude-opus-5-5";
@@ -1085,7 +1106,7 @@ describe("AgentSession retry fallback", () => {
 		}
 
 		expect(confirmFallback).toHaveBeenCalledWith(
-			{ from: SONNET, to: MINI, remainingPercent: 2 },
+			{ from: SONNET, fromLabel: SONNET, to: MINI, remainingPercent: 2 },
 			expect.any(AbortSignal),
 		);
 		expect(requested).toEqual([MINI]);

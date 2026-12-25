@@ -98,8 +98,10 @@ import {
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
 	type RetryFallbackSelector,
+	type RetryFallbackSource,
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
+	retryFallbackSource,
 	type ServingModel,
 	type PreferredModel,
 	validateRetryFallbackChains,
@@ -2584,7 +2586,7 @@ export class TurnRecovery {
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
 		const sessionId = this.#host.sessionManager.getSessionId();
-		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
+		const source = retryFallbackSource(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
 		try {
 			health = await this.#modelUsageHealth(currentModel, signal);
@@ -2619,7 +2621,7 @@ export class TurnRecovery {
 		if (reservePolicy === "fail-closed") {
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
 			throw new Error(
-				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
+				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${source.selector}; reserve policy is fail-closed.`,
 			);
 		}
 		if (
@@ -2632,7 +2634,7 @@ export class TurnRecovery {
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
+		const fallback = await this.#findKeyedRetryFallback(source.selector, currentModel, signal);
 		if (!fallback) return false;
 
 		let shouldFallback = health.state === "depleted" || reservePolicy === "auto" || !confirmer;
@@ -2646,7 +2648,8 @@ export class TurnRecovery {
 			shouldFallback = await this.#confirmUsageFallback(
 				confirmer,
 				{
-					from: currentSelector,
+					from: source.selector,
+					fromLabel: source.label,
 					to: fallback.selector.raw,
 					remainingPercent: remainingFraction === undefined ? undefined : Math.max(0, remainingFraction * 100),
 				},
@@ -2668,7 +2671,7 @@ export class TurnRecovery {
 		// A first hop leaves the model the session returns to; a later hop keeps the original's terms.
 		const returns =
 			!this.#activeRetryFallback && getRetryFallbackRevertPolicy(this.#host.settings) === "cooldown-expiry";
-		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
+		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, source, {
 			usageResetAt: earliestUsageReset(health, Date.now()) ?? null,
 			apiKey: fallback.apiKey,
 			signal,
@@ -2688,10 +2691,10 @@ export class TurnRecovery {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
-		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
+		const source = retryFallbackSource(currentModel, this.#host.thinkingLevel());
+		const fallback = await this.#findKeyedRetryFallback(source.selector, currentModel, signal);
 		if (!fallback) return false;
-		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
+		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, source, {
 			apiKey: fallback.apiKey,
 			signal,
 			cause: { trigger: "missing-credential", reason: `no credential for ${currentModel.provider}` },
@@ -2795,7 +2798,7 @@ export class TurnRecovery {
 	async applyRetryFallbackCandidate(
 		role: string,
 		selector: RetryFallbackSelector,
-		currentSelector: string,
+		source: RetryFallbackSource,
 		options: {
 			pinFallback?: boolean;
 			usageResetAt?: number | null;
@@ -2863,14 +2866,14 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
-			fallback: { from: currentSelector, ...options.cause },
+			fallback: { from: source.selector, ...options.cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
-				originalSelector: currentSelector,
+				originalSelector: source.selector,
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
@@ -2883,7 +2886,8 @@ export class TurnRecovery {
 		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
-			from: currentSelector,
+			from: source.selector,
+			fromLabel: source.label,
 			to: selector.raw,
 			role,
 			reason: describeFallbackCause(options.cause),
@@ -2892,7 +2896,7 @@ export class TurnRecovery {
 	}
 
 	async #tryRetryModelFallback(
-		currentSelector: string,
+		source: RetryFallbackSource,
 		failedMessage: AssistantMessage,
 		options?: {
 			/** Provider whose quota is spent: its priced models are skipped, its zero-rate models stay candidates. */
@@ -2941,8 +2945,8 @@ export class TurnRecovery {
 		const leftKey = sourceModel
 			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
 			: undefined;
-		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
+		for (const role of this.retryFallbackChainKeys(source.selector)) {
+			for (const selector of this.findRetryFallbackCandidates(role, source.selector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
@@ -3054,7 +3058,7 @@ export class TurnRecovery {
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
 				const previousWireTools = this.#host.agent.wireTools?.tools;
-				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
+				const applied = await this.applyRetryFallbackCandidate(role, selector, source, {
 					...options,
 					cause: failedTurnFallbackCause(failedMessage),
 				});
@@ -3211,7 +3215,7 @@ export class TurnRecovery {
 	 * fallback that makes Fast a safe default. Returns false when the current
 	 * model is not a fast variant, the base id is missing, or it has no key.
 	 */
-	async #tryFireworksFastFallback(currentSelector: string, failedMessage: AssistantMessage): Promise<boolean> {
+	async #tryFireworksFastFallback(source: RetryFallbackSource, failedMessage: AssistantMessage): Promise<boolean> {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));
@@ -3225,13 +3229,14 @@ export class TurnRecovery {
 		await this.#host.setModelWithProviderSessionReset(baseModel);
 		const cause = failedTurnFallbackCause(failedMessage);
 		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
-			fallback: { from: currentSelector, ...cause },
+			fallback: { from: source.selector, ...cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
 		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
-			from: currentSelector,
+			from: source.selector,
+			fromLabel: source.label,
 			to: baseSelector,
 			role: "fireworks-fast",
 			// The loop, not the Fast tier, ended the turn: say why, and that the tier still changes.
@@ -3647,9 +3652,7 @@ export class TurnRecovery {
 			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		}
 		const allowModelFallback = options?.allowModelFallback !== false && !this.#host.modelFallbackDisabled?.();
-		const currentSelector = currentModel
-			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
-			: undefined;
+		const source = currentModel ? retryFallbackSource(currentModel, this.#host.thinkingLevel()) : undefined;
 		if (accountPolicyDenial && currentModel) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
@@ -3808,7 +3811,7 @@ export class TurnRecovery {
 			!switchedCredential &&
 			!stripDemotedReasoning &&
 			!resampleMidStreamRefusal &&
-			currentSelector
+			source
 		) {
 			// The retry budget bounds same-model retries against a failing provider. A
 			// classifier refusal is not that: retrying the same model reproduces a refusal
@@ -3824,7 +3827,7 @@ export class TurnRecovery {
 			// chains say. Outside refusals `#fallbackWalkTried` bounds the same walk at
 			// the hop itself, so an expired cooldown cannot route back to a failed model
 			// once its switch has reset the retry budget.
-			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
+			const refusalWalkKey = this.#refusalWalkKey(source.selector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			if (
 				allowModelFallback &&
@@ -3846,9 +3849,9 @@ export class TurnRecovery {
 					// to a still-exhausted primary. A switched credential means a
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					this.noteRetryFallbackCooldown(source.selector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
-				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
+				switchedModel = await this.#tryRetryModelFallback(source, message, {
 					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
@@ -3883,7 +3886,7 @@ export class TurnRecovery {
 			// best-effort, degrade to Standard on failure) and triggers on hard router
 			// errors the generic retry classifier would otherwise reject.
 			if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
-				switchedModel = await this.#tryFireworksFastFallback(currentSelector, message);
+				switchedModel = await this.#tryFireworksFastFallback(source, message);
 			}
 			if (switchedModel) {
 				delayMs = 0;

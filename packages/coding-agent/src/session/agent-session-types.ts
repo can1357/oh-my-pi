@@ -180,7 +180,11 @@ export interface PlanYolo {
 
 /** Details shown when confirming a usage-reserve-triggered model fallback. */
 export interface UsageFallbackConfirmation {
+	/** Raw selector of the model the session would leave. */
 	from: string;
+	/** `from` as people read it, its model and effort apart. */
+	fromLabel: string;
+	/** Raw selector of the fallback chain entry. */
 	to: string;
 	remainingPercent: number | undefined;
 }

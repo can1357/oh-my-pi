@@ -271,14 +271,21 @@ export function recordEvents(session: AgentSession): EventLog {
 		events.filter((event): event is SessionEventOf<T> => event.type === type);
 }
 
-/** `retry_fallback_applied` payload (reason matched by substring). */
+/** `retry_fallback_applied` payload (reason matched by substring); `from` holds a colon only before its effort. */
 export function applied(
 	from: string,
 	to: string,
 	role: string,
 	reason: string,
 ): SessionEventOf<"retry_fallback_applied"> {
-	return { type: "retry_fallback_applied", from, to, role, reason: expect.stringContaining(reason) };
+	return {
+		type: "retry_fallback_applied",
+		from,
+		fromLabel: from.replace(":", " · "),
+		to,
+		role,
+		reason: expect.stringContaining(reason),
+	};
 }
 
 /** Prompt and wait for the session to go idle. */

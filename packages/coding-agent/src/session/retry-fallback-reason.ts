@@ -6,6 +6,7 @@ import {
 	type PreferredModel,
 	type RetryFallbackModelLookup,
 } from "./retry-fallback-chains";
+import type { UsageFallbackConfirmation } from "./agent-session-types";
 import type { ModelFallbackCause } from "./session-entries";
 
 /** A fallback cause before the switch adds the model it leaves. */
@@ -33,15 +34,27 @@ export function describeFallbackCause(cause: RetryFallbackCause): string | undef
  * side as its model and effort, then its reason as a sanitized, bounded preview.
  */
 export function describeFallbackApplied(
-	event: { from: string; to: string; reason?: string },
+	event: { from: string; fromLabel?: string; to: string; reason?: string },
 	modelLookup: Pick<RetryFallbackModelLookup, "find">,
 ): string {
 	const reason = event.reason
 		? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 		: "";
-	const from = formatRetryFallbackSelectorLabel(event.from, modelLookup);
 	const to = formatRetryFallbackSelectorLabel(event.to, modelLookup);
-	return `Fallback: ${from} -> ${to}${reason}`;
+	return `Fallback: ${event.fromLabel ?? event.from} -> ${to}${reason}`;
+}
+
+/** The question a reserve-triggered fallback asks before it switches models. */
+export function describeUsageFallbackConfirmation(
+	confirmation: UsageFallbackConfirmation,
+	modelLookup: Pick<RetryFallbackModelLookup, "find">,
+): string {
+	const reserve =
+		confirmation.remainingPercent === undefined
+			? "inside the configured reserve margin"
+			: `${confirmation.remainingPercent.toFixed(1)}% remaining`;
+	const to = formatRetryFallbackSelectorLabel(confirmation.to, modelLookup);
+	return `${confirmation.fromLabel} has ${reserve}. Switch to ${to}? Choose No to keep using the current plan.`;
 }
 
 /** Earliest future reset (epoch ms) any account in `health` reports, or `undefined` when none does. */

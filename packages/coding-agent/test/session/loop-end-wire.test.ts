@@ -21,6 +21,12 @@ it.each<[AgentSessionEvent, WireSessionEvent]>([
 	expect(fromWireEvent(toWireEvent(event))).toEqual(event);
 });
 
+// RPC and JSON print clients read raw selectors; the terminal's label is not part of their contract.
+it("leaves a fallback switch's display label off the wire", () => {
+	const wire = { type: "retry_fallback_applied", from: "test/a:high", to: "test/b:low", role: "default" } as const;
+	expect(toWireEvent({ ...wire, fromLabel: "test/a · high" })).toStrictEqual(wire);
+});
+
 it("decodes a flag-less agent_end as a run end", () => {
 	expect(fromWireEvent({ type: "agent_end", messages: [] })).toEqual({ type: "agent_end", messages: [] });
 });

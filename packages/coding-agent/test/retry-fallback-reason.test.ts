@@ -8,7 +8,7 @@ import {
 	describeUsageFallback,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-reason";
 
-test("names a literal id ending in an effort word whole, and splits an alias of the same shape", () => {
+test("names a literal target id ending in an effort word whole, and splits an alias of the same shape", () => {
 	const model = (id: string, thinking?: ThinkingConfig) =>
 		buildModel({
 			id,
@@ -36,9 +36,10 @@ test("names a literal id ending in an effort word whole, and splits an alias of 
 	const modelLookup = {
 		find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
 	};
-	const notice = (from: string, to: string) => describeFallbackApplied({ from, to }, modelLookup);
-	expect(notice("test/router:low", "test/router:high")).toBe("Fallback: test/router · low -> test/router:high");
-	expect(notice("test/tier:high", "test/tier:max")).toBe("Fallback: test/tier · high -> test/tier · max");
+	const notice = (to: string) => describeFallbackApplied({ from: "test/source", to }, modelLookup);
+	expect(notice("test/router:low")).toBe("Fallback: test/source -> test/router · low");
+	expect(notice("test/router:high")).toBe("Fallback: test/source -> test/router:high");
+	expect(notice("test/tier:max")).toBe("Fallback: test/source -> test/tier · max");
 });
 
 test("does not describe plan-ineligible accounts as exhausted quota", () => {

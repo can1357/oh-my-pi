@@ -91,7 +91,15 @@ export type AgentSessionEvent =
 	  }
 	| ({ type: "cache_warming_start" } & CacheWarmingRefreshStart)
 	| ({ type: "cache_warming_end" } & CacheWarmingRefreshEnd)
-	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
+	| {
+			type: "retry_fallback_applied";
+			from: string;
+			/** `from` as notices print it, its model and effort apart. In-process only: the wires leave it out. */
+			fromLabel?: string;
+			to: string;
+			role: string;
+			reason?: string;
+	  }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
 	| { type: "model_changed" }
 	| { type: "config_warnings_changed" }

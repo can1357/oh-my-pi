@@ -908,6 +908,19 @@ describe("ExtensionUiController hook dialogs", () => {
 		}
 	});
 
+	it("asks before leaving the usage reserve with each side's model and effort apart", async () => {
+		const h = makeHarness();
+		Object.assign(h.ctx.session.modelRegistry, { find: () => undefined });
+		const setConfirmer = spyOn(h.ctx.session, "setUsageFallbackConfirmer");
+		await h.init();
+		const confirm = spyOn(h.controller, "showHookConfirm").mockResolvedValue(true);
+
+		const confirmer = setConfirmer.mock.lastCall?.[0];
+		const confirmation = { from: "a/source:high", fromLabel: "a/source · high", to: "b/target:low" };
+		expect(await confirmer?.({ ...confirmation, remainingPercent: 2 }, new AbortController().signal)).toBe(true);
+		expect(confirm.mock.lastCall?.[1]).toStartWith("a/source · high has 2.0% remaining. Switch to b/target · low?");
+	});
+
 	it.each([
 		["confirmation", "hookSelector", false],
 		["hook editor", "hookEditor", undefined],
