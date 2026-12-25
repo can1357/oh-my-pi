@@ -892,8 +892,11 @@ export class CmuxTab implements InProcessRunTab {
 	async #ref(id: string): Promise<CmuxElementHandle> {
 		const refId = /^e\d+$/.test(id.trim()) ? id.trim() : id.trim().replace(/^(?:aria-ref=|aria-ref\/|ariaref\/)/, "");
 		const selector = `aria-ref=${refId}`;
-		const timeoutMs = this.#runContext?.timeoutMs ?? 30_000;
-		await this.#waitForSelector(selector, timeoutMs);
+		if (!(await this.elementExists(selector))) {
+			throw new ToolError(
+				`Unknown ARIA ref ${JSON.stringify(refId)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
+			);
+		}
 		return new CmuxElementHandle(this, selector);
 	}
 

@@ -218,6 +218,10 @@ return {
 })(document.querySelector("iframe"))`);
 			await (await cmux.ref(ref)).fill("for billing");
 			expect(await cmux.value("[aria-label=Billing]")).toBe("for billing");
+			await cmux.evaluate(`(field => field.replaceWith(field.cloneNode()))(document.querySelector("form input"))`);
+			await cmux.ariaSnapshot();
+			const replaced = await cmux.ref(ref).then(String, (error: Error) => error.message);
+			expect(replaced).toContain("Unknown ARIA ref");
 		} finally {
 			request.mockRestore();
 			await tab.close();
