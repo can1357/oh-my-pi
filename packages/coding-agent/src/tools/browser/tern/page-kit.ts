@@ -2,7 +2,7 @@ import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
 import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
 import { describeCover } from "../interactions";
 import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
-import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
+import { INTERACTIVE_ROLE_TABLE, roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
 import type { SelectOptionChoice, SelectResult } from "../select-options";
 import type { Observation } from "../tab-protocol";
 import type { TernSelector } from "./selectors";
@@ -184,27 +184,6 @@ export interface TernKitApi {
 	/** Whether the deep active element is editable. */
 	activeEditable(): boolean;
 }
-
-/** Roles `observe()` lists by default; mirrors the Chromium backend's AX-tree observe. */
-export const INTERACTIVE_ROLES = [
-	"button",
-	"link",
-	"textbox",
-	"combobox",
-	"listbox",
-	"option",
-	"checkbox",
-	"radio",
-	"switch",
-	"tab",
-	"menuitem",
-	"menuitemcheckbox",
-	"menuitemradio",
-	"slider",
-	"spinbutton",
-	"searchbox",
-	"treeitem",
-];
 
 const SEMANTIC_SOURCE = Object.entries(SEMANTIC_QUERY_HANDLERS)
 	.map(([name, handler]) => `${JSON.stringify(name)}: ${handler.toString()}`)
@@ -1190,7 +1169,7 @@ export const TERN_KIT_SOURCE = [
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
 	`const describeCover = ${describeCover.toString()};`,
-	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(INTERACTIVE_ROLES)});`,
+	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(Object.keys(INTERACTIVE_ROLE_TABLE))});`,
 	`const DEFAULT_STYLES = ${JSON.stringify(DEFAULT_STYLE_PROPERTIES)};`,
 	KIT_BODY,
 	FRAME_ANNOUNCE_BODY,

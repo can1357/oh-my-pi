@@ -6,9 +6,8 @@
  */
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tool-errors";
-import { parseRoleSelector, type RoleQuery } from "../query-handlers";
+import { INTERACTIVE_ROLE_TABLE, parseRoleSelector, type RoleQuery } from "../query-handlers";
 import type { Observation, ObservationEntry } from "../tab-protocol";
-import { INTERACTIVE_ROLES } from "./page-kit";
 import type { TernSelector } from "./selectors";
 import { TernError } from "./wire";
 
@@ -204,8 +203,6 @@ const NUMERIC_VALUE_ROLES: Readonly<Record<string, true>> = {
 /** Unnamed wrappers a compact observation drops when nothing in them is interactive. */
 const STRUCTURAL_ROLES: Readonly<Record<string, true>> = { generic: true, none: true, group: true };
 
-const INTERACTIVE_ROLE_SET: ReadonlySet<string> = new Set(INTERACTIVE_ROLES);
-
 /** Engine states an observation passes through as they are, in the order the other backends list them. */
 const PLAIN_STATES = [
 	"required",
@@ -238,7 +235,7 @@ function observationStates(node: DomNode): string[] {
 
 function isInteractive(node: DomNode): boolean {
 	return (
-		INTERACTIVE_ROLE_SET.has(node.role) ||
+		Object.hasOwn(INTERACTIVE_ROLE_TABLE, node.role) ||
 		(node.states ?? []).some(state => state === "clickable" || state === "editable" || state === "focused")
 	);
 }

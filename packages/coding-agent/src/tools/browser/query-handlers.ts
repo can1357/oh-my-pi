@@ -102,6 +102,27 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
 	);
 }
 
+/** Roles included by default in `observe()`, independent of backend-specific element states. */
+export const INTERACTIVE_ROLE_TABLE: Readonly<Record<string, true>> = {
+	button: true,
+	link: true,
+	textbox: true,
+	combobox: true,
+	listbox: true,
+	option: true,
+	checkbox: true,
+	radio: true,
+	switch: true,
+	tab: true,
+	menuitem: true,
+	menuitemcheckbox: true,
+	menuitemradio: true,
+	slider: true,
+	spinbutton: true,
+	searchbox: true,
+	treeitem: true,
+};
+
 /** The Tern kit's role and accessible-name rules, from {@link roleRules}. */
 export interface RoleRules {
 	/** The element's explicit role (its first token; `presentation` as `none`), else its implicit one. */
