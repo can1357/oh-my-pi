@@ -120,7 +120,11 @@ type ImageProtocol = NonNullable<TerminalCapabilities["images"]>;
 
 function terminalReply(
 	protocol: ImageProtocol,
-	{ live = false, text = REPLY, figureRows }: { live?: boolean; text?: string; figureRows?: number } = {},
+	{
+		live = false,
+		text = REPLY,
+		figureRows,
+	}: { live?: boolean; text?: string; figureRows?: number | (() => number) } = {},
 ) {
 	const capabilities = () => ({ ...KITTY, images: protocol });
 	const images = new TerminalImages({ capabilities });
@@ -185,6 +189,38 @@ test.each(["viewport is too short", "rasterization fails"])("keeps table spacing
 	} finally {
 		transcript.clear();
 		raster?.mockRestore();
+	}
+});
+
+test("a chart in scrollback skips intermediate resizes and fits the next replay", async () => {
+	setTableCharts("always");
+	const room = signal(40);
+	const { block, paint, transcript } = terminalReply("kitty", { figureRows: room });
+	const draw = spyOn(figure, "rasterizeFigure");
+	try {
+		transcript.settle(block);
+		await figure.figureWorkSettled();
+		const original = paint().rows;
+		expect(original.join("\n")).toContain("\x1b_Ga=p");
+		expect(isSettled(block.node)).toBe(true);
+		draw.mockClear();
+
+		// Once in history the block is still mounted, but no frame paints it.
+		room.set(7);
+		room.set(4);
+		await figure.figureWorkSettled();
+		expect(draw).not.toHaveBeenCalled();
+
+		const replay = paint().rows;
+		// Direct Kitty placement draws one strip per row. Replay is a single frame.
+		expect(replay.filter(row => row.includes("\x1b_Ga=p"))).toHaveLength(4);
+		room.set(40);
+		expect(paint().rows).toHaveLength(original.length);
+		await figure.figureWorkSettled();
+		expect(draw).not.toHaveBeenCalled();
+	} finally {
+		draw.mockRestore();
+		transcript.clear();
 	}
 });
 
