@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Truncated terminal hyperlinks no longer make the ellipsis and the padding after it clickable ([#21985](https://github.com/can1357/oh-my-pi/pull/21985) by [@yyydddkkk](https://github.com/yyydddkkk)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

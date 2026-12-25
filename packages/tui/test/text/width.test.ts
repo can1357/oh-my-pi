@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { visibleWidth as nativeVisibleWidth } from "@oh-my-pi/pi-natives";
+import { normalizeRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
 import { SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import {
 	align,
@@ -255,6 +257,72 @@ describe("truncate", () => {
 		expect(truncateMiddle("abc", 1)).toBe("…");
 		expect(truncateMiddle("abc", 0)).toBe("");
 		expect(truncateMiddle("\x1b[31mabcdefghij", 5)).toBe("\x1b[31mab\x1b[0m…\x1b[31mij");
+	});
+});
+
+describe.each([
+	["BEL", BEL],
+	["ST", ST],
+])("hyperlink state across a cut (%s-terminated)", (_name, terminator) => {
+	const open = `\x1b]8;;https://example.com/a${terminator}`;
+	const close = `\x1b]8;;${terminator}`;
+	const wide = "界".repeat(7);
+	/** Per cell of `row` and of the column drawn after it: `L` opens the link, `.` does not. */
+	const links = (row: string) =>
+		cellRow(`${row}|`)
+			.map(cell => (cell.link ? "L" : "."))
+			.join("");
+	const backgrounds = (row: string) => cellRow(`${row}|`).map(cell => cell.bg);
+
+	// Each width leaves one fill cell where the next wide character does not fit.
+	it.each([
+		["…", 12, "LLLLLLLLLL..."],
+		["...", 12, "LLLLLLLL....."],
+		["", 11, "LLLLLLLLLL.."],
+		["~>", 13, "LLLLLLLLLL...."],
+	])("links the kept text but not the ellipsis %j or the fill", (ellipsis, width, expected) => {
+		const cut = truncate(`${open}${wide}${close}`, width, ellipsis, true);
+		expect(visibleWidth(cut)).toBe(width);
+		expect(links(cut)).toBe(expected);
+	});
+
+	it.each([
+		["…", 12],
+		["...", 12],
+		["", 11],
+	])("keeps the row background through the ellipsis %j and the fill of a cut link", (ellipsis, width) => {
+		for (const text of [`\x1b[41m${open}${wide}${close}`, `${open}\x1b[41m${wide}\x1b[49m${close}`]) {
+			const cut = truncate(text, width, ellipsis, true);
+			expect(backgrounds(cut)).toEqual([...Array<string>(width).fill("p1"), ""]);
+			expect(links(cut).slice(width - ellipsis.length - 1)).toMatch(/^\.+$/);
+		}
+	});
+
+	it("keeps spaces the label itself ends in linked", () => {
+		expect(links(truncate(`${open}ab  ${wide}${close}`, 6, "…", true))).toBe("LLLL...");
+	});
+
+	it("leaves text without a link, or after a link that closed, unlinked", () => {
+		expect(links(truncate(`\x1b[41m${wide}`, 12, "…", true))).toBe(".............");
+		expect(links(truncate(`${open}界${close}${wide}`, 12, "…", true))).toBe("LL...........");
+	});
+
+	it("closes the head before a middle ellipsis and the tail at the row end", () => {
+		// A style change inside the link keeps the slicer from reaching the link's own closer.
+		const label = "abcd\x1b[1mefgh\x1b[22mijkl";
+		expect(links(truncateMiddle(`${open}${label}${close}mnop`, 8))).toBe("LLL......");
+		expect(links(truncateMiddle(`${open}${label}`, 8))).toBe("LLL.LLLL.");
+		expect(links(truncateStart(`${open}${label}`, 8))).toBe(".LLLLLLL.");
+	});
+
+	it("ignores a closer inside a tmux passthrough", () => {
+		const payload = "\x1bPtmux;\x1b\x1b]8;;\x07\x1b\\";
+		expect(truncate(`${open}ab${payload}cdefgh${close}`, 5)).toBe(`${open}ab${payload}cd\x1b]8;;\x1b\\…`);
+	});
+
+	it("does not close a link the row already closed again when normalizing", () => {
+		expect(normalizeRow(`${open}ab${close}cdefghijkl`, 6)).toBe(`${open}ab${close}cdef`);
+		expect(links(normalizeRow(`${open}abcdefghijkl${close}`, 6))).toBe("LLLLLL.");
 	});
 });
 

@@ -5,7 +5,7 @@
  * autowrap off nothing wraps or scrolls by accident) and closed (SGR reset,
  * open OSC 8 hyperlink closed), so every row can be rewritten on its own.
  */
-import { forEachEscape } from "../../text/ansi";
+import { closeOpenHyperlink, forEachEscape, HYPERLINK_CLOSE } from "../../text/ansi";
 import { textSizedRows } from "../../text/osc";
 import { replaceTabs, truncate, visibleWidth } from "../../text/width";
 
@@ -30,7 +30,6 @@ export const ERASE_DOWN = "\x1b[J";
 /** Home, clear the screen, then clear scrollback (ED2 first: preserved-clear terminals push the screen into scrollback). */
 export const CLEAR_ALL = "\x1b[H\x1b[2J\x1b[3J";
 export const SGR_RESET = "\x1b[0m";
-const HYPERLINK_CLOSE = "\x1b]8;;\x1b\\";
 
 export const up = (n: number): string => (n > 0 ? `${CSI}${n === 1 ? "" : n}A` : "");
 export const down = (n: number): string => (n > 0 ? `${CSI}${n === 1 ? "" : n}B` : "");
@@ -84,7 +83,7 @@ export function normalizeRowMeta(row: string, width: number): NormalizedRow {
 	}
 	if (text.includes("\x1b")) {
 		if (text.includes("\x1b[") && !text.endsWith(SGR_RESET)) text += SGR_RESET;
-		if (text.lastIndexOf("\x1b]8;") > text.lastIndexOf(HYPERLINK_CLOSE)) text += HYPERLINK_CLOSE;
+		text = closeOpenHyperlink(text);
 	}
 	const osc66 = text.includes("\x1b]66;");
 	const graphics = osc66 || hasGraphics(text);
