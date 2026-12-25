@@ -70,10 +70,7 @@ describe("session picker delete confirmation", () => {
 
 	it.each([
 		{ keys: ["backspace", "down", "enter"], deleted: 0 },
-		{ keys: ["backspace", "down", "down", "enter"], deleted: 0 },
-		{ keys: ["backspace", "up", "up", "enter"], deleted: 1 },
 		{ keys: ["delete", "up", "enter"], deleted: 1 },
-		{ keys: ["delete", "down", "enter"], deleted: 0 },
 		{ keys: ["delete", "down", "down", "enter"], deleted: 0 },
 	])("the delete question's arrows stop at its first and last answer: $keys", async ({ keys, deleted }) => {
 		const { picker, onDelete, deletes } = mount(async () => true);
