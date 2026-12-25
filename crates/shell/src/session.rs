@@ -104,6 +104,13 @@ const SETTLE_STEPS: u32 = 4;
 /// a waker, so this only bounds the cost of a lost one.
 const MAX_PARK: Duration = Duration::from_secs(1);
 
+/// Test only: the most one read keeps in the sessions this process starts,
+/// in place of [`EngineConfig::input_limit`]'s default (0 keeps it). Only a
+/// test's own child process sets it, so no other test's session sees it.
+#[cfg(test)]
+pub(crate) static TEST_INPUT_LIMIT: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
+
 /// Configuration of a new [`Session`].
 pub struct SessionConfig {
 	/// The shell's initial environment, all exported (no inheritance from
@@ -670,7 +677,15 @@ impl Session {
 		let tools = ToolCalls::new(tools, host.spawn_log(), waker.clone());
 		// A subshell's background in-engine work ends with it: nothing
 		// (no process for `pkill`, no job for `kill %N`) could reach it.
-		let engine = Engine::new(EngineConfig { end_orphan_jobs: true, ..EngineConfig::default() });
+		let engine = Engine::new(EngineConfig {
+			end_orphan_jobs: true,
+			#[cfg(test)]
+			input_limit: match TEST_INPUT_LIMIT.load(Ordering::Relaxed) {
+				0 => EngineConfig::default().input_limit,
+				limit => limit,
+			},
+			..EngineConfig::default()
+		});
 		let (mut shell, store) = match image {
 			None => {
 				let mut store = MemStore::new();
