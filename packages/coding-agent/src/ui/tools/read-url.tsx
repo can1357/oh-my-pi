@@ -127,28 +127,23 @@ function plain(text: string): string {
 }
 
 /** `domain /path`, the path cut to `maxPath` characters (none: whole). */
-function urlLabel(input: string, maxPath?: number): { label: string; target: string } {
-	const target = linkTarget(input);
+function urlLabel(target: string, maxPath?: number): string {
 	const display = /^www\./i.test(target) ? `https://${target}` : target;
-	let path = display.replace(/^https?:\/\/[^/]+/, "");
+	let path = display.replace(/^https?:\/\/[^/?#]+/, "");
 	if (maxPath !== undefined && path.length > maxPath) path = `${path.slice(0, maxPath - 1)}…`;
-	return { label: `${urlDomain(display)}${path ? ` ${path}` : ""}`.trim(), target };
+	return `${urlDomain(display)}${path ? ` ${path}` : ""}`.trim();
 }
 
 /** The terminal head's `domain /path` (path cut to 50) and the URL it links to. */
-function termLabel(input: string): Pick<ReadUrlTerm, "description" | "link"> {
-	const { label, target } = urlLabel(input, 50);
-	return target ? { description: label, link: target } : { description: label };
+function termLabel(target: string): Pick<ReadUrlTerm, "description" | "link"> {
+	return target ? { description: urlLabel(plain(target), 50), link: target } : { description: "" };
 }
 
-function urlHead(input: string, meta: readonly string[] = []): ToolHead {
-	const link = input ? urlLabel(input) : undefined;
-	const label = link ? plain(link.label) || link.target : "";
+function urlHead(target: string, meta: readonly string[] = []): ToolHead {
 	return {
 		title: "Read",
-		...(label ? { target: label } : {}),
+		...(target ? { target: plain(urlLabel(target)) || target, href: target } : {}),
 		targetKind: "text",
-		...(link ? { href: link.target } : {}),
 		...(meta.length > 0 ? { meta } : {}),
 	};
 }
@@ -167,14 +162,14 @@ function contentBody(text: string): string {
 
 export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 	call(args): ToolView {
-		const input = args.path ?? args.url ?? "";
+		const target = linkTarget(args.path ?? args.url ?? "");
 		return {
-			head: urlHead(input, args.raw ? ["raw"] : []),
+			head: urlHead(target, args.raw ? ["raw"] : []),
 			inline: true,
 			term: {
 				look: "read-url",
 				phase: "call",
-				...termLabel(input),
+				...termLabel(target),
 				...(args.raw ? { raw: true } : {}),
 			} satisfies ReadUrlTerm,
 		};
@@ -200,7 +195,7 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 				term: {
 					look: "read-url",
 					phase: "error",
-					...(url ? termLabel(url) : { description: "" }),
+					...termLabel(url),
 					error: message,
 				} satisfies ReadUrlTerm,
 			};
