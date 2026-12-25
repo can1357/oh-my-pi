@@ -567,7 +567,15 @@ export function buildJobResult(
 		lines.push("");
 	};
 
-	for (const o of cancelOutcomes) if (o.status !== "cancelled") lines.push(o.message, "");
+	for (const o of cancelOutcomes) {
+		if (survivors.has(o.id)) {
+			const kill =
+				o.status === "cancelled"
+					? `Kill sent to background job ${o.id}, but it is still running`
+					: `An earlier kill of background job ${o.id} is still in progress`;
+			lines.push(`${kill}; its end will be delivered.`, "");
+		} else if (o.status !== "cancelled") lines.push(o.message, "");
+	}
 
 	if (killed.length > 0) {
 		lines.push(`## Cancelled (${killed.length})\n`);

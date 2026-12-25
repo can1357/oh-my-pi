@@ -272,16 +272,25 @@ describe("proc:// background jobs", () => {
 		const exit = Promise.withResolvers<string>();
 		const id = manager.register("bash", "stuck", () => exit.promise, { origin: "shellChild", ownerId: "Main" });
 		const session = toolSession(undefined, manager, { launch: false });
-		try {
+		const killPastDeadline = async () => {
 			const killing = new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
 			for (let turn = 0; turn < 1_000 && vi.getTimerCount() === 0; turn++) await Promise.resolve();
 			expect(vi.getTimerCount()).toBe(1);
 			vi.advanceTimersByTime(10_000);
 			const killed = await killing;
-			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
-			expect(text).toContain("## Still Running (1)");
-			expect(text).not.toContain("## Cancelled");
 			expect(killed.details?.proc).toMatchObject({ jobs: [{ id, status: "running" }] });
+			return killed.content[0]?.type === "text" ? killed.content[0].text : "";
+		};
+		try {
+			const first = await killPastDeadline();
+			expect(first).toContain(
+				`Kill sent to background job ${id}, but it is still running; its end will be delivered.`,
+			);
+			expect(first).toContain("## Still Running (1)");
+			expect(first).not.toContain("## Cancelled");
+			const second = await killPastDeadline();
+			expect(second).toContain(`An earlier kill of background job ${id} is still in progress`);
+			expect(second).not.toContain("already cancelled");
 			exit.resolve("exit 0");
 			await manager.getJob(id)?.promise;
 			await manager.drainDeliveries();
