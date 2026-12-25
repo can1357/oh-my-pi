@@ -272,6 +272,48 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(session.sessionManager.getSessionName()).toBe("Fix parser recovery");
 	});
 
+	it("cards a subagent's plain fitting title from its current text on a replan", async () => {
+		// Subagents never fork a title, so a replan was the only place their plain title got a card; the
+		// fitting verdict must still card it, from the current title, without regenerating.
+		setInteractiveHost(true);
+		await createSession({ "title.refreshOnReplan": true }, { agentKind: "sub" });
+		vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(false);
+		await session.setSessionName("Old auto title", "auto");
+		const titleModel = mockTitles("🔍 PARSE");
+
+		await replan("🔍 PARSE: Old auto title");
+
+		expect(titleModel).toHaveBeenCalledTimes(1);
+	});
+
+	it("cards a main session's plain fitting title from its current text on a replan", async () => {
+		// A plan-approval or imported plain title keeps its text on a fitting verdict but still gets its card.
+		await createSession({ "title.refreshOnReplan": true });
+		vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(false);
+		await session.setSessionName("Fix parser recovery", "auto");
+		const titleModel = mockTitles("🔍 PARSE");
+
+		await replan("🔍 PARSE: Fix parser recovery");
+
+		expect(titleModel).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks the judge once per replanning prompt when refreshAfterPrompts is on", async () => {
+		// The replan judgment consumes the prompt counter, so the run-end check does not re-judge the same turns.
+		await createSession(
+			{ "title.refreshOnReplan": true, "title.refreshAfterPrompts": 1, "title.icons": "boring" },
+			{ autoTitle: true },
+		);
+		await session.setSessionName("Fix parser recovery", "auto");
+		const driftSpy = vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(false);
+		mockTitles();
+
+		await replan();
+		for (let i = 0; i < 40; i++) await Bun.sleep(5);
+
+		expect(driftSpy).toHaveBeenCalledTimes(1);
+	});
+
 	it("refreshes and cards todo-init titles for a subagent focusable in an interactive host", async () => {
 		// A live subagent selected from the Agent Hub shows its session name, so only headless hosts skip the
 		// refresh (#5910). Subagents never fork a title, so the card comes from the replan.
