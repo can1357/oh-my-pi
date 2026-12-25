@@ -19,6 +19,7 @@ import {
 	type EvalCompletionResult,
 	getCompletionHandle,
 	releaseCompletionHandles,
+	retainCompletionHandle,
 	runEvalCompletion,
 } from "../../src/eval/completion-bridge";
 import { type EvalHandleSnapshot, runEvalCancel, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
@@ -755,6 +756,27 @@ describe("runEvalCompletion", () => {
 		runEvalCancel({ item }, { session });
 		await runEvalWait({ items: [item] }, { session });
 		expect(outcomes()).toEqual(["cancelled"]);
+	});
+
+	it("drops the eviction timer when a running handle is released", async () => {
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const session = makeSession();
+		const { id } = retainCompletionHandle("cmp", { session }, async () => {
+			started.resolve();
+			await gate.promise;
+			return { text: "late answer", details: { model: "p/smol", structured: false } };
+		});
+		const entry = getCompletionHandle(id);
+		if (!entry) throw new Error(`Missing completion handle ${id}`);
+		await started.promise;
+
+		releaseCompletionHandles("Main");
+		gate.resolve();
+		await entry.promise;
+
+		expect(getCompletionHandle(id)).toBeUndefined();
+		expect(entry.evictionTimer).toBeUndefined();
 	});
 
 	it("bounds in-flight handles and admits queued ones as earlier requests settle", async () => {
