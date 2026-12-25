@@ -19,9 +19,11 @@ const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mi
 const WILL_RESET_IN_PATTERN =
 	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
 // Compound hours-and-minutes remainder: OpenCode Go "Resets in 2hr 15min",
-// Devin "Your limit will reset in 9 hours 45 minutes" / "1 hour 1 minute".
-const RESET_IN_HR_MIN_PATTERN =
-	/resets?\s+in\s+~?\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\s*(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b/i;
+// Devin "Your limit will reset in 9 hours 45 minutes" / "1 hour 1 minute"; likewise any
+// two or more units: OpenAI and Groq "try again in 6m50.832s", Gemini "Please retry in
+// 1h28m19s", OpenCode Go "resets in 9d 7h".
+const COMPOUND_WAIT_PATTERN =
+	/(?:(resets?)|try again|please retry)\s+in\s+~?\s*(?=[\d.]+\s*[a-z]+[,\s]*\d)(?:(\d+(?:\.\d+)?)\s*(?:days?|d)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s))?(?![a-z])/gi;
 // "Your limit will reset at 2026-09-01 09:44:51" / "reset at 2026-09-01T09:44:51Z" / "rests until 2026-11-25T14:30:00Z"
 const WILL_RESET_AT_PATTERN =
 	/\b(?:(?:will\s+)?reset at|rests until)\s+([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)/i;
@@ -82,7 +84,7 @@ export interface RetryHintOptions {
  *  - `Your quota will reset after 18h31m10s` / `10m15s` / `39s` / `Resets in 71h48m47s`
  *  - `Please retry in 250ms` / `Please retry in 12s`
  *  - `"retryDelay": "34.074824224s"` / `"quotaResetDelay": "17h48m25.5s"` (JSON error detail fields)
- *  - `try again in 250ms` / `try again in 12s` / `try again in 5 min` / `try again in ~158 min`
+ *  - `try again in 250ms` / `try again in 12s` / `try again in 5 min` / `try again in ~158 min` / `try again in 6m50.832s`
  *  - `retry-after-ms=98497000` / `retry-after-ms: 7200000` / `retry-after-ms = 7200000`
  *  - `Your limit will reset at 2026-09-01 09:44:51` / `rests until 2026-11-25T14:30:00Z` / `将在 2026-09-01 09:44:51 重置`
  *    (a provider offset makes a naive wall clock authoritative; otherwise it
@@ -210,14 +212,13 @@ export function extractRetryHint(
 			else considerNaive(parsed - Date.now());
 		}
 	}
-	// Compound remainder ("Resets in 2hr 15min", "reset in 9 hours 45 minutes"):
-	// the generic pattern only captures the leading hours, so add the minutes.
-	const compoundResetMatch = hasStructuredQuotaDelay ? null : RESET_IN_HR_MIN_PATTERN.exec(body);
-	if (compoundResetMatch?.[1] && compoundResetMatch[2]) {
-		const hours = Number.parseFloat(compoundResetMatch[1]);
-		const minutes = Number.parseFloat(compoundResetMatch[2]);
-		const totalMs = (hours * 60 + minutes) * 60_000;
-		if (Number.isFinite(totalMs) && hours >= 0 && minutes >= 0 && totalMs > 0) consider(totalMs);
+	// Compound remainder ("Resets in 2hr 15min", "try again in 6m50.832s"): the
+	// single-unit patterns read at most the leading unit, so add up every part.
+	// Only a reset yields to structured quota timing; retry advice still competes.
+	for (const [, reset, days = 0, hours = 0, minutes = 0, seconds = 0] of body.matchAll(COMPOUND_WAIT_PATTERN)) {
+		if (reset && hasStructuredQuotaDelay) continue;
+		const totalMs = ((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60_000 + Number(seconds) * 1000;
+		if (Number.isFinite(totalMs)) consider(totalMs);
 	}
 	const accountResetMatch = hasStructuredQuotaDelay ? null : WILL_RESET_IN_PATTERN.exec(body);
 	if (accountResetMatch?.[1]) {
