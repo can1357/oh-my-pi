@@ -186,6 +186,18 @@ describe("browser JavaScript facade", () => {
 		});
 	});
 
+	it("answers tab.snapshot() as ariaSnapshot", async () => {
+		const { calls, context } = recordingFacade();
+		await runInContext('browser.tab("docs").snapshot("main", { interactive: true })', context);
+		expect(calls).toEqual([
+			{
+				action: "call",
+				name: "docs",
+				chain: [{ method: "ariaSnapshot", args: ["main", { interactive: true }] }],
+			},
+		]);
+	});
+
 	it.each([
 		["browser.open(null)", "browser.open() expects an options object"],
 		[
@@ -588,7 +600,6 @@ describe("browser facade Chromium helper E2E", () => {
 				expect(await run('tab.waitFor("text/Go")')).toBe(true);
 				// Python `ariaSnapshot(None, interactive=True)` arrives as a null selector plus options (issue #16618).
 				expect(await run("tab.ariaSnapshot(null, { interactive: true })")).toContain('button "Go"');
-				expect(await run("tab.snapshot()")).toContain('button "Go"');
 			} finally {
 				await prelude
 					.invoke({ action: "close", name }, { session, toolCallId: `browser-e2e-cleanup-${crypto.randomUUID()}` })
