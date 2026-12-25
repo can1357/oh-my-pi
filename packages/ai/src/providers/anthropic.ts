@@ -28,6 +28,7 @@ import {
 	type ServerSentEvent,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
+import { usageCacheIdentity } from "../auth/usage-cache";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -1580,6 +1581,21 @@ const streamAnthropicOnce = (
 			// Inside the try so a copilot credential/header failure surfaces as an error event.
 			if (transport) options = transport.prepareOptions(options ?? {});
 			const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? "";
+			// A setup-token can return quota on messages even when /oauth/usage is out of scope.
+			// Bind each response to the actual bearer without passing the token to observers.
+			const onResponse = options?.onResponse;
+			if (
+				onResponse &&
+				options?.credentialId === undefined &&
+				isAnthropicOAuthToken(apiKey) &&
+				apiKey === getEnvApiKey(model.provider)
+			) {
+				const envUsageIdentity = usageCacheIdentity({ type: "api_key", apiKey });
+				options = {
+					...options,
+					onResponse: (response, model, signal) => onResponse({ ...response, envUsageIdentity }, model, signal),
+				};
+			}
 			const baseUrl = resolveAnthropicBaseUrl(model, apiKey) ?? "https://api.anthropic.com";
 			const isCopilot = model.provider === "github-copilot";
 			const copilotApiKey = isCopilot ? parseGitHubCopilotApiKey(apiKey) : undefined;

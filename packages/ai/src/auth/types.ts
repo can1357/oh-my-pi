@@ -1407,6 +1407,8 @@ export interface UsageHeaderIngestOptions {
 	responseStatus?: number;
 	/** Stored credential row that signed the request (`ProviderResponseMetadata.credentialId`). */
 	credentialId?: number;
+	/** Environment bearer identity captured at dispatch, checked again before caching. */
+	envUsageIdentity?: string;
 }
 
 /** Usage reporting, observation, and provider configuration. */

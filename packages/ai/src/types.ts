@@ -590,6 +590,8 @@ export interface ProviderResponseMetadata {
 	metadata?: Record<string, unknown>;
 	/** Stored credential row that signed the request behind this response, when known. */
 	credentialId?: number;
+	/** @internal Usage cache identity of an environment bearer with no stored row. */
+	envUsageIdentity?: string;
 }
 
 export interface RawSseEvent {

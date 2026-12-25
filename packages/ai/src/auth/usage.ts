@@ -766,13 +766,26 @@ export class UsageService implements UsageApi {
 
 	/** Merge rate-limit headers into the latest account report. */
 	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
-		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
-		if (!parseHeaders) return false;
+		const providerImpl = this.providerFor(provider);
+		const parseHeaders = providerImpl?.parseRateLimitHeaders;
+		if (!providerImpl || !parseHeaders) return false;
 
-		const credential = this.#signingOAuth(provider, options);
-		if (!credential) return false;
-
-		const cacheKey = this.#deps.cache.reportKey(oauthUsageRequest(provider, credential, options?.baseUrl));
+		const envIdentity = options?.credentialId === undefined && options?.envUsageIdentity;
+		const stored = envIdentity ? undefined : this.#signingOAuth(provider, options);
+		let request: UsageRequestDescriptor;
+		if (stored) {
+			request = oauthUsageRequest(provider, stored, options?.baseUrl);
+		} else {
+			// Never credit an in-flight response to a replacement token or a sticky login.
+			if (!envIdentity) return false;
+			const apiKey = getEnvApiKey(provider);
+			if (!apiKey) return false;
+			request = usageRequest(provider, { type: "api_key", apiKey }, options?.baseUrl);
+			if (usageCacheIdentity(request.credential) !== envIdentity || !this.supports(providerImpl, request))
+				return false;
+		}
+		const credential = request.credential;
+		const cacheKey = this.#deps.cache.reportKey(request);
 		const now = Date.now();
 		const parsedReport = parseHeaders(headers, now, { responseStatus: options?.responseStatus });
 		if (!parsedReport) return false;
@@ -792,10 +805,10 @@ export class UsageService implements UsageApi {
 		const report: UsageReport = { ...parsedReport, metadata };
 
 		// A login the store lends rather than holds keeps its reports in this cache.
-		if (this.#deps.store.coversUsage?.(provider, credential) ?? true) {
+		if (stored && (this.#deps.store.coversUsage?.(provider, stored) ?? true)) {
 			const storeIngest = this.#deps.store.ingestUsageReport?.bind(this.#deps.store);
 			if (storeIngest) {
-				const ingested = storeIngest(provider, credential, report);
+				const ingested = storeIngest(provider, stored, report);
 				if (ingested) this.#usageHeaderIngestAt.set(cacheKey, now);
 				return ingested;
 			}
