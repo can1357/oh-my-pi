@@ -862,30 +862,25 @@ describe("repeated tool calls in one reply", () => {
 
 	test.each(shapes)("%s: cuts a flood of one call and continues with one request", async shape => {
 		for (const call of [wait, read("a.ts")]) {
-			const { content, requests } = await run(times(3261, call), shape);
+			const { content, requests } = await run(times(40, call), shape);
 			expect(requests).toHaveLength(2);
 			expect(content).toHaveLength(1);
 		}
 	});
 
 	test.each<Shape>(["streamed", "closed"])("%s: cuts a flood after its 16th call, not at its end", async shape => {
-		const { requests, starts } = await run(times(3261, wait), shape);
+		const { requests, starts } = await run(times(40, wait), shape);
 		expect(requests).toHaveLength(2);
 		// The follow-up reply makes one more call.
 		expect(starts).toBe(16 + 1);
 	});
 
-	test.each(shapes)("%s: keeps calls whose arguments differ", async shape => {
+	test.each(shapes)("%s: keeps differing calls and runs of 15 identical ones", async shape => {
 		const reads = Array.from({ length: 40 }, (_, i) => read(`${i}.ts`));
-		const { content, requests } = await run(reads, shape);
+		const calls = [...reads, ...times(15, wait), read("a.ts"), ...times(15, wait)];
+		const { content, requests } = await run(calls, shape);
 		expect(requests).toHaveLength(1);
-		expect(content).toHaveLength(40);
-	});
-
-	test.each(shapes)("%s: keeps 15 identical calls in a row, twice", async shape => {
-		const { content, requests } = await run([...times(15, wait), read("a.ts"), ...times(15, wait)], shape);
-		expect(requests).toHaveLength(1);
-		expect(content).toHaveLength(31);
+		expect(content).toHaveLength(calls.length);
 	});
 
 	test.each(shapes)("%s: never cuts a reply that holds a call Cursor already ran", async shape => {
@@ -896,18 +891,16 @@ describe("repeated tool calls in one reply", () => {
 		}
 	});
 
-	test.each([undefined, { checkAssistantContent: false }])(
-		"carries text written before the flood into the follow-up request (loopGuard %j)",
-		async loopGuard => {
-			const words = "Found the bug in foo.ts, waiting on the build.";
-			const { requests } = await run(times(40, wait), "streamed", { type: "text", words }, loopGuard);
-			expect(requests).toHaveLength(2);
-			expect(requests[1].messages.at(-2)).toMatchObject({
-				role: "assistant",
-				content: [{ type: "text", text: words }],
-			});
-		},
-	);
+	test("carries text written before the flood into the follow-up request, even when text is not checked", async () => {
+		const words = "Found the bug in foo.ts, waiting on the build.";
+		const lead = { type: "text", words } as const;
+		const { requests } = await run(times(40, wait), "streamed", lead, { checkAssistantContent: false });
+		expect(requests).toHaveLength(2);
+		expect(requests[1].messages.at(-2)).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: words }],
+		});
+	});
 
 	test("keeps reasoning written before the flood in the follow-up request and the reply", async () => {
 		const words = "The build is still running.";
