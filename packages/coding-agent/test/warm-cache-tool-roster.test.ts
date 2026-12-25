@@ -153,6 +153,9 @@ function newSession(options: SessionOptions = {}): TestSession {
 			find: (provider: string, id: string) =>
 				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
 			isUsingOAuth: () => false,
+			hasConfiguredAuth: () => true,
+			refreshSelectedModelMetadata: async (candidate: Model) => candidate,
+			clearSuppressedSelector: () => {},
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
@@ -983,53 +986,63 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
 	});
 
-	it("moves the sent-form epoch when a fold returns to the persisted head after a rewind cut the sent one", async () => {
-		const tools = ["read", "checkpoint", "rewind"];
-		const callTool = (name: string): MockResponse => ({
-			content: [{ type: "toolCall", id: `call_${name}`, name, arguments: { value: "x" } }],
-			stopReason: "toolUse",
-		});
-		const checkpoint = createTool("checkpoint");
-		const sessionManager = SessionManager.inMemory();
-		const harness = fixture({
-			sessionManager,
-			settings: { "context.applyToolChangesImmediately": true },
-			extraTools: [
-				{
-					...checkpoint,
-					execute: async (...args) => {
-						await roster(harness, [...tools, "bash"]);
-						return checkpoint.execute(...args);
+	it.each([
+		["at once", []],
+		["after a round trip to a second model", [SECOND_MODEL, FIRST_MODEL]],
+	] as const)(
+		"moves the sent-form epoch when a fold returns to the persisted head after a rewind cut the sent one: %s",
+		async (_label, switches) => {
+			const tools = ["read", "checkpoint", "rewind"];
+			const callTool = (name: string): MockResponse => ({
+				content: [{ type: "toolCall", id: `call_${name}`, name, arguments: { value: "x" } }],
+				stopReason: "toolUse",
+				// The first model's cache is warm, so a switch back to it keeps the head it was last sent.
+				usage: { input: 10, cacheWrite: 100 },
+			});
+			const checkpoint = createTool("checkpoint");
+			const sessionManager = SessionManager.inMemory();
+			const harness = fixture({
+				sessionManager,
+				settings: { "context.applyToolChangesImmediately": true },
+				extraTools: [
+					{
+						...checkpoint,
+						execute: async (...args) => {
+							await roster(harness, [...tools, "bash"]);
+							return checkpoint.execute(...args);
+						},
 					},
-				},
-				createTool("rewind"),
-			],
-			replies: [callTool("checkpoint"), callTool("rewind")],
-		});
-		const { session } = harness;
-		const headEntries = () =>
-			sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "committed-head")
-				.length;
-		await roster(harness, tools);
-		// The run stops after the rewind, before the next request records the live head again.
-		const removeGate = session.agent.addBeforeModelCall(() =>
-			harness.wireTools.length === 2 ? { stop: true, reason: "test gate" } : undefined,
-		);
-		await session.prompt("explore");
-		removeGate();
-		expect(session.getLastCompletedRewind()).toBeDefined();
-		expect(harness.wireTools).toEqual([tools, ["read", "bash", "checkpoint", "rewind"]]);
-		expect(headEntries()).toBe(1);
-		const before = session.sentFormEpochFor(FIRST_MODEL);
+					createTool("rewind"),
+				],
+				replies: [callTool("checkpoint"), callTool("rewind")],
+			});
+			const { session } = harness;
+			const headEntries = () =>
+				sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "committed-head")
+					.length;
+			await roster(harness, tools);
+			// The run stops after the rewind, before the next request records the live head again.
+			const removeGate = session.agent.addBeforeModelCall(() =>
+				harness.wireTools.length === 2 ? { stop: true, reason: "test gate" } : undefined,
+			);
+			await session.prompt("explore");
+			removeGate();
+			expect(session.getLastCompletedRewind()).toBeDefined();
+			expect(harness.wireTools).toEqual([tools, ["read", "bash", "checkpoint", "rewind"]]);
+			expect(headEntries()).toBe(1);
+			const before = session.sentFormEpochFor(FIRST_MODEL);
+			for (const model of switches) await session.setModelTemporary(model);
+			expect(session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
 
-		await roster(harness, tools);
-		expect(session.sentFormEpochFor(FIRST_MODEL)).toBe(before + 1);
+			await roster(harness, tools);
+			expect(session.sentFormEpochFor(FIRST_MODEL)).toBe(before + 1);
 
-		await session.prompt("next");
-		expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
-		expect(harness.wireTools[2]).toEqual(tools);
-		expect(headEntries()).toBe(1);
-	});
+			await session.prompt("next");
+			expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
+			expect(harness.wireTools[2]).toEqual(tools);
+			expect(headEntries()).toBe(1);
+		},
+	);
 
 	it("keeps a warm model's head when a model-dependent tool change lands before the switch back reconciles", async () => {
 		const harness = await firstTurn();

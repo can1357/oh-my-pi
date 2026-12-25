@@ -8077,13 +8077,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
 		const persisted = this.#persistedHeadFor(this.model);
 		// The prefix moves only when the bytes differ from the head this fold replaces, not when it records
-		// other security settings. A pending head may have been sent (a rewind cut its entry), so it is
-		// compared even when the fold returns to the persisted head.
-		const replaced = this.#unpersistedHead?.modelKey === fold.modelKey ? this.#unpersistedHead : persisted;
-		const sameBytes =
-			replaced?.modelKey === fold.modelKey &&
-			replaced.promptHash === fold.promptHash &&
-			replaced.toolsHash === fold.toolsHash;
+		// other security settings. The head the model kept may have been sent without an entry on the
+		// branch (a rewind cut it), so the persisted one stands in only when the model kept none.
+		const replaced = fold.replaced ?? persisted;
+		const sameBytes = replaced?.promptHash === fold.promptHash && replaced.toolsHash === fold.toolsHash;
 		// A fold that reproduced the branch's persisted head changes nothing on disk. A fold a call in
 		// flight captured is still to be written, so the head replacing it is recorded after it.
 		const recorded =

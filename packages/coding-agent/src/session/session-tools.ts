@@ -660,6 +660,8 @@ export interface HeadFold {
 	readonly parameterHashes?: Readonly<Record<string, string>>;
 	/** See {@link PersistedHeadData.security}. */
 	readonly security?: string;
+	/** The head this one replaced for the same model; absent when none was kept since the heads started over. */
+	readonly replaced?: Pick<PersistedHead, "promptHash" | "toolsHash">;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -2143,7 +2145,7 @@ export class SessionTools {
 			this.#heads.set(head.modelKey, head);
 			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
 			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
-			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
+			this.#host.onHeadFolded({ ...this.#foldOf(head), replaced: previous, changed: false, cause });
 			return;
 		}
 		if (rendered) {
@@ -2170,7 +2172,7 @@ export class SessionTools {
 			previous !== undefined &&
 			this.#headSent(previous) &&
 			(previous.promptHash !== head.promptHash || previous.toolsHash !== head.toolsHash);
-		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
+		this.#host.onHeadFolded({ ...this.#foldOf(head), replaced: previous, changed, cause });
 	}
 
 	/** {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with. */
@@ -2317,11 +2319,13 @@ export class SessionTools {
 	 * with its owner's cached prefix, and records that as the committed head.
 	 */
 	adoptWireTools(owner: WireTools): void {
+		const model = this.#host.model();
+		const replaced = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		this.#host.agent.adoptWireTools(owner);
 		// The owner's wording is already in its cache: the fork's head counts as sent.
 		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
 		// Persisted, so a revived or resumed fork keeps the owner's wording.
-		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
+		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), replaced, changed: false, cause: "fork" });
 	}
 
 	/** Every model's head and the current one, for a caller that may roll a transcript change back. */
