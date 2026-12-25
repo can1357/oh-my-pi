@@ -139,11 +139,20 @@ describe("runInteractiveBashPty", () => {
 	/** A console running `command`, once the program printed `ready`. */
 	async function openConsole(command: string) {
 		const views: UiNode[] = [];
-		const ready = Promise.withResolvers<void>();
+		let output = "";
+		let awaited: { text: string; resolve: () => void } | undefined;
+		/** Resolves once the program printed `text`. */
+		const printed = (text: string): Promise<void> => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			if (output.includes(text)) resolve();
+			else awaited = { text, resolve };
+			return promise;
+		};
 		const append = PtyConsoleModel.prototype.append;
 		vi.spyOn(PtyConsoleModel.prototype, "append").mockImplementation(function (this: PtyConsoleModel, chunk) {
 			append.call(this, chunk);
-			if (chunk.includes("ready")) ready.resolve();
+			output += chunk;
+			if (awaited && output.includes(awaited.text)) awaited.resolve();
 		});
 		const running = runInteractiveBashPty(
 			headlessUi(node => {
@@ -158,11 +167,12 @@ describe("runInteractiveBashPty", () => {
 				env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path() },
 			},
 		);
-		await ready.promise;
+		await printed("ready");
 		const consoleOf = (view: UiNode): UiNode => (view.kind === "overlay" ? view.children()[0]! : view);
 		return {
 			running,
 			views,
+			printed,
 			key: (id: string) => consoleOf(views.at(-1)!).handlers.onKey?.(keyEvent(id)),
 			act: (act: string) =>
 				consoleOf(views.at(-1)!).handlers.onAction?.(act, { type: "action", key: "", act, mods: [] }),
@@ -197,12 +207,19 @@ describe("runInteractiveBashPty", () => {
 		expect(result.output).toContain("line=ok");
 	});
 
-	it.skipIf(ptyUnavailable)("ends the program when Force kill is confirmed", async () => {
+	it.skipIf(ptyUnavailable)("ends the program only when Force kill is confirmed", async () => {
 		setNativeRenderingForTest(true);
 		const console = await openConsole(READ_KEY);
 		console.act("kill");
+		console.act("kill-cancel");
+		// The program still answers a key: asking alone did not end it.
+		console.key("a");
+		await Promise.race([console.printed("key=97"), console.running]);
+		console.act("kill");
 		console.act("kill-confirm");
-		expect(await console.running).toMatchObject({ cancelled: true });
+		const result = await console.running;
+		expect(result.output).toContain("key=97");
+		expect(result.cancelled).toBe(true);
 	});
 });
 
