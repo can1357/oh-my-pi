@@ -59,8 +59,16 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
-export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+/**
+ * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
+ * `recordedLedger` looks up a conversation's ledger, which still vouches for a checkpoint after local elisions
+ * changed the visible messages its digest covers.
+ */
+export function planTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+	recordedLedger?: (conversationId: string) => Ledger | undefined,
+): TurnPlan {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -85,6 +93,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	let hashed = 0;
 	let latest: AntigravityCliPayload | undefined;
 	let replayStart = 0;
+	const prefixes = new Map<string, LedgerPrefix>();
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
@@ -92,7 +101,14 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		hash ??= new Bun.CryptoHasher("sha256");
 		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
-		if (hash.copy().digest("hex") !== payload.digest) continue;
+		if (hash.copy().digest("hex") !== payload.digest) {
+			let prefix = prefixes.get(payload.conversationId);
+			if (!prefix) {
+				prefix = { entries: recordedLedger?.(payload.conversationId)?.entries ?? [], held: 0 };
+				prefixes.set(payload.conversationId, prefix);
+			}
+			if (prefix.entries[index]?.turnDigest !== payload.digest || !holdsThrough(prefix, messages, index)) continue;
+		}
 		latest = payload;
 		replayStart = hashed;
 	}
@@ -172,6 +188,18 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	if (dropped === undefined || dropped === 0) return false;
 	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
+}
+
+/** A recorded ledger and how many of its leading entries the visible messages are known to match. */
+interface LedgerPrefix {
+	readonly entries: readonly LedgerEntry[];
+	held: number;
+}
+
+/** Whether the entries through `end` match, checking only those no earlier checkpoint reached. */
+function holdsThrough(prefix: LedgerPrefix, messages: readonly Message[], end: number): boolean {
+	while (prefix.held <= end && holds(prefix.entries[prefix.held]!, messages[prefix.held]!)) prefix.held++;
+	return prefix.held > end;
 }
 
 /**

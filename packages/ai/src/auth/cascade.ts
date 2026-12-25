@@ -365,7 +365,8 @@ export class KeyCascade implements KeysApi {
 	 * Same precedence as {@link KeyCascade.get}, but rejects with
 	 * {@link AIError.OAuthRefreshUnavailableError} (transient, retryable) when OAuth
 	 * refresh failed with a retryable error and no other permitted source could serve
-	 * the request, so request paths retry instead of reporting a missing key.
+	 * the request, so request paths retry instead of reporting a missing key, and with
+	 * {@link AIError.SealedCredentialError} when the only login cannot be decrypted.
 	 */
 	async getWithCredential(
 		provider: string,
@@ -399,16 +400,21 @@ export class KeyCascade implements KeysApi {
 	 * OAuth accounts and throws {@link AIError.MissingApiKeyError} when none
 	 * can serve or a config key (a models.yml `apiKey`, often for a proxy
 	 * `baseUrl`) owns the provider, rather than using any other credential.
-	 * A transient OAuth refresh failure resolves `undefined`, so availability
-	 * probes move on to their next candidate; request paths use
+	 * A transient OAuth refresh failure or a login that cannot be decrypted
+	 * resolves `undefined`, so availability probes move on to their next
+	 * candidate; request paths use
 	 * {@link KeyCascade.getWithCredential}, which surfaces it.
 	 */
 	async get(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined> {
 		try {
 			return (await this.#resolveForRequest(provider, sessionId, options))?.apiKey;
 		} catch (error) {
-			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
-			logger.debug("API key probe skipped transient OAuth refresh failure", { provider, error: error.message });
+			if (
+				!(error instanceof AIError.OAuthRefreshUnavailableError || error instanceof AIError.SealedCredentialError)
+			) {
+				throw error;
+			}
+			logger.debug("API key probe skipped an unusable stored login", { provider, error: error.message });
 			return undefined;
 		}
 	}
@@ -605,6 +611,7 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
+			if (this.#deps.pool.isSealed(provider)) throw new AIError.SealedCredentialError(provider);
 			throw new AIError.MissingApiKeyError(
 				provider,
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
@@ -638,6 +645,10 @@ export class KeyCascade implements KeysApi {
 		);
 		if (storedApiKey) return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, storedApiKey);
 		if (oauthRefreshFailure) throw oauthRefreshFailure;
+		// A provider that also serves keyless requests keeps doing so.
+		if (!getProviderDefinition(provider)?.allowsMissingApiKey && this.#deps.pool.isSealed(provider)) {
+			throw new AIError.SealedCredentialError(provider);
+		}
 		return undefined;
 	}
 
