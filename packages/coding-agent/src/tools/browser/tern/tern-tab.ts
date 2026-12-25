@@ -207,7 +207,7 @@ import {
 } from "./page-kit";
 import { parseTernSelector, type TernSelector } from "./selectors";
 import { listTernBlocks, type TernBlockEntry } from "./blocks";
-import { TernError, type TernSocketClient } from "./wire";
+import { TernError, TernPageUnfinishedError, type TernSocketClient } from "./wire";
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
@@ -1376,13 +1376,16 @@ export class TernTab implements InProcessRunTab {
 	 * Poll `check` until it yields a value (not `undefined`), backing off
 	 * 25→100 ms. `pull` also refreshes browser events before each check;
 	 * `"wait"` wakes early on hosts with a blocking events call.
-	 * `timeoutNote` says what the poll last saw in its timeout error.
+	 * `timeoutNote` says what the poll last saw in its timeout error, which
+	 * `timeoutError` builds when the caller tells timeouts apart.
 	 */
 	async #poll<T>(
 		label: string,
 		timeoutMs: number,
 		check: () => T | undefined | Promise<T | undefined>,
-		opts: { pull: boolean | "wait"; timeoutNote?: () => string } = { pull: false },
+		opts: { pull: boolean | "wait"; timeoutNote?: () => string; timeoutError?: (message: string) => ToolError } = {
+			pull: false,
+		},
 	): Promise<T> {
 		const deadline = Date.now() + timeoutMs;
 		const waitForEvents = opts.pull === "wait" && this.#client.waitsForEvents;
@@ -1394,7 +1397,8 @@ export class TernTab implements InProcessRunTab {
 			const left = deadline - Date.now();
 			if (left <= 0) {
 				const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
-				throw new ToolError(`${label} timed out after ${timeoutMs}ms${note}`);
+				const message = `${label} timed out after ${timeoutMs}ms${note}`;
+				throw opts.timeoutError?.(message) ?? new ToolError(message);
 			}
 			const interval = Math.min(delay, left);
 			if (waitForEvents) {
@@ -1594,6 +1598,8 @@ export class TernTab implements InProcessRunTab {
 		let idleSince: number | undefined;
 		let settledByState = false;
 		let sawBlank = false;
+		// Not `#url`: a page that then heads for an address that never answers has already changed that.
+		let committedUrl: string | undefined;
 		await this.#poll(
 			label,
 			timeoutMs,
@@ -1613,7 +1619,9 @@ export class TernTab implements InProcessRunTab {
 				if (blocked) {
 					throw new ToolError(`${label} was blocked by allowed_domains: ${stringOr(blocked.url, "")}`);
 				}
-				const committed = events.some(event => event.type === "committed");
+				const commit = events.findLast(event => event.type === "committed");
+				const committed = commit !== undefined;
+				if (commit) committedUrl = stringOr(commit.url, this.#url);
 				const changed = committed || events.some(event => event.type === "url");
 				let loaded = events.some(event => event.type === "loaded");
 				if (!loaded && iteration % 4 === 0) {
@@ -1668,9 +1676,16 @@ export class TernTab implements InProcessRunTab {
 				timeoutNote: () =>
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
-						: waitUntil !== "domcontentloaded" && this.#url !== BLANK_URL && this.#url !== opts.startUrl
-							? `the page is at ${this.#url} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`
-							: `the page is at ${this.#url}`,
+						: committedUrl === undefined
+							? // A route change inside the page commits nothing but moves the address.
+								opts.startUrl !== BLANK_URL && this.#url !== opts.startUrl
+								? `no new page arrived; the tab's address is now ${this.#url}`
+								: "no new page arrived"
+							: waitUntil === "domcontentloaded"
+								? `the page is at ${committedUrl}`
+								: `the page is at ${committedUrl} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`,
+				timeoutError: message =>
+					committedUrl === undefined ? new ToolError(message) : new TernPageUnfinishedError(message, committedUrl),
 			},
 		);
 		const mainResponses = this.#network
