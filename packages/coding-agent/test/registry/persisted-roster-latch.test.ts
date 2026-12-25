@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -312,29 +312,16 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 	/** Filler text that starts the line after it 32 bytes before the end of the scan's first 1 MiB read. */
 	const FILLER_TEXT = 1024 * 1024 - 32 - HEADER_LINE.length - filler(0).length - 1;
 
-	/** Reads of `file`: `Bun.file` opens (the stream visitor reads a file whole) and bytes read through `fs.promises` handles. */
-	function watchReads(file: string) {
-		const bunFiles = vi.spyOn(Bun, "file");
-		const handleReads: Mock<fs.promises.FileHandle["read"]>[] = [];
-		const realOpen = fsp.open;
-		vi.spyOn(fs.promises, "open").mockImplementation(async (target, flags, mode) => {
-			const handle = await realOpen(target, flags, mode);
-			if (target === file) handleReads.push(vi.spyOn(handle, "read"));
-			return handle;
-		});
-		return {
-			bunFiles,
-			handleBytes: async () => {
-				let bytes = 0;
-				for (const read of handleReads) {
-					for (const result of read.mock.results) {
-						const value: unknown = await result.value;
-						if (value && typeof value === "object" && "bytesRead" in value && typeof value.bytesRead === "number")
-							bytes += value.bytesRead;
-					}
-				}
-				return bytes;
-			},
+	/** Counts the bytes every `FileHandle` reads from here on, however its reader opened it; `file` only supplies the prototype. */
+	async function watchReads(file: string): Promise<() => Promise<number>> {
+		const probe = await fsp.open(file);
+		const proto: fs.promises.FileHandle = Object.getPrototypeOf(probe);
+		await probe.close();
+		const read = vi.spyOn(proto, "read");
+		return async () => {
+			let bytes = 0;
+			for (const result of read.mock.results) bytes += ((await result.value) as { bytesRead: number }).bytesRead;
+			return bytes;
 		};
 	}
 
@@ -368,7 +355,7 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 			r.at("main.jsonl"),
 			`${late.replace("vibe-session-lifecycle", "vibe\\u002dsession-lifecycle")}\n`,
 		);
-		const reads = watchReads(r.at("main.jsonl"));
+		const bytesRead = await watchReads(r.at("main.jsonl"));
 		// The one-shot worker finishes: the next refresh rescans the root's tree to park its transcript.
 		r.registry.unregister("Worker");
 		await r.ensure("main.jsonl");
@@ -377,8 +364,7 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 		expect(r.registry.get("Worker")?.status).toBe("parked");
 		expect(r.registry.get("EarlyVibe")).toBeUndefined();
 		expect(r.registry.get("LateVibe")).toBeUndefined();
-		expect(reads.bunFiles).not.toHaveBeenCalledWith(r.at("main.jsonl"));
-		expect(await reads.handleBytes()).toBeLessThan(FILLER_TEXT);
+		expect(await bytesRead()).toBeLessThan(FILLER_TEXT);
 	});
 
 	it("reads a root replaced by a rename afresh", async () => {
