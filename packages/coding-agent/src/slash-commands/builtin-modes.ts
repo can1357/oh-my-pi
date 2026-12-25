@@ -62,6 +62,7 @@ import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
+import { cfgSteeringTarget } from "../modes/settings";
 import { formatKeyHint } from "../ui/keys/hints";
 
 /**
@@ -558,6 +559,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Send a message straight to the agent, even when Enter sends asides",
 		inlineHint: "<message>",
 		allowArgs: true,
+		// Under `steer`, Enter already does this.
+		listed: settings => cfgSteeringTarget.get(settings) === "aside",
 		handleTui: (command, runtime) => {
 			clearSubmittedText(runtime);
 			if (!command.args && !runtime.input?.images?.length) {

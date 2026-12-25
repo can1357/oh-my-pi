@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BtwAsideStage, BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
 
 /**
@@ -27,6 +28,15 @@ function streaming(
 	};
 	return { ...t, askBtwWhileWorking, submit };
 }
+
+it("lists /steer in the command picker only with aside", () => {
+	const listed = (steeringTarget: "steer" | "aside") =>
+		buildTuiBuiltinSlashCommands({
+			ctx: createInputContext({ ctx: { settings: Settings.isolated({ steeringTarget }) } }).ctx,
+		}).some(command => command.name === "steer");
+	expect(listed("aside")).toBe(true);
+	expect(listed("steer")).toBe(false);
+});
 
 describe("Enter while main works", () => {
 	it("with aside, hands a plain message to the side conversation as typed, and main gets nothing", async () => {

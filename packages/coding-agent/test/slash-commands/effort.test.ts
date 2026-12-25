@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ModelControls, type ModelControlsHost } from "@oh-my-pi/pi-coding-agent/session/model-controls";
@@ -53,6 +54,7 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 	const ctx = {
 		session,
 		viewSession: session,
+		settings: Settings.isolated(),
 		showThinkingSelector: () => events.push("picker"),
 		showStatus: (message: string) => events.push(`status:${message}`),
 		showError: (message: string) => events.push(`error:${message}`),

@@ -151,9 +151,10 @@ export function buildTuiBuiltinSlashCommands(
 	runtime: TuiSlashCommandRuntime,
 	runInline?: (name: string, argument?: string) => void,
 ): ReadonlyArray<TuiBuiltinSlashCommand> {
-	return BUILTIN_SLASH_COMMAND_DEFS.map(cmd => {
-		const item = materializeTuiBuiltinSlashCommand(cmd, runtime);
+	return BUILTIN_SLASH_COMMAND_DEFS.flatMap(cmd => {
 		const spec = BUILTIN_SLASH_COMMAND_LOOKUP.get(cmd.name)!;
+		if (spec.listed && !spec.listed(runtime.ctx.settings)) return [];
+		const item = materializeTuiBuiltinSlashCommand(cmd, runtime);
 		if (runInline && spec.inline) {
 			item.runInline = () => runInline(cmd.name);
 			const complete = inlineArgumentCompleter(spec, runtime);

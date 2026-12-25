@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -135,6 +136,7 @@ describe("/compact mode completion", () => {
 	const compactCommand = (offersSpotlight: boolean) => {
 		const ctx = {
 			session: { offersSpotlightCompaction: () => offersSpotlight },
+			settings: Settings.isolated(),
 		} as unknown as InteractiveModeContext;
 		return buildTuiBuiltinSlashCommands({ ctx }).find(command => command.name === "compact")!;
 	};
