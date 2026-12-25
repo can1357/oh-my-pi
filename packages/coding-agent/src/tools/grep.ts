@@ -50,6 +50,7 @@ import {
 	resolveSearchResultPath,
 	resolveToolSearchScope,
 	searchPathTier,
+	searchResultName,
 	splitPathAndSelPreferringLiteral,
 } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
@@ -660,9 +661,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// When the only input was an archive selector, surface that selector instead
 				// of the temp scratch path the resolver substituted in.
 				const scopePath =
-					resolvedPaths.length === 1 && displayMap.get(searchPath)
-						? (displayMap.get(searchPath) as string)
-						: scope.scopePath;
+					(resolvedPaths.length === 1 ? searchResultName(displayMap, searchPath) : undefined) ?? scope.scopePath;
 				for (const [file, name] of scope.pageNames) {
 					displayMap.set(file, name);
 					displaySet.add(name);
@@ -929,7 +928,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				}
 				if (displayMap.size > 0) {
 					for (const match of result.matches) {
-						const display = displayMap.get(resolveSearchResultPath(searchPath, match.path));
+						const display = searchResultName(displayMap, searchPath, match.path);
 						if (display) match.path = display;
 					}
 				}
@@ -1036,7 +1035,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							try {
 								const st = await urlFilesystem.stat(target);
 								if (st.type === "file" && st.size > NATIVE_GREP_MAX_FILE_BYTES) {
-									oversized.push(displayMap.get(target) ?? formatPathRelativeToCwd(target, this.session.cwd));
+									oversized.push(
+										searchResultName(displayMap, target) ?? formatPathRelativeToCwd(target, this.session.cwd),
+									);
 								}
 							} catch {
 								// Stat failures here are surfaced by other code paths.

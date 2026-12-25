@@ -609,6 +609,14 @@ export function resolveTargetResultPath(
 	return target.isDirectory ? resolveSearchResultPath(target.basePath, displayPath) : target.basePath;
 }
 
+/**
+ * Name `names` gives the host file of a native result, if any. Keys are `path.resolve` spellings; on Windows a
+ * scope path or a result on another drive than its base is spelled with `/`, so the lookup resolves it first.
+ */
+export function searchResultName(names: ReadonlyMap<string, string>, base: string, rel = ""): string | undefined {
+	return names.size > 0 ? names.get(path.resolve(resolveSearchResultPath(base, rel))) : undefined;
+}
+
 /** `target` relative to the host directory `base` with `/` separators; `target` itself when either is an internal URL. */
 export function relativeSearchResultPath(base: string, target: string): string {
 	const router = InternalUrlRouter.instance();
@@ -1591,7 +1599,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		searchPath = resolveSearchBase(parsedPath.basePath, cwd);
 		globFilter = parsedPath.glob;
 		bareGlob = isBareSearchGlob(effectivePaths[0]!, parsedPath);
-		scopePath = pageNames.get(searchPath) ?? formatPathRelativeToCwd(searchPath, cwd);
+		scopePath = searchResultName(pageNames, searchPath) ?? formatPathRelativeToCwd(searchPath, cwd);
 	} else {
 		const multiSearchPath = await resolveExplicitSearchPaths(
 			effectivePaths,

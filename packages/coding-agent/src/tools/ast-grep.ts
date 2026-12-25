@@ -27,10 +27,10 @@ import {
 	expandDelimitedPathEntries,
 	parseSearchPath,
 	relativeSearchResultPath,
-	resolveSearchResultPath,
 	resolveTargetResultPath,
 	resolveToolSearchScope,
 	searchPathTier,
+	searchResultName,
 } from "./path-utils";
 import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
@@ -231,7 +231,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			const matchesByFile = Map.groupBy(
 				result.matches,
 				match =>
-					pageNames.get(isDirectory ? resolveSearchResultPath(searchPath, match.path) : searchPath) ??
+					searchResultName(pageNames, searchPath, isDirectory ? match.path : "") ??
 					formatResultPath(match.path, isDirectory, searchPath, this.session.cwd),
 			);
 			const fileList = [...matchesByFile.keys()];
