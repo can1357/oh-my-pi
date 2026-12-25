@@ -2,6 +2,7 @@
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { canonicalKeyId } from "../../../config/keybindings/key-id";
 import { appConsoleKillKeys } from "../../../config/keybindings/matchers";
 import { keyLabel } from "../../keys/hints";
 import type { KillAnswer, PtyConsoleState } from "../../overlays/panels/pty-console";
@@ -37,10 +38,16 @@ function firstFitting(lines: readonly string[], width: number): string {
 	return lines.find(line => visibleWidth(line) <= width) ?? lines.at(-1)!;
 }
 
-/** The running console's foot: the one key that is not the program's. */
+/** Says that Escape is the program's; undefined where the user made it a Force kill key. */
+export function escapeHint(): string | undefined {
+	return appConsoleKillKeys().some(key => canonicalKeyId(key) === "escape") ? undefined : "Esc goes to the program";
+}
+
+/** The running console's foot: the key that asks to force-kill, and where Escape goes. */
 function killHint(theme: Theme, width: number): string {
 	const key = `${theme.fg("warning", keyLabel(theme, appConsoleKillKeys()[0]!))} Force kill`;
-	return firstFitting([`${key}${theme.fg("dim", " · Esc goes to the program")}`, key], width);
+	const escape = escapeHint();
+	return escape === undefined ? key : firstFitting([`${key}${theme.fg("dim", ` · ${escape}`)}`, key], width);
 }
 
 /** The force-kill question in the foot's place; Enter picks the bracketed answer (alone on a narrow row). */

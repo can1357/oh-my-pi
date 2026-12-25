@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { UiNode } from "@oh-my-pi/pi-tui";
 import { extensionOverlay } from "../../src/modes/controllers/extension-ui-blocks";
 import { PtyConsole, PtyConsoleModel } from "../../src/ui/overlays/panels/pty-console";
@@ -70,6 +71,24 @@ describe("sheets in terminal rows", () => {
 			expect(ended[1]).toMatch(/Console printf ready \Sexit 0\S +│$/);
 			expect(ended[14]).toMatch(/^│session finished +│$/);
 		} finally {
+			model.dispose();
+		}
+	});
+
+	it("does not say Esc goes to the program when Esc is a Force kill key", () => {
+		const model = new PtyConsoleModel("vim notes.txt", PtyConsoleModel.gridFor(80, 20), {
+			onInput: () => {},
+			onKill: () => {},
+			onResize: () => {},
+		});
+		const foot = () => renderRows(() => PtyConsole({ model }), 80).at(-2)!;
+		try {
+			setKeybindings(KeybindingsManager.inMemory({ "app.console.kill": ["f12", "esc"] }));
+			expect(foot()).toMatch(/^│F12 Force kill +│$/);
+			setKeybindings(KeybindingsManager.inMemory({ "app.console.kill": "f9" }));
+			expect(foot()).toMatch(/^│F9 Force kill · Esc goes to the program +│$/);
+		} finally {
+			setKeybindings(KeybindingsManager.inMemory());
 			model.dispose();
 		}
 	});

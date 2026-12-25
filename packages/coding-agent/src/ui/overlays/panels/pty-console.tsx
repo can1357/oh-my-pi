@@ -29,7 +29,7 @@ import {
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import { actionKeyId, confirmKbd, formatTooltipKey, kbdOf } from "../../keys/hints";
 import { ActionButton } from "./common";
-import { consoleStateLabel, type PtyConsoleTerm } from "../../styles/panels/pty-console";
+import { consoleStateLabel, escapeHint, type PtyConsoleTerm } from "../../styles/panels/pty-console";
 import { PtyReplay, styleReplayedRow } from "../../transcript/pty-replay";
 import { rowsRole, type SheetAttributes } from "../sheet";
 
@@ -477,9 +477,10 @@ export function PtyConsole(props: {
 				if (model.state() !== "running") return <text key="footer" spans={[{ s: "dim", t: "Session finished" }]} />;
 				const answer = model.killQuestion();
 				if (answer !== undefined) return <KillConfirm answer={answer} />;
+				const escape = escapeHint();
 				return (
 					<row key="footer" role="omp.actions" align="center" gap="sm">
-						<text spans={[{ s: "dim", t: "Esc goes to the program" }]} />
+						{escape === undefined ? null : <text spans={[{ s: "dim", t: escape }]} />}
 						<spacer grow={1} />
 						<ActionButton
 							id={KILL_ACTION}
