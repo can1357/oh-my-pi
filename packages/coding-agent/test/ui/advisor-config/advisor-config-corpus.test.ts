@@ -179,6 +179,31 @@ test("closing over the thinking levels keeps a configured level the list does no
 	}
 });
 
+test("picking a configured model without thinking levels again is no change, another model is", async () => {
+	for (const page of ["advisor:3", "advisor:4"]) {
+		await using sheet = await openNative(undefined, "unlisted-levels");
+		sheet.act("page", page);
+		sheet.openRow("model");
+		await sheet.choose("anthropic/claude-haiku");
+		// The pick leaves the picker.
+		expect(() => sheet.ui.node("picker"), page).toThrow("No picker");
+		sheet.close();
+		expect(sheet.overlay.closed, page).toBe(true);
+	}
+
+	let model: string | undefined;
+	await using picked = await openNative(async doc => {
+		model = doc.advisors[3]?.model;
+	}, "unlisted-levels");
+	picked.act("page", "advisor:3");
+	picked.openRow("model");
+	await picked.choose("ollama/llama-3.1-70b");
+	picked.close();
+	expect(picked.overlay.closed).toBe(false);
+	await picked.choose("save");
+	expect(model).toBe("ollama/llama-3.1-70b");
+});
+
 test("closing over a highlighted option does not pick it", async () => {
 	for (const [row, item] of [
 		["model", "anthropic/claude-haiku"],

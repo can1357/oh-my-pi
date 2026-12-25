@@ -462,6 +462,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		showDetail(index);
 	};
 
+	/** Whether `selector` is the model already configured, whatever its spelling or level (`:auto`, `:off`). */
+	const isConfiguredModel = (index: number, selector: string): boolean =>
+		untrack(() => modelChoice(advisors()[index])?.selected) === selector;
+
 	const pickModel = (index: number, selector: string): void => {
 		const entry = untrack(models).find(candidate => candidate.selector === selector);
 		if (!entry) return;
@@ -470,7 +474,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			showThinkingPicker(index, selector, efforts);
 			return;
 		}
-		commitModel(index, selector);
+		if (isConfiguredModel(index, selector)) showDetail(index);
+		else commitModel(index, selector);
 	};
 
 	const showInstructionsEditor = (index: number): void => {
@@ -719,8 +724,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "thinking": {
 				// The model is already picked, at its default level until one is. Picking the configured model again
 				// changes nothing: its level (`:auto`, `:off`) may have no row.
-				const configured = untrack(() => modelChoice(advisors()[open.index])?.selected);
-				if (configured !== open.selector) commitModel(open.index, open.selector);
+				if (!isConfiguredModel(open.index, open.selector)) commitModel(open.index, open.selector);
 				return true;
 			}
 			case "tools":

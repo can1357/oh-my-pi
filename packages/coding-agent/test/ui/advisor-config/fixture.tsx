@@ -115,6 +115,8 @@ const CASES: Record<string, CaseOptions> = {
 				{ name: "Auto", model: "anthropic/claude-sonnet-4-5:auto" },
 				{ name: "Off", model: "anthropic/claude-sonnet-4-5:off" },
 				{ name: "Bare id", model: "claude-sonnet-4-5:high" },
+				{ name: "Off without levels", model: "anthropic/claude-haiku:off" },
+				{ name: "Bare id without levels", model: "claude-haiku" },
 			],
 		}),
 		withData: false,
