@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, AsyncJobManager } from "../src/async";
@@ -264,6 +264,70 @@ it.skipIf(process.platform === "win32")(
 	},
 	10_000,
 );
+
+/** Starts `command` as an `&` job of agent `Main` and records what is later delivered to it. */
+async function startOwnedChild(command: string, extra: Partial<ToolSession> = {}) {
+	const owner: ToolSession = {
+		...session(),
+		getAgentId: () => "Main",
+		settings: Settings.isolated({ "launch.enabled": false }),
+		...extra,
+	};
+	const delivered: string[] = [];
+	manager.registerDeliverySink("Main", async jobId => {
+		delivered.push(jobId);
+	});
+	const started = await new BashTool(owner).execute("child", {
+		command: `(${command}; touch ready; sleep 30) & until test -e ready; do sleep 0.02; done`,
+	});
+	const id = started.details?.backgroundJobs?.[0]?.id;
+	if (!id) throw new Error("expected a published shell child");
+	const kill = async () => {
+		const result = await new WriteTool(owner).execute("kill", { path: `proc://${id}/kill`, content: "" });
+		return result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+	};
+	return { id, kill, delivered };
+}
+
+it("reports a killed `&` job once, as cancelled with its output, and delivers nothing later", async () => {
+	const { id, kill, delivered } = await startOwnedChild("echo last words");
+	const text = await kill();
+	expect(text).toContain(`## Cancelled (1)\n\n- Cancelled background job ${id}.`);
+	expect(text).toContain("last words");
+	expect(text).not.toContain("## Completed");
+	expect(text).not.toContain("## Still Running");
+	await manager.drainDeliveries();
+	expect(delivered).toEqual([]);
+});
+
+it("reports a killed `&` job as cancelled once it has exited, even while its output is still being saved", async () => {
+	const saving = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const { id, kill, delivered } = await startOwnedChild("echo last words", {
+		allocateOutputArtifact: async () => {
+			saving.resolve();
+			await save.promise;
+			return { id: "9", path: dir.join("9.log") };
+		},
+	});
+	vi.useFakeTimers();
+	try {
+		const killing = kill();
+		await saving.promise;
+		vi.advanceTimersByTime(10_000);
+		const text = await killing;
+		expect(text).toContain("## Cancelled (1)");
+		expect(text).toContain(`proc://${id}/streams`);
+		expect(text).not.toContain("## Still Running");
+	} finally {
+		vi.useRealTimers();
+		save.resolve();
+	}
+	await manager.getJob(id)?.promise;
+	await manager.drainDeliveries();
+	expect(delivered).toEqual([]);
+	expect(manager.getJob(id)?.resultTail?.lines).toEqual(["last words"]);
+});
 
 it("spills a settled shell child with more than 20 lines to a local artifact", async () => {
 	const artifactPath = dir.join("artifacts", "7.log");

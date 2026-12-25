@@ -533,6 +533,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			const result = await executeCancel(session, session.asyncJobManager, ownerId, [job?.id ?? id], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				signal: context?.signal,
 			});
 			return { content: result.content, details: { proc: result.details } };
 		}
