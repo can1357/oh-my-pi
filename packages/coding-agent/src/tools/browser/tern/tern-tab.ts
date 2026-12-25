@@ -69,7 +69,7 @@ import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_
 import { formatSelectorMatchHint } from "../selector-wait";
 import { PdfConverter } from "../../../markit/converters/pdf";
 import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
-import { DEFAULT_STYLE_PROPERTIES } from "../queries";
+import { DEFAULT_STYLE_PROPERTIES, waitTextLabel, waitTextPattern } from "../queries";
 import { extractReadableFromHtml, type ReadableFormat } from "../readable";
 import {
 	enableReact,
@@ -3004,57 +3004,50 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/**
-	 * Wait until `text` appears in the body (or a matching element). On native
-	 * reads: until an element's rendered text contains it (ignoring case), or
-	 * with `exact` equals it.
+	 * Wait until the page (or a `selector` match) renders `text`: a string ignoring case, or equal to it with
+	 * `exact`; or a pattern. On native reads the engine also matches a string against the text of each element inside
+	 * the first match, through shadow roots and frames, ignoring case with `exact` too.
 	 */
 	async waitForText(
 		text: string | RegExp,
 		opts: { timeout?: number; selector?: string; exact?: boolean } = {},
 	): Promise<void> {
-		const label = `tab.waitForText(${text instanceof RegExp ? String(text) : JSON.stringify(text)})`;
+		const label = waitTextLabel(text);
 		const timeoutMs = resolveWaitTimeout(this.#cellMs, opts.timeout);
-		if (text instanceof RegExp) {
-			// A pattern has no native text query: test the rendered text of the page (or `selector`).
-			const scope = opts.selector ?? null;
-			await this.#poll(label, timeoutMs, async () =>
-				(await this.#eval(
-					"function (source, flags, scope) { const root = scope ? document.querySelector(scope) : document.body; return !!root && new RegExp(source, flags).test(root.innerText); }",
-					[text.source, text.flags.replace("g", ""), scope],
-					"page",
-					null,
-				)) === true
-					? true
-					: undefined,
-			);
-			return;
-		}
 		const root = opts.selector ? this.#spec(opts.selector) : null;
-		if (this.#native) {
-			let left = timeoutMs;
-			let within: DomRef | undefined;
-			if (root) {
-				const started = Date.now();
-				within = (await this.#waitNative(label, root, null, "attached", timeoutMs))[0]?.ref;
-				left = Math.max(1, timeoutMs - (Date.now() - started));
-			}
+		const query: DomQuery | null =
+			this.#native && typeof text === "string"
+				? { by: "text", value: text, ...(opts.exact ? { exact: true } : {}) }
+				: null;
+		if (query && !root) {
 			const waited = await this.#waitRead(label, timeoutMs, {
 				read: "wait",
-				for: {
-					by: "text",
-					value: text,
-					...(opts.exact ? { exact: true } : {}),
-					...(within === undefined ? {} : { root: within }),
-				},
+				for: query,
 				state: "attached",
-				timeout: left,
+				timeout: timeoutMs,
 			});
 			if (!waited.matched) throw new ToolError(`${label} timed out after ${timeoutMs}ms`);
 			return;
 		}
-		await this.#poll(label, timeoutMs, async () =>
-			(await this.#kit<boolean>("hasText", [text, root, opts.exact === true])) ? true : undefined,
-		);
+		const { source, flags } = waitTextPattern(text, opts.exact);
+		await this.#poll(label, timeoutMs, async () => {
+			if (await this.#kit<boolean>("hasText", [root, source, flags])) return true;
+			// The engine's query leaves out the text of `root` itself, which the kit just tested.
+			return query && root && (await this.#containsMatch(root, query)) ? true : undefined;
+		});
+	}
+
+	/** Whether the engine finds the text `query` inside the first match of `root`. */
+	async #containsMatch(root: TernSelector, query: DomQuery): Promise<boolean> {
+		const ref = (await this.#first(root, null))?.ref;
+		if (ref === undefined) return false;
+		try {
+			return (await this.#dom({ read: "query", ...query, root: ref, limit: 1 })).total > 0;
+		} catch (error) {
+			// The engine answers `invalid` for a root that left the page since it was read.
+			if (error instanceof TernError && error.kind === "invalid") return false;
+			throw error;
+		}
 	}
 
 	/** Wait for a visible matching element and return its handle. */

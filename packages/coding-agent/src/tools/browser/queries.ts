@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { ElementHandle, Page } from "puppeteer-core";
@@ -50,6 +51,58 @@ const readChecked = (element: Element): boolean => {
 	const candidate = element as Element & { checked?: unknown };
 	return typeof candidate.checked === "boolean" ? candidate.checked : element.getAttribute("aria-checked") === "true";
 };
+
+/**
+ * Whether a {@link waitTextPattern} matches the trimmed text one of `elements` renders (the body when null).
+ * `innerText` of an element that is not rendered is its `textContent`, hidden text and all, so such an element never
+ * counts. Every backend tests this in the page, where a pattern that backtracks for long stalls the page, not omp.
+ */
+export function rendersText(elements: Element[] | null, source: string, flags: string): boolean {
+	type PageNode = {
+		nodeType: number;
+		innerText?: string;
+		textContent: string | null;
+		assignedSlot?: PageNode | null;
+		parentElement: PageNode | null;
+		shadowRoot?: unknown;
+		getRootNode(): { host?: PageNode };
+	};
+	const page = globalThis as unknown as {
+		document: { body: PageNode | null };
+		getComputedStyle(node: PageNode): { display: string };
+	};
+	const rendered = (target: PageNode) => {
+		let node: PageNode | null = target;
+		while (node) {
+			// An xpath `text()` selector finds a Text node, which has no style of its own.
+			if (node.nodeType === 1 && page.getComputedStyle(node).display === "none") return false;
+			// A shadow host draws only the children its slots take.
+			if (!node.assignedSlot && node.parentElement?.shadowRoot) return false;
+			node = node.assignedSlot ?? node.parentElement ?? node.getRootNode().host ?? null;
+		}
+		return true;
+	};
+	const targets = (elements as unknown as PageNode[] | null) ?? (page.document.body ? [page.document.body] : []);
+	return targets.some(target => {
+		const text = target.innerText ?? target.textContent ?? "";
+		return new RegExp(source, flags).test(text.trim()) && rendered(target);
+	});
+}
+
+/**
+ * What `tab.waitForText` looks for, as {@link rendersText} takes it: a string ignores case, or is all of the text with
+ * `exact`.
+ */
+export function waitTextPattern(text: string | RegExp, exact = false): { source: string; flags: string } {
+	if (types.isRegExp(text)) return { source: text.source, flags: text.flags };
+	const literal = RegExp.escape(String(text));
+	return exact ? { source: `^${literal}$`, flags: "" } : { source: literal, flags: "i" };
+}
+
+/** `tab.waitForText(…)` as its errors name it. */
+export function waitTextLabel(text: string | RegExp): string {
+	return `tab.waitForText(${types.isRegExp(text) ? String(text) : JSON.stringify(text)})`;
+}
 
 /** Run `read` against the first element matching `selector`, or return `missing` when none does. */
 async function withFirst<T, M>(
@@ -154,31 +207,25 @@ export function enrichElementQueries<T extends ElementHandle>(
 /** Wait until text appears in the document body or a scoped element. */
 export async function waitForPageText(
 	page: Page,
-	text: string,
+	text: string | RegExp,
 	opts: { timeout: number; selector?: string; exact?: boolean; signal: AbortSignal },
 ): Promise<void> {
 	const deadline = Date.now() + opts.timeout;
-	const readBody = () =>
-		page.evaluate(
-			() =>
-				(globalThis as unknown as { document: { body?: { innerText?: string } } }).document.body?.innerText ?? "",
-		);
+	const { selector, signal } = opts;
+	const { source, flags } = waitTextPattern(text, opts.exact);
 	while (Date.now() <= deadline) {
-		let content: string | null;
 		try {
-			content = opts.selector
-				? await queryText(page, opts.selector, opts.signal)
-				: await untilAborted(opts.signal, readBody);
+			const found = await untilAborted(signal, () =>
+				selector
+					? page.$$eval(selector, rendersText, source, flags)
+					: page.evaluate(rendersText, null, source, flags),
+			);
+			if (found) return;
 		} catch (error) {
 			// The text may well be on the page a navigation is bringing in; read that one on the next poll.
-			if (opts.signal.aborted || !isNavigatedContextError(error)) throw error;
-			content = null;
+			if (signal.aborted || !isNavigatedContextError(error)) throw error;
 		}
-		if (content !== null) {
-			const candidate = content.trim();
-			if (opts.exact ? candidate === text : candidate.includes(text)) return;
-		}
-		await untilAborted(opts.signal, () => Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now()))));
+		await untilAborted(signal, () => Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now()))));
 	}
-	throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${opts.timeout}ms`);
+	throw new ToolError(`${waitTextLabel(text)} timed out after ${opts.timeout}ms`);
 }

@@ -42,7 +42,7 @@ import {
 	pushStateInPage,
 	reloadInPage,
 } from "../navigation";
-import { DEFAULT_STYLE_PROPERTIES } from "../queries";
+import { DEFAULT_STYLE_PROPERTIES, rendersText, waitTextLabel, waitTextPattern } from "../queries";
 import type {
 	HarContentPolicy,
 	NetworkPattern,
@@ -1511,21 +1511,24 @@ export class CmuxTab implements InProcessRunTab {
 		);
 	}
 
-	async waitForText(text: string, opts: { timeout?: number; selector?: string; exact?: boolean } = {}): Promise<void> {
+	async waitForText(
+		text: string | RegExp,
+		opts: { timeout?: number; selector?: string; exact?: boolean } = {},
+	): Promise<void> {
 		const timeoutMs = opts.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		const signal = this.#runContext?.signal;
 		const deadline = Date.now() + timeoutMs;
+		const { source, flags } = waitTextPattern(text, opts.exact);
+		const elements = opts.selector ? `findElements(${JSON.stringify(this.#selectorSpec(opts.selector))})` : "null";
+		const script = `(() => {
+			${PAGE_SELECTOR_HELPERS}
+			return (${rendersText.toString()})(${elements}, ${JSON.stringify(source)}, ${JSON.stringify(flags)});
+		})()`;
 		while (Date.now() <= deadline) {
-			const content = opts.selector
-				? await this.text(opts.selector)
-				: await this.#evalScript<string>("document.body?.innerText || ''");
-			if (content !== null) {
-				const candidate = content.trim();
-				if (opts.exact ? candidate === text : candidate.includes(text)) return;
-			}
+			if (await this.#evalScript<boolean>(script)) return;
 			await untilAborted(signal, () => Bun.sleep(100));
 		}
-		throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${timeoutMs}ms`);
+		throw new ToolError(`${waitTextLabel(text)} timed out after ${timeoutMs}ms`);
 	}
 
 	async waitForNavigation(opts?: { waitUntil?: WaitUntil; timeout?: number }): Promise<null> {

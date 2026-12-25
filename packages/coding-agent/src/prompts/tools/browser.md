@@ -71,7 +71,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
   - `waitFor`/`waitForSelector`: selector ONLY, NEVER ms or a function (for page predicates, use `page.waitForFunction(fn)` inside `tab.run`).
   - Eval `wait(handles)` waits on agents/completions, NOT time; `wait(ms | predicate)` exists only inside `tab.run`.
   - `waitForUrl`: short distinctive substring, glob (`"**/cart*"`), or RegExp — NEVER a guessed full path.
-  - `waitForText`: case-insensitive rendered-text substring; check wording with `text()` first.
+  - `waitForText`: case-insensitive rendered-text substring, or RegExp; check wording with `text()` first.
 - URL patterns (`waitForUrl`, `tab.waitForResponse` in `tab.run`, `requests({filter})`): `*` = glob (`*` within segment, `**` across), else substring, or RegExp. `route` strings are always globs.
 
 ## Execution, Network & Diagnostics

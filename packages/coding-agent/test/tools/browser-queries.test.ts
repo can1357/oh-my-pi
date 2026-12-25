@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { rejectionOf } from "../helpers/rejection";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -338,5 +339,22 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			await tab.waitForText("exact scoped text", { selector: "#empty", exact: true, timeout: 10_000 });
 			return true`),
 		).toBe(true);
+	}, 60_000);
+
+	it("waits for a RegExp or a string in any case, in text the page renders", async () => {
+		await call("evaluate", [
+			`document.body.insertAdjacentHTML("beforeend", '<div class="receipt" hidden><p>Order #42 <b>placed</b></p></div><div class="receipt"><p>Pending</p></div>')`,
+		]);
+		// A cell's RegExp crosses the bridge in the prelude's encoding.
+		const placed = { __omp_re: { source: "^order #\\d+ placed$", flags: "i" } };
+		const hidden = await rejectionOf(call("waitForText", [placed, { selector: ".receipt p", timeout: 150 }]));
+		expect((hidden as Error).message).toContain("tab.waitForText(/^order #\\d+ placed$/i) timed out");
+
+		// The first copy stays hidden, as a page's mobile layout does.
+		await call("evaluate", [
+			"document.querySelector('.receipt:not([hidden]) p').innerHTML = 'Order #42 <b>placed</b>'",
+		]);
+		await call("waitForText", [placed, { selector: ".receipt p", timeout: 10_000 }]);
+		await call("waitForText", ["ORDER #42", { timeout: 10_000 }]);
 	}, 60_000);
 });

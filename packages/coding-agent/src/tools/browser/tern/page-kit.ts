@@ -1,7 +1,7 @@
 import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
 import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
 import { describeCover } from "../interactions";
-import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
+import { DEFAULT_STYLE_PROPERTIES, type QueryBox, rendersText } from "../queries";
 import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
 import type { SelectOptionChoice, SelectResult } from "../select-options";
 import type { Observation } from "../tab-protocol";
@@ -177,8 +177,8 @@ export interface TernKitApi {
 	 * the frame element or an ancestor is scaled, rotated or skewed (points inside cannot be mapped).
 	 */
 	frameOrigin(index: number): { x: number; y: number } | null;
-	/** Whether body text (or `root`'s text) contains — or with `exact`, equals — `text` after trimming. */
-	hasText(text: string, root: TernSelector | null, exact: boolean): boolean;
+	/** `rendersText` on the body, or on the matches of `root`. */
+	hasText(root: TernSelector | null, source: string, flags: string): boolean;
 	/** Viewport and scroll metrics. */
 	geometry(): TernGeometry;
 	/** Whether the deep active element is editable. */
@@ -1117,18 +1117,7 @@ const kit = {
 			y: rect.top + owner.clientTop + (parseFloat(style.paddingTop) || 0),
 		};
 	},
-	hasText: (text, root, exact) => {
-		let content;
-		if (root) {
-			const el = first(root);
-			if (!el) return false;
-			content = el.innerText != null ? el.innerText : el.textContent || "";
-		} else {
-			content = document.body ? document.body.innerText || "" : "";
-		}
-		const candidate = String(content).trim();
-		return exact ? candidate === text : candidate.includes(text);
-	},
+	hasText: (root, source, flags) => rendersText(root && resolveAll(root), source, flags),
 	geometry: () => ({
 		innerWidth,
 		innerHeight,
@@ -1190,6 +1179,7 @@ export const TERN_KIT_SOURCE = [
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
 	`const describeCover = ${describeCover.toString()};`,
+	`const rendersText = ${rendersText.toString()};`,
 	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(INTERACTIVE_ROLES)});`,
 	`const DEFAULT_STYLES = ${JSON.stringify(DEFAULT_STYLE_PROPERTIES)};`,
 	KIT_BODY,

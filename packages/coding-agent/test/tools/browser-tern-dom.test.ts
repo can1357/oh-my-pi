@@ -5,6 +5,7 @@ import { type DomQuery, domQueryFor } from "@oh-my-pi/pi-coding-agent/tools/brow
 import { parseTernSelector, type TernSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/selectors";
 import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
 import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { rejectionOf } from "../helpers/rejection";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
 
 type Fields = Record<string, unknown>;
@@ -295,6 +296,20 @@ describe("TernTab on native DOM reads", () => {
 		await expect(tab.waitForSelector("#gone", { hidden: true, timeout: 50 })).rejects.toThrow(
 			'tab.waitForSelector("#gone") timed out after 50ms',
 		);
+	});
+
+	it("waits for a selector's text in the element itself, which the engine's query skips, and inside it", async () => {
+		const { tab } = await nativeTab(
+			request => {
+				if (request.by !== "text") return query;
+				return { nodes: [], total: request.root === BUTTON.ref && request.value === "In a closed root" ? 1 : 0 };
+			},
+			{ hasText: ([, source]) => new RegExp(source as string).test("Order placed") },
+		);
+		await tab.waitForText("Order placed", { selector: "#status", timeout: 50 });
+		await tab.waitForText("In a closed root", { selector: "#status", timeout: 50 });
+		const missing = await rejectionOf(tab.waitForText("Refunded", { selector: "#status", timeout: 50 }));
+		expect((missing as Error).message).toBe('tab.waitForText("Refunded") timed out after 50ms');
 	});
 
 	it("fills by clicking the resolved point, selecting all through the edit op, then inserting text", async () => {
