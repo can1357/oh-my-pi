@@ -1,4 +1,5 @@
 import { expect, setSystemTime, test } from "bun:test";
+import { createRoot, setNativeRenderingForTest, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -6,6 +7,7 @@ import type { PsBoard } from "../../../../src/cli/ps-model";
 import type { ProcSpec, UnitScope, UnitSnapshot } from "../../../../src/daemon/daemon-types";
 import type { PsTopHost } from "../../../../src/modes/view-model/apps/ps-top";
 import { PsTop, PsTopModel } from "../../../../src/ui/apps/ps-top";
+import { findNode } from "../../../../src/ui/node-tree";
 import { paintAppRows } from "../harness";
 
 setSystemTime(new Date(CORPUS_NOW));
@@ -146,6 +148,27 @@ test("X asks before it kills, and only a picked Kill kills the unit asked about"
 		model.action("restart");
 		expect(acts.slice(1)).toEqual(["stop web", "restart web", "stop web", "restart web"]);
 	} finally {
+		model.dispose();
+	}
+});
+
+test("natively, Kill stays a danger button while Enter would pick it", () => {
+	const opts = { rows: 24 };
+	const model = new PsTopModel(host(opts), { all: false, rows: () => opts.rows, onQuit: () => {} });
+	model.board.set(board(opts, false));
+	setNativeRenderingForTest(true);
+	const { view, dispose } = createRoot(dispose => ({ view: PsTop({ model }) as UiNode, dispose }));
+	try {
+		model.key("x");
+		model.key("down");
+		expect(findNode(view, node => node.key() === "kill-confirm")?.props()).toMatchObject({
+			keys: ["enter"],
+			variant: "danger",
+		});
+		expect(findNode(view, node => node.key() === "kill-cancel")?.props()).not.toHaveProperty("variant", "primary");
+	} finally {
+		dispose();
+		setNativeRenderingForTest(false);
 		model.dispose();
 	}
 });

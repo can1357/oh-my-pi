@@ -324,12 +324,7 @@ function actions(model: PsTopModel): JSXNode {
 					tone={killing ? undefined : "accent"}
 					keys={killing ? undefined : "enter"}
 				/>
-				<Button
-					act="kill-confirm"
-					label="Kill"
-					tone={killing ? "accent" : "error"}
-					keys={killing ? "enter" : undefined}
-				/>
+				<Button act="kill-confirm" label="Kill" tone="error" keys={killing ? "enter" : undefined} />
 			</row>
 		);
 	}
