@@ -271,10 +271,23 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		sessionManager: SessionManager,
 		formDialog: NonNullable<ExtensionUIContext["formDialog"]>,
 		response: MockHandler = reply("continued"),
-		{ customAsk, sibling }: { customAsk?: AgentTool; sibling?: AgentTool } = {},
+		{
+			customAsk,
+			sibling,
+			hasUI = true,
+			canPromptUser,
+			interactivePrompts = true,
+		}: {
+			customAsk?: AgentTool;
+			sibling?: AgentTool;
+			hasUI?: boolean;
+			canPromptUser?: boolean;
+			interactivePrompts?: boolean;
+		} = {},
 	) {
 		const toolSession = toolSessionWith({
-			hasUI: true,
+			hasUI,
+			canPromptUser,
 			settings: Settings.isolated({ "ask.notify": "off" }),
 			getEvalSessionId: () => "restore-eval-state",
 		});
@@ -284,10 +297,14 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		const tools = sibling ? [ask, sibling] : [ask];
 		const { session, mock } = open(sessionManager, tools, [response], toolSession, {
 			builtInToolNames: customAsk ? [] : ["ask"],
-			interactivePrompts: true,
+			interactivePrompts,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			agent: {
-				getToolContext: (toolCall): AgentToolContext => ({ ...session.buildAskReanswerContext(ui), toolCall }),
+				getToolContext: (toolCall): AgentToolContext => ({
+					...session.buildAskReanswerContext(ui),
+					hasUI,
+					toolCall,
+				}),
 			},
 		});
 		return { session, mock };
@@ -354,6 +371,27 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(branch.slice(index + 1, end)).not.toContainEqual(
 			expect.objectContaining({ type: "custom_message", customType: EVAL_STATE_CONTEXT_TYPE }),
 		);
+	});
+
+	it.each([
+		{ reason: "no UI is available", options: { hasUI: false } },
+		{ reason: "the UI cannot prompt the user", options: { canPromptUser: false } },
+		{ reason: "interactive prompts are disabled", options: { interactivePrompts: false } },
+	])("continues from the interrupted Ask result when $reason", async ({ options }) => {
+		const form = vi.fn(async () => ({ data: { release: "bluebird" } }));
+		const manager = askTranscript(exit, cancelledAsk, abort({ completedAt: 1 }));
+		const { session, mock } = openAsk(manager, form, undefined, options);
+		await restoreAndSettle(session);
+		expect(form).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(1);
+		const results = mock.calls[0]!.context.messages.filter(
+			m => m.role === "toolResult" && m.toolCallId === "call_ask",
+		);
+		expect(results).toEqual([expect.objectContaining(cancelledAsk)]);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			content: [{ text: "continued" }],
+		});
 	});
 
 	it("does not replay an incomplete mixed Ask batch when history drops its unfinished sibling", async () => {
