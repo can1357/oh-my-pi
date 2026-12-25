@@ -101,6 +101,19 @@ describe("classifyAutoPrewalk decision", () => {
 		});
 	});
 
+	it.each([
+		["arms below the default bar when the threshold is lowered", 0.5, answer(0.55, 0.3, 0.15), true],
+		["holds back a confident prewalk when the threshold is raised", 0.9, answer(0.84, 0.1, 0.06), false],
+	] as const)("follows prewalk.autoThreshold: %s", async (_label, threshold, reply, arm) => {
+		serveJudge(reply);
+		const settings = Settings.isolated({
+			modelRoles: { judge: "typesafe/jev-preview" },
+			"prewalk.autoThreshold": threshold,
+		});
+
+		expect((await classify({}, { settings }))?.arm).toBe(arm);
+	});
+
 	it("asks a single route question over the three outcomes and bills it as auto-prewalk", async () => {
 		const requests = serveJudge(answer(0.84, 0.1, 0.06));
 		const onUsage = vi.fn();
