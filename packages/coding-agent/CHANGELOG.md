@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `omp worktree clear <path>` removes only that orphaned worktree instead of ignoring the path and removing every orphan; a path that names no managed worktree or a live one is an error
+- `omp worktree clear <path>` removes only that orphaned worktree instead of ignoring the path and removing every orphan; a path that names no managed worktree or a live one is an error ([#24308](https://github.com/can1357/oh-my-pi/pull/24308) by [@yyydddkkk](https://github.com/yyydddkkk))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
