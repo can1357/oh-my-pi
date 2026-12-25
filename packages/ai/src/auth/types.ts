@@ -865,11 +865,14 @@ export type RotateCredentialOptions = {
  * no sibling was free at the failure but rotation slept out a sibling's short
  * block (e.g. a capacity 429 that resets in under a second);
  * the freed credential may be one the caller already sent in this request, so
- * attempted-bearer dedupe must let it through once.
+ * attempted-bearer dedupe must let it through once. `retryAtMs` is
+ * {@link UsageLimitMarkResult.retryAtMs} when the soonest sibling unblocks too
+ * late for rotation to sleep it out.
  */
 export interface CredentialRotation {
 	switched: boolean;
 	afterSiblingWait?: boolean;
+	retryAtMs?: number;
 	/** Explanation when a restricted pool is blocked and includes an OAuth organization rejection. */
 	poolUnavailableReason?: string;
 }

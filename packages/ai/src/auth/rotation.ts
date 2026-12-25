@@ -708,7 +708,7 @@ async function awaitSiblingUnblock(
 	if (mark.switched) return { switched: true };
 	if (!waitForSibling || mark.retryAtMs === undefined) return { switched: false };
 	const waitMs = mark.retryAtMs - Date.now() + SIBLING_UNBLOCK_SLACK_MS;
-	if (waitMs > SIBLING_UNBLOCK_WAIT_MAX_MS) return { switched: false };
+	if (waitMs > SIBLING_UNBLOCK_WAIT_MAX_MS) return { switched: false, retryAtMs: mark.retryAtMs };
 	if (waitMs > 0) await scheduler.wait(waitMs, { signal });
 	return { switched: true, afterSiblingWait: true };
 }
