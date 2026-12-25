@@ -2,6 +2,7 @@
 
 provider "deepseek" {
 	default-model "deepseek-v4-pro"
+	native-tool-calls #true
 	env "DEEPSEEK_API_KEY"
 	discovery label="DeepSeek"
 

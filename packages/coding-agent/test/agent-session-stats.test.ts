@@ -3,8 +3,9 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import { computeNonMessageTokens, estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
@@ -114,6 +115,97 @@ describe("AgentSession session stats", () => {
 		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
 	});
 
+	it("does not deduct rewritten history from the provider's occupied context", () => {
+		const model = sonnet();
+		const message = reply("Answer", {
+			usage: usage(400_000, 0, { contextTokens: 55_000, contextTokensSource: "server" }),
+			contextSnapshot: { promptTokens: 55_000, nonMessageTokens: 10_000, historyRewriteTokensRemoved: 40_000 },
+		});
+		const sessionManager = seeded([message]);
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+		expect(tracker.getServerManagedOccupancy(model)?.tokens).toBe(55_000);
+
+		tracker.rebaseAfterCompaction();
+		expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
+	});
+
+	it("charges only post-anchor messages and pending input above a server report", () => {
+		const model = sonnet();
+		const anchor = reply("Answer", { usage: usage(0, 0, { contextTokens: 50_000 }) });
+		const tail: Message = { role: "user", content: "Remember the next task", timestamp: 2 };
+		const pending: Message = { role: "user", content: "Start it now", timestamp: 3 };
+		const sessionManager = seeded([anchor, tail]);
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+
+		expect(tracker.getServerManagedOccupancy(model, [pending])?.tokens).toBe(
+			50_000 + agent.tokenizer.countMessage(tail) + agent.tokenizer.countMessage(pending),
+		);
+	});
+
+	it.each(["aborted", "error"] as const)("keeps the last server report across an %s turn", stopReason => {
+		const model = sonnet();
+		const anchor = reply("Answer", { usage: usage(0, 0, { contextTokens: 50_000 }) });
+		const prompt: Message = { role: "user", content: "Keep going", timestamp: 2 };
+		const cut = reply("Partial answer", { timestamp: 3, stopReason, usage: usage(0) });
+		const sessionManager = seeded([anchor, prompt, cut]);
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+
+		// The rebuilt context leaves the cut turn out, so only the prompt is new to the server.
+		expect(tracker.getServerManagedOccupancy(model)?.tokens).toBe(50_000 + agent.tokenizer.countMessage(prompt));
+	});
+
+	it.each([
+		"estimate",
+		"billing only",
+		"foreign model",
+		"compaction demand",
+		"compaction",
+		"reset",
+		"pending snapshot",
+	] as const)("rejects %s as server occupancy rather than reusing older usage", mode => {
+		const model = sonnet();
+		const anchor = reply("Earlier server response", {
+			usage: usage(50_000, 0, { contextTokens: 50_000 }),
+		});
+		const sessionManager = seeded(mode === "pending snapshot" ? [] : [anchor]);
+		switch (mode) {
+			case "estimate":
+				sessionManager.appendMessage(
+					reply("Estimated", {
+						timestamp: 2,
+						usage: usage(1_000, 0, { contextTokens: 1_000, contextTokensSource: "estimate" }),
+					}),
+				);
+				break;
+			case "billing only":
+				sessionManager.appendMessage(reply("Billed", { timestamp: 2, usage: usage(1_000) }));
+				break;
+			case "foreign model":
+				sessionManager.appendMessage({ ...anchor, model: "other-model", timestamp: 2 });
+				break;
+			case "compaction demand":
+				sessionManager.appendMessage(
+					reply("", { timestamp: 2, stopReason: "error", errorRequiresCompaction: true, usage: usage(0) }),
+				);
+				break;
+			case "compaction":
+				sessionManager.appendCompaction("Summary", undefined, sessionManager.getLeafId()!, 50_000);
+				break;
+			case "reset":
+				sessionManager.appendResetBoundary();
+				break;
+		}
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+		if (mode === "pending snapshot") {
+			tracker.setPendingSnapshot({ promptTokens: 10_000, nonMessageTokens: 0, cutoffCount: 0 });
+		}
+		expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
+	});
+
 	it("treats legacy assistant messages without usage as zero-cost history", async () => {
 		// Written before assistant messages carried usage (or provider/model).
 		const legacy = { role: "assistant", content: [], timestamp: 2 } as unknown as AssistantMessage;
@@ -124,6 +216,8 @@ describe("AgentSession session stats", () => {
 		expect(stats.assistantMessages).toBe(1);
 		expect(stats.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 		expect(stats.cost).toBe(0);
+		expect(session.lastPromptTokens()).toBe(0);
+		expect(session.bridgeContextTokens()).toBe(0);
 
 		// Lifecycle events still flow over the usage-less history.
 		const lifecycleEvents: string[] = [];
@@ -208,7 +302,9 @@ describe("AgentSession session stats", () => {
 			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 		};
 		const { session, agent, sessionManager } = createTestSession({ model: inlineModel, tools: [tool] });
-		const schemaTokens = estimateToolSchemaTokens(agent.state.tools, agent.tokenizer);
+		agent.intentTracing = true;
+		agent.commitWireTools();
+		const schemaTokens = estimateToolSchemaTokens(agent.normalizedTools(), agent.tokenizer);
 		const promptTokens = schemaTokens + 1_000;
 		const messages: Message[] = [
 			{ role: "user", content: "Look up the account.", timestamp: 1 },
@@ -226,6 +322,35 @@ describe("AgentSession session stats", () => {
 
 		expect(inlineTokens).toBeGreaterThanOrEqual(promptTokens);
 		expect(session.getContextUsage()?.tokens).toBe(inlineTokens - schemaTokens);
+	});
+
+	it("stops anchoring on usage billed under another tokenizer after a model switch", () => {
+		const gpt = getBundledModel("openai", "gpt-5")!;
+		const { session, agent, sessionManager, settings } = createTestSession({ model: gpt });
+		const promptTokens = 500_000;
+		const messages: Message[] = [
+			{ role: "user", content: "Summarize the benchmark logs.", timestamp: 1 },
+			reply("Done.", {
+				api: gpt.api,
+				provider: gpt.provider,
+				model: gpt.id,
+				usage: usage(promptTokens),
+				timestamp: 2,
+			}),
+		];
+		for (const message of messages) sessionManager.appendMessage(message);
+		agent.replaceMessages(messages);
+
+		// Same o200k encoding: the provider count still measures this history.
+		agent.setModel(getBundledModel("openai", "gpt-5-mini")!);
+		expect(session.getContextUsage()?.tokens).toBe(promptTokens);
+
+		// Claude's encoding counts the same history in other units: the meter recounts it locally.
+		agent.setModel(getBundledModel("anthropic", "claude-opus-5-5")!);
+		const local =
+			computeNonMessageTokens(session, agent.tokenizer, settings.revision) +
+			agent.tokenizer.countMessages(agent.state.messages);
+		expect(session.getContextUsage()?.tokens).toBe(local);
 	});
 
 	it("does not recount tool results a rebuilt Cursor turn's usage already holds (#20510)", () => {
@@ -246,6 +371,7 @@ describe("AgentSession session stats", () => {
 			...calls.map(call => toolResult(call.id, "x".repeat(13_558), { toolName: "bash", timestamp: 2_000 })),
 		]);
 
-		expect(createTestSession({ sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
+		const model = getBundledModel("cursor", "gemini-4-neon")!;
+		expect(createTestSession({ model, sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
 	});
 });

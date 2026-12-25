@@ -67,6 +67,7 @@ export interface ShellStartOptions extends Pick<
 	| "spinnerInterval"
 	| "reduceMotion"
 	| "clear"
+	| "holdFirstFrame"
 > {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
@@ -246,6 +247,7 @@ export class Shell {
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.clear ? { clear: true } : {}),
+			...(options.holdFirstFrame ? { holdFirstFrame: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
 		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.

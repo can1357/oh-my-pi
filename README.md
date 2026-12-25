@@ -63,18 +63,24 @@ bun install -g @oh-my-pi/pi-coding-agent
 **Nix**
 
 ```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
+# Run the prebuilt release on Linux or macOS (x86_64 and ARM64)
+nix run github:can1357/oh-my-pi/nix-release
 
 # Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add github:can1357/oh-my-pi
+nix profile add github:can1357/oh-my-pi/nix-release
+
+# Compile from source instead. Replace main with a beta tag or commit to pin it.
+nix run github:can1357/oh-my-pi/main
 ```
 
-Flake consumers can use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default`. A Home Manager configuration can install OMP and own its settings declaratively:
+The `nix-release` branch tracks stable releases. Commit your `flake.lock` to keep the same version across machines. Run `nix flake update omp` to upgrade without editing the URL.
+
+Both the release and source flakes expose `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, and `homeManagerModules.default` (including `cudaSupport` and `withWaylandScreencast` overrides on Linux). For example, with Home Manager:
 
 ```nix
 {
-  inputs.omp.url = "github:can1357/oh-my-pi";
+  inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
+  # To compile from source instead, set the URL to "github:can1357/oh-my-pi/main".
 
   # In your Home Manager module:
   imports = [ inputs.omp.homeManagerModules.default ];
@@ -360,7 +366,7 @@ Auth tags below: `oauth` signs in with your provider account, `plan` routes thro
 
 Direct APIs and gateways. Mix providers per role.
 
-Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda
+Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda · Sarvam
 
 ### Coding plans
 
@@ -722,8 +728,8 @@ OMP is licensed under the [MIT License](LICENSE).
 Third-party and vendored code, including the third-party portions identified
 in `crates/builtins/LICENSE`, remains under its respective upstream license.
 Each shipped component carries its own `THIRD-PARTY-NOTICES.txt`: the CLI
-(`packages/coding-agent`), the native addon (`packages/natives`), and robomp
-(`python/robomp`). `omp --license` prints the CLI's and the addon's.
+(`packages/coding-agent`) and the native addon (`packages/natives`).
+`omp --license` prints the CLI's and the addon's.
 
 © 2025 Mario Zechner  
 © 2025-2026 Can Bölük  

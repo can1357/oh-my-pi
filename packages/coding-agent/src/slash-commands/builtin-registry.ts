@@ -11,6 +11,7 @@ import {
 	buildCompactArgumentCompletions,
 	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
+	buildDoseArgumentCompletions,
 	buildEffortArgumentCompletions,
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
@@ -76,6 +77,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		name: command.name,
 		aliases: command.aliases,
 		allowArgs: command.allowArgs === true,
+		allowFileArgs: command.allowFileArgs,
 		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
@@ -119,9 +121,11 @@ function materializeTuiBuiltinSlashCommand(
 				? buildDirectoryArgumentCompletions()
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
-					: runtime && cmd.modelArgument
-						? buildModelRoleCompletions(runtime)
-						: undefined;
+					: runtime && cmd.name === "dose"
+						? buildDoseArgumentCompletions(runtime)
+						: runtime && cmd.modelArgument
+							? buildModelRoleCompletions(runtime)
+							: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
 	}
