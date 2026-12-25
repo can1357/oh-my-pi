@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Starting omp, or using its model list for the first time, no longer stops typing while the prepared model catalog is saved to a slow disk. The catalog now lives in `models-catalog.db` instead of `models.db`. ([#24210](https://github.com/can1357/oh-my-pi/pull/24210) by [@Xytronix](https://github.com/Xytronix))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))

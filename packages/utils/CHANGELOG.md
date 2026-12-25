@@ -2,9 +2,10 @@
 
 ## [Unreleased]
 
-
 ### Added
 
+- Added a `busyTimeoutMs` option to `openSqliteReader`, for readers that must not wait for another connection's lock. ([#24210](https://github.com/can1357/oh-my-pi/pull/24210) by [@Xytronix](https://github.com/Xytronix))
+- Added a `readOnly` option to `openSqliteReader`, for readers that must never write another connection's changes into the database when they close. ([#24210](https://github.com/can1357/oh-my-pi/pull/24210) by [@Xytronix](https://github.com/Xytronix))
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `readComposedCatalogDescriptor`, `readComposedCatalog`, `writeComposedCatalog` and `ComposedCatalogDescriptor` from `@oh-my-pi/pi-catalog/model-cache`. The coding agent keeps its composed catalog in a database of its own. ([#24210](https://github.com/can1357/oh-my-pi/pull/24210) by [@Xytronix](https://github.com/Xytronix))
+
 ### Added
 
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))

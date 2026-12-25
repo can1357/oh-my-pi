@@ -448,25 +448,41 @@ export interface SqliteReaderOptions {
 	 * `VACUUM INTO`, which SQLite refuses on a query-only connection even though it writes another file.
 	 */
 	queryOnly?: boolean;
+	/** How long a read waits for another connection's lock (default 3000); 0 fails at once with `SQLITE_BUSY`. */
+	busyTimeoutMs?: number;
+	/**
+	 * Never open read-write (default false). Closing the last read-write connection copies the whole WAL
+	 * into the database, whoever wrote it and despite `query_only`; a read-only one leaves it to the next
+	 * writer. Apple's SQLite then refuses a file without its sidecars (`SQLITE_CANTOPEN`).
+	 */
+	readOnly?: boolean;
 }
 
 /**
  * Open an existing database to read it, including another program's live store. Read-only while its
  * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
  * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
- * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
- * sidecars; on macOS they stay after close. Binding is strict (named parameters without their
- * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
- * open (Windows then refuses to delete it).
+ * (`SQLITE_CANTOPEN`), so such a file opens read-write unless `readOnly` is set, never created,
+ * letting SQLite recreate the sidecars; on macOS they stay after close. Binding is strict (named
+ * parameters without their prefix). Run statements via `db.query()`: an unfinalized `db.prepare()`
+ * statement keeps the file open (Windows then refuses to delete it).
  */
-export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
+export function openSqliteReader(
+	filePath: string,
+	{ queryOnly = true, busyTimeoutMs = 3000, readOnly = false }: SqliteReaderOptions = {},
+): Database {
 	const openReadWrite = () =>
-		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
-	if (walSidecarsMissing(filePath)) return openReadWrite();
+		configureSqliteReader(
+			new Database(filePath, { readwrite: true, create: false, strict: true }),
+			queryOnly,
+			busyTimeoutMs,
+		);
+	// Looks at the file for a read-only open too: a missing one then fails with ENOENT, not SQLITE_CANTOPEN.
+	if (walSidecarsMissing(filePath) && !readOnly) return openReadWrite();
 	try {
-		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
+		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly, busyTimeoutMs);
 	} catch (error) {
-		if (!isSqliteCantOpenError(error)) throw error;
+		if (readOnly || !isSqliteCantOpenError(error)) throw error;
 	}
 	return openReadWrite();
 }
@@ -484,10 +500,10 @@ function walSidecarsMissing(filePath: string): boolean {
 	return !fs.existsSync(`${filePath}-wal`) || !fs.existsSync(`${filePath}-shm`);
 }
 
-function configureSqliteReader(db: Database, queryOnly: boolean): Database {
+function configureSqliteReader(db: Database, queryOnly: boolean, busyTimeoutMs: number): Database {
 	try {
 		if (queryOnly) db.run("PRAGMA query_only = ON");
-		db.run("PRAGMA busy_timeout = 3000");
+		db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		db.query("SELECT name FROM sqlite_master LIMIT 1").get();
 		return db;
 	} catch (error) {

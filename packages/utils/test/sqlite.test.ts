@@ -6,6 +6,7 @@ import {
 	isSqliteCorruptionError,
 	openSqliteDatabase,
 	openSqliteDatabaseSync,
+	openSqliteReader,
 	readSalvageableRows,
 	SALVAGE_MAX_IMAGE_BYTES,
 } from "../src/sqlite";
@@ -501,4 +502,16 @@ describe("readSalvageableRows", () => {
 		expect(ids.filter(id => id <= 4 || (id >= 13 && id <= 16))).toEqual([]);
 		expect(new Set(ids).size).toBe(ids.length);
 	});
+});
+
+test("a reader with no busy timeout fails at once while another connection holds the database", async () => {
+	await using dir = await TempDir.create("omp-sqlite-reader-");
+	const dbPath = dir.join("store.db");
+	using holder = new Database(dbPath);
+	holder.run("CREATE TABLE entries (value TEXT)");
+	holder.run("BEGIN EXCLUSIVE");
+	const startedAt = performance.now();
+	const failure = await failureOf(() => openSqliteReader(dbPath, { busyTimeoutMs: 0 }));
+	expect(performance.now() - startedAt).toBeLessThan(1500);
+	expect(failure).toMatchObject({ code: "SQLITE_BUSY" });
 });

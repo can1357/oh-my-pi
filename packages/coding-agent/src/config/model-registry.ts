@@ -56,15 +56,11 @@ import {
 	areModelCacheRowsAbsent,
 	type CacheEntry,
 	claimLocalModelDiscoveryProbe,
-	type ComposedCatalogDescriptor,
 	getModelCacheWriteStats,
-	readComposedCatalog,
-	readComposedCatalogDescriptor,
 	readModelCache,
 	readModelCaches,
 	retainModelCacheConnection,
 	staticCatalogSources,
-	writeComposedCatalog,
 } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	createModelManager,
@@ -107,6 +103,12 @@ import { redactUrlForLog } from "../utils/redact-url";
 import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
+import {
+	type ComposedCatalogDescriptor,
+	readComposedCatalog,
+	readComposedCatalogDescriptor,
+	writeComposedCatalog,
+} from "./composed-catalog";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
 import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
@@ -702,6 +704,8 @@ export class ModelRegistry {
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	/** `null` means no config file; `undefined` invalidates the static snapshot. */
 	#lastStaticLoadMtime: number | null | undefined;
+	/** mtime of the models.yml this registry's config was parsed from; an earlier registry may have read it. */
+	#modelsReadMtime: number | null | undefined;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
@@ -2386,7 +2390,7 @@ export class ModelRegistry {
 			const rows = this.#composeStandardBase();
 			// Scoped readers may have observed older payloads. Never publish a mixed
 			// snapshot as if it came from the metadata we just read.
-			if (observedMatch()) this.#storeStandardBase(rows, startup, inputs);
+			if (observedMatch()) this.#storeStandardBase(rows, startup, inputs, now);
 			return rows;
 		} finally {
 			if (!hitOnly) this.#startupCatalog = undefined;
@@ -2402,7 +2406,11 @@ export class ModelRegistry {
 		]);
 	}
 
-	#storeStandardBase(rows: Model<Api>[], startup: StartupCatalog, inputs: string): void {
+	/**
+	 * `readAt`: when the cache rows behind `inputs` were read, which orders the catalogs of several
+	 * processes. models.yml was read earlier, so nothing is stored once that file changed.
+	 */
+	#storeStandardBase(rows: Model<Api>[], startup: StartupCatalog, inputs: string, readAt: number): void {
 		// Never serialize transport-bearing/configured providers. An arbitrary header,
 		// request metadata field or custom base URL can contain credentials.
 		const live = new Set([...this.#providerOverrides.keys(), ...this.#modelOverrides.keys()]);
@@ -2436,15 +2444,18 @@ export class ModelRegistry {
 			}),
 		};
 		try {
+			if (!this.#ignoreLocalModelConfig && this.#modelsConfigFile.getMtimeMs() !== this.#modelsReadMtime) return;
 			writeComposedCatalog(
-				inputs,
-				startup.startedAt,
-				expires,
-				serialize(stored, { binaryType: "nodebuffer" }),
+				{
+					inputs,
+					createdAt: readAt,
+					expiresAt: expires,
+					payload: serialize(stored, { binaryType: "nodebuffer" }),
+				},
 				this.#cacheDbPath,
 			);
 		} catch {
-			// A model supplied by an embedder may not be structured-cloneable.
+			// A model supplied by an embedder may not be structured-cloneable, or models.yml not readable any more.
 		}
 	}
 
@@ -3192,6 +3203,7 @@ export class ModelRegistry {
 			};
 		}
 		const loaded = this.#modelsConfigFile.tryLoad();
+		this.#modelsReadMtime = this.#modelsConfigFile.readMtimeMs;
 		this.#publishModelsFileWarnings(loaded);
 		const { value, error, status } = loaded;
 
