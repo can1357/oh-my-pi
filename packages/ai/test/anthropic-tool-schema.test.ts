@@ -26,26 +26,35 @@ function captureTools(context: Context, toolChoice?: AnthropicOptions["toolChoic
 }
 
 describe("Anthropic wire property names", () => {
-	it("omits only tools with incompatible declared names, without inspecting literal objects", async () => {
+	it("omits only tools whose top-level property names Anthropic refuses", async () => {
 		const validKey = `name-._${"x".repeat(57)}`;
-		const valid = schemaTool("mcp__odata_status", {
-			[validKey]: { type: "object", default: { properties: { $filter: "a literal" } } },
+		const valid = schemaTool("mcp__odata_status", { [validKey]: { type: "string" } });
+		const nested = schemaTool("mcp__odata_query", {
+			filter: { type: "string" },
+			where: { type: "object", properties: { $and: { type: "array", items: { type: "string" } } } },
 		});
 		const invalid = [
 			schemaTool("mcp__odata_search", { $filter: { type: "string" }, top: { type: "integer" } }),
 			schemaTool("too_long", { [`${validKey}x`]: { type: "string" } }),
 			schemaTool("empty_key", { "": { type: "string" } }),
-			schemaTool("nested", {
-				rows: { type: "array", items: { type: "object", properties: { $top: { type: "integer" } } } },
-			}),
+			// Root union variants fold into the top level, so their names are checked too.
+			{
+				name: "root_union",
+				description: "root_union",
+				parameters: { type: "object", anyOf: [{ type: "object", properties: { $top: { type: "integer" } } }] },
+			},
 		];
-		const { payload } = await captureTools({ ...userContext("hello"), tools: [...invalid, valid] });
+		const { payload } = await captureTools({ ...userContext("hello"), tools: [...invalid, valid, nested] });
 		expect(payload.tools).toEqual([
+			expect.objectContaining({ name: valid.name }),
 			expect.objectContaining({
-				name: valid.name,
+				name: nested.name,
 				input_schema: expect.objectContaining({
 					properties: {
-						[validKey]: expect.objectContaining({ default: { properties: { $filter: "a literal" } } }),
+						filter: { type: "string" },
+						where: expect.objectContaining({
+							properties: { $and: { type: "array", items: { type: "string" } } },
+						}),
 					},
 				}),
 			}),

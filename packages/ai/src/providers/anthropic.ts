@@ -5116,37 +5116,26 @@ function pickAnthropicEffectiveScalarType(schema: Record<string, unknown>): stri
 }
 
 /** A copy of `record` with `fn` applied to every own value. */
-function mapSchemaRecord(
-	record: Record<string, unknown>,
-	fn: (value: unknown, key: string) => unknown,
-): Record<string, unknown> {
+function mapSchemaRecord(record: Record<string, unknown>, fn: (value: unknown) => unknown): Record<string, unknown> {
 	const result: Record<string, unknown> = {};
 	for (const key in record) {
-		if (Object.hasOwn(record, key)) result[key] = fn(record[key], key);
+		if (Object.hasOwn(record, key)) result[key] = fn(record[key]);
 	}
 	return result;
 }
 
-type AnthropicSchemaNormalization = {
-	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>;
-	invalidProperty?: string;
-};
-
 /** Normalize a schema node with the whitelist; explicit open maps are kept (strict demotes them). */
-function normalizeAnthropicToolSchemaNode(schema: unknown, state: AnthropicSchemaNormalization): unknown {
-	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, state));
-	return isRecord(schema) ? normalizeAnthropicToolSchemaObject(schema, state, false) : schema;
-}
-
-function normalizeAnthropicToolSchemaObject(
-	schema: Record<string, unknown>,
-	state: AnthropicSchemaNormalization,
-	isRoot: boolean,
-): Record<string, unknown> {
-	const existing = state.cache.get(schema);
+function normalizeAnthropicToolSchemaNode(
+	schema: unknown,
+	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>,
+	isRoot = false,
+): unknown {
+	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, cache));
+	if (!isRecord(schema)) return schema;
+	const existing = cache.get(schema);
 	if (existing !== undefined) return existing;
 	const result: Record<string, unknown> = {};
-	state.cache.set(schema, result);
+	cache.set(schema, result);
 
 	const scalarType = pickAnthropicEffectiveScalarType(schema);
 	const perTypeKeep =
@@ -5176,18 +5165,8 @@ function normalizeAnthropicToolSchemaObject(
 	}
 	if (scalarType === "object" && result.additionalProperties === undefined) result.additionalProperties = false;
 
-	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, state);
-	if (isRecord(result.properties)) {
-		result.properties = mapSchemaRecord(result.properties, (value, name) => {
-			if (
-				state.invalidProperty === undefined &&
-				(name.length === 0 || name.length > 64 || /[^a-zA-Z0-9_.-]/.test(name))
-			) {
-				state.invalidProperty = name;
-			}
-			return normalize(value);
-		});
-	}
+	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, cache);
+	if (isRecord(result.properties)) result.properties = mapSchemaRecord(result.properties, normalize);
 	if (isRecord(result.additionalProperties)) {
 		const normalized = normalize(result.additionalProperties);
 		result.additionalProperties = isRecord(normalized) && Object.keys(normalized).length === 0 ? true : normalized;
@@ -5277,11 +5256,12 @@ function foldAnthropicRootCombinators(schema: Record<string, unknown>): Record<s
 
 /** Normalize a tool parameter schema into an Anthropic `input_schema`. */
 export function normalizeAnthropicToolSchema(schema: unknown): unknown {
-	const state: AnthropicSchemaNormalization = { cache: new WeakMap() };
-	return isRecord(schema)
-		? normalizeAnthropicToolSchemaObject(foldAnthropicRootCombinators(schema), state, true)
-		: normalizeAnthropicToolSchemaNode(schema, state);
+	const root = isRecord(schema) ? foldAnthropicRootCombinators(schema) : schema;
+	return normalizeAnthropicToolSchemaNode(root, new WeakMap(), true);
 }
+
+/** Property names Anthropic accepts at the top level of `input_schema`; it does not check nested names. */
+const ANTHROPIC_TOP_LEVEL_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
 
 function prepareAnthropicTool(tool: Tool, onOmitted: OnAnthropicToolOmitted): PreparedAnthropicTool | undefined {
 	const wireSchema = toolWireSchema(tool);
@@ -5291,12 +5271,14 @@ function prepareAnthropicTool(tool: Tool, onOmitted: OnAnthropicToolOmitted): Pr
 		properties: isRecord(wireSchema.properties) ? wireSchema.properties : {},
 		required: stringEntries(wireSchema.required),
 	});
-	const state: AnthropicSchemaNormalization = { cache: new WeakMap() };
-	const inputSchema = normalizeAnthropicToolSchemaObject(root, state, true);
-	if (state.invalidProperty !== undefined) {
-		onOmitted(tool.name, state.invalidProperty);
-		return undefined;
+	if (isRecord(root.properties)) {
+		for (const name in root.properties) {
+			if (!Object.hasOwn(root.properties, name) || ANTHROPIC_TOP_LEVEL_PROPERTY_NAME.test(name)) continue;
+			onOmitted(tool.name, name);
+			return undefined;
+		}
 	}
+	const inputSchema = normalizeAnthropicToolSchemaNode(root, new WeakMap(), true) as Record<string, unknown>;
 	return { tool, wireSchema, inputSchema, deferLoading: tool.deferLoading };
 }
 
