@@ -130,7 +130,7 @@ import {
 	readReactTree,
 } from "./react/tree";
 import { collectVitals, installVitalsObservers, type VitalsOptions, type VitalsResult } from "./react/vitals";
-import { parseRoleSelector, registerSemanticQueryHandlers } from "./query-handlers";
+import { INTERACTIVE_ROLE_TABLE, parseRoleSelector, registerSemanticQueryHandlers } from "./query-handlers";
 import {
 	type ElementQueryHelpers,
 	enrichElementQueries,
@@ -366,26 +366,6 @@ declare global {
 		createDocumentFragment(): { querySelector(selectors: string): Element | null };
 	};
 }
-
-const INTERACTIVE_AX_ROLES = new Set([
-	"button",
-	"link",
-	"textbox",
-	"combobox",
-	"listbox",
-	"option",
-	"checkbox",
-	"radio",
-	"switch",
-	"tab",
-	"menuitem",
-	"menuitemcheckbox",
-	"menuitemradio",
-	"slider",
-	"spinbutton",
-	"searchbox",
-	"treeitem",
-]);
 
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
 
@@ -635,7 +615,7 @@ export function normalizeSelector(selector: string): string {
 }
 
 function isInteractiveNode(node: SerializedAXNode): boolean {
-	if (INTERACTIVE_AX_ROLES.has(node.role)) return true;
+	if (Object.hasOwn(INTERACTIVE_ROLE_TABLE, node.role)) return true;
 	return (
 		node.checked !== undefined ||
 		node.pressed !== undefined ||
