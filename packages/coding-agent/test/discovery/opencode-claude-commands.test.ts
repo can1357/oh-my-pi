@@ -65,20 +65,11 @@ describe("OpenCode and Claude slash-command frontmatter", () => {
 		const commands = await loadSlashCommands({ cwd: dirs.project });
 		const sitrep = commands.find(command => command.name === "sitrep");
 		expect(sitrep?.side).toBe(true);
+		expect(sitrep?.description).toBe("Situation report");
 		expect(sitrep?.content.trim()).toBe("Report status");
 		const quoted = commands.find(command => command.name === "quoted");
 		if (!quoted) throw new Error("quoted command missing");
 		expect(quoted.side).toBeUndefined();
-	});
-
-	test("OpenCode command description reaches loaded slash commands", async () => {
-		writeFile(
-			path.join(dirs.project, ".opencode", "commands", "sitrep.md"),
-			"---\ndescription: Situation report\n---\nReport status\n",
-		);
-
-		const commands = await loadSlashCommands({ cwd: dirs.project });
-		expect(commands.find(command => command.name === "sitrep")?.description).toBe("Situation report");
 	});
 
 	test("frontmatter-only command preview keeps an empty body", () => {
