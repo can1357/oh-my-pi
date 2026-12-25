@@ -196,6 +196,8 @@ describe("command reports in Tern", () => {
 	it("lists the interactive console's Force kill key in the terminal's /hotkeys only, since Tern ignores it", async () => {
 		const row = "| `F12` | Force kill the interactive console's program";
 		expect(buildHotkeysMarkdown(KeybindingsManager.inMemory())).toContain(row);
+		// F12 still asks when the action is unbound, so the list must not call it disabled.
+		expect(buildHotkeysMarkdown(KeybindingsManager.inMemory({ "app.console.kill": [] }))).toContain(row);
 
 		await using app = await tern();
 		app.controller().handleHotkeysCommand();

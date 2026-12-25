@@ -6,6 +6,7 @@
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
+import { appConsoleKillKeys } from "../../config/keybindings/matchers";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatKeyHint, formatKeyHints } from "./hints";
@@ -55,7 +56,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 		? []
 		: [
 				{
-					keys: [act("app.console.kill")],
+					keys: [{ keys: appConsoleKillKeys(keybindings) }],
 					action: "Force kill the interactive console's program (asks first)",
 				},
 			];
