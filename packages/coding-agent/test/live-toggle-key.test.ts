@@ -1,39 +1,50 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
-import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { LiveTransport } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { buildHotkeysMarkdown } from "@oh-my-pi/pi-coding-agent/ui/keys/hotkeys";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { PowerAssertion } from "@oh-my-pi/pi-natives";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("live voice key", () => {
+	const extensionShortcut = vi.fn();
+	const runtime = new ExtensionRuntime();
+	let extension: Extension;
 	const h = useModeHarness({
 		terminal: { columns: 80, rows: 24 },
 		settingsOverrides: { "git.enabled": false },
-		session: () => ({ settings: Settings.isolated({ "live.endpoint": "http://127.0.0.1:9/v1" }) }),
+		setup: async ({ dir }) => {
+			extension = await loadExtensionFromFactory(
+				pi => pi.registerShortcut("ctrl+l", { handler: extensionShortcut }),
+				dir,
+				new EventBus(),
+				runtime,
+				"ctrl-l-extension",
+			);
+		},
+		session: ({ dir, sessionManager, modelRegistry }) => ({
+			settings: Settings.isolated({ "live.endpoint": "http://127.0.0.1:9/v1" }),
+			extensionRunner: new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
+		}),
 	});
-	/** Host audio of every call placed: an entry is an opened microphone. */
-	let microphones: LiveTransportOptions["hostAudio"][];
 
-	beforeEach(async () => {
-		microphones = [];
+	beforeEach(() => {
+		extensionShortcut.mockClear();
 		vi.spyOn(PowerAssertion, "start").mockImplementation(() => {
 			throw new Error("no power assertion in tests");
 		});
-		// bun types a class export's spy implementation as `never`; a constructible stand-in suffices.
-		const transport = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
-			mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
-		};
-		transport.mockImplementation(function (options: LiveTransportOptions) {
-			microphones.push(options.hostAudio);
-			return {
-				connect: async () => {},
-				setMuted: async () => {},
-				send: async () => {},
-				close: async () => {},
-			};
-		});
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	/** Start the mode with `bindings` as the user keymap; returns the spy counting the calls placed. */
+	async function start(bindings: KeybindingsConfig = {}) {
+		vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory(bindings));
+		const connect = vi.spyOn(LiveTransport.prototype, "connect").mockResolvedValue(undefined);
 		// init() defers startup work that ends with the model-connection prewarm: let it land first.
 		const startupRan = Promise.withResolvers<void>();
 		vi.spyOn(h.session, "prewarmModelConnection").mockImplementation(() => startupRan.resolve());
@@ -41,8 +52,8 @@ describe("live voice key", () => {
 		void h.mode.getUserInput();
 		await startupRan.promise;
 		await h.term.settle();
-	});
-	afterEach(() => vi.restoreAllMocks());
+		return connect;
+	}
 
 	const inCall = () => h.term.screen().some(row => row.includes("⎋ end"));
 
@@ -51,37 +62,46 @@ describe("live voice key", () => {
 		await h.term.settle();
 		h.term.press("enter");
 		await h.term.waitFor(inCall);
-		await h.term.waitFor(() => microphones.length > 0);
 	}
 
-	it("opens no microphone on Ctrl+L by default, while /live starts a call", async () => {
+	it("places no call on Ctrl+L by default, while /live places one", async () => {
+		const connect = await start();
 		h.term.press("ctrl+l");
 		await h.term.settle();
 		expect(inCall()).toBe(false);
 		expect(h.mode.composer.text()).toBe("");
-		expect(microphones).toEqual([]);
+		expect(connect).not.toHaveBeenCalled();
+		expect(extensionShortcut).not.toHaveBeenCalled();
 
 		await runLiveCommand();
-		expect(microphones).toHaveLength(1);
-		expect(microphones[0]).toBeDefined();
+		await h.term.waitFor(() => connect.mock.calls.length === 1);
 		h.term.press("escape");
 		await h.term.waitFor(() => !inCall());
 	});
 
-	it("starts and stops a call on Ctrl+L once assigned, and /live still starts one", async () => {
-		h.mode.keybindings.setUserBindings({ "app.live.toggle": "ctrl+l" });
+	it("starts and stops a call on Ctrl+L once assigned, ahead of an extension shortcut", async () => {
+		const connect = await start({ "app.live.toggle": "ctrl+l" });
 		h.term.press("ctrl+l");
 		await h.term.waitFor(inCall);
-		await h.term.waitFor(() => microphones.length > 0);
-		expect(microphones[0]).toBeDefined();
+		await h.term.waitFor(() => connect.mock.calls.length === 1);
 		h.term.press("ctrl+l");
 		await h.term.waitFor(() => !inCall());
 		await h.term.settle();
 
 		await runLiveCommand();
-		expect(microphones).toHaveLength(2);
+		await h.term.waitFor(() => connect.mock.calls.length === 2);
 		h.term.press("escape");
 		await h.term.waitFor(() => !inCall());
+		expect(extensionShortcut).not.toHaveBeenCalled();
+	});
+
+	it("keeps an action remapped to Ctrl+L ahead of an extension shortcut", async () => {
+		await start({ "app.history.search": "ctrl+l" });
+		const search = vi.spyOn(h.mode, "showHistorySearch").mockImplementation(() => {});
+		h.term.press("ctrl+l");
+		await h.term.settle();
+		expect(search).toHaveBeenCalledTimes(1);
+		expect(extensionShortcut).not.toHaveBeenCalled();
 	});
 });
 

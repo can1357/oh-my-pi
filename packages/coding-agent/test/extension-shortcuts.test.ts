@@ -122,18 +122,6 @@ describe("extension shortcuts", () => {
 		expect(headless.getShortcutConflict("alt+u")).toBeUndefined();
 	});
 
-	it("leaves Ctrl+L to extensions until the user binds it", async () => {
-		const { runner, apis } = await loadRunner(KeybindingsManager.inMemory(), keys("ctrl+l"));
-		expect(apis[0]!.getShortcutConflict("ctrl+l")).toBeUndefined();
-		expect([...runner.getShortcuts().keys()]).toEqual(["ctrl+l"]);
-
-		const bound = await loadRunner(KeybindingsManager.inMemory({ "app.live.toggle": "ctrl+l" }), keys("ctrl+l"));
-		expect(bound.apis[0]!.getShortcutConflict("ctrl+l")).toEqual({
-			kind: "keybinding",
-			keybindings: ["app.live.toggle"],
-		});
-	});
-
 	it("drops a fallback chord from its default action once a remap claims it", async () => {
 		// `shift+up` is app.message.dequeue's macOS fallback; the editor stops binding it to dequeue after this remap.
 		const api = (await loadRunner(KeybindingsManager.inMemory({ "app.ask.hide": "shift+up" }), noop)).apis[0]!;

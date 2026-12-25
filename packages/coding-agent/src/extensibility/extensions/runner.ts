@@ -1602,6 +1602,7 @@ export class ExtensionRunner {
 			"ctrl+z",
 			"ctrl+k",
 			"ctrl+p",
+			"ctrl+l",
 			"ctrl+o",
 			"ctrl+t",
 			"ctrl+g",
