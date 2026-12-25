@@ -735,6 +735,15 @@ describe("github tool", () => {
 		expect(() => parseSearchDateBound(" ")).toThrow(/must not be empty/);
 	});
 
+	it("parseSearchDateBound: preserves calendar dates and rejects impossible days", () => {
+		expect(parseSearchDateBound(" 2024-02-29 ")).toBe("2024-02-29");
+		expect(parseSearchDateBound("0099-12-31")).toBe("0099-12-31");
+		expect(parseSearchDateBound("2026-05-01T01:30:00.250+02:00")).toBe("2026-04-30T23:30:00Z");
+		for (const input of ["2026-02-30", "2026-02-29", "2026-00-01", "2026-01-00", "2026-13-01"]) {
+			expect(() => parseSearchDateBound(input)).toThrow(ToolError);
+		}
+	});
+
 	it("buildSearchDateQualifier: emits >=, <=, or range depending on which bounds are set", () => {
 		const now = new Date("2026-05-12T00:00:00Z");
 		expect(buildSearchDateQualifier("created", "3d", undefined, now)).toBe("created:>=2026-05-09");
