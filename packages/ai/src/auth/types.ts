@@ -992,6 +992,12 @@ export interface CredentialsApi {
 	 * Check if OAuth credentials are configured for a provider.
 	 */
 	hasOAuth(provider: string): boolean;
+	/**
+	 * Whether the provider has a stored login this process cannot decrypt (its
+	 * master key is locked away or another one). Such logins are missing from
+	 * every other read.
+	 */
+	isSealed(provider: string): boolean;
 	/** Check whether stored credentials use a subscription (OAuth or an opted-in login API key). */
 	hasSubscription(provider: string): boolean;
 	/**
@@ -1077,9 +1083,9 @@ export interface KeysApi {
 	 * 6. Stored API key (e.g. a broker-migrated copy) — last resort, so an explicit env var wins
 	 *
 	 * Resolves `undefined` when no permitted credential can serve, including when
-	 * OAuth refresh failed transiently (network, timeout, 5xx), so availability
-	 * probes move on to their next candidate. Request paths use
-	 * {@link KeysApi.getWithCredential}, which surfaces that failure.
+	 * OAuth refresh failed transiently (network, timeout, 5xx) or the stored login
+	 * cannot be decrypted, so availability probes move on to their next candidate.
+	 * Request paths use {@link KeysApi.getWithCredential}, which surfaces that failure.
 	 */
 	get(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined>;
 	/**
@@ -1093,7 +1099,8 @@ export interface KeysApi {
 	 * Same precedence as {@link KeysApi.get}, but rejects with
 	 * `OAuthRefreshUnavailableError` (transient, retryable) when OAuth refresh failed
 	 * with a retryable error and no other permitted source could serve the request;
-	 * the stored credential is kept.
+	 * the stored credential is kept. Rejects with `SealedCredentialError` when the
+	 * only login is one this process cannot decrypt.
 	 */
 	getWithCredential(
 		provider: string,
