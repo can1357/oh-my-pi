@@ -74,6 +74,7 @@ import type {
 	WorkingSpec,
 } from "../ui/dock";
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
 	BlockOptions,
@@ -695,7 +696,8 @@ export interface InteractiveModeContext {
 	 * thinking content.
 	 */
 	readonly effectiveHideThinkingBlock: boolean;
-	readonly assistantImagesVisible: boolean;
+	/** The view's settings for figures in answers. */
+	readonly figureDisplay: FigureDisplay;
 	/** Whether the viewed session's tables get charts: the main session's do, a focused subagent's do not. */
 	readonly tableChartsVisible: boolean;
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
