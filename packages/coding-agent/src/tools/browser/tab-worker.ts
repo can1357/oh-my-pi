@@ -609,6 +609,33 @@ interface TabApi {
 	allowedDomains(): Promise<string[]>;
 }
 
+type SelectorMatches = readonly Pick<ElementHandle, "dispose">[];
+
+function countAndDispose(matches: SelectorMatches): number {
+	for (const handle of matches) void handle.dispose().catch(() => undefined);
+	return matches.length;
+}
+
+/** Best-effort diagnostic for a timed-out selector op. ARIA refs aren't page queries. */
+export async function selectorMatchCount(
+	selector: string,
+	query: (resolved: string) => Promise<SelectorMatches>,
+): Promise<{ count: number } | { failure: string } | undefined> {
+	if (parseAriaRefSelector(selector) !== null) return undefined;
+	try {
+		// The query owns cleanup even if the diagnostic stops waiting first.
+		const count = await withTimeout(
+			query(normalizeSelector(selector)).then(countAndDispose),
+			MATCH_COUNT_PROBE_TIMEOUT_MS,
+			`no answer within ${MATCH_COUNT_PROBE_TIMEOUT_MS}ms`,
+		);
+		return { count };
+	} catch (err) {
+		const message = (err instanceof Error ? err.message : String(err)).split("\n", 1)[0];
+		return { failure: message || (err instanceof Error ? err.name : "unknown error") };
+	}
+}
+
 export function normalizeSelector(selector: string): string {
 	assertSupportedSelector(selector);
 	if (!selector) return selector;
@@ -3108,7 +3135,10 @@ export class WorkerCore {
 				const refusal = err instanceof ClickRefusedError ? err.refusal : undefined;
 				// Typing that had started proves the element was actionable; the match count would only mislead.
 				const interrupted = err instanceof TypingInterruptedError ? err : undefined;
-				const probe = selector && !interrupted ? await this.#selectorMatchCount(selector) : undefined;
+				const probe =
+					selector && !interrupted
+						? await selectorMatchCount(selector, resolved => this.#requirePage().$$(resolved))
+						: undefined;
 				const countNote =
 					probe === undefined
 						? undefined
@@ -3161,9 +3191,7 @@ export class WorkerCore {
 						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
 					break;
 				}
-				const handles = await page.$$(resolved);
-				count = handles.length;
-				for (const handle of handles) void handle.dispose().catch(() => undefined);
+				count = countAndDispose(await page.$$(resolved));
 			} catch (error) {
 				// A selector the page cannot parse never matches: say so now, not at the action deadline.
 				const message = INVALID_SELECTOR_RE.exec(error instanceof Error ? error.message : String(error))?.[0];
@@ -3186,27 +3214,6 @@ export class WorkerCore {
 			}
 		}
 		return await new Promise<never>(() => {});
-	}
-
-	/**
-	 * Best-effort match count for a timed-out selector op. Never throws: a probe
-	 * that fails or stalls reports why, since that same probe failing is what keeps
-	 * the zero-match watchdog from failing fast. Undefined for an aria-ref.
-	 */
-	async #selectorMatchCount(selector: string): Promise<{ count: number } | { failure: string } | undefined> {
-		if (parseAriaRefSelector(selector) !== null) return undefined;
-		try {
-			const handles = await Promise.race([
-				this.#requirePage().$$(normalizeSelector(selector)),
-				Bun.sleep(MATCH_COUNT_PROBE_TIMEOUT_MS).then(() => null),
-			]);
-			if (!handles) return { failure: `no answer within ${MATCH_COUNT_PROBE_TIMEOUT_MS}ms` };
-			for (const handle of handles) void handle.dispose().catch(() => undefined);
-			return { count: handles.length };
-		} catch (err) {
-			const message = (err instanceof Error ? err.message : String(err)).split("\n", 1)[0];
-			return { failure: message || (err instanceof Error ? err.name : "unknown error") };
-		}
 	}
 
 	/**
