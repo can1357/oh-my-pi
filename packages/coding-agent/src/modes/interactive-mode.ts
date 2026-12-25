@@ -7486,8 +7486,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage();
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		this.#uiHelpers.showError(message);
 	}
 

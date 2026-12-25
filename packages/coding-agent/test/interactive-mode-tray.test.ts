@@ -618,6 +618,75 @@ describe("InteractiveMode tray", () => {
 		await turns[0];
 	});
 
+	it.each([
+		["an error", (mode: InteractiveMode) => mode.showError("main failed")],
+		[
+			"a prompt of the main session dropped with a reason",
+			(mode: InteractiveMode) => mode.restoreDroppedPrompt({ text: "main work", reason: "cost cap reached" }),
+		],
+	] as const)("keeps a running subagent's Stop through %s", async (_name, fail) => {
+		const mode = await open();
+		const agent = childSession(new ModelRegistry(authStorage));
+		Object.defineProperty(agent, "isStreaming", { configurable: true, get: () => true });
+		sub("TrayNext", { session: agent, status: "running" });
+		await mode.focusAgentSession("TrayNext");
+
+		fail(mode);
+		expect(dockNode("omp.working.stop")).toBeDefined();
+		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
+	});
+
+	it("takes main's row down on an error in main's own view", async () => {
+		const mode = await open();
+		mode.startPendingSubmission({ text: "main work" });
+		expect(dockNode("omp.working.stop")).toBeDefined();
+
+		mode.showError("main failed");
+		expect(dockNode("omp.working")).toBeUndefined();
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+	});
+
+	it("takes a viewed subagent's row and Stop down when its own turn fails", async () => {
+		const mode = await open();
+		const requested = Promise.withResolvers<void>();
+		const failing = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async (): Promise<MockResponse> => {
+					requested.resolve();
+					await failing.promise;
+					return { throw: "invalid request" };
+				},
+			],
+		});
+		await authStorage.credentials.set(mock.model.provider, { type: "api_key", key: "test-key" });
+		const agent = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock.model, systemPrompt: [], tools: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+		});
+		sessions.push(agent);
+		const turn = agent.prompt("agent work");
+		await requested.promise;
+		sub("TrayNext", { session: agent, status: "running" });
+		await mode.focusAgentSession("TrayNext");
+		expect(dockNode("omp.working.stop")).toBeDefined();
+
+		failing.resolve();
+		await turn;
+		await agent.waitForIdle();
+		// The view handles the end behind the events before it.
+		await mode.eventController.runSerialized(async () => {});
+		expect(mode.focusedAgentId).toBe("TrayNext");
+		expect(dockNode("omp.working")).toBeUndefined();
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+	});
+
 	it("offers no Stop on a maintenance row that names no key: nothing would stop it", async () => {
 		const mode = await open();
 		mode.showWorking("maintenance", { label: "Creating worktree…", startedAt: Date.now() });
