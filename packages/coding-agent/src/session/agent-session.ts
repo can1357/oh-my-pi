@@ -1979,6 +1979,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
+	/**
+	 * Hash of the prefix each side reply's thinking was signed after, keyed by the returned message a follow-up replays.
+	 * `undefined` for a turn without a `conversationKey`: not hashed, so a replay of it counts as stale.
+	 */
+	readonly #sideReplyPrefixes = new WeakMap<Message, number | bigint | undefined>();
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
@@ -17706,6 +17711,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
+		// Side history follows main's current messages, so once those move, an earlier reply's signed
+		// thinking no longer matches its prefix (a 400). Mark it for transform-messages to drop, and
+		// only then: an unmarked request keeps the prompt cache warm.
+		const boundary = llmMessages.findIndex(isSideRequestStart);
+		// Hashing the whole transcript is only worth it for a keyed series; one-shot turns skip it.
+		const prefix = args.conversationKey
+			? Bun.hash(JSON.stringify(llmMessages.slice(0, boundary + 1).map(message => [message.role, message.content])))
+			: undefined;
+		let staleAt: number | undefined;
+		for (const message of args.history ?? []) {
+			if (message.role !== "assistant" || !this.#sideReplyPrefixes.has(message)) continue;
+			if (prefix === undefined || this.#sideReplyPrefixes.get(message) !== prefix) {
+				staleAt = Math.max(staleAt ?? message.timestamp, message.timestamp);
+			}
+		}
+		if (staleAt !== undefined) llmMessages[boundary] = { ...llmMessages[boundary]!, shakeRewriteAt: staleAt };
 		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
 		const builtContext = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
 		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
@@ -17863,11 +17884,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...assistantMessage,
 			content: assistantMessage.content.filter(block => block.type !== "toolCall"),
 		};
+		const messages = [...roundMessages, sanitizedMessage];
+		for (const message of messages) {
+			if (message.role === "assistant") this.#sideReplyPrefixes.set(message, prefix);
+		}
 		return {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
-			messages: [...roundMessages, sanitizedMessage],
+			messages,
 		};
 	}
 

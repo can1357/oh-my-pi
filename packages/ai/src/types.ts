@@ -2075,7 +2075,11 @@ export interface ToolResultMessage<TDetails = unknown> {
 }
 
 export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
-	/** When shake rewrote this part of the prefix for subsequent turns. */
+	/**
+	 * When this part of the prefix stopped matching what later replies were signed after, so their thinking
+	 * signatures must not be replayed: shake rewrote it for subsequent turns, or a side request's prefix changed
+	 * since an earlier side reply in its history was signed.
+	 */
 	shakeRewriteAt?: number;
 };
 
