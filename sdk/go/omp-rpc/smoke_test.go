@@ -325,7 +325,7 @@ func TestSmokeModel(t *testing.T) {
 	uriMu.Lock()
 	reads := slices.Clone(uriReads)
 	uriMu.Unlock()
-	if deref(turn.AssistantText) != "tool said: 1:note body" || !slices.Contains(reads, "notes://today") {
+	if deref(turn.AssistantText) != "tool said: note body" || !slices.Contains(reads, "notes://today") {
 		t.Fatalf("read_uri: text=%q reads=%v", deref(turn.AssistantText), reads)
 	}
 	t.Logf("read_uri: assistant=%q reads=%v", *turn.AssistantText, reads)
