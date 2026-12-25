@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the trace view so it no longer keeps missing a line that was still being written when it was first read.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

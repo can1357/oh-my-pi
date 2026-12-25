@@ -653,7 +653,7 @@ Algorithm:
 
 ### Write pipeline
 
-Ordinary completed appends update memory and local file storage synchronously once the lazy file-creation gate has been crossed. There is no `fsync`, so successful local writes protect against software crashes, not power loss. Indexed Redis/SQL backends update their local view immediately but publish remotely in an ordered async queue; `flush()`/backend drain is required to confirm those writes. Title changes and atomic batches have their own awaited persistence paths. Streaming partial text is not persisted until the completed message is appended.
+Ordinary completed appends update memory and, outside the terminal UI (see [Background appends](#background-appends-in-the-terminal-ui)), local file storage synchronously once the lazy file-creation gate has been crossed. There is no `fsync`, so successful local writes protect against software crashes, not power loss. Indexed Redis/SQL backends update their local view immediately but publish remotely in an ordered async queue; `flush()`/backend drain is required to confirm those writes. Title changes and atomic batches have their own awaited persistence paths. Streaming partial text is not persisted until the completed message is appended.
 
 - A new ordinary session remains memory-only until its first model request, which calls `ensureOnDisk()` before it is sent, or until it contains an assistant message or another caller invokes `ensureOnDisk()`.
 - Before that gate, entries remain in memory; crossing it writes the full title slot, header, and accumulated entries.
@@ -663,9 +663,25 @@ Ordinary completed appends update memory and local file storage synchronously on
 - Concurrent completed appends supersede an in-flight atomic rewrite with an authoritative full-body rewrite so stale publication cannot clobber them.
 - A queued indexed full rewrite stays non-current until confirmation. When a fenced rewrite lands after a successor supersedes it, the manager validates that durable body and records its byte size before retrying the newer transcript.
 
+### Background appends in the terminal UI
+
+The terminal UI hands appends to local session files to a worker thread, so a slow disk does not stop it from reading keys. The append returns before the line is on disk; the worker writes the lines one at a time, in the order they were recorded.
+
+- Work listed under [Work that waits for a save](#work-that-waits-for-a-save) still waits until the lines before it are written.
+- Everything else in omp that reads, rewrites, moves, deletes or leaves the session file first finishes the queued lines, blocking, as the appends themselves did before: a flush, a rename, a full rewrite, a fork, `/new`, a resume, a session listing or family tree, a move, a delete, a close, a collab guest's resync, and Ctrl+C. Copying, moving or deleting a session's artifacts directory does the same for the subagent and advisor transcripts in it. On a slow disk these can still pause typing. So can creating the file of a new session, and an image in an entry, whose blob file is written before the entry is queued.
+- The activity list in the Agent Hub waits for the queued lines of an agent without blocking.
+- Views that keep reading a transcript while it grows (an agent's transcript in the Agent Hub, a collab guest's, the stats dashboard) and the transcript search index do not finish the queued lines: they can show a line later, once it is written. A read can end inside a line, or inside a character; the line is shown once the rest of it is there.
+- A subagent that runs on its own thread first waits for the lines the main thread has queued when it loads a session file, for example through `session://`. Other reads on such a thread, such as a list of sessions, do not wait and can be a moment behind.
+- A normal exit, a hard exit, an uncaught error, SIGINT, SIGTERM and SIGHUP write all queued lines, without a time limit.
+- Every other end of omp loses the line being written and the ones queued behind it: SIGKILL, SIGQUIT and the other signals omp does not handle, a native crash and a power loss. omp leaves SIGQUIT to the system on purpose, so that it still ends an omp that hangs.
+- An extension can go on before the entry it added is on disk, and other programs reading the file can see new lines later.
+- When the OS refuses the thread, or the worker ends without completing a line, the main thread writes the line.
+
 ### Work that waits for a save
 
 The agent loop sends a model request, starts a tool, reports the end of a run and hands a subagent's result to its parent only after everything recorded so far is saved; on an indexed backend that means confirmed remotely. The entry describing the system prompt and tools a request sends is saved before that request too. A tool that Cursor runs during its reply waits for its start marker the same way. A subagent's own run ends without waiting; its result and its step reports wait instead, and a `task.maxRuntimeMs` limit that passes while a finished result waits does not discard it. An abort ends the wait, and the request or tool that was waiting does not run. A save that fails is reported as below and does not block the work.
+
+An approval prompt opens after the record of its request is saved, and the approved tool runs after the record of the answer is. The `context_notes` and vibe tools wait for the entries they add. An abort does not end these waits.
 
 Not covered:
 
@@ -717,7 +733,7 @@ Implementations and adapters:
 - `MemorySessionStorage`: map/chunk-backed in-memory storage for non-persistent sessions and tests
 - `IndexedSessionStorage`: shared local index plus ordered remote publication used by Redis/SQL-backed storage
 
-`SessionStorageWriter` exposes `append`, optional `appendSync`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`.
+`SessionStorageWriter` exposes `append`, optional `appendSync`, optional `appendQueued`, `dropQueued` and `pending`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`. While the terminal UI runs, file storage queues appends (`appendQueued`; see [Background appends](#background-appends-in-the-terminal-ui)). The writer's `pending()` or `flush()` awaits them; the storage's `drain()` does not.
 
 ### Manual storage maintenance
 

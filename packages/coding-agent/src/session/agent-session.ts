@@ -3027,7 +3027,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
 				// A fresh session is written lazily at its first request: a prompt scheduled before one must survive a quit.
-				if (data.prompts.length > 0) {
+				// Only for a missing file: with one, it would finish the queued line on the thread that reads keys.
+				if (data.prompts.length > 0 && !this.sessionManager.isSessionOnDisk()) {
 					this.sessionManager.ensureOnDisk().catch((error: unknown) => {
 						logger.warn("Failed to write the session for a scheduled prompt", { error: String(error) });
 					});

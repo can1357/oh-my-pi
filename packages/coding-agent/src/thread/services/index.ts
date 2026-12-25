@@ -15,6 +15,7 @@ import { lspThreadService } from "./lsp";
 import { memoryThreadService } from "./memory";
 import { runtimeThreadService } from "./runtime";
 import { runtimeIdentityThreadService } from "./runtime-identity";
+import { sessionWritesThreadService } from "./session-writes";
 import { settingsThreadService } from "./settings";
 import { telemetryThreadService } from "./telemetry";
 
@@ -23,6 +24,7 @@ export const THREAD_SERVICES: readonly ThreadService[] = [
 	// Early, so a worker's `logger.flush()` waits for main from the first service boot on.
 	loggerThreadService,
 	runtimeIdentityThreadService,
+	sessionWritesThreadService,
 	settingsThreadService,
 	authService,
 	agentsThreadService,

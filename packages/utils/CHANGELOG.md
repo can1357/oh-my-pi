@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `postmortem.registerExitWriter()` registers a synchronous writer that runs last on every exit JavaScript sees, hard exits included.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

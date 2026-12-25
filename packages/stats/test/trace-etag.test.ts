@@ -63,4 +63,25 @@ describe("trace ETag", () => {
 		const revalidated = await handleApi(new Request(url, { headers: { "If-None-Match": responseEtag! } }));
 		expect(revalidated.status).toBe(304);
 	});
+
+	it("reads a line again that was half written, though the write set the mtime only once", async () => {
+		const rootFile = path.join(getSessionsDir(), PROJECT, "1700000000000_partial.jsonl");
+		const mtime = new Date(T);
+		const header = `${JSON.stringify({ type: "session", version: 3, id: "root", timestamp: mtime.toISOString() })}\n`;
+		const timestamp = new Date(T + 1000).toISOString();
+		const message = { role: "user", content: "question", timestamp: T + 1000 };
+		const line = `${JSON.stringify({ type: "message", id: "a", parentId: null, timestamp, message })}\n`;
+		const write = async (content: string) => {
+			await Bun.write(rootFile, content);
+			await fs.utimes(rootFile, mtime, mtime);
+		};
+		await write(header + line);
+		const whole = await buildSessionTrace(rootFile);
+		await write(header + line.slice(0, 40));
+		const partial = await buildSessionTrace(rootFile);
+		await write(header + line);
+		const finished = await buildSessionTrace(rootFile);
+		expect(partial).not.toEqual(whole);
+		expect(finished).toEqual(whole);
+	});
 });

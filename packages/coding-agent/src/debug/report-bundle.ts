@@ -22,6 +22,7 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
+import { FileSessionStorage } from "../session/session-storage";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -142,7 +143,7 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	// Session file
 	if (options.sessionFile) {
 		try {
-			const sessionContent = await Bun.file(options.sessionFile).text();
+			const sessionContent = await new FileSessionStorage().readText(options.sessionFile);
 			data["session.jsonl"] = sessionContent;
 			files.push("session.jsonl");
 		} catch {
@@ -227,7 +228,7 @@ async function addDirectoryToArchive(
 		}
 		if (!entry.isFile()) continue;
 		try {
-			data[archivePath] = await Bun.file(entryPath).text();
+			data[archivePath] = await new FileSessionStorage().readText(entryPath);
 			files.push(archivePath);
 		} catch {
 			// Skip files we can't read

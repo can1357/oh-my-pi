@@ -4473,8 +4473,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (!isCurrent()) return;
 			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "dismissed");
 			if (!data) return;
-			owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
-			await owner.sessionManager.flush();
+			const manager = owner.sessionManager;
+			manager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
+			// Without blocking the thread that reads keys, as `flush` does for queued lines.
+			const saves = manager.pendingSaves?.();
+			if (saves) await saves;
+			await manager.flush();
 			if (!isCurrent()) return;
 			this.#todoHudHidden = true;
 			this.#renderTodoList();

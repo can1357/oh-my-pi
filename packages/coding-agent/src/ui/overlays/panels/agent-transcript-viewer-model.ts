@@ -181,8 +181,10 @@ interface LocalState {
 	readonly ino: number;
 	readonly size: number;
 	readonly mtimeMs: number;
-	/** Bytes after the last complete line. */
+	/** Text after the last complete line; a poll can find a line half written. */
 	readonly pending: string;
+	/** Holds back the bytes of a character cut at `size` until the next read brings the rest. */
+	readonly decoder: TextDecoder;
 	readonly sentinels: readonly Sentinel[];
 }
 
@@ -431,7 +433,8 @@ export class AgentTranscriptViewerModel {
 		try {
 			after = this.deps.transcript.fs.statSync(file);
 		} catch {}
-		const { complete, pending } = splitComplete(data.toString("utf-8"));
+		const decoder = new TextDecoder();
+		const { complete, pending } = splitComplete(decoder.decode(data, { stream: true }));
 		this.#localUnavailable = "";
 		this.#local = {
 			path: file,
@@ -440,6 +443,7 @@ export class AgentTranscriptViewerModel {
 			size: data.byteLength,
 			mtimeMs: after.mtimeMs,
 			pending,
+			decoder,
 			sentinels: sentinelsOf(data),
 		};
 		this.model = undefined;
@@ -447,21 +451,27 @@ export class AgentTranscriptViewerModel {
 	}
 
 	#appendLocal(file: string, stat: fs.Stats, state: LocalState, allowAsync: boolean): void {
-		let chunk: string;
+		let chunk: Buffer;
+		let size: number;
 		let sentinels: Sentinel[];
 		try {
-			chunk = readRange(this.deps.transcript.fs, file, state.size, stat.size - state.size).toString("utf-8");
-			sentinels = sentinelWindows(stat.size).map(offset => ({
+			chunk = readRange(this.deps.transcript.fs, file, state.size, stat.size - state.size);
+			// Shorter than asked for when a failed write was rolled back since the stat.
+			size = state.size + chunk.byteLength;
+			sentinels = sentinelWindows(size).map(offset => ({
 				offset,
-				bytes: readRange(this.deps.transcript.fs, file, offset, Math.min(SENTINEL_BYTES, stat.size - offset)),
+				bytes: readRange(this.deps.transcript.fs, file, offset, Math.min(SENTINEL_BYTES, size - offset)),
 			}));
 		} catch (error) {
 			logger.debug("transcript viewer: tail read failed", { error: String(error) });
 			this.#loadFull(file, stat, allowAsync);
 			return;
 		}
-		const { complete, pending } = splitComplete(state.pending + chunk);
-		this.#local = { ...state, size: stat.size, mtimeMs: stat.mtimeMs, pending, sentinels };
+		// Looks for a line end in the new text only: a long line can arrive over many polls.
+		const added = splitComplete(state.decoder.decode(chunk, { stream: true }));
+		const complete = added.complete && state.pending + added.complete;
+		const pending = added.complete ? added.pending : state.pending + added.pending;
+		this.#local = { ...state, size, mtimeMs: stat.mtimeMs, pending, sentinels };
 		const previousModel = this.model;
 		const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
 		if (parsed.length > 0) this.#append(parsed);

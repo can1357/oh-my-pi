@@ -796,15 +796,17 @@ function linkChildTracks(scan: TrackScan, childrenById: ReadonlyMap<string, Trac
 // Public surface
 
 // Single-entry memo: the dashboard polls one open trace every 15s. Keyed on
-// the root file's mtime PLUS a fingerprint of the child-transcript SET under
-// the root's artifacts tree (one cheap readdir+stat walk, no parse). A
-// high-water mark alone is blind to deletions and to older-mtime
-// replacements, so the fingerprint encodes every child's (name, mtimeMs)
-// pair: any append, delete, rename, or content swap changes the key and the
-// memo misses. Membership diffs are bounded (depth + file count caps) so a
-// pathological artifacts tree cannot blow the key.
+// the root file's mtime and size PLUS a fingerprint of the child-transcript
+// SET under the root's artifacts tree (one cheap readdir+stat walk, no parse).
+// A high-water mark alone is blind to deletions and to older-mtime
+// replacements, so the fingerprint encodes every child's (name, mtimeMs, size)
+// triple: any append, delete, rename, or content swap changes the key and the
+// memo misses. The sizes tell a half-written line from the finished one: a
+// write sets the mtime once, when it starts. Membership diffs are bounded
+// (depth + file count caps) so a pathological artifacts tree cannot blow the key.
 interface TraceMemoEntry {
 	mtimeMs: number;
+	size: number;
 	childFingerprint: string;
 	trace: SessionTrace;
 }
@@ -813,7 +815,7 @@ let traceMemo: { file: string; entry: TraceMemoEntry } | undefined;
 
 /**
  * Fingerprint of the child-transcript set: per-directory file COUNT plus
- * sorted `name@mtimeMs` pairs, mirroring buildTrackTree's discovery (stats
+ * sorted `name@mtimeMs:size` entries, mirroring buildTrackTree's discovery (stats
  * only, no parse). The count makes an empty directory distinguishable from a
  * missing one and keeps renames visible. The walk is depth-capped; the raw
  * string still grows with child count, but the wire ETag hashes it, so a large
@@ -839,7 +841,8 @@ async function childTranscriptsFingerprint(rootFile: string, depth = 0): Promise
 				const stat = await fs.stat(childFile);
 				// Recurse like the builder (nested subagents), without parsing.
 				const nested = await childTranscriptsFingerprint(childFile, depth + 1);
-				return nested ? `${name}@${stat.mtimeMs},${name}/{${nested}}` : `${name}@${stat.mtimeMs}`;
+				const own = `${name}@${stat.mtimeMs}:${stat.size}`;
+				return nested ? `${own},${name}/{${nested}}` : own;
 			} catch {
 				return `${name}@gone`;
 			}
@@ -912,7 +915,7 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 		rootSize,
 		childFingerprint: preChildFingerprint,
 	} = fingerprint ?? (await readTraceFingerprint(resolved));
-	if (memo && memo.mtimeMs === rootMtimeMs) {
+	if (memo && memo.mtimeMs === rootMtimeMs && memo.size === rootSize) {
 		// Equality, not <=: a LOWER mark (delete/older-mtime replace) is
 		// also stale — only an identical child set may reuse the trace.
 		if (preChildFingerprint === memo.childFingerprint) return memo.trace;
@@ -928,8 +931,9 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 	// between the pre-build check and now would otherwise be baked into
 	// neither the trace nor the key.
 	const childFingerprint = await childTranscriptsFingerprint(resolved);
-	// Root rewritten mid-build: same no-cache rule as the child race below.
-	const rootChanged = (await fs.stat(resolved).catch(() => null))?.mtimeMs !== rootMtimeMs;
+	// Root rewritten or appended to mid-build: same no-cache rule as the child race below.
+	const rootAfter = await fs.stat(resolved).catch(() => null);
+	const rootChanged = rootAfter?.mtimeMs !== rootMtimeMs || rootAfter.size !== rootSize;
 	const raced = childFingerprint !== preChildFingerprint;
 	// Raced builds keep the PRE-build fingerprint as their ETag: the parsed
 	// bytes predate the racy write, so claiming the post-write state would
@@ -949,7 +953,7 @@ export async function buildSessionTrace(fileParam: string, fingerprint?: TraceFi
 	if (!raced && !rootChanged) {
 		traceMemo = {
 			file: resolved,
-			entry: { mtimeMs: rootMtimeMs, childFingerprint, trace },
+			entry: { mtimeMs: rootMtimeMs, size: rootSize, childFingerprint, trace },
 		};
 	}
 	return trace;

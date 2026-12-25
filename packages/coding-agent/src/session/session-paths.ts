@@ -17,7 +17,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
-import type { SessionStorage } from "./session-storage";
+import { type SessionStorage, settleBackgroundSessionWritesIn } from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
 const migratingSessionRoots = new Map<string, Promise<void>>();
@@ -73,6 +73,7 @@ function* migrateSessionDirPath(oldPath: string, newPath: string): DirectoryScan
 		}
 		// A synchronous caller may have completed this merge during the read.
 		if (!fs.existsSync(oldPath)) return;
+		settleBackgroundSessionWritesIn(oldPath);
 		for (const file of files) {
 			const src = path.join(oldPath, file);
 			const dst = path.join(newPath, file);
@@ -90,6 +91,7 @@ function* migrateSessionDirPath(oldPath: string, newPath: string): DirectoryScan
 	if (existing) {
 		fs.rmSync(newPath, { recursive: true, force: true });
 	}
+	settleBackgroundSessionWritesIn(oldPath);
 	fs.renameSync(oldPath, newPath);
 }
 
