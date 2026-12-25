@@ -40,14 +40,14 @@ import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, Sc
 
 type Scheme = "issue" | "pr";
 
-interface ParsedSingle {
+export interface ParsedSingle {
 	kind: "single";
 	repo?: string;
 	number: number;
 	comments: boolean;
 }
 
-interface ParsedPrDiff {
+export interface ParsedPrDiff {
 	kind: "pr-diff";
 	repo?: string;
 	number: number;
@@ -62,7 +62,7 @@ interface ParsedPrDiff {
 	fetchedAt?: number;
 }
 
-interface ParsedList {
+export interface ParsedList {
 	kind: "list";
 	repo?: string;
 	state: "open" | "closed" | "merged" | "all";
@@ -71,7 +71,8 @@ interface ParsedList {
 	label: string | undefined;
 }
 
-type Parsed = ParsedSingle | ParsedList | ParsedPrDiff;
+export type ParsedPrUrl = ParsedSingle | ParsedList | ParsedPrDiff;
+type Parsed = ParsedPrUrl;
 
 const LIST_LIMIT_DEFAULT = 30;
 const LIST_LIMIT_MAX = 100;
@@ -146,7 +147,9 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 	}
 	const hostPrefixed = dottedHost
 		? parts.length >= 2
-		: parts.length >= 3 && parsePositiveDecimalInt(parts[2]) !== undefined;
+		: parsePositiveDecimalInt(host) === undefined &&
+			parts.length >= 3 &&
+			parsePositiveDecimalInt(parts[2]) !== undefined;
 	if (hostPrefixed) {
 		repoHost = host;
 		host = parts[0] ?? "";
@@ -235,6 +238,10 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 		throw new Error(`Invalid pr:// diff sub-path '${sub}'. Use 'all' or a 1-indexed file number.`);
 	}
 	return { kind: "pr-diff", repo, number: num, mode: "slice", index: idx, fetchedAt };
+}
+
+export function parsePrUrl(url: InternalUrl): ParsedPrUrl {
+	return parseUrl(url, "pr");
 }
 
 function parsePinnedDiffGeneration(url: InternalUrl): number | undefined {

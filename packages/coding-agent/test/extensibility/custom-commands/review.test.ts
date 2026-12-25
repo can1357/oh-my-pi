@@ -233,13 +233,54 @@ describe("ReviewCommand", () => {
 		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
 	});
 
+	it.each([
+		"pr://123",
+		"pr://0123/diff/2",
+		"pr://123/diff",
+		"pr://123/diff/all",
+		"pr://123/diff/1",
+		"pr://123/diff/2?at=1710000000000",
+	])("resolves short PR URI %s against the checkout repository", async url => {
+		const ghRepoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
+		const diffSpy = mockPrDiff();
+		expect(await command(tmpDir).execute([url], HEADLESS)).toContain("PR owner/repo#123");
+		expect(ghRepoSpy).toHaveBeenCalledWith(tmpDir);
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
+	});
+
+	it("resolves short pr://N against a leading directory argument and preserves extra instructions", async () => {
+		const repoDir = path.join(tmpDir, "repo");
+		await fs.mkdir(repoDir, { recursive: true });
+		const ghRepoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
+		const diffSpy = mockPrDiff();
+		const result = await command(tmpDir).execute([repoDir, "focus", "pr://123", "auth"], HEADLESS);
+		expect(result).toContain("PR owner/repo#123");
+		expect(result).toContain("### Additional Instructions\n\nfocus auth");
+		expect(ghRepoSpy).toHaveBeenCalledWith(repoDir);
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: repoDir, repo: "owner/repo", number: 123 });
+	});
+
+	it("reports an error when short pr://N cannot resolve a default repository", async () => {
+		spyOn(gh, "resolveDefaultRepoMemoized").mockRejectedValue(new Error("no GitHub remote"));
+		const diffSpy = mockPrDiff();
+		const result = await command("/tmp").execute(["pr://123"], HEADLESS);
+		expect(result).toContain("Cannot resolve pr://123 in /tmp: no GitHub remote");
+		expect(diffSpy).not.toHaveBeenCalled();
+	});
+
 	it("rejects unsupported PR-like URL formats as normal instructions", async () => {
 		const diffSpy = mockPrDiff();
 		for (const url of [
 			"https://github.com/owner/repo/issues/123",
 			"https://github.com/owner/repo/commit/abc123",
 			"https://example.com/owner/repo/pull/123",
-			"pr://123",
+			"pr://0",
+			"pr://-1",
+			"pr://not-a-number",
+			"pr://<owner>/<repo>/123",
+			"pr://owner/repo%2Fsub/123",
+			"pr://ghe%2Fowner/repo/123",
+			"pr://123/diff/2/3",
 			"https://github.com/owner/repo/pull/0",
 			"https://github.com/owner/repo/pull/-1",
 			"https://github.com/owner/repo/pull/not-a-number",
