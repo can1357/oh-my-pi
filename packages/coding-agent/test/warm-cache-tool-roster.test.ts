@@ -774,6 +774,9 @@ describe("tool roster changes against a warm prompt cache", () => {
 			let harness = live;
 			if (resumes) {
 				harness = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: READ });
+				// Startup seeds the signature; MCP discovery then applies the same roster before the first prompt.
+				harness.session.seedHeadSignature();
+				await roster(harness, READ);
 			} else {
 				live.session.agent.setModel(SECOND_MODEL);
 				// Before the second model's first request, so its head folds without a notice.
@@ -788,6 +791,51 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 			expect(harness.wireTools.at(-1)).toEqual(BOTH);
 			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
+		});
+
+		it.each([
+			["added", BOTH, BOTH],
+			["swapped in", ["bash"], READ],
+		])("tells a model that cannot take a tool back about one %s and removed again", async (_label, interim, last) => {
+			const harness = await firstTurn({ model: CARRYING_MODEL });
+			await roster(harness, interim);
+			await harness.session.prompt("added");
+			// The roster the prompt was rendered for is back, but the model keeps the added declaration.
+			await roster(harness, READ);
+			await harness.session.prompt("removed");
+			await harness.session.prompt("still removed");
+
+			expect(harness.wireTools).toEqual([READ, interim, last, last]);
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
+		});
+
+		it("takes back a told removal when the tool returns to a model that cannot take a tool back", async () => {
+			const harness = await firstTurn({ model: CARRYING_MODEL });
+			await roster(harness);
+			await harness.session.prompt("added");
+			await roster(harness, READ);
+			await harness.session.prompt("removed");
+			await roster(harness);
+			await harness.session.prompt("returned");
+
+			expect(harness.wireTools.at(-1)).toEqual(BOTH);
+			expect(notices(harness)).toMatchObject([
+				{ details: { removed: ["bash"] } },
+				{ details: { added: [], removed: [], changed: [], restored: ["bash"] } },
+			]);
+		});
+
+		it("tells a removal once when the same roster is applied again after the notice", async () => {
+			const sessionManager = SessionManager.inMemory();
+			await firstTurn({ model: CARRYING_MODEL, sessionManager });
+			const resumed = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: ["bash"] });
+			resumed.session.seedHeadSignature();
+			await resumed.session.prompt("back");
+			await roster(resumed, ["bash"]);
+			await resumed.session.prompt("again");
+
+			expect(resumed.wireTools).toEqual([READ, ["bash"]]);
+			expect(notices(resumed)).toMatchObject([{ details: { added: ["bash"], removed: ["read"], changed: [] } }]);
 		});
 
 		it("tells changed parameters of two tools once while one of them is removed and returns", async () => {

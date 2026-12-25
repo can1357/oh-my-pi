@@ -2136,9 +2136,15 @@ export class SessionTools {
 	 *
 	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
 	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): declared tools keep
-	 * their pinned specs, and the prompt, the held drift and the fold sequence stay as they are.
+	 * their pinned specs, and the prompt, the held drift and the fold sequence stay as they are. The head keeps
+	 * naming the removed tools in `kept`, so the roster notice tells them.
 	 */
-	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false): void {
+	#commitHead(
+		rendered: RenderedHead | undefined,
+		cause: string,
+		toolsOnly = false,
+		kept: readonly string[] = [],
+	): void {
 		const model = this.#host.model();
 		const previous = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		if (toolsOnly) {
@@ -2148,13 +2154,19 @@ export class SessionTools {
 			const head: CommittedHead = {
 				...previous,
 				wire,
-				activeToolNames: this.getActiveToolNames(),
+				activeToolNames: [...this.getActiveToolNames(), ...kept],
 				...this.#declaredSchemas(previous),
 				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
-			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
+			// The carry declares the roster. A told removal of a tool the head names still holds, or is taken back by
+			// the next notice when the tool returned; a declared tool's changed parameters, once told, still hold.
+			const { removed, changed } = this.#rosterAdvertised;
+			this.#rosterAdvertised = {
+				added: [],
+				removed: removed.filter(name => head.activeToolNames.includes(name)),
+				changed,
+			};
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -2187,12 +2199,18 @@ export class SessionTools {
 
 	/**
 	 * Carries the live roster onto the current head when it declares other tools, on a model that takes tool
-	 * changes mid-conversation; a no-op on any other model.
+	 * changes mid-conversation; a no-op on any other model. OpenAI keeps declaring a removed tool, so there only
+	 * tools the head lacks are carried and a removal is left for the roster notice.
 	 */
 	#carryRoster(): void {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head || sameToolNames(head.activeToolNames, this.getActiveToolNames())) return;
-		this.#commitHead(undefined, "tool-change", true);
+		const live = this.getActiveToolNames();
+		if (!head || sameToolNames(head.activeToolNames, live)) return;
+		const model = this.#host.model();
+		const keepsRemoved = model !== undefined && sendsAdditionalTools(model);
+		if (keepsRemoved && live.every(name => head.activeToolNames.includes(name))) return;
+		const kept = keepsRemoved ? head.activeToolNames.filter(name => !live.includes(name)) : [];
+		this.#commitHead(undefined, "tool-change", true, kept);
 	}
 
 	/**
