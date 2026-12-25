@@ -23,6 +23,9 @@ import { keyGlyph } from "../panels/common";
 import { hubChipRow, hubFrameRows, hubGeometry, type HubSidebarEntry, hubSidebarRows } from "./hub-frame";
 import { modelBrowserRows } from "./model-browser";
 
+/** The title of `/agents` in the terminal and Tern, apart from the Agent Hub's (`/hub`). */
+export const AGENTS_HUB_TITLE = "Agent settings";
+
 /** A sidebar entry: the all-agents scope, a source, a separator or the New agent action. */
 export interface AgentsSidebarEntry extends HubSidebarEntry {
 	readonly kind: "all" | "source" | "separator" | "new";
@@ -357,7 +360,15 @@ function paintAgentsHub(node: UiNode, cx: PaintContext): Block {
 	});
 	const footer = footerRow(theme, term.footer, width - 4);
 	for (const chip of footer.chips) hits.push({ ...chip, row: contentRows + 2, node });
-	const rows = hubFrameRows(theme, width, "Agents", sidebar, body.slice(0, contentRows), footer.row, geometry.sidebar);
+	const rows = hubFrameRows(
+		theme,
+		width,
+		AGENTS_HUB_TITLE,
+		sidebar,
+		body.slice(0, contentRows),
+		footer.row,
+		geometry.sidebar,
+	);
 	return { rows, hits: [{ row: 0, col: 0, width, height: rows.length, node }, ...hits] };
 }
 

@@ -37,13 +37,13 @@ import {
 import type { AgentSource } from "../../../task/task-details";
 import { FuzzyQuery } from "../../../utils/fuzzy";
 import { shortenPath } from "../../../utils/render-utils";
-import "../../styles/pickers/agents-hub";
-import type {
-	AgentsHubBody,
-	AgentsHubFooter,
-	AgentsHubTerm,
-	AgentsListRow,
-	AgentsSidebarEntry,
+import {
+	AGENTS_HUB_TITLE,
+	type AgentsHubBody,
+	type AgentsHubFooter,
+	type AgentsHubTerm,
+	type AgentsListRow,
+	type AgentsSidebarEntry,
 } from "../../styles/pickers/agents-hub";
 import { span } from "./agent-hub-model";
 import { ModelBrowser } from "./model-browser";
@@ -932,7 +932,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				];
 		const selected = rows[rowIndex];
 		return {
-			title: "Agents",
+			title: AGENTS_HUB_TITLE,
 			subtitle: notice ?? undefined,
 			icon: "users",
 			noun: "agents",
@@ -1425,7 +1425,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		sheetMode() ? (
 			<picker
 				{...handlers}
-				title="Agents"
+				title={AGENTS_HUB_TITLE}
 				subtitle={() => pickerProps().subtitle}
 				icon="users"
 				noun="agents"
@@ -1453,7 +1453,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				}}
 			</picker>
 		) : (
-			<card {...handlers} head="Agents" role="omp.hub.agents">
+			<card {...handlers} head={AGENTS_HUB_TITLE} role="omp.hub.agents">
 				{() => {
 					revision();
 					return untrack(cardChildren);
