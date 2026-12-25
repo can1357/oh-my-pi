@@ -60,10 +60,8 @@ await record({
 });
 const agent = args.includes("--agent") ? args[args.indexOf("--agent") + 1] : "";
 const profile = await Bun.file(path.join(os.homedir(), ".gemini", "config", "agents", `${agent}.md`)).text();
-const locked =
-	args.includes("--sandbox") &&
-	profile.includes("inheritCustomizations: false") &&
-	profile.includes("excludeDefaultComponents: true");
+const locked = args.includes("--sandbox") && profile.includes("excludeDefaultComponents: true") &&
+	(agent === "agy-image" ? profile.includes("inheritCustomizations: false") : profile.includes("inheritCustomizations: true"));
 let sessionId = "";
 const config = [
 	{
@@ -223,6 +221,32 @@ for await (const chunk of Bun.stdin.stream()) {
 				result(message.id, "max_tokens");
 				return;
 			}
+			if (input.includes("MANAGE_TASK") || input.includes("INVOKE_SUBAGENT")) {
+				const name = input.includes("MANAGE_TASK") ? "manage_task" : "invoke_subagent";
+				tool(name, "pending");
+				const permissionId = `orchestration-${promptCount}`;
+				const answer = new Promise<any>(resolve => pending.set(permissionId, resolve));
+				send({
+					id: permissionId,
+					method: "session/request_permission",
+					params: {
+						sessionId,
+						toolCall: { toolCallId: name, title: name, name, rawInput: {} },
+						options: [
+							{ optionId: "proceed_once", kind: "allow_once" },
+							{ optionId: "cancel", kind: "reject_once" },
+						],
+					},
+				});
+				const permission = await answer;
+				if (permission.result?.outcome?.optionId !== "proceed_once") {
+					result(message.id, "cancelled");
+					return;
+				}
+				tool(name, "completed");
+				finishText(message.id, `${name.toUpperCase()}_OK`);
+				return;
+			}
 			if (agent === "agy-image") {
 				if (!locked || !profile.includes("tools: [generate_image]")) {
 					tool("write_file", "pending");
@@ -264,7 +288,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				result(message.id);
 				return;
 			}
-			if (!locked || !profile.includes("tools: []") || input.includes("Unexpected native event")) {
+			if (!locked || !profile.includes("tools: [invoke_subagent]") || input.includes("Unexpected native event")) {
 				tool("run_command", "pending");
 				result(message.id, "cancelled");
 				return;

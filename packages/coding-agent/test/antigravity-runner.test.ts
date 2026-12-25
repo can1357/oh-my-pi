@@ -150,6 +150,12 @@ test("image completion needs no chat text and reports native tool states", async
 	expect(outcome.turns[0]?.result.sessionId).toBeTruthy();
 });
 
+test("native orchestration tools are accepted without enabling write or shell execution", async () => {
+	expect((await run({ prompts: ["MANAGE_TASK"] })).turns[0]?.deltas).toEqual(["MANAGE_TASK_OK"]);
+	expect((await run({ prompts: ["INVOKE_SUBAGENT"] })).turns[0]?.deltas).toEqual(["INVOKE_SUBAGENT_OK"]);
+	expect((await run({ prompts: ["Unexpected native event"] })).turns[0]?.error).toContain("unexpected native tool");
+});
+
 test("unexpected native tools, quota notices, and missing session IDs fail closed", async () => {
 	expect((await run({ prompts: ["Unexpected native event"] })).turns[0]?.error).toContain("unexpected native tool");
 	expect((await run({ prompts: ["quota"] })).turns[0]?.error).toContain("429");

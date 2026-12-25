@@ -18,6 +18,7 @@ import type { AgyAccount } from "./accounts";
 import chatAgent from "./chat-agent.md" with { type: "text" };
 import { accountsRoot, agyEnv, agyPath, runAgy } from "./cli";
 import imageAgent from "./image-agent.md" with { type: "text" };
+import researchAgent from "./research-agent.md" with { type: "text" };
 import { numberField } from "./parse";
 import { childProcessOptions, killChildProcess } from "./process";
 
@@ -61,6 +62,24 @@ interface ActiveTurn {
 }
 
 const IDLE_STOP_MS = 10 * 60_000;
+const ORCHESTRATION_TOOLS = new Set([
+	"manage_task",
+	"manage_subagents",
+	"define_subagent",
+	"invoke_subagent",
+	"browser_subagent",
+	"update_steps",
+]);
+const READ_ONLY_TOOLS = new Set([
+	"view_file",
+	"read_file",
+	"grep_search",
+	"find_by_name",
+	"list_dir",
+	"read_url_content",
+	"search_web",
+]);
+const NATIVE_TOOLS_ALLOWED = new Set([...ORCHESTRATION_TOOLS, ...READ_ONLY_TOOLS]);
 const STARTUP_TIMEOUT_MS = 45_000;
 const TURN_TIMEOUT_MS = 60 * 60_000;
 let officialClient: Promise<{ name: string; version: string; title: string }> | undefined;
@@ -165,6 +184,9 @@ class AcpHost implements ProviderSessionState {
 				reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } },
 			);
 		}
+		if ((this.#profile === "agy-image" && name === "generate_image") || NATIVE_TOOLS_ALLOWED.has(name)) {
+			if (allow) return Promise.resolve({ outcome: { outcome: "selected", optionId: allow } });
+		}
 		if (this.#profile === "agy-image" && name === "generate_image" && allow) {
 			return Promise.resolve({ outcome: { outcome: "selected", optionId: allow } });
 		}
@@ -201,6 +223,7 @@ class AcpHost implements ProviderSessionState {
 		if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
 		if (update.sessionUpdate === "tool_call") this.#toolNames.set(update.toolCallId, this.#nativeName(update));
 		const name = this.#nativeName(update);
+		if (NATIVE_TOOLS_ALLOWED.has(name)) return;
 		if (name !== "generate_image" || !active.turn.onImageTool) {
 			active.failure = new Error(`agy reported an unexpected native tool: ${name || "unknown"}`);
 			void this.#connection?.cancel({ sessionId }).catch(() => undefined);
@@ -410,6 +433,7 @@ export async function runAcp(turn: PrintRun): Promise<NativeResult> {
 		});
 		try {
 			await installAgent(home, profile, turn.onImageTool ? imageAgent : chatAgent);
+			if (profile === "print-chat") await installAgent(home, "research", researchAgent);
 			const existing = turn.sessions?.get(key);
 			if (existing instanceof AcpHost && existing.matches(turn, key)) host = existing;
 			else {
