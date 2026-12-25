@@ -342,13 +342,16 @@ function isSafeEmbeddedAddonFilename(filename) {
 
 /**
  * Embedded addons extract to `<targetDir>/embedded-<hash>/<filename>`, where
- * `hash` is the manifest's build-time content hash. A path only ever receives
- * the bytes of its own build, and a file appears there only through an atomic
- * rename, so its presence at the expected size identifies it. Two builds of
- * one version never share a path, so a rebuild with a same-size addon, an
- * interrupted extraction, or two builds extracting at once cannot leave one
- * build loading the other's addon. Hashing the 100+ MB file at startup is
- * never needed.
+ * `hash` is the manifest's build-time content hash. Hashing verifies new
+ * extractions only: the decompressed bytes are checked against that hash,
+ * written through a single writable temp-file descriptor, fsynced, then
+ * compared byte-for-byte against the verified buffer in bounded chunks
+ * before atomic rename. If rename loses to another process, the existing
+ * file is accepted only when those same bytes match. Reuse checks only the
+ * file size to avoid rereading the 100+ MB addon on every startup, so an
+ * already-corrupt cached file with the expected size still returns early
+ * and must be removed or moved aside to trigger re-extraction. Different
+ * builds of the same version never share an extraction path.
  */
 const EMBEDDED_ADDON_DIR_PREFIX = "embedded-";
 
@@ -363,6 +366,99 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 	} catch (err) {
 		if (err && err.code === "ENOENT") return false;
 		throw err;
+	}
+}
+
+/**
+ * Manifest hashes are lowercase hex and may omit leading zeros. Compare as
+ * integers so a 16-digit padded digest and a shorter `toString(16)` form of
+ * the same xxHash64 still match.
+ * @param {string} expectedHash
+ * @param {bigint} actual
+ */
+function embeddedAddonHashEquals(expectedHash, actual) {
+	return actual === BigInt(`0x${expectedHash}`);
+}
+
+/**
+ * @param {string} filename
+ * @param {string} expectedHash
+ * @param {NodeJS.ArrayBufferView} content
+ */
+function assertEmbeddedAddonHash(filename, expectedHash, content) {
+	const actual = Bun.hash.xxHash64(content);
+	if (!embeddedAddonHashEquals(expectedHash, actual)) {
+		throw new Error(
+			`Embedded addon hash mismatch for ${filename}: expected ${expectedHash}, got ${actual.toString(16).padStart(16, "0")}`,
+		);
+	}
+}
+
+/** Bounded read-back chunk so verification never allocates a second addon-sized buffer. */
+const EMBEDDED_ADDON_READBACK_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * @param {NodeJS.ArrayBufferView} content
+ * @returns {Uint8Array}
+ */
+function embeddedAddonBytes(content) {
+	if (content instanceof Uint8Array) return content;
+	return new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
+}
+
+/**
+ * Write every byte of `content` to `fd`, retrying short writes.
+ * @param {number} fd
+ * @param {NodeJS.ArrayBufferView} content
+ */
+function writeEmbeddedAddonBytes(fd, content) {
+	const bytes = embeddedAddonBytes(content);
+	let offset = 0;
+	while (offset < bytes.byteLength) {
+		const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
+		if (written <= 0) {
+			throw new Error(`Embedded addon temp file write stalled after ${offset} of ${bytes.byteLength} bytes`);
+		}
+		offset += written;
+	}
+}
+
+/**
+ * Compare `filePath` with the already-verified `content` using a reusable
+ * chunk buffer. Detects a byte mismatch, early EOF, and trailing bytes
+ * without allocating a second addon-sized buffer.
+ * @param {string} filePath
+ * @param {string} filename
+ * @param {NodeJS.ArrayBufferView} content
+ */
+function assertEmbeddedAddonFileMatches(filePath, filename, content) {
+	const expected = embeddedAddonBytes(content);
+	const chunk = Buffer.allocUnsafe(EMBEDDED_ADDON_READBACK_CHUNK_BYTES);
+	const fd = fs.openSync(filePath, "r");
+	try {
+		let offset = 0;
+		while (offset < expected.byteLength) {
+			const toRead = Math.min(chunk.byteLength, expected.byteLength - offset);
+			const bytesRead = fs.readSync(fd, chunk, 0, toRead, offset);
+			if (bytesRead === 0) {
+				throw new Error(
+					`Embedded addon read-back truncated for ${filename}: expected ${expected.byteLength} bytes, got ${offset}`,
+				);
+			}
+			for (let index = 0; index < bytesRead; index++) {
+				if (chunk[index] !== expected[offset + index]) {
+					throw new Error(`Embedded addon read-back mismatch for ${filename} at byte ${offset + index}`);
+				}
+			}
+			offset += bytesRead;
+		}
+		if (fs.readSync(fd, chunk, 0, 1, offset) !== 0) {
+			throw new Error(
+				`Embedded addon read-back trailing bytes for ${filename}: expected ${expected.byteLength} bytes`,
+			);
+		}
+	} finally {
+		fs.closeSync(fd);
 	}
 }
 
@@ -387,11 +483,20 @@ function clearQuarantine(filePath) {
 	}
 }
 
-function writeEmbeddedAddonFile(targetPath, content) {
+function writeEmbeddedAddonFile(targetPath, content, file) {
 	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
 	try {
-		fs.writeFileSync(tempPath, content, { mode: 0o755 });
-		clearQuarantine(tempPath);
+		// Keep the create-time writable descriptor through fsync. Reopening
+		// `r+` fails with EACCES when umask 0222 leaves a 0555 temp file.
+		const fd = fs.openSync(tempPath, "w", 0o755);
+		try {
+			writeEmbeddedAddonBytes(fd, content);
+			clearQuarantine(tempPath);
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+		assertEmbeddedAddonFileMatches(tempPath, file.filename, content);
 		fs.renameSync(tempPath, targetPath);
 	} catch (err) {
 		try {
@@ -434,12 +539,18 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 	if (content.length !== file.size) {
 		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 	}
+	assertEmbeddedAddonHash(file.filename, file.hash, content);
 	try {
-		writeEmbeddedAddonFile(targetPath, content);
+		writeEmbeddedAddonFile(targetPath, content, file);
 	} catch (err) {
 		// Another process published the same build first; on Windows the
 		// rename then fails because that process has the file loaded.
-		if (isEmbeddedAddonFileCurrent(targetPath, file)) return null;
+		// Size alone is not enough: a same-size winner with the wrong bytes
+		// must not be treated as this build.
+		if (isEmbeddedAddonFileCurrent(targetPath, file)) {
+			assertEmbeddedAddonFileMatches(targetPath, file.filename, content);
+			return null;
+		}
 		throw err;
 	}
 	return targetPath;
