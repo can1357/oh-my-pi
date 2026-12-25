@@ -11,15 +11,16 @@ import {
 	findCutPoint,
 	getLastAssistantUsage,
 	hasContextTokenUsage,
-	prepareCompaction,
 	resolveThresholdTokens,
 	shouldCompact,
 	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import { encodeTextSignatureV1 } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { AssistantMessage, Model, ProviderPayload, Usage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Model, ProviderPayload, Usage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { prepareCompaction } from "@oh-my-pi/pi-coding-agent/session/compaction/prepare";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type {
 	BranchSummaryEntry,
@@ -32,6 +33,7 @@ import type {
 	ThinkingLevelChangeEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { migrateSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { mockFetch } from "./helpers/fetch-mock";
 import { e2eApiKey } from "./utilities";
@@ -72,7 +74,7 @@ function usage(input: number, output: number, cacheRead = 0, cacheWrite = 0): Us
 	};
 }
 
-const user = (text: string): AgentMessage => ({ role: "user", content: text, timestamp: Date.now() });
+const user = (text: string): UserMessage => ({ role: "user", content: text, timestamp: Date.now() });
 
 function assistant(text: string, u = usage(100, 50), model: Model = sonnet): AssistantMessage {
 	return {
@@ -684,6 +686,74 @@ describe("prepareCompaction retained history", () => {
 });
 
 describe("findCutPoint", () => {
+	it("keeps a delivered background result with the request when the cut follows the receipt", () => {
+		const session = SessionManager.inMemory();
+		const history = [
+			user("Design an export format. Do not deploy."),
+			...Array.from({ length: 69 }, (_, i) => assistant(`progress ${i}`)),
+		];
+		const request = user("Include migration steps in the report.");
+		const progress = assistant("Checking the existing exports.");
+		for (const message of [...history, request, progress]) session.appendMessage(message);
+		const receipt = buildAsyncResultBatchMessage([
+			{ jobId: "export", result: "5 attachments", job: undefined, durationMs: 15, epoch: 0 },
+		])!;
+		session.appendCustomMessageEntry(
+			receipt.customType,
+			receipt.content,
+			receipt.display,
+			receipt.details,
+			receipt.attribution,
+		);
+		const tail = Array.from({ length: 13 }, (_, i) => assistant(`next step ${i}`));
+		const tailIds = tail.map(message => session.appendMessage(message));
+		const preparation = prepare(session.getModelBranch(), { keepRecentTokens: tokenizer.countMessages(tail) });
+
+		expect(preparation.recentEntryIds).toEqual(tailIds);
+		expect(preparation.messagesToSummarize).toEqual(history);
+		expect(preparation.turnPrefixMessages).toEqual([
+			request,
+			progress,
+			expect.objectContaining({ role: "custom", content: receipt.content, attribution: "agent" }),
+		]);
+	});
+
+	it("retains an idle receipt from an existing session at the cut without starting a new request", () => {
+		const [request, answer] = convo("Report the export status", "The export is running.");
+		const receipt = chain<CustomMessageEntry>({
+			type: "custom_message",
+			customType: "async-result",
+			attribution: "agent",
+			display: true,
+			content: "Export complete",
+		});
+		const header = { type: "session", id: "old-session", cwd: "/tmp", timestamp: request.timestamp };
+		const entries = parseSessionEntries(
+			[header, request, answer, receipt].map(entry => JSON.stringify(entry)).join("\n"),
+		).filter(entry => entry.type !== "session");
+		const preparation = prepare(entries, { keepRecentTokens: 1 });
+		expect(preparation.recentEntryIds).toEqual([receipt.id]);
+		expect(preparation.turnPrefixMessages).toEqual([request.message, answer.message]);
+		expect(findCutPoint(entries, tokenizer, 0, entries.length, 1).isSplitTurn).toBe(false);
+	});
+
+	it.each([
+		["async-result", "user"],
+		["note", "agent"],
+	] as const)("keeps %s attributed to %s as a custom turn boundary", (customType, attribution) => {
+		const request = msg(user("Earlier request"));
+		const custom = chain<CustomMessageEntry>({
+			type: "custom_message",
+			customType,
+			attribution,
+			display: true,
+			content: "New context",
+		});
+		const preparation = prepare([request, custom, msg(assistant("Answer"))], { keepRecentTokens: 1 });
+		expect(preparation.messagesToSummarize).toEqual([request.message]);
+		expect(preparation.turnPrefixMessages).toMatchObject([{ role: "custom", customType }]);
+	});
+
 	it("summarizes the older reasoning step when retaining it would exceed the recent-history budget (#11365)", () => {
 		// One user turn holds a 22k-token reasoning step followed by an 18k-token step.
 		const older = toolCall("older-call");

@@ -144,6 +144,21 @@ describe("compaction error-status propagation", () => {
 });
 
 describe("incomplete local summaries", () => {
+	test("rejects a reasoning-only history even when the split-turn prefix has text", async () => {
+		const { run, started } = runSplit(async kind =>
+			kind === "history"
+				? createAssistantMessage([{ type: "thinking", thinking: "Planning" }])
+				: textReply("Progress."),
+		);
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a whitespace-only turn prefix even when history has text", async () => {
+		const { run } = runSplit(async kind => textReply(kind === "prefix" ? " \t\n " : "History."));
+		await expect(run).rejects.toThrow(/empty summary/i);
+	});
+
 	test("compact rejects a full summary that hit the output limit without another call", async () => {
 		const completeImpl = vi.fn(async () => lengthReply([{ type: "text", text: "The remaining work is to" }]));
 		const error = await compact(makePreparation(), sonnet(), "key", undefined, undefined, { completeImpl }).catch(
