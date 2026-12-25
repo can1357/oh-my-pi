@@ -27,6 +27,7 @@ import type { TspPickerAction, TspPickerItem } from "@oh-my-pi/pi-wire";
 import { fuzzyFilter } from "../../utils/fuzzy";
 import { Form } from "../forms/field";
 import { FormModel, TextFieldModel } from "../forms/models";
+import { findNode } from "../node-tree";
 import { STANDALONE_LOOK } from "../styles/apps/viewer/standalone-picker";
 import { withStandaloneShell } from "./fullscreen";
 import { closeAction, pickerAction } from "../overlays/pickers/select-sheet";
@@ -188,16 +189,6 @@ export function standaloneTextModel(options: { onSubmit?(value: string): void; o
 /** A standalone text prompt: one `> ` field. */
 export function StandaloneText(props: { readonly model: FormModel }): JSXNode {
 	return <Form model={props.model} fields={[{ spaceBeforeControl: false, spaceAfterControl: false }]} />;
-}
-
-/** The first node under `root` (itself included) that `match` accepts, depth first. */
-function findNode(root: UiNode, match: (node: UiNode) => boolean): UiNode | undefined {
-	if (match(root)) return root;
-	for (const child of root.children()) {
-		const found = findNode(child, match);
-		if (found) return found;
-	}
-	return undefined;
 }
 
 /**
