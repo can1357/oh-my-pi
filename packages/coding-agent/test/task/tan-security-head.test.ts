@@ -39,10 +39,12 @@ const BASE_SETTINGS = {
 	"todo.enabled": false,
 };
 
-/** Answers every request with a scripted reply and records what its system prompt carried. */
+/** Answers every request with a scripted reply and records what its system prompt and tools carried. */
 function recordRequests() {
 	/** Whether each request's system prompt carried the Hide Secrets rule, in order. */
 	const requests: boolean[] = [];
+	/** The tools each request declared, in order. */
+	const requestTools: Array<Array<{ name: string; description: string; parameters: unknown }>> = [];
 	/** Runs while a request awaits its reply, and may replace that reply. */
 	const hooks: { onRequest?: () => Promise<MockResponse | undefined> } = {};
 	// Replies report cache writes, so the model's prompt cache is warm after each of them.
@@ -59,12 +61,15 @@ function recordRequests() {
 			settings,
 			(streamModel, context, options) => {
 				requests.push((context.systemPrompt ?? []).join("\n").includes(SECRETS_RULE));
+				requestTools.push(
+					(context.tools ?? []).map(({ name, description, parameters }) => ({ name, description, parameters })),
+				);
 				return mock.stream(streamModel, context, options);
 			},
 			slow,
 		),
 	);
-	return { requests, hooks };
+	return { requests, requestTools, hooks };
 }
 
 /** Resumes `file` as a session of its own under `secrets`; whether its request carried the Hide Secrets rule. */
@@ -85,12 +90,14 @@ async function resumedRequestHasRule(
 
 /** A parent that sent its first request with Hide Secrets on, and the means to fork it. */
 async function startParent(kit: LeanSessionKit) {
-	const { requests, hooks } = recordRequests();
+	const { requests, requestTools, hooks } = recordRequests();
 	const settings = Settings.isolated(BASE_SETTINGS);
 	const parent = await kit.start({
 		model,
 		settings,
 		hasUI: true,
+		// The interactive TUI's `wait` wording differs from a subagent's.
+		tuiTranscript: true,
 		sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("parent")),
 	});
 	await parent.prompt("Start.");
@@ -115,7 +122,7 @@ async function startParent(kit: LeanSessionKit) {
 		return file;
 	}
 
-	return { parent, settings, requests, hooks, clones, runTan };
+	return { parent, settings, requests, requestTools, hooks, clones, runTan };
 }
 
 /** Turns Hide Secrets off and waits for the head fold `session`'s settings listener makes for it. */
@@ -162,9 +169,9 @@ it("folds a resumed tan when a security setting changed while the tan ran", asyn
 	expect(await resumedRequestHasRule(kit, requests, file)).toBe(false);
 }, 30_000);
 
-it("folds a resumed agent whose cold revive replayed its prompt after a security change", async () => {
+it("replays a warm tan's prompt and tools on a cold revive after a security change, but folds its resume", async () => {
 	await using kit = new LeanSessionKit("pi-tan-security-", { keys: ["anthropic"] });
-	const { parent, settings, requests, clones, runTan } = await startParent(kit);
+	const { parent, settings, requests, requestTools, clones, runTan } = await startParent(kit);
 	const file = await runTan();
 	await turnSecretsOff(settings, parent);
 
@@ -184,6 +191,8 @@ it("folds a resumed agent whose cold revive replayed its prompt after a security
 	const revived = clones.at(-1)!;
 	await revived.prompt("Anything else?");
 	expect(requests).toEqual([true, true, true]);
+	// The revived session's own tool wording would miss the tan's cached prefix.
+	expect(requestTools[2]).toEqual(requestTools[1]!);
 	await revived.dispose();
 
 	expect(await resumedRequestHasRule(kit, requests, file)).toBe(false);

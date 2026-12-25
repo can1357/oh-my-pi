@@ -6431,6 +6431,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
 			systemPromptSecurity,
+			replaysSystemPrompt: options.systemPromptReplay !== undefined,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,

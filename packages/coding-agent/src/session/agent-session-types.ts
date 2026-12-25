@@ -429,6 +429,8 @@ export interface AgentSessionConfig {
 	systemPromptSources?: SystemPromptSources;
 	/** Security settings the initial base prompt was rendered under (`securityKey`); absent when unknown. */
 	systemPromptSecurity?: string;
+	/** The base prompt copies an earlier render (a `/tan` fork, a cold revive), so no fold changes its security guidance. */
+	replaysSystemPrompt?: boolean;
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */

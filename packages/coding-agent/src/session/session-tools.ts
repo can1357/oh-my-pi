@@ -278,6 +278,8 @@ interface SessionToolsOptions {
 	systemPromptSources?: SystemPromptSources;
 	/** {@link securityKey} of the settings `baseSystemPrompt` was rendered under; absent when unknown. */
 	systemPromptSecurity?: string;
+	/** Every render returns a copied prompt unchanged, so a security difference alone never folds a warm head. */
+	replaysSystemPrompt?: boolean;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
@@ -758,6 +760,7 @@ export class SessionTools {
 	#systemPromptSources: SystemPromptSources | undefined;
 	/** The security settings `#baseSystemPrompt` was rendered under; see {@link PersistedHeadData.security}. */
 	#systemPromptSecurity: string | undefined;
+	readonly #replaysSystemPrompt: boolean;
 	/**
 	 * Per-turn system prompt returned by a `before_agent_start` extension hook
 	 * ("replace the system prompt for this turn"). While set, base-prompt
@@ -891,6 +894,7 @@ export class SessionTools {
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#systemPromptSecurity = options.systemPromptSecurity;
+		this.#replaysSystemPrompt = options.replaysSystemPrompt === true;
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
@@ -2271,11 +2275,12 @@ export class SessionTools {
 	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
 	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
 	 * this version renders different bytes, and an identical render keeps its cache. So does a head
-	 * rendered under other security settings: they changed while the session was closed. A cold-revived
-	 * subagent folds too, but its renderer replays the persisted prompt, so its guidance stays.
+	 * rendered under other security settings: they changed while the session was closed. A session that
+	 * replays a copied prompt is exempt: a fold could not change its guidance, only re-pin its tool specs.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
 		const sameSecurity =
+			this.#replaysSystemPrompt ||
 			persisted.security === undefined ||
 			persisted.security === securityKey(cfgSecuritySettings.get(this.#host.settings));
 		return persisted.version === VERSION && sameSecurity ? this.#restartSeq : this.#restartSeq - 1;
