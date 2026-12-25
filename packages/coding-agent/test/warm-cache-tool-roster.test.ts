@@ -1147,6 +1147,37 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(resumed.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
 		});
 
+		it("records a model's new security settings only when that model's request sends its head", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const settings = { "secrets.enabled": "off" };
+			const first = fixture({ sessionManager });
+			await roster(first, READ);
+			await first.session.prompt("on the first model");
+			const second = fixture({ sessionManager, model: SECOND_MODEL, settings });
+			await roster(second, READ);
+			await second.session.prompt("on the second model");
+			const headModels = () =>
+				sessionManager
+					.getBranch()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === "committed-head"
+							? [(entry.data as { modelKey: string }).modelKey.split("\u0000")[1]]
+							: [],
+					);
+			expect(headModels()).toEqual([FIRST_MODEL.id, SECOND_MODEL.id]);
+
+			// The first model's head renders the same bytes under other settings; the second model's record matches.
+			const resumed = fixture({ sessionManager, settings });
+			await roster(resumed, READ);
+			resumed.session.agent.setModel(SECOND_MODEL);
+			await resumed.session.prompt("switched before the first model sent anything");
+			expect(headModels()).toEqual([FIRST_MODEL.id, SECOND_MODEL.id]);
+
+			resumed.session.agent.setModel(FIRST_MODEL);
+			await resumed.session.prompt("back on the first model");
+			expect(headModels()).toEqual([FIRST_MODEL.id, SECOND_MODEL.id, FIRST_MODEL.id]);
+		});
+
 		it("tells the model about a declared tool reshaped since the transcript's run", async () => {
 			const sessionManager = SessionManager.inMemory();
 			const live = fixture({ sessionManager });
