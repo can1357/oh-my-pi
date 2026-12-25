@@ -55,6 +55,21 @@ it("ignores host MCP even when base options opt in (#1234)", async () => {
 	expect(createSession.mock.calls[0]?.[0].enableMCP).toBe(false);
 });
 
+it("passes the launch's MCP-disabled policy to the ACP agent handle", async () => {
+	using dir = TempDir.createSync("pi-acp-no-mcp-");
+	const enabledCreate = recordCreation();
+	const enabled = await factory(dir, { createSession: enabledCreate })(dir.path());
+	expect(enabled).toMatchObject({ mcpDisabled: false });
+	expect(enabledCreate.mock.calls[0]?.[0].mcpUriAccess).toBe(true);
+	const disabledCreate = recordCreation();
+	const disabled = await factory(dir, {
+		baseOptions: { enableMCP: false },
+		createSession: disabledCreate,
+	})(dir.path());
+	expect(disabled).toMatchObject({ mcpDisabled: true });
+	expect(disabledCreate.mock.calls[0]?.[0].mcpUriAccess).toBe(false);
+});
+
 it("rejects missing tools and disposes the completed session", async () => {
 	using dir = TempDir.createSync("pi-acp-tool-allowlist-");
 	const dispose = mock(async () => {});

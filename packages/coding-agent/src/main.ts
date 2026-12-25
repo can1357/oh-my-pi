@@ -218,6 +218,8 @@ import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
+import type { AcpSessionHandle } from "./modes/acp/acp-mode";
+
 type RunAcpMode = (createSession: AcpSessionFactory) => Promise<never>;
 
 type SessionPicker = (
@@ -521,15 +523,10 @@ export async function submitInteractiveInput(
 	}
 }
 
-interface AcpSessionHandle {
-	session: AgentSession;
-	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
-}
-
-type AcpSessionFactory = (cwd: string, options?: { interactivePrompts?: boolean }) => Promise<AcpSessionHandle>;
-
 const API_KEY_REQUIRES_MODEL =
 	"--api-key requires a model to be specified via --model, --provider/--model, or --models";
+
+type AcpSessionFactory = (cwd: string, options?: { interactivePrompts?: boolean }) => Promise<AcpSessionHandle>;
 
 export interface AcpSessionFactoryOptions {
 	baseOptions: CreateAgentSessionOptions;
@@ -656,6 +653,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			interactivePrompts: factoryOptions?.interactivePrompts,
 			deferUsageReserveConfirmation: true,
 			enableMCP: false,
+			// ACP client/opted-in servers still serve mcp:// unless the launch disabled MCP.
+			mcpUriAccess: args.baseOptions.enableMCP !== false,
 			titleSystemPrompt,
 			eventBus,
 			preloadedExtensions: trustedExtensions,
@@ -690,7 +689,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		}
-		return { session: nextSession, setToolUIContext };
+		return { session: nextSession, setToolUIContext, mcpDisabled: args.baseOptions.enableMCP === false };
 	};
 }
 
@@ -1765,6 +1764,7 @@ export async function buildSessionOptions(
 		options.requireYieldTool = true;
 	}
 	if (parsed.noLsp) options.enableLsp = false;
+	if (parsed.noMcp) options.enableMCP = false;
 	if (parsed.noSkills) {
 		options.skills = [];
 	} else if (parsed.skills && parsed.skills.length > 0) {
@@ -2556,6 +2556,7 @@ export async function runRootCommand(
 			modelRegistry,
 			settings: settingsInstance,
 			enableLsp: sessionOptions.enableLsp ?? true,
+			enableMCP: sessionOptions.enableMCP,
 			eventBus,
 			subagentEventBus,
 		};

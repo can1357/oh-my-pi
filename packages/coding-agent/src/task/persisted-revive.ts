@@ -17,6 +17,7 @@ import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
+import { MCP_URI_PROMPT_DOC } from "../internal-urls/mcp-protocol";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -78,6 +79,7 @@ export interface PersistedSubagentReviveContext {
 	settings: Settings;
 	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
 	enableLsp: boolean;
+	enableMCP?: boolean;
 	/**
 	 * Shared event bus feeding RPC/collab subagent subscriptions. Passed through
 	 * to the wake-turn monitor so an IRC send to a cold-revived subagent emits
@@ -129,6 +131,7 @@ export interface PersistedReviveSpec {
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
 	readonly enableLsp: boolean;
+	readonly enableMCP?: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
 }
@@ -244,6 +247,7 @@ export function createPersistedSubagentReviverFactory(
 				modelRegistry: ctx.modelRegistry,
 				settings: ctx.settings,
 				enableLsp: ctx.enableLsp,
+				enableMCP: ctx.enableMCP,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
 			};
@@ -254,6 +258,18 @@ export function createPersistedSubagentReviverFactory(
 				: revivePersistedSubagent(spec, expectedRef);
 		};
 	};
+}
+
+/** Drop the saved `mcp://` prompt line so a `--no-mcp` revive does not advertise resources it cannot read. */
+function withoutMcpUriGuidance(blocks: readonly string[]): string[] {
+	const line = `- ${MCP_URI_PROMPT_DOC}`;
+	return blocks.map(block => {
+		if (!block.includes(MCP_URI_PROMPT_DOC)) return block;
+		return block
+			.replace(`${line}\n`, "")
+			.replace(line, "")
+			.replace(/\n{3,}/g, "\n\n");
+	});
 }
 
 /**
@@ -455,8 +471,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
-	// A subagent limited to no MCP server revives without one, as it spawned.
-	const mcpServers = init.mcpServers;
+	// A subagent limited to no MCP server, or a run launched with --no-mcp, revives without one, as it spawned.
+	const mcpServers = spec.enableMCP === false ? [] : init.mcpServers;
 	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
@@ -538,7 +554,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
+			systemPrompt: () =>
+				spec.enableMCP === false ? withoutMcpUriGuidance(init.systemPrompt) : [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,

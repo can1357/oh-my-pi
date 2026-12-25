@@ -506,6 +506,8 @@ interface HarnessOptions {
 	authStorage?: AuthStorage;
 	/** Models each created session only lists after its background model refresh. */
 	undiscoveredModels?: Model[];
+	/** Marks every session handle as launched with MCP disabled (`--no-mcp`). */
+	mcpDisabled?: boolean;
 }
 
 interface AgentHarness {
@@ -632,7 +634,11 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		sessions.push(session);
 		setToolUIContextSpies.push(setToolUIContext);
 		sessionFactoryOptions.push(factoryOptions);
-		return { session: session as unknown as AgentSession, setToolUIContext };
+		return {
+			session: session as unknown as AgentSession,
+			setToolUIContext,
+			mcpDisabled: options.mcpDisabled === true,
+		};
 	};
 
 	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession);
@@ -4063,6 +4069,22 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
 		} finally {
+			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("stays disconnected from client and on-disk MCP servers when the launch disables MCP (--no-mcp)", async () => {
+		const harness = await createHarness({ mcpDisabled: true });
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		cfgMcpAcpServers.set(Settings.instance, ["delayed"]);
+		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			expect(namesOf(refreshSpy.mock.calls.at(-1)?.[0])).toEqual([]);
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			refreshSpy.mockRestore();
 			hostManagerSpy.mockRestore();
 		}
 	}, 15_000);
