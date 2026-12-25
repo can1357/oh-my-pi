@@ -324,6 +324,8 @@ Split-turn compaction generates two summaries:
 1. History summary (`messagesToSummarize`)
 2. Turn-prefix summary (`turnPrefixMessages`)
 
+The two summaries run in parallel. If the turn prefix is too large for one request, the local summarizer processes it in message order, carrying the previous prefix summary into each subsequent request. On context overflow it retries from the same message with a smaller window. A single message is sent intact. If the model rejects it, automatic compaction can try the next candidate.
+
 Final stored summary is merged as:
 
 ```markdown

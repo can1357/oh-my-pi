@@ -976,8 +976,32 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
-	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
+	return foldSummary(currentMessages, model, apiKey, signal, options, {
+		kind: "compaction_summary",
+		maxTokens: regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens),
+		previousSummary,
+		customInstructions,
+	});
+}
 
+interface SummaryRequest {
+	kind: "compaction_summary" | "compaction_turn_prefix";
+	maxTokens: number;
+	previousSummary?: string;
+	customInstructions?: string;
+}
+
+/** Each of the parallel history and turn-prefix requests carries its own summary across windows. */
+async function foldSummary(
+	currentMessages: AgentMessage[],
+	model: Model,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+	request: SummaryRequest,
+): Promise<string> {
+	const { maxTokens, previousSummary } = request;
+	const prefix = request.kind === "compaction_turn_prefix";
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
@@ -1028,16 +1052,25 @@ export async function generateSummary(
 		const { text, budget, end } = nextWindow(budgetTokens);
 		try {
 			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
+				// A lone prefix message used to reach the provider intact. Keep
+				// its tail even if this candidate has to decline the request.
+				prefix || budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
 				escapedSummary,
 				model,
-				maxTokens,
+				request,
 				apiKey,
 				signal,
-				customInstructions,
 				options,
 			);
+			if (prefix && (start > 0 || end < llmMessages.length) && !carriedSummary.trim()) {
+				throw new Error("Turn prefix summarization failed: empty summary");
+			}
 		} catch (error) {
+			if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) throw error;
+			// A prefix can shrink past the history floor while it still
+			// contains multiple messages. A single one is sent intact.
+			if (prefix && end <= start + 1) throw error;
+			const floor = prefix ? 1 : minSummaryInputTokens(model);
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1050,13 +1083,8 @@ export async function generateSummary(
 			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
-			) {
-				throw error;
-			}
-			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+			if (sent <= floor) throw error;
+			inputBudget = carriedTokens + Math.max(floor, Math.floor(sent / 2));
 			continue;
 		}
 		start = end;
@@ -1134,15 +1162,18 @@ async function summarizeConversationWindow(
 	conversationText: string,
 	escapedPreviousSummary: string | undefined,
 	model: Model,
-	maxTokens: number,
+	request: SummaryRequest,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
-	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): Promise<string> {
+	const { kind, maxTokens, customInstructions } = request;
+	const prefix = kind === "compaction_turn_prefix";
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
+	if (prefix) {
+		basePrompt = TURN_PREFIX_SUMMARIZATION_PROMPT;
+	} else if (options?.promptOverride) {
 		basePrompt = options.promptOverride;
 	}
 	if (customInstructions) {
@@ -1157,19 +1188,12 @@ async function summarizeConversationWindow(
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
 
-	if (options?.remoteEndpoint) {
+	if (!prefix && options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
 
-	const response = await completeSummaryPrompt(
-		promptText,
-		model,
-		maxTokens,
-		apiKey,
-		signal,
-		options,
-		"compaction_summary",
-	);
+	const response = await completeSummaryPrompt(promptText, model, maxTokens, apiKey, signal, options, kind);
+	const errorPrefix = prefix ? "Turn prefix summarization failed" : "Summarization failed";
 
 	// Providers report cancellation as a resolved message with partial output.
 	// It is no summary, and the next window would start on the same aborted signal.
@@ -1177,10 +1201,10 @@ async function summarizeConversationWindow(
 		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
 	}
 	if (response.stopReason === "error") {
-		throw createSummarizationError("Summarization failed", response);
+		throw createSummarizationError(errorPrefix, response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Summarization failed"));
+		throw new Error(incompleteOutputError(errorPrefix));
 	}
 
 	return joinTextContent(response.content);
@@ -2653,7 +2677,7 @@ export async function compact(
 						summaryOptions,
 					)
 				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+			generateTurnPrefixSummary(turnPrefixMessages, model, settings, apiKey, summarySignal, summaryOptions),
 		] as const;
 		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
 			splitAbort.abort(error);
@@ -2739,36 +2763,19 @@ export async function compact(
 async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	model: Model,
-	reserveTokens: number,
+	settings: CompactionSettings,
 	apiKey: ApiKey,
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string> {
-	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
-
-	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
-	const conversationText = serializeConversationForSummary(
-		llmMessages,
-		preferredDialect(model.id),
-		resolveCatalogPolicy(model).classifierCotExtraction === true,
+	// A session may resume with a summarizer smaller than its usual reserve.
+	const reserveTokens = Math.min(
+		settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
+		resolveBudgetReserveTokens(model.contextWindow || DEFAULT_SUMMARY_INPUT_WINDOW, settings),
 	);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const response = await completeSummaryPrompt(
-		promptText,
-		model,
-		maxTokens,
-		apiKey,
-		signal,
-		options,
-		"compaction_turn_prefix",
-	);
-
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
-
-	return joinTextContent(response.content);
+	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS);
+	return foldSummary(messages, model, apiKey, signal, options, {
+		kind: "compaction_turn_prefix",
+		maxTokens: model.maxTokens && model.maxTokens > 0 ? Math.min(maxTokens, model.maxTokens) : maxTokens,
+	});
 }
