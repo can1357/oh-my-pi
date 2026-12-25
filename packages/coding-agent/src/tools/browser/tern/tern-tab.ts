@@ -2915,8 +2915,9 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/**
-	 * Run `read`, again while it finds no page `<body>` and the document has not ended without one, under one quick-read
-	 * deadline. A frame is read once: WebKit never answers script sent to a frame whose document has no `<body>` yet.
+	 * Run `read`, again while it finds no page `<body>` and the document has not ended without one. Only that wait has
+	 * the quick-read deadline, so a page that is there is read however little of the cell is left. A frame is read once:
+	 * WebKit never answers script sent to a frame whose document has no `<body>` yet.
 	 */
 	async #readBody<T>(
 		label: string,
@@ -2925,14 +2926,15 @@ export class TernTab implements InProcessRunTab {
 		read: () => Promise<T | null>,
 	): Promise<T | null> {
 		if (selector !== "body" || frame !== null) return await read();
-		return await this.#quickRead(label, () =>
-			this.#poll(label, resolveOpTimeouts(this.#cellMs).quickOpMs, async () => {
-				const value = await read();
-				if (value !== null) return value;
-				const ended = await this.#eval(endedWithoutBodyInPage.toString(), [], "isolated", null);
-				return ended === false ? undefined : null;
-			}),
-		);
+		const look = async (): Promise<T | null | undefined> => {
+			const value = await read();
+			if (value !== null) return value;
+			const ended = await this.#eval(endedWithoutBodyInPage.toString(), [], "isolated", null);
+			return ended === false ? undefined : null;
+		};
+		const found = await look();
+		if (found !== undefined) return found;
+		return await this.#quickRead(label, () => this.#poll(label, resolveOpTimeouts(this.#cellMs).quickOpMs, look));
 	}
 
 	/** The element's rendered text (the page `<body>` without a selector), or null. */

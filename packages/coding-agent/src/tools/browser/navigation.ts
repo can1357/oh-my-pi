@@ -57,7 +57,7 @@ interface PageNavigationGlobal {
 	};
 	document: {
 		readonly readyState: string;
-		readonly documentElement: { readonly outerHTML: string };
+		readonly documentElement: { readonly outerHTML: string } | null;
 		querySelector(selector: string): unknown;
 	};
 	dispatchEvent(event: unknown): boolean;
@@ -90,10 +90,11 @@ export function readyStateInPage(): string {
 	return (globalThis as unknown as PageNavigationGlobal).document.readyState;
 }
 
-/** The document's HTML once it has a `<body>`, else `null`. Runs inside a browser page. */
-export function htmlWithBodyInPage(): string | null {
+/** The document's HTML, or `null` while it is being parsed and has no `<body>` yet. Runs inside a browser page. */
+export function parsedHtmlInPage(): string | null {
 	const { document } = globalThis as unknown as PageNavigationGlobal;
-	return document.querySelector("body") ? document.documentElement.outerHTML : null;
+	if (document.readyState === "loading" && !document.querySelector("body")) return null;
+	return document.documentElement?.outerHTML ?? "";
 }
 
 /** Whether the document was parsed without a `<body>` (XML, a frameset, a script removed it). Runs inside a browser page. */
@@ -102,20 +103,48 @@ export function endedWithoutBodyInPage(): boolean {
 	return document.readyState !== "loading" && !document.querySelector("body");
 }
 
+/** How a whole-page read waits for the `<body>` of a document still arriving. */
+export interface BodyWait {
+	/** The call its timeout error names. */
+	label: string;
+	signal: AbortSignal;
+	/** How long the wait may last from now, asked once the first look found no `<body>`. */
+	remainingMs(): number;
+}
+
 /**
- * Run `read`, which answers `null` where there is no `<body>`, until it answers or `signal` aborts; `null` only for a
- * document that ended without one. Looking again after each `null` covers a navigation that lands between two calls.
+ * Repeat `look` while it answers `undefined`: a document still being parsed that has no `<body>` yet. Only the looks
+ * after the first are bounded by {@link BodyWait.remainingMs}, so a page that is there is read however little of the
+ * cell is left. A navigation that takes the document during the wait is one more look.
  */
-export async function readBody<T>(
-	target: Page | Frame,
-	signal: AbortSignal,
-	read: () => Promise<T | null>,
-): Promise<T | null> {
+export async function awaitBody<T>(wait: BodyWait, look: () => Promise<T | undefined>): Promise<T> {
+	let value = await look();
+	if (value !== undefined) return value;
+	const timeoutMs = wait.remainingMs();
+	const deadline = Date.now() + timeoutMs;
+	const expired = new ToolError(`${wait.label} timed out after ${timeoutMs}ms`);
 	for (;;) {
-		const value = await read();
-		if (value !== null || (await untilAborted(signal, () => target.evaluate(endedWithoutBodyInPage)))) return value;
-		await untilAborted(signal, () => Bun.sleep(MAIN_FRAME_POLL_MS));
+		await untilAborted(wait.signal, () =>
+			Bun.sleep(Math.min(MAIN_FRAME_POLL_MS, Math.max(0, deadline - Date.now()))),
+		);
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) throw expired;
+		try {
+			value = await withTimeout(look(), remaining, expired, wait.signal);
+		} catch (error) {
+			if (!isNavigatedContextError(error)) throw error;
+		}
+		if (value !== undefined) return value;
 	}
+}
+
+/** {@link awaitBody} for a `read` that answers `null` without a `<body>`; `null` only from a document that ended so. */
+export function readBody<T>(target: Page | Frame, wait: BodyWait, read: () => Promise<T | null>): Promise<T | null> {
+	return awaitBody(wait, async () => {
+		const value = await read();
+		if (value !== null) return value;
+		return (await untilAborted(wait.signal, () => target.evaluate(endedWithoutBodyInPage))) ? null : undefined;
+	});
 }
 
 /**

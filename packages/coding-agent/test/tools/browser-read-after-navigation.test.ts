@@ -167,6 +167,61 @@ describe("browser calls after a click that navigates", () => {
 
 describe("whole-page reads", () => {
 	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"stop waiting for a <body> within what is left of the cell",
+		async () => {
+			const result = await runOnPage(`
+				await tab.goto("${origin}/statements");
+				await tab.click("text/Statement");
+				const now = Date.now;
+				let late;
+				// Work before the read has used all but half a second of the cell's 30.
+				Date.now = () => now() + 29_500;
+				try {
+					const read = tab.text().catch(error => error.message);
+					// Answered after the read's first look; only then may the <body> arrive.
+					await tab.count("body");
+					await fetch("${origin}/release");
+					late = await read;
+				} finally {
+					Date.now = now;
+				}
+				return { late, next: await tab.text() };
+			`);
+			expect(result).toEqual({ late: expect.stringContaining('tab.text("body") timed out'), next: "Balance 42" });
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"extract the finished document they judged, not the one that replaces it",
+		async () => {
+			const extracted = await runOnPage(`
+				await tab.evaluate(() => document.body.replaceWith(document.querySelector("main")));
+				const client = page.mainFrame().client;
+				const send = client.send;
+				let calls = 0;
+				// A page still without its <body> is there once a second look at the finished one has been answered.
+				client.send = async function (method, ...rest) {
+					const answer = await send.call(this, method, ...rest);
+					if (method === "Runtime.callFunctionOn" && ++calls === 2) {
+						await page.evaluate(url => { location.href = url; }, "${origin}/held");
+						await page.waitForFunction(() => globalThis.held);
+					}
+					return answer;
+				};
+				try {
+					return await tab.extract("text").catch(error => error.message);
+				} finally {
+					client.send = send;
+					await fetch("${origin}/release");
+				}
+			`);
+			expect(extracted).toContain("Old page");
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"read the new page when it replaces the old one in the middle of the read",
 		async () => {
 			const result = await runOnPage(`

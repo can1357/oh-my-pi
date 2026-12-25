@@ -94,6 +94,8 @@ export interface FrameApiHooks {
 	normalizeSelector(selector: string): string;
 	/** Resolve an explicit wait timeout against the active cell budget. */
 	waitMs(timeout?: number): number;
+	/** How long a read may still wait for the frame's `<body>`, from what is left of the cell. */
+	bodyWaitMs(): number;
 	/** Run a named, abort-aware operation. */
 	op: FrameOperation;
 	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
@@ -269,7 +271,8 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		selector !== "body"
 			? evalFirst(label, selector, read)
 			: hooks.op(label, hooks.quickOpMs, async signal => {
-					const content = await readBody(frame, signal, async () => {
+					const wait = { label, signal, remainingMs: hooks.bodyWaitMs };
+					const content = await readBody(frame, wait, async () => {
 						const body = await first(selector, signal);
 						return body && (await withHandle(body, found => untilAborted(signal, () => found.evaluate(read))));
 					});
