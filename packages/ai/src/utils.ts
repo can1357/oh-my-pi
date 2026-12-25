@@ -2,7 +2,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
 import { isMalformedToolCallName, redactSensitiveCredentials } from "./providers/transform-messages";
 export { normalizeToolCallId } from "./providers/transform-messages";
-import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload, StreamOptions } from "./types";
 import { invalidToolCallArguments } from "./utils/tool-call-arguments";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
@@ -33,6 +33,24 @@ export function normalizeSystemPrompts(systemPrompt: readonly string[] | string 
 	return prompts
 		.map(prompt => redactSensitiveCredentials(prompt.toWellFormed()))
 		.filter(prompt => prompt.trim().length > 0);
+}
+
+/** Leading tags of system prompt segments that vary by session or directory. */
+const VOLATILE_SYSTEM_PROMPT_MARKERS = ["<memories>", "<project-context>"];
+
+/**
+ * Index of the system prompt segment a prompt-cache head breakpoint closes: the
+ * last one before the first segment that varies by session or directory
+ * (`<memories>`, `<project-context>`), so sessions anywhere share the cached
+ * tools and static prompt. The last segment when the first one already varies
+ * or none does; -1 without segments. Anthropic and OpenAI anchor their head here.
+ */
+export function systemPromptCacheAnchor(segments: readonly (string | { readonly text: string })[]): number {
+	const firstVolatile = segments.findIndex(segment => {
+		const text = typeof segment === "string" ? segment : segment.text;
+		return VOLATILE_SYSTEM_PROMPT_MARKERS.some(marker => text.startsWith(marker));
+	});
+	return firstVolatile <= 0 ? segments.length - 1 : firstVolatile - 1;
 }
 
 type ResponsesToolItemIdPrefix = "fc" | "ctc";
@@ -828,15 +846,13 @@ export function resolveCacheRetention(
 }
 
 /**
- * Session a side request routes under so it reaches the worker holding its
- * parent conversation's prompt cache. Undefined when the request routes under
- * its own session: no parent, or caching disabled (nothing to reuse, so the
- * request stays isolated from the parent's route).
+ * Session whose prompt cache a fork or side request routes to. With caching
+ * disabled the request keeps its own route.
  */
 export function resolveCacheAffinitySessionId(
-	options: { parentSessionId?: string; cacheRetention?: CacheRetention } | undefined,
+	options: Pick<StreamOptions, "cacheAffinitySessionId" | "parentSessionId" | "cacheRetention"> | undefined,
 ): string | undefined {
-	const parentSessionId = options?.parentSessionId;
-	if (!parentSessionId || resolveCacheRetention(options.cacheRetention) === "none") return undefined;
-	return parentSessionId;
+	const route = options?.cacheAffinitySessionId ?? options?.parentSessionId;
+	if (!route || resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
+	return route;
 }

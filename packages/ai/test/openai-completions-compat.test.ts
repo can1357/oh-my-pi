@@ -73,6 +73,51 @@ describe("openai-completions compatibility", () => {
 		expect((await capturePayload(model, undefined, { temperature: 0 })).temperature).toBeUndefined();
 	});
 
+	it.each(["mistral-5-0-nano", "mistral-5-0-flash"])(
+		"omits temperature without dropping reasoning effort for Mistral side requests to %s",
+		async id => {
+			const model = completionsModel({
+				id,
+				provider: "mistral",
+				baseUrl: "https://api.mistral.ai/v1",
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High], requiresEffort: true },
+			});
+			const fetch = recordingFetch(deltaStream([{ content: "ok" }]));
+			await streamSimple(model, userContext(), {
+				apiKey: "test-key",
+				disableReasoning: true,
+				temperature: 0,
+				topP: 0.8,
+				fetch,
+			}).result();
+
+			expect(fetch.bodies[0]).toMatchObject({ reasoning_effort: "low", top_p: 0.8 });
+			expect(fetch.bodies[0]).not.toHaveProperty("temperature");
+		},
+	);
+
+	// Bundled rows carry baked compat, so a rule change reaches them only once models.json is regenerated.
+	it.each(["mistral-5-nano", "mistral-5-flash"])("omits temperature for bundled %s", async id => {
+		const model = getBundledModel<"openai-completions">("mistral", id);
+		const fetch = recordingFetch(deltaStream([{ content: "ok" }]));
+		await streamSimple(model, userContext(), {
+			apiKey: "test-key",
+			reasoning: Effort.Low,
+			temperature: 0,
+			topP: 0.8,
+			fetch,
+		}).result();
+
+		expect(fetch.bodies[0]).toMatchObject({ model: id, reasoning_effort: "low", top_p: 0.8 });
+		expect(fetch.bodies[0]).not.toHaveProperty("temperature");
+	});
+
+	it("still sends temperature to Mistral Small", async () => {
+		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
+		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
+	});
+
 	// Adjacent text blocks keep their byte sequence; the demoted-thinking separator is
 	// only inserted for blocks carrying the kDemotedThinking marker.
 	it.each<[string, AssistantMessage["content"], Partial<ResolvedOpenAICompat>, string]>([

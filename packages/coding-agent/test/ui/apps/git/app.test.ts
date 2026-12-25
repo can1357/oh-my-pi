@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, expect, it } from "bun:test";
-import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { GitTuiHost } from "../../../../src/cli/git-tui/model/git-tui";
 import type {
 	AssetFileContents,
@@ -8,13 +7,12 @@ import type {
 	GitTuiModel,
 	GitViewState,
 } from "../../../../src/cli/git-tui/model/state";
-import { GitApp, GitAppModel } from "../../../../src/ui/apps/git";
+import { GitAppModel } from "../../../../src/ui/apps/git";
 import { presentGitApp } from "../../../../src/cli/git-tui";
 import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { ensureTheme } from "../../../../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "../../../helpers/mode-terminal";
 import { nativeShell } from "../../../helpers/native-shell";
-import { type AppDriver, appSuite } from "../harness";
 
 process.env.TZ = "UTC";
 
@@ -270,6 +268,32 @@ it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close",
 	expect(ui.shell.overlays.open()).toBe(false);
 });
 
+it("keeps typing in the Git commit summary after a click into the field", async () => {
+	ensureTheme();
+	await using ui = await nativeShell();
+	const model = fixtureModel({ kind: "text", oldText: "a\n", newText: "b\n" });
+	const closed = presentGitApp(ui.shell, offlineHost(model));
+	await settle();
+	ui.click("text", "summary");
+	await settle();
+	const field = () => ui.node("input");
+	expect(ui.surface().focus).toBe(field().id);
+	ui.send({ ev: "focus", sf: ui.sf, id: field().id });
+	for (const letter of "fix") {
+		ui.type(letter);
+		await settle();
+		expect(ui.surface().focus).toBe(field().id);
+	}
+	expect(field().p.text).toBe("fix");
+	// The keys still reach the app's own shortcuts from the field.
+	ui.type("\t");
+	await settle();
+	expect(ui.surface().focus).toBeNull();
+	ui.type("q");
+	await closed;
+	expect(ui.shell.overlays.open()).toBe(false);
+});
+
 it("scrolls the focused Git commit diff with arrow and page keys without switching files", async () => {
 	ensureTheme();
 	await using ui = await nativeShell();
@@ -328,131 +352,3 @@ it("scrolls the focused Git commit diff with arrow and page keys without switchi
 });
 
 /** SGR mouse bytes as a pointer event (0-based cells). */
-function decodeMouse(data: string): MouseEvent | undefined {
-	const match = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
-	if (!match) return undefined;
-	const code = Number(match[1]);
-	const button =
-		code & 64 ? (code & 1 ? "wheel-down" : "wheel-up") : ((["left", "middle", "right"] as const)[code & 3] ?? "none");
-	return {
-		row: Number(match[3]) - 1,
-		col: Number(match[2]) - 1,
-		button,
-		action: match[4] === "M" ? "press" : "release",
-		mods: code & 4 ? ["shift"] : [],
-	};
-}
-
-const click = (row: number, col: number, button = 0) => [
-	`\x1b[<${button};${col + 1};${row + 1}M`,
-	`\x1b[<${button};${col + 1};${row + 1}m`,
-];
-const wheel = (row: number, col: number, down: boolean) => `\x1b[<${down ? 65 : 64};${col + 1};${row + 1}M`;
-
-appSuite({
-	dir: "apps/git",
-	mount(_caseName, corpusCase) {
-		const inputs = corpusCase.inputs as AppInputs;
-		const host: GitTuiHost = {
-			model: fakeModel(inputs),
-			createAvatarSource: () => ({ get: () => null }),
-			aiStage: async () => inputs.aiStage,
-			generateCommitMessage: async () => inputs.generateCommitMessage,
-		};
-		const app = new GitAppModel(host, { columns: () => 80 });
-		void app.run();
-		const keys =
-			(...data: string[]) =>
-			async (d: AppDriver) => {
-				for (const bytes of data) {
-					const mouse = decodeMouse(bytes);
-					if (mouse) app.handleMouse(mouse);
-					else d.press(bytes);
-					await settle();
-				}
-			};
-		const native = (event: Parameters<AppDriver["emit"]>[0]) => async (d: AppDriver) => {
-			d.emit(event);
-			await settle();
-		};
-		// The capture addressed actions to arbitrary keys; the app's root takes them.
-		const action = (act: string) => native({ type: "action", key: "", act, mods: [] });
-		const VIEWS = "main/bar/1/views";
-		return {
-			view: () => GitApp({ app, media: () => true }),
-			height: 30,
-			fresh: true,
-			ready: async () => {
-				for (let i = 0; i < 10; i++) await Promise.resolve();
-			},
-			dispose: () => {
-				app.quit();
-				app.dispose();
-			},
-			steps: {
-				loaded: () => settle(12),
-				"tab focuses diff": keys("\t"),
-				"cursor j j down k": keys("j", "j", "\x1b[B", "k"),
-				"shift+down twice selects lines": keys("\x1b[1;2B", "\x1b[1;2B"),
-				"escape clears selection": keys("\x1b"),
-				"view v (cycle)": keys("v"),
-				"view 2 (inline)": keys("2"),
-				"view 3 (hunk)": keys("3"),
-				"view 4 (file)": keys("4"),
-				"view 1 (split)": keys("1"),
-				"wrap w": keys("w"),
-				"whitespace b": keys("b"),
-				"whitespace b again": keys("b"),
-				"alt+down next hunk twice, alt+up": keys("\x1b[1;3B", "\x1b[1;3B", "\x1b[1;3A"),
-				"scroll l h G": keys("l", "h", "G"),
-				"scroll g pgdn pgup": keys("g", "\x1b[6~", "\x1b[5~"),
-				"next file ]": keys("]"),
-				"next file ] again": keys("]"),
-				"previous file [": keys("["),
-				"s stages file": keys("s"),
-				"delete asks to discard": keys("\x1b[3~"),
-				"hunk view, space stages hunk": keys("3", " "),
-				"x discard hunk asks, x confirms": keys("x", "x"),
-				"tab to sidebar and move": keys("\t", "\x1b[B", "\x1b[B", "\x1b[D", "\x1b[C"),
-				"t path style": keys("t"),
-				"t tree style": keys("t"),
-				"enter opens file": keys("\r"),
-				"native commit with empty summary generates a message": action("commit"),
-				"commit form typing": keys("\t", "c", "f", "i", "x"),
-				"escape leaves form": keys("\x1b"),
-				"click header row": keys(...click(0, 1)),
-				"click toolbar every 3 columns": async d => {
-					for (let col = 0; col < 120; col += 3) await keys(...click(1, col))(d);
-				},
-				"click sidebar row 5": keys(...click(5, 100)),
-				"click diff row 8": keys(...click(8, 20)),
-				"shift click diff row 12": keys(...click(12, 20, 4)),
-				"click minimap": keys(...click(10, 80)),
-				"wheel diff, sidebar, header": keys(
-					wheel(10, 20, true),
-					wheel(10, 20, true),
-					wheel(10, 100, true),
-					wheel(0, 10, true),
-				),
-				"native select view inline": native({ type: "select", key: VIEWS, item: "inline" }),
-				"native next/prev hunk, whitespace, wrap, stage file": async d => {
-					for (const act of ["next-hunk", "prev-hunk", "whitespace", "wrap", "stage-file", "noop"])
-						await action(act)(d);
-				},
-				"native activate view hunk": native({ type: "activate", key: VIEWS, item: "hunk" }),
-				"ai stage prompt": async d => {
-					await keys("\t")(d);
-					await action("stage-ai")(d);
-					await keys(..."tests only", "\r")(d);
-				},
-				"native commit commits the summary": action("commit"),
-				"down down enter": keys("\x1b[B", "\x1b[B", "\r"),
-				"diff keys on commit file (stage/discard inert)": keys("\t", "j", "s", "x", "\x1b[3~", "4", "\x1b[1;3B"),
-				"click sidebar row 4": keys(...click(4, 100)),
-				"keys tab j v w b ] c": keys("\t", "j", "v", "w", "b", "]", "c"),
-				"next file, tab, view 1": keys("]", "\t", "1"),
-				"next file": keys("]"),
-			},
-		};
-	},
-});

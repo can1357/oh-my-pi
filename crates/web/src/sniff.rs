@@ -236,10 +236,24 @@ pub fn classify(content_type: Option<&str>, url: &Url, prefix: &[u8]) -> Kind {
 	}
 	if media.is_empty()
 		|| starts(media.as_bytes(), b"text/")
+		|| ends(media, "+yaml")
 		|| one_of(media, &[
 			"application/javascript",
 			"application/x-javascript",
+			"application/ecmascript",
 			"application/x-www-form-urlencoded",
+			"application/x-sh",
+			"application/x-shellscript",
+			"application/x-csh",
+			"application/x-perl",
+			"application/x-python",
+			"application/x-ruby",
+			"application/x-httpd-php",
+			"application/yaml",
+			"application/x-yaml",
+			"application/toml",
+			"application/sql",
+			"application/x-tex",
 		])
 		|| generic && one_of(ext, &["txt", "text", "csv", "tsv", "log"])
 	{
@@ -296,5 +310,15 @@ mod tests {
 		assert_eq!(kind(Some("application/json"), "/demo.IPYNB?raw", b"{}"), Kind::Blob);
 		assert_eq!(kind(Some("application/x-ipynb+json"), "/v", b"{}"), Kind::Blob);
 		assert_eq!(kind(Some("application/octet-stream"), "/README.md", b"# Hello"), Kind::Markdown);
+	}
+
+	#[test]
+	fn script_and_config_media_types_read_as_text_unless_the_body_is_binary() {
+		let script = b"#!/bin/sh\necho hello\n";
+		assert_eq!(kind(Some("application/x-sh"), "/install.sh", script), Kind::Text);
+		assert_eq!(kind(Some("application/x-shellscript"), "/install", script), Kind::Text);
+		assert_eq!(kind(Some("application/yaml; charset=utf-8"), "/c.yml", b"a: 1\n"), Kind::Text);
+		assert_eq!(kind(Some("application/x-sh"), "/install.sh", b"#!/bin/sh\0\x7fELF"), Kind::Blob);
+		assert_eq!(kind(Some("application/x-executable"), "/install", script), Kind::Blob);
 	}
 }

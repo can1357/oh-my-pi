@@ -281,21 +281,21 @@ pub fn colorize_line(cells: &[RoleCell<'_>], theme: &Theme, mode: ColorMode) -> 
 	out
 }
 
-/// Colorize `text` with a direct hex color in any output mode. Used by
-/// renderers with per-cell color control (multi-series xycharts).
-pub fn colorize_text(text: &str, hex: &str, mode: ColorMode) -> String {
+/// Append `text` colorized with a direct hex color in any output mode to
+/// `out`. Used by renderers with per-cell color control (multi-series
+/// xycharts).
+pub fn push_colorized(out: &mut String, text: &str, hex: &str, mode: ColorMode) {
 	if mode == ColorMode::None || text.is_empty() {
-		return text.to_owned();
+		out.push_str(text);
+		return;
 	}
 	if mode == ColorMode::Html {
-		let mut out = String::new();
-		push_html_span(&mut out, hex, text);
-		return out;
+		push_html_span(out, hex, text);
+		return;
 	}
-	let mut out = ansi_fg(hex, mode);
+	out.push_str(&ansi_fg(hex, mode));
 	out.push_str(text);
 	out.push_str(RESET);
-	out
 }
 
 #[cfg(test)]

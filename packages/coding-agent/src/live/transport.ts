@@ -49,7 +49,7 @@ const STENCIL_START_TIMEOUT_MS = 30_000;
 /** Cloud relays OpenAI's `session.closed`: one hop more than Codex's sideband. */
 const STENCIL_USAGE_TIMEOUT_MS = 2_000;
 /** How Bun's WebSocket reports an upgrade answered with another status. */
-const UPGRADE_STATUS_PATTERN = /Expected 101 status code: (\d{3})/;
+export const UPGRADE_STATUS_PATTERN = /Expected 101 status code: (\d{3})/;
 const LIVE_ORIGINATOR = "Codex Desktop";
 const LIVE_CALL_ID_PATTERN = /^rtc_[\w-]+$/;
 /** Proxy scope of a custom live endpoint: `PI_PROXY_LIVE`, else `PI_PROXY`, else the standard variables. */
@@ -71,24 +71,53 @@ export function liveProviderOf(modelProvider: string | undefined): LiveProvider 
 	return undefined;
 }
 
+/** Whether a ChatGPT login can sign Codex calls. */
+export function hasCodexLogin(authStorage: AuthStorage): boolean {
+	return authStorage.credentials.hasOAuth(LIVE_PROVIDER);
+}
+
 /**
  * The live provider `choice` names: `auto` is Codex with an OpenAI Codex login, else Stencil Cloud with a
  * Stencil credential; with neither it fails, naming both.
  */
 export async function resolveLiveProvider(choice: LiveProviderChoice, authStorage: AuthStorage): Promise<LiveProvider> {
 	if (choice !== "auto") return choice;
-	if (authStorage.credentials.hasOAuth(LIVE_PROVIDER)) return "codex";
+	if (hasCodexLogin(authStorage)) return "codex";
 	if (await new StencilCredential(authStorage).resolve()) return "stencil";
 	throw new Error(
 		`Live voice needs an OpenAI Codex login (/login) or a Stencil account; ${StencilCredential.missingMessage}`,
 	);
 }
 
+/** `url` with its scheme as a WebSocket's: `ws` for `http`, else `wss`. */
+export function webSocketUrl(url: string): URL {
+	const socket = new URL(url);
+	socket.protocol = socket.protocol === "http:" ? "ws:" : "wss:";
+	return socket;
+}
+
 /** Stencil Cloud's live socket URL: `/v1/live/sessions` on the Cloud origin, as `ws(s)`. */
 export function stencilLiveSessionsUrl(): string {
-	const url = new URL(stencilCloudUrl(STENCIL_LIVE_PATH));
-	url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
-	return url.toString();
+	return webSocketUrl(stencilCloudUrl(STENCIL_LIVE_PATH)).toString();
+}
+
+/**
+ * Headers of a call's socket to Stencil Cloud: the Stencil credential and what attributes the call.
+ *
+ * Fails when no Stencil credential is stored.
+ */
+export async function stencilSocketHeaders(
+	authStorage: AuthStorage,
+	sessionId: string,
+): Promise<Record<string, string>> {
+	const token = await new StencilCredential(authStorage).resolve();
+	if (!token) throw new Error(`${STENCIL_LIVE_LABEL}: ${StencilCredential.missingMessage}`);
+	return {
+		Authorization: `Bearer ${token}`,
+		"User-Agent": USER_AGENT,
+		[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
+		[STENCIL_SESSION_HEADER]: sessionId,
+	};
 }
 
 /** A custom realtime server that replaces Codex for live calls (the `live.endpoint` setting). */
@@ -174,9 +203,8 @@ export interface LiveTransportOptions {
 	sessionId: string;
 	instructions: string;
 	/**
-	 * Voice id or display name; unset uses the account's selected voice. Codex resolves it against the
-	 * account's voice list, failing the connect when it names no voice there; Stencil Cloud and a custom
-	 * endpoint get it as is.
+	 * Voice id or display name; unset uses the account's selected voice. Codex checks the account's
+	 * voice list and additional realtime voices. Stencil Cloud and custom endpoints get it as is.
 	 */
 	voice?: string;
 	/** Earlier conversation the session starts with. */
@@ -192,6 +220,21 @@ export interface LiveTransportOptions {
 	 * keeps only the sideband.
 	 */
 	sdpOffer?: string;
+}
+
+/** A running live call as the session controller drives it, whichever way its audio travels. */
+export interface LiveCall {
+	/** SDP answer for a caller-owned peer; undefined for a call without one. */
+	readonly sdpAnswer: string | undefined;
+	/** Voice id the call was opened with; undefined when the account's selected voice is used. */
+	readonly voice: string | undefined;
+	/** Latest billable duration; `final` once no more can follow. */
+	readonly usage: { usage: LiveUsage; final: boolean } | undefined;
+	connect(): Promise<void>;
+	send(message: LiveClientMessage): Promise<void>;
+	setMuted(muted: boolean): Promise<void>;
+	/** Ends the call; `graceful` first asks a server that has one for its final usage. */
+	close(graceful?: boolean): Promise<void>;
 }
 
 /** Extracts the server-assigned `rtc_*` call ID from a signaling Location header. */
@@ -286,7 +329,9 @@ function parseLiveVoices(body: unknown): LiveVoice[] {
 	if (!isRecord(body) || !Array.isArray(body.voices)) return voices;
 	for (const entry of body.voices) {
 		if (!isRecord(entry) || typeof entry.voice !== "string") continue;
-		voices.push({ voice: entry.voice, name: typeof entry.name === "string" ? entry.name : entry.voice });
+		const voice = entry.voice.trim();
+		if (!voice) continue;
+		voices.push({ voice, name: typeof entry.name === "string" ? entry.name : voice });
 	}
 	return voices;
 }
@@ -307,7 +352,7 @@ function abortReason(signal: AbortSignal | undefined): Error {
  * WebRTC transport for a live session on Codex or a custom endpoint (Frameless Bidi), or on Stencil Cloud
  * (OpenAI's public dialect, adapted), with a native or caller-owned media peer.
  */
-export class LiveTransport {
+export class LiveTransport implements LiveCall {
 	readonly #options: LiveTransportOptions;
 	/** Prefix of user-facing errors: which server the call talks to. */
 	readonly #label: string;
@@ -331,6 +376,8 @@ export class LiveTransport {
 	#sendTail: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
+	/** Server events received while connecting, flushed once the transport is connected. */
+	#pendingEvents: LiveServerEvent[] = [];
 	/** Ends the open turns on Stencil Cloud once both transcripts go quiet. */
 	#turnQuiet: Timer | undefined;
 	readonly #abortListener: () => void;
@@ -401,6 +448,7 @@ export class LiveTransport {
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		if (!signaling) {
 			this.#state = "connected";
+			this.#flushPendingEvents();
 			return;
 		}
 		await this.#connectSideband(signaling.sideband);
@@ -414,6 +462,7 @@ export class LiveTransport {
 			this.#sideband?.send(JSON.stringify(update));
 		}
 		this.#state = "connected";
+		this.#flushPendingEvents();
 	}
 
 	#createPeer(): LiveWebRtcPeer {
@@ -467,8 +516,7 @@ export class LiveTransport {
 	 */
 	async #startStencil(offer: string): Promise<string> {
 		this.#voice = this.#options.voice?.trim() || undefined;
-		const token = await new StencilCredential(this.#options.authStorage).resolve();
-		if (!token) throw new Error(`${this.#label}: ${StencilCredential.missingMessage}`);
+		const headers = await stencilSocketHeaders(this.#options.authStorage, this.#options.sessionId);
 		this.#options.signal?.throwIfAborted();
 		const start = buildStencilSessionStart(this.#options.instructions, offer, {
 			voice: this.#voice,
@@ -476,12 +524,7 @@ export class LiveTransport {
 		});
 		const answer = await this.#openSideband({
 			url: stencilLiveSessionsUrl(),
-			headers: {
-				Authorization: `Bearer ${token}`,
-				"User-Agent": USER_AGENT,
-				[STENCIL_CLIENT_HEADER]: CLIENT_IDENTITY,
-				[STENCIL_SESSION_HEADER]: this.#options.sessionId,
-			},
+			headers,
 			proxyScope: STENCIL_PROVIDER,
 			start: JSON.stringify(start),
 		});
@@ -814,9 +857,24 @@ export class LiveTransport {
 			if (event.type === "error") this.#finishUsageWait?.();
 			return;
 		}
+		if (this.#state === "connecting" && event.type !== "error") {
+			this.#pendingEvents.push(event);
+			return;
+		}
 		try {
 			this.#options.callbacks.onEvent(event);
 		} catch {}
+	}
+
+	#flushPendingEvents(): void {
+		if (this.#pendingEvents.length === 0) return;
+		const pending = this.#pendingEvents.splice(0);
+		for (const event of pending) {
+			if (this.#state !== "connected") return;
+			try {
+				this.#options.callbacks.onEvent(event);
+			} catch {}
+		}
 	}
 
 	#handleLevels(input: number, output: number): void {
@@ -903,6 +961,7 @@ export class LiveTransport {
 			clearTimeout(this.#turnQuiet);
 			this.#turnQuiet = undefined;
 			this.#options.signal?.removeEventListener("abort", this.#abortListener);
+			this.#pendingEvents.length = 0;
 			this.#sideband = undefined;
 			this.#peer = undefined;
 			this.#state = "closed";

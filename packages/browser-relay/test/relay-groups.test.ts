@@ -8,15 +8,18 @@ const NONE = -1;
 let restoreChrome: () => void;
 let tabs: Map<number, number>;
 let saved: Map<number, string>;
+let popup: number | undefined;
 
-// Single-window Chrome model: closing the last tab leaves a group saved; ungrouping it deletes the group.
+// Chrome model with one normal window (1), and a popup window (2) holding the tab `popup`: closing the last tab leaves
+// a group saved; ungrouping it deletes the group.
 beforeEach(() => {
 	restoreChrome = preserveChrome();
 	tabs = new Map();
 	saved = new Map();
+	popup = undefined;
 	let nextGroup = 100;
 	const open = (id: number) => [...tabs.values()].includes(id);
-	const tab = (id: number, groupId: number) => ({ id, groupId, windowId: 1 });
+	const tab = (id: number, groupId: number) => ({ id, groupId, windowId: id === popup ? 2 : 1 });
 	const move = (ids: number | number[], groupId: number) => {
 		for (const id of [ids].flat()) {
 			const previous = tabs.get(id)!;
@@ -39,6 +42,7 @@ beforeEach(() => {
 			ungroup: async (ids: number | number[]) => move(ids, NONE),
 			remove: async (id: number) => tabs.delete(id),
 		},
+		windows: { get: async (id: number) => ({ id, type: id === 1 ? "normal" : "popup" }) },
 		tabGroups: {
 			TAB_GROUP_ID_NONE: NONE,
 			get: async (id: number) => ({ id, title: saved.get(id) }),
@@ -72,4 +76,14 @@ it("closes a tab in the user's own group without deleting the saved group", asyn
 	await removeTab(5);
 	expect([...saved.values()]).toEqual(["research"]);
 	expect(tabs.has(5)).toBe(false);
+});
+
+it("leaves a popup ungrouped and still groups the tabs after it", async () => {
+	popup = 1;
+	tabs.set(popup, NONE);
+	tabs.set(2, NONE);
+	const { grouped } = await groupRelayTabs([popup, 2], "omp", "cyan");
+	expect(tabs.get(popup)).toBe(NONE);
+	expect(grouped).toEqual({ "2": tabs.get(2)! });
+	expect([...saved.values()]).toEqual(["omp"]);
 });

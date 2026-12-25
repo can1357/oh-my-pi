@@ -74,6 +74,7 @@ import type {
 	WorkingSpec,
 } from "../ui/dock";
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
 	BlockOptions,
@@ -93,7 +94,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
-import type { BtwSpanMessage } from "./controllers/btw-controller";
+import type { BtwAsideStage, BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
@@ -695,7 +696,8 @@ export interface InteractiveModeContext {
 	 * thinking content.
 	 */
 	readonly effectiveHideThinkingBlock: boolean;
-	readonly assistantImagesVisible: boolean;
+	/** The view's settings for figures in answers. */
+	readonly figureDisplay: FigureDisplay;
 	/** Whether the viewed session's tables get charts: the main session's do, a focused subagent's do not. */
 	readonly tableChartsVisible: boolean;
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
@@ -929,7 +931,7 @@ export interface InteractiveModeContext {
 	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
 	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
 	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
-	 * the turn already produced output; the caller then stops it the ordinary way.
+	 * the turn already produced output or no user prompt started it; the caller then stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
@@ -1032,8 +1034,11 @@ export interface InteractiveModeContext {
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
-	/** Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in place). */
-	rebuildChatFromMessages(): void;
+	/**
+	 * Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in
+	 * place). `reuseRows`: in Tern, keep the rows whose message and presentation did not change (a compaction).
+	 */
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;
@@ -1165,6 +1170,8 @@ export interface InteractiveModeContext {
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
+	/** Whether an ask waits above the composer: a plain message sent then skips it, or with `interruptMode: wait` stays queued until it ends. */
+	readonly isAskWaiting: boolean;
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */
 	focusAsk(): boolean;
 	/** Cancels the ask waiting above the composer, as its Cancel does; false when none waits. */
@@ -1175,6 +1182,8 @@ export interface InteractiveModeContext {
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	/** Optimistically stages a mid-turn aside card immediately on Enter while allowing double-Enter bypass. */
+	stageBtwAside?(message: BtwSpanMessage): BtwAsideStage | undefined;
 	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
@@ -1194,6 +1203,12 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
+	/** The fold key (`app.btw.fold`, Alt+S): fold the newest mid-turn aside or /btw note, or open it again. */
+	handleBtwFoldKey(): boolean;
+	/** Tab on an empty draft: fold the newest open mid-turn aside (`steeringTarget: aside`); false when Tab is the composer's. */
+	handleBtwTabKey(): boolean;
+	/** Fold the run's latest mid-turn aside once answered (as an ask or approval prompt opens). */
+	foldAnsweredAside?(): void;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,

@@ -16,7 +16,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bash::ids::{JobId, Platform, Vpid};
+use crate::{
+	ascii::strip_prefix_ignore_case_bytes,
+	bash::ids::{JobId, Platform, Vpid},
+};
 
 /// A POSIX signal, by name (numbers differ per platform, see
 /// [`Signal::number`]).
@@ -243,14 +246,7 @@ impl Signal {
 			return Self::from_number(n, platform);
 		}
 		use strum::IntoEnumIterator;
-		let name = if spec
-			.get(..3)
-			.is_some_and(|s| s.eq_ignore_ascii_case(b"SIG"))
-		{
-			&spec[3..]
-		} else {
-			spec
-		};
+		let name = strip_prefix_ignore_case_bytes(spec, b"SIG").unwrap_or(spec);
 		if platform == Platform::Linux {
 			let offset = |bytes: &[u8]| -> Option<u8> {
 				if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
@@ -264,20 +260,14 @@ impl Signal {
 			if name.eq_ignore_ascii_case(b"RTMAX") {
 				return Self::from_number(64, platform);
 			}
-			if name
-				.get(..6)
-				.is_some_and(|s| s.eq_ignore_ascii_case(b"RTMIN+"))
-			{
-				let n = offset(&name[6..])?;
+			if let Some(rest) = strip_prefix_ignore_case_bytes(name, b"RTMIN+") {
+				let n = offset(rest)?;
 				return (n <= 30)
 					.then(|| Self::from_number(34 + n, platform))
 					.flatten();
 			}
-			if name
-				.get(..6)
-				.is_some_and(|s| s.eq_ignore_ascii_case(b"RTMAX-"))
-			{
-				let n = offset(&name[6..])?;
+			if let Some(rest) = strip_prefix_ignore_case_bytes(name, b"RTMAX-") {
+				let n = offset(rest)?;
 				return (n <= 30)
 					.then(|| Self::from_number(64 - n, platform))
 					.flatten();

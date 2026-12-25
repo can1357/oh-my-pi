@@ -40,6 +40,8 @@ export interface SelectSheetProps {
 	readonly icon?: string;
 	readonly noun?: string;
 	readonly layout?: TspPickerProps["layout"];
+	/** Where Tern places the sheet (default: centered). */
+	readonly anchor?: TspPickerProps["anchor"];
 	readonly items: Reactive<readonly TspPickerItem[]>;
 	readonly empty?: string;
 	/** Items in use; the first is selected at open (default: the first item). */
@@ -84,6 +86,7 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 				noun={props.noun ?? "options"}
 				size="md"
 				layout={props.layout ?? "rows"}
+				anchor={props.anchor}
 				preview="none"
 				query={() => (props.query === undefined ? null : read(props.query))}
 				cursor={() => (props.query === undefined ? undefined : (read(props.cursor) ?? 0))}

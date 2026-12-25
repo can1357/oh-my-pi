@@ -33,8 +33,8 @@ Before calling a compaction method, omp automatically trims stale copies of file
 When usage still crosses the trigger, omp walks `compaction.methodOrder` in order and falls through if a method is unavailable or fails. The default order is:
 
 1. `remote`: provider-native server compaction when the active route supports it.
-2. `snapcompact`: archives older history locally onto dense bitmap images for vision-capable models, with no summarization request.
-3. `handoff`: generates a structured continuation brief covering goals, decisions, progress, and next steps.
+2. `handoff`: generates a structured continuation brief covering goals, decisions, progress, and next steps, in the background and over the warm prompt cache.
+3. `snapcompact`: archives older history locally onto dense bitmap images for vision-capable models, with no summarization request.
 4. `shake`: replaces eligible bulky tool outputs and large blocks with short, recoverable `local://N.log` spill references without calling a model.
 5. `soft`: summarizes older history locally with a model.
 
@@ -116,7 +116,7 @@ compaction:
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `compaction.enabled` | `true` | Enables automatic context maintenance. Manual commands still work when `false`. |
-| `compaction.methodOrder` | `[remote, snapcompact, handoff, shake, soft]` | Ordered fallback list for automatic maintenance. |
+| `compaction.methodOrder` | `[remote, handoff, snapcompact, shake, soft]` | Ordered fallback list for automatic maintenance. |
 | `compaction.thresholdPercent` | `-1` | Trigger as a percentage (1–99). `-1` uses window minus reserve, capped at 690K tokens. |
 | `compaction.thresholdTokens` | `-1` | Fixed token trigger when positive; overrides `thresholdPercent`. |
 | `compaction.modelThresholds` | `{}` | Per-model map of `provider/model-id` or `provider/*` to a token base (`500000`), fixed trigger (`"f500000"`), or percentage (`"80%"`). |

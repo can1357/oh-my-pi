@@ -22,6 +22,7 @@ import { decorateContextImages } from "@oh-my-pi/pi-coding-agent/blob-broker/con
 import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
+	markTextFrames,
 	clampProviderContextImages,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { restoreEnvValue } from "../helpers/settings-test-state";
@@ -204,6 +205,7 @@ describe("provider context image budgets", () => {
 		["GPT on Cursor", CURSOR_GPT_MODEL, 60],
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
+		["Stencil Cloud", getBundledModel("stencil", "anthropic/claude-opus-5-5"), 90],
 		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
 		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
 		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
@@ -288,6 +290,113 @@ describe("provider context image budgets", () => {
 		expect(clampProviderContextImageBytes(context, model)).toBe(context);
 		expect(kept.length).toBeGreaterThan(5);
 		expect(kept.reduce((bytes, data) => bytes + data.length, 0)).toBeLessThan(limit);
+	});
+
+	describe("with eviction memory", () => {
+		// 13 images over UMANS's cap of 10 drop the oldest 2-image steps: images 0-3.
+		const images = (indices: number[]) => ctx(indices.map(i => user([text(`text-${i}`), image(`image-${i}`)], i)));
+		const all = seq(13, i => i);
+		const kept = seq(9, i => `image-${i + 4}`);
+
+		it("never brings an evicted image back when a request carries fewer images", () => {
+			const evicted = new Set<string>();
+			expect(imageData(clampProviderContextImages(images(all), UMANS_MODEL, undefined, evicted))).toEqual(kept);
+			// Image 0's result was pruned: the stateless clamp drops two steps of the rest and restores image 3.
+			const pruned = images(all.slice(1));
+			expect(imageData(clampProviderContextImages(pruned, UMANS_MODEL))).toEqual(seq(10, i => `image-${i + 3}`));
+			const clamped = clampProviderContextImages(pruned, UMANS_MODEL, undefined, evicted);
+			expect(imageData(clamped)).toEqual(kept);
+			expect(textData(clamped)).toEqual(
+				seq(12, i => (i < 3 ? [`text-${i + 1}`, omitted()] : [`text-${i + 1}`])).flat(),
+			);
+		});
+
+		it("keys images by content, so a message rebuilt between the clamps keeps its other images", () => {
+			const evicted = new Set<string>();
+			// 601 images over DeepSeek's 600: exactly the oldest, image `a` of the first message, goes.
+			const context = ctx([
+				user([text("first"), image("a"), image("b")], 0),
+				...seq(599, i => user([image(`image-${i}`)], i + 1)),
+			]);
+			const counted = clampProviderContextImages(context, DEEPSEEK_MODEL, 0, evicted);
+			expect(counted.messages[0].content).toEqual([text("first"), image("b"), text(omitted())]);
+			// A transform between the clamps (resize, decoration) rebuilds messages and their blocks; `b` now sits where
+			// `a` did, and the byte clamp must still keep it.
+			const rebuilt = ctx(
+				counted.messages.map(message =>
+					Array.isArray(message.content)
+						? { ...message, content: message.content.map(part => ({ ...part })) }
+						: message,
+				) as Message[],
+			);
+			const bytes = clampProviderContextImageBytes(rebuilt, DEEPSEEK_MODEL, 0, evicted);
+			expect(bytes.messages[0].content).toEqual([text("first"), image("b"), text(omitted())]);
+		});
+
+		it("keeps the sent prefix on a text-only turn after a result lost images in several batches", () => {
+			const model = { ...ANTHROPIC_MODEL, imageCountBudget: 5 };
+			const evicted = new Set<string>();
+			const turns: Message[] = [];
+			const send = (images: number) => {
+				const turn = turns.length;
+				turns.push(user([text(`turn ${turn}`), ...seq(images, i => image(`${turn}:${i}`))], turn));
+				return clampProviderContextImages(ctx([...turns]), model, undefined, evicted).messages;
+			};
+			send(3);
+			send(3);
+			const before = send(2);
+			expect(before[0].content).toEqual([text("turn 0"), text(omitted(3))]);
+			expect(send(0).slice(0, before.length)).toEqual(before);
+		});
+
+		it("drops the conversation's images before frames that replaced text", () => {
+			const claude = testModel(
+				"anthropic-messages",
+				"nanogpt",
+				"claude-opus-5-5",
+				"https://nano-gpt.com/api/v1",
+				200_000,
+			);
+			const frame = image("f".repeat(1_300_000));
+			markTextFrames([frame]);
+			const shots = ["a", "b", "c"].map(name => image(name.repeat(1_300_000)));
+			// 5.2 MB over the 4.5 MB nano-gpt.com takes, less the envelope: one screenshot goes.
+			const context = ctx([user([text("result"), frame], 0), ...shots.map((shot, i) => user([shot], i + 1))]);
+			expect(imageData(clampProviderContextImageBytes(context, claude, 0))).toEqual(
+				[frame, ...shots.slice(1)].map(part => part.data),
+			);
+		});
+
+		it("resends the same bytes after both clamps dropped images of one message", () => {
+			const model = { ...ANTHROPIC_MODEL, imageCountBudget: 5 };
+			const evicted = new Set<string>();
+			const large = (name: string) => image(name + "A".repeat(29_000_000));
+			const context = ctx([
+				user([text("first"), ...["a", "b", "c", "d"].map(large)], 0),
+				user([large("e")], 1),
+				user([large("f")], 2),
+			]);
+			const send = () =>
+				clampProviderContextImageBytes(clampProviderContextImages(context, model, 0, evicted), model, 0, evicted)
+					.messages;
+			const first = send();
+			expect(first[0].content).toEqual([text("first"), large("c"), large("d"), text(omitted(2))]);
+			expect(send()).toEqual(first);
+		});
+
+		it("keeps a byte-evicted image evicted when the context shrinks", () => {
+			const evicted = new Set<string>();
+			const fourteenMegabytes = "A".repeat(14_000_000);
+			const context = ctx(seq(3, i => user([text(`image-${i}`), image(fourteenMegabytes)], i)));
+			const clamped = clampProviderContextImageBytes(context, DEEPSEEK_MODEL, undefined, evicted);
+			expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
+			// Without the newest image the rest fit, and the stateless clamp resends image 0.
+			const shrunk = ctx(context.messages.slice(0, 2));
+			expect(clampProviderContextImageBytes(shrunk, DEEPSEEK_MODEL)).toBe(shrunk);
+			const sticky = clampProviderContextImageBytes(shrunk, DEEPSEEK_MODEL, undefined, evicted);
+			expect(imageData(sticky)).toEqual([fourteenMegabytes]);
+			expect(textData(sticky)).toEqual(["image-0", omitted(), "image-1"]);
+		});
 	});
 
 	it("keeps image-only tool results meaningful when every image block is dropped", () => {

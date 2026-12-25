@@ -65,7 +65,8 @@ behavior {
 	// controls; matching them by bare model id contaminates unrelated proxy
 	// models (a LiteLLM proxy serving `glm-5.3-flash`), so its rows are barred
 	// from seeding cross-provider bare-id enrichment references (#10932).
-	reference-isolated-providers "cline-pass"
+	// Fireworks Nexus's `auto` is a router; another gateway's `auto` is not it.
+	reference-isolated-providers "cline-pass" "fireworks-nexus"
 
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
@@ -105,6 +106,16 @@ behavior {
 		tier "chat" "gpt-5.3-codex"
 		fallback "spark" substring="-spark"
 		fallback "chat" substring="gpt-"
+	}
+	// Devin's daily and weekly quota windows do not meter SWE-2.1, SWE-2 and
+	// SWE-2 Flash in Devin Desktop and CLI on Pro, Max and Teams plans, with
+	// no end date (https://docs.devin.ai/desktop/models, updated 2026-12-08).
+	// SWE-2.1 Ultrafast is metered and the docs do not list SWE-2 Fast as free,
+	// so no substring fallback: the logical ids and raw effort uids are exact.
+	quota-tiers provider="devin" {
+		tier "swe-free" "swe-2" "swe-2-medium" "swe-2-high" "swe-2-max" \
+			"swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" \
+			"swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max"
 	}
 	// Subscription eligibility for model-aware Codex credential routing.
 	// GPT-6.1 Terra launched for Plus, Pro, Enterprise, and Edu, not Free/Go
@@ -193,6 +204,9 @@ behavior {
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
+	// Rune 26B-A4B is a System One decision model (0 output tokens) that rejects
+	// /chat/completions with 400 `unsupported_endpoint`.
+	exclude-models provider="fireworks-nexus" exact="rune"
 	// Text-chat transports cannot serve Xiaomi's audio-only models.
 	exclude-models provider="xiaomi" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-ams" substring="-tts" substring="-asr"
@@ -228,6 +242,11 @@ behavior {
 	// metadata-less non-chat rows behind the `<bifrost-provider>/` prefix.
 	exclude-models provider="bifrost" substring="embed" substring="rerank" substring="-tts" substring="transcribe" \
 		substring="whisper" substring="realtime" substring="/dall-e" substring="/gpt-image-" substring="moderation"
+	// Sarvam's sarvam-105b-conversations is a voice-agent variant with a 32K
+	// window and reasoning always off (docs.sarvam.ai/api/token-factory/models/
+	// sarvam-105b#conversational-variant): too small for a coding session's
+	// system prompt and tools.
+	exclude-models provider="sarvam" exact="sarvam-105b-conversations"
 	// SuperGrok's roster interleaves media models the chat picker cannot
 	// serve; the dedicated tool surfaces route them instead.
 	exclude-models provider="xai-oauth" exact="grok-imagine-image-quality" exact="grok-imagine-image-2.0" \
@@ -401,6 +420,7 @@ behavior {
 		limits "k3-256k" max-tokens=131072
 		limits "k3.1-pro" max-tokens=131072
 		limits "k3.1-pro-highspeed" max-tokens=131072
+		limits "k3.2-flash" max-tokens=131072
 		limits "kimi-for-coding" max-tokens=32768
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
@@ -410,6 +430,7 @@ behavior {
 		limits "k3-256k" max-tokens=131072
 		limits "k3.1-pro" max-tokens=131072
 		limits "k3.1-pro-highspeed" max-tokens=131072
+		limits "k3.2-flash" max-tokens=131072
 		limits "kimi-for-coding" max-tokens=32768
 		limits "kimi-for-coding-highspeed" max-tokens=32768
 	}
@@ -426,8 +447,6 @@ behavior {
 		limits "qwen4-max" context=1000000 max-tokens=262144
 		limits "deepseek-v4-flash" context=1000000 max-tokens=384000
 		limits "deepseek-v4-flash-0731" context=1000000 max-tokens=384000
-		limits "deepseek-v4.1-flash" context=1000000 max-tokens=393216
-		limits "deepseek-v4.1-flash-1017" context=1000000 max-tokens=393216
 		limits "deepseek-v4-pro-0813" context=1000000 max-tokens=384000
 		limits "deepseek-v3.2" context=131072 max-tokens=65536
 		limits "glm-5.1" context=202752 max-tokens=128000
@@ -481,13 +500,15 @@ behavior {
 		model "gemini-3.5-flash"
 		model "gemini-3-5-flash"
 		model "openai-codex/gpt-5.3-codex-spark"
+		model "openai-codex/gpt-6-luna"
+		model "gpt-6-luna"
 		model "gpt-5.3-codex-spark"
 		model "5.3-spark"
 		model "spark"
 		model "zai/glm-5.3-flash"
 		model "glm-5.3-flash"
-		model "gemini-3.1-flash-lite"
-		model "gemini-3-1-flash-lite"
+		model "gemini-3.5-flash-lite"
+		model "gemini-3-5-flash-lite"
 		model "flash-lite"
 		model "cerebras/gpt-oss-120b"
 		model "gpt-oss-120b"
@@ -501,8 +522,6 @@ behavior {
 		model "haiku"
 		model "openai-codex/gpt-5.6-luna"
 		model "gpt-5.6-luna"
-		model "openai-codex/gpt-5.4-mini"
-		model "gpt-5.4-mini"
 		model "-mini"
 		// Google routes plan users' background work to Flash-Lite, which draws the
 		// shared monthly allowance slowest; last, so no existing default moves.
@@ -510,8 +529,14 @@ behavior {
 	}
 	role-defaults "slow" {
 		model "stencil/openai/gpt-6.3-astra"
-		model "openai-codex/gpt-5.6-sol"
-		model "gpt-5.6-sol"
+		model "openai-codex/gpt-6.3-astra"
+		model "openai-codex/gpt-6.2-sol"
+		model "gpt-6.2-sol"
+		model "anthropic/claude-opus-5-6"
+		model "claude-opus-5-6"
+		model "claude-opus-5.6"
+		model "opus-5-6"
+		model "opus-5.6"
 		model "anthropic/claude-fable-5-2"
 		model "claude-fable-5-2"
 		model "claude-fable-5.2"
@@ -525,6 +550,9 @@ behavior {
 		model "anthropic/claude-fable-5"
 		model "claude-fable-5"
 		model "fable-5"
+		model "kimi-code/k3.1-pro"
+		model "kimi-k3.1-pro"
+		model "moonshotai/kimi-k3.1-pro"
 		model "kimi-code/k3"
 		model "kimi-k3"
 		model "moonshotai/kimi-k3"
@@ -539,11 +567,25 @@ behavior {
 		model "anthropic/claude-opus-5"
 		model "claude-opus-5"
 		model "opus-5"
+		model "gpt-5.6-sol"
 		model "gpt-5.5"
 		model "claude-opus-4-8"
 		model "claude-opus-4.8"
 		model "opus-4-8"
 		model "opus-4.8"
+	}
+	// Tried before the `slow` chain, which the coding agent appends. The advisor
+	// reviews the main model, so it prefers Fable to Opus 5.6, Anthropic's default.
+	role-defaults "advisor" {
+		model "stencil/openai/gpt-6.3-astra"
+		model "openai-codex/gpt-6.3-astra"
+		model "openai-codex/gpt-6.2-sol"
+		model "gpt-6.2-sol"
+		model "anthropic/claude-fable-5-2"
+		model "claude-fable-5-2"
+		model "claude-fable-5.2"
+		model "fable-5.2"
+		model "fable-5-2"
 	}
 	role-defaults "image" {
 		model "openai/gpt-image-2"
@@ -556,6 +598,7 @@ behavior {
 		// Subscription logins last, so no API-key provider's turn moves: an
 		// Antigravity CLI login generates through agy's own image tool.
 		model "antigravity-cli/gemini-nano-banana-3"
+		model "stencil/xai/grok-imagine-image-2.0"
 	}
 	role-defaults "web" {
 		model "web/parallel"

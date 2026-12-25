@@ -700,6 +700,7 @@ describe("OpenRouter model discovery", () => {
 		expect(model("deepseek/deepseek-v4-flash-0731").thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High },
 			defaultLevel: Effort.High,
 			requiresEffort: true,
 		});
