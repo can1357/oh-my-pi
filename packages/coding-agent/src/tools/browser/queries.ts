@@ -152,11 +152,20 @@ export function enrichElementQueries<T extends ElementHandle>(
 	return enriched;
 }
 
-/** What `tab.waitForText` tests text with: a string matches in any case, or all of the text with `exact`. */
-export function waitTextPattern(text: string | RegExp, exact = false): { source: string; flags: string } {
-	if (types.isRegExp(text)) return { source: text.source, flags: text.flags };
+/**
+ * What `tab.waitForText` tests text with: a string matches in any case, or all of the text with `exact`. Only a plain
+ * string is looked for `inShadow` roots: those texts are pieces of the page in no set order, which `exact`, an anchor
+ * or a lookahead would misread.
+ */
+export function waitTextPattern(
+	text: string | RegExp,
+	exact = false,
+): { source: string; flags: string; inShadow: boolean } {
+	if (types.isRegExp(text)) return { source: text.source, flags: text.flags, inShadow: false };
 	const literal = RegExp.escape(String(text));
-	return exact ? { source: `^${literal}$`, flags: "" } : { source: literal, flags: "i" };
+	return exact
+		? { source: `^${literal}$`, flags: "", inShadow: false }
+		: { source: literal, flags: "i", inShadow: true };
 }
 
 /** `tab.waitForText(…)` as its errors name it. */
@@ -166,13 +175,73 @@ export function waitTextLabel(text: string | RegExp): string {
 
 /**
  * Page-side: whether a {@link waitTextPattern} matches the trimmed text of `element` (the body when null). The page
- * runs the pattern, so one that backtracks for long cannot stall omp. Self-contained, so cmux embeds its source.
+ * runs the pattern, so one that backtracks for long cannot stall omp. That text leaves out open shadow roots, so
+ * `inShadow` then tries the `innerText` of the largest elements in them that hold no slot and no component: around
+ * one, `innerText` runs together text that something is shown between. Getters come from the prototypes because a
+ * form's own properties are its controls' names. Self-contained, so cmux embeds its source.
  */
-export function textMatches(element: Element | null, source: string, flags: string): boolean {
-	type TextNode = { innerText?: string; textContent: string | null };
-	const page = globalThis as unknown as { document: { body: TextNode | null } };
-	const node: TextNode | null = element ?? page.document.body;
-	return new RegExp(source, flags).test((node?.innerText ?? node?.textContent ?? "").trim());
+export function textMatches(element: Element | null, source: string, flags: string, inShadow: boolean): boolean {
+	type PageNode = { innerText?: string; textContent: string | null };
+	type Walker = { firstChild(): PageNode | null; nextSibling(): PageNode | null; nextNode(): PageNode | null };
+	// cmux runs this in the page's own world, where a page may have reused the name of a DOM class.
+	type PageClass<T = object> = { new (): object; prototype?: Partial<T> } | undefined;
+	const page = globalThis as unknown as {
+		document: { body: PageNode | null };
+		Document: PageClass<{ createTreeWalker(root: PageNode, show: number): Walker }>;
+		Node: PageClass;
+		Element: PageClass<{ checkVisibility(): boolean; getClientRects(): { length: number } }>;
+		HTMLElement: PageClass;
+	};
+	const target: PageNode | null = element ?? page.document.body;
+	const matches = (text: string) => new RegExp(source, flags).test(text.trim());
+	if (matches(target?.innerText ?? target?.textContent ?? "")) return true;
+	if (!inShadow || !target) return false;
+
+	const getter = (type: PageClass, name: string) =>
+		type?.prototype && Object.getOwnPropertyDescriptor(type.prototype, name)?.get;
+	const shadowRoot = getter(page.Element, "shadowRoot");
+	const localName = getter(page.Element, "localName");
+	const parentNode = getter(page.Node, "parentNode");
+	const innerText = getter(page.HTMLElement, "innerText");
+	const { checkVisibility, getClientRects } = page.Element?.prototype ?? {};
+	const createTreeWalker = page.Document?.prototype?.createTreeWalker;
+	if (!page.Element || !shadowRoot || !localName || !checkVisibility || !getClientRects) return false;
+	if (!page.HTMLElement || !innerText || !parentNode || !createTreeWalker) return false;
+	const { Element: PageElement, HTMLElement: PageHtmlElement } = page;
+	// An xpath `text()` selector finds a Text node, which holds no elements.
+	if (!(target instanceof PageElement)) return false;
+
+	const elementsIn = (root: PageNode) => createTreeWalker.call(page.document, root, 1);
+	// Slots, components (a closed root cannot be seen, so any custom element counts), and every element around one.
+	const interrupted = new Set<PageNode>();
+	const visit = (node: PageNode): boolean => {
+		const root: PageNode | null = shadowRoot.call(node);
+		const name: string = localName.call(node);
+		if (root || name === "slot" || name.includes("-")) {
+			for (let up = node; up && !interrupted.has(up); up = parentNode.call(up)) interrupted.add(up);
+		}
+		return !!root && (visitAll(root) || shows(root));
+	};
+	const visitAll = (parent: PageNode): boolean => {
+		const elements = elementsIn(parent);
+		for (let node = elements.nextNode(); node; node = elements.nextNode()) if (visit(node)) return true;
+		return false;
+	};
+	const shows = (parent: PageNode): boolean => {
+		const children = elementsIn(parent);
+		for (let child = children.firstChild(); child; child = children.nextSibling()) {
+			// The `innerText` of an element that is not rendered is its `textContent`, hidden text and all. WebKit's
+			// `checkVisibility` is true for one that no slot takes in; that one has no box.
+			const whole =
+				!interrupted.has(child) &&
+				child instanceof PageHtmlElement &&
+				checkVisibility.call(child) &&
+				getClientRects.call(child).length > 0;
+			if (whole ? matches(innerText.call(child)) : shows(child)) return true;
+		}
+		return false;
+	};
+	return visit(target) || visitAll(target);
 }
 
 /** Wait until text appears in the document body or a scoped element. */
@@ -183,12 +252,14 @@ export async function waitForPageText(
 ): Promise<void> {
 	const deadline = Date.now() + opts.timeout;
 	const { selector, signal } = opts;
-	const { source, flags } = waitTextPattern(text, opts.exact);
+	const { source, flags, inShadow } = waitTextPattern(text, opts.exact);
 	while (Date.now() <= deadline) {
 		try {
 			const found = selector
-				? await withFirst(page, selector, signal, false, handle => handle.evaluate(textMatches, source, flags))
-				: await untilAborted(signal, () => page.evaluate(textMatches, null, source, flags));
+				? await withFirst(page, selector, signal, false, handle =>
+						handle.evaluate(textMatches, source, flags, inShadow),
+					)
+				: await untilAborted(signal, () => page.evaluate(textMatches, null, source, flags, inShadow));
 			if (found) return;
 		} catch (error) {
 			// The text may well be on the page a navigation is bringing in; read that one on the next poll.
