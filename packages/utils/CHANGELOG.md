@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+
+### Added
+
+- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
