@@ -343,7 +343,7 @@ describe("InputController escape behavior", () => {
 			session: { isStreaming: true },
 		});
 		t.editor.setText("half a thought");
-		t.editor.node.handlers.onAction?.("interrupt", { type: "action", key: "", act: "interrupt", mods: [] } as never);
+		t.editor.node.handlers.onAction?.("interrupt", { type: "action", key: "", act: "interrupt", mods: [] });
 
 		expect(agent.abort.mock.calls).toEqual([[INTERRUPT]]);
 		expect(t.editor.expandedText()).toBe("half a thought");
@@ -368,7 +368,7 @@ describe("InputController escape behavior", () => {
 				key: "",
 				act: "composer.back",
 				mods: [],
-			} as never);
+			});
 
 			expect(chip === "btw" ? t.fn.handleBtwEscape : t.fn.handleTangentEscape).toHaveBeenCalledTimes(1);
 			expect(t.editor.expandedText()).toBe("half a thought");
