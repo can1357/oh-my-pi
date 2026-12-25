@@ -229,8 +229,13 @@ describe("browser.open on omp's WebKit host", () => {
 		// Straight to the supervisor: `browser.open` adds a deadline of its own that would race this one.
 		const browser = await registry.acquireBrowser({ kind: "webkit", path: host.executable }, { cwd: "/tmp" });
 		opened.push("wk-slow");
-		const failure = await rejectionOf(
-			supervisor.acquireTab("wk-slow", browser, { url: "https://slow.invalid/", timeoutMs: 1_000 }),
+		return String(
+			await rejectionOf(
+				supervisor.acquireTab("wk-slow", browser, {
+					url: "https://slow.invalid/page?sig=marker",
+					timeoutMs: 1_000,
+				}),
+			),
 		);
 	}
 
