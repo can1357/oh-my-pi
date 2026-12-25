@@ -1,5 +1,5 @@
 /** Labels a steering prompt that has not been sent yet. */
-export const BTW_INJECT_LABEL = "Send this request";
+export const BTW_INJECT_LABEL = "Send drafted request";
 
 /** Labels sending a topic's every question and answer, next to {@link BTW_INJECT_LABEL}. */
 export const BTW_STEER_LABEL = "Send whole side chat";
