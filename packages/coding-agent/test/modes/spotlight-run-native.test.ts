@@ -1,8 +1,10 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { RpcClosedError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import type { SpotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import type { TspEvent, TspPickerProps } from "@oh-my-pi/pi-wire";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { setSymbolPreset, setTerminalSymbolPreset } from "../../src/ui/theme/service";
 import { type NativeNode, type NativeSurface, nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
 
@@ -252,6 +254,85 @@ describe("Spotlight results of a work run", () => {
 		viewAnother(SessionManager.create(dir, `${dir}/agent`));
 		mode.clearTransientSessionUi({ viewOnly: true });
 		await until(() => overlays(ui).length === 0);
+	});
+
+	describe("in a started session", () => {
+		// A natively started frame switches the process to the nerd symbols.
+		afterEach(async () => {
+			await setTerminalSymbolPreset(undefined);
+			await setSymbolPreset(undefined);
+		});
+
+		/** Start the session natively with one answered turn, and open the chooser over its run's two results. */
+		async function openChooser() {
+			const { mode, session, term } = harness;
+			const { sessionManager } = session;
+			sessionManager.appendMessage({ role: "user", content: "run both", timestamp: 1 });
+			sessionManager.appendMessage(createAssistantMessage("both ran"));
+			await sessionManager.ensureOnDisk();
+			const start = term.frame.start.bind(term.frame);
+			const ui = await nativeShell(mode.shell, {
+				start: async driver => {
+					vi.spyOn(term.frame, "start").mockImplementation(options => start({ ...options, driver, native: true }));
+					await mode.init({ suppressWelcomeIntro: true });
+				},
+			});
+			await mode.renderInitialMessages();
+			call("bash", "c1", { command: "one" }, await shaped(100, "main one\nrest"));
+			call("bash", "c2", { command: "two" }, await shaped(50, "main two\nrest"));
+			clickTotal(ui);
+			await shows(ui, "picker");
+			return ui;
+		}
+
+		it.each([
+			{
+				change: "Fork from here",
+				run: async (ui: NativeUi) => {
+					const prompt = ui.surface().main.find(node => node.p.role === "omp.user");
+					if (!prompt) throw new Error("no prompt to fork from");
+					ui.send({ ev: "action", sf: ui.sf, id: prompt.id, act: "fork-turn" });
+				},
+			},
+			{
+				change: "Branch into chat",
+				run: async () => {
+					const { sessionManager } = harness.session;
+					const answer = createAssistantMessage("because");
+					const leaf = sessionManager.getLeafId()!;
+					await harness.mode.handleBtwBranch("why?", answer, leaf, sessionManager.getSessionId());
+				},
+			},
+			{ change: "a whole-session fork", run: async () => void (await harness.session.fork()) },
+			{
+				change: "a move off a session file replaced on disk",
+				run: async () => {
+					const { sessionManager } = harness.session;
+					await Bun.write(sessionManager.getSessionFile()!, "not this session\n");
+					await sessionManager.rewriteEntries();
+				},
+			},
+		])("closes the chooser on $change and hands the keys back to the composer", async ({ run }) => {
+			await using ui = await openChooser();
+			const { sessionManager } = harness.session;
+			const before = sessionManager.getSessionId();
+			await run(ui);
+			await until(() => sessionManager.getSessionId() !== before);
+			await until(() => overlays(ui).length === 0);
+			ui.type("next");
+			expect(ui.node("editor").p.text).toBe("next");
+		});
+
+		it("keeps the chooser through a rebuild of the same session's transcript", async () => {
+			const { mode } = harness;
+			await using ui = await openChooser();
+			mode.rebuildChatFromMessages();
+			await mode.renderInitialMessages({ clearTerminalHistory: true });
+			expect(overlays(ui)).toEqual(["picker"]);
+			pick(ui, "bash · two");
+			await shows(ui, "omp.overlay.spotlight");
+			expect(JSON.stringify(ui.node("code").p)).toContain("main two");
+		});
 	});
 
 	it("opens no original read for a session that has left the view", async () => {
