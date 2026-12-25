@@ -12,7 +12,7 @@
  * Implementations: `daemon/modules/agents.ts` (room), `irc/mesh.ts` (instance).
  */
 import type { AgentStatus } from "../registry/agent-hub-types";
-import type { IrcDeliveryReceipt } from "./irc-types";
+import type { IrcDeliveryReceipt, IrcMessage } from "./irc-types";
 
 /** Daemon module kind and `caps` key. */
 export const AGENT_MESH_KIND = "agents";
@@ -54,17 +54,31 @@ export interface MeshPeer extends MeshState {
 	pid: number;
 }
 
+/**
+ * Marks of an {@link IrcMessage} that cross the mesh: the recipient's instance
+ * decides by them whether the message asks for an answer.
+ */
+export type MeshMarks = Pick<IrcMessage, "progress" | "wakeRelay">;
+
+/** The marks set on `message`, and nothing else of it. */
+export function meshMarks(message: MeshMarks): MeshMarks {
+	return {
+		...(message.progress ? { progress: true } : {}),
+		...(message.wakeRelay ? { wakeRelay: true } : {}),
+	};
+}
+
 /** Instance → room. */
 export type MeshUp =
 	| { t: "state"; state: MeshState }
-	| { t: "send"; id: string; toPid: number; to: string; from: string; body: string; progress?: boolean }
+	| ({ t: "send"; id: string; toPid: number; to: string; from: string; body: string } & MeshMarks)
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Room → instance. */
 export type MeshDown =
 	| { t: "roster"; peers: MeshPeer[] }
 	| { t: "peer"; peer: MeshPeer }
-	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
+	| ({ t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string } & MeshMarks)
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */

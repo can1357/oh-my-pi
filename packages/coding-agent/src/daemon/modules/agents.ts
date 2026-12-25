@@ -13,6 +13,7 @@ import {
 	AGENT_MESH_VERSION,
 	lineReader,
 	type MeshDown,
+	meshMarks,
 	type MeshPeer,
 	type MeshUp,
 } from "../../irc/mesh-protocol";
@@ -132,7 +133,7 @@ class RoomUnit implements ModuleUnit {
 					from: message.from,
 					to,
 					body: message.body,
-					...(message.progress ? { progress: true } : {}),
+					...meshMarks(message),
 				});
 				return;
 			}

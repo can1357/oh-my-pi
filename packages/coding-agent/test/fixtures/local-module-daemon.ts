@@ -16,6 +16,8 @@ export const delivered = (): Promise<void> => Bun.sleep(0);
 /** An in-memory tunnel to `unit`; returns the client's end. */
 function attachTunnel(unit: ModuleUnit, client: ModuleClient): DaemonTunnel {
 	const encoder = new TextEncoder();
+	/** Chunks that reached the client before it called `start`. */
+	const early: Uint8Array[] = [];
 	let toUnit: ((chunk: Uint8Array) => void) | undefined;
 	let toClient: ((chunk: Uint8Array) => void) | undefined;
 	let unitClosed: (() => void) | undefined;
@@ -37,7 +39,7 @@ function attachTunnel(unit: ModuleUnit, client: ModuleClient): DaemonTunnel {
 	};
 	const unitEnd: ModuleTunnel = {
 		client,
-		send: data => deliver(() => toClient, data),
+		send: data => deliver(() => toClient ?? (chunk => early.push(chunk)), data),
 		drained: () => Promise.resolve(),
 		start(onData, onClose) {
 			toUnit = onData;
@@ -53,6 +55,7 @@ function attachTunnel(unit: ModuleUnit, client: ModuleClient): DaemonTunnel {
 		start(onData, onClose) {
 			toClient = onData;
 			clientClosed = onClose;
+			for (const chunk of early.splice(0)) onData(chunk);
 		},
 		close,
 		ref() {},
@@ -93,11 +96,16 @@ export class LocalModuleDaemon {
 
 	async release(): Promise<void> {}
 
-	async attach(): Promise<DaemonTunnel> {
+	attach(): Promise<DaemonTunnel> {
+		return this.attachAs(process.pid);
+	}
+
+	/** Attach as the process `pid`, for units that tell their clients apart by pid. */
+	async attachAs(pid: number): Promise<DaemonTunnel> {
 		if (!this.#unit) throw new Error("attach before open");
 		const tunnel = attachTunnel(await this.#unit, {
 			connectionId: `tunnel-${this.tunnels.length}`,
-			pid: process.pid,
+			pid,
 			build: "test",
 		});
 		this.tunnels.push(tunnel);

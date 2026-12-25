@@ -7,7 +7,7 @@
  * without a daemon (or one lacking the `agents` module) the mesh stays empty
  * and every remote send fails with a clear receipt.
  */
-import type { IrcDeliveryReceipt } from "./irc-types";
+import type { IrcDeliveryReceipt, IrcMessage } from "./irc-types";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
@@ -22,6 +22,8 @@ import {
 	formatPeerAddress,
 	lineReader,
 	type MeshDown,
+	type MeshMarks,
+	meshMarks,
 	type MeshPeer,
 	type MeshSubagent,
 	type MeshUp,
@@ -134,8 +136,8 @@ export class AgentMesh {
 		return address.id ? `${title}/${address.id}` : title;
 	}
 
-	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
-	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
+	/** Deliver a local agent's `message` to a remote agent; resolves with the recipient's receipt. */
+	send(to: PeerAddress, message: Pick<IrcMessage, "from" | "body"> & MeshMarks): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
 		const tunnel = this.#tunnel;
 		if (!tunnel)
@@ -164,9 +166,9 @@ export class AgentMesh {
 			id,
 			toPid: to.pid,
 			to: to.id ?? MAIN_AGENT_ID,
-			from,
-			body,
-			...(progress ? { progress } : {}),
+			from: message.from,
+			body: message.body,
+			...meshMarks(message),
 		});
 		return promise;
 	}
@@ -352,7 +354,7 @@ export class AgentMesh {
 					to: message.to,
 					body: message.body,
 					localOnly: true,
-					...(message.progress ? { progress: true } : {}),
+					...meshMarks(message),
 				});
 			} catch (error) {
 				receipt = { to: message.to, outcome: "failed", error: toError(error).message };
