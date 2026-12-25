@@ -279,3 +279,109 @@ describe("persisted roster latch semantics", () => {
 		expect(r.scans("a/main.jsonl")).toBe(3);
 	}, 10_000);
 });
+
+describe("persisted roster refresh of the root's Vibe children", () => {
+	const vibeSpawn = (id: string) =>
+		JSON.stringify({
+			type: "custom",
+			customType: "vibe-session-lifecycle",
+			id: `spawn-${id}`,
+			parentId: null,
+			timestamp: "2026-08-25T10:00:02.000Z",
+			data: {
+				version: 1,
+				ownerId: "Main",
+				parentSessionId: "main",
+				action: "spawn",
+				id,
+				cli: "fast",
+				agent: "sonic",
+				childSessionFile: `${id}.jsonl`,
+				createdAt: 1,
+			},
+		});
+	const filler = (length: number) =>
+		JSON.stringify({
+			type: "message",
+			id: "long",
+			parentId: null,
+			timestamp: "2026-08-25T10:00:03.000Z",
+			message: { role: "user", content: [{ type: "text", text: "x".repeat(length) }] },
+		});
+	const HEADER_LINE = `${header("main")}\n`;
+	/** Filler text that starts the line after it 32 bytes before the end of the scan's first 1 MiB read. */
+	const FILLER_TEXT = 1024 * 1024 - 32 - HEADER_LINE.length - filler(0).length - 1;
+
+	/** Counts the bytes every `FileHandle` reads from here on, however its reader opened it; `file` only supplies the prototype. */
+	async function watchReads(file: string): Promise<() => Promise<number>> {
+		const probe = await fsp.open(file);
+		const proto: fs.promises.FileHandle = Object.getPrototypeOf(probe);
+		await probe.close();
+		const read = vi.spyOn(proto, "read");
+		return async () => {
+			let bytes = 0;
+			for (const result of read.mock.results) bytes += ((await result.value) as { bytesRead: number }).bytesRead;
+			return bytes;
+		};
+	}
+
+	/** A root whose Vibe spawn record crosses a read boundary, and a live `Worker` the first scan records as this root's, already scanned. */
+	async function scannedRoot() {
+		const r = await roster({
+			"main.jsonl": `${HEADER_LINE}${filler(FILLER_TEXT)}\n${vibeSpawn("EarlyVibe")}\n`,
+			"main/Worker.jsonl": transcript(),
+			"main/EarlyVibe.jsonl": transcript(),
+		});
+		r.registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: r.at("main/Worker.jsonl"),
+			status: "running",
+		});
+		await r.ensure("main.jsonl");
+		expect(r.registry.get("EarlyVibe")).toBeUndefined();
+		await Bun.write(r.at("main/LateVibe.jsonl"), transcript());
+		return r;
+	}
+
+	it("reads only what the root appended when a finished subagent's refresh rescans it", async () => {
+		const r = await scannedRoot();
+		// The session loader reads a record spread over several lines, with its tag spelled through escapes.
+		const late = JSON.stringify(JSON.parse(vibeSpawn("LateVibe")), null, 2);
+		await fsp.appendFile(
+			r.at("main.jsonl"),
+			`${late.replace("vibe-session-lifecycle", "vibe\\u002dsession-lifecycle")}\n`,
+		);
+		const bytesRead = await watchReads(r.at("main.jsonl"));
+		// The one-shot worker finishes: the next refresh rescans the root's tree to park its transcript.
+		r.registry.unregister("Worker");
+		await r.ensure("main.jsonl");
+
+		expect(r.scans("main.jsonl")).toBe(2);
+		expect(r.registry.get("Worker")?.status).toBe("parked");
+		expect(r.registry.get("EarlyVibe")).toBeUndefined();
+		expect(r.registry.get("LateVibe")).toBeUndefined();
+		expect(await bytesRead()).toBeLessThan(FILLER_TEXT);
+	});
+
+	it("reads a root replaced by a rename afresh", async () => {
+		const r = await scannedRoot();
+		// A rewrite of the same length and ending moves a spawn record before where the last scan stopped reading.
+		const late = vibeSpawn("LateVibe");
+		const staged = r.at("main.jsonl.tmp");
+		await Bun.write(
+			staged,
+			`${HEADER_LINE}${late}\n${filler(FILLER_TEXT - late.length - 1)}\n${vibeSpawn("EarlyVibe")}\n`,
+		);
+		await fsp.rename(staged, r.at("main.jsonl"));
+		r.registry.unregister("Worker");
+		await r.ensure("main.jsonl");
+
+		expect(r.registry.get("Worker")?.status).toBe("parked");
+		expect(r.registry.get("EarlyVibe")).toBeUndefined();
+		expect(r.registry.get("LateVibe")).toBeUndefined();
+	});
+});
