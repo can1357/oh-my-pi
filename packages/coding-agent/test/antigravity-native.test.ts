@@ -65,6 +65,20 @@ test("uses the explicit CLI cwd and binds each SDK request to its own root or ch
 	]);
 	if (code !== 0) throw new Error(`Antigravity CLI probe exited with ${code}: ${stderr}`);
 	expect(stdout).toContain("TEXT:CLI_OK:false");
+	expect(
+		JSON.parse(
+			stdout
+				.split("\n")
+				.find(line => line.startsWith("HUB:"))!
+				.slice(4),
+		),
+	).toEqual({
+		parent: "Main",
+		agent: "research",
+		count: 1,
+		roles: ["user", "assistant", "toolResult", "assistant"],
+		last: [{ type: "text", text: "HUB_CHILD_RESULT" }],
+	});
 	expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
 		roots: ["parent-root", "child-root", "parent-root", "child-root", "parent-root:replaced"],
 		forbidden: expect.stringContaining("No linked Antigravity account"),

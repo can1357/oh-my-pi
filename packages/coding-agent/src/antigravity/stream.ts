@@ -117,6 +117,7 @@ export function streamChat(
 ) {
 	const tools = requestedTools(context, options);
 	const dialect = preferredDialect(model.id);
+	const agentPrompt = context.systemPrompt?.findLast(block => block.startsWith("⁂ Role\n"));
 	const stream = new AssistantMessageEventStream();
 	const output = tools?.length ? wrapInbandToolStream(stream, tools, dialect, undefined, false, model) : stream;
 	const answer: AssistantMessage = {
@@ -141,12 +142,13 @@ export function streamChat(
 		stream.push({ type: "text_delta", contentIndex: 0, delta, partial: answer });
 	};
 	void (async () => {
+		const instructions = agentPrompt ? [agentPrompt] : [];
 		const wire = tools?.length
 			? {
-					systemPrompt: inbandSystemPrompt([], renderInbandToolPrompt(tools, dialect), dialect, model),
+					systemPrompt: inbandSystemPrompt(instructions, renderInbandToolPrompt(tools, dialect), dialect, model),
 					messages: encodeInbandToolHistory(context.messages, dialect, tools, model),
 				}
-			: { ...context, systemPrompt: [] };
+			: { ...context, systemPrompt: instructions };
 		await execute({
 			model,
 			context: wire,

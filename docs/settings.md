@@ -1146,6 +1146,12 @@ If the composer is empty when a turn ends, omp can ask the active model to predi
 
 ### Providers and services
 
+#### Antigravity roles and agents
+
+Choose an advertised `antigravity/<model>` in `/model` → Roles. Chat models work for chat roles, custom roles and Judge. Image needs a generation model; Web, Speech and Dictation need their own matching capabilities. Selecting a chat model does not add those capabilities.
+
+`/agents` → New Agent creates a definition, not a new bundled type. Native ACP sessions load the project's agents before user agents, then the bundled `task`, `sonic`, `scout`, `reviewer` and `security-reviewer`. Start a fresh ACP session to pick up changed definitions. Native children use compatible tools only. For OMP-specific tools, cross-provider models and exact effort settings use OMP's `task` tool. Native subagents with a conversation ID appear in Agent Hub with a transcript when the session supports background agents.
+
 #### Migrating from `antigravity-cli`
 
 Existing OAuth credentials from `antigravity-cli` are imported once per process into isolated `antigravity` account homes. The import does not open a browser, change the legacy login, or overwrite a newer token. The first provider request waits for it to finish.

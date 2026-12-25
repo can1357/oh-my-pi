@@ -72,6 +72,9 @@ export function registerSessionBuiltinProviders(
 	if (
 		selectedProvider === provider ||
 		registry.authStorage.credentials.hasOAuth(provider) ||
+		Object.values(settings.getModelRoles()).some(role =>
+			resolveConfiguredModelPatterns(role, settings).some(namesProvider),
+		) ||
 		restore.some(namesProvider) ||
 		(parentFallback && namesProvider(parentFallback)) ||
 		resolveConfiguredModelPatterns(patterns, settings).some(selector => {

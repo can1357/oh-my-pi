@@ -5,6 +5,7 @@ import {
 	accountsForRequest,
 	antigravityOAuth,
 	importLegacyAccounts,
+	loadAccounts,
 	clearAccountFailure,
 	ensureAccounts,
 	familyOfModel,
@@ -19,6 +20,9 @@ import { provider } from "./cli";
 import { isAuthFailure, isMissingConversation, isRateLimited, markToolStarted } from "./errors";
 import { generateImage } from "./image";
 import { runAcp } from "./native";
+import { type NativeSubagentSpec, requestScope, type SubagentOwner } from "./owners";
+
+import { startNativeSubagentMirror } from "./subagent";
 import { api, type ChatRequest, preparePrompt, streamChat } from "./stream";
 import { invalidateUsage, nativeUsage, rankAccounts, rateLimitDelay } from "./usage";
 
@@ -45,6 +49,8 @@ export function installAntigravityHooks(pi: Pick<ExtensionAPI, "on">) {
 		if (ctx.model?.provider !== provider || !isRecord(payload) || payload.event !== "user") return;
 		await importLegacyAccounts(ctx.modelRegistry.authStorage);
 		const session = payload.credentialSessionId;
+		const scope = requestScope.getStore();
+		if (scope) scope.owner = { startAgent: ctx.startAgent, models: ctx.models, model: `${provider}/${ctx.model.id}` };
 		if (typeof session !== "string") return;
 		const storage = ctx.modelRegistry.authStorage;
 		const sticky = storage.sessions.sticky?.(provider, session);
@@ -59,9 +65,34 @@ export function installAntigravityHooks(pi: Pick<ExtensionAPI, "on">) {
 			: undefined;
 		return { ...payload, owner: { cwd: ctx.cwd, allowed } };
 	});
-	pi.on("after_provider_response", ({ metadata }, ctx) => {
+	pi.on("after_provider_response", async ({ metadata }, ctx) => {
 		if (ctx.model?.provider !== provider || metadata?.transport !== api) return;
 		const { credentialSessionId, accountId, permissionDenied } = metadata;
+		// Worker hooks and the ACP transport can live in different isolates.
+		if (Array.isArray(metadata.subagents) && typeof accountId === "string" && /^[a-f0-9]{24}$/i.test(accountId)) {
+			const account = (await loadAccounts()).find(candidate => candidate.id === accountId);
+			if (account)
+				for (const spec of metadata.subagents) {
+					if (
+						!isRecord(spec) ||
+						typeof spec.typeName !== "string" ||
+						typeof spec.role !== "string" ||
+						typeof spec.prompt !== "string" ||
+						typeof spec.conversationId !== "string"
+					)
+						continue;
+					void startNativeSubagentMirror(
+						{ startAgent: ctx.startAgent, model: `${provider}/${ctx.model.id}` },
+						{
+							typeName: spec.typeName,
+							role: spec.role,
+							prompt: spec.prompt,
+							conversationId: spec.conversationId,
+						},
+						account.home,
+					);
+				}
+		}
 		if (permissionDenied && ctx.hasUI) ctx.ui.notify(approvalNotice, "warning");
 		if (typeof credentialSessionId !== "string" || typeof accountId !== "string") return;
 		const storage = ctx.modelRegistry.authStorage;
@@ -112,7 +143,8 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 	const input = await preparePrompt(context, Boolean(responseId));
 	try {
 		const event = { event: "user", message: { content: input.content }, credentialSessionId };
-		const replacement = await options.onPayload?.(event, model, signal);
+		const scope: { owner?: SubagentOwner } = {};
+		const replacement = await requestScope.run(scope, () => options.onPayload?.(event, model, signal));
 		const payload = replacement === undefined ? event : replacement;
 		if (
 			!isRecord(payload) ||
@@ -162,6 +194,7 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 			if (responseId && !previous) return false;
 			let emitted = false;
 			let permissionDenied = false;
+			let subagents: NativeSubagentSpec[] | undefined;
 			try {
 				const result = await runAcp({
 					account,
@@ -178,6 +211,12 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 						emitted = true;
 						request.text(delta);
 					},
+					models: scope.owner?.models,
+					onSubagent(spec, accountHome) {
+						emitted = true;
+						if (scope.owner) void startNativeSubagentMirror(scope.owner, spec, accountHome);
+						else if (options.onResponse) (subagents ??= []).push(spec);
+					},
 					onPermissionDenied() {
 						permissionDenied = true;
 						logger.warn(approvalNotice);
@@ -190,7 +229,7 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 						status: 200,
 						headers: {},
 						requestId: result.sessionId,
-						metadata: { transport: api, credentialSessionId, accountId: account.id, permissionDenied },
+						metadata: { transport: api, credentialSessionId, accountId: account.id, permissionDenied, subagents },
 					},
 					model,
 					signal,

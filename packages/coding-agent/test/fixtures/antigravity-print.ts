@@ -64,10 +64,7 @@ const locked =
 	args.includes("--sandbox") &&
 	(agent === "agy-image"
 		? profile.includes("inheritCustomizations: false") && profile.includes("excludeDefaultComponents: true")
-		: profile.includes("inheritCustomizations: true") &&
-			profile.includes("excludeDefaultComponents: false") &&
-			profile.includes("write_to_file") &&
-			profile.includes("run_command"));
+		: profile.includes("invoke_subagent") && !profile.includes("write_to_file") && !profile.includes("run_command"));
 let sessionId = "";
 const config = [
 	{
@@ -207,6 +204,65 @@ for await (const chunk of Bun.stdin.stream()) {
 			const input: string = params.prompt.map((part: any) => part.text ?? "").join("\n");
 			await Bun.write(lastPromptFile, input);
 			promptCount++;
+			if (input.trimEnd().endsWith("HUB_PROBE")) {
+				if (
+					!input.includes("TUI_HUB_PROBE") &&
+					(!input.includes("Check the assignment") || input.includes("System prompt"))
+				) {
+					result(message.id, "cancelled");
+					return;
+				}
+				const conversation_id = crypto.randomUUID();
+				const log = path.join(
+					os.homedir(),
+					".gemini",
+					"antigravity-cli",
+					"brain",
+					conversation_id,
+					".system_generated",
+					"logs",
+					"transcript.jsonl",
+				);
+				const row = {
+					type_name: "research",
+					role: "HubProbe",
+					initial_prompt: "Report a finding",
+					conversation_id,
+					log_uri: `file://${log}`,
+				};
+				tool("invoke_subagent", "pending");
+				const update = {
+					sessionUpdate: "tool_call_update",
+					toolCallId: "invoke_subagent",
+					status: "completed",
+					rawInput: { subagents: [row] },
+				};
+				send({ method: "session/update", params: { sessionId, update } });
+				send({ method: "session/update", params: { sessionId, update } });
+				await Bun.write(
+					log,
+					[
+						{ source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "hidden" },
+						{
+							type: "PLANNER_RESPONSE",
+							status: "DONE",
+							tool_calls: [{ name: "view_file", args: { Path: "readme" } }],
+						},
+						{ type: "GENERIC", status: "DONE", content: "body" },
+						{
+							type: "PLANNER_RESPONSE",
+							status: "DONE",
+							content: "HUB_CHILD_RESULT",
+							input_tokens: 3,
+							output_tokens: 2,
+						},
+					]
+						.map(row => JSON.stringify(row))
+						.join("\n") + "\n",
+				);
+				finishText(message.id, "HUB_PARENT_RESULT");
+				return;
+			}
 			if (input === "hold") {
 				const until = Date.now() + 5000;
 				while (!cancelled && Date.now() < until) await Bun.sleep(20);
@@ -304,7 +360,10 @@ for await (const chunk of Bun.stdin.stream()) {
 					params: {
 						sessionId,
 						toolCall: { toolCallId: "mystery_tool", title: "mystery_tool", name: "mystery_tool", rawInput: {} },
-						options: [{ optionId: "cancel", kind: "reject_once" }],
+						options: [
+							{ optionId: "proceed_once", kind: "allow_once" },
+							{ optionId: "cancel", kind: "reject_once" },
+						],
 					},
 				});
 				await answer;

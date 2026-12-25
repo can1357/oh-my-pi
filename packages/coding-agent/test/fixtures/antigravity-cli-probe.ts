@@ -7,6 +7,8 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { createAgentSession, loadCliExtensionProviders } from "../../src/sdk";
 import { SessionManager } from "../../src/session/session-manager";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import { loadSessionMessagesReadOnly } from "../../src/session/session-loader";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
 
 const settings = await Settings.init({
@@ -106,6 +108,57 @@ try {
 			email: `${accountId}@example.com`,
 		})),
 	);
+	const registry = new AgentRegistry();
+	const hubDir = path.join(os.homedir(), "hub");
+	await fs.mkdir(hubDir);
+	const { session: hub } = await createAgentSession({
+		...bareSessionOptions(),
+		model,
+		cwd: hubDir,
+		agentDir: hubDir,
+		agentRegistry: registry,
+		sessionManager: SessionManager.create(hubDir, path.join(hubDir, "sessions")),
+		settings: Settings.isolated({
+			modelRoles: { smol: "antigravity/gemini-4-carbon:low", slow: "antigravity/gemini-4-neon:high" },
+		}),
+		modelRegistry,
+		rules: [],
+		toolNames: ["read"],
+		preloadedCustomToolPaths: [],
+		deferInteractiveStartupWork: true,
+	});
+	try {
+		const parked = Promise.withResolvers<string>();
+		const stop = registry.onChange(({ ref }) => {
+			if (ref.kind === "sub" && ref.status === "parked") parked.resolve(ref.id);
+		});
+		const { onPayload, onResponse } = hub.prepareSimpleStreamOptions({});
+		const reply = await api
+			.streamSimple(
+				model,
+				{
+					systemPrompt: ["System prompt", "⁂ Role\nCheck the assignment"],
+					messages: [{ role: "user", content: "HUB_PROBE", timestamp: 0 }],
+				},
+				{ sessionId: hub.sessionManager.getSessionId(), onPayload, onResponse },
+			)
+			.result();
+		if (reply.stopReason !== "stop") throw new Error(reply.errorMessage ?? reply.stopReason);
+		const timer = setTimeout(() => parked.reject(new Error("No parked Agent Hub row")), 3000);
+		const id = await parked.promise.finally(() => {
+			clearTimeout(timer);
+			stop();
+		});
+		const ref = registry.get(id)!;
+		const transcript = await loadSessionMessagesReadOnly(ref.sessionFile!);
+		const last = transcript.at(-1);
+		if (hub.yieldQueue.hasDeliverable("async-result")) throw new Error("Duplicate native result delivery");
+		console.log(
+			`HUB:${JSON.stringify({ parent: ref.parentId, agent: ref.history?.agent, count: registry.list().filter(item => item.kind === "sub").length, roles: transcript.map(message => message.role), last: last?.role === "assistant" ? last.content : undefined })}`,
+		);
+	} finally {
+		await hub.dispose();
+	}
 	const replies = await Promise.all([
 		parent.run(),
 		child.run(),

@@ -9,6 +9,8 @@ import { createFileOps } from "@oh-my-pi/snapcompact";
 import * as catalog from "../src/antigravity/catalog";
 import { api } from "../src/antigravity/stream";
 import { ModelRegistry } from "../src/config/model-registry";
+import { CHAT_MODEL_ROLE_IDS, getRoleInfo } from "../src/config/model-roles";
+import { resolveModelRoleValue } from "../src/config/model-resolver";
 import { Settings } from "../src/config/settings";
 import { builtinProviderSource, ensureBuiltinProvider } from "../src/extensibility/extensions/builtin";
 import { RpcClient } from "../src/modes/rpc/rpc-client";
@@ -96,6 +98,31 @@ test("native parent and child bind separate request hooks without shifting or fo
 	expect(requestHooks(sibling)).toHaveLength(0);
 	expect(tree.registry.getDiscoveryProviderId(native.provider)).toBe(native.provider);
 	expect(ai.getCustomApi(api)).toBeDefined();
+});
+
+test("/model resolves all compatible Antigravity roles and leaves incompatible kinds unavailable", async () => {
+	await using tree = await sessionTree();
+	const settings = Settings.isolated();
+	const selector = "antigravity/gemini-4-carbon:high";
+	settings.setModelRole("smol", selector);
+	tree.registry.authStorage.keys.setRuntime(native.provider, "test-key");
+	vi.spyOn(catalog, "fetchDynamicModels").mockResolvedValue(
+		catalog.parseAgyModelList("gemini-4-carbon-low\tCarbon (Low)\ngemini-4-carbon-high\tCarbon (High)"),
+	);
+	const session = await tree.open({ settings, model: other });
+	await tree.registry.refreshProvider(native.provider, "online");
+	const ctx = session.extensionRunner!.createContext();
+	const chat = tree.registry.find(native.provider, "gemini-4-carbon")!;
+	expect(chat.api).toBe(api);
+	for (const role of [...CHAT_MODEL_ROLE_IDS, "judge", "custom-fast"]) {
+		settings.setModelRole(role, selector);
+		expect(getRoleInfo(role, settings).accepts(chat)).toBe(true);
+		expect(ctx.models.resolve(`@${role}`)?.id).toBe(chat.id);
+		expect(resolveModelRoleValue(`@${role}`, [chat], { settings }).thinkingLevel).toBe(ai.Effort.High);
+	}
+	const image = tree.registry.find(native.provider, catalog.imageModel)!;
+	expect(getRoleInfo("image", settings).accepts(image)).toBe(true);
+	for (const role of ["web", "speech", "dictation"]) expect(getRoleInfo(role, settings).accepts(chat)).toBe(false);
 });
 
 test("a cold CLI role selects native Antigravity before the first request", async () => {
