@@ -340,7 +340,7 @@ than a byte-for-byte native provider transcript.
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The
   answer shows the block apart from its prose, behind a `btw.rail` (`▎`, pink while pending)
-  with "Inject into main session" on the row below; in Tern, which wraps rows itself, the
+  with "Send this request" on the row below; in Tern, which wraps rows itself, the
   block is a toned card. `app.btw.inject` (`Alt+I` by default; see
   [keybindings](keybindings.md)) sends its text as shown (trimmed, control sequences
   stripped, tabs expanded) to the main session as a user message: a steer while the main
