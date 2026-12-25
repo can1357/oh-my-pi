@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Streaming terminal Markdown reuses cached blocks when inline marks are present, when hyperlinks are disabled, or when a link target key is provided ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Streaming terminal Markdown reuses cached blocks when inline marks are present, when hyperlinks are disabled, or when a link target key is provided ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.13] - 2026-12-24
 
