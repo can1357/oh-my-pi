@@ -145,7 +145,6 @@ describe("runInteractiveBashPty", () => {
 			append.call(this, chunk);
 			if (chunk.includes("ready")) ready.resolve();
 		});
-		let pid = 0;
 		const running = runInteractiveBashPty(
 			headlessUi(node => {
 				views.push(node);
@@ -157,9 +156,6 @@ describe("runInteractiveBashPty", () => {
 				cwd: tempDir.path(),
 				timeoutMs: 15_000,
 				env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path() },
-				onStart: started => {
-					pid = started;
-				},
 			},
 		);
 		await ready.promise;
@@ -167,14 +163,6 @@ describe("runInteractiveBashPty", () => {
 		return {
 			running,
 			views,
-			alive: () => {
-				try {
-					process.kill(pid, 0);
-					return true;
-				} catch {
-					return false;
-				}
-			},
 			key: (id: string) => consoleOf(views.at(-1)!).handlers.onKey?.(keyEvent(id)),
 			act: (act: string) =>
 				consoleOf(views.at(-1)!).handlers.onAction?.(act, { type: "action", key: "", act, mods: [] }),
@@ -194,7 +182,7 @@ describe("runInteractiveBashPty", () => {
 		expect(result.output).toContain("line=ok");
 	});
 
-	it.skipIf(ptyUnavailable)("asks before a job line's Force kill ends the program", async () => {
+	it.skipIf(ptyUnavailable)("leaves the program running when a job line's Force kill is declined", async () => {
 		setNativeRenderingForTest(true);
 		const console = await openConsole(READ_KEY);
 		console.act("minimize");
@@ -202,7 +190,17 @@ describe("runInteractiveBashPty", () => {
 		await Promise.resolve();
 		await Promise.resolve();
 		expect(console.views).toHaveLength(2);
-		expect(console.alive()).toBe(true);
+		console.act("kill-cancel");
+		for (const key of ["a", "o", "k", "enter"]) console.key(key);
+		const result = await console.running;
+		expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+		expect(result.output).toContain("line=ok");
+	});
+
+	it.skipIf(ptyUnavailable)("ends the program when Force kill is confirmed", async () => {
+		setNativeRenderingForTest(true);
+		const console = await openConsole(READ_KEY);
+		console.act("kill");
 		console.act("kill-confirm");
 		expect(await console.running).toMatchObject({ cancelled: true });
 	});
