@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Killing an `&` job or a subagent now tells the agent once how it ended, instead of also listing it as running or completed and sending a later completion notice.
+- Killing an `&` job or a subagent now tells the agent once how it ended, instead of also listing it as running or completed and sending a later completion notice ([#24403](https://github.com/can1357/oh-my-pi/pull/24403) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
