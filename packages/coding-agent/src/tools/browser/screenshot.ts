@@ -1,28 +1,28 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type * as Zlib from "node:zlib";
-
-let zlibCache: typeof Zlib | undefined;
-function inflateSync(buf: Zlib.InputType): Buffer {
-	if (!zlibCache) zlibCache = require("node:zlib") as typeof Zlib;
-	return zlibCache.inflateSync(buf);
-}
-
 import { deliveredImageSize, fitLongEdge, type ImageSize } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
-import { logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, Serial, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../../utils/render-utils";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
-import type { CDPSession, ElementHandle, ElementScreenshotOptions, Page } from "puppeteer-core";
+import type {
+	CDPSession,
+	ElementHandle,
+	ElementScreenshotOptions,
+	Page,
+	ScreenshotOptions as PuppeteerScreenshotOptions,
+} from "puppeteer-core";
 import {
 	DEFAULT_MIN_DIMENSION,
 	paddedMapping,
 	type ResizedImage,
 	readImageHeaderDimensions,
+	readRgba,
+	type RgbaPixels,
 	resizeImage,
 } from "../../utils/image-resize";
-import { encodeRawPng } from "../../utils/png-encode";
+import { encodeRawPng, PNG_SIGNATURE } from "../../utils/png-encode";
 import { throwIfAborted } from "../tool-errors";
 import { untilAbortedOrReleased } from "./op-timeouts";
 import type { PointerFrame, PointerSpace } from "./pointer-space";
@@ -46,6 +46,12 @@ export interface ScreenshotOptions {
 /** Encodings tab.screenshot() can capture in. */
 export type ScreenshotFormat = "png" | "jpeg" | "webp";
 
+/** Options shared by Puppeteer and the in-process page facades. */
+export type PageScreenshotOptions = Pick<
+	PuppeteerScreenshotOptions,
+	"encoding" | "fullPage" | "path" | "quality" | "type"
+>;
+
 const SCREENSHOT_FORMATS: readonly ScreenshotFormat[] = ["png", "jpeg", "webp"];
 const SCREENSHOT_OPTION_KEYS = [
 	"selector",
@@ -58,6 +64,56 @@ const SCREENSHOT_OPTION_KEYS = [
 	"threshold",
 	"path",
 ] as const satisfies readonly (keyof ScreenshotOptions)[];
+const PAGE_SCREENSHOT_OPTION_KEYS = [
+	"encoding",
+	"fullPage",
+	"path",
+	"quality",
+	"type",
+] as const satisfies readonly (keyof PageScreenshotOptions)[];
+
+/** Validate facade options, allowing an extra option that the backend honors. */
+export function validatePageScreenshotOptions(
+	opts: PageScreenshotOptions,
+	backend: string,
+	extraOption?: string,
+): void {
+	for (const [key, value] of Object.entries(opts)) {
+		// Puppeteer treats an option set to undefined as omitted.
+		if (value === undefined || key === extraOption) continue;
+		if (!PAGE_SCREENSHOT_OPTION_KEYS.some(option => option === key)) {
+			throw new ToolError(
+				`page.screenshot() option ${JSON.stringify(key)} is not supported on the ${backend} backend`,
+			);
+		}
+	}
+	if (opts.encoding !== undefined && opts.encoding !== "binary" && opts.encoding !== "base64") {
+		throw new ToolError('page.screenshot() encoding must be "binary" or "base64"');
+	}
+	if (opts.fullPage !== undefined && typeof opts.fullPage !== "boolean") {
+		throw new ToolError("page.screenshot() fullPage must be a boolean");
+	}
+	if (opts.path !== undefined && (typeof opts.path !== "string" || !opts.path)) {
+		throw new ToolError("page.screenshot() path must be a non-empty file path");
+	}
+	if (opts.type !== undefined && !SCREENSHOT_FORMATS.includes(opts.type)) {
+		throw new ToolError(`page.screenshot() type must be one of ${SCREENSHOT_FORMATS.join(", ")}`);
+	}
+}
+
+/** Use the explicit image type, or infer it from the resolved destination. */
+export function pageScreenshotType(dest: string | undefined, type?: ScreenshotFormat): ScreenshotFormat {
+	if (type !== undefined) return type;
+	switch (dest === undefined ? "" : path.extname(dest).toLowerCase()) {
+		case ".jpg":
+		case ".jpeg":
+			return "jpeg";
+		case ".webp":
+			return "webp";
+		default:
+			return "png";
+	}
+}
 
 /** The MIME type of a capture in `format`. */
 export function screenshotMime(format: ScreenshotFormat): ScreenshotCapture["mimeType"] {
@@ -89,10 +145,33 @@ export interface ScreenshotChangeResult {
 	pixelChangeRatio: number;
 }
 
-/** A previous PNG capture and its monotonic scope-local revision. */
-export interface ScreenshotHistory {
-	png: Uint8Array;
-	revision: number;
+/** Keep cold scopes compressed; only the last comparison holds a decoded frame. */
+export class ScreenshotHistory {
+	#scopes = new Map<string, { png: Uint8Array; revision: number }>();
+	#last?: { png: Uint8Array; image: RgbaPixels };
+	#serial = new Serial();
+
+	record(scope: string, png: Uint8Array, threshold: number): Promise<ScreenshotChangeResult> {
+		return this.#serial.run(async () => {
+			const previous = this.#scopes.get(scope);
+			let pixelChangeRatio = 1;
+			if (previous) {
+				const identical = Buffer.compare(previous.png, png) === 0;
+				const before = this.#last?.png === previous.png ? this.#last.image : await decodePng(previous.png);
+				if (identical) {
+					this.#last = { png: previous.png, image: before };
+					return { changed: false, revision: previous.revision, pixelChangeRatio: 0 };
+				}
+				const after = await decodePng(png);
+				pixelChangeRatio = comparePixels(before, after);
+				this.#last = { png, image: after };
+			}
+			const changed = !previous || pixelChangeRatio > threshold;
+			const revision = (previous?.revision ?? 0) + Number(changed);
+			this.#scopes.set(scope, { png, revision });
+			return { changed, revision, pixelChangeRatio };
+		});
+	}
 }
 
 /** Options accepted by tab.diffScreenshot(). */
@@ -136,13 +215,6 @@ export interface ScreenshotAnnotationTarget {
 	y: number;
 	width: number;
 	height: number;
-}
-
-/** Decoded 8-bit PNG pixels in RGBA order. */
-export interface DecodedPng {
-	width: number;
-	height: number;
-	pixels: Uint8Array;
 }
 
 interface AnnotationElement {
@@ -565,145 +637,85 @@ export function formatScreenshotLegend(targets: readonly ScreenshotAnnotationTar
 	);
 }
 
-function paethPredictor(a: number, b: number, c: number): number {
-	const p = a + b - c;
-	const pa = Math.abs(p - a);
-	const pb = Math.abs(p - b);
-	const pc = Math.abs(p - c);
-	return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-}
-
-/** Decode an unpaletted, non-interlaced 8-bit PNG into RGBA pixels. */
-export function decodePng(buffer: Uint8Array): DecodedPng {
-	const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-	if (signature.some((byte, index) => buffer[index] !== byte)) throw new ToolError("Expected a PNG image");
-	let width = 0;
-	let height = 0;
-	let bitDepth = 0;
-	let colorType = 0;
-	let interlace = 0;
-	const idat: Uint8Array[] = [];
-	for (let offset = 8; offset + 12 <= buffer.length;) {
-		const view = new DataView(buffer.buffer, buffer.byteOffset + offset, 8);
-		const length = view.getUint32(0);
-		const type = String.fromCharCode(
-			buffer[offset + 4]!,
-			buffer[offset + 5]!,
-			buffer[offset + 6]!,
-			buffer[offset + 7]!,
-		);
-		const dataStart = offset + 8;
-		const dataEnd = dataStart + length;
-		if (dataEnd + 4 > buffer.length) throw new ToolError("PNG chunk extends beyond the input");
-		if (type === "IHDR") {
-			const header = new DataView(buffer.buffer, buffer.byteOffset + dataStart, length);
-			width = header.getUint32(0);
-			height = header.getUint32(4);
-			bitDepth = buffer[dataStart + 8]!;
-			colorType = buffer[dataStart + 9]!;
-			interlace = buffer[dataStart + 12]!;
-		} else if (type === "IDAT") {
-			idat.push(buffer.slice(dataStart, dataEnd));
-		} else if (type === "IEND") {
-			break;
-		}
-		offset = dataEnd + 4;
-	}
-	if (!width || !height || !idat.length) throw new ToolError("PNG is missing required image data");
-	if (bitDepth !== 8 || interlace !== 0 || ![0, 2, 4, 6].includes(colorType)) {
+/** Compare raw PNG samples, not a color-managed rendering or a keyed-transparency overlay. */
+export async function decodePng(buffer: Uint8Array): Promise<RgbaPixels> {
+	if (PNG_SIGNATURE.some((byte, index) => buffer[index] !== byte)) throw new ToolError("Expected a PNG image");
+	const header = readImageHeaderDimensions(buffer);
+	if (!header) throw new ToolError("PNG is missing required image data");
+	if (buffer[24] !== 8 || buffer[28] !== 0 || ![0, 2, 4, 6].includes(buffer[25]!)) {
 		throw new ToolError("PNG comparison supports non-interlaced 8-bit grayscale, RGB, gray-alpha, and RGBA images");
 	}
-	const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
-	const compressed = Buffer.concat(idat.map(chunk => Buffer.from(chunk)));
-	const raw = inflateSync(compressed);
-	const stride = width * channels;
-	if (raw.length !== (stride + 1) * height) throw new ToolError("PNG scanline data has an unexpected size");
-	const unfiltered = new Uint8Array(stride * height);
-	for (let y = 0; y < height; y++) {
-		const filter = raw[y * (stride + 1)]!;
-		for (let x = 0; x < stride; x++) {
-			const encoded = raw[y * (stride + 1) + x + 1]!;
-			const outIndex = y * stride + x;
-			const left = x >= channels ? unfiltered[outIndex - channels]! : 0;
-			const up = y > 0 ? unfiltered[outIndex - stride]! : 0;
-			const upperLeft = y > 0 && x >= channels ? unfiltered[outIndex - stride - channels]! : 0;
-			let value: number;
-			if (filter === 0) value = encoded;
-			else if (filter === 1) value = encoded + left;
-			else if (filter === 2) value = encoded + up;
-			else if (filter === 3) value = encoded + Math.floor((left + up) / 2);
-			else if (filter === 4) value = encoded + paethPredictor(left, up, upperLeft);
-			else throw new ToolError(`Unsupported PNG scanline filter ${filter}`);
-			unfiltered[outIndex] = value & 0xff;
-		}
-	}
-	const pixels = new Uint8Array(width * height * 4);
-	for (let i = 0, out = 0; i < unfiltered.length; i += channels, out += 4) {
-		if (colorType === 0) {
-			pixels[out] = unfiltered[i]!;
-			pixels[out + 1] = unfiltered[i]!;
-			pixels[out + 2] = unfiltered[i]!;
-			pixels[out + 3] = 255;
-		} else if (colorType === 2) {
-			pixels[out] = unfiltered[i]!;
-			pixels[out + 1] = unfiltered[i + 1]!;
-			pixels[out + 2] = unfiltered[i + 2]!;
-			pixels[out + 3] = 255;
-		} else if (colorType === 4) {
-			pixels[out] = unfiltered[i]!;
-			pixels[out + 1] = unfiltered[i]!;
-			pixels[out + 2] = unfiltered[i]!;
-			pixels[out + 3] = unfiltered[i + 1]!;
-		} else {
-			pixels.set(unfiltered.subarray(i, i + 4), out);
-		}
-	}
-	return { width, height, pixels };
-}
 
-/** Encode RGBA pixels as a non-interlaced 8-bit PNG. */
-export function encodePng(image: DecodedPng): Buffer {
-	if (image.pixels.length !== image.width * image.height * 4) throw new ToolError("RGBA pixel buffer size mismatch");
-	return encodeRawPng(image.pixels, image.width, image.height, 4);
-}
-
-function rgbaAt(image: DecodedPng, x: number, y: number): readonly [number, number, number, number] {
-	if (x >= image.width || y >= image.height) return [0, 0, 0, 0];
-	const index = (y * image.width + x) * 4;
-	return [image.pixels[index]!, image.pixels[index + 1]!, image.pixels[index + 2]!, image.pixels[index + 3]!];
+	// Compare RGB as opaque even with a tRNS color key. Only the critical chunks
+	// belong in the readback: transparency, animation and color metadata do not.
+	const chunks = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+	let samples: Uint8Array | undefined;
+	let written = 33;
+	let hasData = false;
+	for (let offset = 33; offset + 12 <= buffer.length;) {
+		const end = offset + 12 + chunks.getUint32(offset);
+		if (end > buffer.length) throw new ToolError("PNG chunk extends beyond the input");
+		const type = chunks.getUint32(offset + 4);
+		const idat = type === 0x49444154;
+		const iend = type === 0x49454e44;
+		if (idat || iend) {
+			hasData ||= idat;
+			samples?.set(buffer.subarray(offset, end), written);
+			written += end - offset;
+		} else if (!samples) {
+			samples = new Uint8Array(buffer.length);
+			samples.set(buffer.subarray(0, offset));
+		}
+		if (iend) break;
+		offset = end;
+	}
+	if (!hasData) throw new ToolError("PNG is missing required image data");
+	const input = samples?.subarray(0, written) ?? buffer;
+	const image = await readRgba(new Bun.Image(input)).catch((error: unknown) => {
+		throw new ToolError(`PNG comparison failed: ${error instanceof Error ? error.message : String(error)}`);
+	});
+	if (!image) throw new ToolError("PNG scanline data has an unexpected size");
+	return image;
 }
 
 /**
- * Largest per-channel delta treated as unchanged. Chromium re-rasterizes
- * anti-aliased edges of a static page with ±1 channel jitter between captures
- * (observed at the default 1.25 device scale), which exact comparison reports
- * as a change.
+ * Compare all four channels over the union canvas (missing pixels are transparent black).
+ * Ignore up to ±2 channel jitter from Chromium re-rasterizing static anti-aliased edges.
+ * When requested, write the magenta highlights and dimmed unchanged pixels in the same pass.
  */
-const PIXEL_CHANNEL_TOLERANCE = 2;
-
-/** Whether the pixel at (x, y) differs beyond rasterizer noise; out-of-bounds pixels read as transparent. */
-function pixelChanged(before: DecodedPng, after: DecodedPng, x: number, y: number): boolean {
-	const a = rgbaAt(before, x, y);
-	const b = rgbaAt(after, x, y);
-	for (let channel = 0; channel < 4; channel++) {
-		if (Math.abs(a[channel]! - b[channel]!) > PIXEL_CHANNEL_TOLERANCE) return true;
-	}
-	return false;
-}
-
-/** Calculate the fraction of pixels that differ beyond rasterizer noise between two PNG images. */
-export function pngPixelChangeRatio(previous: Uint8Array, current: Uint8Array): number {
-	const before = decodePng(previous);
-	const after = decodePng(current);
+function comparePixels(before: RgbaPixels, after: RgbaPixels, diff?: Uint8Array): number {
 	const width = Math.max(before.width, after.width);
 	const height = Math.max(before.height, after.height);
 	let changed = 0;
-	for (let y = 0; y < height; y++) {
-		for (let x = 0; x < width; x++) {
-			if (pixelChanged(before, after, x, y)) changed++;
+	for (let y = 0, out = 0; y < height; y++) {
+		for (let x = 0; x < width; x++, out += 4) {
+			const a = y < before.height && x < before.width ? (y * before.width + x) * 4 : -4;
+			const b = y < after.height && x < after.width ? (y * after.width + x) * 4 : -4;
+			let different = false;
+			for (let c = 0; c < 4; c++) {
+				if (Math.abs((before.pixels[a + c] ?? 0) - (after.pixels[b + c] ?? 0)) > 2) {
+					different = true;
+					break;
+				}
+			}
+			if (different) changed++;
+			if (diff) {
+				if (different) {
+					diff[out] = 255;
+					diff[out + 2] = 180;
+					diff[out + 3] = 255;
+				} else {
+					const gray =
+						b < 0 ? 0 : Math.round((after.pixels[b]! + after.pixels[b + 1]! + after.pixels[b + 2]!) / 3);
+					diff[out] = gray;
+					diff[out + 1] = gray;
+					diff[out + 2] = gray;
+					diff[out + 3] = 128;
+				}
+			}
 		}
 	}
-	return width * height === 0 ? 0 : changed / (width * height);
+	return changed / (width * height);
 }
 
 /** Where `tab.diffScreenshot()` reports: the run's session, displays and saved screenshots. */
@@ -727,7 +739,7 @@ export async function emitScreenshotDiff(
 	const threshold = screenshotThreshold(opts.threshold);
 	const absoluteBaseline = resolveToCwd(baselinePath, run.session.cwd);
 	const baseline = await untilAborted(run.signal, () => fs.readFile(absoluteBaseline));
-	const diff = createPngDiff(baseline, await capture());
+	const diff = await createPngDiff(baseline, await capture());
 	const changed = diff.pixelChangeRatio > threshold;
 	const diffPath = opts.output
 		? resolveToCwd(opts.output, run.session.cwd)
@@ -753,28 +765,15 @@ export async function emitScreenshotDiff(
 }
 
 /** Build a PNG that highlights changed pixels in magenta over a dimmed current image. */
-export function createPngDiff(baseline: Uint8Array, current: Uint8Array): { png: Buffer; pixelChangeRatio: number } {
-	const before = decodePng(baseline);
-	const after = decodePng(current);
+export async function createPngDiff(
+	baseline: Uint8Array,
+	current: Uint8Array,
+): Promise<{ png: Buffer; pixelChangeRatio: number }> {
+	const before = await decodePng(baseline);
+	const after = await decodePng(current);
 	const width = Math.max(before.width, after.width);
 	const height = Math.max(before.height, after.height);
 	const pixels = new Uint8Array(width * height * 4);
-	let changed = 0;
-	for (let y = 0; y < height; y++) {
-		for (let x = 0; x < width; x++) {
-			const index = (y * width + x) * 4;
-			if (pixelChanged(before, after, x, y)) {
-				changed++;
-				pixels.set([255, 0, 180, 255], index);
-			} else {
-				const b = rgbaAt(after, x, y);
-				const gray = Math.round((b[0] + b[1] + b[2]) / 3);
-				pixels.set([gray, gray, gray, 128], index);
-			}
-		}
-	}
-	return {
-		png: encodePng({ width, height, pixels }),
-		pixelChangeRatio: width * height === 0 ? 0 : changed / (width * height),
-	};
+	const pixelChangeRatio = comparePixels(before, after, pixels);
+	return { png: encodeRawPng(pixels, width, height, 4), pixelChangeRatio };
 }

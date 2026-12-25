@@ -8,8 +8,9 @@
  * OSC 66 text-sizing span is its declared width times its scale, and Hangul
  * Compatibility Jamo follow the runtime profile (`setJamoWidth`). Slicing,
  * truncation and wrapping run on the native width engine; `visibleWidth`
- * counts printable ASCII between escapes in JS and defers everything else
- * to the native engine, so the two always agree.
+ * counts one-cell text (printable ASCII, Latin-1, Greek, punctuation, arrows,
+ * math operators, box drawing) between escapes in JS and defers everything
+ * else to the native engine, so the two always agree.
  */
 import {
 	Ellipsis,
@@ -21,7 +22,8 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { closeOpenHyperlink, escapeLength, hyperlinkOpen, SgrState, tokens } from "./ansi";
+import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
+import { closeOpenHyperlink, HYPERLINK_CLOSE, hyperlinkOpen, SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -70,8 +72,16 @@ export function widthEpoch(): number {
 
 // ─── Measuring ──────────────────────────────────────────────────────────────
 
-const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+/**
+ * Text of single-unit characters the native engine draws one cell wide and never joins into a
+ * larger grapheme: printable ASCII, Latin-1 (no soft hyphen), Greek capitals and small letters,
+ * general punctuation, arrows, math operators, box drawing, block elements, geometric shapes
+ * (the two wide squares excluded) and angle brackets. Framed rows are mostly these.
+ */
+const NARROW_TEXT =
+	/^[\x20-\x7e\u00a0-\u00ac\u00ae-\u00ff\u0391-\u03c9\u2010-\u2027\u2030-\u205e\u2190-\u22ff\u2500-\u25fc\u25ff\u27e8-\u27eb]*$/;
 const OSC66 = "\x1b]66;";
+const OSC8 = "\x1b]8;";
 
 /** Cells of an OSC 66 span: its `w=` (else its payload's width) times its `s=` scale. */
 function sizedWidth(span: string): number {
@@ -90,28 +100,34 @@ function sizedWidth(span: string): number {
 
 /** Cells `text` occupies on a terminal row. */
 export function visibleWidth(text: string): number {
-	if (PRINTABLE_ASCII.test(text)) return text.length;
-	// Most styled rows are printable ASCII between complete escape sequences (prose, code): one
-	// cell per character. Anything else (wide or combining text, tabs, controls, OSC 66 spans,
-	// incomplete escapes) is measured in full by the native engine, so measuring agrees with
-	// slicing and truncation (`Bun.stringWidth` sums the code points of Indic conjuncts and
-	// other clusters the native engine draws narrower).
+	return narrowWidth(text) ?? nativeVisibleWidth(text, TAB_WIDTH);
+}
+
+/**
+ * Cells of `text` when it is narrow text between complete escape sequences, the common case
+ * (prose, code, frames): one cell per character. Anything else (wide or combining text, tabs,
+ * controls, OSC 66 spans, incomplete escapes) is undefined: the native engine measures it, so
+ * measuring agrees with slicing and truncation (`Bun.stringWidth` sums the code points of Indic
+ * conjuncts and other clusters the native engine draws narrower).
+ */
+function narrowWidth(text: string): number | undefined {
+	if (NARROW_TEXT.test(text)) return text.length;
 	let width = 0;
 	let start = 0;
 	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
 		const length = text.startsWith(OSC66, i) ? 0 : escapeLength(text, i);
-		if (length === 0) return nativeVisibleWidth(text, TAB_WIDTH);
+		if (length === 0) return undefined;
 		if (i > start) {
 			const run = text.slice(start, i);
-			if (!PRINTABLE_ASCII.test(run)) return nativeVisibleWidth(text, TAB_WIDTH);
+			if (!NARROW_TEXT.test(run)) return undefined;
 			width += run.length;
 		}
 		i += length;
 		start = i;
 	}
-	if (start === 0) return nativeVisibleWidth(text, TAB_WIDTH);
+	if (start === 0) return undefined;
 	const run = text.slice(start);
-	if (!PRINTABLE_ASCII.test(run)) return nativeVisibleWidth(text, TAB_WIDTH);
+	if (!NARROW_TEXT.test(run)) return undefined;
 	return width + run.length;
 }
 
@@ -132,7 +148,7 @@ export function pieces(text: string): Piece[] {
 			out.push({ text: token.text, width: sized ? sizedWidth(token.text) : 0, escape: !sized });
 			continue;
 		}
-		if (PRINTABLE_ASCII.test(token.text)) {
+		if (NARROW_TEXT.test(token.text)) {
 			for (let i = 0; i < token.text.length; i++) out.push({ text: token.text[i]!, width: 1, escape: false });
 			continue;
 		}
@@ -195,6 +211,45 @@ function keepBackground(text: string, cut: string, ellipsis: string): string {
 }
 
 /**
+ * The native engine converts its entire input to UTF-16, even for a tiny cut.
+ * Give it a prefix known to overflow, growing the probe geometrically for
+ * escape-heavy rows and long clusters. A fitting row must still come back whole.
+ */
+function truncationInput(text: string, cells: number): string {
+	for (let limit = (cells + 2) * 4; limit < text.length; limit *= 2) {
+		let prefix = text.slice(0, limit);
+		if (NARROW_TEXT.test(prefix)) return prefix;
+
+		// Leave tab straddles and DCS passthrough (doubled ESCs) to the native parser.
+		if (prefix.includes("\t") || prefix.includes("\x1bP")) return text;
+		let start = 0;
+		for (let i = prefix.indexOf("\x1b"); i !== -1; i = prefix.indexOf("\x1b", start)) {
+			const length = escapeLength(prefix, i);
+			if (!length) {
+				// An unfinished OSC, for example, would count its payload as plain text.
+				prefix = prefix.slice(0, i);
+				start = i;
+				break;
+			}
+			start = i + length;
+		}
+		if (start < prefix.length) {
+			// The last grapheme may still grow. Exclude a dangling high surrogate
+			// first: its completed code point may extend the preceding cluster.
+			const tail = prefix.slice(start);
+			if (NARROW_TEXT.test(tail)) prefix = prefix.slice(0, -1);
+			else {
+				const run = /[\ud800-\udbff]$/.test(tail) ? tail.slice(0, -1) : tail;
+				const last = segmentGraphemes(run).containing(run.length - 1);
+				prefix = prefix.slice(0, start + (last?.index ?? 0));
+			}
+		}
+		if (nativeVisibleWidth(prefix, TAB_WIDTH) > cells) return prefix;
+	}
+	return text;
+}
+
+/**
  * `text` cut to at most `width` cells, ending in `ellipsis` when cut (the
  * ellipsis counts toward the width; `""` omits it). Styles are reset before
  * the ellipsis, the row background is kept. `pad` fills to exactly `width`.
@@ -203,32 +258,35 @@ export function truncate(text: string, width: number, ellipsis = "…", pad = fa
 	const cells = Math.max(0, Math.trunc(width));
 	// No UTF-16 unit is wider than 3 cells; OSC 66 spans are sized by metadata.
 	if (!pad && text.length * 3 <= cells && !text.includes(OSC66)) return text;
+	const input = truncationInput(text, cells);
 	const kind = nativeEllipsis(ellipsis);
-	if (kind !== undefined) {
-		return keepBackground(text, truncateWithHyperlink(text, cells, kind, pad), ellipsis);
+	if (input.length === text.length) {
+		const measured = kind === undefined ? visibleWidth(text) : narrowWidth(text);
+		if (measured !== undefined && measured <= cells) return pad ? `${text}${spaces(cells - measured)}` : text;
 	}
+	if (kind !== undefined) return keepBackground(input, truncateWithHyperlink(input, cells, kind, pad), ellipsis);
 	// A custom ellipsis: cut without one, then append it.
-	const textWidth = visibleWidth(text);
-	if (textWidth <= cells) return pad ? `${text}${spaces(cells - textWidth)}` : text;
 	const ellipsisWidth = visibleWidth(ellipsis);
 	if (ellipsisWidth > cells) return pad ? spaces(cells) : "";
-	const head = truncateWithHyperlink(text, cells - ellipsisWidth, Ellipsis.Omit, false);
-	const cut = `${closeOpenHyperlink(head)}${ellipsis}`;
-	return pad ? `${cut}${spaces(cells - visibleWidth(cut))}` : cut;
+	const head = truncateWithHyperlink(input, cells - ellipsisWidth, Ellipsis.Omit, false);
+	const out = `${head}${ellipsis}`;
+	return pad ? `${out}${spaces(cells - visibleWidth(out))}` : out;
 }
 
-/** Native truncation with any cut hyperlink closed before the synthetic ellipsis and fill. */
+/**
+ * Native truncation that closes a hyperlink the cut landed inside right after the retained text,
+ * so the ellipsis and the fill do not open it.
+ */
 export function truncateWithHyperlink(text: string, cells: number, kind: Ellipsis, pad: boolean): string {
 	const cut = truncateToWidth(text, cells, kind, pad, TAB_WIDTH);
 	if (cut.startsWith(text) || !hyperlinkOpen(cut)) return cut;
-	// Native fill follows the ellipsis. The unpadded cut gives its exact boundary,
-	// even when the retained label itself ends in spaces.
+	// The unpadded cut tells the fill from spaces the retained text itself ends in.
 	const unpadded = pad ? truncateToWidth(text, cells, kind, false, TAB_WIDTH) : cut;
 	const marker = kind === Ellipsis.Ascii ? "..." : kind === Ellipsis.Omit ? "" : "…";
 	let boundary = unpadded.length - marker.length;
-	// Keep the native reset adjacent to the marker for background restoration.
-	if (unpadded.slice(0, boundary).endsWith(RESET)) boundary -= RESET.length;
-	return closeOpenHyperlink(cut.slice(0, boundary)) + cut.slice(boundary);
+	// The native reset stays next to the marker, where callers restore the row background.
+	if (unpadded.endsWith(RESET, boundary)) boundary -= RESET.length;
+	return `${cut.slice(0, boundary)}${HYPERLINK_CLOSE}${cut.slice(boundary)}`;
 }
 
 /** `text` cut to at most `width` cells keeping its end, led by `ellipsis` when cut. */
@@ -252,7 +310,8 @@ export function truncateMiddle(text: string, width: number, ellipsis = "…"): s
 	const tailWidth = Math.ceil((cells - ellipsisWidth) / 2);
 	const headWidth = cells - ellipsisWidth - tailWidth;
 	const head = sliceColumns(text, 0, headWidth);
-	return `${closeOpenHyperlink(head)}${ellipsis}${closeOpenHyperlink(sliceCells(text, textWidth - tailWidth, tailWidth).text)}`;
+	const tail = sliceCells(text, textWidth - tailWidth, tailWidth).text;
+	return `${closeOpenHyperlink(head)}${ellipsis}${closeOpenHyperlink(tail)}`;
 }
 
 // ─── Padding and alignment ──────────────────────────────────────────────────
@@ -300,6 +359,11 @@ export function replaceTabs(text: string): string {
  */
 export function wrap(text: string, width: number): string[] {
 	if (width <= 0) return [];
+	// One line that fits comes back whole (the engine closes only an open hyperlink, and only OSC 8 opens one).
+	if (!text.includes("\n") && !text.includes(OSC8)) {
+		const narrow = narrowWidth(text);
+		if (narrow !== undefined && narrow <= width) return [text];
+	}
 	return wrapTextWithAnsi(text, width, TAB_WIDTH);
 }
 
@@ -310,11 +374,19 @@ export function wrap(text: string, width: number): string[] {
  */
 export function wrapChars(text: string, width: number): string[] {
 	if (width <= 0) return [];
+	if (text === "") return [""];
 	const rows: string[] = [];
+	const cells = width >>> 0; // Match the native slicer's unsigned column count.
 	for (const line of text.split("\n")) {
-		const lineWidth = visibleWidth(line);
+		const narrow = narrowWidth(line);
+		const lineWidth = narrow ?? nativeVisibleWidth(line, TAB_WIDTH);
 		if (lineWidth === 0) {
 			rows.push(line);
+			continue;
+		}
+		// Only unstyled narrow text has one cell per code unit. Slice it without rescanning the line for each row.
+		if (narrow === line.length && cells > 0) {
+			for (let column = 0; column < line.length; column += cells) rows.push(line.slice(column, column + cells));
 			continue;
 		}
 		for (let column = 0; column < lineWidth;) {

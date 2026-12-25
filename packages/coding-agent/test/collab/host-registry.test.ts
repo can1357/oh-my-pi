@@ -244,11 +244,9 @@ function beginTransition(state: HostState) {
 	};
 }
 
-const isFrame = (t: CollabFrame["t"], peer?: number) => (frame: unknown, target?: number) =>
-	typeof frame === "object" &&
-	frame !== null &&
-	(frame as CollabFrame).t === t &&
-	(peer === undefined || target === peer);
+const isFrame = (t: CollabFrame["t"], peer?: number) => (frame: Parameters<CollabSocket["send"]>[0], target?: number) =>
+	(peer === undefined || target === peer) &&
+	(typeof frame === "string" ? (JSON.parse(frame) as CollabFrame) : frame).t === t;
 
 function sentTo(send: Mock<CollabSocket["send"]>, t: CollabFrame["t"], peer?: number) {
 	return send.mock.calls.filter(([frame, target]) => isFrame(t, peer)(frame, target));
@@ -571,6 +569,24 @@ describe("collab host registry lifecycle (#6099)", () => {
 		// The turn ends while the room stays published: only `busy` reports it stopped working.
 		state.isStreaming = false;
 		expect((await listed())[0]!.busy).toBe(false);
+	});
+
+	it("lists the most urgent mirrored input, falling back as each request closes", async () => {
+		const host = await start(makeHostContext().ctx);
+		const dialog = new AbortController();
+		const approval = new AbortController();
+		const ask = new AbortController();
+		host.requestGuestUi({ kind: "editor", title: "Instructions" }, dialog.signal);
+		expect((await listed())[0]).toMatchObject({ inputRequired: true, inputKind: "dialog" });
+		host.requestGuestUi({ kind: "select", approval: true, title: "Allow?", options: ["Yes"] }, approval.signal);
+		host.requestGuestUi({ kind: "editor", title: "Which project?" }, ask.signal, { ask: true });
+		expect((await listed())[0]?.inputKind).toBe("approval");
+		approval.abort();
+		expect((await listed())[0]?.inputKind).toBe("ask");
+		ask.abort();
+		expect((await listed())[0]?.inputKind).toBe("dialog");
+		dialog.abort();
+		expect((await listed())[0]).toMatchObject({ inputRequired: false, inputKind: null });
 	});
 
 	it("suspends mirroring and discovery while another session is active and resumes when the switch rolls back", async () => {

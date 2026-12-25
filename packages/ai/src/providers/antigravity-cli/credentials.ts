@@ -3,7 +3,7 @@
  * Only host-owned --gemini-dir directories are read/written here. The encrypted
  * omp credential store remains the durable owner of exported OAuth grants.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
@@ -131,7 +131,7 @@ export function agyCredentialKey(apiKey: string): string {
 			? `sub:${credentials.accountId}`
 			: undefined;
 	if (!account) throw invalid("Antigravity CLI credentials have no account identity; sign in again");
-	return createHash("sha256").update(account).digest("hex");
+	return Bun.SHA256.hash(account, "hex");
 }
 
 /** Revision of the credential source cached by agy; native grants refresh in-process. */
@@ -141,18 +141,20 @@ export function agyCredentialVersion(apiKey: string): string {
 		credentials.refresh === REMOTE_REFRESH_SENTINEL
 			? [credentials.refresh, credentials.access, credentials.expires]
 			: [credentials.refresh];
-	return createHash("sha256").update(JSON.stringify(source)).digest("hex");
+	return Bun.SHA256.hash(JSON.stringify(source), "hex");
 }
 
 /**
  * Apply ONLY to agy's subprocess, never omp or host-executed tools.
- * agy has no file-storage flag. Its native sshDetector checks SSH_TTY for a
- * nonempty value (it does not open the path), selecting file-only storage for
- * the process lifetime. This explicit headless marker prevents both reads and
- * writes of the user's global keychain, including during login and refresh.
+ * Both markers select file-only token storage for the process lifetime, so agy
+ * neither reads nor writes the user's global keychain, including during login
+ * and refresh. agy 1.5.16+ honors AGY_CLI_FORCE_FILE_TOKEN_STORAGE; on macOS it
+ * otherwise reuses the unlocked login keychain and ignores SSH_TTY. Older
+ * releases ignore the unknown variable and fall back to SSH_TTY, which their
+ * sshDetector checks for a nonempty value (it does not open the path).
  */
 export function agyCredentialEnv(): Record<string, string> {
-	return { SSH_TTY: "omp-agy-file-auth" };
+	return { SSH_TTY: "omp-agy-file-auth", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
 }
 
 /**

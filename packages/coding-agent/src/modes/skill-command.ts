@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { flattenRichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
 import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvocation } from "../extensibility/skills";
@@ -149,7 +149,12 @@ export async function submitCliPrompt(
 		session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage">;
 	},
 	text: string,
-	options: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; commandStart?: number } = {},
+	options: {
+		images?: ImageContent[];
+		audios?: AudioContent[];
+		streamingBehavior?: "steer" | "followUp";
+		commandStart?: number;
+	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
 	const built = await buildSkillCommandPrompt(

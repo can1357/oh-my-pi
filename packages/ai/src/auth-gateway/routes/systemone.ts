@@ -18,6 +18,7 @@ import { classifyGatewayError } from "../../error/gateway";
 import { checkNativeJudgmentImages, createNativeJudge, isJudgmentApi } from "../../judgment/native";
 import * as systemOne from "../../providers/systemone-server";
 import { deterministicUuid } from "../../utils/deterministic-id";
+import { withResolvedHeaders } from "../../utils/model-headers";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
@@ -78,11 +79,6 @@ export async function handleSystemOne(
 	if (controller.signal.aborted) return aborted();
 	if ("status" in apiKey) return noStoreErrorResponse(apiKey.status, apiKey.type, apiKey.message);
 
-	const judge = createNativeJudge(model, {
-		apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
-		fetch: bootOpts.fetch,
-	});
-
 	logger.info("auth-gateway request", {
 		requestId,
 		format: "systemone",
@@ -95,10 +91,18 @@ export async function handleSystemOne(
 	});
 
 	try {
+		// Registered models carry their configured headers (Copilot API identity, models.yml
+		// overrides) only behind `resolveHeaders`; chat routes resolve them in `stream`.
+		const { headers } = await withResolvedHeaders(model, controller.signal);
+		const judge = createNativeJudge(model, {
+			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
+			headers,
+			fetch: bootOpts.fetch,
+		});
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
 			imageAssets: parsed.imageAssets,
-			// A split judgment that fails still billed the chunks that succeeded.
+			// A rejected judgment still billed its rejected response and any chunks that answered.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);
 				recordGatewayUsage(bootOpts.storage, model, client, usage);

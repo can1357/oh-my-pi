@@ -182,6 +182,23 @@ describe("daemon predict module", () => {
 		expect((await call(unit, "complete", query))?.suffix).toBe("uibble");
 	});
 
+	it("`stop` frees its native engines instead of leaving them to GC", async () => {
+		const unit = await openUnit(await agentDir("frees", ZQORBIT_PROMPTS));
+		const predictors: TextPredictor[] = [];
+		const ready = TextPredictor.prototype.ready;
+		vi.spyOn(TextPredictor.prototype, "ready").mockImplementation(function (this: TextPredictor) {
+			predictors.push(this);
+			return ready.call(this);
+		});
+		expect(await suggestion(unit)).toBe("orbit");
+		expect(predictors).toHaveLength(1);
+
+		await unit.stop("ps stop");
+		await expect(predictors[0].complete(COMPLETE.before, COMPLETE.prefix)).rejects.toThrow(
+			"text prediction engine stopped",
+		);
+	});
+
 	it.each(["flush", "stop"] as const)(
 		"`%s` persists learned state: a reopened unit completes the same without re-ingesting",
 		async how => {

@@ -181,7 +181,7 @@ describe("AgentSession advisor toggle", () => {
 		const agentDir = tempDir.join("watchdog-agent");
 		const config = path.join(agentDir, "WATCHDOG.yml");
 		const rule = path.join(agentDir, "rule.md");
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		await Bun.write(config, "instructions: '@./rule.md'\nadvisors:\n  - name: Reviewer\n");
 		await Bun.write(rule, "Original shared watchdog rule.");
@@ -247,7 +247,7 @@ describe("AgentSession advisor toggle", () => {
 
 	it("refreshes the live advisor when only the advisor route changes", async () => {
 		const routing = () =>
-			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
+			(session.getAdvisorAgent()?.requireModel().compat as { openRouterRouting?: { only?: string[] } } | undefined)
 				?.openRouterRouting?.only;
 		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@cerebras");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -364,7 +364,7 @@ describe("AgentSession advisor toggle", () => {
 			config,
 			`advisors:\n  - name: Reviewer\n    model: ${selector}\n${multi ? "  - name: Default\n" : ""}`,
 		);
-		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		const settings = Settings.isolated({ "advisor.enabled": true });
 		settings.setModelRole("advisor", advisorRole);
 		const { session: target } = await createAgentSession({
 			cwd,
@@ -612,7 +612,6 @@ describe("AgentSession advisor toggle", () => {
 			[9],
 		);
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"advisor.enabled": true,
 			"compaction.enabled": false,
 		});

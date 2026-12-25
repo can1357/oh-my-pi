@@ -118,12 +118,14 @@ To run a command yourself without asking omp, type `!` followed by the command i
 | Situation | What happens |
 |---|---|
 | A command finishes quickly | omp waits and reads the output. |
-| A command runs longer than 60 seconds | It moves to a background job. omp keeps working and receives the result when the job ends. |
-| omp expects a long run | It starts the command in the background from the beginning. |
-| A dev server or watcher | omp starts it as a named service, waits until a port or log line shows it is ready, and can read its logs, restart it, or stop it later. |
+| A command is still running after 60 seconds | In most cases the call returns a job ID, and the command keeps running. |
+| You want to start a job in the background | Use `cmd &`. Each job still running when the command returns gets its own `proc://` ID, even with `nohup cmd &` or `disown`. Use `wait` for its result. |
+| A dev server or watcher | Use `name` to start a supervised service and `ready` to wait for startup. Named services work in every mode when `launch.enabled` is on. |
 | A command needs your input | omp opens it in an interactive **Console** overlay. You type into it directly. Press `Esc` to end it. |
 
-By default a command is stopped after 300 seconds. omp can set a longer limit, up to one hour, or remove the limit for a job that has to keep running. Run `/jobs` to list background jobs and `/jobs kill <id>` to cancel one. See [Subagents](/docs/subagents) for background work in general.
+Run finite commands directly. The default 300-second timeout applies to the command itself, not to shell jobs it leaves running. Set an explicit timeout if a background job needs a deadline. Use `notify` to receive matching output lines once a call is in the background; it does not put the call there.
+
+Run `/jobs` to list background jobs and `/jobs kill <id>` to cancel one. Interactive sessions stop unregistered background processes at session end, even with `nohup`. Print, JSON, RPC, and ACP do not do this cleanup and do not provide `o2ctl services`. A shell builtin still running in the background ends when omp exits. See [Subagents](/docs/subagents) for more about waiting on background work.
 
 ### What a bash card shows
 
@@ -151,9 +153,6 @@ Change these in `/settings` or a config file. See [Settings](/docs/settings).
 | `find.enabled` | `auto` | `auto`, `on`, or `off` for semantic search. |
 | `find.timeoutMs` | `20000` | Time budget for one `find` call. |
 | `bash.enabled` | `true` | Gives omp the shell tool. |
-| `bash.autoBackground.enabled` | `true` | Moves long commands to the background. |
-| `bash.autoBackground.thresholdMs` | `60000` | How long omp waits before backgrounding. |
-| `async.enabled` | `true` | Allows background commands at all. |
 | `launch.enabled` | `true` | Allows named services. |
 | `bash.direnv` | `auto` | Loads an allowed `.envrc` for commands. `off` disables it. |
 | `shellMinimizer.enabled` | `true` | Condenses verbose command output. |
@@ -178,7 +177,7 @@ Change these in `/settings` or a config file. See [Settings](/docs/settings).
 | `find` is not available | The `judge` role has no suitable model. Set `find.enabled` to `on`, or use `grep`. See [Models & roles](/docs/roles). |
 | `find` times out | Name a smaller folder, or raise `find.timeoutMs`. |
 | A PDF returns almost no text | It is a scan. Ask omp to read a page as an image, for example `report.pdf:page3.png`. |
-| A command was cut off | It hit its time limit. Ask omp to run it in the background or with a longer timeout. |
+| A command was cut off | It hit its time limit. Ask omp to run it with a longer timeout. |
 | A background process is still running after the task | Run `/jobs`, then `/jobs kill <id>` or `/jobs kill all`. |
 | A web page comes back empty | It needs JavaScript or a login. Ask omp to open it in the browser. See [Web & browser](/docs/web). |
 

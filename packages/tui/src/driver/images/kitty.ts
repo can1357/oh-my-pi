@@ -14,10 +14,14 @@
  *   text itself and follows reflow, scrolling and multiplexer panes. Only
  *   some terminals implement it, see {@link kittyPlaceholdersSupported}.
  *
+ * Data goes either inline (chunked base64, `t=d`) or, when the terminal reads
+ * our files, as the path of a PNG file (`t=f`, see {@link kittyTransmitFile}).
+ *
  * Every command is quiet (`q=2`) and passes through tmux when it must.
  */
 import type { TerminalCapabilities } from "../contract";
 import { PLACEHOLDER_DIACRITICS } from "./diacritics";
+import { insideMultiplexer } from "../mux/detect";
 import { wrapPassthrough } from "../mux/tmux";
 
 type Multiplexer = TerminalCapabilities["multiplexer"];
@@ -54,6 +58,37 @@ function chunked(first: string, data: string, multiplexer: Multiplexer): string 
 export function kittyTransmit(data: string, id: number, multiplexer: Multiplexer = null): string {
 	return chunked(`a=t,f=100,q=2,i=${id}`, data, multiplexer);
 }
+
+/** The base64 payload naming `path`, or null when it exceeds one command (a file medium cannot be chunked). */
+function pathPayload(path: string): string | null {
+	const payload = Buffer.from(path, "utf8").toString("base64");
+	return payload.length <= KITTY_CHUNK_SIZE ? payload : null;
+}
+
+/**
+ * Transmit the PNG file at `path` (canonical, regular) under `id` without displaying it: the
+ * terminal reads the file itself. Null when the path does not fit one command; send the data instead.
+ */
+export function kittyTransmitFile(path: string, id: number, multiplexer: Multiplexer = null): string | null {
+	const payload = pathPayload(path);
+	return payload === null ? null : wrapPassthrough(apc(`a=t,f=100,t=f,q=2,i=${id};${payload}`), multiplexer);
+}
+
+/**
+ * Ask whether the terminal can load the PNG file at `path` (`a=q`: it answers `OK` or an error
+ * under `id` and keeps nothing). Never sent through a multiplexer, which does not route the answer
+ * back. Null when the path does not fit one command.
+ */
+export function kittyQueryFile(path: string, id: number): string | null {
+	const payload = pathPayload(path);
+	return payload === null ? null : apc(`a=q,t=f,f=100,i=${id};${payload}`);
+}
+
+/** A 1×1 PNG: the file a {@link kittyQueryFile} probe names. */
+export const KITTY_PROBE_PNG: Uint8Array = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+	"base64",
+);
 
 /**
  * Transmit and display PNG data at the cursor in one command, without an id
@@ -189,6 +224,106 @@ export function kittyPlaceholderRows(place: KittyPlacement): string[] {
 	return out;
 }
 
+/** A direct placement's image id (a tmux passthrough doubles the ESC, which still contains `ESC _G`). */
+const DIRECT_PLACEMENT = /\x1b_Ga=p,[^\x1b]*?\bi=(\d+)/g;
+
+/**
+ * The kitty images `rows` draw: image id → the placement ids its placeholder
+ * cells name (empty for direct placements, which need no virtual placement).
+ * A placeholder cell takes its image id from the 24-bit foreground color in
+ * effect and its placement id from the 24-bit underline color, in either SGR
+ * form, so cells a compositor re-styled or sliced still resolve.
+ */
+export function kittyReferences(rows: readonly string[]): Map<number, Set<number>> {
+	const drawn = new Map<number, Set<number>>();
+	const image = (id: number): Set<number> => {
+		let placements = drawn.get(id);
+		if (!placements) {
+			placements = new Set();
+			drawn.set(id, placements);
+		}
+		return placements;
+	};
+	for (const row of rows) {
+		if (row.includes("\x1b_Ga=p,")) for (const match of row.matchAll(DIRECT_PLACEMENT)) image(Number(match[1]));
+		if (!row.includes(KITTY_PLACEHOLDER)) continue;
+		const pen: SgrColors = { fg: undefined, underline: undefined };
+		let at = 0;
+		for (;;) {
+			const cell = row.indexOf(KITTY_PLACEHOLDER, at);
+			if (cell < 0) break;
+			const csi = row.indexOf("\x1b[", at);
+			if (csi >= 0 && csi < cell) {
+				at = applySgr(row, csi + 2, pen);
+				continue;
+			}
+			if (pen.fg !== undefined) {
+				const placements = image(pen.fg);
+				if (pen.underline !== undefined) placements.add(pen.underline);
+			}
+			// Every cell up to the next escape shares this style.
+			if (csi < 0) break;
+			at = csi;
+		}
+	}
+	return drawn;
+}
+
+interface SgrColors {
+	/** 24-bit foreground as a number; undefined when unset or not 24-bit. */
+	fg: number | undefined;
+	underline: number | undefined;
+}
+
+/** Apply the CSI starting at `from` (after `ESC [`) to `pen` when it is an SGR; returns the index after it. */
+function applySgr(row: string, from: number, pen: SgrColors): number {
+	let end = from;
+	while (end < row.length) {
+		const code = row.charCodeAt(end);
+		if (code >= 0x40 && code <= 0x7e) break;
+		end++;
+	}
+	if (row[end] !== "m") return end + 1;
+	const params = row.slice(from, end).split(";");
+	for (let i = 0; i < params.length; i++) {
+		const param = params[i]!;
+		const sub = param.includes(":") ? param.split(":") : undefined;
+		const code = Number(sub ? sub[0] : param);
+		if (param === "" || code === 0) {
+			pen.fg = pen.underline = undefined;
+		} else if (code === 39) {
+			pen.fg = undefined;
+		} else if (code === 59) {
+			pen.underline = undefined;
+		} else if (code === 38 || code === 58) {
+			let color: number | undefined;
+			if (sub) {
+				// `38:2::r:g:b` (with a color-space slot) or `38:2:r:g:b`.
+				if (sub[1] === "2") color = rgbValue(sub.length >= 6 ? sub.slice(3, 6) : sub.slice(2, 5));
+			} else if (params[i + 1] === "2") {
+				color = rgbValue(params.slice(i + 2, i + 5));
+				i += 4;
+			} else if (params[i + 1] === "5") {
+				i += 2;
+			}
+			if (code === 38) pen.fg = color;
+			else pen.underline = color;
+		}
+	}
+	return end + 1;
+}
+
+function rgbValue(parts: readonly string[]): number | undefined {
+	if (parts.length !== 3) return undefined;
+	let value = 0;
+	for (const part of parts) {
+		const byte = Number(part);
+		if (part === "" || !Number.isInteger(byte) || byte < 0 || byte > 255) return undefined;
+		value = (value << 8) | byte;
+	}
+	return value;
+}
+
 /** Terminals whose kitty implementation renders U+10EEEE virtual placements. */
 const PLACEHOLDER_TERMINALS: Record<string, true> = {
 	kitty: true,
@@ -240,6 +375,19 @@ export function kittyPlaceholdersSupported(
 	if (forcedKitty && (herdr || Boolean(env.TMUX))) return true;
 	if (herdr) return false;
 	return PLACEHOLDER_TERMINALS[terminal.toLowerCase()] === true;
+}
+
+/**
+ * Whether to ask a terminal if it reads kitty images from our files (`t=f`): kitty graphics,
+ * reached directly on this machine. Over SSH our files are elsewhere, and a multiplexer does not
+ * route the answer back. `PI_NO_KITTY_FILES` turns file transfer off.
+ */
+export function kittyFilesProbeable(
+	env: Readonly<Record<string, string | undefined>>,
+	terminal: { readonly images: TerminalCapabilities["images"]; readonly ssh: boolean },
+): boolean {
+	if (terminal.images !== "kitty" || terminal.ssh || insideMultiplexer(env)) return false;
+	return flag(env.PI_NO_KITTY_FILES) !== true;
 }
 
 /** Free every image and placement the terminal holds (virtual placements excepted). */

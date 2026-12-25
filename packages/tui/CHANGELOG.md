@@ -4,8 +4,148 @@
 
 ### Fixed
 
-- Fixed truncated terminal hyperlinks making the ellipsis and subsequent padding clickable ([#21985](https://github.com/can1357/oh-my-pi/pull/21985) by [@yyydddkkk](https://github.com/yyydddkkk))
-- Fixed the Windows TUI freezing for good, ignoring input and Esc, when the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
+- Truncated terminal hyperlinks no longer make the ellipsis and the padding after it clickable ([#21985](https://github.com/can1357/oh-my-pi/pull/21985) by [@yyydddkkk](https://github.com/yyydddkkk)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Terminal Markdown displays punctuation in `marks` labels literally and applies marks with a `from`/`to` range only to that range, even when the same text appears elsewhere. Use `shieldLiteral` to preserve punctuation in labels you style yourself ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern extension views opened with `ctx.ui.custom`, text fields no longer show a caret while the view handles keyboard input. Clicking a field gives it keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
+- Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+- Fixed an issue where Tern agent views could open blank when the main chat was very long ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Native Markdown nodes expose routed link schemes through `links`. Activating a routed link in Tern emits a `select` event with the URL, matching terminal behavior ([#23683](https://github.com/can1357/oh-my-pi/pull/23683) by [@materemias](https://github.com/materemias)).
+- Use `startHost({ holdFirstFrame: true })` to open a native surface immediately while keeping Tern’s current view visible. Call `Host.releaseFirstFrame()` when the first document is ready; the hold expires after 10 seconds.
+
+### Changed
+
+- Annotation review wraps long lines of unstyled ASCII text faster ([#23022](https://github.com/can1357/oh-my-pi/pull/23022) by [@itskaism](https://github.com/itskaism)).
+- Inline dock updates use less CPU in long sessions with settled transcript history ([#23011](https://github.com/can1357/oh-my-pi/pull/23011) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Fixed resize stalls in Kitty-compatible terminals with inline images and flashing in long transcripts. The visible screen redraws immediately, and resizing again no longer waits for scrollback restoration.
+- Fixed the terminal caret disappearing when a focused dialog forwards edits to an editor. Set `EditorTerm.caretFocus` to the node whose focus should also keep the editor’s caret visible ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Switching away from an idle fullscreen omp window no longer triggers a false activity alert in tmux ([#23001](https://github.com/can1357/oh-my-pi/issues/23001)).
+- Fixed clipped images overlapping unrelated rows when the dock is taller than the screen or during resizes that temporarily use the alternate screen ([#23018](https://github.com/can1357/oh-my-pi/pull/23018) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+- Markdown file references now show language icons for recognized file types and a generic file icon for unknown types.
+- Fixed omp reverting to its startup width shortly after a pane resize in the Herdr desktop terminal on native Windows ([#22990](https://github.com/can1357/oh-my-pi/issues/22990)).
+
+## [19.8.5] - 2026-12-20
+
+### Changed
+
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
+
+## [19.8.3] - 2026-12-19
+
+### Breaking Changes
+
+- `flattenLine` is no longer exported from `@oh-my-pi/pi-tui/text/sanitize`. Import it from `@oh-my-pi/pi-utils` or `@oh-my-pi/pi-utils/format` instead ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+### Fixed
+
+- Rendered code no longer sends escape sequences or control characters from the source text to the terminal.
+- Fixed long Tern sessions flooding slow terminals with transcript redraws, and late Tern replies leaking into the shell after exit ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- Overlays can anchor directly to a node, even in another region, using `anchor={{ node, side }}`. In Tern, an overlay child keyed `end` appears at the end of the title row.
+- Editors and inputs now emit a `hold` UI event and call `onHold` when TSP reports a held key listed in the component’s `hold` prop.
+
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- `nativeTspConnection()` now lets native hosts advertise custom features during the handshake, access the terminal’s `audio-endpoints`, and receive other replies through `onReply`.
+- A `change` `UiEvent` can now carry a string `value` containing the text returned by Tern’s editor after a pasted-text chip is edited.
+- Commit hashes in Markdown code spans now appear as chips with the `icon.commit` glyph and a link-colored hash.
+- Set `SurfaceTemplate.holdDock` to `false` to let the inline dock follow shrinking content instead of staying at the bottom of the screen below blank rows.
+- Kitty-compatible terminals that support file transfers can now load inline images from file paths instead of receiving base64 data. Enable this with `BlobFiles` and `setBlobFiles` from `@oh-my-pi/pi-tui/native/blobs`; set `PI_NO_KITTY_FILES=1` to disable it.
+
+### Changed
+
+- The ASCII symbol set now displays the tool icon (`icon.extensionTool`) as `#` instead of `TL`.
+
+### Fixed
+
+- Markdown file references now show language icons for recognized file types and retain the generic file icon for unknown types.
+- Resizing now avoids stalls from off-screen Kitty images and flashing in long transcripts. The visible screen redraws immediately, and scrollback rebuilds in the background without blocking subsequent resizes.
+- Fixed the terminal cursor disappearing when a focused dialog forwards edits to an editor. Use `EditorTerm.caretFocus` to specify which other node can keep the editor’s caret visible while focused ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.6.1] - 2026-12-14
+
+### Added
+
+- Markdown replies now render callouts (including GitHub-style alerts), expanded details, tab panels, columns, numbered steps with status indicators, before-and-after stats, trees, cards, and an inference badge. Columns and cards appear side by side when the terminal is wide enough.
+- File references such as `src/foo.ts:42` appear as compact labels and link to the file when it exists.
+- Diff blocks highlight additions, deletions, and hunk headers and show the changed file’s path.
+
+### Changed
+
+- Markdown headings at levels 3–6 now use distinct styles instead of displaying hash marks.
+
+### Fixed
+
+- Tern no longer resends unchanged transcript content when forking or rebuilding long sessions, or reuploads images it already has when resuming a session.
+- Fixed stray text at startup and images appearing as rows of boxes in terminals launched from a Tern shell, including editor terminals that use xterm.js.
+
+## [19.6.0] - 2026-12-12
+
+### Changed
+
+- Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+
+### Fixed
+
+- Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- Set `TERN_TSP=0` to use omp’s text interface instead of Tern’s native surfaces for a single run, even when `PI_TUI_NATIVE=1` is set. This has the same effect as setting `PI_TUI_NATIVE=0`.
+
+## [19.5.0] - 2026-12-11
+
+### Added
+
+- Added `Host.presentNow()` to display pending changes immediately, before synchronous work can delay the next frame.
+- Added `SurfaceTemplate.coverInline` to let a view temporarily replace Tern’s inline transcript without discarding it. The covering view appears as a chat positioned at its latest message; when Tern’s `inline` feature is disabled, the view appears within the inline transcript instead.
+
+### Fixed
+
+- Fixed stray `$` or `$$` appearing in streamed Markdown after text that resembles the start of a math expression.
+- Fixed stale-width TUI frames piling up during Windows terminal resizes, including when opening or closing Herdr’s Files panel ([#22445](https://github.com/can1357/oh-my-pi/issues/22445)).
+
+## [19.4.11] - 2026-12-10
+
+### Fixed
+
+- Fixed inline images in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`): the cell shape is now read from Windows Terminal's settings ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+- Fixed images scaled to fit a width or height cap being squeezed horizontally to whole columns instead of keeping their aspect ratio ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+
+## [19.4.10] - 2026-12-09
+
+### Changed
+
+- JSON views display long arrays more compactly: scalar values appear ten per row, boolean arrays use a ■/□ strip and show counts and positions of the less common value when collapsed, and arrays spanning more than 50 rows are grouped into index ranges with previews.
+
+### Fixed
+
+- Fixed a pre-painted hyperlink splitting when its OSC 8 target contains Markdown-sensitive characters, such as `@` in an email-like path ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
+- Fixed an issue on Windows where the TUI could freeze and stop responding to keyboard input, including Esc, if the terminal stopped reading output ([#22230](https://github.com/can1357/oh-my-pi/issues/22230)).
 
 ## [19.4.9] - 2026-12-08
 

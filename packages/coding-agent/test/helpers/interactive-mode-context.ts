@@ -54,7 +54,12 @@ import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
-import { cfgTerminalShowImages, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgDisplayRequestStatusDelaySeconds,
+	cfgTerminalShowImages,
+	type ToolActivityMode,
+	usageItems,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -62,6 +67,7 @@ import type {
 	WorkingKind,
 } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ServedModelTracker } from "@oh-my-pi/pi-coding-agent/session/transcript/served-model-marker";
 import { getAssistantMessageLinkTargets } from "../../src/session/transcript/link-targets";
@@ -179,7 +185,9 @@ export function createSessionStub(
 		isRunActive: false,
 		wakeSources: undefined,
 		waitForRunEnd: async () => {},
+		settleInFlightMessagePersistence: async () => {},
 		getAsyncJobSnapshot: () => null,
+		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
 		subscribeRunState: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
@@ -319,6 +327,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncExtensionLinks: vi.fn(),
 		rerenderInLinkBrowser: vi.fn(),
 		redrawTranscriptBlocks: vi.fn(),
@@ -356,6 +365,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showWorking: vi.fn((kind: WorkingKind) => {
 			working = kind;
 		}),
+		askBtwWhileWorking: vi.fn(async () => false),
 		clearWorking: vi.fn((kind?: WorkingKind) => {
 			if (working === undefined || (kind !== undefined && working !== kind)) return false;
 			working = undefined;
@@ -369,6 +379,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get viewSession() {
 			return viewSession ?? this.session;
 		},
+		commandSession: () => viewSession ?? session,
 		sessionManager,
 		focusedAgentId: undefined,
 		settings: contextSettings,
@@ -409,8 +420,12 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get effectiveHideThinkingBlock() {
 			return this.hideThinkingBlock;
 		},
-		get assistantImagesVisible() {
-			return cfgTerminalShowImages.get(contextSettings);
+		figureDisplay: {
+			showImages: () => cfgTerminalShowImages.get(contextSettings),
+			renderSvg: () => false,
+			renderEmbeds: () => false,
+			figureCell: () => undefined,
+			figureRows: () => undefined,
 		},
 		tableChartsVisible: true,
 		hasDisplayableThinkingContent: false,
@@ -470,6 +485,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		shutdownRequested: false,
 		rebuildChatFromMessages: vi.fn(),
 		renderInitialMessages: vi.fn(async () => {}),
+		parkView: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),
@@ -512,6 +528,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
 				readPreview: signal(false),
+				usageItems: signal(usageItems(contextSettings)),
+				requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.get(contextSettings) * 1000),
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
@@ -522,6 +540,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
 				onRenderError: () => {},
 				imageLinks: () => undefined,
+				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: () => false,
 				hour12: () => undefined,

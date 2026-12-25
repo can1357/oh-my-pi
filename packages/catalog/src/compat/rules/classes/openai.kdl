@@ -74,25 +74,58 @@ class "openai" {
 	revision ">=6 <7" {
 		supports-configuration-update #true
 	}
-	// GPT-6.2 never reads or writes the prompt cache for the top-level Responses
-	// `instructions` field (openai/codex#62312): it bills at the full input rate
-	// every turn, on API keys and ChatGPT sign-in alike, while a leading
-	// `developer` input item with the same text caches. GPT-6.1 caches both.
-	revision "=6.2" {
+	// Starting with GPT-6.2, Responses appends top-level instructions after
+	// input, beyond cache breakpoints. Leading developer messages can cache
+	// on every host, including proxies.
+	// https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works
+	revision ">=6.2" {
 		uncached-instructions #true
+	}
+	// Developer-role `additional_tools` input items add tools at a point in the conversation,
+	// keeping top-level `tools` (and the cached prefix) unchanged. Documented with tool search,
+	// which the Responses API supports from GPT-5.4.
+	// https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input
+	// Evidence per host (2026-12-15):
+	// - opencode-go: live-verified (gpt-5.6-luna, gpt-6-luna): a tool declared only by such an
+	//   item was called and the cached prefix kept.
+	// - openai: enabled per the OpenAI spec above; not live-tested here.
+	// - openrouter: live-verified too (gpt-5.4-mini, gpt-5.6-luna), but not enabled.
+	// - openai-codex: not enabled; its persistent prompt cache folds tool changes at once.
+	// Other hosts, proxies included, are unverified: one could strip the item silently, hiding the tool.
+	on "openai" "opencode-go" {
+		revision ">=5.4" {
+			supports-additional-tools #true
+		}
 	}
 	// GPT-6.2 drops a reasoning item from a later request when content before it
 	// was inserted or edited; the API reports the drop as `input_transformations`
 	// with `prefix_mismatch`. Prefix-bound models keep already-sent tool results
-	// unchanged. `<10` keeps separator-collapsed ids (`gpt-52-codex` parses as 52) off it.
+	// unchanged.
 	// https://developers.openai.com/api/docs/guides/reasoning#reasoning-item-removal-across-requests
 	// https://developers.openai.com/api/docs/guides/keep-prefix-unchanged
 	// Scoped to the Responses APIs that replay reasoning items: the flag also drives
 	// Claude-only paths (Bedrock Converse, Anthropic-wire gateways), which would send
 	// Anthropic's thinking-binding controls for a GPT model.
 	on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" {
-		revision ">=6.2 <10" {
+		revision ">=6.2" {
 			thinking-prefix-binding #true
+		}
+		// Audio input carries its decoder's budget: at most 64 MiB of decoded audio per
+		// request across every recording in context, earlier turns and tool results
+		// included, on every Responses host (`audio_too_large` past it, #22686). The
+		// decoder counts every recording as 24 kHz mono 16-bit PCM, whatever its rate and
+		// channels (measured on Codex: 44.1 kHz stereo and 48 kHz mono counted at that rate,
+		// 16 kHz mono raised to it; 1,320 s accepted, 1,440 s rejected). The budget keeps
+		// 4 MiB below the limit for duration rounding. Models without audio input ignore it.
+		// https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits
+		decoded-audio-byte-budget 62914560
+		decoded-audio-bytes-per-second 48000
+		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) on every Responses
+		// host, Codex included (openai/codex#33932 forwards them). Video reads are a
+		// deployment contract: see `supports-video-read` in providers/openai.kdl.
+		// https://developers.openai.com/api/docs/guides/audio-understanding
+		models "gpt-6.3-astra*" {
+			input-modalities "text" "image" "audio"
 		}
 	}
 	// Codex SKUs: the advertised 400K figure includes the output budget; the
@@ -168,9 +201,8 @@ class "openai" {
 			}
 		}
 	}
-	// Later lines size like gpt-5.6, unverified until measured. `<10` keeps
-	// separator-collapsed revisions (`openai-gpt-52-codex` parses as 52) off it.
-	revision ">=6.2 <10" {
+	// Later lines size like gpt-5.6, unverified until measured.
+	revision ">=6.2" {
 		image-tokenization {
 			regime "openai-patch"
 			multiplier 1.2

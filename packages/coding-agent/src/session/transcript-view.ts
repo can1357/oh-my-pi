@@ -18,12 +18,13 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
-import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
-import { cleanTinyMessage, stripAnsi, truncateTinyMessage } from "../tiny/message-preproc";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine, formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
 import { previewLine } from "../utils/render-utils";
+import { isUserCompanionNotice } from "./queued-messages";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
+import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
 
 /** A kind of transcript record. */
 export type TranscriptKind = "user" | "assistant" | "thinking" | "call" | "result";
@@ -49,6 +50,16 @@ export type TranscriptDetailRequest =
 	| TranscriptDetail
 	| "auto"
 	| Partial<Record<TranscriptKind, TranscriptDetail | "auto">>;
+
+/** Preserve the requested detail for public records without rendering archived reasoning. */
+export function withoutThinkingDetail(detail: TranscriptDetailRequest): TranscriptDetailRequest {
+	return typeof detail === "string"
+		? { user: detail, assistant: detail, thinking: "omit", call: detail, result: detail }
+		: { ...detail, thinking: "omit" };
+}
+
+/** Native transcript record kinds safe to fetch for readers that cannot receive quoted reasoning. */
+export const PUBLIC_TRANSCRIPT_KINDS = ["user", "assistant", "call", "result"] as const;
 
 /** A rendered transcript. */
 export interface TranscriptView {
@@ -222,7 +233,30 @@ export function renderTranscriptMessages(
 	options: TranscriptViewOptions,
 ): TranscriptView {
 	const builder = new TurnBuilder();
-	for (const message of messages) {
+	const omitThinking =
+		options.detail === "omit" || (typeof options.detail === "object" && options.detail.thinking === "omit");
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i]!;
+		if (message.role === "custom" && message.attribution === "user" && isUserCompanionNotice(message)) {
+			// A turns= cutoff must not show the next prompt's attachment in the
+			// preceding turn. Hidden provider notices can separate the pair.
+			let end = i + 1;
+			while (end < messages.length) {
+				const next = messages[end]!;
+				if (next.role !== "custom" || (next.display !== false && !next.excludeFromContext)) break;
+				end++;
+			}
+			const next = messages[end];
+			const text = next?.role === "user" ? contentToText(next.content).trim() : "";
+			if (next && text) builder.prompt(next.timestamp, text);
+			for (; i < end; i++) {
+				const note = messages[i]!;
+				const line = formatHistoryEventLine(omitThinking ? diagnosticTranscriptMessage(note) : note);
+				if (line !== undefined) builder.note(note.timestamp, line);
+			}
+			if (!text) i--;
+			continue;
+		}
 		const at = message.timestamp;
 		switch (message.role) {
 			case "user": {
@@ -240,7 +274,7 @@ export function renderTranscriptMessages(
 				const thinking: string[] = [];
 				const replies: string[] = [];
 				for (const block of message.content) {
-					if (block.type === "thinking") thinking.push(block.thinking);
+					if (block.type === "thinking" && !omitThinking) thinking.push(block.thinking);
 					else if (block.type === "text") replies.push(block.text);
 				}
 				const thought = thinking.join("\n\n").trim();
@@ -256,7 +290,7 @@ export function renderTranscriptMessages(
 				builder.result(at, message.toolName, message.toolCallId, contentToText(message.content), message.isError);
 				break;
 			default: {
-				const line = formatHistoryEventLine(message);
+				const line = formatHistoryEventLine(omitThinking ? diagnosticTranscriptMessage(message) : message);
 				if (line !== undefined) builder.note(at, line);
 			}
 		}
@@ -445,7 +479,7 @@ function callBlock(item: CallItem, detail: TranscriptDetails): Block {
 	if (item.result && detail.result !== "omit") {
 		const output = item.result.text;
 		// Tool output keeps its code: it is what the tool returned, not prose around it.
-		text += `\nresult: ${detail.result === "full" ? indent(output) : cut(stripAnsi(output), detail.result)}`;
+		text += `\nresult: ${detail.result === "full" ? indent(output) : cut(Bun.stripANSI(output), detail.result)}`;
 	}
 	return { text, records: itemRecords(item), prompt: undefined };
 }

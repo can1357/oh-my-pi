@@ -23,6 +23,7 @@ import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
 import {
+	expandDelimitedPathEntries,
 	parseSearchPath,
 	relativeSearchResultPath,
 	resolveTargetResultPath,
@@ -196,7 +197,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			});
 			const filesystem = urlFilesystem.shellFilesystem();
 			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
-				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
+				rawPaths: await expandDelimitedPathEntries(scopedPaths.length > 0 ? scopedPaths : ["."], this.session.cwd),
 				cwd: this.session.cwd,
 				internalUrlAction: "search",
 				filesystem: urlFilesystem,

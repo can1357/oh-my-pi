@@ -174,11 +174,9 @@ function parseHeaders(buf: Uint8Array): Record<string, string> {
 			case 9: {
 				// uuid
 				requireHeaderBytes(buf, p, 16, "uuid value");
-				const u = buf.subarray(p, p + 16);
-				const hex: string[] = [];
-				for (let i = 0; i < 16; i++) hex.push(u[i].toString(16).padStart(2, "0"));
+				const hex = buf.subarray(p, p + 16).toHex();
 				out[name] =
-					`${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
+					`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 				p += 16;
 				break;
 			}

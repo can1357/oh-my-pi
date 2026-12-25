@@ -110,7 +110,6 @@ async function spawnAndPark() {
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 	const settings = quietWorkerSettings({
-		"async.enabled": false,
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 	});

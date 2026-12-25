@@ -201,6 +201,19 @@ pub(crate) fn status_with_fresh_index<'repo>(
 	status_with_index(repo, op, load_index_or_empty(repo, op)?)
 }
 
+/// [`status_with_fresh_index`] that stays out of submodule checkouts, which
+/// gitoxide would walk under their own config, filter drivers included. Pair it
+/// with [`GitRepo::gix_passive`].
+pub(crate) fn passive_status<'repo>(
+	repo: &'repo gix::Repository,
+	op: &'static str,
+) -> Result<gix::status::Platform<'repo, gix::progress::Discard>> {
+	Ok(status_with_fresh_index(repo, op)?.index_worktree_submodules(gix::status::Submodule::Given {
+		ignore:      gix::submodule::config::Ignore::Dirty,
+		check_dirty: false,
+	}))
+}
+
 /// Open options for repositories the agent operates on.
 ///
 /// - Environment: deny `GIT_*` location/object overrides — operations bind to
@@ -266,4 +279,41 @@ pub(crate) fn load_index_at(
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
 		Err(err) => Err(err.into()),
 	}
+}
+
+/// How long an index write waits for another git process (a prompt's or an
+/// editor's `git status`) to release `index.lock` before it fails.
+const INDEX_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Takes the lock of the index at `index_path` (the repository's without
+/// one), waiting up to [`INDEX_LOCK_WAIT`] for its holder. Taken before the
+/// read a write derives from, so another process's write in between is not
+/// overwritten.
+pub(crate) fn lock_index(
+	repo: &gix::Repository,
+	index_path: Option<&std::path::Path>,
+) -> Result<gix::lock::File> {
+	gix::lock::File::acquire_to_update_resource(
+		index_path.map_or_else(|| repo.index_path(), std::path::Path::to_owned),
+		gix::lock::acquire::Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
+		None,
+		0,
+	)
+	.map_err(|err| Error::backend("git lock index", err))
+}
+
+/// Writes `index` into its held `lock` with `options`, for the caller to
+/// commit over the index; `op` names the operation in errors.
+pub(crate) fn write_index_to_lock(
+	index: &gix::index::File,
+	lock: gix::lock::File,
+	options: gix::index::write::Options,
+	op: &'static str,
+) -> Result<gix::lock::File> {
+	let mut out = std::io::BufWriter::with_capacity(64 * 1024, lock);
+	index
+		.write_to(&mut out, options)
+		.map_err(|err| Error::backend(op, err))?;
+	out.into_inner()
+		.map_err(|err| Error::backend(op, err.into_error()))
 }

@@ -6,6 +6,8 @@
  * metadata. Styling belongs to the screen that draws the rows.
  */
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatIdleCompactionLabel } from "../../../session/compaction/labels";
+import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { shortenPath, toPathList } from "../../../utils/render-utils";
 
 /** Per-message cap on text folded into a row or the search index. */
@@ -228,6 +230,12 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 	const record = entry as Record<string, unknown> & { type: string };
 	const parts: string[] = [];
 	if (label) parts.push(label);
+	const marker = shakeDeltaMarker(record);
+	if (marker) parts.push(marker.method, formatIdleCompactionLabel(marker));
+	else {
+		const action = compactionEntryLabel(record);
+		if (action) parts.push(action);
+	}
 	switch (record.type) {
 		case "message": {
 			const message = isRecord(record.message) ? record.message : {};
@@ -270,6 +278,9 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 			break;
 		case "thinking_level_change":
 			parts.push("thinking", String(record.thinkingLevel ?? "off"));
+			break;
+		case "model_preset":
+			parts.push("model preset", sanitizeTreeField(String(record.preset ?? "none")));
 			break;
 		case "custom":
 			parts.push("custom", String(record.customType));

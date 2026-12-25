@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- Fixed snapcompact pairing tool calls and results globally by ID when older Ollama sessions contain duplicate IDs; calls and results now pair chronologically ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).
+
+## [19.8.6] - 2026-12-20
+
+### Changed
+
+- `providerFrameBudget()` now caps a compaction archive at half the provider's image budget (at least one frame), leaving the other half for live images, so new screenshots no longer push archive frames out one at a time and re-cache the conversation.
+
+## [19.5.1] - 2026-12-11
+
+### Changed
+
+- `readerImagesReadResults()` now supports `"catalog-endpoint"` rules in `snapcompact-image-reads`, allowing host-scoped `read` results to be rendered as images only for requests sent directly to the provider’s own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Foveated archives now honor each reader’s maximum frame size when rendering dense middle frames, keeping them legible at Gemini’s 2048 px limit ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

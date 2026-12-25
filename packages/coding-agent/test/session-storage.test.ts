@@ -11,7 +11,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	FileSessionStorage,
-	SessionLockError,
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -121,7 +120,6 @@ describe("FileSessionStorage writer", () => {
 
 	it("appends without creating or removing a lockfile beside the session", () => {
 		const { writer, appendSync } = openSync();
-		// The OS gate alone serializes current writers, so appends must not touch `.<session>.lock`.
 		const openSpy = vi.spyOn(fs, "openSync");
 		const unlinkSpy = vi.spyOn(fs, "unlinkSync");
 		for (const line of ["one\n", "two\n", "three\n"]) appendSync(line);
@@ -129,39 +127,6 @@ describe("FileSessionStorage writer", () => {
 		vi.restoreAllMocks();
 		expect(read()).toBe("one\ntwo\nthree\n");
 		expect(touched.filter(file => file.endsWith(".lock"))).toEqual([]);
-		void writer.close();
-	});
-
-	it("fails an append closed while a previous-binary publisher holds the lockfile", async () => {
-		const { writer, appendSync } = openSync("old\n");
-		// A binary predating the OS gate publishes under the lockfile alone; its rename would erase the line.
-		fs.writeFileSync(lockPath(), `${process.pid}:${Date.now()}\n`);
-		expect(() => appendSync("new-entry\n")).toThrow(SessionLockError);
-		expect(read()).toBe("old\n");
-		await expect(writer.close()).rejects.toBeInstanceOf(SessionLockError);
-	});
-
-	it("re-appends a line a previous-binary publisher renamed away mid-append", () => {
-		const stagedPath = path.join(tempDir, ".session.jsonl.staged.tmp");
-		fs.writeFileSync(stagedPath, "old\nrewrite\n");
-		const { writer, appendSync } = openSync("old\n");
-		// The previous binary claims the lockfile after our check, sizes the session before our line
-		// lands, then publishes its rewrite (moving the old file aside first, as Windows publishers do).
-		const existsSync = fs.existsSync;
-		let published = false;
-		vi.spyOn(fs, "existsSync").mockImplementation((file: fs.PathLike) => {
-			if (!published && String(file) === lockPath() && read() === "old\nnew-entry\n") {
-				published = true;
-				fs.renameSync(sessionPath, path.join(tempDir, "session.jsonl.bak"));
-				fs.renameSync(stagedPath, sessionPath);
-			}
-			return existsSync(file);
-		});
-		appendSync("new-entry\n");
-		vi.restoreAllMocks();
-		expect(published).toBe(true);
-		expect(read()).toBe("old\nrewrite\nnew-entry\n");
-		expect(fs.existsSync(lockPath())).toBe(false);
 		void writer.close();
 	});
 
@@ -383,8 +348,7 @@ CREATE TABLE composer_prediction_accepts (
 });
 
 describe("FileSessionStorage.writeTextSync", () => {
-	const expectOnlySession = async () =>
-		expect((await fsp.readdir(tempDir)).filter(file => file !== ".session.jsonl.lock.os")).toEqual(["session.jsonl"]);
+	const expectOnlySession = async () => expect(await fsp.readdir(tempDir)).toEqual(["session.jsonl"]);
 
 	it("replaces the file identity so transcript tailers detect rewrites", () => {
 		storage.writeTextSync(sessionPath, "first\n");
@@ -527,36 +491,6 @@ describe("FileSessionStorage.writeTextSync", () => {
 		} finally {
 			await writer.close();
 		}
-	});
-
-	it("fails closed for a held publish lock instead of writing outside it", async () => {
-		storage.writeTextSync(sessionPath, "original\n");
-		// A live holder (this process) is never stolen: both paths wait out the retry window, then reject.
-		fs.writeFileSync(lockPath(), `${process.pid}:${Date.now()}\n`);
-		await expect(storage.writeTextAtomic(sessionPath, "replacement\n")).rejects.toBeInstanceOf(SessionLockError);
-		expect(() => storage.writeTextSync(sessionPath, "replacement\n")).toThrow(SessionLockError);
-		expect(read()).toBe("original\n");
-	});
-
-	it.each([
-		// A kill between lock create and holder record leaves a contentless file no live process owns (hV-oE).
-		["a contentless lock orphaned by a crash", "", 60_000, 0],
-		// A live acquirer may still be between create and record: a contentless lock younger than the
-		// 500ms budget is waited out instead of stolen on sight (hV-oE).
-		["a sub-budget contentless lock after waiting out the budget", "", 400, 50],
-		// 2^30 is above any real PID maximum.
-		["a dead holder lock", `${2 ** 30}:${Date.now()}\n`, 0, 0],
-	])("steals %s", (_label, content, ageMs, minWaitMs) => {
-		storage.writeTextSync(sessionPath, "original\n");
-		fs.writeFileSync(lockPath(), content);
-		if (ageMs) {
-			const aged = new Date(Date.now() - ageMs);
-			fs.utimesSync(lockPath(), aged, aged);
-		}
-		const start = Date.now();
-		storage.writeTextSync(sessionPath, "replacement\n");
-		expect(Date.now() - start).toBeGreaterThanOrEqual(minWaitMs);
-		expect(read()).toBe("replacement\n");
 	});
 
 	it("publishes and appends once when by-name stat reports a different identity than the handle", async () => {

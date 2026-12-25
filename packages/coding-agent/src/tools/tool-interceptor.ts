@@ -137,17 +137,13 @@ function shouldWarnMissingJudge(scope: object | undefined): boolean {
 	return true;
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Format the user/model-facing deny reason, surfacing `suggestedTool` when omitted from `message`. */
 export function formatInterceptionDenyReason(interception: InterceptionResult): string | undefined {
 	const message = interception.message?.trim();
 	const suggestedTool = interception.suggestedTool?.trim();
 	if (!message) return suggestedTool ? `Use the \`${suggestedTool}\` tool instead.` : undefined;
 	if (!suggestedTool) return message;
-	const toolToken = new RegExp(`(?:^|[^\\w-])${escapeRegExp(suggestedTool)}(?:$|[^\\w-])`);
+	const toolToken = new RegExp(`(?:^|[^\\w-])${RegExp.escape(suggestedTool)}(?:$|[^\\w-])`);
 	if (toolToken.test(message)) return message;
 	return `${message} (Suggested tool: \`${suggestedTool}\`)`;
 }

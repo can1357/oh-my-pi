@@ -56,6 +56,7 @@ export const FOREGROUND_KEYS = [
 	"thinkingHigh",
 	"thinkingXhigh",
 	"thinkingMax",
+	"thinkingPersistent",
 	"bashMode",
 	"pythonMode",
 	"btwMode",
@@ -103,7 +104,7 @@ export function isForegroundKey(key: string): key is ForegroundKey {
 
 /**
  * Tokens a theme may leave out. `thinkingMax` falls back to `thinkingXhigh`,
- * `btwMode` to `accent`, `mdExtensionLink` is derived from `mdLink` and
+ * `thinkingPersistent` and `btwMode` to `accent`, `mdExtensionLink` is derived from `mdLink` and
  * `text`, the rest paint in the terminal default.
  */
 export const OPTIONAL_KEYS: Readonly<Record<string, true>> = {
@@ -111,6 +112,7 @@ export const OPTIONAL_KEYS: Readonly<Record<string, true>> = {
 	btwMode: true,
 	mdExtensionLink: true,
 	thinkingMax: true,
+	thinkingPersistent: true,
 	subagent1: true,
 	subagent2: true,
 	subagent3: true,
@@ -260,9 +262,10 @@ const THINKING_COLORS: Readonly<Record<string, ForegroundKey>> = {
 	high: "thinkingHigh",
 	xhigh: "thinkingXhigh",
 	max: "thinkingMax",
+	persistent: "thinkingPersistent",
 };
 
-/** Color of a thinking/effort level (`off`…`max`: borders, badges); unknown levels take `thinkingOff`. */
+/** Color of a thinking level or mode (borders, badges); unknown levels take `thinkingOff`. */
 export function thinkingColor(level: string): ForegroundKey {
 	return THINKING_COLORS[level] ?? "thinkingOff";
 }

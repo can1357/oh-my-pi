@@ -4,8 +4,7 @@
  * synchronous transcript rebuilds reuse them.
  */
 import type { AssistantMessage, TextContent } from "@oh-my-pi/pi-ai";
-import { lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
-import { Marked } from "@oh-my-pi/pi-utils/marked";
+import { lexMarkdown, walkMarkdownTokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 
 /** What resolving and caching links needs from the interactive host. */
 export interface LinkTargetHost {
@@ -16,7 +15,6 @@ export interface LinkTargetHost {
 }
 
 const EMPTY_LINK_TARGETS: ReadonlyMap<string, string> = new Map();
-const walker = new Marked();
 /** The viewed session's resolved targets. */
 const kLinkTargets = Symbol("linkTargets");
 /** A text block's link destinations, revalidated against its text (streaming blocks grow in place). */
@@ -25,11 +23,12 @@ const kHrefs = Symbol("linkHrefs");
 type SessionWithTargets = { [kLinkTargets]?: ReadonlyMap<string, string> };
 type TextWithHrefs = TextContent & { [kHrefs]?: { text: string; hrefs: readonly string[] } };
 
-/** Distinct hyperlink destinations of a Markdown document (images and code excluded). */
+/** Distinct hyperlink destinations of a Markdown document (images and code excluded), file:line chips included. */
 function markdownLinkUrls(text: string): string[] {
 	const urls = new Set<string>();
-	walker.walkTokens(lexMarkdown(text), token => {
+	walkMarkdownTokens(lexMarkdown(text), token => {
 		if (token.type === "link" && typeof token.href === "string") urls.add(token.href);
+		else if (token.type === "location" && typeof token.text === "string") urls.add(token.text);
 	});
 	return [...urls];
 }

@@ -60,6 +60,7 @@ export type SlashCommandIconName =
 	| "plan"
 	| "prewalk"
 	| "goal"
+	| "precise"
 	| "pause"
 	| "loop"
 	| "session"

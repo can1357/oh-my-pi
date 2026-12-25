@@ -228,6 +228,23 @@ export class TestDaemon {
 		}
 	}
 
+	/** Spawn a daemon in a fresh temp dir and open an unauthenticated socket without sending hello. */
+	static async startRaw(
+		options: { env?: Record<string, string> } = {},
+	): Promise<{ daemon: TestDaemon; raw: IpcConnection }> {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-dt-")));
+		const daemon = new TestDaemon(root, options.env ?? {});
+		try {
+			const raw = await daemon.#spawnAndWait(() =>
+				IpcConnection.connect(ipcEndpoint(daemon.dir, "daemon"), { framing: "lines", timeoutMs: 1_000 }),
+			);
+			return { daemon, raw };
+		} catch (error) {
+			await daemon.dispose();
+			throw error;
+		}
+	}
+
 	get pid(): number {
 		if (!this.#proc) throw new Error("Daemon was never spawned");
 		return this.#proc.pid;
@@ -247,7 +264,11 @@ export class TestDaemon {
 	}
 
 	/** Start a daemon process on this dir (first start, or after {@link kill}) and connect to it. */
-	async spawn(): Promise<DaemonConn> {
+	spawn(): Promise<DaemonConn> {
+		return this.#spawnAndWait(() => this.connect());
+	}
+
+	async #spawnAndWait<T>(connect: () => Promise<T>): Promise<T> {
 		if (this.running) throw new Error("Daemon is already running");
 		const env: Record<string, string> = {};
 		for (const name in process.env) {
@@ -278,7 +299,7 @@ export class TestDaemon {
 				);
 			}
 			try {
-				return await this.connect();
+				return await connect();
 			} catch (error) {
 				lastError = error;
 			}

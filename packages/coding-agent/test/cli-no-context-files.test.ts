@@ -65,7 +65,6 @@ describe("--no-context-files", () => {
 
 	async function createSession(flags: string[]) {
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": false,
 			"task.enableLsp": false,
 			"advisor.enabled": false,
@@ -106,6 +105,12 @@ describe("--no-context-files", () => {
 				task: "Report.",
 				solutionSpace: "one fix: probe only",
 			});
+			const manager = session.asyncJobManager;
+			const job = manager?.getAllJobs().find(row => row.type === "task");
+			if (!manager || !job) throw new Error("ContextProbe was not scheduled");
+			// Capturing the prompt deliberately fails the job; no parent turn should handle that failure.
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
 		} finally {
 			createSpy.mockRestore();
 		}
@@ -130,7 +135,7 @@ describe("--no-context-files", () => {
 		const session = await createSession(["--no-context-files"]);
 		try {
 			for (const marker of MARKERS) expect(session.systemPrompt.join("\n")).not.toContain(marker);
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			for (const marker of MARKERS) expect(session.systemPrompt.join("\n")).not.toContain(marker);
 			const childPrompt = await subagentPrompt(session);
 			for (const marker of MARKERS) expect(childPrompt).not.toContain(marker);

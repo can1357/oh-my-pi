@@ -113,6 +113,7 @@ describe("--goal launch option", () => {
 			["--continue"],
 			["--from-claude"],
 			["--from-codex"],
+			["--from-agy"],
 		]) {
 			const { thrown, touched } = await launchInteractive(["--session-dir", dir.path(), ...shape, "--goal", "x"]);
 			expect(thrown, shape.join(" ")).toBeInstanceOf(CliUsageError);

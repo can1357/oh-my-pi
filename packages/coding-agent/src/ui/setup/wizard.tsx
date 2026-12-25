@@ -78,6 +78,11 @@ export interface SetupWizardProps {
 	 * (`tui.motion` reduced or none) opens on the first scene and ends right after the last.
 	 */
 	readonly animate?: boolean;
+	/**
+	 * Frame chrome: `"onboarding"` (default) shows the `"Setup"` header and `"Exit setup"` wording;
+	 * `"prompt"` is a lightweight frame for post-update prompts (forces no splash or outro).
+	 */
+	readonly chrome?: "onboarding" | "prompt";
 	/** Move keyboard focus (the shell's): the wizard keeps it on the current scene's target. */
 	focus?(node: UiNode): void;
 	/** Setup finished (outro over or dismissed). */
@@ -93,13 +98,15 @@ export class SetupWizardModel {
 	/** When the outro began; undefined before it. */
 	readonly outroAt = signal<number | undefined>(undefined);
 	readonly done = signal(false);
+	readonly chrome: "onboarding" | "prompt";
 	readonly animate: boolean;
 	readonly #props: SetupWizardProps;
 
 	constructor(props: SetupWizardProps) {
 		this.#props = props;
 		this.start = untrack(props.now);
-		this.animate = props.animate ?? true;
+		this.chrome = props.chrome ?? "onboarding";
+		this.animate = this.chrome === "onboarding" && (props.animate ?? true);
 		if (!this.animate) this.splashEnd.set(this.start);
 	}
 
@@ -177,8 +184,9 @@ export function SetupWizard(props: SetupWizardProps & { readonly ref?: (model: S
 	effect(() => {
 		if (model.phase().kind === "done") untrack(() => props.onDone());
 	});
+	const exitHint = model.chrome === "prompt" ? "exit" : "exit setup";
 	const footer = (): string =>
-		`${keyLabel(actionKeyId("tui.select.up", "up"))}/${keyLabel(actionKeyId("tui.select.down", "down"))} select · ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} confirm · ${keyLabel(actionKeyId("tui.select.cancel", "escape"))} skip · ${keyLabel("ctrl+c")} exit setup`;
+		`${model.scenes[model.index()]?.selectKeys ?? `${keyLabel(actionKeyId("tui.select.up", "up"))}/${keyLabel(actionKeyId("tui.select.down", "down"))}`} select · ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} confirm · ${keyLabel(actionKeyId("tui.select.cancel", "escape"))} skip · ${keyLabel("ctrl+c")} ${exitHint}`;
 	const onKey = (key: KeyEvent): boolean => {
 		const phase = untrack(model.phase);
 		if (phase.kind === "done") return false;
@@ -264,12 +272,16 @@ function SceneFrame(props: {
 }): JSXNode {
 	const model = props.model;
 	const scene = computed(() => model.scenes[model.index()]!);
+	const isPrompt = model.chrome === "prompt";
+	const stepPrefix = isPrompt ? "Step" : "Setup step";
+	const headerLabel = isPrompt ? "Defaults" : "Setup";
+	const exitLabel = isPrompt ? "Exit" : "Exit setup";
 	const term = (): SceneFrameTerm => {
 		const current = scene();
 		return {
 			title: current.title,
 			subtitle: current.subtitle || undefined,
-			step: `Setup step ${model.index() + 1} of ${model.scenes.length}`,
+			step: model.scenes.length > 1 ? `${stepPrefix} ${model.index() + 1} of ${model.scenes.length}` : "",
 			footer: props.footer(),
 			dissolve: { from: model.dissolveFrom(), ms: model.animate ? DISSOLVE_MS : 0, splashStart: model.start },
 		};
@@ -280,17 +292,17 @@ function SceneFrame(props: {
 				<row key="brand" role="omp.setup.brand" align="center">
 					<image key="logo" role="omp.setup.mark" builtin="omp" alt="omp" w={22} />
 					<text key="name" role="omp.setup.brand.name" wrap="none" spans={[{ s: "strong", t: "omp" }]} />
-					<text key="label" role="omp.setup.brand.label" wrap="none" spans={[{ s: "muted", t: "Setup" }]} />
+					<text key="label" role="omp.setup.brand.label" wrap="none" spans={[{ s: "muted", t: headerLabel }]} />
 				</row>
 				<row key="steps" role="omp.setup.steps" align="center">
-					<For each={() => model.scenes.map((_, index) => index)}>
+					<For each={() => (model.scenes.length > 1 ? model.scenes.map((_, index) => index) : [])}>
 						{index => <StepMark index={index} model={model} />}
 					</For>
 				</row>
 				<ActionButton
 					id="exit"
-					label="Exit setup"
-					title={`Exit setup  ${keyTitle("ctrl+c")}`}
+					label={exitLabel}
+					title={`${exitLabel}  ${keyTitle("ctrl+c")}`}
 					keys={["ctrl", "c"]}
 				/>
 			</row>

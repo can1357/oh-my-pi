@@ -3,12 +3,11 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 /**
  * Field-selective identity hash for an advisor-visible message.
  *
- * Hashes every top-level field the advisor renderer actually reads (mirrors
- * `AppendOnlyContextManager.#messageDigest`, issue #3406). Unrendered metadata
- * (timestamp, usage, provider internals, message id) churns on provider
- * round-trips and re-deliveries, so it is deliberately excluded: two messages
- * with the same rendered content hash equal even when their ids/timestamps
- * differ.
+ * Hashes every top-level field the advisor renderer actually reads (issue
+ * #3406). Unrendered metadata (timestamp, usage, provider internals, message
+ * id) churns on provider round-trips and re-deliveries, so it is deliberately
+ * excluded: two messages with the same rendered content hash equal even when
+ * their ids/timestamps differ.
  *
  * Two consumers depend on this equality:
  * - {@link AdvisorRuntime} tracks the delivered-prefix identity so an

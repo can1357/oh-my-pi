@@ -28,9 +28,12 @@ use crate::task;
 
 const CACHE_SIZE: usize = 64 * 1024;
 const STEP_SLACK: u64 = 4 * 1024 * 1024;
-/// Matches `HDiffPatch`'s `ZSTD_d_windowLogMax = 30`; covers the build
-/// service's 16 MiB windows.
-const ZSTD_WINDOW_LOG_MAX: u32 = 30;
+/// 128 MiB, below `HDiffPatch`'s `ZSTD_d_windowLogMax = 30`: patches come
+/// from an untrusted service, whose own windows are 16 MiB.
+const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+/// Largest step (one batch of covers plus residuals) held in memory; `hdiffz`
+/// defaults to 256 KiB steps.
+const MAX_STEP_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Why patch application failed.
 #[derive(Debug)]
@@ -76,41 +79,57 @@ impl From<io::Error> for Error {
 ///
 /// Accepts HDIFFSF20 patches, zstd-compressed or uncompressed; `outPath` is
 /// created or truncated. Resolves to the result's size in bytes. Rejects on I/O
-/// failure, a damaged or unsupported patch, or a patch made for other old data.
+/// failure, a damaged or unsupported patch, a patch made for other old data, or
+/// one whose result would not be `expectedSize` bytes (checked before writing).
 #[napi(js_name = "applyBinaryPatch")]
 pub fn apply_binary_patch(
 	old_path: String,
 	patch_path: String,
 	out_path: String,
+	expected_size: i64,
 ) -> task::Promise<i64> {
 	task::blocking("hpatch.apply", (), move |_| {
-		apply_files(&old_path, &patch_path, &out_path).map_err(|error| {
-			napi::Error::from_reason(format!("Applying binary patch failed: {error}"))
-		})
+		let expected_size = u64::try_from(expected_size).map_err(|_| Error::Corrupt);
+		expected_size
+			.and_then(|expected_size| apply_files(&old_path, &patch_path, &out_path, expected_size))
+			.map_err(|error| {
+				napi::Error::from_reason(format!("Applying binary patch failed: {error}"))
+			})
 	})
 }
 
-fn apply_files(old_path: &str, patch_path: &str, out_path: &str) -> Result<i64, Error> {
+fn apply_files(
+	old_path: &str,
+	patch_path: &str,
+	out_path: &str,
+	expected_size: u64,
+) -> Result<i64, Error> {
 	let mut old = File::open(old_path)?;
 	let mut patch = File::open(patch_path)?;
 	let mut out = File::create(out_path)?;
-	let size = apply(&mut old, &mut patch, &mut out)?;
+	let size = apply(&mut old, &mut patch, &mut out, expected_size)?;
 	out.sync_all()?;
 	i64::try_from(size).map_err(|_| Error::Corrupt)
 }
 
 /// Applies a single-stream patch to `old`, writing `new` in order and returning
-/// its size in bytes.
+/// its size in bytes, which must be `expected_size`.
 ///
 /// Both inputs are read from their start, regardless of their initial position.
 /// On an error, `new` may contain a partial result.
 ///
 /// # Errors
-/// [`Error::Io`] preserves stream failures. Malformed patches or mismatched old
-/// sizes return [`Error::Corrupt`]; other compression methods return
-/// [`Error::Unsupported`]. Working-buffer allocation failures return
+/// [`Error::Io`] preserves stream failures. Malformed patches, mismatched old
+/// sizes, or a result size other than `expected_size` return
+/// [`Error::Corrupt`] before anything is written; other compression methods
+/// return [`Error::Unsupported`]. Working-buffer allocation failures return
 /// [`Error::NoMemory`].
-pub fn apply<O, P, W>(old: &mut O, patch: &mut P, new: &mut W) -> Result<u64, Error>
+pub fn apply<O, P, W>(
+	old: &mut O,
+	patch: &mut P,
+	new: &mut W,
+	expected_size: u64,
+) -> Result<u64, Error>
 where
 	O: Read + Seek,
 	P: Read + Seek,
@@ -125,7 +144,7 @@ where
 		let source = PatchSource { inner: patch, error: &mut error };
 		let mut patch = Reader::new(BufReader::with_capacity(CACHE_SIZE, source), patch_size);
 		let header = Header::read(&mut patch)?;
-		if header.old_size != old_size {
+		if header.old_size != old_size || header.new_size != expected_size {
 			return Err(Error::Corrupt);
 		}
 		let stored_size = if header.compressed_size == 0 {
@@ -219,6 +238,7 @@ impl Header {
 			zstd:            &compression[..len] == b"zstd",
 		};
 		if header.compressed_size > header.data_size
+			|| header.step_size > MAX_STEP_SIZE
 			|| header.step_size > header.new_size.saturating_add(STEP_SLACK)
 			|| header.step_size > header.data_size.saturating_add(STEP_SLACK)
 		{
@@ -469,7 +489,7 @@ mod tests {
 
 	fn run(old: &[u8], patch: &[u8]) -> Result<Vec<u8>, Error> {
 		let mut new = Vec::new();
-		let size = apply(&mut Cursor::new(old), &mut Cursor::new(patch), &mut new)?;
+		let size = apply(&mut Cursor::new(old), &mut Cursor::new(patch), &mut new, NEW.len() as u64)?;
 		assert_eq!(size, new.len() as u64);
 		Ok(new)
 	}
@@ -507,6 +527,18 @@ mod tests {
 	}
 
 	#[test]
+	fn rejects_a_result_of_another_size_before_writing() {
+		for patch in [ZSTD, RAW] {
+			for expected in [NEW.len() as u64 - 1, NEW.len() as u64 + 1] {
+				let mut new = Vec::new();
+				let result = apply(&mut Cursor::new(OLD), &mut Cursor::new(patch), &mut new, expected);
+				assert!(matches!(result, Err(Error::Corrupt)));
+				assert!(new.is_empty());
+			}
+		}
+	}
+
+	#[test]
 	fn applies_files_and_reports_io_errors() {
 		let dir = std::env::temp_dir().join(format!("pi-natives-hpatch-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).expect("temp dir");
@@ -517,11 +549,12 @@ mod tests {
 		std::fs::write(&patch, ZSTD).expect("write patch");
 		std::fs::write(&out, b"stale contents longer than nothing").expect("write out");
 		let path = |path: &std::path::Path| path.to_str().expect("utf-8 path").to_owned();
-		let size = apply_files(&path(&old), &path(&patch), &path(&out)).expect("apply");
+		let size =
+			apply_files(&path(&old), &path(&patch), &path(&out), NEW.len() as u64).expect("apply");
 		assert_eq!(size, NEW.len() as i64);
 		assert_eq!(std::fs::read(&out).expect("read out"), NEW);
 		let missing = dir.join("missing");
-		let result = apply_files(&path(&missing), &path(&patch), &path(&out));
+		let result = apply_files(&path(&missing), &path(&patch), &path(&out), NEW.len() as u64);
 		std::fs::remove_dir_all(&dir).expect("remove temp dir");
 		assert!(matches!(result, Err(Error::Io(_))));
 	}

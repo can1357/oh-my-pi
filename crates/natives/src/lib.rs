@@ -323,7 +323,9 @@ pub fn pi_natives_build_version() -> Option<String> {
 }
 
 /// Native module entry point: install crash diagnostics before any tool can
-/// invoke a panicking or allocating native call. This runs during `.node`
+/// invoke a panicking or allocating native call, and make the programs the
+/// shell starts for the model the out-of-memory killer's first pick
+/// ([`omp_builtins::oom`]), not the host. This runs during `.node`
 /// load, while the dynamic-loader lock is held, so it MUST NOT spawn threads —
 /// the Tokio runtime is installed afterwards on Windows by
 /// [`omp_install_tokio_runtime`], which the JS loader calls once `dlopen` has
@@ -335,8 +337,9 @@ pub fn pi_natives_build_version() -> Option<String> {
 /// deadlock if this module initializer or post-load setup performs its own
 /// thread probe, so we keep the probe and custom runtime Windows-only.
 #[module_init]
-fn install_native_crash_handler() {
+fn init_native_module() {
 	crash_handler::install();
+	omp_builtins::oom::enable();
 }
 
 /// Guards [`omp_install_tokio_runtime`] so the runtime is built at most once

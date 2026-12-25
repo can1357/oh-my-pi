@@ -48,7 +48,7 @@ function makeSession(
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
 ): ToolSession {
-	const manager = new AsyncJobManager({ retentionMs: 0 });
+	const manager = new AsyncJobManager({});
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });

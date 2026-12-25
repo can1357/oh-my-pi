@@ -126,7 +126,7 @@ describe("AskTool form dialog", () => {
 		};
 		const result = await ask({ formDialog: async () => ({ data, notes: [note] }) });
 		expect(text(result)).toBe(
-			`User answers:\n${JSON.stringify(data, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — shared cache`,
+			`User answers:\n${JSON.stringify(data, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — shared\n  cache`,
 		);
 		expect(result.details).toEqual({
 			answers: [
@@ -197,6 +197,15 @@ describe("AskTool form dialog", () => {
 		);
 		expect(result.details?.timedOut).toBe(true);
 		expect(result.details?.notes).toEqual(notes);
+	});
+
+	it("tells the model a note sits on an unchosen option, keeping the note's lines", async () => {
+		const notes = [
+			{ name: "store", question: "Session store", option: "Postgres", unchosen: true, text: "too heavy\n\tfor now" },
+		];
+		const result = await ask({ formDialog: async () => ({ data: { store: "sqlite" }, notes }) });
+
+		expect(text(result)).toEndWith("- Session store: Postgres [store] (not chosen) — too heavy\n  for now");
 	});
 
 	it("gives no answer when a timeout leaves a required field empty", async () => {
@@ -763,6 +772,24 @@ describe("AskTool booldeck deck", () => {
 			{ name: "stale_badge", question: "Badge count lags after logout", answer: "Ignore" },
 			{ name: "flaky", question: "Flaky upload test", answer: "" },
 		]);
+	});
+
+	it("lists each card's note under its verdict, a skipped card's without a value", async () => {
+		const notes = [
+			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Fix", value: true, text: "list only" },
+			{ name: "flaky", question: "Flaky upload test", option: "Skip", text: "needs a repro" },
+		];
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { n_plus_one: true }, notes }));
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-notes",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		expect(text(result)).toBe(
+			`User answers:\n${JSON.stringify({ n_plus_one: true }, null, 2)}\nOption notes:\n- N+1 queries in /orders: Fix [n_plus_one=true] — list only\n- Flaky upload test: Skip [flaky] — needs a repro`,
+		);
 	});
 
 	it("asks card by card without a form surface, the first card titled with the form's text", async () => {

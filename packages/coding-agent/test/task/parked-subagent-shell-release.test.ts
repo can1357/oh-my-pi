@@ -61,7 +61,6 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 			authStorage,
 			modelRegistry,
 			settings: quietWorkerSettings({
-				"async.enabled": false,
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 			}),

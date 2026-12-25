@@ -1,6 +1,8 @@
 import { Ellipsis, wrapTextWithAnsi as nativeWrapTextWithAnsi } from "@oh-my-pi/pi-natives";
-import { truncateWithHyperlink } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncateWithHyperlink } from "@oh-my-pi/pi-tui/text/width";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
+
+export { replaceTabs };
 
 const SGR_SEQUENCE = /\x1b\[([0-9:;]*)m/g;
 
@@ -99,15 +101,6 @@ export function truncateToWidth(
 
 export function wrapTextWithAnsi(text: string, width: number): string[] {
 	return nativeWrapTextWithAnsi(text, width, DEFAULT_TAB_WIDTH);
-}
-
-const TAB_SPACES = " ".repeat(DEFAULT_TAB_WIDTH);
-
-/*
- * Replace tabs with the fixed display tab width for consistent rendering.
- */
-export function replaceTabs(text: string): string {
-	return text.replaceAll("\t", TAB_SPACES);
 }
 
 /** Tabs expanded and line breaks collapsed to spaces, for text confined to one rendered row. */

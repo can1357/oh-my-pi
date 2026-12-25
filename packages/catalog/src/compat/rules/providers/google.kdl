@@ -2,6 +2,7 @@
 
 provider "google" {
 	default-model "gemini-4-neon"
+	native-tool-calls #true
 	env "GEMINI_API_KEY"
 	kind-apis {
 		image "google-generative-ai"
@@ -30,6 +31,16 @@ provider "google" {
 			input "text" "image"
 			cost input=1.5 output=30 cache-read=0 cache-write=0
 			limits context=131072 max-tokens=65536
+		}
+		// Gemini Helium (2026-12-18), ahead of upstream discovery; a same-id
+		// catalog row wins once fetched. Same pricing as Hydrogen ($1.50/$7.50,
+		// $0.075 cache read), full ladder including `minimal` (default `high`).
+		model "gemini-helium" name="Gemini Helium" api="google-generative-ai" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.5 output=7.5 cache-read=0.075 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
 		}
 	}
 

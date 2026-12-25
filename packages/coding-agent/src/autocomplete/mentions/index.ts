@@ -5,7 +5,7 @@ export * from "./scopes";
 export * from "./sources/chat";
 export * from "./sources/files";
 export * from "./sources/git";
-export * from "./sources/mcp";
+export * from "./sources/integrations";
 export * from "./sources/models";
 export * from "./sources/secrets";
 export * from "./sources/ssh";

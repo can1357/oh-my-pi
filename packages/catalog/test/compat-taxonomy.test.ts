@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { billingVariantPlain, classifyModel, collapseVariantId, routingVariantPlain } from "../src/compat/taxonomy";
+import {
+	billingVariantPlain,
+	classifyModel,
+	collapseVariantId,
+	frontierMarkerPlain,
+	routingVariantPlain,
+} from "../src/compat/taxonomy";
 import { Effort } from "../src/effort";
 
 describe("classifyModel", () => {
@@ -10,11 +16,21 @@ describe("classifyModel", () => {
 		// The class namespace does not compete with the product family.
 		["litellm", "mistral.mixtral-8x7b-instruct-v0:1", { class: "mistral", family: "mixtral" }],
 		["litellm", "mistral.mistral-large-2402-v1:0", { class: "mistral", family: "mistral" }],
+		// Hosts that drop the dot: two lone digits are major and minor.
+		["venice", "claude-opus-45", { class: "anthropic", family: "opus", revision: "4.5.0" }],
+		["venice", "openai-gpt-52-codex", { class: "openai", family: "codex", revision: "5.2.0" }],
+		["venice", "openai-gpt-62-astra", { class: "openai", revision: "6.2.0" }],
+		["azure", "gpt-35-turbo", { class: "openai", family: "gpt", revision: "3.5.0" }],
+		["openai", "gpt-5.5", { class: "openai", family: "gpt", revision: "5.5.0" }],
 		// Bare o-series names carry no revision.
 		["openai", "o3", { class: "openai", family: "o-series" }],
 		["openai", "o3-mini", { class: "openai", family: "o-series", revision: "3.0.0" }],
 		// Reviewed DeepSeek Flash aliases resolve to V4.1 on declared providers only.
-		["deepseek", "deepseek-flash", { class: "deepseek", family: "flash", revision: "4.1.0" }],
+		[
+			"deepseek",
+			"deepseek-flash",
+			{ class: "deepseek", family: "flash", revision: "4.1.0", logicalId: "deepseek-v4.1-flash-1017" },
+		],
 		["opencode-go", "deepseek-flash", { class: "deepseek", family: "flash", revision: "4.1.0" }],
 		["custom", "deepseek-flash", { class: "deepseek", family: "flash" }],
 		["deepseek", "deepseek-r1", { class: "deepseek", family: "r1" }],
@@ -31,6 +47,7 @@ describe("classifyModel", () => {
 		["moonshot", "kimi-k3", { class: "kimi", family: "k3" }],
 		["", "k3.1-pro", { class: "kimi", family: "k3", revision: "3.1.0" }],
 		["kimi-code", "k3.1-pro-highspeed", { class: "kimi", family: "k3", revision: "3.1.0" }],
+		["", "k3.2-flash", { class: "kimi", family: "k3", revision: "3.2.0" }],
 		// Reviewed Bonsai basenames and quantized namespaces keep their Qwen generation.
 		["custom-local", "Bonsai-27B", { class: "qwen", revision: "3.6.0" }],
 		["custom-local", "PrismML/Ternary-Bonsai-27B-q2_0", { class: "qwen", revision: "3.6.0" }],
@@ -101,6 +118,15 @@ describe("collapse and variant vocabulary", () => {
 		expect(routingVariantPlain("openai", "gpt-5.6-luna-wm")).toBeUndefined();
 		expect(billingVariantPlain("gpt-5.5-pro-free")).toBe("gpt-5.5-pro");
 		expect(billingVariantPlain("-free")).toBeUndefined();
+	});
+
+	test("frontier-fold markers strip after either separator; other reference-only markers stay", () => {
+		expect(frontierMarkerPlain("qwen4-35b-a3b:tee")).toBe("qwen4-35b-a3b");
+		expect(frontierMarkerPlain("Qwen3.8-27B-TEE")).toBe("Qwen3.8-27B");
+		expect(frontierMarkerPlain("deepseek-v4.1-flash-1017-maas")).toBe("deepseek-v4.1-flash-1017");
+		expect(frontierMarkerPlain("sonar-pro-search")).toBeUndefined();
+		expect(frontierMarkerPlain("guarantee")).toBeUndefined();
+		expect(frontierMarkerPlain("-tee")).toBeUndefined();
 	});
 
 	test("collapse assigns effort tier from the declared suffix", () => {

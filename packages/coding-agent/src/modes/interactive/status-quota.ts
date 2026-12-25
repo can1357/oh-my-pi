@@ -20,6 +20,7 @@ import type { StatusAccountIdentity, StatusLineHost } from "../view-model/status
 const MONTHLY_SUBSCRIPTION_PROVIDERS: Readonly<Record<string, true>> = {
 	"alibaba-token-plan": true,
 	cursor: true,
+	"google-ai-ultra": true,
 	"opencode-go": true,
 };
 

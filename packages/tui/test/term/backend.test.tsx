@@ -137,6 +137,60 @@ describe("TermBackend animation", () => {
 });
 
 describe("TermBackend main surface", () => {
+	it("redraws the dock without reading retired blocks and replays the surviving prefix after removal", () => {
+		const dock = signal(["idle"]);
+		const tail = signal(["t0"]);
+		const surface = createSurface(() => ({
+			main: [<rows lines={["a"]} />, <rows lines={["b"]} />, <rows lines={tail} />],
+			dock: <rows lines={dock} />,
+		}));
+		const nodes = surface.main();
+		settle(nodes[0]!);
+		settle(nodes[1]!);
+		let reads = 0;
+		const observed = nodes.slice();
+		Object.defineProperty(observed, 0, {
+			get() {
+				reads++;
+				return nodes[0]!;
+			},
+		});
+		const main = signal<readonly UiNode[]>(observed);
+		const driver = new FakeDriver();
+		driver.rows = 3;
+		driver.ack = false;
+		const backend = new TermBackend({
+			surface: { ...surface, main },
+			driver,
+			theme: () => PLAIN_THEME,
+			separator: () => 0,
+		});
+		started.push({ backend, surface });
+		backend.start();
+		expect(driver.history).toEqual([]);
+		driver.ack = true;
+		backend.renderNow();
+		backend.renderNow();
+		expect(driver.history).toEqual(["a"]);
+		expect(reads).toBeGreaterThan(0);
+
+		reads = 0;
+		dock.set(["\x1b[32mready\x1b[0m"]);
+		backend.renderNow();
+		expect(reads).toBe(0);
+		expect(driver.frames.at(-1)?.viewport).toEqual(["b", "t0", "\x1b[32mready\x1b[0m"]);
+
+		tail.set(["t0", "t1"]);
+		backend.renderNow();
+		backend.renderNow();
+		expect(driver.transcript).toEqual(["a", "b", "t0", "t1", "ready"]);
+
+		main.set(nodes.slice(1));
+		backend.renderNow();
+		expect(driver.frames.at(-1)?.history?.kind).toBe("replay");
+		expect(driver.transcript).toEqual(["b", "t0", "t1", "ready"]);
+	});
+
 	it("moves settled rows into history exactly once, only the rows the live tail cannot fit", () => {
 		const a = signal(lines("a", 4));
 		const b = signal(lines("b", 4));
@@ -306,6 +360,40 @@ describe("TermBackend main surface", () => {
 		expect(vt.screen().slice(0, 4)).toEqual(["summary", "next", "dock", ""]);
 		await resize(17, 8);
 		expect(vt.screen().slice(0, 4)).toEqual(["summary", "next", "dock", ""]);
+	});
+
+	it("lets a dock the surface stops holding rise under the transcript", () => {
+		const driver = new FakeDriver();
+		driver.rows = 6;
+		const vt = new Vt({ columns: driver.columns, rows: driver.rows });
+		driver.present = frame => vt.present(frame);
+		const panel = signal(lines("p", 3));
+		const hold = signal(true);
+		const surface = createSurface(() => ({
+			main: [<rows key="a" lines={lines("a", 8)} />],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+			holdDock: hold,
+		}));
+		const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME, separator: () => 0 });
+		backend.start();
+		started.push({ backend, surface });
+		settle(surface.main()[0]!);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "p0", "p1", "p2", "dock"]);
+
+		// Held (a turn runs): the panel's rows stay blank over the dock.
+		panel.set([]);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "", "", "", "dock"]);
+		// Released: the dock rises under the transcript, the rows it left blank below it.
+		hold.set(false);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "dock", "", "", ""]);
+		// Growing back takes those rows first: the transcript does not scroll.
+		panel.set(lines("p", 2));
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "p0", "p1", "dock", ""]);
+		expect(vt.transcript()).toEqual([...lines("a", 8), "p0", "p1", "dock"]);
 	});
 
 	it("keeps the dock at the bottom once the viewport filled the screen", () => {

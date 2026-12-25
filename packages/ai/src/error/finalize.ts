@@ -6,8 +6,8 @@ import {
 	type RawHttpRequestDump,
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
-import { stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
+import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
+import { addFlag, classify, classifyMessage, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -97,9 +97,21 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		errorMessage: message,
 		errorStatus: currentStatus,
 	});
+	let finalId = blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id;
+	// A server or gateway that answered `x-should-retry: false` already ruled out
+	// replaying this transient failure: spend the model's retry budget so turn
+	// recovery walks the fallback chain instead (#22735). Usage limits stay with
+	// credential rotation, which sends a different request.
+	if (
+		is(finalId, Flag.Transient) &&
+		!is(finalId, Flag.UsageLimit) &&
+		getShouldRetryFromHeaders(getHeadersFromError(error) ?? opts.capturedErrorResponse?.headers) === false
+	) {
+		finalId = addFlag(finalId, Flag.RetriesExhausted);
+	}
 
 	return {
-		id: blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id,
+		id: finalId,
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,

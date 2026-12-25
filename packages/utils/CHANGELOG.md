@@ -2,6 +2,97 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Exported read-selector and URL-scheme utilities from `@oh-my-pi/pi-utils`: `splitPathAndSel`, `splitInternalUrlSel`, `isAlternateFormReadSelector`, `LINE_RANGE_CHUNK_SOURCE`, `splitUrlScheme`, and the `InternalUrlSelectorSpec` type ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+### Fixed
+
+- Fixed an unhandled promise rejection in `withTimeout` when the supplied signal was already aborted and the wrapped promise rejected later ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
+
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, halving memory for retained truncated tool output and raw SSE debug lines ([#23526](https://github.com/can1357/oh-my-pi/pull/23526) by [@Samyazz](https://github.com/Samyazz)).
+
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added `prompt.blocks(source)` to list the names of all `{% block %}` and `{% slot %}` anchors declared in a template.
+
+## [19.8.3] - 2026-12-19
+
+### Added
+
+- The utils package now exports `flattenLine`, previously available from `@oh-my-pi/pi-tui/text/sanitize`. It collapses consecutive whitespace into a single space and trims leading and trailing whitespace ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95)).
+
+## [19.8.1] - 2026-12-18
+
+### Fixed
+
+- Fixed `readBoundedBody` hanging on a stalled body when its abort signal was already aborted ([#23297](https://github.com/can1357/oh-my-pi/pull/23297) by [@brixtonpham](https://github.com/brixtonpham))
+
+## [19.8.0] - 2026-12-17
+
+### Changed
+
+- `browsers.install()` now resumes an interrupted browser download instead of starting over.
+
+## [19.7.0] - 2026-12-15
+
+### Fixed
+
+- Fixed `patchInputPaths` to recognize affected files in `apply_patch` input wrapped in an `EOF` heredoc or starting with an indented file header, without mistaking patch context lines for file headers ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
+- Fixed an issue that prevented esbuild from bundling `@oh-my-pi/pi-utils/dirs` ([#22850](https://github.com/can1357/oh-my-pi/pull/22850) by [@pasquale95](https://github.com/pasquale95)).
+
+## [19.6.0] - 2026-12-12
+
+### Fixed
+
+- Truncated text no longer ends in a broken character (`�`) when the cut falls inside an emoji or other character outside the Basic Multilingual Plane ([#22589](https://github.com/can1357/oh-my-pi/pull/22589) by [@sarankumar1325](https://github.com/sarankumar1325)).
+- Compact numbers and byte sizes just under a unit boundary now show the next unit (`1M`, `1.0MB`) instead of `1000K` or `1024.0KB` ([#22587](https://github.com/can1357/oh-my-pi/pull/22587) by [@sarankumar1325](https://github.com/sarankumar1325)).
+- `.editorconfig` files that set `indent_style`, `indent_size` or `tab_width` to `unset` now clear the inherited value instead of keeping it ([#22590](https://github.com/can1357/oh-my-pi/pull/22590) by [@sarankumar1325](https://github.com/sarankumar1325)).
+
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- First-time installations of optional runtimes now time out after 10 minutes instead of hanging indefinitely ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#22428](https://github.com/can1357/oh-my-pi/pull/22428) by [@Yahiro025](https://github.com/Yahiro025)).
+
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Removed `getSessionOwnersDir()`. The daemon now tracks live session ownership, so there is no longer a per-session lock directory to inspect.
+
+### Added
+
+- Added `openSqliteReader` to open an existing SQLite database in query-only mode by default, even when its WAL sidecar files are missing on Apple platforms ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added `mathCloserEnd` to `math-delimiters` to locate the end of a matching closing delimiter even when the enclosed content is not treated as math.
+
+### Fixed
+
+- Fixed plain prose containing adjacent words and no backslashes between `$` or `$$` delimiters being rendered as a run-together formula.
+
+## [19.4.10] - 2026-12-09
+
+### Breaking Changes
+
+- Removed `@oh-my-pi/pi-utils/xml`. Use `Bun.XML.parse` to parse XML documents.
+
+### Added
+
+- Added an `onComment` option to `readSseEvents`. Observers passed to `readSseJson` and `readSseJsonOrText` now receive SSE keep-alive comments as frames with the `comment` field set.
+
+### Changed
+
+- Markdown emphasis, link, and bracket matching ignores delimiters inside ANSI escape sequences ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
+- Hex colors now follow Bun’s palette mapping in 16- and 256-color terminals. Truecolor output and style resets are unchanged.
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

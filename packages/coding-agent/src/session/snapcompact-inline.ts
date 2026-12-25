@@ -11,11 +11,20 @@
  *
  * The swap policy (budget, savings gate, skip rules) lives in
  * `planInlineSwaps`, shared by the transform and the `/context` savings
- * estimate (`estimateInlineSavings`) so the two can never disagree.
+ * estimate (`estimateInlineSavings`) so the two agree on a fresh sent-form
+ * epoch; within one, the transform keeps each tool result's sent form.
  */
 
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { Context, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	Context,
+	ImageContent,
+	Message,
+	Model,
+	TextContent,
+	UserContentBlock,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	HL_FILE_HASH_LENGTH,
@@ -35,6 +44,7 @@ import systemFramesNote from "../prompts/system/snapcompact-system-frames-note.m
 import systemStub from "../prompts/system/snapcompact-system-stub.md" with { type: "text" };
 import toolResultNote from "../prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
 import { BRACKET_CONTEXT_ELLIPSIS } from "../tools/read-format";
+import { steppedExcess } from "./provider-image-budget";
 
 export type SnapcompactSystemPromptMode = "none" | "agents-md" | "all";
 
@@ -43,6 +53,8 @@ export interface SnapcompactInlineOptions {
 	renderToolResults: boolean;
 	/** Frame variant override; `"auto"`/omitted picks the provider's eval winner. */
 	shape?: snapcompact.ShapeVariantName | "auto";
+	/** Percent of the image cap swaps are given back in when images push them over it (`images.evictionStep`). */
+	evictionStepPercent?: number;
 }
 
 /**
@@ -273,6 +285,11 @@ export interface InlinePlanInput {
 	hasUserMessage: boolean;
 	/** The reader opted in to `read` results as frames (`snapcompact.readerImagesReadResults`). */
 	imageReadResults: boolean;
+	/**
+	 * Forms tool results were already sent in while the model's provider prefix
+	 * stays warm: id → frames (true) or text (false). Omitted plans as for a fresh epoch.
+	 */
+	decided?: ReadonlyMap<string, boolean>;
 }
 
 export interface InlineSwapPlan {
@@ -294,13 +311,18 @@ export interface InlineSwapPlan {
  * Decide which content gets swapped for frames. Pure — the same rules drive
  * the provider-request transform and the /context savings estimate.
  *
- * Every decision depends only on content at or before the item it swaps, so
- * appending turns never changes how an already-sent item goes out. A change
- * there would void the provider prompt cache from that point on and
- * invalidate every later signed thinking block on providers that bind
- * thinking to the exact bytes before it (Anthropic `block_binding`). Hence:
+ * An already-sent item must keep its form: a change would void the provider
+ * prompt cache from that point on and invalidate every later signed thinking
+ * block on providers that bind thinking to the exact bytes before it
+ * (Anthropic `block_binding`). Hence:
  * - a tool result is decided the first time it ships, the most recent one
- *   included, and keeps that form while it stays in context;
+ *   included, and keeps that form while it stays in context. A `decided`
+ *   result is sticky: text stays text, and frames stay frames without the
+ *   per-position fit check (they already went out), so pruning an earlier
+ *   image cannot flip it. Undecided results are decided from content at or
+ *   before them alone, so appending turns never changes an earlier decision;
+ * - a decided-frames result whose content no longer renders (pruned to a
+ *   stub) is planned afresh, since its prefix was rewritten anyway;
  * - the system prompt, whose frames ride the first user message, claims its
  *   frames before any tool result;
  * - the only revision is the provider-cap backstop at the end, which the
@@ -329,6 +351,13 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 		// A candidate too big for the cap at its position is skipped, not a
 		// stop — later smaller ones may fit.
 		for (const candidate of input.toolResults) {
+			const sentAsFrames = input.decided?.get(candidate.id);
+			if (sentAsFrames === false) continue;
+			if (sentAsFrames && candidate.frames > 0) {
+				toolResults.push({ id: candidate.id, textTokens: candidate.textTokens, frames: candidate.frames });
+				frames += candidate.frames;
+				continue;
+			}
 			if (candidate.isError) continue;
 			// A reader that has not opted in edits from `read` output: frames lose
 			// its exact indentation, so it stays text.
@@ -344,9 +373,14 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 	// Images that arrived after a swapped item (a pasted screenshot, an image
 	// tool result) can push the request over the cap. Give back the newest
 	// swaps first: reverting them to text keeps every real image, whereas the
-	// downstream clamp would drop the oldest ones.
+	// downstream clamp would drop the oldest ones. Frames are given back in
+	// quarter-cap steps (`steppedExcess`), so the next few images fit without
+	// retracting, and rewriting, another sent item each time.
 	const retracted: InlineSwapPlan["retracted"] = { toolResults: [], systemPrompt: undefined };
-	while (input.existingImages + frames > imageLimit) {
+	const over = input.existingImages + frames - imageLimit;
+	const step = input.options.evictionStepPercent;
+	const target = over > 0 ? imageLimit - (steppedExcess(over, imageLimit, step) - over) : imageLimit;
+	while (input.existingImages + frames > target) {
 		const swap = toolResults.pop();
 		if (!swap) break;
 		retracted.toolResults.push({ id: swap.id, frames: swap.frames });
@@ -372,6 +406,11 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
  * minted while it was still frames is dropped. Items with no assistant turn
  * between them and that message were never followed by thinking in their
  * framed form and stay unstamped.
+ *
+ * With sent-form memory (`sent`), a result retracted while already sent as
+ * frames went out framed in every request so far, so the newest message
+ * retracts it; each tool-result stamp is recorded in `sent.stamps` so later
+ * requests resend it unchanged.
  */
 function stampCapRetractions(
 	messages: Message[],
@@ -380,7 +419,16 @@ function stampCapRetractions(
 		plan,
 		scan,
 		imageLimit,
-	}: { original: readonly Message[]; plan: InlineSwapPlan; scan: InlineContextScan; imageLimit: number },
+		evictionStepPercent,
+		sent,
+	}: {
+		original: readonly Message[];
+		plan: InlineSwapPlan;
+		scan: InlineContextScan;
+		imageLimit: number;
+		evictionStepPercent: number | undefined;
+		sent: SentToolResultForms | undefined;
+	},
 ): boolean {
 	if (plan.retracted.toolResults.length === 0 && !plan.retracted.systemPrompt) return false;
 	const toolResultIndex = new Map(scan.toolResults.map(built => [built.candidate.id, built.index]));
@@ -408,14 +456,23 @@ function stampCapRetractions(
 		images += messageImageCount(original[end]);
 		if (prompt && end === promptIndex) images += prompt.frames;
 		while (next < swaps.length && swaps[next].index === end) images += swaps[next++].frames;
+		// Mirrors `planInlineSwaps`: tool results give back a stepped excess, the prompt only the real one.
 		let excess = images - imageLimit;
-		for (let swap = next - 1; swap >= 0 && excess > 0; swap--) {
+		let toFree = excess > 0 ? steppedExcess(excess, imageLimit, evictionStepPercent) : excess;
+		for (let swap = next - 1; swap >= 0 && toFree > 0; swap--) {
+			toFree -= swaps[swap].frames;
 			excess -= swaps[swap].frames;
 			if (swaps[swap].retracted && !retractedBy.has(swaps[swap].index)) retractedBy.set(swaps[swap].index, end);
 		}
 		const promptSent = promptIndex >= 0 && promptIndex <= end;
 		if (excess > 0 && plan.retracted.systemPrompt && promptSent && !retractedBy.has(promptIndex)) {
 			retractedBy.set(promptIndex, end);
+		}
+	}
+	if (sent) {
+		for (const swap of plan.retracted.toolResults) {
+			const index = toolResultIndex.get(swap.id);
+			if (index !== undefined && sent.forms.get(swap.id)) retractedBy.set(index, original.length - 1);
 		}
 	}
 
@@ -426,6 +483,7 @@ function stampCapRetractions(
 		const message = messages[index];
 		if (message.role === "toolResult") {
 			messages[index] = { ...message, prunedAt: Math.max(message.prunedAt ?? rewriteAt, rewriteAt) };
+			sent?.stamps.set(message.toolCallId, rewriteAt);
 			stamped = true;
 		} else if (message.role === "user") {
 			messages[index] = {
@@ -609,10 +667,12 @@ export interface SnapcompactSavingsEstimate {
  * Estimate what `SnapcompactInlineTransformer.transform` would save on the
  * NEXT request, given the session's live system prompt and message history.
  *
- * Mirrors the transform exactly via `planInlineSwaps`, with one deliberate
- * difference: `hasUserMessage` is assumed true, because the request being
+ * Mirrors the transform via `planInlineSwaps`, with two deliberate
+ * differences: `hasUserMessage` is assumed true, because the request being
  * estimated is always triggered by a user prompt — even when the current
- * history is still empty.
+ * history is still empty; and it is stateless, planning as for a fresh
+ * sent-form epoch (no `decided` forms), so a warm session may keep sending
+ * some results in a form the estimate would not pick.
  */
 export async function estimateInlineSavings(input: {
 	options: SnapcompactInlineOptions;
@@ -718,6 +778,15 @@ export async function estimateInlineSavings(input: {
 // Provider-request transform
 // ============================================================================
 
+/** What one model was sent for each tool result during one sent-form epoch. */
+interface SentToolResultForms {
+	epoch: number;
+	/** toolCallId → sent as frames (true) or text (false). */
+	forms: Map<string, boolean>;
+	/** toolCallId → `prunedAt` stamped when the cap backstop retracted it to text. */
+	stamps: Map<string, number>;
+}
+
 interface FrameCacheEntry {
 	hash: number | bigint;
 	/** Serialized shape the frames were rendered with; a shape change re-renders. */
@@ -730,7 +799,8 @@ interface FrameCacheEntry {
 /**
  * Stateless with respect to the model (passed per call, so mid-session model
  * switches re-resolve shape and budget); stateful only for the render caches,
- * which live as long as the session's Agent. `options` is re-read at the start
+ * which live as long as the session's Agent, and the per-model sent-form
+ * memory, which lives for one sent-form epoch. `options` is re-read at the start
  * of every {@link transform} call, so a live (getter-backed) view makes
  * settings changes apply on the next request.
  */
@@ -738,11 +808,19 @@ export class SnapcompactInlineTransformer {
 	/** Rendered tool-result frames keyed by toolCallId. */
 	#toolCache = new Map<string, FrameCacheEntry>();
 	#systemCache?: FrameCacheEntry;
+	/** Tool-result forms sent per model (`provider/id`), valid for one sent-form epoch. */
+	#sentForms = new Map<string, SentToolResultForms>();
 
+	/**
+	 * @param sentFormEpoch The model's sent-form epoch (`AgentSession.sentFormEpochFor`).
+	 *   With it, each tool result keeps the form it was first sent in, per model,
+	 *   until the epoch moves; without it, every request is planned afresh.
+	 */
 	constructor(
 		private readonly options: SnapcompactInlineOptions,
 		private readonly onToolResultSavings?: SnapcompactSavingsSink,
 		private readonly frameSink?: SnapcompactFrameSink,
+		private readonly sentFormEpoch?: (model: Model) => number,
 	) {}
 
 	async transform(context: Context, model: Model): Promise<Context> {
@@ -751,8 +829,12 @@ export class SnapcompactInlineTransformer {
 			renderSystemPrompt: this.options.renderSystemPrompt,
 			renderToolResults: this.options.renderToolResults,
 			shape: this.options.shape,
+			evictionStepPercent: this.options.evictionStepPercent,
 		};
-		if (!options.renderToolResults) this.#toolCache.clear();
+		if (!options.renderToolResults) {
+			this.#toolCache.clear();
+			this.#sentForms.clear();
+		}
 		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
 		if (!options.renderToolResults && options.renderSystemPrompt === "none") return context;
 		// Vision gate: images on a text-only model, or on a wire that strips
@@ -770,6 +852,7 @@ export class SnapcompactInlineTransformer {
 		const imageReadResults = snapcompact.readerImagesReadResults(model);
 		const scan = await scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults);
 		const targets = new Map(scan.toolResults.map(built => [built.candidate.id, built]));
+		const sent = options.renderToolResults ? this.#sentFormsFor(model) : undefined;
 
 		let systemPromptTarget: SystemPromptImageTarget | undefined;
 		let systemPromptCandidate: InlineSystemPromptCandidate | undefined;
@@ -794,9 +877,11 @@ export class SnapcompactInlineTransformer {
 			systemPrompt: systemPromptCandidate,
 			hasUserMessage: userIndex >= 0,
 			imageReadResults,
+			decided: sent?.forms,
 		});
 
 		let changed = false;
+		const framed = new Set<string>();
 		const savings: Array<{ toolCallId: string; savedTokens: number }> = [];
 		for (const swap of plan.toolResults) {
 			const target = targets.get(swap.id);
@@ -819,6 +904,7 @@ export class SnapcompactInlineTransformer {
 			}
 			messages[target.index] = { ...message, content };
 			changed = true;
+			framed.add(swap.id);
 			savings.push({
 				toolCallId: swap.id,
 				savedTokens: Math.max(0, swap.textTokens - swap.frames * shape.frameTokenEstimate),
@@ -855,7 +941,7 @@ export class SnapcompactInlineTransformer {
 			const frames = cached.frames;
 			if (frames.length > 0) {
 				const original = messages[userIndex] as UserMessage;
-				const originalContent: (TextContent | ImageContent)[] =
+				const originalContent: UserContentBlock[] =
 					typeof original.content === "string" ? [{ type: "text", text: original.content }] : original.content;
 				messages[userIndex] = {
 					...original,
@@ -866,10 +952,53 @@ export class SnapcompactInlineTransformer {
 			}
 		}
 
-		if (stampCapRetractions(messages, { original: context.messages, plan, scan, imageLimit })) changed = true;
+		if (sent) {
+			// Resend earlier cap retractions' stamps: they are part of the sent prefix.
+			for (const [id, rewriteAt] of sent.stamps) {
+				const target = targets.get(id);
+				const message = target && messages[target.index];
+				if (!message || message.role !== "toolResult" || framed.has(id)) continue;
+				messages[target.index] = { ...message, prunedAt: Math.max(message.prunedAt ?? rewriteAt, rewriteAt) };
+				changed = true;
+			}
+		}
+		if (
+			stampCapRetractions(messages, {
+				original: context.messages,
+				plan,
+				scan,
+				imageLimit,
+				evictionStepPercent: options.evictionStepPercent,
+				sent,
+			})
+		) {
+			changed = true;
+		}
+		if (sent) {
+			for (const built of scan.toolResults) sent.forms.set(built.candidate.id, framed.has(built.candidate.id));
+			for (const id of sent.forms.keys()) {
+				if (!targets.has(id)) sent.forms.delete(id);
+			}
+			for (const id of sent.stamps.keys()) {
+				if (!targets.has(id) || framed.has(id)) sent.stamps.delete(id);
+			}
+		}
 
 		if (!changed) return context;
 		return { ...context, systemPrompt, messages };
+	}
+
+	/** The model's sent-form memory for its current epoch; undefined without an epoch source. */
+	#sentFormsFor(model: Model): SentToolResultForms | undefined {
+		if (!this.sentFormEpoch) return undefined;
+		const epoch = this.sentFormEpoch(model);
+		const key = `${model.provider}/${model.id}`;
+		let sent = this.#sentForms.get(key);
+		if (sent?.epoch !== epoch) {
+			sent = { epoch, forms: new Map(), stamps: new Map() };
+			this.#sentForms.set(key, sent);
+		}
+		return sent;
 	}
 
 	async #framesFor(

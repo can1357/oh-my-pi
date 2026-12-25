@@ -5,7 +5,7 @@ import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { assertModelFitsTaskEffortCeiling } from "../thinking/levels";
+import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -23,7 +23,7 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -36,9 +36,12 @@ import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	agentSpotlightSettings,
 	attachIrcWakeTurnMonitor,
+	cacheRetentionSettings,
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
@@ -59,7 +62,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -95,8 +98,12 @@ export interface PersistedReviveSpec {
 	readonly displayName: string;
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
+	/** Backend that supplied the child's persisted session contract. */
+	readonly sessionStorage?: SessionStorage;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
+	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
+	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
 	/** Registry id of {@link root}. */
@@ -181,7 +188,10 @@ export function createPersistedSubagentReviverFactory(
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const peek = await SessionManager.peekSessionInit(sessionFile);
+		const sessionStorage = ctx.session.sessionFile ? ctx.session.sessionManager.getStorage() : undefined;
+		// Revive only through the backend holding the transcript; the same path in another one is a different file.
+		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
+		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -209,7 +219,7 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
-		return async expectedRef => {
+		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
 			const spec: PersistedReviveSpec = {
@@ -217,8 +227,11 @@ export function createPersistedSubagentReviverFactory(
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
+				sessionStorage,
 				taskDepth,
 				root,
+				backgroundLifecycle: root.backgroundLifecycle,
+				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
@@ -237,7 +250,7 @@ export function createPersistedSubagentReviverFactory(
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
 			return pool
-				? revivePersistedPlaced(pool, spec, expectedRef, revivePersistedSubagent)
+				? revivePersistedPlaced(pool, spec, expectedRef, revivePersistedSubagent, wait)
 				: revivePersistedSubagent(spec, expectedRef);
 		};
 	};
@@ -279,7 +292,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const registry = AgentRegistry.global();
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
-	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
+	const reopened = await SessionManager.open(sessionFile, undefined, spec.sessionStorage, {
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
@@ -409,6 +422,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				}
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
+		...cacheRetentionSettings(init.cacheRetention),
+		// Like the experiment switch itself, read live: a resumed session follows the current settings.
+		...agentSpotlightSettings(spec.settings, init.agent),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
@@ -453,6 +469,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			})
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
+	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
+	// live ceiling, so a later level change or retry fallback stops there as before the revive; the parent's effort
+	// caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	const taskCeiling = init.taskEffortCeiling || assertApprovedModel ? taskEffortCeiling(spec.settings) : undefined;
+	const thinkingLevelCeiling =
+		init.parentEffortCeiling && cfgTaskCapEffortAtParent.get(spec.settings)
+			? capEffortCeilingAtParent(taskCeiling, init.parentEffortCeiling)
+			: taskCeiling;
 
 	let session: AgentSession;
 	try {
@@ -484,17 +508,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			agentName: persistedAgentName(ref.displayName, init),
 			parentTaskPrefix: ref.id,
 			asyncJobManager: spec.asyncJobManager,
+			backgroundLifecycle: spec.backgroundLifecycle,
+			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
-			// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,
-			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
-			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
-			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
+			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
 			...(assertApprovedModel
 				? {
-						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
 						disableModelFallback: true,
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
@@ -534,8 +556,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
+						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
+						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,

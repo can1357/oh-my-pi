@@ -1,10 +1,60 @@
 import {
 	resolveUsedFraction,
 	type UsageLimit,
+	type UsageModelShare,
 	type UsageReport,
 	type UsageResetCreditDetail,
 	type UsageResetCredits,
 } from "@oh-my-pi/pi-ai";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { formatKwh, formatRemaining } from "../slash-commands/helpers/usage-amounts";
+import { previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
+
+const ULTRA = "google-ai-ultra";
+
+/** Show both sides of the allowance; Ultra's pooled one preserves the last 0.1% before exhaustion. */
+export function formatAllowance(limit: UsageLimit): string | undefined {
+	if (limit.scope.provider === "neuralwatt") {
+		const { used, limit: total, remaining, unit } = limit.amount;
+		if (remaining === undefined) return undefined;
+		const left = formatRemaining(remaining, unit);
+		if (used === undefined || total === undefined) return left;
+		const spent =
+			unit === "usd"
+				? `$${used.toFixed(2)} / $${total.toFixed(2)}`
+				: `${Number(used.toFixed(4))} / ${formatKwh(total)}`;
+		return `${spent} · ${left}`;
+	}
+	if (limit.scope.provider !== ULTRA) return undefined;
+	const fraction = resolveUsedFraction(limit);
+	if (fraction === undefined) return undefined;
+	const used = Math.round(fraction * 1000);
+	return `${used / 10}% used (${(1000 - used) / 10}% remaining)`;
+}
+
+/** Color the final 5% red without marking a still-usable account exhausted. */
+export function isCriticalAllowance(limit: UsageLimit): boolean {
+	return limit.scope.provider === ULTRA && (resolveUsedFraction(limit) ?? 0) >= 0.95;
+}
+
+/** A single-line model label for terminal breakdowns and the native usage legend. */
+export function formatModelShare(share: UsageModelShare): string {
+	const name = previewLine(sanitizeDisplayLine(share.modelId), TRUNCATE_LENGTHS.TITLE);
+	return `${name}: ${share.usedPercentage}%`;
+}
+
+/** Detail views list shares below the quota, never as independent meters. */
+export function formatModelShares(limit: UsageLimit): string[] {
+	if (!limit.modelUsages?.length) return [];
+	const lines = ["Share of usage by model:"];
+	for (const share of limit.modelUsages) lines.push(`  ${formatModelShare(share)}`);
+	return lines;
+}
+
+/** Explain missing account data without implying the allowance is full or spent. */
+export function usageUnavailable(provider: string): string {
+	return provider === ULTRA ? "Usage temporarily unavailable" : "no usage data";
+}
 
 /** Include the usage tier in a limit title unless its label already names it. */
 export function formatLimitTitle(limit: UsageLimit): string {
@@ -13,6 +63,15 @@ export function formatLimitTitle(limit: UsageLimit): string {
 		return `${limit.label} (${tier})`;
 	}
 	return limit.label;
+}
+
+/** Omit redundant window names and generic labels, including `Allowance` in older history rows. */
+export function shownWindowLabel(label: string, windowLabel: string | undefined): string | undefined {
+	if (!windowLabel) return undefined;
+	const window = windowLabel.toLowerCase();
+	return window === "quota window" || window === "allowance" || label.toLowerCase().includes(window)
+		? undefined
+		: windowLabel;
 }
 
 function collapseSharedLimits(limits: UsageLimit[]): UsageLimit[] {

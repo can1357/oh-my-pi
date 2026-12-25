@@ -265,8 +265,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		this.#broker.setCache(key, value, expiresAtSec);
 	}
 
-	deleteCachePrefix(prefix: string): void {
-		this.#broker.deleteCachePrefix(prefix);
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
+		this.#broker.deleteCachePrefix(prefix, except);
+	}
+
+	listCacheKeys(prefix: string): string[] {
+		return this.#broker.listCacheKeys(prefix);
 	}
 
 	cleanExpiredCache(): void {
@@ -361,6 +365,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		signal?: AbortSignal,
 	): Promise<UsageReport | null> {
 		return this.#localProviders.has(provider) ? null : this.#broker.getUsageReport(provider, credential, signal);
+	}
+
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null {
+		return this.#localProviders.has(provider) ? null : this.#broker.knownUsageReport(provider, credential);
 	}
 
 	ingestUsageReport(provider: Provider, credential: OAuthCredential, report: UsageReport): boolean {

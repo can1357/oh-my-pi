@@ -49,7 +49,7 @@ mod image;
 mod indexed_array;
 pub mod invocation;
 pub mod ir;
-mod mem;
+pub(crate) mod mem;
 mod mem_store;
 mod packed_names;
 mod pvec;
@@ -66,7 +66,7 @@ pub mod zshopt;
 pub mod pattern;
 pub mod syntax;
 
-pub(crate) use self::vm::{decode_zsh_dollar_quote, exported_function_name};
+pub(crate) use self::vm::{death_signal, decode_zsh_dollar_quote, exported_function_name};
 /// zsh/newuser's startup check: the `newuser` scripts an interactive zsh
 /// sources after `/etc/zshenv` when the user has no startup files.
 pub use crate::bash::vm::newuser_startup_scripts;
@@ -78,17 +78,17 @@ pub use crate::bash::{
 		CompiledUnit, CustomEvent, Event, EventData, EventKind, EventMask, EventSink, NodeRef,
 		Origin, SpanRef, WaitKey,
 	},
-	fd::{BadFd, FdFlags, FdRef},
+	fd::{BadFd, FdFlags, FdRef, ReadAhead},
 	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, OpenFlags, Stat},
 	host::{
 		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, Host, Invocation,
 		Lineage, Login, Logins, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent, ProcUsage,
 		ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike,
-		TapSite, Task, Timer, TtyInfo, UserInfo, Verdict, Via,
+		TapSite, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict, Via,
 	},
 	ids::{
-		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, ModeId, NativeRef, Platform, RunId,
-		ToolRef, UnitId, Vpid,
+		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, JobToken, ModeId, NativeRef,
+		Platform, RunId, ToolRef, UnitId, Vpid,
 	},
 	image::{Image, ImageDiff},
 	mem_store::MemStore,

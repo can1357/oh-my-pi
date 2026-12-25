@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- Fixed resumed embedding rebuilds overwhelming the embedding worker and repeatedly timing out without progress; completed batches are saved before the next batch starts ([#23911](https://github.com/can1357/oh-my-pi/issues/23911)).
+
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- Improved memory recall speed for multi-word queries that match many memories ([#23009](https://github.com/can1357/oh-my-pi/pull/23009) by [@itskaism](https://github.com/itskaism)).
+
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Fixed vector-only recall missing relevant memories when using Qwen3 or Harrier embedding models. These models now use a minimum cosine similarity of `0.5` instead of `0.65`. Override the threshold with the `MNEMOPI_DENSE_MIN_COSINE` environment variable or the `embeddings.denseMinCosine` setting ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
+
+## [19.4.10] - 2026-12-09
+
+### Fixed
+
+- Fixed slow local embeddings for short recall queries, reducing automatic recall timeouts that caused fallback to keyword-only results ([#22355](https://github.com/can1357/oh-my-pi/issues/22355)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

@@ -6,6 +6,7 @@
  */
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../styles/setup";
+import { type ComposerShapePreviewLook, previewStatusChrome } from "../../overlays/composer-shape-preview";
 import { composerShape } from "../../styles/composer/shapes";
 import { composerShapePreviewRows } from "../../styles/overlays/composer-shape-preview";
 import type { SetupScene } from "../types";
@@ -37,6 +38,8 @@ export const composerScene: SetupScene = {
 			initial: configured,
 			commit: shape => host.saveComposerShape(shape),
 		});
+		const live = host.composerPreviewStatus;
+		const status = live && previewStatusChrome(live, model.selected);
 		const intro = `Select a layout; live preview updates below. Press ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} to confirm.`;
 		return {
 			body: (
@@ -48,7 +51,7 @@ export const composerScene: SetupScene = {
 				>
 					<text spans={[{ s: "muted", t: intro }]} />
 					<ChoiceList model={model} />
-					<col term={() => ({ shape: model.selected() })}>
+					<col term={(): ComposerShapePreviewLook => ({ shape: model.selected(), ...(status ? { status } : {}) })}>
 						<text spans={[{ s: "muted", t: "Preview:" }]} />
 						<ansi
 							cols={NATIVE_PREVIEW_COLS}

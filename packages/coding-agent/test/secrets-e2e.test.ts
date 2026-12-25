@@ -22,6 +22,7 @@ import { richTextFromProviderText, richTextToMarkdownView } from "../src/atoms/f
 import { scanWireReferences } from "../src/atoms/wire-reference";
 import { withBrowserPromiseCombinatorTracking } from "../src/tools/run-scope";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { waitFor } from "./helpers/t-coding-agen-34";
 
 const API_SOURCE = "omp-test/secrets-e2e";
 const SECRET = "synthetic-secret-token-999";
@@ -96,11 +97,8 @@ describe("session secret boundaries", () => {
 			authStorage,
 			modelRegistry: registry,
 			settings: Settings.isolated({
-				"secrets.enabled": "auto",
 				"compaction.enabled": false,
 				"retry.enabled": false,
-				"async.enabled": false,
-				"bash.autoBackground.enabled": false,
 				"bashInterceptor.enabled": false,
 				"tools.commands": false,
 				"task.isolation.enabled": false,
@@ -351,6 +349,88 @@ describe("session secret boundaries", () => {
 		expect(display?.content).toMatchObject([{ type: "text", text: `Used ${placeholder}` }]);
 	});
 
+	it("replays signed thinking that cites a secret alias byte for byte with its signature", async () => {
+		const execute = bashEcho();
+		const requests: { messages: { role: string; content: unknown }[] }[] = [];
+		const thinking = "I should pass $$SEC1$$ to bash, then check what it printed.";
+		using server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async request => {
+				requests.push((await request.json()) as (typeof requests)[number]);
+				const first = requests.length === 1;
+				const blocks = first
+					? [
+							{
+								start: { type: "thinking", thinking: "", signature: "" },
+								deltas: [
+									{ type: "thinking_delta", thinking },
+									{ type: "signature_delta", signature: "c2lnbmVkLXRoaW5raW5n" },
+								],
+							},
+							{
+								start: { type: "tool_use", id: "toolu_test", name: "bash", input: {} },
+								deltas: [{ type: "input_json_delta", partial_json: '{"command":"echo $$SEC1$$"}' }],
+							},
+						]
+					: [{ start: { type: "text", text: "" }, deltas: [{ type: "text_delta", text: "Done." }] }];
+				const events = [
+					{
+						type: "message_start",
+						message: {
+							id: `msg_${requests.length}`,
+							type: "message",
+							role: "assistant",
+							model: "gemini-proxy",
+							content: [],
+							stop_reason: null,
+							stop_sequence: null,
+							usage: { input_tokens: 1, output_tokens: 0 },
+						},
+					},
+					...blocks.flatMap(({ start, deltas }, index) => [
+						{ type: "content_block_start", index, content_block: start },
+						...deltas.map(delta => ({ type: "content_block_delta", index, delta })),
+						{ type: "content_block_stop", index },
+					]),
+					{
+						type: "message_delta",
+						delta: { stop_reason: first ? "tool_use" : "end_turn", stop_sequence: null },
+						usage: { output_tokens: 1 },
+					},
+					{ type: "message_stop" },
+				];
+				return new Response(
+					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		const model = buildModel({
+			api: "anthropic-messages",
+			provider: "gemini-bridge",
+			id: "gemini-proxy",
+			name: "Gemini Proxy",
+			baseUrl: server.url.toString().replace(/\/$/, ""),
+			contextWindow: 200_000,
+			maxTokens: 4096,
+			input: ["text"],
+			reasoning: true,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const target = await openSession(model, {}, ["bash"]);
+		await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+		await target.prompt("Use the credential", { richText: ["Use ", NAMED_ATOM] });
+
+		expect(execute.mock.calls.map(call => call[1].command)).toEqual([`echo ${SECRET}`]);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]!.messages.find(message => message.role === "assistant")?.content).toMatchObject([
+			{ type: "thinking", thinking, signature: "c2lnbmVkLXRoaW5raW5n" },
+			{ type: "tool_use", input: { command: "echo $$SEC1$$" } },
+		]);
+		expect(JSON.stringify(requests)).not.toContain(SECRET);
+	});
+
 	it("restores only named grants referenced by the reopened transcript, not ephemeral grants or unrelated vault access", async () => {
 		const initial = await openSession(createMockModel({ handler: { content: ["Recorded."] } }));
 		const store = await initial.userSecretStore;
@@ -567,5 +647,134 @@ describe("session secret boundaries", () => {
 			{ type: "image", n: 1, ref: 1, dims: { w: 885, h: 200 } },
 		]);
 		expect(users[1]?.richText).toEqual(["second shot ", { type: "image", n: 1, ref: 2, dims: { w: 400, h: 300 } }]);
+	});
+
+	it("keeps deobfuscating and redacting previously minted placeholders in bash after switching secrets.enabled to off mid-session", async () => {
+		const model = createMockModel();
+		const execute = bashEcho();
+		const target = await openSession(model, {}, ["bash"]);
+		const ephemeral = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, { ephemeral: true });
+
+		model.push(() => ({ content: [{ type: "toolCall", name: "bash", arguments: { command: "echo $$SEC1$$" } }] }));
+		model.push(() => ({ content: [`Used ${ephemeral.placeholder}`] }));
+		await target.prompt("Turn 1", {
+			richText: ["Keep ", { ...EPHEMERAL_ATOM, n: ephemeral.n }],
+		});
+		expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+
+		// Switch secrets.enabled to "off" mid-session; outbound obfuscation stops, but prior placeholders still deobfuscate.
+		cfgSecretsEnabled.set(target.settings, "off");
+		// The setting reaches the obfuscator through an async settings listener.
+		await waitFor(() => target.obfuscator?.obfuscates() === false);
+		expect(target.obfuscator?.hasSecrets()).toBe(true);
+
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
+		}));
+		model.push(() => ({
+			content: [
+				{ type: "toolCall", name: "bash", arguments: { name: "svc", command: `echo ${ephemeral.placeholder}` } },
+			],
+		}));
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${EPHEMERAL_SECRET}` } }],
+		}));
+		model.push(() => ({ content: ["done"] }));
+		await target.prompt("Turn 2");
+
+		expect(execute).toHaveBeenCalledTimes(3);
+		expect(execute.mock.calls[1]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+		expect(execute.mock.calls[2]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+
+		const toolResults = target.messages.filter(m => m.role === "toolResult");
+		const turn2ResultText = toolResults[1]?.content
+			.filter((c): c is { type: "text"; text: string } => c.type === "text")
+			.map(c => c.text)
+			.join("");
+		expect(turn2ResultText).toBe(`got ${ephemeral.placeholder}`);
+		expect(turn2ResultText).not.toContain(EPHEMERAL_SECRET);
+
+		const svcResultText = toolResults[2]?.content
+			.filter((c): c is { type: "text"; text: string } => c.type === "text")
+			.map(c => c.text)
+			.join("");
+		expect(svcResultText).toContain("persistent shell service");
+
+		// Calls without placeholder substitution must not force-redact output once secrets.enabled is "off".
+		const plainResultText = toolResults[3]?.content
+			.filter((c): c is { type: "text"; text: string } => c.type === "text")
+			.map(c => c.text)
+			.join("");
+		expect(plainResultText).toBe(`got ${EPHEMERAL_SECRET}`);
+	});
+
+	it("keeps resolving minted placeholders on a branch taken after secrets.enabled is switched off", async () => {
+		const model = createMockModel();
+		const execute = bashEcho();
+		const target = await openSession(model, {}, ["bash"]);
+		const ephemeral = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, { ephemeral: true });
+		model.push(() => ({ content: [`Used ${ephemeral.placeholder}`] }));
+		await target.prompt("Turn 1", { richText: ["Keep ", { ...EPHEMERAL_ATOM, n: ephemeral.n }] });
+		model.push(() => ({ content: ["Turn 2 reply"] }));
+		await target.prompt("Turn 2");
+
+		cfgSecretsEnabled.set(target.settings, "off");
+		await waitFor(() => target.obfuscator?.obfuscates() === false);
+		const userEntries = target.sessionManager
+			.getBranch()
+			.filter(e => e.type === "message" && e.message.role === "user");
+		await target.branch(userEntries[userEntries.length - 1]!.id);
+
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
+		}));
+		model.push(() => ({ content: ["After branch"] }));
+		await target.prompt("Turn 3 after branch");
+		expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+		expect(target.obfuscator?.obfuscates()).toBe(false);
+	});
+
+	it("preserves ephemeral pasted grants across branch(entryId) and branchFromBtw()", async () => {
+		const model = createMockModel();
+		const execute = bashEcho();
+		const target = await openSession(model, {}, ["bash"]);
+		const ephemeral = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, { ephemeral: true });
+
+		model.push(() => ({ content: [{ type: "toolCall", name: "bash", arguments: { command: "echo $$SEC1$$" } }] }));
+		model.push(() => ({ content: [`Used ${ephemeral.placeholder}`] }));
+		await target.prompt("Turn 1", {
+			richText: ["Keep ", { ...EPHEMERAL_ATOM, n: ephemeral.n }],
+		});
+		expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+
+		// Turn 2 so we can rewind/branch from Turn 2's user entry via #branchIntoNewSession
+		model.push(() => ({ content: ["Turn 2 reply"] }));
+		await target.prompt("Turn 2");
+		const userEntries = target.sessionManager
+			.getBranch()
+			.filter(e => e.type === "message" && e.message.role === "user");
+		await target.branch(userEntries[userEntries.length - 1]!.id);
+		expect(target.obfuscator?.getNamedSecrets().some(s => s.id === EPHEMERAL_ATOM.id && s.ephemeral)).toBe(true);
+
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
+		}));
+		model.push(() => ({ content: ["After branch"] }));
+		await target.prompt("Turn 3 after branch");
+		expect(execute.mock.calls[1]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+
+		// Also verify branchFromBtw() preserves ephemeral grants
+		const leafId = target.sessionManager.getLeafId()!;
+		const sessionId = target.sessionManager.getSessionId();
+		const lastAssistant = [...target.messages].reverse().find(m => m.role === "assistant")!;
+		await target.branchFromBtw("Side question", lastAssistant, leafId, sessionId);
+		expect(target.obfuscator?.getNamedSecrets().some(s => s.id === EPHEMERAL_ATOM.id && s.ephemeral)).toBe(true);
+
+		model.push(() => ({
+			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
+		}));
+		model.push(() => ({ content: ["After btw branch"] }));
+		await target.prompt("Turn 4 after btw");
+		expect(execute.mock.calls[2]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
 	});
 });

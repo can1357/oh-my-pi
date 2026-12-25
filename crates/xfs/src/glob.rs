@@ -23,7 +23,7 @@
 //! }).await?;
 //! ```
 
-use std::{cmp::Ordering, fmt, path::Path};
+use std::{borrow::Cow, cmp::Ordering, fmt, path::Path};
 
 use crate::{
 	fs::{Detail, FileType, Fs},
@@ -170,14 +170,14 @@ impl Selector {
 			if pattern.is_empty() {
 				continue;
 			}
-			let built = match pattern.strip_prefix('/') {
-				Some(anchored) => anchored.to_owned(),
+			let built: Cow<'_, str> = match pattern.strip_prefix('/') {
+				Some(anchored) => Cow::Borrowed(anchored),
 				// Slashless patterns match at any depth, exact brace unions
 				// (`{vendor,gen}`) included.
 				None if !pattern.contains('/') && !pattern.starts_with("**") => {
-					build_pattern(&format!("**/{pattern}"), true)
+					Cow::Owned(build_pattern(&format!("**/{pattern}"), true))
 				},
-				None => build_pattern(pattern, true),
+				None => Cow::Owned(build_pattern(pattern, true)),
 			};
 			globs.push(Glob::new(&built)?);
 		}
@@ -235,6 +235,9 @@ pub struct GlobOptions {
 	pub sort_by_mtime:        bool,
 	/// Descend into `node_modules`; `None` does so when the pattern names it.
 	pub include_node_modules: Option<bool>,
+	/// [`Selector::exclude`] patterns: matching entries are not reported and
+	/// matching directories are not entered.
+	pub exclude:              Vec<String>,
 	/// Traversal: `hidden`, `gitignore`, `follow_links`, `cache`, `workers`
 	/// are honoured; `.git` is pruned unless a pattern segment is `.git`, and
 	/// detail, depth, and `node_modules` pruning follow the pattern and the
@@ -287,6 +290,7 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 		pattern => pattern,
 	};
 	let selector = Selector::new(pattern, opts.recursive).map_err(GlobError::Pattern)?;
+	let exclude = Selector::exclude(&opts.exclude).map_err(GlobError::Pattern)?;
 	if opts.max_results == Some(0) {
 		return Ok(Vec::new());
 	}
@@ -310,6 +314,13 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 	};
 	let file_type = opts.file_type;
 	let entries = walk::collect(fs, root, &wopts, !opts.sort_by_mtime, move |_, entry| {
+		if exclude.as_ref().is_some_and(|ex| ex.matches(entry.path)) {
+			return if entry.file_type == FileType::Dir {
+				Action::SkipDir
+			} else {
+				Action::Skip
+			};
+		}
 		if selector.matches(entry.path) && wanted(file_type, entry) {
 			return Action::Continue;
 		}
@@ -552,6 +563,27 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
+	async fn exclude_drops_matches_and_skips_excluded_directories() {
+		let dir = TempDir::new();
+		dir.write("src/a.ts");
+		dir.write("src/a.test.ts");
+		dir.write("src/gen/b.ts");
+		dir.write("gen/c.ts");
+		let excluding = |exclude: &[&str]| GlobOptions {
+			exclude: exclude.iter().map(|&p| p.to_owned()).collect(),
+			..options("*.ts")
+		};
+		assert_eq!(paths(&run(dir.path(), &excluding(&["*.test.ts", "gen"])).await), ["src/a.ts"]);
+		assert_eq!(paths(&run(dir.path(), &excluding(&["/gen"])).await), [
+			"src/a.test.ts",
+			"src/a.ts",
+			"src/gen/b.ts"
+		]);
+		let invalid = glob(&Fs::native(), dir.path(), &excluding(&["["])).await;
+		assert!(matches!(invalid, Err(GlobError::Pattern(_))));
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
 	async fn node_modules_is_searched_only_when_named() {
 		let dir = TempDir::new();
 		dir.write("node_modules/pkg/index.js");
@@ -683,7 +715,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn provider_url_trees_list_raw_relative_paths() {
-		let (_mem, vfs) = crate::testing::MemFs::with_files(&[
+		let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[
 			("mem://root/dir/a.rs", "fn a() {}\n"),
 			("mem://root/dir/a%20b.rs", "fn ab() {}\n"),
 			("mem://root/dir/sub/b.rs", "fn b() {}\n"),

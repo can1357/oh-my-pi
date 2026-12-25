@@ -18,6 +18,7 @@ import { getMCPConfigPath, getProjectDir, toError } from "@oh-my-pi/pi-utils";
 import type { OAuthController } from "@oh-my-pi/pi-ai/oauth/types";
 import { expandEnvVarsDeep } from "../discovery/helpers";
 import { connectToServer, disconnectServer } from "./client";
+import { isMcpServerEnabled, mcpServerOverrideLists } from "./config";
 import { readMCPConfigFile, updateMCPServer } from "./config-writer";
 import { MCPManager } from "./manager";
 import {
@@ -173,6 +174,8 @@ export interface FoundMcpServer {
 	config: MCPServerConfig;
 	/** Live-manager entry that lives in no writable config file; writes go to user scope. */
 	discovered: boolean;
+	/** The server is off: its `enabled: false` or the user's `disabledServers`, unless `enabledServers` turns it on. */
+	disabled?: boolean;
 	/**
 	 * The definition lives only in this process — declared by an ACP client at
 	 * `session/new` (re-declared, headers included, every session) or mounted
@@ -244,6 +247,19 @@ export async function findMcpServerForAuth(
 		readMCPConfigFile(userPath),
 		enableProjectConfig ? readMCPConfigFile(projectPath) : Promise.resolve(null),
 	]);
+	const overrideLists = mcpServerOverrideLists(userConfig);
+	const located = (
+		filePath: string,
+		scope: FoundMcpServer["scope"],
+		config: MCPServerConfig,
+		discovered = false,
+	): FoundMcpServer => ({
+		filePath,
+		scope,
+		config,
+		discovered,
+		disabled: !isMcpServerEnabled(name, config, overrideLists),
+	});
 
 	// Project wins over user on a name collision: runtime discovery enumerates
 	// project paths first and deduplicates first-wins, so the project entry is
@@ -251,10 +267,10 @@ export async function findMcpServerForAuth(
 	// would report success while the active project server keeps its stale
 	// credential after the next reload.
 	if (enableProjectConfig && projectConfig?.mcpServers?.[name]) {
-		return { filePath: projectPath, scope: "project", config: projectConfig.mcpServers[name], discovered: false };
+		return located(projectPath, "project", projectConfig.mcpServers[name]);
 	}
 	if (userConfig.mcpServers?.[name]) {
-		return { filePath: userPath, scope: "user", config: userConfig.mcpServers[name], discovered: false };
+		return located(userPath, "user", userConfig.mcpServers[name]);
 	}
 
 	// Standalone fallback files match the discovery paths used by the
@@ -274,7 +290,7 @@ export async function findMcpServerForAuth(
 	for (const [index, fallbackConfig] of fallbackConfigs.entries()) {
 		const config = fallbackConfig?.mcpServers?.[name];
 		if (config) {
-			return { filePath: standalonePaths[index]!, scope: "project", config, discovered: false };
+			return located(standalonePaths[index]!, "project", config);
 		}
 	}
 
@@ -282,7 +298,7 @@ export async function findMcpServerForAuth(
 	const source = mcpManager?.getSource(name);
 	if (!config || !source) return null;
 
-	return { filePath: userPath, scope: "user", config, discovered: true };
+	return located(userPath, "user", config, true);
 }
 
 /** Strip the `auth` block so a probe or flow starts from the raw server config. */
@@ -451,8 +467,14 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
+		// An `insufficient_scope` challenge names what the grant lacks, not what the
+		// resource needs: discover the baseline from `scopes_supported` instead, and
+		// `reauthorizeMcpServer` adds the challenged scopes on top.
+		const isStepUp = opts.authChallenge
+			? insufficientScopeOf(opts.authChallenge.wwwAuthenticate) !== undefined
+			: false;
 		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, authResult.resourceMetadataUrl, {
-			protectedScopes: authResult.scopes,
+			protectedScopes: isStepUp ? undefined : authResult.scopes,
 			signal: opts.signal,
 		});
 	}
@@ -627,6 +649,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			resource: flow.resource,
 			authorizationUrl: flow.authorizationUrl,
 			scope: flow.grantedScope,
+			expiresInferred: flow.expiresInferred,
 		};
 
 		await opts.authStorage.credentials.set(credentialId, oauthCredential);
@@ -764,7 +787,7 @@ export async function reauthorizeMcpServer(
 	opts: McpReauthOptions,
 ): Promise<McpReauthOutcome> {
 	const { authStorage } = opts;
-	if (found.config.enabled === false) {
+	if (found.disabled) {
 		throw new McpReauthRefusalError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 	}
 

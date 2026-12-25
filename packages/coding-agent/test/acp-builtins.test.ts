@@ -8,10 +8,12 @@ import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -61,6 +63,7 @@ function createRuntime() {
 		isStreaming: false,
 		sessionFile: undefined as string | undefined,
 		sessionId: "fake-session-id",
+		sessionName: undefined as string | undefined,
 		titleGenerationSignal: new AbortController().signal,
 		// A typed title passes through uncarded; a bare /rename has nothing to generate from.
 		renameTitle: async (title?: string) => title || null,
@@ -144,6 +147,7 @@ function createRuntime() {
 interface Fake {
 	session: {
 		isStreaming: boolean;
+		sessionName: string | undefined;
 		model: FakeModel | undefined;
 		_todoPhases: TodoPhase[];
 		exportToHtml(): Promise<string>;
@@ -185,10 +189,23 @@ const emptySnapshot = () => ({
 });
 
 /** Commands whose observable effect is their result and the text they print. */
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+const outputCases: Array<{
+	cmd: string;
+	failed?: boolean;
+	out: Array<string | RegExp>;
+	/** Substrings the output must not contain. */
+	absent?: string[];
+	setup?: (t: Fake) => void;
+}> = [
 	{
 		cmd: "/session info",
 		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+		absent: ["Title:"],
+	},
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
@@ -242,7 +259,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",
@@ -265,6 +282,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/marketplace help", out: ["Marketplace commands", "install"] },
 	{ cmd: "/marketplace install", failed: true, out: ["TUI-only"] },
 	{ cmd: "/marketplace uninstall", failed: true, out: ["TUI-only"] },
+	{ cmd: "/loop 3 x", failed: true, out: ["Loop mode is not available in this mode."] },
 ];
 
 describe("ACP builtin slash commands", () => {
@@ -272,11 +290,12 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
 		const t = createRuntime();
 		setup?.(t);
 		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
+		for (const text of absent) expect(t.output[0]).not.toContain(text);
 	});
 
 	// Unknown, legacy, and TUI-only commands fall through to the model.
@@ -288,8 +307,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/plan",
-		"/loop",
 		"/hotkeys",
 		"/extensions",
 		"/agents",
@@ -304,16 +321,26 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reports that /reload-plugins leaves extension hooks and tools for a restart", async () => {
+	it("reloads without folding on /reload keep and reports what stays for a restart", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
 		runtime.reloadPlugins = async () => {
 			reloads++;
 		};
-		expect(await run("/reload-plugins", runtime)).toEqual(CONSUMED);
+		let folds = 0;
+		Object.assign(runtime.session, {
+			agentKind: "main",
+			headChangeHeld: true,
+			foldHead: async () => {
+				folds++;
+				return true;
+			},
+		});
+		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
+		expect(folds).toBe(0);
 		expect(output).toEqual([
-			"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
+			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
 		]);
 	});
 
@@ -347,7 +374,7 @@ describe("ACP builtin slash commands", () => {
 		session.getSessionStats = () => ({ aiu: { nano: 1_250_000_000, unknownCalls: 1 } });
 
 		expect(await run("/usage", runtime)).toEqual(CONSUMED);
-		expect(output[0]).toContain("Openai Codex");
+		expect(output[0]).toContain("OpenAI Codex");
 		expect(output[0]).toContain("5 hours (prolite)");
 		expect(output[0]).toContain("user@example.com: 0.24 unknown used (76.0% left)");
 		expect(output[0]).toContain("resets in");
@@ -748,6 +775,22 @@ describe("/todo", () => {
 		]);
 		expect(fakeSessionManager._customEntries.map(entry => entry.customType)).toEqual(["user_todo_edit"]);
 	});
+	it.each([
+		{ verb: "done", status: "completed" },
+		{ verb: "drop", status: "abandoned" },
+	])("bare /todo $verb marks every task $status", async ({ verb, status }) => {
+		const { output, session, runtime } = createRuntime();
+		session._todoPhases = [
+			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status: "in_progress" }] },
+		];
+		expect(await run(`/todo ${verb}`, runtime)).toEqual(CONSUMED);
+		expect(output[0]).toBe(`Marked all tasks ${status}.`);
+		expect(session._todoPhases).toEqual([
+			{ name: "Release", tasks: [{ content: "Ship it", status }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status }] },
+		]);
+	});
 
 	it.each([
 		["the default file under the session cwd", (dir: string) => ({ arg: "", target: path.join(dir, "TODO.md") })],
@@ -808,7 +851,7 @@ describe("/move", () => {
 		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -820,6 +863,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {
@@ -1157,4 +1202,91 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		expect(output[0]).toContain("tokens");
 		expect(output[0].split("\n").length).toBeGreaterThan(1);
 	});
+});
+
+describe("/plan in text-mode hosts", () => {
+	/** A host runtime whose plan mode records every switch the command asks for. */
+	function planRuntime(
+		options: {
+			goal?: boolean;
+			restrict?: boolean;
+			planYolo?: boolean;
+			disabled?: boolean;
+			noPlanMode?: boolean;
+			planning?: boolean;
+		} = {},
+	) {
+		const { runtime: base, session, output } = createRuntime();
+		if (options.disabled) cfgPlanEnabled.set(base.settings, false);
+		const switches: boolean[] = [];
+		let planning = options.planning === true;
+		Object.assign(session, {
+			restrictToolNames: options.restrict === true,
+			planYoloConfigured: options.planYolo === true,
+			getGoalModeState: () => (options.goal ? { enabled: true } : undefined),
+			getPlanModeState: () => (planning ? { enabled: true, planFilePath: "local://PLAN.md" } : undefined),
+		});
+		const runtime: SlashCommandRuntime = {
+			...base,
+			setPlanMode: options.noPlanMode
+				? undefined
+				: async enabled => {
+						switches.push(enabled);
+						planning = enabled;
+					},
+		};
+		return { runtime, output, switches };
+	}
+
+	it("switches once for repeated on and off requests", async () => {
+		const { runtime, switches } = planRuntime();
+		for (const command of ["/plan on", "/plan on", "/plan off", "/plan off"]) {
+			expect(await run(command, runtime)).toEqual(CONSUMED);
+		}
+		expect(switches).toEqual([true, false]);
+	});
+
+	it("toggles on a bare /plan and plans a task given as arguments", async () => {
+		const { runtime, switches } = planRuntime();
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login" });
+		expect(switches).toEqual([true, false, true]);
+	});
+
+	it.each([
+		["plan.enabled is off", { disabled: true }, "plan.enabled"],
+		["a goal is active", { goal: true }, "goal"],
+		["tools are restricted", { restrict: true }, "--no-tools"],
+		["the session runs --plan-yolo", { planYolo: true }, "--plan-yolo"],
+	])("refuses to enter when %s", async (_case, options, reason) => {
+		const { runtime, output, switches } = planRuntime(options);
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain(reason);
+		expect(switches).toEqual([]);
+	});
+
+	it("leaves --plan-yolo's plan mode to its own approval", async () => {
+		const { runtime, output, switches } = planRuntime({ planYolo: true, planning: true });
+		expect(await run("/plan off", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("--plan-yolo");
+		expect(switches).toEqual([]);
+	});
+
+	it("reports plan mode as unavailable where the host has none", async () => {
+		const { runtime, output } = planRuntime({ noPlanMode: true });
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("not available");
+	});
+});
+
+describe("/goal in text-mode hosts", () => {
+	it.each(["/goal ship it", "/guided-goal ship it"])(
+		"reports %s as unavailable where the host has no goal controller",
+		async text => {
+			const { runtime, output } = createRuntime();
+			expect(await run(text, runtime)).toEqual(FAILED);
+			expect(output[0]).toContain("not available");
+		},
+	);
 });

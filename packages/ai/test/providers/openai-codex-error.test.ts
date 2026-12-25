@@ -13,6 +13,8 @@ describe("isRetryableCodexFailureEvent", () => {
 		[{ error: { code: "server_error" } }, true],
 		[{ error: { type: "internal_error" } }, true],
 		[{ code: "model_error" }, true],
+		// A gateway's in-band stand-in for a cut upstream stream retries by its code, not its wording.
+		[{ type: "error", code: "upstream_stream_truncated", message: "this turn may be incomplete" }, true],
 		// Nested error.code wins over a retryable top-level code (matching the factory).
 		[{ code: "server_error", error: { code: "bad_request" } }, false],
 		// Retryable messages when the code is absent or unknown.

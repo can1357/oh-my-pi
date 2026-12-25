@@ -7,6 +7,13 @@
 			"Part of it: the user's words describe this particular change (its content, its kind of edit, or this file by name)."
 		]
 	},
+	"needs": {
+		"instructions": "The user is staging a git commit and described which changes they want. The `staged` changes were judged to be that change; the unit at `path` (its `kind` and `change`) was not. Does it have to be staged together with them?",
+		"criteria": {
+			"true": "The staged changes depend on it or it completes them: it imports, declares, renames or adjusts something they use or change (such as a caller of a function whose signature they change), or it finishes the same edit, so committing them without it leaves the code broken or half-done.",
+			"false": "It is other work that happens to be in the same tree; the staged changes are complete without it."
+		}
+	},
 	"pick": {
 		"instructions": "The user is staging a git commit and described which changes they want. `candidates` are the changed units in the tree that scored highest for that description, each with its path, kind, and changed lines. Which candidate is most clearly the change the user described — or is none of them actually it?",
 		"criteria": {

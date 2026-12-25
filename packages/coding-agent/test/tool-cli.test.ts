@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { z } from "@oh-my-pi/omptype/zod";
 import {
 	ToolCliUsageError,
 	TOOL_CLI_INPUT_LIMIT_BYTES,
@@ -218,12 +219,21 @@ describe("tool command help and runner", () => {
 		}
 	});
 
+	it("lists and accepts a Zod record as a JSON object flag", async () => {
+		const schema = z.object({ tags: z.record(z.string(), z.string()).optional() }).toJsonSchema();
+		expect(renderToolHelp({ name: "fixture", schema })).toContain("--tags <JSON_OBJECT>");
+		expect(await parse(schema, ["--tags", '{"team":"ops"}'])).toEqual({ tags: { team: "ops" } });
+	});
+
 	it("lists the fields of array items, which no flag spells out (#21045)", () => {
 		const item = obj(
 			{
 				name: { type: "string", description: "Item name." },
 				weight: { type: "number" },
-				meta: obj({ tag: { type: "string", enum: ["a", "b"] } }, ["tag"]),
+				meta: obj(
+					{ tag: { type: "string", enum: ["a", "b"] }, labels: { ...obj({}), additionalProperties: str } },
+					["tag", "labels"],
+				),
 				parts: { type: "array", items: obj({ id: { type: "integer" } }, ["id"]) },
 			},
 			["name", "meta"],
@@ -238,6 +248,7 @@ describe("tool command help and runner", () => {
 				"      .name <STRING>  Item name.  (required)",
 				"      .weight <NUMBER>",
 				"      .meta.tag {a|b}  (required)",
+				"      .meta.labels <JSON_OBJECT>  (required)",
 				"      .parts <JSON_OBJECT>[]",
 				"      .parts[].id <INTEGER>  (required)",
 				"",

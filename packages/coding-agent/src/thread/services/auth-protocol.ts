@@ -68,6 +68,7 @@ import type {
 	ServiceTier,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	UsageHeaderIngestOptions,
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 	UsageLimitMarkResult,
@@ -131,6 +132,7 @@ export type AuthAvailabilityTable = Record<string, ProviderAuthAvailability>;
 /** `usage.reports` options on the wire. */
 export interface WireUsageReportsOptions {
 	provider?: Provider;
+	background?: boolean;
 	baseUrls?: BaseUrlTable;
 	signal?: AbortSignal;
 }
@@ -248,11 +250,7 @@ export type AuthStorageProtocol = {
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;
 	"usage.ingestHeaders": RpcMethod<
-		[
-			provider: Provider,
-			headers: Record<string, string>,
-			options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-		],
+		[provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions],
 		boolean
 	>;
 	"usage.invalidate": RpcMethod<[provider?: string, signal?: AbortSignal], void>;
@@ -470,4 +468,6 @@ export type SlowModeLaneProtocol = {
 		[failure: AnthropicSlowModeFailure, options: WireSlowModeHookOptions],
 		AnthropicSlowModeRetry | undefined
 	>;
+	/** Returns a sync unsubscribe (`rpcSync`). */
+	onStatusChange: RpcMethod<[listener: () => void], () => void>;
 };

@@ -369,7 +369,7 @@ export function templateIR(source: string): IR {
 	let index = 0;
 	const placeholder = /\$\{(string|number|bigint|boolean)\}/g;
 	for (let match = placeholder.exec(source); match; match = placeholder.exec(source)) {
-		patternSource += escapeRegex(source.slice(index, match.index));
+		patternSource += RegExp.escape(source.slice(index, match.index));
 		switch (match[1]) {
 			case "number":
 				patternSource += "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
@@ -385,10 +385,6 @@ export function templateIR(source: string): IR {
 		}
 		index = match.index + match[0].length;
 	}
-	patternSource += `${escapeRegex(source.slice(index))}$`;
+	patternSource += `${RegExp.escape(source.slice(index))}$`;
 	return pattern(new RegExp(patternSource), `a string matching \`${source}\``);
-}
-
-function escapeRegex(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

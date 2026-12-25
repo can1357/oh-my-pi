@@ -32,8 +32,6 @@ export interface PyToolBridgeEntry {
 	 */
 	shieldedSignal?: AbortSignal;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of bridged calls (`ToolBridgeOptions.onReply`). */
-	onReply?: (text: string) => void;
 	/** Appends to the cell's output while a bridged call runs (`ToolBridgeOptions.onText`). */
 	onText?: (chunk: string) => void;
 	/** Each file bridged `sh()` and `write()` calls change (`ToolBridgeOptions.onFileChange`). */
@@ -95,7 +93,6 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 		signal: entry.signal,
 		cellTimeoutMs: entry.cellTimeoutMs,
 		emitStatus: entry.emitStatus,
-		onReply: entry.onReply,
 		onText: entry.onText,
 		onFileChange: entry.onFileChange,
 		touchLog: entry.touchLog,

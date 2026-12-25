@@ -1,4 +1,5 @@
-//! Shared-mode WASAPI playback and capture for the default Windows devices.
+//! Shared-mode WASAPI playback and capture on Windows endpoints, identified
+//! by their endpoint id strings.
 
 use std::{
 	ffi::c_void,
@@ -34,7 +35,7 @@ use windows_sys::{
 	core::{GUID, HRESULT, IUnknown_Vtbl},
 };
 
-use super::{CaptureSink, DeviceConfig, PlaybackFill};
+use super::{AudioDevice, CaptureSink, DeviceConfig, DeviceKind, PlaybackFill};
 use crate::VoiceResult;
 
 const WAIT_TIMEOUT_MS: u32 = 2_000;
@@ -274,6 +275,7 @@ impl BaseStream {
 	fn open(
 		config: DeviceConfig,
 		data_flow: i32,
+		endpoint: Option<&str>,
 		event: Option<Arc<OwnedEvent>>,
 	) -> VoiceResult<Self> {
 		let apartment = ComApartment::initialize()?;
@@ -295,18 +297,28 @@ impl BaseStream {
 			ComPtr::new(enumerator_raw, "CoCreateInstance(MMDeviceEnumerator)")?;
 
 		let mut device_raw = null_mut();
-		// SAFETY: the enumerator is live and the output pointer is writable.
-		let hr = unsafe {
-			(enumerator.vtable().get_default_audio_endpoint)(
-				enumerator.as_void(),
-				data_flow,
-				eConsole,
-				&mut device_raw,
-			)
+		let device: ComPtr<MmDeviceVtable> = if let Some(id) = endpoint {
+			let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+			// SAFETY: the enumerator is live, `wide` is NUL-terminated, and the
+			// output pointer is writable.
+			let hr = unsafe {
+				(enumerator.vtable().get_device)(enumerator.as_void(), wide.as_ptr(), &mut device_raw)
+			};
+			check_hresult(hr, &format!("IMMDeviceEnumerator::GetDevice(\"{id}\")"))?;
+			ComPtr::new(device_raw, "IMMDeviceEnumerator::GetDevice")?
+		} else {
+			// SAFETY: the enumerator is live and the output pointer is writable.
+			let hr = unsafe {
+				(enumerator.vtable().get_default_audio_endpoint)(
+					enumerator.as_void(),
+					data_flow,
+					eConsole,
+					&mut device_raw,
+				)
+			};
+			check_hresult(hr, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?;
+			ComPtr::new(device_raw, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?
 		};
-		check_hresult(hr, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?;
-		let device: ComPtr<MmDeviceVtable> =
-			ComPtr::new(device_raw, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?;
 
 		let mut client_raw = null_mut();
 		// SAFETY: the device is live, activation parameters are optional and
@@ -432,8 +444,12 @@ impl Stream for PlaybackStream {
 	const NAME: &'static str = "playback";
 	const RUN: fn(&Self, &AtomicBool, &mut PlaybackFill) -> Result<(), RunError> = run_playback;
 
-	fn open(config: DeviceConfig, event: Option<Arc<OwnedEvent>>) -> VoiceResult<Self> {
-		let base = BaseStream::open(config, eRender, event)?;
+	fn open(
+		config: DeviceConfig,
+		endpoint: Option<&str>,
+		event: Option<Arc<OwnedEvent>>,
+	) -> VoiceResult<Self> {
+		let base = BaseStream::open(config, eRender, endpoint, event)?;
 		let period_frames = u32::try_from(config.period_samples())
 			.map_err(|_| "WASAPI playback period is too large".to_owned())?;
 		if period_frames > base.buffer_size {
@@ -486,8 +502,12 @@ impl Stream for CaptureStream {
 	const NAME: &'static str = "capture";
 	const RUN: fn(&Self, &AtomicBool, &mut CaptureSink) -> Result<(), RunError> = run_capture;
 
-	fn open(config: DeviceConfig, event: Option<Arc<OwnedEvent>>) -> VoiceResult<Self> {
-		let base = BaseStream::open(config, eCapture, event)?;
+	fn open(
+		config: DeviceConfig,
+		endpoint: Option<&str>,
+		event: Option<Arc<OwnedEvent>>,
+	) -> VoiceResult<Self> {
+		let base = BaseStream::open(config, eCapture, endpoint, event)?;
 		let mut capture_raw = null_mut();
 		// SAFETY: the initialized client is live and `capture_raw` receives the
 		// requested service interface.
@@ -527,8 +547,13 @@ trait Stream: Sized {
 	const NAME: &'static str;
 	const RUN: fn(&Self, &AtomicBool, &mut Self::Callback) -> Result<(), RunError>;
 
-	/// Open and start the default endpoint, reusing `event` after a reopen.
-	fn open(config: DeviceConfig, event: Option<Arc<OwnedEvent>>) -> VoiceResult<Self>;
+	/// Open and start `endpoint` (an endpoint id; `None`: the default),
+	/// reusing `event` after a reopen.
+	fn open(
+		config: DeviceConfig,
+		endpoint: Option<&str>,
+		event: Option<Arc<OwnedEvent>>,
+	) -> VoiceResult<Self>;
 
 	fn event(&self) -> &Arc<OwnedEvent>;
 }
@@ -542,24 +567,39 @@ pub struct Device {
 }
 
 impl Device {
-	/// Open and start shared-mode playback on the default console endpoint.
-	pub fn start_playback(config: DeviceConfig, fill: PlaybackFill) -> VoiceResult<Self> {
-		Self::start::<PlaybackStream>(config, fill)
+	/// Open and start shared-mode playback on `endpoint` (`None`: the
+	/// default console endpoint).
+	pub fn start_playback(
+		config: DeviceConfig,
+		endpoint: Option<&str>,
+		fill: PlaybackFill,
+	) -> VoiceResult<Self> {
+		Self::start::<PlaybackStream>(config, endpoint, fill)
 	}
 
-	/// Open and start shared-mode capture on the default console endpoint.
-	pub fn start_capture(config: DeviceConfig, sink: CaptureSink) -> VoiceResult<Self> {
-		Self::start::<CaptureStream>(config, sink)
+	/// Open and start shared-mode capture on `endpoint` (`None`: the default
+	/// console endpoint).
+	pub fn start_capture(
+		config: DeviceConfig,
+		endpoint: Option<&str>,
+		sink: CaptureSink,
+	) -> VoiceResult<Self> {
+		Self::start::<CaptureStream>(config, endpoint, sink)
 	}
 
-	fn start<S: Stream>(config: DeviceConfig, callback: S::Callback) -> VoiceResult<Self> {
+	fn start<S: Stream>(
+		config: DeviceConfig,
+		endpoint: Option<&str>,
+		callback: S::Callback,
+	) -> VoiceResult<Self> {
 		let direction = S::NAME;
 		let stop = Arc::new(AtomicBool::new(false));
 		let worker_stop = Arc::clone(&stop);
+		let endpoint = endpoint.map(str::to_owned);
 		let (startup_tx, startup_rx) = mpsc::channel();
 		let thread = thread::Builder::new()
 			.name(format!("pi-voice-wasapi-{direction}"))
-			.spawn(move || worker_thread::<S>(config, callback, worker_stop, startup_tx))
+			.spawn(move || worker_thread::<S>(config, endpoint, callback, worker_stop, startup_tx))
 			.map_err(|error| format!("failed to spawn WASAPI {direction} thread: {error}"))?;
 
 		match startup_rx.recv() {
@@ -596,11 +636,13 @@ enum RunError {
 
 fn worker_thread<S: Stream>(
 	config: DeviceConfig,
+	endpoint: Option<String>,
 	mut callback: S::Callback,
 	stop: Arc<AtomicBool>,
 	startup: Sender<VoiceResult<Arc<OwnedEvent>>>,
 ) -> VoiceResult<()> {
-	let mut stream = match S::open(config, None) {
+	let endpoint = endpoint.as_deref();
+	let mut stream = match S::open(config, endpoint, None) {
 		Ok(stream) => stream,
 		Err(error) => {
 			let _ = startup.send(Err(error.clone()));
@@ -618,7 +660,7 @@ fn worker_thread<S: Stream>(
 			Err(RunError::Other(error)) => return Err(error),
 			Err(RunError::DeviceInvalidated) => {
 				drop(stream);
-				let Some(reopened) = reopen::<S>(config, &event, &stop)? else {
+				let Some(reopened) = reopen::<S>(config, endpoint, &event, &stop)? else {
 					return Ok(());
 				};
 				stream = reopened;
@@ -805,13 +847,15 @@ fn run_capture(
 
 // We deliberately omit `IMMNotificationClient`: a live endpoint stays selected
 // across default-device changes. Device invalidation is the unambiguous point
-// at which these retries reopen whichever endpoint is currently the default.
+// at which these retries reopen the chosen endpoint, or whichever endpoint is
+// currently the default when none was chosen.
 fn reopen<S: Stream>(
 	config: DeviceConfig,
+	endpoint: Option<&str>,
 	event: &Arc<OwnedEvent>,
 	stop: &AtomicBool,
 ) -> VoiceResult<Option<S>> {
-	let mut last_error = "default endpoint remained unavailable".to_owned();
+	let mut last_error = "endpoint remained unavailable".to_owned();
 	for attempt in 0..REOPEN_ATTEMPTS {
 		if stop.load(Ordering::Acquire) {
 			return Ok(None);
@@ -822,7 +866,7 @@ fn reopen<S: Stream>(
 				return Ok(None);
 			}
 		}
-		match S::open(config, Some(Arc::clone(event))) {
+		match S::open(config, endpoint, Some(Arc::clone(event))) {
 			Ok(stream) => return Ok(Some(stream)),
 			Err(error) => last_error = error,
 		}
@@ -831,6 +875,95 @@ fn reopen<S: Stream>(
 		"WASAPI {} endpoint recovery failed after {REOPEN_ATTEMPTS} attempts: {last_error}",
 		S::NAME
 	))
+}
+
+/// Active endpoints of `kind`, the default console endpoint marked.
+/// Enumerates on a dedicated thread so the caller's COM apartment, if any,
+/// is never touched.
+pub fn list_devices(kind: DeviceKind) -> VoiceResult<Vec<AudioDevice>> {
+	thread::Builder::new()
+		.name("pi-voice-wasapi-list".to_owned())
+		.spawn(move || enumerate_endpoints(kind))
+		.map_err(|error| format!("failed to spawn WASAPI enumeration thread: {error}"))?
+		.join()
+		.map_err(|_| "WASAPI device enumeration panicked".to_owned())?
+}
+
+fn enumerate_endpoints(kind: DeviceKind) -> VoiceResult<Vec<AudioDevice>> {
+	use ::windows::{
+		Win32::{
+			Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+			Media::Audio::{
+				DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+				eCapture as CAPTURE, eConsole as CONSOLE, eRender as RENDER,
+			},
+			System::Com::{
+				CLSCTX_ALL as ALL_CONTEXTS, CoCreateInstance as create_instance, CoTaskMemFree,
+				STGM_READ,
+				StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+			},
+		},
+		core::PWSTR,
+	};
+
+	/// Take ownership of a COM-allocated wide string.
+	fn take_wide(value: PWSTR) -> String {
+		// SAFETY: `value` is a NUL-terminated string the callee allocated with
+		// the COM allocator; it is read once and freed here.
+		unsafe {
+			let text = value.to_string().unwrap_or_default();
+			CoTaskMemFree(Some(value.0.cast_const().cast()));
+			text
+		}
+	}
+
+	/// The endpoint's friendly name, if its property store has one.
+	///
+	/// # Safety
+	/// `device` must be live on this thread's COM apartment.
+	unsafe fn friendly_name(device: &IMMDevice) -> ::windows::core::Result<String> {
+		// SAFETY: the caller guarantees a live device; the PROPVARIANT is
+		// cleared once after its string is copied out.
+		unsafe {
+			let store = device.OpenPropertyStore(STGM_READ)?;
+			let mut value = store.GetValue(&PKEY_Device_FriendlyName)?;
+			let name = PropVariantToStringAlloc(&raw const value).map(take_wide);
+			let _ = PropVariantClear(&raw mut value);
+			name
+		}
+	}
+
+	let failed =
+		|error: ::windows::core::Error| format!("WASAPI device enumeration failed: {error}");
+	let data_flow = match kind {
+		DeviceKind::Input => CAPTURE,
+		DeviceKind::Output => RENDER,
+	};
+	let _apartment = ComApartment::initialize()?;
+	// SAFETY: every interface is created, used, and released on this thread
+	// inside the balanced apartment.
+	unsafe {
+		let enumerator: IMMDeviceEnumerator =
+			create_instance(&MMDeviceEnumerator, None, ALL_CONTEXTS).map_err(failed)?;
+		// No default endpoint (nothing of this kind plugged in) marks none.
+		let default_id = enumerator
+			.GetDefaultAudioEndpoint(data_flow, CONSOLE)
+			.and_then(|device| device.GetId())
+			.map(take_wide)
+			.ok();
+		let collection = enumerator
+			.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE)
+			.map_err(failed)?;
+		let mut devices = Vec::new();
+		for index in 0..collection.GetCount().map_err(failed)? {
+			let device = collection.Item(index).map_err(failed)?;
+			let id = device.GetId().map(take_wide).map_err(failed)?;
+			let name = friendly_name(&device).unwrap_or_else(|_| id.clone());
+			let is_default = default_id.as_deref() == Some(id.as_str());
+			devices.push(AudioDevice { id, name, is_default });
+		}
+		Ok(devices)
+	}
 }
 
 fn wait_for_event(event: EventHandle) -> VoiceResult<bool> {

@@ -40,7 +40,6 @@ async function writeThroughEval(id: string, cwd: string, files: { path: string; 
 	const manager = SessionManager.inMemory(cwd);
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
-		"eval.autoBackground.enabled": false,
 		"tools.approvalMode": "yolo",
 	});
 	const extensionRunner = new ExtensionRunner(

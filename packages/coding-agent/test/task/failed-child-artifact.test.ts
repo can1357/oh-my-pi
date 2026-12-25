@@ -124,7 +124,7 @@ describe("failed child evidence", () => {
 		mockDiscovery([AGENT]);
 		await finishChildrenThenBreakMerge(tempDir.path());
 
-		const tool = await TaskTool.create(createSession(tempDir.path(), { "async.enabled": false }));
+		const tool = await TaskTool.create(createSession(tempDir.path(), {}));
 		const result = await tool.execute("tc-two-children", {
 			context: "Shared context.",
 			tasks: [
@@ -145,7 +145,7 @@ describe("failed child evidence", () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 
 		try {
-			const tool = await TaskTool.create(createSession(tempDir.path(), { "async.enabled": true }, manager));
+			const tool = await TaskTool.create(createSession(tempDir.path(), {}, manager));
 			const result = await tool.execute("tc-mixed", {
 				context: "Shared context.",
 				tasks: [

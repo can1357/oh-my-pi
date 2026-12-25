@@ -1,11 +1,14 @@
 import type { MentionQuery, MentionSource, MentionSourceResult } from "../types";
-import { PeerMentions, type PeersMentionHost } from "./agents";
+import { PeerMentions, type PeerMentionsResult, type PeersMentionHost } from "./agents";
 import { HistoryMentions, type SessionsMentionHost } from "./sessions";
 
 /** Supplies the live roster and the current project's conversation history. */
 export interface ChatMentionHost extends PeersMentionHost, SessionsMentionHost {}
 
-/** Search live peers and past conversations in one scope, with live peers first. */
+/**
+ * Search live peers and past conversations in one scope, with live peers first. A session
+ * listed as a peer is left out of history, so it never shows twice.
+ */
 export class ChatMentionSource implements MentionSource {
 	readonly id = "chat" as const;
 	readonly label = "Chat";
@@ -24,28 +27,30 @@ export class ChatMentionSource implements MentionSource {
 	}
 
 	querySync(query: MentionQuery): MentionSourceResult {
-		return this.#withPeers(query, this.#history.querySync(query));
+		const peers = this.#peers.querySync(query);
+		return withPeers(peers, this.#history.querySync(query, peers.sessionIds));
 	}
 
 	async queryAsync(query: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
-		const history = await this.#history.queryAsync(query, signal);
-		return history && this.#withPeers(query, history);
-	}
-
-	#withPeers(query: MentionQuery, history: MentionSourceResult): MentionSourceResult {
 		const peers = this.#peers.querySync(query);
-		const items =
-			peers.items.length === 0
-				? history.items
-				: history.items.length === 0
-					? peers.items
-					: [...peers.items, ...history.items];
-		return {
-			...history,
-			items,
-			bestTier: peers.bestTier < history.bestTier ? peers.bestTier : history.bestTier,
-			total: peers.total + history.total,
-			available: peers.available || history.available,
-		};
+		const history = await this.#history.queryAsync(query, signal, peers.sessionIds);
+		return history && withPeers(peers, history);
 	}
+}
+
+/** `peers` rows ahead of `history`'s, as one Chat result. */
+function withPeers(peers: PeerMentionsResult, history: MentionSourceResult): MentionSourceResult {
+	const items =
+		peers.items.length === 0
+			? history.items
+			: history.items.length === 0
+				? peers.items
+				: [...peers.items, ...history.items];
+	return {
+		...history,
+		items,
+		bestTier: peers.bestTier < history.bestTier ? peers.bestTier : history.bestTier,
+		total: peers.total + history.total,
+		available: peers.available || history.available,
+	};
 }

@@ -352,10 +352,10 @@ impl EditStore {
 			None
 		};
 		if let Some(stored) = stored {
-			merge_seen(stored, restored.as_deref());
-			merge_seen(stored, seen_lines);
+			merge_seen(stored, restored);
+			merge_seen(stored, seen_lines.map(|lines| lines.iter().copied()));
 			if parent.is_some() && !carried.is_empty() {
-				merge_seen(stored, Some(&carried));
+				merge_seen(stored, Some(carried));
 			} else {
 				carry_into(stored, carried);
 			}
@@ -432,6 +432,27 @@ impl EditStore {
 
 	/// Union displayed lines into the most recent version matching a tag.
 	pub fn record_seen_lines(&self, path: &Location, hash: &str, lines: &[u32]) {
+		self
+			.record_seen_lines_matching(path, lines.iter().copied(), |snapshot| snapshot.hash == hash);
+	}
+
+	/// Credit a display to the exact content it rendered, without promoting
+	/// the version or transferring its line numbers to a newer snapshot.
+	pub(crate) fn record_seen_lines_for_content(
+		&self,
+		path: &Location,
+		text: &str,
+		lines: impl IntoIterator<Item = u32>,
+	) {
+		self.record_seen_lines_matching(path, lines, |snapshot| &*snapshot.text == text);
+	}
+
+	fn record_seen_lines_matching(
+		&self,
+		path: &Location,
+		lines: impl IntoIterator<Item = u32>,
+		matches: impl Fn(&Snapshot) -> bool,
+	) {
 		let mut state = self.inner.lock();
 		if state.closed {
 			return;
@@ -440,7 +461,7 @@ impl EditStore {
 		if let Some(version) = state
 			.histories
 			.get_mut(path)
-			.and_then(|h| h.versions.iter_mut().find(|v| v.snapshot.hash == hash))
+			.and_then(|h| h.versions.iter_mut().find(|v| matches(&v.snapshot)))
 		{
 			let previous_bytes = version.retained_bytes();
 			merge_seen(version, Some(lines));
@@ -669,7 +690,7 @@ impl EditStore {
 /// An empty set is authored content (a `write`): the model knows every line,
 /// so a later partial display of the same content must not narrow it to the
 /// rows that display showed.
-fn merge_seen(stored: &mut StoredSnapshot, lines: Option<&[u32]>) {
+fn merge_seen(stored: &mut StoredSnapshot, lines: Option<impl IntoIterator<Item = u32>>) {
 	let Some(lines) = lines else { return };
 	if stored
 		.snapshot
@@ -681,7 +702,7 @@ fn merge_seen(stored: &mut StoredSnapshot, lines: Option<&[u32]>) {
 	}
 	// Copies the set only while a lookup still holds the previous version.
 	let seen = Arc::make_mut(stored.snapshot.seen_lines.get_or_insert_default());
-	seen.extend(lines.iter().copied());
+	seen.extend(lines);
 	if !seen.is_empty() {
 		seen.extend(std::mem::take(&mut stored.carried));
 	}
@@ -955,6 +976,23 @@ mod tests {
 		);
 		store.record_seen_lines(path, &tag, &[9]);
 		assert_eq!(*store.head(path).unwrap().seen_lines.unwrap(), BTreeSet::from([5, 9]));
+	}
+
+	#[test]
+	fn rendered_lines_count_only_for_the_version_displayed() {
+		let store = EditStore::new();
+		let path = &disk("f.txt");
+		let earlier = "one\nearlier\n";
+		store.record(path, earlier, Some(&[1]));
+		store.record(path, "one\nlater\n", Some(&[1]));
+
+		store.record_seen_lines_for_content(path, earlier, [2]);
+
+		let earlier = store.by_content(path, earlier).unwrap();
+		assert_eq!(*earlier.seen_lines.unwrap(), BTreeSet::from([1, 2]));
+		let head = store.head(path).unwrap();
+		assert_eq!(&*head.text, "one\nlater\n");
+		assert_eq!(*head.seen_lines.unwrap(), BTreeSet::from([1]));
 	}
 
 	#[test]

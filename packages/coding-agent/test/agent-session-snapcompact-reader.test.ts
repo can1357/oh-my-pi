@@ -6,10 +6,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import * as harness from "./helpers/t-agent-session-7";
@@ -66,7 +69,7 @@ function requestContent(messages: readonly Message[] = []): { text: string; imag
 	);
 	return {
 		text: blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"),
-		images: blocks.flatMap(block => (block.type === "text" ? [] : [block.data])),
+		images: blocks.flatMap(block => (block.type === "image" ? [block.data] : [])),
 	};
 }
 
@@ -131,17 +134,21 @@ function startSession(
 	settings?: Record<string, unknown>,
 ): harness.TestSession {
 	const registry = harness.createTestRegistry();
-	for (const provider of ["openai", "fireworks", "opencode-go", "google"])
+	for (const provider of ["openai", "fireworks", "opencode-go", "google", "google-custom"])
 		registry.authStorage.keys.setRuntime(provider, "test-key");
 	const mock = { handler: { content: ["ok"] } };
 	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
 }
 
 /** Seeds an archive rendered under `archiveModel` into `sessionManager` (`summary` replaces its summary, as an
- *  extension may). */
-async function seedArchive(sessionManager: SessionManager, summary?: string, archiveModel: Model = gpt) {
+ *  extension may); `filler` pads every turn. */
+async function seedArchive(
+	sessionManager: SessionManager,
+	summary?: string,
+	archiveModel: Model = gpt,
+	filler = "the quick brown fox jumps over the lazy dog. ".repeat(20),
+) {
 	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
 	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
 		{ role: "user", content: `turn ${i}: ${filler}`, timestamp: Date.now() },
 		gptReply([
@@ -201,6 +208,34 @@ describe("snapcompact archive read by another model", () => {
 		// An extension's summary carries neither the `¶think:` legend nor the frame legend.
 		const original = summary ? [REASONING] : [...NO_REASONING, FRAME_LEGEND];
 		await turn(reader, gpt, { contains: original, absent: [marker], frames: "original" });
+	});
+
+	it("sends a no-reasoning variant within each Claude reader's own payload budget, past the default", async () => {
+		const budget = snapcompact.DEFAULT_FRAME_DATA_BYTES_BUDGET;
+		const proxied: Model = { ...claude, baseUrl: "https://claude-proxy.example/v1" };
+		expect(snapcompact.frameDataBytesBudget(claude)).toBeGreaterThan(budget);
+		expect(snapcompact.frameDataBytesBudget(proxied)).toBe(budget);
+		// Incompressible filler: each frame's PNG approaches its raw size, so the variant outgrows 3 MB of base64.
+		const random = seededRandom(1);
+		const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789     ";
+		const filler = Array.from({ length: 5_000 }, () => alphabet[Math.floor(random() * alphabet.length)]).join("");
+		const sessionManager = SessionManager.inMemory();
+		const seeded = await seedArchive(sessionManager, undefined, gpt, filler);
+		const reader = { ...startSession(sessionManager, gpt), ...seeded };
+		const bytes = (images: string[]) => images.reduce((sum, data) => sum + data.length, 0);
+
+		// A proxy keeps the default budget: its copy of the variant drops the oldest frames past it.
+		await reader.session.setModel(proxied);
+		await reader.session.prompt("Continue.");
+		const viaProxy = requestContent(reader.mock.calls.at(-1)?.context.messages).images;
+		const variantFrames = storedArchive(sessionManager).archive.withoutThinking!.archive.frames;
+		expect(viaProxy.length).toBeGreaterThan(0);
+		expect(viaProxy.length).toBeLessThan(variantFrames.length);
+		expect(bytes(viaProxy)).toBeLessThanOrEqual(budget);
+
+		// The official endpoint, reading the same stored variant next, gets every frame.
+		const { images } = await turn(reader, claude, VARIANT);
+		expect(bytes(images)).toBeGreaterThan(budget);
 	});
 
 	it("sends the no-reasoning variant on resume under Claude, persisted beside the original", async () => {
@@ -317,6 +352,62 @@ describe("snapcompact archive read by another model", () => {
 			await turn(reader, archiveModel, { contains: [REASONING], frames: "original" });
 		},
 	);
+
+	/** A session on a 2048px `8on22-bw` reader with no dense cutoff, its overflowing archive read once (128-row middle). */
+	async function warmDenseMiddle() {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept.", timestamp: Date.now() });
+		const text = Array.from({ length: 8_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`).join("\n");
+		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+		const archive = { frames: [frame], text, textHead: "", textTail: "", totalChars: text.length, truncatedChars: 0 };
+		sessionManager.appendCompaction("Archived.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+			preserveData: { snapcompact: archive },
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept." }]));
+		const { identity: _id, ...base } = getBundledModel("google", "gemini-3.5-flash")!;
+		const gemma = buildModel({
+			...base,
+			provider: "google-custom",
+			id: "gemma-3-27b-it",
+			snapcompactShape: { variant: "8on22-bw", frameSize: 2048 },
+		});
+		const { session, mock } = startSession(sessionManager, gemma, {
+			"compaction.enabled": false,
+			"contextPromotion.enabled": false,
+		});
+		const statedRows = async (prompt: string) => {
+			await session.prompt(prompt);
+			return requestContent(mock.calls.at(-1)?.context.messages).text.match(/up to \d+ rows tall/g);
+		};
+		// The unbudgeted host's 5-image budget leaves the archive 2 frames: the dense middle carries the overflow.
+		expect(await statedRows("Warm.")).toContain("up to 128 rows tall");
+		return { session, statedRows, base };
+	}
+
+	it("does not serve a cached dense-middle render to a reader whose dense shape forbids it", async () => {
+		const { session, statedRows, base } = await warmDenseMiddle();
+		await session.setModel(buildModel({ ...base, provider: "google-custom", id: "gemini-4-neon" }));
+		expect(await statedRows("Read.")).toEqual(["up to 93 rows tall"]);
+	});
+
+	it("re-renders for a dense cutoff its provider registers later, even when the rule changes mid-render", async () => {
+		const { statedRows } = await warmDenseMiddle();
+		const cutoff = { "snapcompact-dense-max-frame-size": 1568 };
+		setRuntimeProviderRule("google-custom", cutoff);
+		try {
+			const render = snapcompact.compact;
+			vi.spyOn(snapcompact, "compact").mockImplementationOnce((...args) => {
+				setRuntimeProviderRule("google-custom", undefined);
+				return render(...args);
+			});
+			await statedRows("Rule dropped mid-render.");
+			setRuntimeProviderRule("google-custom", cutoff);
+			expect(await statedRows("After cutoff.")).toEqual(["up to 93 rows tall"]);
+		} finally {
+			setRuntimeProviderRule("google-custom", undefined);
+		}
+	});
 
 	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
 		const reader = await setup(gpt);

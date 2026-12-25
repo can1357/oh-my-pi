@@ -2,8 +2,12 @@
 //! indistinguishable from a fresh `python3`.
 
 use std::{
+	ffi::OsStr,
 	fs,
-	os::unix::ffi::OsStringExt as _,
+	os::unix::{
+		ffi::{OsStrExt as _, OsStringExt as _},
+		fs::symlink,
+	},
 	path::{Path, PathBuf},
 	process::Command,
 	thread,
@@ -87,6 +91,7 @@ fn ready_spare(env: &EnvView, flags: &[&str]) -> i32 {
 
 #[derive(Default)]
 struct Case<'a> {
+	argv0:        Option<&'a str>,
 	args:         &'a [&'a str],
 	stdin:        &'a [u8],
 	umask:        Option<u32>,
@@ -111,12 +116,14 @@ fn run(
 	env: &EnvView,
 	case: &Case<'_>,
 ) -> (Outcome, i32) {
-	let argv: Vec<BString> = std::iter::once(python.clone())
+	let argv0 = case.argv0.map_or_else(|| python.clone(), BString::from);
+	let argv: Vec<BString> = std::iter::once(argv0)
 		.chain(case.args.iter().map(|a| BString::from(*a)))
 		.collect();
 	let cwd = BString::from(cwd.as_os_str().as_encoded_bytes());
 	let (stdout, stderr, fd3) = (MemFile::default(), MemFile::default(), MemFile::writer());
 	let mut s = spec(&argv, env, NEW);
+	s.path = python.as_bstr();
 	s.cwd = cwd.as_bstr();
 	s.stdio = [
 		MemFile::reader(case.stdin).boxed(),
@@ -233,6 +240,72 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 	}
 }
 
+/// The agent's `PYTHONUNBUFFERED` (`host/python.rs`) leaves a served job's
+/// stdout unbuffered and stays out of what the job starts, with the touch
+/// hook's `sitecustomize` on `PYTHONPATH`: it runs in the spare before any
+/// job, and the spare must still start. The locale variables are the
+/// agent's: without them macOS start-up adds variables of its own, whose
+/// room would hide a variable the hook unset too early.
+#[test]
+fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
+	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
+	let hook =
+		concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/coding-agent/src/eval/touch-hook");
+	let job_env = env(&[
+		("PYTHONPATH", hook),
+		("PYTHONUNBUFFERED", "2"),
+		("PYTHONDONTWRITEBYTECODE", "1"),
+		("LC_CTYPE", "en_US.UTF-8"),
+		("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"),
+	]);
+	let case = Case {
+		args: &[
+			"-c",
+			"import os, sys; print(sys.stdout.write_through, os.environ.get('PYTHONUNBUFFERED'))",
+		],
+		..Case::default()
+	};
+	let warm = spawner(true);
+	run(&warm, &python, Path::new("/"), &job_env, &case);
+	let spare = ready_spare(&job_env, &[]);
+	let (served, pid) = run(&warm, &python, Path::new("/"), &job_env, &case);
+	assert_eq!(pid, spare, "the spare served it");
+	assert_eq!(served.stdout, "True None\n", "stderr: {}", served.stderr);
+}
+
+/// A venv interpreter invoked by relative path still finds its venv when
+/// the shell serves the command with a ready spare.
+#[test]
+fn a_relative_interpreter_keeps_its_virtual_environment() {
+	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
+	let dir = tempfile::tempdir().unwrap();
+	let dir = dir.path().canonicalize().unwrap();
+	assert!(
+		Command::new(OsStr::from_bytes(&python))
+			.args(["-I", "-m", "venv", "--without-pip", "."])
+			.current_dir(&dir)
+			.status()
+			.unwrap()
+			.success()
+	);
+	let path = dir.join("bin/python").into_os_string().into_vec().into();
+	let env = env(&[("WARM_TEST", "relative-interpreter")]);
+	let case = Case {
+		argv0: Some("bin/python"),
+		args: &["-c", "import sys; print(sys.executable, sys.prefix, sys.orig_argv[0], sep='\\n')"],
+		..Case::default()
+	};
+	let warm = spawner(true);
+	let (fresh, _) = run(&warm, &path, &dir, &env, &case);
+	assert_eq!(fresh.status, ExitStatus::Exited(0));
+	let spare = ready_spare(&env, &[]);
+	let (served, pid) = run(&warm, &path, &dir, &env, &case);
+	assert_eq!(pid, spare);
+	assert_eq!(served, fresh);
+}
+
 /// `ps`, `pgrep -f`, `pkill -f` and the session's leftover scan read the
 /// argument strings and environment block: a served job shows its own
 /// arguments and per-command variables there, an idle spare neither.
@@ -324,6 +397,54 @@ fn an_install_after_the_spare_started_reaches_the_next_program() {
 	write(&site_path, "sitecustomize.py", "print('customized')\n");
 	let (outcome, _) = run(&warm, &python, Path::new("/"), &env, &pass);
 	assert_eq!(outcome.stdout, "customized\n");
+}
+
+/// A version manager's shim (mise) starts the interpreter the directory it
+/// starts in asks for: a spare for it, started elsewhere, would run another
+/// version. Such an interpreter reports an executable that is not the program
+/// the spawn named, here through `argv[0]`. A plain link still gets a spare.
+#[test]
+fn a_version_managers_shim_gets_no_spare() {
+	let Some(python) = python() else {
+		return;
+	};
+	let _spares = SPARES.lock();
+	let dir = tempfile::tempdir().unwrap();
+	let env = env(&[]);
+	let spawner = spawner(true);
+	let link = |name: &str| {
+		let bin = dir.path().join(name);
+		fs::create_dir(&bin).unwrap();
+		let link = bin.join("python3");
+		symlink(OsStr::from_bytes(&python), &link).unwrap();
+		BString::from(link.as_os_str().as_bytes())
+	};
+	let chosen = write(dir.path(), "python3", "");
+	let chosen = chosen.to_str().unwrap();
+
+	let (direct, shim) = (link("direct"), link("shim"));
+	run(&spawner, &direct, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
+	let of = |path: &BString| ready_spares().iter().any(|(_, key)| key.path == *path);
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while !of(&direct) {
+		assert!(Instant::now() < deadline, "no spare for a link to an interpreter");
+		thread::sleep(Duration::from_millis(10));
+	}
+
+	let case = Case { argv0: Some(chosen), args: &["-c", "pass"], ..Case::default() };
+	let refused = || {
+		super::POOL
+			.lock()
+			.broken
+			.iter()
+			.any(|(path, _)| *path == shim)
+	};
+	while !refused() {
+		run(&spawner, &shim, dir.path(), &env, &case);
+		assert!(!of(&shim), "a spare for a shim became ready");
+		assert!(Instant::now() < deadline, "the shim is still tried");
+		thread::sleep(Duration::from_millis(10));
+	}
 }
 
 /// Options split as the interpreter's parser splits them, and the command

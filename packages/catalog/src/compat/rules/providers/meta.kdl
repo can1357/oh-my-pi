@@ -91,11 +91,30 @@ provider "meta" {
 			supports-reasoning-effort #true
 			include-encrypted-reasoning #true
 		}
+		// Muse Ember 1.1: dev.meta.ai/docs/muse-ember + pricing-rate-limits
+		// (2026-12-11). Standard mode only; `max` documented. Flat pricing: no
+		// long-context card, unlike 1.0. Model API serves it free (150 RPM, 3M
+		// TPM) from 2026-12-08 until 2026-12-15 23:59 PT; the cost below is the
+		// list rate that applies afterwards, so keep it nonzero.
+		model "muse-ember-1.1" name="Muse Ember 1.1" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.07 output=0.35 cache-read=0.002 cache-write=0
+			limits context=1048576 max-tokens=524288
+			thinking-mode "effort"
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			supports-reasoning-effort #true
+			include-encrypted-reasoning #true
+		}
 	}
 
 	include-encrypted-reasoning #true
 	supports-reasoning-effort #true
 	clamp-output-to-model-max #true
+	// The host answers 400 when input plus max_output_tokens passes the window by even one
+	// token. Muse Ember 1.1 refusals from 2026-12-18 to 2026-12-22 were 1-79 tokens over
+	// after fitting with the default headway.
+	output-fit-headway 4096
 	// api.meta.ai/v1 accepts only tool_choice "auto"; "none", "required" and named
 	// choices are rejected with 400 (verified 2026-09-10), so omit the field.
 	supports-tool-choice #false
