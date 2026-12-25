@@ -48,7 +48,7 @@ describe("RequestMonitor.finish", () => {
 	it("records the provider's retries and a minute-long silence on the reply, forwarding every hook", () => {
 		const onSseEvent = vi.fn();
 		const onProviderRetry = vi.fn();
-		const { monitor, hooks, at } = begin({ onSseEvent, onProviderRetry });
+		const { monitor, trace, hooks, at } = begin({ onSseEvent, onProviderRetry });
 		const retry: ProviderRetry = { at: T + 2_000, attempt: 1, maxAttempts: 11, status: 529, delayMs: 1_000 };
 		at(1_000);
 		hooks.onSseEvent?.(frame("message_start"));
@@ -59,6 +59,12 @@ describe("RequestMonitor.finish", () => {
 		at(70_000);
 		hooks.onSseEvent?.(frame("content_block_delta"));
 		at(71_000);
+		trace.settleStream();
+		expect(monitor.live).toBeUndefined();
+		expect(trace.restart()).toBe(false);
+
+		// Finishing the reply after a longer local wait must preserve the real gap.
+		at(161_000);
 		const message = reply();
 		monitor.finish(message);
 
@@ -202,6 +208,19 @@ describe("RequestTrace", () => {
 		hooks.onProviderRetry?.({ at: T + 2_000, attempt: 1, status: 529, delayMs: 8_000 });
 		expect(trace.response).toBeUndefined();
 		expect(trace.attemptStartedAt).toBe(T + 10_000);
+	});
+
+	it("keeps a replacement request live when an end listener starts it", () => {
+		const { monitor, trace } = begin();
+		const unsubscribe = trace.subscribe(() => {
+			unsubscribe();
+			monitor.begin(model);
+		});
+
+		monitor.release();
+
+		expect(monitor.live?.restart()).toBe(true);
+		expect(trace.restart()).toBe(false);
 	});
 
 	it("restart fails the attempt once, through the stall signal, and not after the reply ended", () => {

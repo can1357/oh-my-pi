@@ -4,8 +4,8 @@
  *
  * The main stream function begins a {@link RequestTrace} as each request goes
  * out and routes the request's stream hooks through it: response headers,
- * every raw frame, and the provider's own retries. The trace ends at the
- * reply's `message_end`, where {@link RequestMonitor.finish} records its
+ * every raw frame, and the provider's own retries. The trace ends when the
+ * stream settles. At `message_end`, {@link RequestMonitor.finish} records
  * retries and any long silence on the message. While live, a trace can fail
  * its attempt as a stream stall ({@link RequestTrace.restart}) so the
  * session's automatic retry resends it.
@@ -83,9 +83,9 @@ export interface RequestTraceState extends RequestTraceIdentity {
 let traceSeq = 0;
 
 /**
- * One main-loop provider request, from the moment it is handed to the
- * provider to its reply's `message_end`. Attempt-scoped facts (response,
- * frame times) reset when the provider retries; counts span every attempt.
+ * One main-loop provider request, from dispatch until its stream settles.
+ * Response and frame times reset when the provider retries; counts span
+ * every attempt.
  */
 export class RequestTrace {
 	/** The trace's id, shared with the mirror a remote thread keeps of it. */
@@ -108,6 +108,7 @@ export class RequestTrace {
 	#chars = 0;
 	#longestGapMs = 0;
 	#endedAt: number | undefined;
+	#finalized = false;
 	#restartPending = false;
 	/** Set on a mirror: asks the thread the request runs on to fail the attempt as a stall. */
 	#restartHome: (() => void) | undefined;
@@ -189,12 +190,12 @@ export class RequestTrace {
 		return retry ? retry.at + retry.delayMs : this.startedAt;
 	}
 
-	/** Epoch ms the reply ended; undefined while the request is live. */
+	/** Epoch ms the request ended; undefined while the request is live. */
 	get endedAt(): number | undefined {
 		return this.#endedAt;
 	}
 
-	/** A restart was asked for and the reply has not ended yet. */
+	/** A restart was asked for and the request has not ended yet. */
 	get restarting(): boolean {
 		return this.#endedAt === undefined && (this.#restartPending || this.#stall.signal.aborted);
 	}
@@ -250,7 +251,7 @@ export class RequestTrace {
 	/**
 	 * Fail the current attempt as a stream stall: the provider ends it with its
 	 * retryable stall error and the session's automatic retry resends the request.
-	 * False once the reply ended or a restart is already pending; on a mirror,
+	 * False once the request ended or a restart is already pending; on a mirror,
 	 * the request's own thread does it.
 	 */
 	restart(): boolean {
@@ -266,7 +267,14 @@ export class RequestTrace {
 		return true;
 	}
 
-	/** Calls `listener` at each milestone (headers, first frame, retry, restart, end); returns the unsubscribe. */
+	/** Freeze provider timing and disable restart, but keep observers for the final reply. */
+	settleStream(now = Date.now()): void {
+		if (this.#endedAt !== undefined) return;
+		this.#endedAt = now;
+		this.#notify();
+	}
+
+	/** Calls `listener` at each milestone, including stream settlement and reply finalization. */
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
@@ -274,8 +282,9 @@ export class RequestTrace {
 
 	/** Stop observing: the reply ended (or the session let the request go). */
 	end(now = Date.now()): void {
-		if (this.#endedAt !== undefined) return;
-		this.#endedAt = now;
+		if (this.#finalized) return;
+		this.#finalized = true;
+		this.#endedAt ??= now;
 		this.#notify();
 		this.#listeners.clear();
 	}
@@ -407,13 +416,14 @@ export class RequestTrace {
  * the reply's `message_end`.
  */
 export class RequestMonitor {
+	/** Retained after the stream settles until finish() annotates the reply. */
 	#live: RequestTrace | undefined;
 	#last: RequestTrace | undefined;
 	readonly #listeners = new Set<(trace: RequestTrace) => void>();
 
-	/** The request in flight, until its reply's `message_end`. */
+	/** Only an in-flight request can be restarted. */
 	get live(): RequestTrace | undefined {
-		return this.#live;
+		return this.#live?.endedAt === undefined ? this.#live : undefined;
 	}
 
 	/** The latest request, in flight or ended (`/debug request` shows it). */
@@ -438,8 +448,8 @@ export class RequestMonitor {
 	}
 
 	/**
-	 * End the live request at its reply's `message_end` and record on `message`
-	 * the provider's retries and a silence of at least {@link SILENCE_RECORD_MS}.
+	 * At `message_end`, record the provider's retries and any silence of at least
+	 * {@link SILENCE_RECORD_MS}. End the trace here if dispatch never returned a stream.
 	 * A reply no request produced (a gate stop) finds no live request.
 	 */
 	finish(message: AssistantMessage): void {
@@ -492,8 +502,9 @@ export class RequestMonitor {
 	 * reply's `message_end` (a request that threw), so nothing is in flight.
 	 */
 	release(): void {
-		this.#live?.end();
+		const trace = this.#live;
 		this.#live = undefined;
+		trace?.end();
 	}
 
 	/** Release the live request and drop every listener (session teardown). */

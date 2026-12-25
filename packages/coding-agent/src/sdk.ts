@@ -5888,7 +5888,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
-				// The transcript's connection line follows the request from here to its reply's message_end.
+				// The connection line follows the provider, not local work after the stream ends.
 				const request = session.requests.begin(streamModel);
 				const send = () =>
 					conversationStreamFn(streamModel, requestContext, {
@@ -5902,24 +5902,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					});
 				const member = promptCacheMember;
 				promptCacheMember = undefined;
-				const stream = member
-					? sendWithPromptCacheHead(
-							member,
-							{
-								model: streamModel,
-								context: requestContext,
-								options: merged,
-								cacheRetention: merged.cacheRetention ?? configuredCacheRetention(settings),
-							},
-							send,
-						)
-					: send();
-				// A request that waited for a provider slot is checked again when it goes out.
+				let stream: AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
+				try {
+					stream = member
+						? sendWithPromptCacheHead(
+								member,
+								{
+									model: streamModel,
+									context: requestContext,
+									options: merged,
+									cacheRetention: merged.cacheRetention ?? configuredCacheRetention(settings),
+								},
+								send,
+							)
+						: send();
+				} catch (error) {
+					request.settleStream();
+					throw error;
+				}
+				// The loop may wait for text-tool consent before message_end. Stop the clock
+				// on the outer stream's result, but keep the trace to annotate the reply.
+				const settle = () => request.settleStream();
+				const observe = (sent: AssistantMessageEventStream) => {
+					sent.result().then(settle, settle);
+				};
 				if (stream instanceof Promise) {
-					stream.catch(error => {
+					stream.then(observe, error => {
+						settle();
+						// A request that waited for a provider slot is checked again when it goes out.
 						if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
 					});
-				}
+				} else observe(stream);
 				// Every request through this streamFn is this session's own main
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
