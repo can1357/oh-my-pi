@@ -4,6 +4,7 @@ import "./working";
 import "./status";
 import "./jobs";
 import "./todo";
+import "./tutor";
 import "./subagents";
 import "./queue";
 import "./track";

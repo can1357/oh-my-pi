@@ -107,6 +107,10 @@ See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prov
 | `/goal show\|pause\|resume\|drop` | Inspect, pause, resume, or remove the goal. |
 | `/goal budget <N\|off>` | Change or remove the goal's token budget. |
 | `/guided-goal [rough objective]` | Let omp interview you, then set up goal mode. |
+| `/tutor <topic>` | Start tutor mode on a topic, or resume your course on it: omp teaches by asking questions you reason through and keeps a 0–5 level per subskill. |
+| `/tutor` | Open your courses: see each one's progress map, resume one with `Enter`, delete one with `d` twice. |
+| `/tutor map` | Fold or unfold the subskill rows of the progress map above the prompt. |
+| `/tutor off` | Leave tutor mode. The course stays saved. |
 | `/loop [count\|duration] [--while\|--until '<cmd>'] [prompt]` | Toggle loop mode: your next prompt is sent again after every turn. Bound it with a count or duration, or gate it on a shell command. `/loop` again turns it off. |
 | `/autoresearch [goal\|off\|clear]` | Toggle autoresearch: omp runs a benchmark, changes code, and measures again in a loop. |
 | `/ratchet [flow and goal]` | Build or reuse an evaluation for a model-driven flow, then improve the flow against it unattended. |

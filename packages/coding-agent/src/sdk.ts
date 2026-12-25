@@ -518,6 +518,7 @@ import {
 } from "./config/model-presets";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
+import { cfgTutorEnabled } from "./tutor/settings";
 import {
 	cfgImagesEvictionStep,
 	cfgImagesNoAutoResize,
@@ -3163,6 +3164,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
+			getTutorCourse: () => session?.getTutorCourse(),
+			// A call that outlived `/tutor off` or a switch to another course must not bring its course back.
+			setTutorCourse: course => {
+				if (session?.getTutorCourse()?.id === course.id) session.setTutorCourse(course, { known: true });
+			},
 			getUsageStatistics: () => sessionManager.getUsageStatistics(),
 			getTurnBudget: () => sessionManager.getTurnBudget(),
 			recordEvalSubagentUsage: output => sessionManager.recordEvalSubagentOutput(output),
@@ -4579,6 +4585,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				nativeToolsByName.set(goalTool.name, wrapped);
 			}
 		}
+		if (!restrictToolNames && !toolRegistry.has("tutor") && cfgTutorEnabled.get(settings)) {
+			const tutorTool = await logger.time("createTools:tutor:session", HIDDEN_TOOLS.tutor, toolSession);
+			if (tutorTool) {
+				const wrapped = wrapToolWithMetaNotice(tutorTool);
+				toolRegistry.set(tutorTool.name, wrapped);
+				builtInRegistryToolNames.add(tutorTool.name);
+				nativeToolsByName.set(tutorTool.name, wrapped);
+			}
+		}
 		for (const tool of wrappedExtensionTools) {
 			toolRegistry.set(tool.name, tool);
 			builtInRegistryToolNames.delete(tool.name);
@@ -5319,7 +5334,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return tool?.defaultInactive === true || tool?.hidden === true;
 			}),
 		);
-		const requestedActiveToolNames = normalizedRequested.filter(name => name !== "goal");
+		const requestedActiveToolNames = normalizedRequested.filter(name => name !== "goal" && name !== "tutor");
 		const explicitlyRequestedToolNameSet = explicitlyRequestedToolNames
 			? new Set(explicitlyRequestedToolNames)
 			: undefined;

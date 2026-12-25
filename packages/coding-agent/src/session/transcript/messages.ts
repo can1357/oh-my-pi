@@ -53,6 +53,13 @@ export const VIBE_MODE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
  */
 export const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
 
+/**
+ * Custom message type for the tutor mode rules and course state. Sent while
+ * tutor mode is on, never persisted, and dropped from live history when the
+ * mode ends so later turns stop tutoring.
+ */
+export const TUTOR_MODE_CONTEXT_MESSAGE_TYPE = "tutor-mode-context";
+
 /** Fallback type for extension-injected messages that omit a custom type. */
 export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 

@@ -260,6 +260,9 @@ import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "..
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
+import { renderTutorContext } from "../tutor/context";
+import { type TutorCourse, tutorCourseSignature } from "../tutor/course";
+import { loadCourse } from "../tutor/store";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	InternalUrlRouter,
@@ -569,6 +572,7 @@ import {
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
+	TUTOR_MODE_CONTEXT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
@@ -1523,6 +1527,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
+	#tutorCourse: TutorCourse | undefined;
+	/** {@link tutorCourseSignature} of the course state the model last read, from a context message or a `tutor` result. */
+	#tutorContextSent: string | undefined;
+	readonly #tutorCourseListeners = new Set<(course: TutorCourse | undefined) => void>();
 	readonly #advisors: SessionAdvisors;
 	/** Resolves once the resume-time advisor spend backfill settles. */
 	#advisorCostRestore: Promise<void> = Promise.resolve();
@@ -5938,9 +5946,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
 			// One-run instructions must not return from persisted history: prewalk
-			// nudges are consumed once; plan and Vibe context are rebuilt only while active.
+			// nudges are consumed once; plan, Vibe and tutor context are rebuilt only while active.
 			if (
 				!isPrewalkPlanNudge(message) &&
+				message.customType !== TUTOR_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
 			) {
@@ -10432,7 +10441,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
-		this.agent.replaceMessages(messages);
+		// The tutor rules are never persisted, so a rebuild (compaction included) loses them mid-lesson.
+		const course = this.#tutorCourse;
+		this.agent.replaceMessages(course ? [...messages, this.#tutorModeMessage(course)] : messages);
 	}
 
 	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
@@ -10703,6 +10714,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const paused = state?.goal.status === "paused";
 		if (paused !== (this.#goalModeState?.goal.status === "paused")) this.#todo.setGoalPaused(paused);
 		this.#goalModeState = state;
+	}
+
+	/** Course tutor mode is teaching; `undefined` while the mode is off. */
+	getTutorCourse(): TutorCourse | undefined {
+		return this.#tutorCourse;
+	}
+
+	/**
+	 * Turn tutor mode on for `course`, replace the course it teaches, or turn it off with `undefined`.
+	 * `known` marks a change the model already read as a `tutor` tool result, so no new context message follows it.
+	 */
+	setTutorCourse(course: TutorCourse | undefined, options?: { known?: boolean }): void {
+		const previous = this.#tutorCourse;
+		this.#tutorCourse = course;
+		if (previous && previous.id !== course?.id) {
+			this.#tutorContextSent = undefined;
+			this.#dropModeContext(TUTOR_MODE_CONTEXT_MESSAGE_TYPE, "tutor-mode-exit");
+		} else if (course && options?.known && this.#tutorContextSent !== undefined) {
+			this.#tutorContextSent = tutorCourseSignature(course);
+		}
+		for (const listener of this.#tutorCourseListeners) listener(course);
+	}
+
+	/** Call `listener` whenever the tutored course changes, starts or ends. */
+	subscribeTutorCourse(listener: (course: TutorCourse | undefined) => void): () => void {
+		this.#tutorCourseListeners.add(listener);
+		return () => this.#tutorCourseListeners.delete(listener);
 	}
 
 	getVibeModeState(): VibeModeState | undefined {
@@ -11080,6 +11118,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+	}
+
+	/**
+	 * The tutor rules and course state, when the model has not read this state yet: on the first
+	 * prompt of the mode, after history lost the message, or after the user edited the course file.
+	 */
+	async #buildTutorModeMessage(): Promise<CustomMessage | null> {
+		const active = this.#tutorCourse;
+		if (!active) return null;
+		// The file is the course: pick up what the user edited by hand since the last prompt.
+		// One that cannot be read right now must not block the prompt.
+		const course =
+			(await loadCourse(active.id, this.settings.getAgentDir()).catch((error: unknown) => {
+				logger.warn("Tutor course file unreadable; using the copy in memory", {
+					id: active.id,
+					error: String(error),
+				});
+				return undefined;
+			})) ?? active;
+		if (this.#tutorCourse !== active) return null;
+		const signature = tutorCourseSignature(course);
+		if (signature !== tutorCourseSignature(active)) this.setTutorCourse(course);
+		const inHistory = this.agent.state.messages.some(
+			message => message.role === "custom" && message.customType === TUTOR_MODE_CONTEXT_MESSAGE_TYPE,
+		);
+		if (inHistory && signature === this.#tutorContextSent) return null;
+		return this.#tutorModeMessage(course);
+	}
+
+	/** The tutor context message for `course`, recorded as the state the model has read. */
+	#tutorModeMessage(course: TutorCourse): CustomMessage {
+		this.#tutorContextSent = tutorCourseSignature(course);
+		return {
+			role: "custom",
+			customType: TUTOR_MODE_CONTEXT_MESSAGE_TYPE,
+			content: renderTutorContext(course),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+	}
+
+	/** Send the tutor rules and course state into a running turn, unless the model already has them. */
+	async sendTutorModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
+		await this.#sendModeContextMessage(await this.#buildTutorModeMessage(), options);
 	}
 
 	#buildVibeModeMessage(): CustomMessage | null {
@@ -12478,6 +12561,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const goalModeMessage = this.#buildGoalModeMessage();
 			if (goalModeMessage) {
 				messages.push(goalModeMessage);
+			}
+			const tutorModeMessage = await this.#buildTutorModeMessage();
+			if (tutorModeMessage) {
+				messages.push(tutorModeMessage);
 			}
 			const vibeModeMessage = this.#buildVibeModeMessage();
 			if (vibeModeMessage) {

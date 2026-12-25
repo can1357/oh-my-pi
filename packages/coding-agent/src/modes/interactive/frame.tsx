@@ -65,6 +65,8 @@ import {
 	TangentsModel,
 	TodoHud,
 	TodoHudModel,
+	TutorMap,
+	TutorMapModel,
 	Tray,
 	TrayModel,
 } from "../../ui/dock";
@@ -273,6 +275,7 @@ export class AppFrame {
 				status.current()?.kind === "working" ? "working" : status.occupied() ? "other" : "none",
 			),
 			todo,
+			tutor: new TutorMapModel(),
 			subagents: new SubagentHudModel(),
 			queue: new QueueModel(),
 			modelCycle: new ModelCycleModel(),
@@ -663,6 +666,7 @@ export class AppFrame {
 		dock.slot("pendingShell").set(() => <PendingShellRuns runs={this.pendingShellRuns} />);
 		dock.slot("pendingMessages").set(() => <QueuedMessages model={hud.queue} />);
 		dock.slot("todo").set(() => <TodoHud model={hud.todo} />);
+		dock.slot("tutor").set(() => <TutorMap model={hud.tutor} />);
 		dock.slot("subagents").set(() => <SubagentHud model={hud.subagents} />);
 		dock.slot("modelCycle").set(() => <ModelCycleTrack model={hud.modelCycle} />);
 		dock.slot("deferredCommand").set(() => <DeferredCommand model={hud.deferred} />);

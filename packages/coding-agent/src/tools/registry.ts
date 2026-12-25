@@ -23,6 +23,9 @@ import type {
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
 import { GoalTool } from "../goals/tools/goal-tool";
+import type { TutorCourse } from "../tutor/course";
+import { cfgTutorEnabled } from "../tutor/settings";
+import { TutorTool } from "../tutor/tools/tutor-tool";
 import type { HindsightSessionState } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
@@ -502,6 +505,10 @@ export interface ToolSession {
 	getGoalModeState?: () => GoalModeState | undefined;
 	/** Goal runtime for the active agent session. */
 	getGoalRuntime?: () => GoalRuntime | undefined;
+	/** Course tutor mode is teaching (if active). */
+	getTutorCourse?: () => TutorCourse | undefined;
+	/** Replace the active course after the `tutor` tool stored a change. */
+	setTutorCourse?: (course: TutorCourse) => void;
 	/** Get cumulative session usage statistics (input/output tokens, cost). */
 	getUsageStatistics?: () => UsageStatistics;
 	/** Current per-turn token budget {total, spent, hard} for the eval `budget` helper. */
@@ -680,6 +687,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
+	tutor: s => new TutorTool(s),
 	video_read: s => new VideoReadTool(s),
 };
 
@@ -751,6 +759,11 @@ async function buildBuiltinToolPlan(
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
+	const tutorEnabled = !restrictToolNames && cfgTutorEnabled.get(session.settings);
+	const tutorModeActive = tutorEnabled && session.getTutorCourse?.() !== undefined;
+	if (tutorModeActive && requestedTools && !requestedTools.includes("tutor")) {
+		requestedTools.push("tutor");
+	}
 	const backends = resolveEvalBackends(session);
 	const allowPython = backends.python;
 	const allowJs = backends.js;
@@ -807,6 +820,9 @@ async function buildBuiltinToolPlan(
 		if (goalModeActive && !requestedTools.includes("goal")) {
 			requestedTools.push("goal");
 		}
+		if (tutorModeActive && !requestedTools.includes("tutor")) {
+			requestedTools.push("tutor");
+		}
 		if (
 			requestedTools.includes("grep") &&
 			!requestedTools.includes("ast_grep") &&
@@ -860,6 +876,8 @@ async function buildBuiltinToolPlan(
 			const goalState = session.getGoalModeState?.();
 			return goalState === undefined || goalState.enabled === true || goalState.goal.status === "dropped";
 		}
+		// Never in the default set: tutor mode activates it for the course it teaches.
+		if (name === "tutor") return tutorEnabled;
 		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
 		// Without an edit tool, bash is the remaining way to modify existing files.
 		if (name === "edit") return !editDisabled;
@@ -927,6 +945,7 @@ async function buildBuiltinToolPlan(
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
+		...(tutorModeActive ? ["tutor"] : []),
 		...(videoReadActive ? ["video_read"] : []),
 	];
 	if (requestedTools && videoReadActive && !names.includes("video_read")) {

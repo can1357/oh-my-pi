@@ -62,6 +62,7 @@ import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
+import { cfgTutorEnabled } from "../tutor/settings";
 import { formatKeyHint } from "../ui/keys/hints";
 
 /**
@@ -481,6 +482,28 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (result.prompt) return { prompt: result.prompt };
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
+	},
+	{
+		name: "tutor",
+		icon: "compass",
+		description: "Learn a topic by guided questioning; bare opens your courses",
+		subcommands: subcommands({
+			off: "Leave tutor mode",
+			map: "Fold or unfold the subskill rows of the progress map",
+		}),
+		subcommandOptional: true,
+		inlineHint: "[topic]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			if (!cfgTutorEnabled.get(runtime.ctx.settings)) return "Tutor: disabled in settings";
+			if (!runtime.ctx.tutorModeEnabled) return "Tutor: off";
+			return `Tutor: ${shortDetail(runtime.ctx.session.getTutorCourse()?.topic ?? "on")}`;
+		},
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const prompt = await runtime.ctx.handleTutorCommand(command.args);
+			if (prompt) return { prompt };
+		},
 	},
 	{
 		name: "guided-goal",
