@@ -1,6 +1,6 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText } from "@oh-my-pi/pi-wire";
-import { shiftImageAtoms } from "../../atoms";
+import { shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
@@ -11,22 +11,29 @@ export function clearSubmittedText(runtime: TuiSlashCommandRuntime): void {
 
 /**
  * Return a submission that already left the editor without replacing a draft
- * typed while it awaited dispatch. Its image slots append after the newer
- * draft's, while its content goes first.
+ * typed while it awaited dispatch. Its image and audio slots append after the
+ * newer draft's, while its content goes first.
  */
 export function restoreDetachedDraft(
 	composer: Composer,
 	rich: RichText,
 	images: readonly ImageContent[] = [],
 	imageLinks?: readonly (string | undefined)[],
+	audios: readonly AudioContent[] = [],
+	audioLinks?: readonly (string | undefined)[],
 ): void {
 	const current = composer.richText();
-	const restored = shiftImageAtoms(rich, composer.pendingImages.length, images.length);
+	const restored = shiftAudioAtoms(
+		shiftImageAtoms(rich, composer.pendingImages.length, images.length),
+		composer.pendingAudios.length,
+	);
 	const combined: RichText = [restored, restored.length && current.length ? "\n\n" : "", current];
 	composer.setRichText(
 		combined,
 		[...composer.pendingImages, ...images],
 		[...composer.pendingImageLinks, ...images.map((_, i) => imageLinks?.[i])],
+		[...composer.pendingAudios, ...audios],
+		[...composer.pendingAudioLinks, ...audios.map((_, i) => audioLinks?.[i])],
 	);
 }
 

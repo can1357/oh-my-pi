@@ -2523,7 +2523,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// session (session_shutdown, async jobs, kernels) instead of orphaning processes (#4080).
 		this.#signalTeardown = createSessionTeardown({
 			getDraftText: () => {
-				this.#btwController.leaveSession();
+				this.#btwController.leaveSession({ quit: true });
 				return richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator));
 			},
 			beginDispose: () => {

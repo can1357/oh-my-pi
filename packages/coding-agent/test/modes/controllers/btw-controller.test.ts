@@ -1042,6 +1042,8 @@ describe("BtwController while working", () => {
 		return {
 			pendingImages: [] as ImageContent[],
 			pendingImageLinks: [] as (string | undefined)[],
+			pendingAudios: [],
+			pendingAudioLinks: [],
 			richText: () => rich,
 			setRichText(next: RichText) {
 				rich = next;

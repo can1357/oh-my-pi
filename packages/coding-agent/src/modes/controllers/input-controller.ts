@@ -1238,9 +1238,16 @@ export class InputController {
 			let aborted = false;
 			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
 				// After the last message, the run may end here, and must not send its unjudged asides. A live loop, a
-				// turn in its setup and a run beside a background compaction go on without it, and keep theirs.
+				// turn in its setup, a run beside a background compaction and one that something can still resume go on
+				// without it, and keep theirs.
 				const { session } = this.ctx;
-				if (session.isCompacting && !session.state.isStreaming && !session.turnUnstarted) this.ctx.returnAsides();
+				if (
+					session.isCompacting &&
+					!session.state.isStreaming &&
+					!session.turnUnstarted &&
+					session.wakeSources === undefined
+				)
+					this.ctx.returnAsides();
 				safeAbort("compaction", () => viewSession.abortCompaction());
 				aborted = true;
 			}

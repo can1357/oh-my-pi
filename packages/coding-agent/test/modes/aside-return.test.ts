@@ -649,6 +649,108 @@ describe("undecided asides return to the prompt once", () => {
 		expect(screen).not.toContain("Back in the editor");
 	});
 
+	it.each(["quit", "/new"])("when a side turn is still starting after the run ended, on %s", async how => {
+		const { finish } = await working();
+		const disk = Promise.withResolvers<void>();
+		const manager = h.session.sessionManager;
+		const start = vi.spyOn(manager, "ensureOnDisk").mockImplementationOnce(() => disk.promise);
+		void h.mode.askBtwWhileWorking({ question: "first aside", draft: { text: "first aside" } });
+		await h.term.waitFor(() => start.mock.calls.length > 0);
+		void h.mode.askBtwWhileWorking({ question: "second aside", draft: { text: "second aside" } });
+		h.mode.composer.setText("my draft");
+		finish();
+		await idle();
+		const sent = vi.spyOn(h.session, "prompt");
+		const returned = joined("first aside", "second aside", "my draft");
+		if (how === "quit") {
+			const save = vi.spyOn(manager, "saveDraft");
+			const quitting = teardown!(postmortem.Reason.SIGTERM);
+			disk.resolve();
+			await quitting;
+			expect(save.mock.calls).toEqual([[returned]]);
+		} else {
+			const moving = h.mode.handleNewCommand();
+			disk.resolve();
+			await moving;
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(returned);
+		}
+		expect(sent).not.toHaveBeenCalled();
+	});
+
+	it("in the draft saved on quit, when the agent has not taken them in yet", async () => {
+		const { finish } = await working();
+		await ask("my draft");
+		// The send stays on its way: neither admitted nor refused.
+		const send = Promise.withResolvers<boolean>();
+		const sent = vi.spyOn(h.session, "prompt").mockImplementation(() => send.promise);
+		finish();
+		await h.term.waitFor(() => sent.mock.calls.length > 0);
+		const save = vi.spyOn(h.session.sessionManager, "saveDraft");
+		await teardown!(postmortem.Reason.SIGTERM);
+		expect(save.mock.calls).toEqual([[joined("first aside", "second aside", "my draft")]]);
+		send.resolve(true);
+	});
+
+	it("when /tree moves a run that waits for a background job", async () => {
+		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		const { finish } = await working();
+		await ask("my draft");
+		finish();
+		await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
+		expect(h.session.isBusyForSnapshot).toBe(false);
+		const sent = vi.spyOn(h.session, "prompt");
+		const moved = vi.spyOn(h.session, "navigateTree");
+		await h.mode.showTreeSelector();
+		await h.term.waitFor(shows("Session Tree"));
+		h.term.press("up");
+		await h.term.settle();
+		h.term.press("enter");
+		await h.term.waitFor(() => moved.mock.calls.length > 0 && h.mode.composer.text().startsWith("Long task"));
+		job.resolve("done");
+		await idle();
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+		expect(sent).not.toHaveBeenCalled();
+	});
+
+	it.each(["the turn is stopped", "Esc withdraws a turn without output"])(
+		"beside a recording in the draft, when %s",
+		async how => {
+			const clip = { type: "audio" as const, data: "aGk=", mimeType: "audio/mpeg" };
+			await working();
+			await ask("");
+			h.mode.composer.attachAudio(clip, { link: "/tmp/clip.mp3" });
+			if (how === "the turn is stopped") await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+			else expect(h.mode.restoreUnstartedTurn()).toBe(true);
+			await h.term.waitFor(() => h.mode.composer.text().includes("second aside"));
+			await h.term.settle();
+			expect(h.mode.composer.pendingAudios.map(({ data }) => data)).toEqual([clip.data]);
+			expect(h.mode.composer.pendingAudioLinks).toEqual(["/tmp/clip.mp3"]);
+			const chips = h.mode.composer.richText().filter(part => typeof part !== "string" && part.type === "audio");
+			expect(chips).toMatchObject([{ n: 1, link: "/tmp/clip.mp3" }]);
+		},
+	);
+
+	it("but not when Esc cancels only a compaction and a background job can still resume the run", async () => {
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		const { finish } = await working();
+		await ask("my draft");
+		finish();
+		await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
+		const compacting = vi.spyOn(h.session, "isCompacting", "get").mockReturnValue(true);
+		const cancel = vi.spyOn(h.session, "abortCompaction");
+		h.term.press("escape");
+		await h.term.waitFor(() => cancel.mock.calls.length > 0);
+		compacting.mockRestore();
+		await h.term.settle();
+		expect(h.session.isRunActive).toBe(true);
+		expect(h.mode.composer.text()).toBe("my draft");
+		job.resolve("done");
+	});
+
 	it("when a fork from a message stops a run past its last message", async () => {
 		await h.session.sessionManager.ensureOnDisk();
 		const hook = await heldHook("session_stop");

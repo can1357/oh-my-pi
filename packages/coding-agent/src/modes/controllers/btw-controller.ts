@@ -229,6 +229,10 @@ export class BtwController {
 	readonly #awaitingExtensions = new Map<string, () => void>();
 	/** The span of main's current run; undefined until a message is sent while it works. */
 	#span: BtwSpan | undefined;
+	/** Spans whose run ended while a turn of theirs was still starting: their messages are on their way to main. */
+	readonly #closing = new Set<BtwSpan>();
+	/** Give back the user's messages sent to main and not admitted yet, in the order they were sent. */
+	readonly #unadmitted = new Set<() => void>();
 	/** Topics drawn as transcript cards (span topics): never also drawn as notes. */
 	readonly #asideTopics = new Map<string, BtwAsideView[]>();
 	/** The latest span message's card, held at the transcript's end (`btwAside`) until main yields or a newer aside or /btw note comes. */
@@ -526,7 +530,9 @@ export class BtwController {
 		const span = this.#span;
 		if (!span) return [];
 		this.#span = undefined;
-		return this.#closeSpan(span, outcome);
+		const returned = this.#closeSpan(span, outcome);
+		if (span.starting) this.#closing.add(span);
+		return returned;
 	}
 
 	/**
@@ -605,20 +611,38 @@ export class BtwController {
 	/** Ends the span at once and returns the messages it had not judged, now back in the composer. */
 	returnAsides(): BtwSpanMessage[] {
 		const span = this.#span;
-		if (span?.starting) {
-			// `#start` gives up once its message is no longer the one starting.
-			if (this.#activeRequest?.spanMessage !== span.starting) span.queue.unshift(span.starting);
-			span.starting = undefined;
-		}
+		if (span) this.#takeStarting(span);
 		return this.endWorkingSpan("stopped");
 	}
 
-	/** Main leaves its session, or omp quits: also takes back the sends still waiting for extensions. */
-	leaveSession(): void {
+	/** Takes back the message `span` is starting a turn for; `#start` gives up once its message is no longer the one. */
+	#takeStarting(span: BtwSpan): void {
+		const message = span.starting;
+		if (!message) return;
+		span.starting = undefined;
+		// A request still running hands its message back itself.
+		const request = this.#activeRequest;
+		if (request?.spanMessage !== message || !isRunning(request.record)) span.queue.unshift(message);
+	}
+
+	/**
+	 * Main leaves its session, or omp quits: also takes back what a run that ended left on its way to main, a message
+	 * whose side turn is still starting and the sends still waiting for extensions. Quitting (`quit`) takes back the
+	 * sends main has not admitted too; a session move drops those itself, which returns them.
+	 */
+	leaveSession(options?: { readonly quit?: boolean }): void {
+		// Newest first: each goes in front of the draft.
 		this.returnAsides();
+		for (const span of [...this.#closing].toReversed()) {
+			span.ended = "stopped";
+			this.#takeStarting(span);
+			this.#handBack(span);
+		}
+		this.#closing.clear();
 		const cancels = [...this.#awaitingExtensions.values()];
 		this.#awaitingExtensions.clear();
 		for (const cancel of cancels.toReversed()) cancel();
+		if (options?.quit) for (const giveBack of [...this.#unadmitted].toReversed()) giveBack();
 	}
 
 	#handBack(span: BtwSpan): BtwSpanMessage[] {
@@ -828,6 +852,7 @@ export class BtwController {
 		} finally {
 			returned = span.starting !== message;
 			span.starting = undefined;
+			this.#closing.delete(span);
 			if (!started) span.answering = false;
 		}
 		if (!span.ended) return started;
@@ -877,19 +902,28 @@ export class BtwController {
 	async #sendVerbatim(message: BtwSpanMessage, behind: readonly BtwSpanMessage[] = []): Promise<boolean> {
 		const settled = Promise.withResolvers<boolean>();
 		let admitted = false;
+		let returned = false;
 		const giveBack = (): void => {
+			if (returned) return;
+			returned = true;
+			this.#unadmitted.delete(giveBack);
 			for (const unsent of admitted ? [message] : [message, ...behind].toReversed()) {
 				unsent.aside?.handBack.set("editor");
 				this.#restoreDraft(unsent);
 			}
 			settled.resolve(false);
 		};
+		this.#unadmitted.add(giveBack);
 		void this.#sendToMain(
 			message.draft.text,
 			`verbatim:${Snowflake.next()}`,
 			(sent, reason) => {
 				admitted ||= sent;
-				if (sent) return settled.resolve(true);
+				if (sent) {
+					this.#unadmitted.delete(giveBack);
+					return settled.resolve(true);
+				}
+				if (returned) return;
 				giveBack();
 				this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 			},
