@@ -529,12 +529,28 @@ fn cut_to_a_line<P: Placement>(app: &P, bounds: &AxBounds) -> bool {
 }
 
 /// Whether a line that a scroll into view did not grow is the element's own
-/// size: it takes clicks itself, or it is the dot pages make of the hidden
-/// input behind a drawn switch, whose click goes to the switch.
+/// frame, one its click reaches from there: the element or a part of it takes
+/// the click, or the control around it does, as a label takes one beside the
+/// input it holds. So does the dot pages make of the hidden input behind a
+/// drawn switch, whatever is drawn over it.
 fn drawn_as_a_line<P: Placement>(app: &P, element: &P::Element, bounds: &AxBounds) -> bool {
+	if bounds.width.min(bounds.height) > 0.0 && bounds.width.max(bounds.height) <= 2.0 {
+		return true;
+	}
 	let (x, y) = bounds.center();
-	bounds.width.min(bounds.height) > 0.0
-		&& (bounds.width.max(bounds.height) <= 2.0 || app.hit(x, y).as_ref() == Some(element))
+	let Some(hit) = app.hit(x, y) else {
+		return false;
+	};
+	if &hit == element || ancestors(app, &hit).any(|ancestor| &ancestor == element) {
+		return true;
+	}
+	// A view around the element takes every click its other parts do not.
+	let around = app
+		.parent(element)
+		.filter(|around| !matches!(app.role(around).as_deref(), Some("AXWebArea" | "AXScrollArea")));
+	around.is_some_and(|around| {
+		hit == around || (app.parent(&hit).as_ref() == Some(&around) && !takes_clicks(app, &hit))
+	})
 }
 
 /// Four points inside the element besides its center, a quarter in from each
@@ -1091,6 +1107,29 @@ mod tests {
 		let thin = rect(100.0, 170.0, 80.0, 1.0);
 		assert_eq!(line(true, thin, thin), Some((140.0, 170.5)));
 		assert_eq!(line(false, rect(100.0, 250.0, 80.0, 0.0), shown), None);
+	}
+
+	#[test]
+	fn a_thin_web_control_in_view_is_clicked_through_its_text_or_label() {
+		let (mut app, window, _) = App::window_with_button();
+		app.chromium = true;
+		let page = app.add(Some(window), "AXWebArea", "", rect(0.0, 0.0, 400.0, 300.0));
+		let link = app.add(Some(page), "AXLink", "Link", rect(100.0, 150.0, 80.0, 1.0));
+		let words = app.add(Some(link), "AXStaticText", "Link", rect(100.0, 142.0, 80.0, 16.0));
+		// The zero-size input behind a drawn switch, after the label's text.
+		let label = app.add(Some(page), "AXGroup", "", rect(100.0, 200.0, 60.0, 20.0));
+		let text = app.add(Some(label), "AXStaticText", "Wi-Fi", rect(100.0, 200.0, 61.0, 20.0));
+		let input = app.add(Some(label), "AXCheckBox", "Wi-Fi", rect(160.0, 210.0, 0.0, 3.0));
+		for control in [link, input] {
+			app.nodes[control].actions = &["AXPress", "AXScrollToVisible"];
+		}
+		app.hittable.extend([page, words, text]);
+		assert_eq!(super::scroll_into_view(&mut app, &link).unwrap(), Some((140.0, 150.5)));
+		assert_eq!(super::scroll_into_view(&mut app, &input).unwrap(), Some((160.0, 211.5)));
+		// Where only the page takes the click, it would miss the input.
+		app.hittable.retain(|&node| node != text);
+		let error = super::scroll_into_view(&mut app, &input).unwrap_err();
+		assert!(error.message.contains("still outside its view"), "{}", error.message);
 	}
 
 	#[test]
