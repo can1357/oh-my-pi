@@ -6,7 +6,9 @@
 import { describe, expect, it } from "bun:test";
 import {
 	type AdvisorUsageLimitWaitArgs,
+	type AdvisorUsageLimitWaitPlan,
 	planAdvisorUsageLimitWait,
+	planAdvisorUsageLimitWaitOutcome,
 } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 
 const NOW = 1_000_000;
@@ -93,5 +95,21 @@ describe("planAdvisorUsageLimitWait", () => {
 		const waitMs = plan({ blockedUntilMs: NOW, retryAfterMs: 0, retry: { baseDelayMs: 1_000 } });
 		expect(waitMs).toBeGreaterThanOrEqual(750);
 		expect(waitMs).toBeLessThanOrEqual(1_000);
+	});
+});
+
+const planOutcome = ({ retry, attempt = 0, ...input }: Input) =>
+	planAdvisorUsageLimitWaitOutcome({ ...input, retry: { ...RETRY, ...retry }, attempt, nowMs: NOW });
+
+describe("planAdvisorUsageLimitWaitOutcome", () => {
+	it.each<[string, Input, AdvisorUsageLimitWaitPlan]>([
+		["wait", { blockedUntilMs: NOW + 50_000, retryAfterMs: 50_000 }, { kind: "wait", waitMs: 50_000 }],
+		["disabled", { blockedUntilMs: NOW + 50_000, retry: { enabled: false } }, { kind: "disabled" }],
+		["budget", { blockedUntilMs: NOW + 50_000, attempt: 10 }, { kind: "budget" }],
+		["budget when maxRetries is 0", { blockedUntilMs: NOW + 50_000, retry: { maxRetries: 0 } }, { kind: "budget" }],
+		["no-timing", {}, { kind: "no-timing" }],
+		["over-cap", { retryAfterMs: 30 * 60 * 1000, blockedUntilMs: NOW + 30 * 60 * 1000 }, { kind: "over-cap" }],
+	])("%s", (_label, input, expected) => {
+		expect(planOutcome(input)).toEqual(expected);
 	});
 });
