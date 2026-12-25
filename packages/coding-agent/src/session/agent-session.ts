@@ -16629,6 +16629,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.#checkpointState || this.#pendingRewindReport) {
 			return false;
 		}
+		// A tool set without `rewind` (vibe mode) cannot close the checkpoint: demanding it would loop forever.
+		if (!this.getEnabledToolNames().includes("rewind")) return false;
 		const reminder = [
 			"<system-warning>",
 			"You are in an active checkpoint. You MUST call rewind with your investigation findings before yielding. Do NOT yield without completing the checkpoint.",
