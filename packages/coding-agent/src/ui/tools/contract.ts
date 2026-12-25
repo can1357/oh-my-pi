@@ -48,6 +48,13 @@ export interface ToolHead {
 	readonly href?: string;
 	/** Short facts after the target (`+8 −1`, `5 matches · 2 files`). */
 	readonly meta?: readonly TspText[];
+	/**
+	 * The lines a settled call changed (`+8 −1`), also in `meta` or implied by the body; unset while it runs and
+	 * when it failed. A concise row keeps these and the body.
+	 */
+	readonly stats?: string;
+	/** The file those lines are in, when no diff in the body names it. */
+	readonly path?: string;
 	readonly badges?: TspToolProps["badges"];
 	/** A one-word state note ("timed out", "partial"). */
 	readonly note?: TspText;

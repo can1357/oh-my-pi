@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `TspToolProps.path` to name the file a call changed when its `target` is a summary ([#24389](https://github.com/can1357/oh-my-pi/pull/24389) by [@tdortman](https://github.com/tdortman)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

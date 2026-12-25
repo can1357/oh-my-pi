@@ -10,7 +10,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { activityClock } from "../../../src/ui/overlays/pickers/agent-hub-model";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
-import { nativeShell } from "../../helpers/native-shell";
+import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 import { useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 import { assistantMessage } from "../../helpers/ucodingagen12";
 
@@ -81,12 +81,18 @@ async function streamed(...calls: ToolCall[]) {
 	return { ctx, controller };
 }
 
-async function end(controller: EventController, call: ToolCall, output: string, isError = false): Promise<void> {
+async function end(
+	controller: EventController,
+	call: ToolCall,
+	output: string,
+	isError = false,
+	details?: unknown,
+): Promise<void> {
 	await send(controller, {
 		type: "tool_execution_end",
 		toolCallId: call.id,
 		toolName: call.name,
-		result: { content: [{ type: "text", text: output }] },
+		result: { content: [{ type: "text", text: output }], details },
 		isError,
 	});
 }
@@ -224,5 +230,76 @@ describe("concise tool activity", () => {
 
 		ui.send({ ev: "toggle", sf: ui.sf, id: card.id, collapsed: true });
 		expect(ui.node("tool").p).toMatchObject({ collapsed: true, preview: "none" });
+	});
+
+	it("tells Tern the files and lines each folded row changed, which it totals and lists for the turn", async () => {
+		const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => ({
+			type: "toolCall",
+			id,
+			name,
+			arguments: args,
+		});
+		const edit = call("call-edit", "edit", { input: "[src/a.ts#1A2B]\nPUT 2.=2:\n+two\n+three" });
+		const write = call("call-write", "write", { path: "src/new.ts", content: "one\ntwo\nthree\n" });
+		const refused = call("call-refused", "write", { path: "src/refused.ts", content: "one\n" });
+		const shell = call("call-sed", "bash", { command: "sed -i s/a/b/ src/b.ts", i: "Renaming a" });
+		const interrupted = call("call-cut", "edit", { input: "[src/c.ts#1A2B]\nPUT 1.=1:\n+c" });
+		const { ctx, controller } = await streamed(edit, write, refused, shell, interrupted);
+		await using ui = await nativeShell(ctx.shell);
+		const settle = async (item: ToolCall, isError: boolean, details?: unknown) => {
+			await start(controller, item);
+			await end(controller, item, "done", isError, details);
+		};
+		await settle(edit, false, {
+			path: "/tmp/src/a.ts",
+			firstChangedLine: 2,
+			diff: " 1|one\n-2|old\n+2|two\n+3|three",
+		});
+		await settle(write, false, { resolvedPath: "/tmp/src/new.ts" });
+		await settle(refused, true);
+		await settle(shell, false, {
+			changes: [{ tool: "edit", args: { path: "/tmp/src/b.ts" }, inner: { diff: "-1|a\n+1|b" } }],
+		});
+		await start(controller, interrupted);
+		await send(controller, {
+			type: "tool_execution_update",
+			toolCallId: interrupted.id,
+			toolName: interrupted.name,
+			args: interrupted.arguments,
+			partialResult: {
+				content: [{ type: "text", text: "" }],
+				details: { path: "/tmp/src/c.ts", diff: "-1|old\n+1|c" },
+			},
+		});
+		for (const tool of ctx.pendingTools.values()) tool.seal();
+
+		const tools = (nodes: readonly NativeNode[]): NativeNode[] =>
+			nodes.flatMap(node => (node.k === "tool" ? [node] : tools(ui.children(node))));
+		const rows = tools(ui.surface().main);
+		expect(rows.map(row => [row.p.name, row.p.status, row.p.meta])).toEqual([
+			["edit", "done", ["+2 −1"]],
+			["write", "done", ["+3"]],
+			["write", "error", undefined],
+			["bash", "done", undefined],
+			// Its streamed diff never landed.
+			["edit", "cancelled", undefined],
+			// The file the shell changed has a row of its own.
+			["edit", "done", ["+1 −1"]],
+		]);
+		// Each is still one folded row. Those that changed a file carry it for the turn's review: a diff
+		// names its own, a written file's content is named by the row.
+		expect(rows.every(row => row.p.collapsed === true && row.p.preview === "none")).toBe(true);
+		const files = rows.map(row => {
+			const [body] = ui.children(row).filter(node => node.k === "diff" || node.k === "code");
+			return body ? [body.k, body.p.path, row.p.path] : [];
+		});
+		expect(files).toEqual([
+			["diff", expect.stringMatching(/src\/a\.ts$/), undefined],
+			["code", expect.anything(), "src/new.ts"],
+			[],
+			[],
+			[],
+			["diff", expect.stringMatching(/src\/b\.ts$/), undefined],
+		]);
 	});
 });

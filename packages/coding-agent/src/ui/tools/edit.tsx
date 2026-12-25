@@ -758,6 +758,7 @@ function resultView(
 	defaultMode: EditMode | undefined,
 ): ToolView {
 	const context = contextOf(state, defaultMode);
+	const landed = !state.isPartial && !result.isError;
 	const perFile = result.details?.perFileResults;
 	const argPaths = args?.edits ? distinctPaths(args.edits.map(edit => str(edit.path))) : [];
 	if (perFile && (perFile.length > 1 || argPaths.length > 1)) {
@@ -789,12 +790,15 @@ function resultView(
 		if (pending > 0)
 			body.push(<spinner label={[{ s: "muted", t: `${pending} more file${pending > 1 ? "s" : ""} pending…` }]} />);
 		return {
-			head: editHead({
-				files: done.length >= argPaths.length ? done : argPaths,
-				added,
-				removed,
-				diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
-			}),
+			head: {
+				...editHead({
+					files: done.length >= argPaths.length ? done : argPaths,
+					added,
+					removed,
+					diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
+				}),
+				stats: landed ? statsMeta(added, removed) : undefined,
+			},
 			body,
 			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
@@ -803,7 +807,10 @@ function resultView(
 	}
 	const file = fileParts(result, state, context, args);
 	return {
-		head: editHead({ ...file.head, diagnostics: [file.diagnostics] }),
+		head: {
+			...editHead({ ...file.head, diagnostics: [file.diagnostics] }),
+			stats: landed && !file.isError ? statsMeta(file.head.added, file.head.removed) : undefined,
+		},
 		body: file.body.length > 0 ? file.body : undefined,
 		tone: file.isError ? "error" : undefined,
 		term: { look: "edit", spinning: false, edit: { cards: [file.card] } satisfies EditTerm },
