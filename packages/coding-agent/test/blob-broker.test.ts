@@ -6,7 +6,7 @@ import * as path from "node:path";
 import type { AssistantMessage, AssistantMessageEvent, Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { LocalBlobBackend } from "../src/blob-broker/broker";
 import { contextHasImageUrls, supportsRemoteImageUrls } from "../src/blob-broker/context-images";
@@ -114,6 +114,62 @@ describe("LocalBlobBackend (serve mode)", () => {
 		const base = publication.url.slice(0, publication.url.lastIndexOf("/"));
 		expect((await fetch(`${base}/${"0".repeat(32)}.png`)).status).toBe(404);
 		expect((await fetch(`${base}/anything`, { method: "POST" })).status).toBe(405);
+	});
+});
+
+describe("LocalBlobBackend (upload mode)", () => {
+	const images = ["first-image", "second-image"].map(text => ({
+		text,
+		key: new Bun.CryptoHasher("sha256").update(text).digest("hex"),
+	}));
+
+	async function publishAll(backend: LocalBlobBackend): Promise<Array<string | undefined>> {
+		cleanups.push(() => backend.stop());
+		const urls: Array<string | undefined> = [];
+		for (const { key, text } of images) {
+			urls.push((await backend.ensureBlob(key, "image/png", () => Buffer.from(text)))?.url);
+		}
+		return urls;
+	}
+
+	it("keeps same-type images apart in a shared folder", async () => {
+		await using dir = TempDir.createSync("omp-blob-shared-folder-");
+		const root = dir.path();
+		const urls = await publishAll(
+			new LocalBlobBackend({
+				kind: "shared-folder",
+				options: { root, publicBaseUrl: "https://static.test" },
+				credentials: {},
+				bindHost: "127.0.0.1",
+			}),
+		);
+		expect(new Set(urls).size).toBe(images.length);
+		for (const [index, { text }] of images.entries()) {
+			const name = new URL(urls[index]!).pathname.slice(1);
+			expect(await Bun.file(path.join(root, name)).text()).toBe(text);
+		}
+	});
+
+	it("keeps same-type images apart in an object-storage bucket", async () => {
+		const objects = new Map<string, string>();
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				objects.set(request.url, await request.text());
+				return new Response(null, { status: 200 });
+			},
+		});
+		cleanups.push(() => void server.stop(true));
+		const urls = await publishAll(
+			new LocalBlobBackend({
+				kind: "minio",
+				options: { bucket: "assets", endpoint: `http://127.0.0.1:${server.port}`, keyPrefix: "captures" },
+				credentials: { accessKeyId: "test-id", secretAccessKey: "test-secret" },
+				bindHost: "127.0.0.1",
+			}),
+		);
+		expect(urls.map(url => objects.get(url!))).toEqual(images.map(({ text }) => text));
 	});
 });
 
