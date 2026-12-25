@@ -299,6 +299,8 @@ export interface AsyncJobProcess {
 	readonly cwd: string;
 	/** Live pids the command spawned, in spawn order; empty before it starts and after it ends. */
 	pids(): readonly number[];
+	/** Whether the shell child's whole process tree has ended, even while its output is still being saved. */
+	exited?(): boolean;
 	/**
 	 * The command's output that never reaches its own: copies of the bytes crossing its pipes and the files it
 	 * redirects into, kept with the job row (`proc://<id>/streams`).

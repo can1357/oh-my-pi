@@ -5,6 +5,7 @@
  */
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { raceJobSettlement } from "./auto-background";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
 import {
@@ -43,6 +44,17 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 		out.push(job);
 	}
 	return out;
+}
+
+/**
+ * Whether `job` still holds a wait: it runs, or it is a shell child whose cancellation has not finished.
+ * Native cancellation requests TERM first; the unit's actual exit and final output arrive later.
+ */
+export function stillRunning(job: AsyncJob): boolean {
+	return (
+		job.status === "running" ||
+		(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined)
+	);
 }
 
 /** Whether `job` is a settled wave member whose push its wave still holds at `now` (see {@link AsyncJob.deliveryGroup}). */
@@ -253,9 +265,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 				retry = retrySnapshot(progressRecord?.retryState, now);
 			}
 		}
-		const running =
-			latest.status === "running" ||
-			(current?.origin === "shellChild" && latest.status === "cancelled" && latest.endTime === undefined);
+		const running = current ? stillRunning(current) : latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
 		const step = shellStep(current?.process?.trace?.());
 		return {
@@ -353,11 +363,7 @@ export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | und
 	return new Set(
 		manager
 			.getAllJobs({ ownerId })
-			.filter(
-				job =>
-					job.status !== "running" &&
-					!(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined),
-			)
+			.filter(job => !stillRunning(job))
 			.map(job => job.id),
 	);
 }
@@ -380,6 +386,8 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	/** Jobs a kill found running and stopped, as opposed to an agent it killed after its job had settled. */
+	killedJobs?: ReadonlySet<string>;
 	/** Settled `wake: "all"` members a `wait` held with the rest of their wave; their push never left. */
 	heldAtEntry?: ReadonlySet<string>;
 	elapsedTails?: ReadonlyMap<string, ElapsedJobTail>;
@@ -471,6 +479,15 @@ export function buildJobResult(
 			uniqueJobs[index]!.deliveryGroup === undefined ||
 			!waveHeld(manager.getJob(snapshot.id) ?? uniqueJobs[index]!, now),
 	);
+	// The process tree, not the output capture that follows it, decides whether a killed job is still running.
+	const savingOutput = new Set<string>();
+	if (op === "cancel") {
+		for (const job of jobResults) {
+			if (job.status !== "running" || !manager.getJob(job.id)?.process?.exited?.()) continue;
+			job.status = "cancelled";
+			savingOutput.add(job.id);
+		}
+	}
 	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
 	const watchedByWait = new Set(
 		op === "wait"
@@ -489,70 +506,84 @@ export function buildJobResult(
 		jobResults.filter(job => manager.isDeliverySuperseded(job.id)).map(job => job.id),
 	);
 
-	const completed = jobResults.filter(j => j.status !== "running");
 	const running = jobResults.filter(j => j.status === "running");
+	const survivors = new Set(running.map(j => j.id));
+	const killed = cancelOutcomes.filter(o => o.status === "cancelled" && !survivors.has(o.id));
+	// A job this kill ended is reported there alone; one whose leftover agent it killed keeps its own result.
+	const killedIds = new Set(killed.filter(o => options.killedJobs?.has(o.id)).map(o => o.id));
+	const completed = jobResults.filter(j => j.status !== "running" && !killedIds.has(j.id));
 
 	const lines: string[] = [];
 
-	if (cancelOutcomes.length > 0) {
-		lines.push(`## Cancelled (${cancelOutcomes.length})\n`);
-		for (const o of cancelOutcomes) lines.push(`- ${o.message}`);
+	const describeSettled = (j: JobSnapshot): void => {
+		if (j.intent) lines.push(`Intent: ${j.intent}`);
+		lines.push(`Label: ${j.label}`);
+		const handles = taskAgentHandles(j.id, j, j.agentUrlId);
+		if (handles) {
+			lines.push(
+				handles === "agent"
+					? `Agent: agent://${j.agentUrlId}, history://${j.agentUrlId}`
+					: `Agent: history://${j.agentUrlId}`,
+			);
+		}
+		if (j.status !== "cancelled" && !killedIds.has(j.id)) {
+			lines.push(
+				describeDelivery(
+					j,
+					op,
+					options,
+					alreadyConsumed.has(j.id),
+					deliverySuperseded.has(j.id),
+					watchedByWait.has(j.id),
+				),
+			);
+		}
+		if (j.resultText) {
+			lines.push("```", j.resultText, "```");
+		}
+		if (j.errorText) {
+			lines.push(`Error: ${j.errorText}`);
+		}
+		const job = manager.getJob(j.id);
+		const terminal =
+			job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
+		if (terminal) lines.push(terminal);
+		if (savingOutput.has(j.id)) lines.push(`Output: proc://${j.id}/streams (still being saved)`);
+		if (j.structured) {
+			const hasData = Object.hasOwn(j.structured, "data");
+			let header = `Structured output: ${structuredStatusLabel(j.structured.status)}`;
+			if (j.structured.error) header += `: ${j.structured.error}`;
+			// Valid results never inline the JSON here — it duplicates the
+			// `<output>` block above (or breaks mid-JSON once truncated at
+			// 4k), which contradicts async-result.md's contract of pointing
+			// to `agent://<id>` instead (PR #10625 review).
+			if (hasData) header += `; full payload at agent://${j.agentUrlId}, fields via agent://${j.agentUrlId}/<field>`;
+			lines.push(header);
+			if (j.structured.status !== "valid") {
+				const block = renderStructuredJson(j.structured);
+				if (block) lines.push("```json", block, "```");
+			}
+		}
 		lines.push("");
+	};
+
+	for (const o of cancelOutcomes) if (o.status !== "cancelled") lines.push(o.message, "");
+
+	if (killed.length > 0) {
+		lines.push(`## Cancelled (${killed.length})\n`);
+		for (const o of killed) {
+			lines.push(`- ${o.message}`);
+			const job = killedIds.has(o.id) ? jobResults.find(j => j.id === o.id) : undefined;
+			if (job) describeSettled(job);
+			else lines.push("");
+		}
 	}
 
 	if (completed.length > 0) {
 		lines.push(`## Completed (${completed.length})\n`);
 		for (const j of completed) {
 			lines.push(`### ${j.id} [${j.type}] — ${j.status}`);
-			if (j.intent) lines.push(`Intent: ${j.intent}`);
-			lines.push(`Label: ${j.label}`);
-			const handles = taskAgentHandles(j.id, j, j.agentUrlId);
-			if (handles) {
-				lines.push(
-					handles === "agent"
-						? `Agent: agent://${j.agentUrlId}, history://${j.agentUrlId}`
-						: `Agent: history://${j.agentUrlId}`,
-				);
-			}
-			if (j.status !== "cancelled") {
-				lines.push(
-					describeDelivery(
-						j,
-						op,
-						options,
-						alreadyConsumed.has(j.id),
-						deliverySuperseded.has(j.id),
-						watchedByWait.has(j.id),
-					),
-				);
-			}
-			if (j.resultText) {
-				lines.push("```", j.resultText, "```");
-			}
-			if (j.errorText) {
-				lines.push(`Error: ${j.errorText}`);
-			}
-			const job = manager.getJob(j.id);
-			const terminal =
-				job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
-			if (terminal) lines.push(terminal);
-			if (j.structured) {
-				const hasData = Object.hasOwn(j.structured, "data");
-				let header = `Structured output: ${structuredStatusLabel(j.structured.status)}`;
-				if (j.structured.error) header += `: ${j.structured.error}`;
-				// Valid results never inline the JSON here — it duplicates the
-				// `<output>` block above (or breaks mid-JSON once truncated at
-				// 4k), which contradicts async-result.md's contract of pointing
-				// to `agent://<id>` instead (PR #10625 review).
-				if (hasData)
-					header += `; full payload at agent://${j.agentUrlId}, fields via agent://${j.agentUrlId}/<field>`;
-				lines.push(header);
-				if (j.structured.status !== "valid") {
-					const block = renderStructuredJson(j.structured);
-					if (block) lines.push("```json", block, "```");
-				}
-			}
-			lines.push("");
+			describeSettled(j);
 		}
 	}
 
@@ -620,13 +651,22 @@ export function buildJobResult(
 	};
 }
 
-/** `cancel`: kill the named jobs; returns immediately with outcomes + snapshots. */
+/**
+ * Longest a kill waits for shell children to end: the native shell sends TERM at once and KILL a second
+ * later, so a process tree still alive now outlived both.
+ */
+const KILL_SETTLE_MS = 2_000;
+
+/**
+ * `cancel`: kill the named jobs and report how each ended. One that outlives the kill is reported as
+ * running, and its end is delivered later. Throws once `signal` aborts, leaving what ended to its delivery.
+ */
 export async function executeCancel(
 	session: ToolSession,
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 	ids: string[],
-	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string> } = {},
+	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string>; signal?: AbortSignal } = {},
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	// Same rule as `wait`: a job that settled after this call began is one this
 	// call is handing over, not a lost completion push (#16052). The caller may
@@ -634,58 +674,77 @@ export async function executeCancel(
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
 	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
-	const cancelOutcomes: CancelOutcome[] = [];
-	for (const id of ids) {
-		const existing = manager.getJob(id);
-		if (!existing || existing.ownerId !== ownerId) {
-			// No job by this id (or it belongs to another agent): a budget-aborted
-			// keep-alive subagent lives on as a jobless registration long after its
-			// job row is reaped, so let cancel reach the agent registration too.
-			cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL));
-			continue;
-		}
-		if (existing.status !== "running") {
-			// The job row settled but may still be inside the retention window.
-			// The agent registration behind it (job id == agent id for task
-			// spawns) can outlive the row as an idle/parked zombie — try the
-			// registration kill before reporting the row as already done.
-			const regOutcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
+	// Watched until the report is built, so a job that ends meanwhile is reported here and not also pushed.
+	const watchedIds = visibleJobs(manager, ids, ownerId)
+		.filter(stillRunning)
+		.map(job => job.id);
+	manager.watchJobs(watchedIds);
+	try {
+		const cancelOutcomes: CancelOutcome[] = [];
+		const killedJobs = new Set<string>();
+		for (const id of ids) {
+			const existing = manager.getJob(id);
+			if (!existing || existing.ownerId !== ownerId) {
+				// No job by this id (or it belongs to another agent): a budget-aborted
+				// keep-alive subagent lives on as a jobless registration long after its
+				// job row is reaped, so let cancel reach the agent registration too.
+				cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL));
+				continue;
+			}
+			if (existing.status !== "running") {
+				// The job row settled but may still be inside the retention window.
+				// The agent registration behind it (job id == agent id for task
+				// spawns) can outlive the row as an idle/parked zombie — try the
+				// registration kill before reporting the row as already done.
+				const regOutcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
+				cancelOutcomes.push(
+					regOutcome.status === "cancelled"
+						? regOutcome
+						: {
+								id,
+								status: "already_completed",
+								message: `Background job ${id} is already ${existing.status}.`,
+							},
+				);
+				continue;
+			}
+			// Cancelling a task job alone only aborts its current turn: the agent stays
+			// live and idle, and the next message queued for it starts it again. Kill
+			// the agent too, as an explicit kill, before its run observes the abort.
+			const runAgent = agentRunOf(existing);
+			const agentKill = runAgent
+				? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL)
+				: undefined;
+			// Killing the agent can settle its job before this cancel reaches it; the kill still ended it.
+			const cancelled = manager.cancel(id, { ownerId }) || agentKill?.status === "cancelled";
+			if (cancelled) killedJobs.add(id);
 			cancelOutcomes.push(
-				regOutcome.status === "cancelled"
-					? regOutcome
-					: {
+				cancelled
+					? {
 							id,
-							status: "already_completed",
-							message: `Background job ${id} is already ${existing.status}.`,
-						},
+							status: "cancelled",
+							message:
+								agentKill?.status === "cancelled"
+									? `Cancelled background job ${id}. ${agentKill.message}`
+									: `Cancelled background job ${id}.`,
+						}
+					: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
 			);
-			continue;
 		}
-		// Cancelling a task job alone only aborts its current turn: the agent stays
-		// live and idle, and the next message queued for it starts it again. Kill
-		// the agent too, as an explicit kill, before its run observes the abort.
-		const runAgent = agentRunOf(existing);
-		const agentKill = runAgent
-			? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL)
-			: undefined;
-		const cancelled = manager.cancel(id, { ownerId });
-		cancelOutcomes.push(
-			cancelled
-				? {
-						id,
-						status: "cancelled",
-						message:
-							agentKill?.status === "cancelled"
-								? `Cancelled background job ${id}. ${agentKill.message}`
-								: `Cancelled background job ${id}.`,
-					}
-				: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
-		);
+		const stopping = visibleJobs(manager, ids, ownerId).filter(stillRunning);
+		if (stopping.length > 0) {
+			await raceJobSettlement(Promise.all(stopping.map(job => job.promise)), KILL_SETTLE_MS, options.signal);
+		}
+		// The caller is gone, so nothing would read this report.
+		options.signal?.throwIfAborted();
+		return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
+			startedAtMs: callStartedAt,
+			settledAtEntry,
+			killedJobs,
+		});
+	} finally {
+		manager.unwatchJobs(watchedIds);
 	}
-	return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
-		startedAtMs: callStartedAt,
-		settledAtEntry,
-	});
 }
 
 /**

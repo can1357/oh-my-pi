@@ -405,6 +405,7 @@ export class ShellJobController {
 							.heldProcesses()
 							.filter(p => p.job === token)
 							.map(p => p.pid),
+					exited: () => shell.jobExit(token) !== null,
 					streams: launch.sanitize ? undefined : streams,
 				},
 			},
