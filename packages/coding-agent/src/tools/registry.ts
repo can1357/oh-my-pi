@@ -70,6 +70,7 @@ import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
+import { ListModelsTool } from "./list-models";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
@@ -114,7 +115,7 @@ import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
@@ -664,6 +665,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	context_notes: ContextNotesTool.createIf,
 	new_context: NewContextTool.createIf,
 	task: s => TaskTool.create(s),
+	list_models: s => new ListModelsTool(s),
 	wait: s => new WaitTool(s),
 	todo: s => new TodoTool(s),
 	web_search: s => new WebSearchTool(s),
@@ -903,6 +905,13 @@ async function buildBuiltinToolPlan(
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);
+		// Only a session that can spawn subagents and may pass a per-call model has use for the list.
+		if (name === "list_models") {
+			return (
+				canUseTaskTool(session) &&
+				(perCallModelEnabled(session.settings, "task") || perCallModelEnabled(session.settings, "eval"))
+			);
+		}
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {

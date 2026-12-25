@@ -982,6 +982,62 @@ describe("per-call model preflight", () => {
 			'Per-call model mock/target is not approved for agent "worker"',
 		);
 	});
+
+	const POINTER = "Call list_models for the models you may pass as `model`; do not substitute another model.";
+
+	it.each<[string, PerCallCase, RegExp]>([
+		["an unavailable model", pick("mock/missing"), /`model` "mock\/missing": no available model has this exact/],
+		[
+			"an @upstream pin on a provider without upstream routing",
+			pick("mock/target@anthropic"),
+			/"mock\/target@anthropic": provider "mock" does not support @upstream routing/,
+		],
+		["an unknown legacy role alias", pick("pi/reviewer"), /"pi\/reviewer": per-call `model` takes no role aliases/],
+		[
+			"an unapproved model",
+			pick("mock/target", { config: { modelRoles: {} } }),
+			/^Per-call model mock\/target is not approved for agent "worker": use a model named by/,
+		],
+	])("names the model, the reason and list_models when refusing %s", async (_name, perCallCase, reason) => {
+		const error = await resolvePerCall(perCallCase).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toMatch(reason);
+		expect((error as Error).message.endsWith(POINTER)).toBe(true);
+	});
+
+	it.each<["task" | "eval", string, string]>([
+		["task", "off", "pick an agent from the task tool description whose model runs it"],
+		// Eval calls may still pass `model`, so list_models stays registered.
+		["task", "eval", "call list_models for an agent or model role that runs it"],
+	])("names the model and the lookup when %s calls are gated off (%s)", async (kind, setting, lookup) => {
+		const error = await resolvePerCall(
+			pick("mock/target", { config: mode(setting), call: { invocationKind: kind } }),
+		).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toBe(
+			`Per-call model is disabled for ${kind} calls (task.perCallModel: ${setting}). The requested model "mock/target" cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`,
+		);
+	});
+
+	it.each<[string, PerCallCase, string]>([
+		["a role alias", pick("@smol"), '"@smol"'],
+		["a glob pattern", pick("mock/tar*"), '"mock/tar*"'],
+		[
+			"a model for an agent with task.agentModelOverrides",
+			pick("mock/target", { config: { ...REVIEW, "task.agentModelOverrides": { worker: "mock/target" } } }),
+			'Per-call model "mock/target" conflicts with task.agentModelOverrides',
+		],
+		[
+			"a model for an agent with the user's ^model:level tag",
+			pick("mock/target:high", { sessionAgents: [TAGGED], call: { agent: "m1" } }),
+			'Per-call model "mock/target:high" conflicts with the user\'s `^model:level` tag',
+		],
+	])("names the model and points to list_models when refusing %s", async (_name, perCallCase, named) => {
+		const error = await resolvePerCall(perCallCase).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as Error).message).toContain(named);
+		expect((error as Error).message.endsWith(POINTER)).toBe(true);
+	});
 });
 
 describe("session upstream routing inheritance", () => {

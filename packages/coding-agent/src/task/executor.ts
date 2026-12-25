@@ -20,6 +20,7 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
@@ -48,7 +49,11 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
+	describeExactModelIdentity,
+	type ExactModelIdentity,
+	exactModelIdentityOf,
 	formatModelStringWithRouting,
+	modelHasExactIdentity,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -56,6 +61,7 @@ import {
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	subagentModelFilter,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -187,7 +193,14 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import {
+	assertPerCallModelApproved,
+	LIST_MODELS_POINTER,
+	offlinePerCallModelReason,
+	PerCallModelError,
+	type PerCallModelGrants,
+	unmatchedPerCallModelReason,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -207,6 +220,7 @@ import {
 	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
+	perCallModelEnabled,
 	type TaskPendingJobs,
 	taskEffortCeiling,
 } from "./settings";
@@ -5327,8 +5341,42 @@ interface DispatchModelGuardInputs {
 	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
 	allowedProvider: string | null | undefined;
 	perCallModelGrants: PerCallModelGrants | undefined;
+	/** The exact model a per-call child was resolved to, upstream pin included; every dispatch must use it. */
+	perCallModelIdentity: ExactModelIdentity | undefined;
 	modelRegistry: ModelRegistry;
 	effortCeiling: ThinkingLevelCeiling | undefined;
+}
+
+/**
+ * Refuses a per-call worker's dispatch on any model but its requested `identity`: same provider, literal id,
+ * and upstream pin. Approval alone admits the parent's and every role's model, so an in-session switch must not reroute.
+ */
+export function assertPerCallDispatchIdentity(model: Model, identity: ExactModelIdentity | undefined): void {
+	if (!identity || !modelHasExactIdentity(model, identity)) {
+		const requested = identity ? describeExactModelIdentity(identity) : "(unrecorded)";
+		throw new PerCallModelError(
+			`Per-call model ${requested} cannot run as ${describeExactModelIdentity(exactModelIdentityOf(model))}: a per-call subagent runs on its requested model only. ${LIST_MODELS_POINTER}`,
+		);
+	}
+}
+
+/**
+ * True when `models.offline` alone hides a per-call selector: it resolves exactly, as the spawn does, to an
+ * otherwise available chat model on an enabled provider other than `allowedProvider`. A model missing for
+ * another reason (no credentials, not a chat model, disabled provider) keeps that reason.
+ */
+function offlineHidesPerCallModel(
+	modelPatterns: string[],
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+	allowedProvider: string | null,
+): boolean {
+	const enabled = subagentModelFilter(settings, undefined);
+	const chat = modelRegistry
+		.getAvailable("all")
+		.filter(model => modelKind(model) === "chat" && (!enabled || enabled(model)));
+	const { model } = resolveModelOverride(modelPatterns, { getAvailable: () => chat }, settings, { exactOnly: true });
+	return model !== undefined && model.provider !== allowedProvider;
 }
 
 /**
@@ -5337,12 +5385,13 @@ interface DispatchModelGuardInputs {
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
  */
 function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
-	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
+	const { allowedProvider, perCallModelGrants, perCallModelIdentity, modelRegistry, effortCeiling } = inputs;
 	return model => {
 		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 		}
 		if (perCallModelGrants) {
+			assertPerCallDispatchIdentity(model, perCallModelIdentity);
 			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
 			assertModelFitsTaskEffortCeiling(model, effortCeiling);
 		}
@@ -5681,6 +5730,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	) {
 		toolNames = [...toolNames, "wait"];
 	}
+	// With per-call models on, the `task` description and its errors point at `list_models`.
+	if (
+		toolNames?.includes("task") &&
+		!options.restrictToolNames &&
+		!toolNames.includes("list_models") &&
+		(perCallModelEnabled(subagentSettings, "task") || perCallModelEnabled(subagentSettings, "eval"))
+	) {
+		toolNames = [...toolNames, "list_models"];
+	}
 	// Inbound steering works without messaging; outbound peer coordination requires write.
 	const ircEnabled =
 		options.enableIrc !== false &&
@@ -5849,6 +5907,22 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			// A per-call caller learns why its exact model is missing rather than the generic offline error.
+			if (options.perCallModelGrants && !model) {
+				const reason =
+					allowedProvider !== undefined &&
+					offlineHidesPerCallModel(modelPatterns, modelRegistry, settings, allowedProvider)
+						? offlinePerCallModelReason(allowedProvider)
+						: unmatchedPerCallModelReason(
+								modelPatterns[0],
+								modelRegistry.getAvailable("all"),
+								modelRegistry.getAll(),
+								settings,
+							);
+				throw new PerCallModelError(
+					`Requested exact model ${modelPatterns.join(", ")} is unavailable: ${reason}. ${LIST_MODELS_POINTER}`,
+				);
+			}
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5871,11 +5945,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						);
 					}
 				}
-			}
-			if (options.perCallModelGrants && !model) {
-				throw new PerCallModelError(
-					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
-				);
 			}
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
@@ -6176,6 +6245,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								assertDispatchModel: createDispatchModelGuard({
 									allowedProvider,
 									perCallModelGrants,
+									perCallModelIdentity: perCallModelGrants && model ? exactModelIdentityOf(model) : undefined,
 									modelRegistry,
 									effortCeiling: taskCeiling,
 								}),
@@ -6434,11 +6504,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
-				...(perCallModelGrants
+				// The model the dispatch guard holds the worker to, not one an in-session switch moved it to.
+				...(perCallModelGrants && model
 					? {
 							perCallModel: true,
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.
-							perCallModelIdentity: formatModelStringWithRouting(session.model!),
+							perCallModelIdentity: formatModelStringWithRouting(model),
+							// The display identity conflates a literal `org/model@host` id with `org/model` pinned to `host`.
+							perCallModelExact: exactModelIdentityOf(model),
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),

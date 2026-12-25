@@ -231,6 +231,76 @@ export function resolveExactModelIdentity(
 	return formatModelStringWithRouting(routed) === identity ? routed : undefined;
 }
 
+/**
+ * A model's exact identity: provider, literal id, and aggregator upstream pin, kept apart. Unlike its
+ * display selector ({@link formatModelStringWithRouting}), a literal `org/model@host` id never equals
+ * `org/model` pinned to upstream `host`.
+ */
+export interface ExactModelIdentity {
+	provider: string;
+	id: string;
+	/** Single upstream an aggregator model is pinned to ({@link getUpstreamPin}); absent when unpinned. */
+	upstream?: string;
+}
+
+export function exactModelIdentityOf(model: Model<Api>): ExactModelIdentity {
+	const upstream = getUpstreamPin(model);
+	return upstream ? { provider: model.provider, id: model.id, upstream } : { provider: model.provider, id: model.id };
+}
+
+/** True when `model` has `identity`'s provider, literal id, and upstream pin (none when it has none). */
+export function modelHasExactIdentity(model: Model<Api>, identity: ExactModelIdentity): boolean {
+	return (
+		model.provider === identity.provider && model.id === identity.id && getUpstreamPin(model) === identity.upstream
+	);
+}
+
+/**
+ * Name an {@link ExactModelIdentity} for messages. A pin is spelled out rather than shown as `@upstream`,
+ * so the literal `openrouter/org/model@host` and `openrouter/org/model` pinned to `host` read differently.
+ */
+export function describeExactModelIdentity(identity: ExactModelIdentity): string {
+	const selector = formatModelString(identity);
+	return identity.upstream ? `${selector} pinned to upstream "${identity.upstream}"` : selector;
+}
+
+/**
+ * Restore a model from its {@link ExactModelIdentity}: a listed model with that provider, literal id, and pin;
+ * failing that, the unpinned base (or its OpenRouter route variant) pinned to `upstream` when it takes routing.
+ */
+export function resolveModelByExactIdentity(
+	identity: ExactModelIdentity,
+	modelRegistry: ModelLookupRegistry,
+): Model<Api> | undefined {
+	const models = modelRegistry.getAvailable();
+	const listed = models.find(model => modelHasExactIdentity(model, identity));
+	if (listed) return listed;
+	const unpinned = models.filter(model => getUpstreamPin(model) === undefined);
+	const selector = formatModelString(identity);
+	const base =
+		(identity.upstream === undefined
+			? undefined
+			: unpinned.find(model => model.provider === identity.provider && model.id === identity.id)) ??
+		findOpenRouterRouteVariant(selector, unpinned);
+	if (!base || identity.upstream === undefined) return base;
+	return supportsUpstreamRouting(base) ? applyUpstreamRouting(base, identity.upstream) : undefined;
+}
+
+/**
+ * True when a display identity names two available models: one whose literal id ends in `@upstream`
+ * and an aggregator base that `@upstream` would pin. Only {@link ExactModelIdentity} tells them apart.
+ */
+export function isAmbiguousModelIdentity(identity: string, modelRegistry: ModelLookupRegistry): boolean {
+	const routing = splitUpstreamRouting(identity);
+	if (!routing) return false;
+	const models = modelRegistry.getAvailable();
+	if (!models.some(model => formatModelString(model) === identity)) return false;
+	const base =
+		models.find(model => formatModelString(model) === routing.base) ??
+		findOpenRouterRouteVariant(routing.base, models);
+	return base !== undefined && supportsUpstreamRouting(base);
+}
+
 function getOpenRouterRouteSuffix(modelId: string): { baseId: string; suffix: string } | undefined {
 	const colonIdx = modelId.lastIndexOf(":");
 	if (colonIdx === -1) {
@@ -1953,6 +2023,20 @@ export function disabledProviderIds(settings?: Settings): ReadonlySet<string> {
 	return new Set(settings ? cfgDisabledProviders.get(settings) : undefined);
 }
 
+/**
+ * The models a subagent spawn may use: none on a disabled provider and, under `models.offline`, only
+ * `allowedProvider`'s (none when it is `null`). `undefined` when nothing is excluded.
+ */
+export function subagentModelFilter(
+	settings: Settings | undefined,
+	allowedProvider: string | null | undefined,
+): ((model: Model<Api>) => boolean) | undefined {
+	const disabledProviders = disabledProviderIds(settings);
+	if (disabledProviders.size === 0 && allowedProvider === undefined) return undefined;
+	return model =>
+		!disabledProviders.has(model.provider) && (allowedProvider === undefined || model.provider === allowedProvider);
+}
+
 function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, selector: string) {
 	return parseModelString(selector, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
@@ -2081,16 +2165,10 @@ export async function resolveModelOverrideWithAuthFallback(
 	authFallbackUsed: boolean;
 	warning?: string;
 }> {
-	const disabledProviders = disabledProviderIds(settings);
+	const usable = subagentModelFilter(settings, options?.allowedProvider);
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
-		const enabledModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabledProviders.has(model.provider) &&
-					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
-			);
+	if (usable) {
+		const enabledModels = modelRegistry.getAvailable().filter(usable);
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
