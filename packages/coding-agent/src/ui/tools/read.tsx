@@ -15,7 +15,7 @@ import { formatBytes, sanitizeText, splitPathAndSel, splitUrlScheme } from "@oh-
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
+import { isReadableUrlPath, type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
 import {
 	formatArtifactErrorNotice,
 	formatFullOutputReference,
@@ -29,7 +29,7 @@ import { fileHref, pendingLinkPath } from "./file-common";
 import { READ_IMAGE_ROLE } from "../transcript/image-links";
 import { InlineMedia, inlineImageTerm } from "../transcript/messages/image";
 import { imageSize } from "../transcript/tool-block";
-import { isReadableUrlPath, readUrlPresenter } from "./read-url";
+import { readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
 import { StatsFoot } from "./search-common";
 

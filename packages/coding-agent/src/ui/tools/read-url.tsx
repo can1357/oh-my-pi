@@ -62,8 +62,6 @@ export interface ReadUrlTerm {
 /** Lines the preview text shows. */
 const PREVIEW_LINES = 12;
 
-export { isReadableUrlPath } from "../../tools/details/read";
-
 /** The URL a read targets (selectors peeled off unless several real ones apply). */
 function linkTarget(input: string): string {
 	const repaired = repairCollapsedScheme(input);
