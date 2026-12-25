@@ -10,7 +10,7 @@ import type { StructuredQuery } from "../query";
 import { parseSearchQuery } from "../query";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../types";
-import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
+import { clampNumResults, dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import {
@@ -32,6 +32,8 @@ const MAX_ERROR_BYTES = 8 * 1024;
 interface OlostepSearchBody {
 	query: string;
 	limit: number;
+	/** Keeps Olostep from storing the query and results; the links still come back inline. */
+	zero_data_retention: true;
 	include_domains?: string[];
 	exclude_domains?: string[];
 }
@@ -48,16 +50,16 @@ interface OlostepSearchResponse {
 }
 
 /**
- * Olostep takes keywords, quoted phrases, and `-` exclusions, and reads
- * `after:` / `before:` bounds from the query text (there is no date field).
- * `site:` / `-site:` hosts map to `include_domains` / `exclude_domains`.
- * Everything else is left to the central post-filter.
+ * `site:` / `-site:` hosts map to `include_domains` / `exclude_domains`. Olostep has
+ * no date filter, so `recency` is ignored, and `after:` / `before:` bounds the user
+ * typed stay in the query as text while the central post-filter enforces them.
+ * Everything else is left to that post-filter.
  */
-function buildOlostepBody(parsed: StructuredQuery, after: string | undefined, limit: number): OlostepSearchBody {
+function buildOlostepBody(parsed: StructuredQuery, limit: number): OlostepSearchBody {
 	const terms = [keywordQuery("olostep", parsed, { phrases: true, negation: true })];
-	if (after) terms.push(`after:${after}`);
+	if (parsed.after) terms.push(`after:${parsed.after}`);
 	if (parsed.before) terms.push(`before:${parsed.before}`);
-	const body: OlostepSearchBody = { query: terms.join(" "), limit };
+	const body: OlostepSearchBody = { query: terms.join(" "), limit, zero_data_retention: true };
 	const include = siteHosts(parsed.sites);
 	if (include.length > 0) body.include_domains = include;
 	const exclude = siteHosts(parsed.excludedSites);
@@ -102,11 +104,7 @@ export async function searchOlostep(params: SearchParams): Promise<SearchRespons
 	const maxResults = Math.floor(
 		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
 	);
-	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	// Explicit after:/before: bounds take precedence over the relative recency window.
-	const recencyAfter =
-		params.recency && !parsed.after && !parsed.before ? recencyAfterDate(params.recency) : undefined;
-	const body = buildOlostepBody(parsed, parsed.after ?? recencyAfter, maxResults);
+	const body = buildOlostepBody(params.parsedQuery ?? parseSearchQuery(params.query), maxResults);
 	const data = await withAuth(
 		params.authStorage.keys.resolver("olostep", { sessionId: params.sessionId }),
 		key => callOlostepSearch(key, body, params),
@@ -122,7 +120,6 @@ export async function searchOlostep(params: SearchParams): Promise<SearchRespons
 		throw new SearchProviderError("olostep", "Olostep search API returned an unexpected response shape", 500);
 	}
 
-	const oldestMs = recencyAfter ? Date.parse(recencyAfter) : undefined;
 	const sources: SearchSource[] = [];
 	const seen = new Set<string>();
 	for (const entry of links as unknown[]) {
@@ -132,9 +129,6 @@ export async function searchOlostep(params: SearchParams): Promise<SearchRespons
 		if (!url || seen.has(url)) continue;
 		seen.add(url);
 		const publishedDate = typeof link.published_at === "string" && link.published_at ? link.published_at : undefined;
-		// Olostep treats the bound as a strong hint, and the central post-filter only checks explicit
-		// after:/before:, so drop results dated before the recency window here. Undated results stay.
-		if (oldestMs !== undefined && publishedDate && Date.parse(publishedDate) < oldestMs) continue;
 		sources.push({
 			title: normalizeSearchText(link.title) ?? url,
 			url,

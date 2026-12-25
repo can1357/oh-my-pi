@@ -2,7 +2,6 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:t
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import { searchOlostep } from "@oh-my-pi/pi-coding-agent/web/search/providers/olostep";
-import { recencyAfterDate } from "@oh-my-pi/pi-coding-agent/web/search/utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { captureJson, searchFixture, type SearchRequest } from "../helpers/ucodingagen7";
 
@@ -56,7 +55,7 @@ async function bodyFor(query: string, extra: { recency?: "week"; numSearchResult
 }
 
 describe("Olostep web search provider", () => {
-	it("sends the key as a bearer token with only the query and limit", async () => {
+	it("sends the key as a bearer token and asks for zero data retention", async () => {
 		const captured: SearchRequest[] = [];
 		const response = await searchOlostep({
 			...keyed("bun runtime release notes"),
@@ -66,7 +65,11 @@ describe("Olostep web search provider", () => {
 		expect(captured).toHaveLength(1);
 		expect(captured[0].url).toBe("https://api.olostep.com/v1/searches");
 		expect(captured[0].headers.get("Authorization")).toBe(`Bearer ${TEST_KEY}`);
-		expect(captured[0].body).toEqual({ query: "bun runtime release notes", limit: 10 });
+		expect(captured[0].body).toEqual({
+			query: "bun runtime release notes",
+			limit: 10,
+			zero_data_retention: true,
+		});
 		expect(response.authMode).toBe("api_key");
 	});
 
@@ -94,7 +97,7 @@ describe("Olostep web search provider", () => {
 		expect(response.sources[1].publishedDate).toBeUndefined();
 	});
 
-	it("maps site: and -site: to domain fields and keeps dates, phrases, and exclusions in the query", async () => {
+	it("maps site: and -site: to domain fields and keeps typed dates, phrases, and exclusions in the query", async () => {
 		expect(
 			await bodyFor(
 				'"error handling" rust -unsafe site:github.com/rust-lang -site:reddit.com after:2025-01-01 before:2026-01-01',
@@ -102,44 +105,25 @@ describe("Olostep web search provider", () => {
 		).toEqual({
 			query: '"error handling" rust -unsafe after:2025-01-01 before:2026-01-01',
 			limit: 10,
+			zero_data_retention: true,
 			include_domains: ["github.com"],
 			exclude_domains: ["reddit.com"],
 		});
 	});
 
-	it("turns recency into an after: bound and clamps the result count", async () => {
+	it("ignores recency and clamps the result count", async () => {
 		expect(await bodyFor("bun release", { recency: "week", numSearchResults: 500 })).toEqual({
-			query: `bun release after:${recencyAfterDate("week")}`,
+			query: "bun release",
 			limit: 25,
+			zero_data_retention: true,
 		});
-	});
-
-	it("prefers explicit date bounds over recency", async () => {
-		expect((await bodyFor("bun after:2025-01-01", { recency: "week" })).query).toBe("bun after:2025-01-01");
-		expect((await bodyFor("bun before:2025-01-01", { recency: "week" })).query).toBe("bun before:2025-01-01");
-	});
-
-	it("drops results dated before the recency window but keeps undated ones", async () => {
-		const today = new Date().toISOString().slice(0, 10);
-		const links = [
-			{ title: "fresh", url: "https://example.com/fresh", published_at: today },
-			{ title: "stale", url: "https://example.com/stale", published_at: "2020-01-01" },
-			{ title: "undated", url: "https://example.com/undated", published_at: null },
-		];
-		const search = (recency?: "week") =>
-			searchOlostep({
-				...keyed("bun"),
-				recency,
-				fetch: captureJson([], () => Response.json({ result: { links } })),
-			});
-		expect((await search("week")).sources.map(source => source.title)).toEqual(["fresh", "undated"]);
-		expect((await search()).sources).toHaveLength(3);
 	});
 
 	it("never sends search operators as keywords", async () => {
 		expect(await bodyFor("site:github.com site:docs.rs after:2025-01-01")).toEqual({
 			query: "github.com docs.rs after:2025-01-01",
 			limit: 10,
+			zero_data_retention: true,
 			include_domains: ["github.com", "docs.rs"],
 		});
 	});
