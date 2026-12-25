@@ -117,7 +117,7 @@ import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
-import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
+import { canCacheMidTurnSideTurn, canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -326,6 +326,7 @@ import {
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	shouldDisableReasoning,
+	toReasoningEffort,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
@@ -497,6 +498,9 @@ import {
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
+import { compactPredictionContext, fitPredictionOutput } from "./compact-prediction-context";
+import { COMPOSER_PREDICTION_MAX_TOKENS, composerPredictionCapFits } from "./composer-prediction";
+import { type ComposerPredictionTarget, composerPredictionModels } from "./composer-prediction-model";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
@@ -598,7 +602,7 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
+import { type PreferredModel, retryFallbackAdmits, type ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -750,7 +754,9 @@ import {
 	cfgPrewalkInto,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
+	cfgProvidersOpenrouterVariant,
 	configuredCacheRetention,
+	cfgRetryFallbackOn,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -782,6 +788,7 @@ import { cfgInterruptMode } from "../modes/settings";
 import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
 import {
+	cfgComposerPredictionModel,
 	cfgDisabledProviders,
 	cfgModelRoles,
 	cfgModelRoleStorage,
@@ -17628,18 +17635,91 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the snapshot + stream pipeline. The snapshot includes any in-flight
 	 * streaming assistant text so the model sees the half-finished response
 	 * rather than missing context.
+	 * A `composerPrediction` on another model instead receives only recent conversation excerpts.
 	 */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+		return this.#inLogContext(() =>
+			args.composerPrediction ? this.#runComposerPrediction(args) : this.#runEphemeralTurn(args),
+		);
 	}
 
-	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+	#ephemeralUsageReporter(args: EphemeralTurnOptions) {
+		return (
+			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined)
+		);
+	}
+
+	/** Resolve on the session owner: a remote composer can request a prediction, never supply a provider endpoint. */
+	async #runComposerPrediction(args: EphemeralTurnOptions) {
+		const active = this.model;
+		const selector = cfgComposerPredictionModel.get(this.settings);
+		if (!active || !selector) throw new Error("No composer prediction model configured");
+		const generation = this.#sessionGeneration;
+		// The iterator snapshots role grants, fallback chains and restrictions before the first await.
+		const revision = this.settings.revision;
+		const usageReporter = this.#ephemeralUsageReporter(args);
+		const last = this.messages.at(-1);
+		let lastError: unknown;
+		for (const target of composerPredictionModels(selector, this.settings, this.#modelRegistry, active)) {
+			args.signal?.throwIfAborted();
+			if (
+				this.model !== active ||
+				generation !== this.#sessionGeneration ||
+				last !== this.messages.at(-1) ||
+				this.isStreaming ||
+				this.isCompacting ||
+				revision !== this.settings.revision
+			)
+				break;
+			// The cached request must keep the conversation's reasoning, so another explicit effort sends excerpts.
+			const same =
+				routedModelsAreEqual(active, target.model) &&
+				(!target.explicitEffort || !active.reasoning || target.thinkingLevel === this.thinkingLevel);
+			if (same && !canCacheTurnEndSideTurn(active)) continue;
+			let failure: AssistantMessage | undefined;
+			try {
+				return await this.#runEphemeralTurn(
+					{
+						...args,
+						// The optional composer cap belongs to the cached request, not to another model's reasoning budget.
+						maxTokens: same ? args.maxTokens : undefined,
+						onUsage(message) {
+							failure = message;
+							usageReporter?.(message);
+						},
+					},
+					same ? undefined : target,
+				);
+			} catch (error) {
+				args.signal?.throwIfAborted();
+				const id = failure ? AIError.classifyMessage(failure) : AIError.classify(error, target.model.api);
+				const usageLimit = AIError.is(id, AIError.Flag.UsageLimit);
+				if (
+					failure?.stopReason === "aborted" ||
+					AIError.is(id, AIError.Flag.Abort) ||
+					AIError.is(id, AIError.Flag.UserInterrupt) ||
+					!retryFallbackAdmits(cfgRetryFallbackOn.get(this.settings.grantAuthority()), usageLimit) ||
+					!retryFallbackAdmits(cfgRetryFallbackOn.get(this.settings), usageLimit)
+				)
+					throw error;
+				lastError = error;
+			}
+		}
+		throw lastError ?? new Error("No available composer prediction model");
+	}
+
+	async #runEphemeralTurn(
+		args: EphemeralTurnOptions,
+		prediction?: ComposerPredictionTarget,
+	): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
-		const model = this.model;
-		if (!model) {
+		const sessionModel = this.model;
+		if (!sessionModel) {
 			throw new Error("No active model on session");
 		}
+		const model = prediction?.model ?? sessionModel;
+		const withoutTools = prediction !== undefined || args.tools === false;
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const sessionGeneration = this.#sessionGeneration;
 		const assertEphemeralTurnReady = () => {
@@ -17648,7 +17728,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (this.model !== sessionModel) throw new Error("Active model changed during ephemeral turn; retry.");
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
@@ -17659,78 +17739,111 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new Error(`${field} must be a positive safe integer.`);
 			}
 		}
-		const cappedBudgetThinking =
-			args.maxTokens !== undefined &&
-			(model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort");
-		const maxTokensRejection = args.maxTokens !== undefined ? ephemeralMaxTokensRejection(model) : undefined;
-		if (maxTokensRejection) {
+		const budgetThinking = model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort";
+		const cappedBudgetThinking = args.maxTokens !== undefined && budgetThinking;
+		const maxTokensRejection =
+			args.maxTokens !== undefined || prediction ? ephemeralMaxTokensRejection(model) : undefined;
+		if (args.maxTokens !== undefined && maxTokensRejection) {
 			throw new Error(
 				`Model ${modelDescription} ${maxTokensRejection}. Omit the cap or use a model that supports output limits.`,
 			);
 		}
-		if (args.tools === false && requiresNativeTools(model)) {
+		if (withoutTools && requiresNativeTools(model)) {
 			throw new Error(
 				`Model ${modelDescription} does not support tools: false for ephemeral turns because its transport requires native tools.`,
 			);
 		}
 		// Images, those of earlier side turns too, get a prompt's handling: normalized for the model. The
 		// provider-context transform describes them for a text-only one.
-		const promptImages = await this.#normalizeImagesForModel(args.promptImages);
-		const history = args.history && (await this.#prepareSideHistory(args.history));
+		const promptImages = prediction ? undefined : await this.#normalizeImagesForModel(args.promptImages);
+		const history = !prediction && args.history ? await this.#prepareSideHistory(args.history) : undefined;
 		assertEphemeralTurnReady();
-		const cacheSessionId = this.sessionId;
 		// Created with the snapshot so the entry sits on the leaf the turn read.
-		const usageReporter =
-			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
-		if (args.readTools && args.tools === false)
-			throw new Error("readTools needs the tool catalog; omit tools: false.");
+		const usageReporter = this.#ephemeralUsageReporter(args);
+		if (args.readTools && withoutTools) throw new Error("readTools needs the tool catalog; omit tools: false.");
 		// Only names the factory can build: the reminder never offers a tool that would not run.
 		// Only side turns that may read pay for the factory's name probe.
 		const buildable = new Set(args.readTools ? this.#sideTools?.names() : undefined);
 		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name));
 		const toolRounds =
 			this.#sideTools && toolNames.length > 0 ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
-		const reminder =
-			toolRounds > 0
-				? prompt.render(sideChannelReadToolsReminder, {
-						tools: toolNames.join(", "),
-						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
-					})
-				: sideChannelNoToolsReminder;
-		const snapshot = this.#buildEphemeralSnapshot(
-			args.promptText,
-			history,
-			promptImages,
-			args.conversationKey,
-			reminder,
-		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
-		assertEphemeralTurnReady();
-		const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
-		const builtContext = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
 		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
 		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
 		// an `error` event) would leave the transport streaming: still burning
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
-		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
-		// requests retain their unique request lineage.
-		const { context: sideContext, options } = this.prepareConversationRequest(
-			model,
-			builtContext,
-			this.sideRequestOptions(model, sideSessionId, {
-				minimizeEffort: args.minimizeEffort,
-				// Budget-thinking transports can raise explicit caps to make room for their
-				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
-				maxTokens: args.maxTokens,
-				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
-			}),
-		);
+		const signal = args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal;
+		let sideSessionId: string | undefined;
+		let sideContext: Context;
+		let options: SimpleStreamOptions;
+		if (prediction) {
+			// Neither the main context transforms nor its conversation options are safe to replay on another model.
+			sideContext = compactPredictionContext(this.messages, args.promptText, this.#obfuscator);
+			const off = shouldDisableReasoning(prediction.thinkingLevel);
+			const operatorVariant = cfgProvidersOpenrouterVariant.get(this.settings.grantAuthority());
+			const capFits = composerPredictionCapFits({
+				model,
+				thinkingLevel: prediction.thinkingLevel,
+				ephemeralMaxTokensPreservesRequest: () => !maxTokensRejection && (!budgetThinking || off),
+			});
+			const cap = args.maxTokens ?? (capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined);
+			options = this.prepareSimpleStreamOptions(
+				{
+					apiKey: this.#modelRegistry.resolver(model, this.sessionId),
+					signal,
+					reasoning: toReasoningEffort(prediction.thinkingLevel),
+					disableReasoning: off || cappedBudgetThinking,
+					minimizeEffort: args.minimizeEffort && !prediction.explicitEffort,
+					// Always set, or the merged setting applies and a project could reroute the excerpts. Empty is no suffix.
+					openrouterVariant: operatorVariant === "default" ? "" : operatorVariant,
+					maxTokens: fitPredictionOutput(model, sideContext, cap),
+					cacheRetention: "none",
+					statefulResponses: false,
+					storeResponses: false,
+					metadata: {},
+					fallbacks: [],
+				},
+				model.provider,
+			);
+		} else {
+			const cacheSessionId = this.sessionId;
+			const reminder =
+				toolRounds > 0
+					? prompt.render(sideChannelReadToolsReminder, {
+							tools: toolNames.join(", "),
+							rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
+						})
+					: sideChannelNoToolsReminder;
+			const snapshot = this.#buildEphemeralSnapshot(
+				args.promptText,
+				history,
+				promptImages,
+				args.conversationKey,
+				reminder,
+			);
+			const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
+			assertEphemeralTurnReady();
+			const buildSide = () => this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+			const builtContext = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
+			// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
+			// requests retain their unique request lineage.
+			sideSessionId = args.conversationKey
+				? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+				: `${cacheSessionId}:side:${Snowflake.next()}`;
+			({ context: sideContext, options } = this.prepareConversationRequest(
+				model,
+				builtContext,
+				this.sideRequestOptions(model, sideSessionId, {
+					minimizeEffort: args.minimizeEffort,
+					// Budget-thinking transports can raise explicit caps to make room for their
+					// default thinking budget. A side turn's cap is a hard resource boundary.
+					disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
+					maxTokens: args.maxTokens,
+					signal,
+				}),
+			));
+		}
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -17738,7 +17851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					Array.isArray(message.content) &&
 					message.content.some(block => block.type === "toolCall")),
 		);
-		if (args.tools === false && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
+		if (withoutTools && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
 			throw new Error(
 				`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
 			);
@@ -17746,7 +17859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Apply after context transforms, without mutating a potentially shared context.
 		let context = obfuscateProviderContext(
 			this.#obfuscator,
-			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
+			withoutTools ? { ...sideContext, tools: [] } : sideContext,
 		);
 		if (
 			args.maxContextBytes !== undefined &&
@@ -17755,7 +17868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error(`Ephemeral turn context exceeds the configured ${args.maxContextBytes}-byte limit.`);
 		}
 
-		if (args.tools === false) options.toolChoice = "none";
+		if (withoutTools) options.toolChoice = "none";
 
 		let providerReplyText = "";
 		let emittedReplyText = "";
@@ -17849,7 +17962,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
 			slate?.release?.();
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (sideSessionId && !args.conversationKey) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {

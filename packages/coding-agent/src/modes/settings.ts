@@ -1642,7 +1642,7 @@ export const cfgComposerPredictions = register({
 		group: "Input",
 		label: "Composer Predictions",
 		get description() {
-			return `After a completed turn, ask the active model to predict your next message and show it as ghost text in the empty composer; ${formatKeyHint("tab")} or ${formatKeyHint("right")} inserts it without sending. Extra usage: every completed turn sends one more billed request over the whole conversation (counted in /stats)`;
+			return `Predict your next message after a turn; ${formatKeyHint("tab")} or ${formatKeyHint("right")} inserts it without sending. Billed separately in /stats. Uses the active model and conversation unless you set composer.predictionModel in your global config`;
 		},
 	},
 });
