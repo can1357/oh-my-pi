@@ -482,6 +482,7 @@ const streamOllamaOnce = (
 		const streamMarkupHealing = new MarkupHealingScanner({
 			toolCallPattern: callGrammar?.pattern ?? model.compat.streamMarkupHealingPattern,
 			callsRun: callGrammar?.runs,
+			textCallLacksIntent: options.textCallLacksIntent,
 			context,
 		});
 		let healedToolCallEmitted = false;

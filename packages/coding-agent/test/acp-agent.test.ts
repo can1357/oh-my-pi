@@ -429,6 +429,7 @@ class FakeAgentSession {
 	}
 	setActiveToolsByName(_toolNames: string[]): void {}
 	setMcpServerInstructionsSource(_source: unknown): void {}
+	setHostMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}
@@ -4034,6 +4035,35 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
 		} finally {
 			refreshSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("exposes record.mcpManager to the session and clears it on close (#23390)", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			const installed = hostManagerSpy.mock.calls.at(-1)?.[0] as
+				| { getConnectedServers?: () => string[] }
+				| undefined;
+			expect(installed).toBeDefined();
+			expect(typeof installed?.getConnectedServers).toBe("function");
+
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			hostManagerSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("clears host mcpManager when no MCP servers are configured (#23390)", async () => {
+		const harness = await createHarness();
+		const hostManagerSpy = spyOn(FakeAgentSession.prototype, "setHostMcpManager");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			expect(hostManagerSpy.mock.calls.at(-1)?.[0]).toBeUndefined();
+		} finally {
+			hostManagerSpy.mockRestore();
 		}
 	}, 15_000);
 

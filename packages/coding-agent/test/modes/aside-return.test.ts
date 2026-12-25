@@ -347,17 +347,54 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(joined(text, draft));
 		});
 
-		it("when the agent refuses the request an aside made", async () => {
+		it.each(["/new", "quit"])("on %s, for a request the agent refused and nobody retried", async how => {
 			await working();
 			vi.spyOn(h.session, "promptCustomMessage").mockRejectedValue(new Error("refused"));
 			const answer = Promise.withResolvers<MockResponse>();
 			sideReply = answer.promise;
 			await ask(draft, ["do this too"]);
 			answer.resolve({ content: ["<inject>Do this too.</inject>"] });
-			await h.term.waitFor(() => h.mode.composer.text().includes("do this too"));
+			await h.term.waitFor(() => h.term.screen().join("\n").includes("Retry steer"));
 			await h.term.settle();
-			expect(h.mode.composer.text()).toBe(joined("do this too", draft));
+			// Its card offers the retry meanwhile.
+			expect(h.mode.composer.text()).toBe(draft);
+			const save = vi.spyOn(h.session.sessionManager, "saveDraft");
+			if (how === "/new") await h.mode.handleNewCommand();
+			else await teardown!(postmortem.Reason.SIGTERM);
+			await h.term.settle();
+			if (how === "/new") expect(h.mode.composer.text()).toBe(joined("do this too", draft));
+			else expect(save.mock.calls).toEqual([[joined("do this too", draft)]]);
 		});
+
+		it.each(["/new", "quit", "stop"])("on %s, for one still waiting for a second Enter", async how => {
+			await working();
+			await ask("", ["first aside"]);
+			const held = h.mode.composer.onSubmit?.("second aside", ["second aside"]);
+			await h.term.waitFor(() => /second aside[^]*Enter again to steer/.test(h.term.screen().join("\n")));
+			h.mode.composer.setText(draft);
+			const save = vi.spyOn(h.session.sessionManager, "saveDraft");
+			if (how === "/new") await h.mode.handleNewCommand();
+			else if (how === "quit") await teardown!(postmortem.Reason.SIGTERM);
+			else await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await held;
+			if (how === "quit") return expect(save.mock.calls).toEqual([[returned]]);
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(returned);
+		});
+	});
+
+	it("but not one whose refused request was retried", async () => {
+		await working();
+		const send = vi.spyOn(h.session, "promptCustomMessage").mockRejectedValueOnce(new Error("refused"));
+		sideReply = Promise.resolve({ content: ["<inject>Do this too.</inject>"] });
+		await ask("my draft", ["do this too"]);
+		await h.term.waitFor(() => h.term.screen().join("\n").includes("Retry steer"));
+		expect(h.mode.handleBtwInjectKey()).toBe(true);
+		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
+		expect(send).toHaveBeenCalledTimes(2);
+		await h.mode.handleNewCommand();
+		await h.term.settle();
+		expect(h.mode.composer.text()).not.toContain("do this too");
 	});
 
 	it("once when a job started by the hook resumes the run after Esc", async () => {
