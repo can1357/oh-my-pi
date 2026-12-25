@@ -9,26 +9,28 @@
 //! system default. Ids are stable for a device across reconnects where the OS
 //! allows:
 //! - macOS: the `CoreAudio` device UID.
-//! - Android: always `android:default`, the route the system picks.
 //! - Windows: the WASAPI endpoint id string.
 //! - Linux: `pulse:<sink or source name>` when a `PulseAudio` (or
 //!   `PipeWire`-pulse) server is reachable, otherwise `alsa:<PCM name>`.
+//! - Android: always `android:default`, the route the system picks.
 //!
 //! Opening an id the backend does not list fails with an error naming it.
 //!
 //! # Backends
 //! One backend per platform, each implementing the same two devices against
-//! the OS audio API directly: `CoreAudio` `AudioQueue` on macOS, `AAudio` on
-//! Android, shared-mode WASAPI with automatic format conversion on Windows,
-//! and the `PulseAudio` simple API with an ALSA fallback (both loaded via
-//! `dlopen`) on Linux.
+//! the OS audio API directly: `CoreAudio` `AudioQueue` on macOS, shared-mode
+//! WASAPI with automatic format conversion on Windows, and the `PulseAudio`
+//! simple API with an ALSA fallback (both loaded via `dlopen`) on Linux.
+//! The Android backend uses `AAudio`.
 //! Every backend delegates format conversion, channel mixing, and resampling
 //! to the OS so the engine keeps a single mono `f32` contract at the
 //! requested logical sample rate.
 //!
-//! An app that embeds this crate on Android needs Android 9 (API 28) or later
-//! and must hold `RECORD_AUDIO` before a call opens the microphone; the
-//! backend never asks for the permission.
+//! An app that embeds this crate on Android needs Android 9 (API 28) or later,
+//! even if it never opens a device: a binary that contains the device code
+//! imports `AAudio` functions older versions lack, and does not load there. The
+//! app must hold `RECORD_AUDIO` before a call opens the microphone; the backend
+//! never asks for the permission.
 //!
 //! # Backend contract
 //! - [`PlaybackDevice::start`] opens the speaker and invokes `fill` with a mono
@@ -52,17 +54,17 @@ mod coreaudio;
 #[cfg(target_os = "macos")]
 use coreaudio as imp;
 
+#[cfg(target_os = "windows")]
+mod wasapi;
+#[cfg(target_os = "windows")]
+use wasapi as imp;
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
 use android as imp;
 #[cfg(any(target_os = "android", test))]
 mod recover;
-
-#[cfg(target_os = "windows")]
-mod wasapi;
-#[cfg(target_os = "windows")]
-use wasapi as imp;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -204,10 +206,10 @@ impl PlaybackDevice {
 /// opened with this config, before a fill callback observing no new data
 /// can be trusted as genuine drain rather than an in-flight refill. Fixed
 /// at three for backends with a hardware/API-enforced queue depth
-/// (`CoreAudio` `AudioQueue` buffer count, WASAPI padding cap) and for
-/// `AAudio`, whose worker enforces the bound itself. `PulseAudio`
+/// (`CoreAudio` `AudioQueue` buffer count, WASAPI padding cap); `PulseAudio`
 /// scales this with the widened remote/`PULSE_LATENCY_MSEC` backlog before
-/// the stream even opens (see `linux::playback_drain_periods`).
+/// the stream even opens (see `linux::playback_drain_periods`). `AAudio` also
+/// uses three; its worker enforces the bound itself.
 #[cfg(target_os = "linux")]
 pub(crate) fn playback_drain_periods(config: DeviceConfig) -> u32 {
 	imp::playback_drain_periods(config)
