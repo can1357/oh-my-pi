@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runInteractiveBashPty } from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
-import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { PtyConsoleModel } from "../../src/ui/overlays/panels/pty-console";
@@ -256,51 +256,115 @@ describe("the console's Force kill question", () => {
 		pause();
 		press("right", "enter", "enter");
 		expect(kill).toHaveBeenCalledTimes(1);
-		expect(input).toEqual([]);
-		// An Enter pressed later is the program's again.
-		pause();
-		press("enter");
-		expect(kill).toHaveBeenCalledTimes(1);
+		// Only the Enter after the answer went to the program.
 		expect(input).toEqual(["\r"]);
 		model.dispose();
 	});
 
-	// Terminals without key event types report a held key's auto-repeat as presses.
-	it.each([
-		["escape", "press"],
-		["enter", "press"],
-		["enter", "repeat"],
-	] as const)("returns to the program with nothing sent when a held %s declines (%s events)", (answer, kind) => {
+	it.each(["escape", "enter"])("returns to the program with nothing sent when a held %s declines", answer => {
 		const { model, input, kill, press, pause } = openModel();
 		press("f12");
 		pause();
 		press(answer);
-		expect(kill).not.toHaveBeenCalled();
 		pause(600);
 		for (let held = 0; held < 60; held++) {
-			model.key(keyEvent(answer, { kind }));
+			model.key(keyEvent(answer, { kind: "repeat" }));
 			pause(33);
 		}
+		expect(kill).not.toHaveBeenCalled();
 		expect(model.killQuestion()).toBeUndefined();
 		expect(input).toEqual([]);
-		press("i", answer);
-		expect(input).toEqual(["i", answer === "enter" ? "\r" : "\x1b"]);
+		// Letting go of another key does not end the hold; letting go of this one does.
+		model.key(keyEvent("left", { kind: "release" }));
+		model.key(keyEvent(answer, { kind: "repeat" }));
+		expect(input).toEqual([]);
+		model.key(keyEvent(answer, { kind: "release" }));
+		press(answer);
+		expect(input).toEqual([answer === "enter" ? "\r" : "\x1b"]);
 		model.dispose();
 	});
 
-	it("sends the answering key to the program again as soon as its release is reported", () => {
-		const { model, input, press, pause } = openModel();
-		press("f12");
-		pause();
-		press("left", "enter");
-		// Letting go of another key does not end the hold.
-		model.key(keyEvent("left", { kind: "release" }));
-		press("enter");
-		expect(input).toEqual([]);
-		model.key(keyEvent("enter", { kind: "release" }));
-		press("enter");
-		expect(input).toEqual(["\r"]);
-		model.dispose();
+	// Most terminals report every key as a press: auto-repeats too, and no releases.
+	describe("on a terminal without key releases", () => {
+		it.each([
+			["escape", "\x1b"],
+			["enter", "\r"],
+		])("sends a second %s after the answer to the program", (answer, bytes) => {
+			for (const wait of [0, 150, 400, 900]) {
+				const { model, input, kill, press, pause } = openModel();
+				press("f12");
+				pause();
+				press(answer);
+				pause(wait);
+				press(answer);
+				expect(input).toEqual([bytes]);
+				pause(200);
+				press(answer);
+				expect(input).toEqual([bytes, bytes]);
+				expect(kill).not.toHaveBeenCalled();
+				model.dispose();
+			}
+		});
+
+		it.each([
+			["escape", ["\x1b"]],
+			["enter", ["\r"]],
+			// One more Ctrl+C could end the program.
+			["ctrl+c", []],
+		])("sends no stream of keys to the program while %s is held", (answer, sent) => {
+			const { model, input, kill, press, pause } = openModel();
+			press("f12");
+			pause();
+			press(answer);
+			pause(600);
+			for (let held = 0; held < 60; held++) {
+				press(answer);
+				pause(33);
+			}
+			expect(kill).not.toHaveBeenCalled();
+			expect(model.killQuestion()).toBeUndefined();
+			expect(input).toEqual(sent);
+			model.dispose();
+		});
+
+		it("sends Ctrl+C to the program again after a pause once it closed the question", () => {
+			const { model, input, press, pause } = openModel();
+			press("f12");
+			pause();
+			press("ctrl+c");
+			pause(400);
+			press("ctrl+c");
+			// The slowest usual repeat rate is two a second.
+			pause(500);
+			press("ctrl+c");
+			expect(input).toEqual([]);
+			pause(700);
+			press("ctrl+c");
+			expect(input).toEqual(["\x03"]);
+			model.dispose();
+		});
+
+		it("does not answer a new question with a held Esc that is also the Force kill key", () => {
+			setKeybindings(KeybindingsManager.inMemory({ "app.console.kill": "esc" }));
+			try {
+				const { model, input, kill, press, pause } = openModel();
+				model.askKill();
+				pause();
+				press("escape");
+				expect(model.killQuestion()).toBeUndefined();
+				pause(600);
+				for (let held = 0; held < 60; held++) {
+					press("escape");
+					expect(model.killQuestion()).toBe("keep");
+					pause(33);
+				}
+				expect(kill).not.toHaveBeenCalled();
+				expect(input).toEqual([]);
+				model.dispose();
+			} finally {
+				setKeybindings(KeybindingsManager.inMemory());
+			}
+		});
 	});
 
 	it("is not answered by keys still being typed for the program", () => {

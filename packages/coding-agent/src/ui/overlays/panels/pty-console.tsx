@@ -63,10 +63,12 @@ const SHEET_ROWS = 0.6;
 const SHEET_MIN_ROWS = 8;
 /** Rows the head, footer and frame take around the screen. */
 const FRAME_ROWS = 4;
-/** How long a held key may take to start its auto-repeat (keyboards wait up to a second). */
-const KEY_REPEAT_DELAY_MS = 1_000;
-/** The longest gap between two auto-repeats of a held key; pressing it anew by hand takes longer. */
-const KEY_REPEAT_GAP_MS = 250;
+/** How long a held key may take to start its auto-repeat (the slowest keyboard settings wait almost 2 s). */
+const KEY_REPEAT_DELAY_MS = 2_000;
+/** Presses of one key closer together than this are its auto-repeat; tapping it by hand is rarely as fast. */
+const KEY_REPEAT_GAP_MS = 120;
+/** {@link KEY_REPEAT_GAP_MS} for a key that may end the program (`Ctrl+C`): it also covers the slowest usual repeat and a short stall. */
+const UNSAFE_KEY_REPEAT_GAP_MS = 600;
 const KILL_ACTION = "kill";
 const KILL_CONFIRM_ACTION = "kill-confirm";
 const KILL_CANCEL_ACTION = "kill-cancel";
@@ -128,10 +130,13 @@ export class PtyConsoleModel {
 	readonly killQuestion = signal<KillAnswer | undefined>(undefined);
 	/** Epoch ms until which the question ignores keys: they were typed for the program. */
 	#ignoreKeysUntil = 0;
+	/** The last key pressed and not reported released, and when (epoch ms). */
+	#pressed: string | undefined;
+	#pressedAt = 0;
 	/** The key that answered the question, while it may be held: its auto-repeat is not for the program. */
 	#answeredBy: string | undefined;
-	/** Epoch ms until which a press of {@link #answeredBy} counts as its auto-repeat. */
-	#answerHeldUntil = 0;
+	/** Whether {@link #answeredBy} came once more since: by hand, or as the start of its auto-repeat. */
+	#answerCameAgain = false;
 	readonly #replay: PtyReplay;
 	readonly #handlers: PtyConsoleHandlers;
 	#cols = 0;
@@ -228,20 +233,22 @@ export class PtyConsoleModel {
 
 	key(key: KeyEvent): boolean {
 		if (this.state() !== "running") return false;
+		const gap = this.#pressGap(key);
+		const held = key.kind === "repeat" || gap < KEY_REPEAT_GAP_MS;
 		if (this.killQuestion() !== undefined) {
 			if (key.kind !== "release") {
-				this.#answerKey(key);
+				this.#answerKey(key, held);
 				if (this.killQuestion() === undefined) {
 					this.#answeredBy = key.id;
-					this.#answerHeldUntil = Date.now() + KEY_REPEAT_DELAY_MS;
+					this.#answerCameAgain = false;
 				}
 			}
 			return true;
 		}
-		if (this.#repeatsAnswer(key)) return true;
+		if (this.#repeatsAnswer(key, gap)) return true;
 		// Tern has the button instead, and keeps F12 for itself.
 		if (!nativeRendering() && matchesAnyKey(key, appConsoleKillKeys())) {
-			this.askKill();
+			if (!held) this.askKill();
 			return true;
 		}
 		const bytes = ptyKeyBytes(key, this.#replay.applicationCursorKeys());
@@ -270,30 +277,53 @@ export class PtyConsoleModel {
 		if (answer === "kill") this.#handlers.onKill();
 	}
 
-	/** Whether `key` is the auto-repeat of the key that answered the question. */
-	#repeatsAnswer(key: KeyEvent): boolean {
+	/** Milliseconds since `key` was last pressed, unless it was released or another key was pressed since. */
+	#pressGap(key: KeyEvent): number {
+		const again = key.id === this.#pressed;
+		if (key.kind === "release") {
+			if (again) this.#pressed = undefined;
+			return Number.POSITIVE_INFINITY;
+		}
+		const now = Date.now();
+		const gap = again ? now - this.#pressedAt : Number.POSITIVE_INFINITY;
+		this.#pressed = key.id;
+		this.#pressedAt = now;
+		return gap;
+	}
+
+	/**
+	 * Whether `key` is the auto-repeat of the key that answered the question. Most terminals report neither
+	 * repeats nor releases: there the first repeat looks like a second press by hand. Escape and Enter pass
+	 * then, since losing one meant for the program is worse than one too many; any other key may end the
+	 * program (`Ctrl+C`), so its first press is dropped. Only presses in quick succession after it are repeats.
+	 */
+	#repeatsAnswer(key: KeyEvent, gap: number): boolean {
 		if (key.id !== this.#answeredBy) {
 			// Pressing another key ends the auto-repeat; letting go of one does not.
 			if (key.kind !== "release") this.#answeredBy = undefined;
 			return false;
 		}
-		// Most terminals report neither repeats nor releases: there an auto-repeat is one more press.
-		const now = Date.now();
-		if (key.kind === "release" || (key.kind === "press" && now >= this.#answerHeldUntil)) {
-			this.#answeredBy = undefined;
-			return false;
+		if (key.kind === "repeat") return true;
+		const safe = key.id === "escape" || key.id === "enter";
+		if (key.kind === "press") {
+			if (!this.#answerCameAgain && gap < KEY_REPEAT_DELAY_MS) {
+				this.#answerCameAgain = true;
+				return !safe;
+			}
+			if (this.#answerCameAgain && gap < (safe ? KEY_REPEAT_GAP_MS : UNSAFE_KEY_REPEAT_GAP_MS)) return true;
 		}
-		this.#answerHeldUntil = Math.max(this.#answerHeldUntil, now + KEY_REPEAT_GAP_MS);
-		return true;
+		this.#answeredBy = undefined;
+		return false;
 	}
 
 	#holdKeys(): void {
 		this.#ignoreKeysUntil = Date.now() + APPROVE_ARM_MS;
 	}
 
-	#answerKey(key: KeyEvent): void {
+	/** `held`: the key is an auto-repeat, so it was not pressed for this question. */
+	#answerKey(key: KeyEvent, held: boolean): void {
 		if (matchesSelectCancel(key)) {
-			this.answerKill("keep");
+			if (!held) this.answerKill("keep");
 			return;
 		}
 		// Someone still typing for the program answers nothing until they pause.

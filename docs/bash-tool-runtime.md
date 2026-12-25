@@ -273,7 +273,7 @@ Behavior highlights:
 - xterm-headless virtual terminal renders viewport in overlay,
 - keyboard input is normalized (including Kitty sequences and application cursor mode handling),
 - keys go to the program, `Esc` included; in the terminal the console keeps one, `app.console.kill` (`F12`), and in Tern none,
-- Force kill (`F12` in the terminal, a button in Tern) asks before it kills the PTY session; the question starts on Keep running, ignores `Enter` and the arrows until typing pauses, closes at once on `Esc` or `Ctrl+C`, and closes without sending anything to the program, the auto-repeat of a held answering key included,
+- Force kill (`F12` in the terminal, a button in Tern) asks before it kills the PTY session; the question starts on Keep running, ignores `Enter` and the arrows until typing pauses, closes at once on `Esc` or `Ctrl+C`, and its answer is not sent to the program. Holding the answering key does not type into the program either; where the terminal reports no key releases, one extra `Esc` or `Enter` can get through, and after `Ctrl+C` closed the question the next `Ctrl+C` within 2 s is ignored, as are more of them less than 0.6 s apart,
 - the x in Tern minimizes the console to a job line that shows it again (a Tern without job lines shows no x); the terminal has no minimize, so there the console stays up until its program ends,
 - terminal resize propagates to PTY (`session.resize(cols, rows)`).
 
