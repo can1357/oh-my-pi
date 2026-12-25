@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { parseLocalRefPointer } from "@oh-my-pi/omptype";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Message, Tool } from "@oh-my-pi/pi-ai/types";
 import {
@@ -38,12 +39,15 @@ function refusal(call: CreateCall): Error | undefined {
 }
 
 /** Sends `tools`, then has the model call the first one with `args(wireNames)`, wire names in declaration order. */
-async function callFirstTool(tools: Tool[], args: (wireNames: string[]) => Record<string, unknown>) {
+async function callFirstTool(
+	tools: Tool[],
+	args: (wireNames: string[], schema: WireSchema) => Record<string, unknown>,
+) {
 	const { client, calls } = fakeClient((_attempt, call) => {
 		const refused = refusal(call);
 		if (refused) return refused;
 		const [first] = wireTools(call);
-		const json = JSON.stringify(args(Object.keys(first.input_schema.properties)));
+		const json = JSON.stringify(args(Object.keys(first.input_schema.properties), first.input_schema));
 		return [messageStart(), ...toolUseBlock(0, "toolu_1", first.name, json), ...messageEnd("tool_use")];
 	});
 	const result = await streamAnthropic(anthropicSonnet, { ...sayHiContext, tools }, { client }).result();
@@ -180,25 +184,55 @@ describe("Anthropic tool argument names", () => {
 		expect(contentOf(beside.result)).toMatchObject([{ name: "read", arguments: { path: "a" } }]);
 	});
 
-	it("points references at the replaced name", async () => {
+	it("keeps the tool's own names in nested arguments of a self-referencing schema", async () => {
+		const { result, wire } = await callFirstTool(
+			[
+				mcpTool("query", {
+					type: "object",
+					properties: {
+						$and: { type: "array", items: { $ref: "#" } },
+						$filter: { type: "string" },
+						fallback: { $ref: "#/properties/%24filter" },
+					},
+					$defs: { root: { type: "integer" } },
+				}),
+			],
+			([and], schema) => {
+				const resolve = (ref: unknown) =>
+					parseLocalRefPointer(ref as string)?.reduce<unknown>(
+						(node, token) => (node as Record<string, unknown>)[token],
+						schema,
+					);
+				const { [and]: list, fallback } = schema.properties;
+				const nested = resolve((list.items as Record<string, unknown>).$ref) as WireSchema;
+				const [nestedAnd, nestedFilter] = Object.keys(nested.properties);
+				expect(resolve(fallback.$ref)).toEqual({ type: "string" });
+				return { [and]: [{ [nestedAnd]: [{ [nestedFilter]: "a eq 1" }] }] };
+			},
+		);
+		expect(contentOf(result)).toMatchObject([{ arguments: { $and: [{ $and: [{ $filter: "a eq 1" }] }] } }]);
+		expect(wire[0].input_schema).toMatchObject({ $defs: { root: { type: "integer" } } });
+	});
+
+	it("does not treat literal data as references", async () => {
+		const literal = { $ref: "#/properties/$filter" };
 		const { wire } = await callFirstTool(
 			[
 				mcpTool("query", {
 					type: "object",
 					properties: {
-						$filter: { type: "object", properties: { by: { type: "string" } } },
-						fallback: { $ref: "#/properties/$filter" },
-						nested: { type: "array", items: { $ref: "#/properties/%24filter/properties/by" } },
+						$filter: { type: "string" },
+						byDefault: { type: "object", default: literal },
+						fixed: { const: literal },
+						choice: { enum: [literal] },
 					},
 				}),
 			],
 			() => ({}),
 		);
-
-		const { properties } = wire[0].input_schema;
-		const [filter] = Object.keys(properties);
-		expect(properties.fallback.$ref).toBe(`#/properties/${filter}`);
-		expect(properties.nested.items).toEqual({ $ref: `#/properties/${filter}/properties/by` });
+		const { byDefault, fixed, choice } = wire[0].input_schema.properties;
+		expect([byDefault.default, fixed.const, choice.enum]).toEqual([literal, literal, [literal]]);
+		expect(wire[0].input_schema).not.toHaveProperty("$defs");
 	});
 
 	it("replays earlier calls under the names the schema declares", async () => {

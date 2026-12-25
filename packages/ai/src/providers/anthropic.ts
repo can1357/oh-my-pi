@@ -173,11 +173,7 @@ import {
 	resolveCopilotRequestIdentity,
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
-import {
-	type AnthropicArgumentNames,
-	renameAnthropicArguments,
-	renameAnthropicSchemaArguments,
-} from "./anthropic-argument-names";
+import { AnthropicArgumentNames } from "./anthropic-argument-names";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
@@ -2069,10 +2065,8 @@ const streamAnthropicOnce = (
 							? block[kStreamingPartialJson]
 							: JSON.stringify(block.arguments ?? {});
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
-					block.arguments = renameAnthropicArguments(
-						parseToolCallArguments(finalJson),
-						argumentNames?.get(block.name)?.toTool,
-					);
+					const parsed = parseToolCallArguments(finalJson);
+					block.arguments = argumentNames?.get(block.name)?.decode(parsed) ?? parsed;
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
 						reportAnthropicEnvelopeAnomaly(
 							`tool_use ${block.id} arguments are not valid JSON: ${block.arguments.__parseError}`,
@@ -2626,10 +2620,7 @@ const streamAnthropicOnce = (
 									block[kStreamingLastParseLen] ?? 0,
 								);
 								if (throttled) {
-									block.arguments = renameAnthropicArguments(
-										throttled.value,
-										argumentNames?.get(block.name)?.toTool,
-									);
+									block.arguments = argumentNames?.get(block.name)?.decode(throttled.value) ?? throttled.value;
 									block[kStreamingLastParseLen] = throttled.parsedLen;
 								}
 								pushToolCallEvent({
@@ -4857,15 +4848,14 @@ function encodeAnthropicMessages(
 				} else if (block.type === "fallback") {
 					blocks.push({ type: "fallback", from: block.from, to: block.to });
 				} else if (block.type === "toolCall") {
+					const input = block.arguments ?? {};
 					blocks.push({
 						type: "tool_use",
 						id: block.id,
 						name: encodeAnthropicToolName(block.name, isOAuthToken, model.compat.escapeBuiltinToolNames),
 						// The model can emit lone-surrogate escapes in arguments, rejected on
 						// replay; identity-preserving, so well-formed input stays byte-identical.
-						input: toWellFormedDeep(
-							renameAnthropicArguments(block.arguments ?? {}, opts?.argumentNames?.get(block.name)?.toWire),
-						),
+						input: toWellFormedDeep(opts?.argumentNames?.get(block.name)?.encode(input) ?? input),
 					});
 				}
 			}
@@ -5115,8 +5105,11 @@ function normalizeAnthropicToolSchemaNode(
 	schema: unknown,
 	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>,
 	isRoot = false,
+	retargetRef?: (ref: string) => string,
 ): unknown {
-	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, cache));
+	if (Array.isArray(schema)) {
+		return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, cache, false, retargetRef));
+	}
 	if (!isRecord(schema)) return schema;
 	const existing = cache.get(schema);
 	if (existing !== undefined) return existing;
@@ -5150,8 +5143,9 @@ function normalizeAnthropicToolSchemaNode(
 		delete result.minItems;
 	}
 	if (scalarType === "object" && result.additionalProperties === undefined) result.additionalProperties = false;
+	if (retargetRef && typeof result.$ref === "string") result.$ref = retargetRef(result.$ref);
 
-	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, cache);
+	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, cache, false, retargetRef);
 	if (isRecord(result.properties)) result.properties = mapSchemaRecord(result.properties, normalize);
 	if (isRecord(result.additionalProperties)) {
 		const normalized = normalize(result.additionalProperties);
@@ -5421,13 +5415,16 @@ function convertTools(
 ): AnthropicWireTool[] {
 	const plans = tools.map(tool => {
 		const jsonSchema = toolWireSchema(tool);
-		const inputSchema = normalizeAnthropicToolSchema({
+		const root = foldAnthropicRootCombinators({
 			...jsonSchema,
 			type: "object",
 			properties: isRecord(jsonSchema.properties) ? jsonSchema.properties : {},
 			required: stringEntries(jsonSchema.required),
-		}) as Record<string, unknown>;
-		return { inputSchema, strict: false };
+		});
+		const names = AnthropicArgumentNames.plan(root);
+		if (names) argumentNames.set(tool.name, names);
+		const inputSchema = normalizeAnthropicToolSchemaNode(root, new WeakMap(), true, names?.retargetRef);
+		return { inputSchema: inputSchema as Record<string, unknown>, strict: false };
 	});
 	// Strict mode for allowlisted tools, within Anthropic's per-request strict budgets.
 	if (!NO_STRICT && !disableStrictTools) {
@@ -5457,10 +5454,8 @@ function convertTools(
 		}
 	}
 	for (let index = 0; index < tools.length; index++) {
-		const renamed = renameAnthropicSchemaArguments(plans[index].inputSchema);
-		if (!renamed) continue;
-		plans[index].inputSchema = renamed.schema;
-		argumentNames.set(tools[index].name, renamed.names);
+		const names = argumentNames.get(tools[index].name);
+		if (names) plans[index].inputSchema = names.renameSchema(plans[index].inputSchema);
 	}
 	return tools.map((tool, index) => ({
 		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
