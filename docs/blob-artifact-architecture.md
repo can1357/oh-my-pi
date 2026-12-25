@@ -64,16 +64,16 @@ No session-local counter is used.
 
 ### Artifact IDs: session-local monotonic integer
 
-`ArtifactManager` creates the `local://` root lazily and scans existing `<N>.log` files on first allocation to find the maximum numeric ID, setting `nextId = max + 1`. Concurrent first allocations share the same initialization promise so they cannot reseed the counter and hand out duplicates.
+`ArtifactManager` creates the `local://` root lazily and scans existing `<N>.log` files on first allocation to find the maximum numeric ID. `nextId` becomes `max + 1` or the session's lower bound, whichever is higher. The lower bound is the first ID past every spill the session's Spotlight-shaped results name, in their recorded originals or in their text; `SessionManager` derives it from the entries on load and raises it as results are added. Concurrent first allocations share the same initialization promise so they cannot reseed the counter and hand out duplicates.
 
 Allocation behavior:
 
 - file format: `{id}.log` (no tool type in the name; the tool type passed to `allocateOutputArtifact()` is ignored)
-- IDs are sequential strings (`"0"`, `"1"`, ...)
+- IDs are increasing numeric strings (`"0"`, `"1"`, ...) and may skip numbers
 - each id's file is claimed exclusively (`wx`) before content lands, so a model-written `7.log` at the `local://` root is skipped, never overwritten; the spill root is shared with the agent's own `local://` writes
 - resume does not overwrite existing spills because the scan happens before allocation
 
-If the root is missing, initialization creates it and allocation starts from `0`.
+If the root is missing, initialization creates it and allocation starts from the lower bound, which is `0` when no shaped result names a spill. Branch into chat relies on this: it copies no spill files, so a name kept in the branch leads nowhere instead of to a new spill's text.
 
 `ArtifactManager.save()` uses `writeArtifact()`: writes to a temporary sibling, verifies byte count, file size, and readability, then publishes atomically. Failure removes the temporary file and preserves an existing destination.
 
@@ -196,7 +196,7 @@ Read tool integration:
 
 ### Resume
 
-- `ArtifactManager` scans existing `{id}.log` files at the `local://` root once on first allocation and continues numbering.
+- `ArtifactManager` scans existing `{id}.log` files at the `local://` root once on first allocation and continues numbering, also past the spills that shaped results name but whose files are gone.
 - `AgentOutputManager` scans existing `.md` and child `.jsonl` IDs and continues name suffixing.
 - `SessionManager` rehydrates blob refs to base64/data URLs on load.
 
@@ -212,7 +212,7 @@ Read tool integration:
 ID implications after fork:
 
 - if copy succeeded, artifact counters in the new session continue after max copied ID when the new `ArtifactManager` first scans,
-- if copy failed/skipped, new session artifact IDs start from `0`.
+- if copy failed/skipped, new session artifact IDs start past the spills its shaped results name, or from `0` when they name none.
 
 Blob implications after fork:
 

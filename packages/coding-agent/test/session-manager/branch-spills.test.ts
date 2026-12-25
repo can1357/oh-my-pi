@@ -23,10 +23,8 @@ describe("spill names of kept shaped results", () => {
 		return manager;
 	}
 
-	/** Record a held-out result, whose trace names two spills; returns its entry id and both names. */
-	async function record(manager: SessionManager, text: string) {
-		const url = spillUrl((await manager.saveArtifact(text))!);
-		const shapedUrl = spillUrl((await manager.saveArtifact(`${text} cut`))!);
+	/** Append a shaped result the model reads as `shown`; returns its entry id. */
+	function append(manager: SessionManager, text: string, shown: string, trace: Partial<SpotlightDetails>): string {
 		const spotlight: SpotlightDetails = {
 			tool: "bash",
 			steps: ["window"],
@@ -35,19 +33,42 @@ describe("spill names of kept shaped results", () => {
 			inTokens: 10,
 			outTokens: 5,
 			savedTokens: 5,
-			holdout: true,
-			original: { url, shapedUrl, lines: 1, start: 1, heat: "9", kept: [[1, 1]] },
+			...trace,
 		};
-		const entry = manager.appendMessage({
+		return manager.appendMessage({
 			role: "toolResult",
 			toolCallId: text,
 			toolName: "bash",
-			content: [{ type: "text", text }],
+			content: [{ type: "text", text: shown }],
 			details: { spotlight },
 			isError: false,
 			timestamp: 1,
 		});
+	}
+
+	/** Record a held-out result, whose trace names two spills; returns its entry id and both names. */
+	async function record(manager: SessionManager, text: string) {
+		const url = spillUrl((await manager.saveArtifact(text))!);
+		const shapedUrl = spillUrl((await manager.saveArtifact(`${text} cut`))!);
+		const entry = append(manager, text, text, {
+			holdout: true,
+			original: { url, shapedUrl, lines: 1, start: 1, heat: "9", kept: [[1, 1]] },
+		});
 		return { entry, names: [url, shapedUrl] };
+	}
+
+	/**
+	 * Record a cut test run whose output had spilled before shaping: its trace names that spill, the markers in its
+	 * text name the log shaping saved after it. Returns its entry id and both names.
+	 */
+	async function recordTestRun(manager: SessionManager, text: string) {
+		const url = spillUrl((await manager.saveArtifact(text))!);
+		const log = spillUrl((await manager.saveArtifact(`${text} log`))!);
+		const entry = append(manager, text, `… [40 lines: read ${log}:1-40]\n1 failed`, {
+			steps: ["tests"],
+			original: { url, lines: 41, start: 1, heat: "", kept: [[41, 41]] },
+		});
+		return { entry, names: [url, log] };
 	}
 
 	async function started(): Promise<SessionManager> {
@@ -97,6 +118,40 @@ describe("spill names of kept shaped results", () => {
 			]);
 		},
 	);
+
+	it.each([{ resumed: false }, { resumed: true }])(
+		"leads nowhere when only the markers of a kept cut name the spill (resumed first: $resumed)",
+		async ({ resumed }) => {
+			let manager = await started();
+			const kept = await recordTestRun(manager, "kept");
+			manager.createBranchedSession(kept.entry, { trigger: "btw" });
+			if (resumed) manager = await reopen(manager);
+			const added = await record(manager, "new");
+			expect(await texts(manager, [...kept.names, ...added.names])).toEqual([null, null, "new", "new cut"]);
+		},
+	);
+
+	it("leads nowhere after a branch at a result another writer added to the session file", async () => {
+		const manager = await started();
+		await record(manager, "ours");
+		await manager.flush();
+		const other = track(await SessionManager.open(manager.getSessionFile()!, dir.path()));
+		const theirs = await record(other, "theirs");
+		await other.close();
+		// Meets the other writer's entry and keeps it as a side branch.
+		await manager.rewriteEntries();
+		manager.createBranchedSession(theirs.entry, { trigger: "btw" });
+		const added = await record(manager, "new");
+		expect(await texts(manager, [...theirs.names, ...added.names])).toEqual([null, null, "new", "new cut"]);
+	});
+
+	it("still gives each new spill its own name after a result quoted one numbered past any session's", async () => {
+		let manager = await started();
+		append(manager, "quoted", `see ${spillUrl("99999999999999999999")}`, {});
+		manager = await reopen(manager);
+		const added = await record(manager, "new");
+		expect(await texts(manager, added.names)).toEqual(["new", "new cut"]);
+	});
 
 	it("leads nowhere after a branch of a session without a file", async () => {
 		const manager = track(SessionManager.inMemory(dir.path()));

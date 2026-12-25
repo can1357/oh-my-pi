@@ -14,7 +14,7 @@
 
 ### Fixed
 
-- After Branch into chat, a kept result's Spotlight note no longer opens another result's text as its original; it says that the original is gone. ([#24042](https://github.com/can1357/oh-my-pi/pull/24042) by [@Xytronix](https://github.com/Xytronix))
+- After Branch into chat, a kept result's Spotlight note and the `local://N.log` names in its text no longer lead to another result's text; the note says that the original is gone. ([#24042](https://github.com/can1357/oh-my-pi/pull/24042) by [@Xytronix](https://github.com/Xytronix))
 - Grouped reads in the native app show one Spotlight notice with their net savings that lets you choose which file's comparison to open, and each shaped read's row opens its own. ([#23121](https://github.com/can1357/oh-my-pi/pull/23121) by [@Xytronix](https://github.com/Xytronix))
 - A snapcompact archive redrawn for another model now sends every frame that model's request budget allows, instead of dropping frames past 3 MB ([#23689](https://github.com/can1357/oh-my-pi/pull/23689) by [@materemias](https://github.com/materemias))
 - Fixed new sessions failing to start on Bun 1.5.0 with a missing `streamSimple` export from the legacy Pi compatibility module.

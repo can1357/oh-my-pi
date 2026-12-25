@@ -26,9 +26,9 @@ import {
 	isRecord,
 	logger,
 	normalizePathForComparison,
-	parseSpillUrl,
 	pathIsWithin,
 	spillIdOfFileName,
+	spillUrlIds,
 	stringifyJson,
 	toError,
 	withLoopPhase,
@@ -305,17 +305,27 @@ async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: 
 }
 
 /**
- * The first spill id past those the shaped results in `entries` name. A branch may keep such a name without its
- * spill: a new one saved under it would pass for the old result's original.
+ * No session numbers its spills this far, so a higher id in a result's text is only quoted output. Counting it could
+ * start new ids where adding 1 no longer changes the number, and claiming the next free one would never end.
+ */
+const SPILL_ID_LIMIT = 2 ** 52;
+
+/**
+ * The first spill id past those the shaped results in `entries` name, in their trace or in the text the model reads
+ * (a cut's markers point into a saved copy that need not be the original). A branch may keep such a name without its
+ * spill: a new one saved under it would pass for the text the old result hides.
  */
 function firstUnnamedSpillId(entries: readonly SessionEntry[]): number {
 	let first = 0;
 	for (const entry of entries) {
 		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
-		const original = spotlightDetails(entry.message.details)?.original;
-		for (const url of [original?.url, original?.shapedUrl]) {
-			const id = url === undefined ? undefined : parseSpillUrl(url);
-			if (id !== undefined && id >= first) first = id + 1;
+		const spotlight = spotlightDetails(entry.message.details);
+		if (!spotlight) continue;
+		const texts = [spotlight.original?.url, spotlight.original?.shapedUrl];
+		for (const block of entry.message.content) if (block.type === "text") texts.push(block.text);
+		for (const text of texts) {
+			if (text === undefined) continue;
+			for (const id of spillUrlIds(text)) if (id >= first && id < SPILL_ID_LIMIT) first = id + 1;
 		}
 	}
 	return first;
@@ -1801,6 +1811,7 @@ export class SessionManager {
 			this.#index.insert(entry);
 			adopted++;
 		}
+		this.#firstSpillId = Math.max(this.#firstSpillId, firstUnnamedSpillId(foreign));
 		this.#index.setLeaf(leaf);
 		this.#expectedDiskSize = diskSize;
 		if (adopted > 0)
