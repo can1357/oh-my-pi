@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -34,6 +35,39 @@ function paint(model: TutorMapModel, width = 80): string[] {
 		}
 	});
 }
+
+/** The native tree of the map, as JSON text. */
+function native(model: TutorMapModel): string {
+	return createRoot(dispose => {
+		try {
+			const [root] = resolveChildren(<TutorMap model={model} />)();
+			return root ? JSON.stringify(describeTree(root, env)) : "";
+		} finally {
+			dispose();
+		}
+	});
+}
+
+test("the native footer is one line when folded, with the reason as its tooltip, and a line per subskill unfolded", () => {
+	const model = new TutorMapModel();
+	model.course.set({
+		...course,
+		subskills: [{ ...course.subskills[0], evidence: "Measured angles" }, ...course.subskills.slice(1)],
+	});
+	model.focus.set("Reflection");
+	const folded = native(model);
+	// One row: the course, its progress, and the subskill in focus with a single bar.
+	expect(folded.match(/"k":"row"/g)).toHaveLength(1);
+	expect(folded.match(/"k":"progress"/g)).toHaveLength(1);
+	for (const text of ["Optics", "50%", "Reflection", "2/5", "follows along"]) expect(folded).toContain(text);
+	expect(folded).toContain('"title":"Measured angles"');
+	expect(folded).not.toContain("Dispersion");
+
+	model.expanded.set(true);
+	const unfolded = native(model);
+	expect(unfolded.match(/"k":"progress"/g)).toHaveLength(3);
+	for (const text of ["Light", "Dispersion", "Lenses"]) expect(unfolded).toContain(text);
+});
 
 test("inactive course leaves the dock empty", () => {
 	expect(paint(new TutorMapModel())).toEqual([]);

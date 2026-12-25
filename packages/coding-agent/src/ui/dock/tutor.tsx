@@ -79,46 +79,91 @@ function mapRows(course: TutorCourse, expanded: boolean, focus: string | undefin
 	return rows;
 }
 
-function nativeRow(row: TutorRow): JSXNode {
-	if (!("value" in row))
-		return (
-			<text spans={[{ t: row.name, s: row.kind === "heading" ? "strong" : "dim" }]} wrap="none" truncate="end" />
-		);
-	if (row.kind === "header")
-		return (
-			<row gap="sm" align="center">
-				<text spans={[{ t: "Tutor", s: "accent strong" }]} />
-				<text text={row.name} shrink={1} wrap="none" truncate="end" />
-				<progress value={row.value} max={{ w: "18ch" }} />
-				<text text={row.label} />
-				<text spans={[{ t: row.counts, s: "dim" }]} wrap="none" truncate="end" shrink={1} />
-			</row>
-		);
-	return (
-		<row gap="sm" align="center" justify="end">
-			<text
-				spans={[{ t: `${row.focused ? "› " : ""}${row.name}`, s: row.focused ? "accent strong" : "text" }]}
-				grow={1}
-				basis={0}
-				min={{ w: 0 }}
-				wrap="none"
-				truncate="end"
-			/>
-			<progress value={row.value} min={{ w: "18ch" }} max={{ w: "18ch" }} />
+type SkillRow = Extract<TutorRow, { kind: "skill" }>;
+
+/** Width of a level bar in the native footer: every bar is this wide, so what follows it lines up. */
+const NATIVE_BAR = { w: "8ch" } as const;
+
+/**
+ * One subskill natively: bar, level, name, level label. The fixed-width bar and level come first,
+ * so the names start in one column without a grid.
+ */
+function nativeSkill(row: SkillRow): JSXNode[] {
+	return [
+		<progress value={row.value} min={NATIVE_BAR} max={NATIVE_BAR} />,
+		<text
+			spans={[
+				{ t: row.label, s: "num" },
+				{ t: row.reached ? " ✓" : "", s: "success" },
+			]}
+			wrap="none"
+		/>,
+		<text
+			spans={[{ t: row.name, s: row.focused ? "accent strong" : "text" }]}
+			shrink={1}
+			min={{ w: 0 }}
+			wrap="none"
+			truncate="end"
+		/>,
+		<text spans={[{ t: row.description, s: "dim" }]} wrap="none" />,
+	];
+}
+
+/**
+ * The native footer. Folded it is one line: the course and its overall progress, then the subskill
+ * in focus; the reason for its level is the line's tooltip. Unfolded, every subskill gets a line
+ * under its branch. A click folds or unfolds it.
+ */
+function nativeMap(rows: readonly TutorRow[], model: TutorMapModel): JSXNode[] {
+	const header = rows.find(row => row.kind === "header");
+	if (!header) return [];
+	const expanded = model.expanded();
+	const skills = rows.filter(row => row.kind === "skill");
+	const focused = skills.find(row => row.focused);
+	const evidence = rows.find(row => row.kind === "evidence")?.name;
+	const pending = rows.find(row => row.kind === "note")?.name;
+	const out: JSXNode[] = [
+		<row
+			key="head"
+			gap="sm"
+			align="center"
+			actions={{ click: "tutor.fold" }}
+			title={expanded ? "Click to fold the course map" : (evidence ?? "Click to show every subskill")}
+		>
+			<text spans={[{ t: "Tutor", s: "accent strong" }]} wrap="none" />
+			<text text={header.name} shrink={1} min={{ w: 0 }} wrap="none" truncate="end" />
 			<text
 				spans={[
-					{ t: row.label },
-					{ t: row.reached ? " ✓" : "", s: "success" },
-					{ t: `  ${row.description}`, s: "dim" },
+					{ t: header.label, s: "num" },
+					{ t: ` · ${header.counts}`, s: "dim" },
 				]}
-				grow={1}
-				basis={0}
-				min={{ w: 0 }}
 				wrap="none"
-				truncate="end"
 			/>
-		</row>
-	);
+			{!expanded && focused && <text spans={[{ t: "›", s: "dim" }]} />}
+			{!expanded && focused && nativeSkill(focused)}
+			{!expanded && !focused && pending && <text spans={[{ t: pending, s: "dim" }]} wrap="none" />}
+		</row>,
+	];
+	if (!expanded) return out;
+	for (const row of rows) {
+		if (row.kind === "skill") {
+			out.push(
+				<row gap="sm" align="center">
+					{nativeSkill(row)}
+				</row>,
+			);
+		} else if (row.kind !== "header") {
+			out.push(
+				<text
+					spans={[{ t: row.name, s: row.kind === "heading" ? "strong" : "dim" }]}
+					min={{ w: 0 }}
+					wrap="none"
+					truncate="end"
+				/>,
+			);
+		}
+	}
+	return out;
 }
 
 export function TutorMap(props: { readonly model: TutorMapModel }): JSXNode {
@@ -128,8 +173,16 @@ export function TutorMap(props: { readonly model: TutorMapModel }): JSXNode {
 		const rows = mapRows(course, props.model.expanded(), props.model.focus());
 		return (
 			// Tern gives every `omp.widget.*` node in the dock the transcript's measure and inset.
-			<col key="tutor" role="omp.widget.tutor" gap="xs" term={{ rows }}>
-				{rows.map(nativeRow)}
+			<col
+				key="tutor"
+				role="omp.widget.tutor"
+				gap="xs"
+				term={{ rows }}
+				onAction={act => {
+					if (act === "tutor.fold") props.model.expanded.set(!props.model.expanded.peek());
+				}}
+			>
+				{nativeMap(rows, props.model)}
 			</col>
 		);
 	};
