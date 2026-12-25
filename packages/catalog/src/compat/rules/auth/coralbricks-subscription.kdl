@@ -1,8 +1,8 @@
 // CoralBricks subscription: same OpenAI-compatible gateway and `cb_...` key
 // format as the metered API, but the plan serves DeepSeek V4.1 Flash Value,
-// DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, and allows one
-// request in flight at a time
-// (https://www.coralbricks.ai/subscriptions, verified 2026-11-30). The
+// DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value. The account
+// console shows two lanes for the subscription plan, so the concurrent
+// request cap is two (reported in can1357/oh-my-pi#24441 on 2026-12-25). The
 // subscription provider is separate from `coralbricks` so its slot limit and
 // roster never leak into metered traffic.
 auth "coralbricks-subscription" {
@@ -18,8 +18,8 @@ auth "coralbricks-subscription" {
 		validate "models-endpoint" label="CoralBricks" url="https://inference.coralbricks.ai/v1/models" model="deepseek-v4.1-flash-value"
 	}
 	login-subscription #true
-	// The plan's single in-flight request becomes the default limit in a
-	// credential-scoped lane. Best-effort: a gateway rejection of a second
+	// The plan's two in-flight requests become the default limit in a
+	// credential-scoped lane. Best-effort: a gateway rejection of a third
 	// concurrent request is the backstop, not this lease.
-	max-in-flight 1
+	max-in-flight 2
 }

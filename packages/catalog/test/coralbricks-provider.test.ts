@@ -196,7 +196,7 @@ describe("CoralBricks built-in provider", () => {
 		]);
 
 		expect(authPolicyFor("coralbricks-subscription")).toMatchObject({
-			maxInFlight: 1,
+			maxInFlight: 2,
 			loginSubscription: true,
 		});
 	});
