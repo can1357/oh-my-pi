@@ -1927,7 +1927,7 @@ describe("lsp regressions", () => {
 		expect(mixed.isError).not.toBe(true);
 	});
 
-	it("reports failure when every server fails to diagnose (#8377) or reload", async () => {
+	it("reports failure when every server fails to diagnose (#8377), reload or list capabilities", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
 		await Bun.write(target, "export const target = 1;\n");
@@ -1945,6 +1945,10 @@ describe("lsp regressions", () => {
 		const reload = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
 		expect(textResult(reload)).toContain("Failed to reload broken");
 		expect(reload.isError).toBe(true);
+
+		const capabilities = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "capabilities" });
+		expect(textResult(capabilities)).toContain("broken: failed to start (server exited with code 7)");
+		expect(capabilities.isError).toBe(true);
 	});
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
@@ -4025,6 +4029,18 @@ describe("lsp regressions", () => {
 		);
 		expect(output).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
 		expect(output).toContain("Reloaded fake-lsp");
+	});
+
+	it("workspace reload succeeds when it only stops a server the config no longer has", async () => {
+		const server = fakeServer();
+		await startClient();
+		useServers({});
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+
+		expect(server.messages("shutdown")).toHaveLength(1);
+		expect(textResult(result)).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
+		expect(result.isError).not.toBe(true);
 	});
 
 	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {

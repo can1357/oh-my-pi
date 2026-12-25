@@ -1489,14 +1489,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		}
 		if (stopped && !resolvedFile) {
 			const servers = getLspServers(config);
-			if (servers.length === 0) {
+			if (servers.length === 0 && stopped.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
 					details: { action, success: false, request: params },
 				};
 			}
 			const outputs: string[] = [];
-			let reloaded = false;
+			// With no server left in the config, stopping the old ones was the whole reload.
+			let reloaded = servers.length === 0;
 			if (stopped.length > 0) {
 				outputs.push(`Stopped ${stopped.length} server(s) with superseded configuration: ${stopped.join(", ")}`);
 			}
