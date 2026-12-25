@@ -142,11 +142,11 @@ test.each([
 	[
 		"queue",
 		[
-			{ kind: "steering", messages: ["also update the README"] },
+			{ kind: "steering", messages: ["also update the README"], editIndex: 0 },
 			{ kind: "follow-up", messages: ["then summarize\nthe diff"] },
 		],
 	],
-	["queueOne", [{ kind: "steering", messages: ["one"] }]],
+	["queueOne", [{ kind: "steering", messages: ["one"], editIndex: 0 }]],
 ] as const)("queued messages: %s", (fixture, groups) => {
 	const model = new QueueModel();
 	model.groups.set(groups.map(group => ({ ...group, messages: [...group.messages] })));
@@ -154,6 +154,16 @@ test.each([
 		fixtures[fixture],
 		described(() => <QueuedMessages model={model} />),
 	);
+});
+
+test("the Edit control sits in the pill of the message it takes back", () => {
+	const model = new QueueModel();
+	model.groups.set([
+		{ kind: "steering", messages: ["first", "second"], editIndex: 1 },
+		{ kind: "follow-up", messages: ["later"] },
+	]);
+	const pills = described(() => <QueuedMessages model={model} />)!.c!;
+	expect(pills.map(pill => JSON.stringify(pill).includes("queue.edit"))).toEqual([false, true, false]);
 });
 
 test("queued secret atoms render as styled chips without exposing their reference token", () => {

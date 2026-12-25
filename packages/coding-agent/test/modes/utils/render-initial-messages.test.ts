@@ -319,7 +319,7 @@ describe("UiHelpers.renderInitialMessages", () => {
 		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
 		expect(harness.ctx.hud.queue.groups()).toEqual([
-			{ kind: "steering", messages: [legacyTextToRichText("steer now")] },
+			{ kind: "steering", messages: [legacyTextToRichText("steer now")], editIndex: 0 },
 			{ kind: "follow-up", messages: [legacyTextToRichText("queued one"), legacyTextToRichText("queued two")] },
 		]);
 	});

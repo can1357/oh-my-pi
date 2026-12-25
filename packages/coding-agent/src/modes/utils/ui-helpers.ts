@@ -1602,11 +1602,36 @@ export class UiHelpers {
 		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
 		queue.onEdit = () => this.ctx.handleDequeue();
+		const edit = this.#nextDequeued(queued);
 		const groups: QueuedMessageGroup[] = [
-			{ kind: "steering", messages: steeringMessages ?? steering },
-			{ kind: "follow-up", messages: followUpMessages ?? followUp },
+			{ kind: "steering", messages: steeringMessages ?? steering, editIndex: edit?.steering },
+			{ kind: "follow-up", messages: followUpMessages ?? followUp, editIndex: edit?.followUp },
 		];
 		queue.groups.set(groups.filter(group => group.messages.length > 0));
+	}
+
+	/**
+	 * Where the message the dequeue key takes back next sits in the band, in the order of
+	 * `InputController.handleDequeue`; undefined when only steering the agent already took is listed.
+	 * A follow-up on its way into the next request still counts: the snapshot does not mark those.
+	 */
+	#nextDequeued(queued: QueueSnapshot): { steering?: number; followUp?: number } | undefined {
+		const steering = queued.steering.length;
+		const followUp = queued.followUp.length;
+		if (steering > queued.liveSteered) return { steering: steering - 1 };
+		const yieldCompaction = this.ctx.focusedAgentId ? undefined : this.ctx.yieldCompaction;
+		if (followUp > 0 && !yieldCompaction) return { followUp: followUp - 1 };
+		if (this.ctx.focusedAgentId) return undefined;
+		// The band lists these after the session's own messages of the same kind.
+		const compaction = this.ctx.compactionQueuedMessages;
+		const last = compaction.at(-1);
+		if (last) {
+			const sameMode = compaction.filter(entry => entry.mode === last.mode).length;
+			return last.mode === "steer"
+				? { steering: steering + sameMode - 1 }
+				: { followUp: followUp + (yieldCompaction ? 1 : 0) + sameMode - 1 };
+		}
+		return yieldCompaction ? { followUp } : undefined;
 	}
 
 	queueCompactionMessage(
