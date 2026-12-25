@@ -196,6 +196,10 @@ describe("tool roster changes against a warm prompt cache", () => {
 	const READ = ["read"];
 	const BOTH = ["read", "bash"];
 
+	const parameters = (properties: Record<string, unknown>) => ({ type: "object", properties }) as never;
+	const PATH_FIRST = { path: { type: "string", description: "File" }, limit: { type: "integer" } };
+	const LIMIT_FIRST = { limit: { type: "integer" }, path: { description: "File", type: "string" } };
+
 	function fixture(options: SessionOptions = {}) {
 		const harness = newSession(options);
 		sessions.push(harness.session);
@@ -665,6 +669,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		async function removedAfterFirstTurn(sessionManager = SessionManager.inMemory()) {
 			const harness = fixture({ model: CARRYING_MODEL, sessionManager });
+			harness.session.getToolByName("bash")!.parameters = parameters(PATH_FIRST);
 			await roster(harness);
 			await harness.session.prompt("first");
 			await roster(harness, READ);
@@ -682,18 +687,30 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(notices(harness)).toHaveLength(0);
 		});
 
-		it("offers a tool again when it returned while the session was closed", async () => {
+		it("offers a tool that returns with its schema keys in another order without a notice", async () => {
+			const harness = await removedAfterFirstTurn();
+			await harness.session.prompt("removed");
+			harness.session.getToolByName("bash")!.parameters = parameters(LIMIT_FIRST);
+			await roster(harness);
+			await harness.session.prompt("returned");
+
+			expect(harness.wireTools).toEqual([BOTH, READ, BOTH]);
+			expect(notices(harness)).toHaveLength(0);
+		});
+
+		it("tells the model when a removed tool returned with other parameters while the session was closed", async () => {
 			const sessionManager = SessionManager.inMemory();
 			const live = await removedAfterFirstTurn(sessionManager);
 			await live.session.prompt("removed");
 
 			const resumed = fixture({ model: CARRYING_MODEL, sessionManager });
+			resumed.session.getToolByName("bash")!.parameters = parameters({ url: { type: "string" } });
 			await roster(resumed);
 			await resumed.session.prompt("returned");
 
 			expect(resumed.wireTools).toEqual([BOTH]);
-			expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
-			expect(notices(resumed)).toHaveLength(0);
+			expect(resumed.wireSchemas[0]?.bash).toEqual(live.wireSchemas[0]?.bash);
+			expect(notices(resumed)).toMatchObject([{ details: { added: [], removed: [], changed: ["bash"] } }]);
 		});
 
 		it("tells the model when a tool returns with other parameters after a carried removal", async () => {
@@ -787,10 +804,6 @@ describe("tool roster changes against a warm prompt cache", () => {
 	});
 
 	describe("when a server changes only a tool's parameters", () => {
-		const parameters = (properties: Record<string, unknown>) => ({ type: "object", properties }) as never;
-		const PATH_FIRST = { path: { type: "string", description: "File" }, limit: { type: "integer" } };
-		const LIMIT_FIRST = { limit: { type: "integer" }, path: { description: "File", type: "string" } };
-
 		async function reshaped(properties: Record<string, unknown>) {
 			const harness = await firstTurn({ readParameters: parameters(PATH_FIRST) });
 			harness.session.getToolByName("read")!.parameters = parameters(properties);
@@ -823,6 +836,24 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 			expect(harness.rebuild).toHaveBeenCalledTimes(renders);
 			expect(JSON.stringify(harness.wireSchemas[1])).toBe(JSON.stringify(harness.wireSchemas[0]));
+			expect(notices(harness)).toHaveLength(0);
+		});
+
+		it("holds nothing when a refresh finds the same schema with its keys in another order", async () => {
+			const harness = await reshaped(LIMIT_FIRST);
+			await harness.session.proposeHeadRefresh();
+			expect(harness.session.headChangeHeld).toBe(false);
+		});
+
+		it("sends no notice when a resumed session finds the same schema with its keys in another order", async () => {
+			const sessionManager = SessionManager.inMemory();
+			await firstTurn({ sessionManager, readParameters: parameters(PATH_FIRST) });
+
+			const resumed = fixture({ sessionManager, readParameters: parameters(LIMIT_FIRST) });
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(notices(resumed)).toHaveLength(0);
 		});
 	});
 

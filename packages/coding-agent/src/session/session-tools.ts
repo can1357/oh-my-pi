@@ -435,9 +435,8 @@ function parameterHash(tool: AgentTool): string {
 const schemaSignatures = new WeakMap<object, string>();
 
 /**
- * Hash of a tool's live parameter schema for the head signature, memoized per schema object. Unlike
- * {@link parameterHash}, whose values are persisted, it ignores key order: a server that lists the same schema in
- * another order must not move the head.
+ * Hash of a tool's live parameter schema, memoized per schema object. Unlike {@link parameterHash}, whose values are
+ * persisted, it ignores key order: a server that lists the same schema in another order changed nothing.
  */
 function schemaSignature(tool: AgentTool): string {
 	const parameters = tool.parameters as object;
@@ -555,6 +554,8 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
+	/** {@link schemaSignature} of the same schemas; not persisted, so missing for what an earlier run declared. */
+	readonly schemaSignatures: ReadonlyMap<string, string>;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -2143,7 +2144,7 @@ export class SessionTools {
 				...previous,
 				wire,
 				activeToolNames: this.getActiveToolNames(),
-				parameterHashes: this.#liveParameterHashes(previous.parameterHashes),
+				...this.#declaredSchemas(previous),
 				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
@@ -2180,15 +2181,45 @@ export class SessionTools {
 	}
 
 	/**
-	 * {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with, also while
+	 * Schema hashes of each live tool; names `kept` declares keep the hashes they were declared with, also while
 	 * withdrawn: a carried removal leaves the tool declared, so it returns with that schema.
 	 */
-	#liveParameterHashes(kept?: ReadonlyMap<string, string>): Map<string, string> {
-		const hashes = new Map(kept);
+	#declaredSchemas(kept?: CommittedHead): Pick<CommittedHead, "parameterHashes" | "schemaSignatures"> {
+		const parameterHashes = new Map(kept?.parameterHashes);
+		const schemaSignatures = new Map(kept?.schemaSignatures);
 		for (const tool of this.#host.agent.state.tools) {
-			if (!hashes.has(tool.name)) hashes.set(tool.name, parameterHash(tool));
+			if (parameterHashes.has(tool.name)) continue;
+			parameterHashes.set(tool.name, parameterHash(tool));
+			schemaSignatures.set(tool.name, schemaSignature(tool));
 		}
-		return hashes;
+		return { parameterHashes, schemaSignatures };
+	}
+
+	/** Whether `tool`'s live parameters differ, in more than key order, from those `head` declares under its name. */
+	#parametersChanged(head: CommittedHead, tool: AgentTool): boolean {
+		const declaredHash = head.parameterHashes.get(tool.name);
+		if (declaredHash === undefined || declaredHash === parameterHash(tool)) return false;
+		const signature = head.schemaSignatures.get(tool.name);
+		if (signature !== undefined) return signature !== schemaSignature(tool);
+		// An earlier run declared it and only its order-sensitive hash was saved: compare the specs instead,
+		// unless they were pruned of the descriptions that may differ.
+		const pinned = head.wire;
+		if (!pinned || pinned.pruned) return true;
+		const named = (spec: { name: string }): boolean => spec.name === tool.name;
+		try {
+			const live = this.#host.agent.liveWireTools();
+			const declaredSpec = pinned.tools.find(named) ?? pinned.standby.find(named);
+			const liveSpec = live?.tools.find(named);
+			return (
+				!declaredSpec ||
+				!liveSpec ||
+				live?.pruned === true ||
+				stableStringifyJson(declaredSpec.parameters) !== stableStringifyJson(liveSpec.parameters)
+			);
+		} catch {
+			// An unserializable schema cannot be compared.
+			return true;
+		}
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
@@ -2227,9 +2258,9 @@ export class SessionTools {
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
 			activeToolNames: [...activeToolNames],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
-			parameterHashes: restored?.parameterHashes
-				? new Map(Object.entries(restored.parameterHashes))
-				: this.#liveParameterHashes(),
+			...(restored?.parameterHashes
+				? { parameterHashes: new Map(Object.entries(restored.parameterHashes)), schemaSignatures: new Map() }
+				: this.#declaredSchemas()),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2530,12 +2561,7 @@ export class SessionTools {
 		const liveSet = new Set(live);
 		const added = live.filter(name => !declared.has(name));
 		// Calls are checked against the live schema while the model still sees the declared one.
-		const changed = liveTools
-			.filter(tool => {
-				const declaredHash = head.parameterHashes.get(tool.name);
-				return declaredHash !== undefined && declaredHash !== parameterHash(tool);
-			})
-			.map(tool => tool.name);
+		const changed = liveTools.filter(tool => this.#parametersChanged(head, tool)).map(tool => tool.name);
 		const advertised = this.#rosterAdvertised;
 		// A tool announced as enabled and disabled again before a fold is withdrawn like a declared one.
 		const removed = [
@@ -3335,7 +3361,10 @@ export class SessionTools {
 			return true;
 		}
 		const live = headHashes(prepared?.systemPrompt ?? this.#baseSystemPrompt, wire);
-		return live.promptHash !== head.promptHash || live.toolsHash !== head.toolsHash;
+		if (live.promptHash !== head.promptHash) return true;
+		if (live.toolsHash === head.toolsHash) return false;
+		// Schemas that only list their keys in another order are no change to hold or fold for.
+		return !wire || !head.wire || stableStringifyJson(wire) !== stableStringifyJson(head.wire);
 	}
 
 	/** Renders the base prompt for the live tools; committing it folds the head. */
