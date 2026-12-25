@@ -5,6 +5,8 @@
  * The dashboard never waits for ingest. {@link StatsLive.start} kicks a full
  * sync in the background and watches the sessions directory; changed
  * transcripts are re-synced (only those files) shortly after they are written.
+ * macOS reports no watch event for appends through a descriptor the writer keeps
+ * open, as a running session's, so recently written transcripts are polled too.
  * Every batch that changes stored rows bumps {@link LiveStatus.version}
  * (throttled), so open pages refetch and fill in while parsing is still
  * running; syncs that change nothing leave the version alone.
@@ -12,9 +14,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
-import { syncAllSessions } from "./aggregator";
-import { getDataVersion, initDb } from "./db";
+import { getSessionsDir, hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { statSessionFiles, syncAllSessions } from "./aggregator";
+import { getDataVersion, getFileMtimes, initDb } from "./db";
 import { isExcludedTranscriptPath } from "./parser";
 import { getRollupStatus, refreshRollups } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
@@ -23,6 +25,10 @@ import type { LiveStatus, LiveSyncStatus } from "./shared-types";
 const WATCH_DEBOUNCE_MS = 800;
 /** Sync pending writes at most this long after the first, even while agents keep writing (the debounce never settles). */
 const WATCH_MAX_WAIT_MS = 5000;
+/** How often recently written transcripts are checked for writes the watcher did not report. */
+const POLL_INTERVAL_MS = 1000;
+/** Transcripts written this recently are polled; older ones wait for the watcher or the full resync. */
+const POLL_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Spacing from the end of one full resync to the start of the next, catching anything the watcher missed. */
 const FULL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 /** Minimum spacing of `version` bumps; each bump makes open pages refetch. */
@@ -32,13 +38,23 @@ const VERSION_THROTTLE_MS = 1000;
  * otherwise spend most of its time serving refetches; the held-back bump lands when the sync ends.
  */
 const SYNCING_VERSION_THROTTLE_MS = 15_000;
-/** Delay before retrying a failed sync (typically a lock held by another omp process). */
+/** Delay before retrying a failed sync (typically a lock held by another omp process) or a transcript one skipped. */
 const SYNC_RETRY_MS = 10_000;
 /** Minimum spacing of progress-only status events. */
 const PROGRESS_THROTTLE_MS = 150;
 
 /** Receives each distinct status and its JSON serialization (shared by every listener). */
 type Listener = (status: LiveStatus, frame: string) => void;
+
+/** A transcript the poll watches for writes. */
+interface PolledFile {
+	/** The mtime its stored rows were read at; 0 before the first. Only a committed ingest moves it. */
+	storedMs: number;
+	/** Set when the poll offers it to a sync and cleared when that stores it, so a sync that skipped it is repeated then. */
+	retryAt?: number;
+	/** Delay that led to `retryAt`; doubles up to the full resync interval while syncs keep skipping it. */
+	retryMs?: number;
+}
 
 /** One per process; owned by the dashboard server (see `startServer`). */
 export class StatsLive {
@@ -53,6 +69,7 @@ export class StatsLive {
 
 	#started = false;
 	#watcher: fs.FSWatcher | null = null;
+	#pollTimer: NodeJS.Timeout | null = null;
 	#fullSyncTimer: NodeJS.Timeout | null = null;
 	#debounceTimer: NodeJS.Timeout | null = null;
 	#maxWaitTimer: NodeJS.Timeout | null = null;
@@ -61,6 +78,10 @@ export class StatsLive {
 	#retryTimer: NodeJS.Timeout | null = null;
 	#lastVersionAt = 0;
 
+	/** Transcripts the watcher saw written, waiting for the debounce. */
+	#watched = new Set<string>();
+	#polled = new Map<string, PolledFile>();
+	#polling = false;
 	/** Queued work: specific files, or `"all"` for a full sync. */
 	#queued: Set<string> | "all" | null = null;
 	#syncing = false;
@@ -77,11 +98,13 @@ export class StatsLive {
 		return () => this.#listeners.delete(listener);
 	}
 
-	/** Begin background ingest: an immediate full sync, the transcript watcher, and periodic resyncs. Idempotent. */
+	/** Begin background ingest: an immediate full sync, the transcript watcher and poll, and periodic resyncs. Idempotent. */
 	start(): void {
 		if (this.#started) return;
 		this.#started = true;
 		this.#watch();
+		this.#pollTimer = setInterval(() => void this.#poll(), POLL_INTERVAL_MS);
+		this.#pollTimer.unref?.();
 		// Each full sync schedules the next when it ends (see #runSync).
 		this.requestSync();
 	}
@@ -90,6 +113,8 @@ export class StatsLive {
 		this.#started = false;
 		this.#watcher?.close();
 		this.#watcher = null;
+		clearInterval(this.#pollTimer ?? undefined);
+		this.#pollTimer = null;
 		for (const timer of [
 			this.#fullSyncTimer,
 			this.#debounceTimer,
@@ -102,6 +127,8 @@ export class StatsLive {
 		}
 		this.#fullSyncTimer = this.#debounceTimer = this.#maxWaitTimer = null;
 		this.#versionTimer = this.#progressTimer = this.#retryTimer = null;
+		this.#watched.clear();
+		this.#polled.clear();
 		this.#queued = null;
 	}
 
@@ -164,6 +191,9 @@ export class StatsLive {
 					}
 				},
 			});
+			for (const [file, storedMs] of getFileMtimes(files ?? Date.now() - POLL_WINDOW_MS)) {
+				if (this.#polled.get(file)?.storedMs !== storedMs) this.#polled.set(file, { storedMs });
+			}
 			this.#sync = {
 				...this.#sync,
 				phase: "idle",
@@ -266,15 +296,50 @@ export class StatsLive {
 		this.#emit();
 	}
 
+	/** Sync the polled transcripts written since their rows were stored, and stop polling gone and idle ones. */
+	async #poll(): Promise<void> {
+		// A poll's sync queued behind a failing full sync would replace its retry. Nothing is lost by waiting: what
+		// changed is still found on a later poll.
+		const busy = () => this.#syncing || this.#retryTimer !== null;
+		if (this.#polling || busy()) return;
+		this.#polling = true;
+		const changed: { file: string; polled: PolledFile }[] = [];
+		try {
+			await statSessionFiles([...this.#polled.keys()], (file, stat, error) => {
+				const polled = this.#polled.get(file);
+				// The watcher saw this write, so its debounce decides when to sync.
+				if (!polled || this.#watched.has(file)) return;
+				if (!stat) {
+					if (isEnoent(error)) this.#polled.delete(file);
+					return;
+				}
+				const { mtimeMs } = stat;
+				const now = Date.now();
+				const settled = mtimeMs === polled.storedMs;
+				if (mtimeMs < now - POLL_WINDOW_MS && (settled || polled.retryAt !== undefined)) this.#polled.delete(file);
+				else if (!settled && now >= (polled.retryAt ?? 0)) changed.push({ file, polled });
+			});
+		} finally {
+			this.#polling = false;
+		}
+		if (changed.length === 0 || busy() || !this.#started) return;
+		for (const { polled } of changed) {
+			polled.retryMs = polled.retryMs ? Math.min(polled.retryMs * 2, FULL_SYNC_INTERVAL_MS) : SYNC_RETRY_MS;
+			polled.retryAt = Date.now() + polled.retryMs;
+		}
+		this.requestSync(changed.map(({ file }) => file));
+	}
+
 	#watch(): void {
 		const root = getSessionsDir();
-		const pending = new Set<string>();
 		const flush = () => {
 			clearTimeout(this.#debounceTimer ?? undefined);
 			clearTimeout(this.#maxWaitTimer ?? undefined);
 			this.#debounceTimer = this.#maxWaitTimer = null;
-			const files = [...pending];
-			pending.clear();
+			const files = [...this.#watched];
+			this.#watched.clear();
+			// Polled even before anything of it is stored, so a sync that skips it is repeated.
+			for (const file of files) if (!this.#polled.has(file)) this.#polled.set(file, { storedMs: 0 });
 			this.requestSync(files);
 		};
 		try {
@@ -282,7 +347,7 @@ export class StatsLive {
 				// Same exclusions as a full scan: `local/` artifacts and `node_modules`
 				// are not transcript homes, and neither is a compress scratch copy.
 				if (!filename?.endsWith(".jsonl") || isExcludedTranscriptPath(filename)) return;
-				pending.add(path.join(root, filename));
+				this.#watched.add(path.join(root, filename));
 				clearTimeout(this.#debounceTimer ?? undefined);
 				this.#debounceTimer = setTimeout(flush, WATCH_DEBOUNCE_MS);
 				this.#maxWaitTimer ??= setTimeout(flush, WATCH_MAX_WAIT_MS);

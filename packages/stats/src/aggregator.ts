@@ -263,6 +263,21 @@ export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: 
 	});
 }
 
+/** Stat `files` a bounded batch at a time, visiting each in order with its stats, or null and the error. */
+export async function statSessionFiles(
+	files: readonly string[],
+	visit: (file: string, stat: fs.Stats | null, error?: unknown) => void,
+): Promise<void> {
+	for (let start = 0; start < files.length; start += SYNC_METADATA_FILES) {
+		const batch = files.slice(start, start + SYNC_METADATA_FILES);
+		const stats = await Promise.allSettled(batch.map(file => fs.promises.stat(file)));
+		for (const [index, stat] of stats.entries()) {
+			if (stat.status === "fulfilled") visit(batch[index], stat.value);
+			else visit(batch[index], null, stat.reason);
+		}
+	}
+}
+
 /** Recency tiers for {@link orderForIngest}, newest first. */
 const INGEST_TIERS_MS = [24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
 
@@ -280,21 +295,16 @@ const INGEST_TIERS_MS = [24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
 async function orderForIngest(files: string[]): Promise<string[]> {
 	const now = Date.now();
 	const ranked: { file: string; tier: number; born: number; index: number }[] = [];
-	for (let start = 0; start < files.length; start += SYNC_METADATA_FILES) {
-		const batch = files.slice(start, start + SYNC_METADATA_FILES);
-		const stats = await Promise.all(batch.map(file => fs.promises.stat(file).catch(() => null)));
-		for (let i = 0; i < batch.length; i++) {
-			const stat = stats[i];
-			const age = stat ? now - stat.mtimeMs : Number.POSITIVE_INFINITY;
-			const tier = INGEST_TIERS_MS.findIndex(limit => age <= limit);
-			ranked.push({
-				file: batch[i],
-				tier: tier === -1 ? INGEST_TIERS_MS.length : tier,
-				born: stat ? stat.birthtimeMs || stat.ctimeMs : 0,
-				index: start + i,
-			});
-		}
-	}
+	await statSessionFiles(files, (file, stat) => {
+		const age = stat ? now - stat.mtimeMs : Number.POSITIVE_INFINITY;
+		const tier = INGEST_TIERS_MS.findIndex(limit => age <= limit);
+		ranked.push({
+			file,
+			tier: tier === -1 ? INGEST_TIERS_MS.length : tier,
+			born: stat ? stat.birthtimeMs || stat.ctimeMs : 0,
+			index: ranked.length,
+		});
+	});
 	ranked.sort((a, b) => a.tier - b.tier || a.born - b.born || a.index - b.index);
 	return ranked.map(entry => entry.file);
 }
