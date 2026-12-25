@@ -222,6 +222,7 @@ describe("polyphonic graph voice bounds", () => {
 			engine.graph.storeGist(engine.graph.extractGist("Ada\tLovelace spoke.", "tab"), "tab");
 			expect(engine.graphVoice("Ada\nLovelace").map(result => result.memoryId)).toEqual(["line"]);
 			expect(engine.graphVoice("Ada\tLovelace").map(result => result.memoryId)).toEqual(["tab"]);
+			expect(engine.graphVoice(`Ada${"\t".repeat(25_000)}Lovelace`)).toEqual([]);
 		} finally {
 			engine.close();
 		}
