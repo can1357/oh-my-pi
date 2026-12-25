@@ -63,17 +63,15 @@ export type TurnPlan =
  * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
  * `recordedLedger` looks up a conversation's ledger, which still vouches for a checkpoint after local elisions
  * changed the visible messages its digest covers.
+ * `hasConversation` skips checkpoints whose conversation store is no longer available on disk.
  */
 export function planTurn(
 	messages: readonly Message[],
 	ledger: Ledger | undefined,
 	recordedLedger?: (conversationId: string) => Ledger | undefined,
+	hasConversation?: (conversationId: string) => boolean,
 ): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
-	) {
+	if (ledger && holdsLedgerPrefix(messages, ledger)) {
 		const tail = messages.slice(ledger.entries.length);
 		const first = tail[0];
 		const toolResult =
@@ -99,6 +97,7 @@ export function planTurn(
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
+		if (hasConversation && !hasConversation(payload.conversationId)) continue;
 		hash ??= new Bun.CryptoHasher("sha256");
 		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
 		if (hash.copy().digest("hex") !== payload.digest) {
@@ -127,15 +126,26 @@ function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Mess
 	hash.update("\n");
 }
 
-/** The agy conversation the newest Antigravity CLI step ran in. */
-export function latestConversationId(messages: readonly Message[]): string | undefined {
+/** Unique agy conversation ids referenced in `messages`, newest first. */
+export function conversationIds(messages: readonly Message[]): string[] {
+	const ids: string[] = [];
+	const seen = new Set<string>();
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index]!;
-		if (message.role === "assistant" && message.providerPayload?.type === "antigravityCli") {
-			return message.providerPayload.conversationId;
-		}
+		if (message.role !== "assistant" || message.providerPayload?.type !== "antigravityCli") continue;
+		const id = message.providerPayload.conversationId;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		ids.push(id);
 	}
-	return undefined;
+	return ids;
+}
+
+/** Whether `ledger`'s entries match a strict prefix of `messages`. */
+export function holdsLedgerPrefix(messages: readonly Message[], ledger: Ledger): boolean {
+	return (
+		messages.length > ledger.entries.length && ledger.entries.every((entry, index) => holds(entry, messages[index]!))
+	);
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */

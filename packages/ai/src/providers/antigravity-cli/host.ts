@@ -47,10 +47,11 @@ import {
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
+	conversationIds,
+	holdsLedgerPrefix,
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
-	latestConversationId,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
@@ -325,14 +326,39 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
-			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
-			const recordedLedger = (id: string): Ledger | undefined => this.#recordedLedger(id)?.ledger;
-			let plan = planTurn(context.messages, this.#ledger, recordedLedger);
+			const locations = new Map<string, string | undefined>();
+			const locate = (id: string): string | undefined => {
+				if (locations.has(id)) return locations.get(id);
+				const found = locateConversation(this.#geminiDir, id);
+				locations.set(id, found);
+				return found;
+			};
+			const hasConversation = (id: string): boolean => {
+				try {
+					return locate(id) !== undefined;
+				} catch (error) {
+					logger.debug("Antigravity CLI conversation store is unreadable", { error: String(error) });
+					return false;
+				}
+			};
+			const recordedLedger = (id: string): { from: string; ledger: Ledger } | undefined => {
+				try {
+					const from = locate(id);
+					const ledger = from ? readLedger(from, id) : undefined;
+					return from && ledger ? { from, ledger } : undefined;
+				} catch (error) {
+					logger.debug("Antigravity CLI conversation ledger is unreadable", { error: String(error) });
+					return undefined;
+				}
+			};
+			const lookupLedger = (id: string): Ledger | undefined => recordedLedger(id)?.ledger;
+			const reattached = !this.#ledger ? this.#reattach(context.messages, recordedLedger) : undefined;
+			let plan = planTurn(context.messages, this.#ledger, lookupLedger, hasConversation);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				// When this session owns the store in the current account directory and no rows follow the checkpoint,
 				// resuming in place preserves the conversation id (and prompt cache) without a fork.
-				const exact = planTurn(context.messages, undefined, recordedLedger);
+				const exact = planTurn(context.messages, undefined, lookupLedger, hasConversation);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
 					if (
 						reattached.ownerMatches &&
@@ -360,7 +386,7 @@ export class AgyHost implements ProviderSessionState {
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
-				plan = planTurn(context.messages, undefined, recordedLedger);
+				plan = planTurn(context.messages, undefined, lookupLedger, hasConversation);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
@@ -379,7 +405,7 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
 			} else if (plan.kind === "restore") {
 				try {
-					const from = locateConversation(this.#geminiDir, plan.conversationId);
+					const from = locate(plan.conversationId);
 					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
 					const { checkpoint, digest } = plan;
 					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));
@@ -651,38 +677,31 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	/** The ledger recorded for conversation `id` and the account directory that holds it; undefined when unreadable. */
-	#recordedLedger(id: string): { from: string; ledger: Ledger } | undefined {
-		try {
-			const from = locateConversation(this.#geminiDir, id);
-			const ledger = from ? readLedger(from, id) : undefined;
-			return from && ledger ? { from, ledger } : undefined;
-		} catch (error) {
-			logger.debug("Antigravity CLI conversation ledger is unreadable", { error: String(error) });
-			return undefined;
-		}
-	}
-
 	/**
-	 * Without a live ledger, take up the on-disk conversation the newest step ran in, as its
-	 * recorded ledger describes it; `planTurn` resumes it only while that ledger still holds.
+	 * Without a live ledger, take up the newest on-disk conversation whose recorded ledger still holds
+	 * as a prefix of `messages`, skipping deleted or diverged references (such as earlier side turns).
 	 * The store may also hold the input of a prompt that failed after the ledger was recorded;
 	 * resuming then delivers that input again.
 	 */
-	#reattach(messages: readonly Message[]): { conversationId: string; ownerMatches: boolean } | undefined {
-		const id = latestConversationId(messages);
-		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
-		// step failed before any published step named it.
-		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return undefined;
-		const recorded = this.#recordedLedger(id);
-		if (!recorded) return undefined;
-		const { from, ledger } = recorded;
-		const ownerId = this.#session?.ownerId;
-		const ownerMatches = from === this.#geminiDir && ownerId !== undefined && ledger.ownerSessionId === ownerId;
-		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey: "", loaded: false };
-		this.#ledger = ledger;
-		this.#recorded = { conversationId: id, entries: ledger.entries.length };
-		return { conversationId: id, ownerMatches };
+	#reattach(
+		messages: readonly Message[],
+		recordedLedger: (id: string) => { from: string; ledger: Ledger } | undefined,
+	): { conversationId: string; ownerMatches: boolean } | undefined {
+		for (const id of conversationIds(messages)) {
+			// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
+			// step failed before any published step named it.
+			if (this.#conversation?.loaded && this.#conversation.id !== id) continue;
+			const recorded = recordedLedger(id);
+			if (!recorded || !holdsLedgerPrefix(messages, recorded.ledger)) continue;
+			const { from, ledger } = recorded;
+			const ownerId = this.#session?.ownerId;
+			const ownerMatches = from === this.#geminiDir && ownerId !== undefined && ledger.ownerSessionId === ownerId;
+			if (this.#conversation?.id !== id) this.#conversation = { id, systemKey: "", loaded: false };
+			this.#ledger = ledger;
+			this.#recorded = { conversationId: id, entries: ledger.entries.length };
+			return { conversationId: id, ownerMatches };
+		}
+		return undefined;
 	}
 
 	/**
