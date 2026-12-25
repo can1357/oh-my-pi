@@ -85,6 +85,8 @@ export const IMMINENT_RESET_EXPIRY_MS = 5 * 60_000;
 export const SALVAGE_MIN_USED_FRACTION = 0.25;
 /** Retry spacing after a non-terminal consume outcome, except during imminent-expiry salvage. */
 export const REDEEM_RETRY_DEFER_MS = 30 * 60_000;
+/** How long a declined expiring-reset prompt stays quiet. */
+const ASK_AGAIN_MS = 60 * 60_000;
 
 /** Report must be no older than the 5-min usage cache TTL plus slack. */
 export const REPORT_FRESHNESS_MS = 10 * 60_000;
@@ -676,6 +678,15 @@ export function salvageAttemptKey(accountKey: string, creditExpiresAtMs: number)
 }
 
 /**
+ * Whether to ask again about an expiring reset declined at `declinedAtMs`: every
+ * {@link ASK_AGAIN_MS}, then once in its last {@link IMMINENT_RESET_EXPIRY_MS}.
+ */
+export function mayAskAgain(nowMs: number, declinedAtMs: number, creditExpiresAtMs: number): boolean {
+	const lastChanceAtMs = creditExpiresAtMs - IMMINENT_RESET_EXPIRY_MS;
+	return nowMs >= lastChanceAtMs ? declinedAtMs < lastChanceAtMs : nowMs - declinedAtMs >= ASK_AGAIN_MS;
+}
+
+/**
  * Overlay LIVE per-account credit state (from the dedicated
  * `rate-limit-reset-credits` route) onto usage reports before a blocked pass.
  *
@@ -805,6 +816,9 @@ export interface ResetRecoveryResult {
  *   await a fire-and-forget sweep instead of polling).
  * - `notifiedKeys`: headless "run /usage reset" notices already emitted, so a
  *   5-minute sweep cadence can't spam the transcript.
+ * - `declinedAtByKey`: when the user last declined each expiring-reset prompt (see
+ *   {@link mayAskAgain}). Kept apart from `deferredUntilByKey`, which also holds
+ *   back blocked restores and spends the user has since allowed.
  */
 export interface CodexAutoRedeemCoordinator {
 	attemptedKeys: Set<string>;
@@ -818,6 +832,7 @@ export interface CodexAutoRedeemCoordinator {
 	/** Settlement of the most recently scheduled sweep (never rejects). */
 	sweepPromise: Promise<void> | undefined;
 	notifiedKeys: Set<string>;
+	declinedAtByKey: Map<string, number>;
 }
 
 /** Fresh, empty coordinator: backs the process-wide default; inject one per test for isolation. */
@@ -831,6 +846,7 @@ export function createCodexAutoRedeemCoordinator(): CodexAutoRedeemCoordinator {
 		lastSweepAt: 0,
 		sweepPromise: undefined,
 		notifiedKeys: new Set(),
+		declinedAtByKey: new Map(),
 	};
 }
 

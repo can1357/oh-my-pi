@@ -786,6 +786,61 @@ describe("Claude saved-reset trigger integration", () => {
 			});
 		});
 
+		it.each(["Not now", undefined])(
+			"asks again about an expiring reset only an hour after %p, and once in its last 5 minutes",
+			async answer => {
+				const start = Date.now();
+				let now = start;
+				vi.spyOn(Date, "now").mockImplementation(() => now);
+				const status = claudeStatus(false, 3 * HOUR);
+				const report = withInventory(claudeReport(0.5), status);
+				status.report = report;
+				const asked: number[] = [];
+				const { coordinator, targets, sweep } = heartbeat(status, {
+					report,
+					autoRedeem: "unset",
+					consent: async () => {
+						asked.push((now - start) / 60_000);
+						return answer;
+					},
+				});
+
+				for (const minute of [0, 5, 59, 61, 119, 121, 126, 174, 176, 178]) {
+					now = start + minute * 60_000;
+					report.fetchedAt = now;
+					coordinator.lastSweepAt = 0;
+					await sweep();
+				}
+
+				expect(asked).toEqual([0, 61, 121, 176]);
+				expect(targets).toEqual([]);
+			},
+		);
+
+		// A block clearing within minBlockedMinutes is planned as an expiring reset, not as a blocked account.
+		it.each([
+			["days", 72 * HOUR],
+			["40 minutes", 40 * 60_000],
+		])("still asks on a limit that clears in %s after its expiring reset was declined", async (_, clearsInMs) => {
+			const status = claudeStatus(true);
+			const report = withInventory(claudeReport(1, clearsInMs), status);
+			status.report = report;
+			const answers = ["Not now", "Redeem once"];
+			const { session, targets, run, sweep } = heartbeat(status, {
+				report,
+				blocked: true,
+				autoRedeem: "unset",
+				consent: async () => answers.shift(),
+			});
+			mockSchedulerWaitWithClock();
+
+			await sweep();
+			expect(targets).toEqual([]);
+			await run("trigger a Claude usage limit");
+			expect(targets).toEqual([TARGET]);
+			expectEnded(session, "stop");
+		});
+
 		it("still asks before spending an imminent reset when a prompt UI is available", async () => {
 			const status = claudeStatus(false, 4 * 60_000);
 			const report = withInventory(claudeReport(0.5), status);

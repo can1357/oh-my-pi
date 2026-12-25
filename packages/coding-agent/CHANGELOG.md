@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Answering `Not now` to "Spend a saved rate-limit reset?" for an expiring reset now keeps it quiet for an hour instead of asking again within minutes ([#24302](https://github.com/can1357/oh-my-pi/pull/24302) by [@ChristopherClemm](https://github.com/ChristopherClemm)).
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))

@@ -79,6 +79,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		authStorage.keys.setRuntime("openai-codex", "test-key");
 		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL });
 		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [codexReport()]);
+		const expiresAt = new Date(Date.now() + creditExpiresInMs).toISOString();
 		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [
 			{
 				provider: "openai-codex",
@@ -91,7 +92,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 					{
 						id: "credit-1",
 						status: "available",
-						expiresAt: new Date(Date.now() + creditExpiresInMs).toISOString(),
+						expiresAt,
 					},
 				],
 			},
@@ -143,7 +144,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, targets, notices };
+		return { session, coordinator, targets, notices };
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
@@ -194,6 +195,25 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		expect(elicitations).toEqual([]);
 		expect(targets).toEqual([]);
 		expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
+	});
+
+	it("asks again about a declined expiring reset only after an hour", async () => {
+		const start = Date.now();
+		let now = start;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const { session, coordinator, targets } = buildSession(6 * HOUR, true);
+		const elicitations = await attachAcpClient(session, true);
+		const askedAt: number[] = [];
+		for (const minute of [0, 5, 59, 61, 119, 122]) {
+			now = start + minute * MINUTE;
+			coordinator.lastSweepAt = 0;
+			const before = elicitations.length;
+			await session.fetchUsageReports();
+			await coordinator.sweepPromise;
+			if (elicitations.length > before) askedAt.push(minute);
+		}
+		expect(askedAt).toEqual([0, 61, 122]);
+		expect(targets).toEqual([]);
 	});
 
 	it("still asks an ACP client with form elicitation about a reset about to expire", async () => {
