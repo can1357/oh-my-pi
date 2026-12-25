@@ -6552,7 +6552,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Security settings apply at once, warm cache or not: Hide Secrets re-keys the obfuscator,
 		// `security.enabled` gates its tools, and either change is a forced head fold, so the guidance
-		// the prompt renders for them reaches the model with the first request they shape.
+		// the prompt renders for them reaches the model with the first request they shape. A replayed
+		// prompt (`systemPromptReplay`) keeps the guidance it was copied with.
 		cfgSecuritySettings.listen(session, async (current, previous) => {
 			if (current.secrets !== previous.secrets) {
 				try {

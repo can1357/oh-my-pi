@@ -2279,7 +2279,8 @@ export class SessionTools {
 	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
 	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
 	 * this version renders different bytes, and an identical render keeps its cache. So does a head
-	 * rendered under other security settings: they changed while the session was closed.
+	 * rendered under other security settings: they changed while the session was closed. A cold-revived
+	 * subagent folds too, but its renderer replays the persisted prompt, so its guidance stays.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
 		const sameSecurity =
