@@ -2608,7 +2608,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							details: { ...literalEntry.details, notes: [note, ...literalEntry.details.notes] },
 							output: `[${note}]\n${literalEntry.output}`,
 						},
-						programmatic,
+						{ programmatic },
 					);
 				};
 				let entry: ReadUrlEntry;
@@ -2635,7 +2635,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					const reason = isFailedReadUrlMethod(entry.details.method)
 						? "could not be fetched"
 						: "returned no content";
-					return await literal(reason).catch(() => readUrlEntryResult(this.session, entry, programmatic));
+					return await literal(reason).catch(() => readUrlEntryResult(this.session, entry, { programmatic }));
 				}
 				const selected = () =>
 					buildInMemorySelectorResult(this.session, entry.content, urlSel, {
@@ -2656,7 +2656,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				media: this.#fetchableMedia(),
 			});
 			if (entry.media) return this.#readFetchedMedia(entry, entry.media, mediaTarget?.sel, signal);
-			return readUrlEntryResult(this.session, entry, programmatic);
+			return readUrlEntryResult(this.session, entry, { programmatic });
 		}
 
 		// Handle native OMP URLs and custom-scheme resources advertised by MCP servers.

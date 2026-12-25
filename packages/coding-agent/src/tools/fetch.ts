@@ -22,7 +22,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
-import { DEFAULT_MAX_BYTES, noTruncResult, truncateHead, truncateHeadBytes } from "./streaming-output";
+import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { resolveGitlabApiToken } from "../utils/gitlab";
@@ -744,12 +744,12 @@ export function isFailedReadUrlMethod(method: string): boolean {
 export async function readUrlEntryResult(
 	session: ToolSession,
 	entry: ReadUrlEntry,
-	programmatic: boolean,
+	options: { programmatic: boolean },
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	let truncation = programmatic
-		? noTruncResult(entry.output)
+	let truncation = options.programmatic
+		? undefined
 		: truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
-	if (truncation.firstLineExceedsLimit) {
+	if (truncation?.firstLineExceedsLimit) {
 		// `truncateHead` keeps whole lines only, so a minified page's first line left the body empty.
 		// Show that line's head instead, as file reads do; the budget's bytes all lie inside it.
 		const preview = truncateHeadBytes(entry.output, DEFAULT_MAX_BYTES);
@@ -762,18 +762,16 @@ export async function readUrlEntryResult(
 			outputBytes: preview.bytes,
 		};
 	}
-	const needsArtifact = truncation.truncated;
-	const artifactId = needsArtifact ? (await persistReadUrlArtifact(session, entry.output))?.id : undefined;
+	const cut = truncation?.truncated ? truncation : undefined;
+	const artifactId = cut && (await persistReadUrlArtifact(session, entry.output))?.id;
 	const details: ReadUrlToolDetails = {
 		...entry.details,
-		truncated: Boolean(entry.details.truncated || needsArtifact),
+		truncated: Boolean(entry.details.truncated || cut),
 	};
-	const content: Array<TextContent | ImageContent> = [
-		{ type: "text", text: needsArtifact ? truncation.content : entry.output },
-	];
+	const content: Array<TextContent | ImageContent> = [{ type: "text", text: cut ? cut.content : entry.output }];
 	if (entry.image) content.push({ type: "image", data: entry.image.data, mimeType: entry.image.mimeType });
 
 	const builder = toolResult(details).content(content).sourceUrl(details.finalUrl);
-	if (needsArtifact) builder.truncation(truncation, { direction: "head", artifactId });
+	if (cut) builder.truncation(cut, { direction: "head", artifactId });
 	return builder.done();
 }
