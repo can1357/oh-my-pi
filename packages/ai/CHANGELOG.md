@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `OLOSTEP_API_KEY` as the env key for the `olostep` provider
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
