@@ -21,7 +21,7 @@ export const LOG_SINK_KIND = "log-sink";
 /** Methods of the main thread's log sink. */
 export type LogSinkProtocol = {
 	/** Write every record received so far (synchronous; backs a worker's `logger.flush()`). */
-	flush: RpcMethod<[], void>;
+	flush: RpcMethod<[], boolean>;
 };
 
 /** Boot globals of {@link loggerThreadService}. */
@@ -33,8 +33,8 @@ export interface LoggerServiceGlobals {
 /** Main-thread log sink of worker records; crosses to workers by reference. */
 export class MainLogSink {
 	/** Write main's buffered records now. */
-	flush(): void {
-		logger.flush();
+	flush(): boolean {
+		return logger.flush();
 	}
 }
 
@@ -49,8 +49,8 @@ export class RemoteLogSink {
 	}
 
 	/** Block until main wrote every record posted before this call. */
-	flush(): void {
-		this.#remote.callSync("flush");
+	flush(): boolean {
+		return this.#remote.callSync("flush");
 	}
 }
 

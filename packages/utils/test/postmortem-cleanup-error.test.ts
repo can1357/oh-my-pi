@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,7 +35,8 @@ ${source}`,
 		// Process-level regressions can hang the child; the watchdog bounds the fixture without slowing green runs.
 		// Generous: a cold bun spawn transpiling the pi-utils module graph can take seconds on a loaded CI runner.
 		const watchdog = Bun.sleep(15_000).then(() => {
-			proc.kill();
+			// A thread blocked in a write runs no SIGTERM handler.
+			proc.kill("SIGKILL");
 			return -999;
 		});
 		const [stdout, stderr, exitCode] = await Promise.all([
@@ -158,6 +159,155 @@ describe("postmortem expected cleanup errors", () => {
 		if (exitCode === 0) expect(result.stdout).toContain("survived");
 		for (const text of present) expect(result.stderr).toContain(text);
 		for (const text of absent) expect(result.stderr).not.toContain(text);
+	});
+
+	/** Logs to a full pipe, on which a write waits as on a stuck disk. */
+	const stuckLog = (logs: string) => `import { logger } from "${postmortemModuleUrl}";
+				const day = new Date();
+				const date = [day.getFullYear(), day.getMonth() + 1, day.getDate()].map(part => String(part).padStart(2, "0")).join("-");
+				const pipe = \`${logs}/omp.\${date}.\${process.pid}.log\`;
+				Bun.spawnSync(["mkfifo", pipe]);
+				const reader = fs.openSync(pipe, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+				try { for (;;) fs.writeSync(reader, Buffer.alloc(4096)); } catch {}
+				logger.setTransports({ console: false, file: ${JSON.stringify(logs)} });
+				logger.setBackgroundWrites(true);`;
+
+	it.skipIf(onWindows)(
+		"prints the whole error when the log could not take it",
+		async () => {
+			const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+			try {
+				const result = await runProbe(`${stuckLog(logs)}
+				for (const stream of [process.stdin, process.stdout, process.stderr]) {
+					Object.defineProperty(stream, "isTTY", { value: true });
+				}
+				logger.warn("x".repeat(200_000));
+				function whereItBroke() { return new Error("boom-cause"); }
+				await postmortem.fatal(whereItBroke());`);
+				expect(result.exitCode).toBe(1);
+				expect(result.stderr).toContain("boom-cause");
+				expect(result.stderr).toContain("whereItBroke");
+				expect(result.stderr).not.toContain("Details:");
+			} finally {
+				await rm(logs, { recursive: true, force: true });
+			}
+		},
+		20_000,
+	);
+
+	it.each([
+		[
+			"the UI stopped before a full disk",
+			"logger.setBackgroundWrites(true); logger.setBackgroundWrites(false);",
+			true,
+		],
+		["the disk is full and no UI ever ran", "", true],
+		["the error cannot be serialized", "", false],
+	])("prints the whole error instead of naming a log without it when %s", async (_name, setup, diskFull) => {
+		const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+		try {
+			const result = await runProbe(`import { logger } from "${postmortemModuleUrl}";
+				for (const stream of [process.stdin, process.stdout, process.stderr]) {
+					Object.defineProperty(stream, "isTTY", { value: true });
+				}
+				logger.setTransports({ console: false, file: ${JSON.stringify(logs)} });
+				logger.warn("opens the log");
+				${setup}
+				const { writeSync } = fs;
+				if (${diskFull}) spyOn(fs, "writeSync").mockImplementation(((fd: number, ...rest: [string]) => {
+					if (fd > 2) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					return writeSync(fd, ...rest);
+				}) as typeof fs.writeSync);
+				function whereItBroke() { return Object.assign(new Error("boom-cause"), ${diskFull} ? {} : { id: 1n }); }
+				await postmortem.fatal(whereItBroke());`);
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr).toContain("boom-cause");
+			expect(result.stderr).toContain("whereItBroke");
+			expect(result.stderr).not.toContain("Details:");
+		} finally {
+			await rm(logs, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(onWindows).each([
+		["while the UI runs", `logger.info("buffered");`],
+		["after the UI stopped", `logger.info("buffered"); logger.setBackgroundWrites(false);`],
+		["the first one logged, after the UI stopped", `logger.setBackgroundWrites(false); logger.info("buffered");`],
+		[
+			"after the UI stopped, with a cleanup that outlasts the flush timer",
+			`logger.info("buffered"); logger.setBackgroundWrites(false); await Bun.sleep(1_500);`,
+		],
+		[
+			"after the UI stopped, with a full buffer",
+			`logger.setBackgroundWrites(false); for (let i = 0; i < 70; i++) logger.info("x".repeat(1_000));`,
+		],
+	])(
+		"exits although the log cannot take a buffered record, %s",
+		async (_name, source) => {
+			const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+			try {
+				const result = await runProbe(`${stuckLog(logs)}
+				${source}
+				const exitAt = performance.now();
+				process.on("exit", () => fs.writeSync(1, String(performance.now() - exitAt)));
+				process.exit(0);`);
+				expect(result.exitCode).toBe(0);
+				expect(Number(result.stdout)).toBeLessThan(5_000);
+			} finally {
+				await rm(logs, { recursive: true, force: true });
+			}
+		},
+		20_000,
+	);
+
+	it("saves records buffered or logged during a normal exit", async () => {
+		const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+		try {
+			const result = await runProbe(`import { logger } from "${postmortemModuleUrl}";
+				logger.setTransports({ console: false, file: ${JSON.stringify(logs)} });
+				logger.setBackgroundWrites(true);
+				logger.info("buffered-before-exit");
+				process.on("exit", () => {
+					logger.debug("logged-during-exit");
+					logger.warn("warned-during-exit");
+				});
+				process.exit(0);`);
+			expect(result.exitCode).toBe(0);
+			const saved = await Promise.all((await readdir(logs)).map(name => Bun.file(join(logs, name)).text()));
+			expect(
+				saved
+					.join("")
+					.trim()
+					.split("\n")
+					.map(line => JSON.parse(line).message),
+			).toEqual(["buffered-before-exit", "logged-during-exit", "warned-during-exit"]);
+		} finally {
+			await rm(logs, { recursive: true, force: true });
+		}
+	});
+
+	it("names the log file that holds the fatal record when a rotation was due behind a background write", async () => {
+		const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+		try {
+			const result = await runProbe(`import { logger } from "${postmortemModuleUrl}";
+				for (const stream of [process.stdin, process.stdout, process.stderr]) {
+					Object.defineProperty(stream, "isTTY", { value: true });
+				}
+				logger.setTransports({ console: false, file: ${JSON.stringify(logs)} });
+				logger.setBackgroundWrites(true);
+				queueMicrotask(() => {
+					// Fills the log past its 10 MiB limit, so the next record belongs to the next file.
+					logger.warn("x".repeat(10 * 1024 * 1024));
+					throw new Error("fatal behind a rotation");
+				});
+				await Promise.withResolvers<void>().promise;`);
+			expect(result.exitCode).toBe(1);
+			const file = /^Details: (.+)$/m.exec(result.stderr)?.[1];
+			expect(file, result.stderr).toBeDefined();
+			expect((await Bun.file(file!).text()).includes("fatal behind a rotation"), file).toBe(true);
+		} finally {
+			await rm(logs, { recursive: true, force: true });
+		}
 	});
 
 	it("prints recovery commands for a session that fatal cleanup saved, after the async handoff", async () => {

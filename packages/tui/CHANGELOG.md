@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Typing no longer freezes while a log record waits for a slow disk. ([#24192](https://github.com/can1357/oh-my-pi/pull/24192) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

@@ -6967,6 +6967,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
 				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
+				// Replacing the image emits no exit event, on which waiting log records are otherwise written.
+				logger.flush();
 				execReplace(cmd[0], cmd, env, []); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
