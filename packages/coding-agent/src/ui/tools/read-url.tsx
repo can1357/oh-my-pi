@@ -10,7 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { parseLineRanges } from "../../tools/line-ranges";
+import { repairCollapsedScheme, tryExtractEmbeddedUrlSelector } from "../../tools/details/fetch";
 import { formatFullOutputReference, type OutputMeta } from "../../tools/output-meta-format";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
@@ -62,53 +62,12 @@ export interface ReadUrlTerm {
 /** Lines the preview text shows. */
 const PREVIEW_LINES = 12;
 
-/** Whether `value` reads as an http(s) URL (`https://…`, `www.…`). */
-export function isReadableUrlPath(value: string): boolean {
-	return /^https?:\/\/?/i.test(value) || /^www\./i.test(value);
-}
-
-/** Restore the double slash of a collapsed `http:/x` scheme. */
-function repairScheme(value: string): string {
-	const match = value.match(/^(https?):\/(?!\/)/i);
-	return match ? `${match[1]}://${value.slice(match[0].length)}` : value;
-}
-
-function isSelectorToken(token: string): boolean {
-	if (token.toLowerCase() === "raw") return true;
-	if (/^-\d+$/.test(token)) return Number.parseInt(token.slice(1), 10) > 0;
-	try {
-		const start = parseLineRanges(token)?.[0].startLine;
-		return start !== undefined && Number.isFinite(start);
-	} catch {
-		return false;
-	}
-}
-
-/** Trailing `:selector` tokens of a URL path (`raw`, `-20`, `10-20`), left to right. */
-function embeddedSelectors(value: string): { path: string; sels: string[] } | undefined {
-	let base = value;
-	const sels: string[] = [];
-	while (true) {
-		const at = base.lastIndexOf(":");
-		if (at <= 0) break;
-		const token = base.slice(at + 1);
-		const rest = base.slice(0, at);
-		if (!isReadableUrlPath(rest) || !isSelectorToken(token)) break;
-		try {
-			new URL(rest.startsWith("http://") || rest.startsWith("https://") ? rest : `https://${rest}`);
-		} catch {
-			break;
-		}
-		sels.unshift(token);
-		base = rest;
-	}
-	return sels.length > 0 ? { path: base, sels } : undefined;
-}
+export { isReadableUrlPath } from "../../tools/details/read";
 
 /** The URL a read targets (selectors peeled off unless several real ones apply). */
 function linkTarget(input: string): string {
-	const repaired = repairScheme(input);
-	const embedded = embeddedSelectors(repaired);
+	const repaired = repairCollapsedScheme(input);
+	const embedded = tryExtractEmbeddedUrlSelector(repaired);
 	if (embedded && embedded.sels.filter(token => token.toLowerCase() !== "raw").length > 1) return input;
 	return embedded?.path ?? repaired;
 }
