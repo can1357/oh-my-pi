@@ -10,6 +10,7 @@
 
 - `logger.setBackgroundWrites(true)` writes log records off the calling thread, for processes that read keys. ([#24192](https://github.com/can1357/oh-my-pi/pull/24192) by [@Xytronix](https://github.com/Xytronix))
 - `logger.flush()` returns false when a record may not have reached the log file. ([#24192](https://github.com/can1357/oh-my-pi/pull/24192) by [@Xytronix](https://github.com/Xytronix))
+- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

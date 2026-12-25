@@ -41,6 +41,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult, MCPManagerApi } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
+import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -194,14 +195,16 @@ export type UsageFallbackConfirmer = (confirmation: UsageFallbackConfirmation, s
 
 /** Identifies a retry fallback chain already entered during startup model resolution. */
 export interface InitialRetryFallbackState {
-	/** Role whose configured primary was unavailable. */
+	/** Chain key that produced this fallback: a model role or a selector. */
 	role: string;
 	/** Configured primary selector retained for restoration when it becomes available. */
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
+	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
+	/** Only for usage fallbacks: earliest reported reset in epoch ms, shown to the user, or null when none was reported. */
+	usageResetAt?: number | null;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
@@ -387,9 +390,11 @@ export interface AgentSessionConfig {
 	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	/** What the main loop's {@link transformProviderContext} did with images; its evictions are saved with each reply. */
+	sentImages?: SentImages;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
-	 * conversation, so it gets its own transform state (the date/cwd reminder).
+	 * conversation, so it gets its own transform state (the date/cwd reminder, sent images).
 	 * Without it, advisors share {@link transformProviderContext}.
 	 */
 	createAdvisorTransformProviderContext?: () => (

@@ -299,8 +299,8 @@ export function screenshotQuality(opts: ScreenshotOptions): number | undefined {
 }
 
 /**
- * Longest edge of a model-visible screenshot: the most an Anthropic request carrying more than 20 images
- * allows per image. The provider boundary shrinks a larger one to it without the tool hearing of it, which
+ * Longest edge of a model-visible screenshot: what the Anthropic Messages API client shrinks images to past 20 per
+ * request, for models without a `many-image-max-edge` rule. The provider boundary shrinks a larger one to it without the tool hearing of it, which
  * would move every position read off the image.
  */
 const SCREENSHOT_MAX_EDGE = 2000;
