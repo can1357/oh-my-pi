@@ -23,7 +23,7 @@ import type { AuthStorage } from "../../session/auth-storage";
 
 /**
  * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
- * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
+ * `usage.refreshInterval` off, invalidate endpoint results first. Header-only quota remains available.
  */
 export async function requestUsageReports(session: {
 	settings: Settings;

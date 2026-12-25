@@ -142,13 +142,17 @@ export interface UsageServiceDeps {
 
 type UsageReportsOptions = NonNullable<Parameters<UsageApi["reports"]>[0]>;
 
+function isEnvHeaderReport(report: UsageReport, request: UsageRequestDescriptor): boolean {
+	return request.credential.type === "api_key" && report.metadata?.source === "ratelimit-headers";
+}
+
 /** A partial header update advances fetchedAt for the report, not for every window. */
 function currentEnvHeaderReport(
 	report: UsageReport | null,
 	request: UsageRequestDescriptor,
 	now: number,
 ): UsageReport | null {
-	if (request.credential.type !== "api_key" || report?.metadata?.source !== "ratelimit-headers") return report;
+	if (!report || !isEnvHeaderReport(report, request)) return report;
 	if (!Array.isArray(report.limits)) return null;
 	const limits = report.limits.filter(limit => (windowResetAt(limit.window) ?? Infinity) > now);
 	if (limits.length === 0) return null;
@@ -580,9 +584,10 @@ export class UsageService implements UsageApi {
 		const providerImpl = this.providerFor(request.provider);
 		const floor = providerImpl?.minRefreshIntervalMs ?? 0;
 		const interval = this.#refreshIntervalMs;
-		// A refresh asked while a 429 held the endpoint is still owed to reports fetched before it.
+		// A deferred refresh supersedes earlier endpoint results. Independent response
+		// headers remain a fallback if the probe fails after the hold.
 		const owedRefresh = (report: UsageReport | null | undefined): boolean =>
-			!!report && report.fetchedAt <= this.#deps.cache.heldRefreshAt(request);
+			!!report && !isEnvHeaderReport(report, request) && report.fetchedAt <= this.#deps.cache.heldRefreshAt(request);
 		if (
 			cached &&
 			cached.expiresAt > now &&
@@ -1411,7 +1416,8 @@ export class UsageService implements UsageApi {
 	}
 
 	/**
-	 * Discard cached usage reports before a user-requested refresh. The next
+	 * Discard endpoint reports before a user-requested refresh, preserving
+	 * header-only quota for environment tokens. The next
 	 * read probes upstream serially per provider unless a failure cooldown is
 	 * active. Failed probes never replay an invalidated last-good snapshot. An
 	 * endpoint a 429 is holding keeps its reports until the hold ends, since
