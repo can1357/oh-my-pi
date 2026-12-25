@@ -50,6 +50,7 @@ import {
 	fillSmallGaps,
 	foldDividers,
 	keepCommitHeaders,
+	labelsOf,
 	lineShape,
 	uniformShape,
 	COMMIT,
@@ -586,6 +587,7 @@ async function shapeSubject(
 	const diff = isDiff(raw);
 	// Renames, mode changes and binary diffs can name files without any unified hunks.
 	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
+	const labels = input.tool === "bash" ? labelsOf(lines, headers, witnessed) : undefined;
 	const capLines = !short;
 	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + LINE_MARKER : l.length));
 	let shown = 0;
@@ -683,6 +685,7 @@ async function shapeSubject(
 			tail: 4,
 			table,
 			diff: headers,
+			labels,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {
