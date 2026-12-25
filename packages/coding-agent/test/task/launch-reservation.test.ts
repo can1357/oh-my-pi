@@ -7,7 +7,7 @@ import {
 	LAUNCH_CLEANUP_DEADLINE_MS,
 	releaseLaunchAfter,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { taskResult } from "../helpers/Ucodingagen10";
@@ -91,6 +91,29 @@ describe("launch reservations", () => {
 		vi.advanceTimersByTime(1);
 		expect(registry.reserveLaunch("Hung")).toBeString();
 	});
+});
+
+it("a finished run names its agent right before it hands it to the lifecycle", async () => {
+	const { session } = fakeSession();
+	mockCreateAgentSession(() => {
+		AgentRegistry.global().register({ id: "Kept", displayName: "task", kind: "sub", session, status: "running" });
+		return session;
+	});
+	let handedOver: AgentRef | undefined;
+	let adoptedYet: boolean | undefined;
+	await runSubprocess(
+		executorOptions({
+			id: "Kept",
+			artifactsDir,
+			onAdopting: agent => {
+				handedOver = agent;
+				adoptedYet = AgentLifecycleManager.global().has("Kept", agent);
+			},
+		}),
+	);
+	expect(handedOver).toBe(AgentRegistry.global().get("Kept"));
+	expect(adoptedYet).toBe(false);
+	expect(AgentLifecycleManager.global().has("Kept", handedOver)).toBe(true);
 });
 
 describe("a launch refused for an id a live agent holds", () => {

@@ -1,11 +1,13 @@
 /**
  * Small pieces the runtime thread services share: callback and unsubscribe
- * shapes as they cross a link, quiet settling of fire-and-forget calls, and
- * per-worker cleanup of registrations workers made on main objects.
+ * shapes as they cross a link, quiet settling of fire-and-forget calls,
+ * per-worker cleanup of registrations workers made on main objects, and
+ * holding a worker while main awaits a call into it.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ThreadId } from "../identity";
 import { rpcSync } from "../rpc";
+import type { WorkerPeer } from "../services";
 
 /** Fire-and-forget callback the other thread may implement asynchronously. */
 export type WireCallback<A extends unknown[]> = (...args: A) => void | Promise<void>;
@@ -93,5 +95,23 @@ export class PeerCleanups {
 				logger.warn("Thread service cleanup failed", { service: this.#name, threadId, error: String(error) });
 			}
 		}
+	}
+}
+
+/**
+ * Run `call`, holding `peer`'s worker (and its idle shutdown off) until it settles, or until
+ * `wait` aborts: the caller stopped waiting, and the answer may never come.
+ */
+export async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?: AbortSignal): Promise<R> {
+	const release = peer.retain?.();
+	if (release && wait) {
+		if (wait.aborted) release();
+		else wait.addEventListener("abort", release, { once: true });
+	}
+	try {
+		return await call();
+	} finally {
+		if (release) wait?.removeEventListener("abort", release);
+		release?.();
 	}
 }
