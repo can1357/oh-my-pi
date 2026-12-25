@@ -61,12 +61,12 @@ export class SvgRaster {
 	// Closing a streaming fence can finalize the same source without changing its text.
 	readonly #source = signal("", { equals: false });
 	readonly #refresh: Accessor<void>;
-	/** The final source waits for its raster (or for failing to draw). */
+	/** A final raster, including a replacement requested by history replay, is still drawing. */
 	readonly #awaiting: Signal<boolean> = signal(false);
 	#final = false;
 	#generation = 0;
 	/** What the last landed raster was drawn from, and whether its room cut its height. */
-	#drawn: { source: string; cell: FigureCell; theme: Theme; rows: number; cut: boolean } | undefined;
+	#drawn: { cell: FigureCell; theme: Theme; rows: number; cut: boolean } | undefined;
 
 	constructor(options: FigureOptions = {}) {
 		this.#options = options;
@@ -79,12 +79,16 @@ export class SvgRaster {
 			const maxRows = read(options.maxRows);
 			options.theme?.();
 			untrack(() => {
-				if (!this.#stands(maxRows)) this.#draw();
+				if (this.#stands(maxRows)) {
+					// A grow followed by a shrink can reuse the old pixels. Cancel the grow's hold too.
+					this.#generation++;
+					this.#awaiting.set(false);
+				} else this.#draw();
 			});
 		});
 		// The first final raster must fit even if the room changes before the block settles.
 		effect(() => {
-			if (this.#awaiting()) this.#refresh();
+			if (this.#awaiting() && !this.#drawn) this.#refresh();
 		});
 	}
 
@@ -94,14 +98,12 @@ export class SvgRaster {
 	 */
 	#stands(maxRows: number | undefined): boolean {
 		const drawn = this.#drawn;
-		if (!drawn || this.#awaiting.peek() || this.#state.peek().status !== "ready") return false;
+		if (!drawn || this.#state.peek().status !== "ready") return false;
 		const cell = read(this.#options.cell) ?? DEFAULT_FIGURE_CELL;
 		const theme = this.#options.theme?.() ?? currentTheme();
-		if (drawn.source !== this.#source.peek() || drawn.theme !== theme) return false;
+		if (drawn.theme !== theme) return false;
 		if (drawn.cell.w !== cell.w || drawn.cell.h !== cell.h) return false;
-		if (drawn.cut && (maxRows === undefined || maxRows > drawn.rows)) return false;
-		this.#generation++;
-		return true;
+		return !drawn.cut || (maxRows !== undefined && maxRows <= drawn.rows);
 	}
 
 	/** Waiting for the first picture, without requesting a new size for an existing one. */
@@ -125,7 +127,7 @@ export class SvgRaster {
 		if (source === this.#source.peek() && final === this.#final) return;
 		batch(() => {
 			this.#final = final;
-			this.#awaiting.set(final);
+			this.#drawn = undefined;
 			this.#source.set(source);
 			untrack(this.#refresh);
 		});
@@ -134,8 +136,8 @@ export class SvgRaster {
 	#draw(): void {
 		const generation = ++this.#generation;
 		const final = this.#final;
-		const source = this.#source.peek();
-		const svg = closePartialSvg(source);
+		this.#awaiting.set(final);
+		const svg = closePartialSvg(this.#source.peek());
 		if (svg === null) {
 			if (final) this.#fail();
 			return;
@@ -150,7 +152,7 @@ export class SvgRaster {
 					const raster = await rasterizeFigure(prepareSvg(svg, figurePalette(theme)), cell, maxRows);
 					if (generation !== this.#generation) return;
 					const rows = Math.ceil(raster.h / cell.h);
-					this.#drawn = { source, cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
+					this.#drawn = { cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
 					this.#state.set({ status: "ready", raster });
 					this.#awaiting.set(false);
 				} catch {

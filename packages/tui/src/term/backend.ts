@@ -297,6 +297,12 @@ export function driverImages(
 	};
 }
 
+/** Painting a settled main block can start new work that changes its history rows. */
+function historyPending(node: UiNode): boolean {
+	const props = node.props() as { term?: { historyPending?: Accessor<boolean> } };
+	return props.term?.historyPending?.() ?? false;
+}
+
 const FULLSCREEN_KINDS: ReadonlySet<string> = new Set(["picker", "prefs"]);
 
 function isFullscreen(node: UiNode): boolean {
@@ -857,6 +863,8 @@ export class TermBackend {
 		let plan = this.#composeWatched();
 		// An image budget change after painting means the rows it painted are stale.
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
+		// Keep the writer's pending clear paired with its replay, never a placeholder frame.
+		if (!plan) return;
 		const written = this.#driver.present(plan);
 		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
 		if (!plan.history || written === plan.history.id) this.#pin = this.#nextPin;
@@ -897,17 +905,21 @@ export class TermBackend {
 	 * blocks, options): the first change to any of them schedules the next
 	 * frame. Each frame replaces the previous frame's watcher.
 	 */
-	#composeWatched(): FramePlan {
+	#composeWatched(): FramePlan | undefined {
 		this.#disposeWatch?.();
 		let plan: FramePlan | undefined;
+		let composed = false;
 		createRoot(dispose => {
 			this.#disposeWatch = dispose;
 			effect(() => {
-				if (plan) untrack(() => this.requestRender());
-				else plan = this.#compose();
+				if (composed) untrack(() => this.requestRender());
+				else {
+					plan = this.#compose();
+					composed = true;
+				}
 			});
 		});
-		return plan!;
+		return plan;
 	}
 
 	#scheduleTick(smooth: boolean): void {
@@ -1100,7 +1112,7 @@ export class TermBackend {
 		return summary;
 	}
 
-	#compose(): FramePlan {
+	#compose(): FramePlan | undefined {
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing;
@@ -1210,7 +1222,7 @@ export class TermBackend {
 				offered.blocks.some(
 					(block, i) => block !== undefined && this.#paint(main[start + i]!, width).rows !== block.rows,
 				) ||
-				offered.replayed?.some((block, i) => this.#paint(main[i]!, width) !== block) ||
+				offered.replayed?.some((block, i) => this.#paint(main[i]!, width) !== block || historyPending(main[i]!)) ||
 				(offered.replayed !== undefined &&
 					(offered.remarked ?? false) !== (this.#options.replayHistoryMarks?.() ?? true)))
 		) {
@@ -1225,14 +1237,25 @@ export class TermBackend {
 		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
 		let remark = false;
 		if (this.#replay && !this.#pending) {
+			// Start every figure before waiting. Both the block holds and the image encoder are
+			// reactive: their completion schedules another frame without a second replay request.
+			let waiting = false;
+			for (let i = 0; i < start; i++) {
+				const node = main[i]!;
+				ledgerBlocks.push(this.#paint(node, width));
+				if (!flush) waiting ||= historyPending(node);
+			}
+			if (!flush && start > 0 && (waiting || this.#options.images?.pending?.())) {
+				this.#releaseHeld = release;
+				return undefined;
+			}
 			this.#emitted.clear();
 			this.#committed = new Set(main.slice(0, start));
 			ledger = [];
 			remark = this.#options.replayHistoryMarks?.() ?? true;
 			for (let i = 0; i < start; i++) {
 				const node = main[i]!;
-				const block = this.#paint(node, width);
-				ledgerBlocks.push(block);
+				const block = ledgerBlocks[i]!;
 				if (block.rows.length === 0) continue;
 				if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
 				const mark = block.historyMark;
@@ -1336,7 +1359,7 @@ export class TermBackend {
 		const final = (i: number): boolean => {
 			if (!isSettled(main[first + i]!)) return false;
 			blockAt(i);
-			return !this.#options.images?.pending?.();
+			return !this.#options.images?.pending?.() && !historyPending(main[first + i]!);
 		};
 		if (pending) {
 			history = pending.history;
