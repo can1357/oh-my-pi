@@ -35,7 +35,7 @@ const collectHrefs = (refs: string): string =>
 /**
  * Page-side evaluator built once in the worker, never inside the page, so page CSP never applies.
  * Our Puppeteer patch routes these unmarked functions through its isolated world, so capture and
- * ref resolution share one `_ariaRef` expando namespace hidden from page scripts. The cmux backend
+ * ref resolution share one `omp.ariaRef` expando namespace hidden from page scripts. The cmux backend
  * evaluates its standalone script in the page world, so refs are backend-local.
  */
 function buildEvaluator(params: string[], body: string): (...args: unknown[]) => unknown {
@@ -52,7 +52,8 @@ const snapshotRequest = (options: AriaSnapshotOptions) => ({ depth: options.dept
 
 /**
  * Capture a Playwright-format ARIA snapshot of `root` (or the whole document when null) in `ai`
- * mode: every node carries a `[ref=eN]` id, renumbered from e1 per call and valid until the next.
+ * mode: every node carries a `[ref=eN]` id. It names that element while it stays in the document,
+ * until a later snapshot shows it with another role or name, and is never given to another one.
  */
 export async function captureAriaSnapshot(
 	page: Page | Frame,
@@ -67,7 +68,7 @@ export async function captureAriaSnapshot(
 	return postProcessAriaSnapshot(snapshot, options, hrefs);
 }
 
-/** Resolve a `[ref=eN]` id from the latest snapshot to a live `ElementHandle`, or null when stale. */
+/** Resolve a `[ref=eN]` id from a snapshot of this document to a live `ElementHandle`, or null when stale. */
 export async function resolveAriaRefHandle(page: Page | Frame, ref: string): Promise<ElementHandle | null> {
 	const handle = (await page.evaluateHandle(evaluateResolveRef as never, ref as never)) as JSHandle;
 	const element = handle.asElement();

@@ -223,7 +223,7 @@ By default, omp-owned managed Chromium tabs freeze at turn settle and unfreeze o
 ## Common recovery
 
 - Missing/dead tab: call `browser.open` again.
-- Stale id/ref: call `observe` or `ariaSnapshot` again, then reacquire the handle. A click through a handle or an `aria-ref` whose element the page replaced fails at once; `tab.click`, `dblclick`, `check`, `uncheck`, `uploadFile` and `frame.click` given a selector look it up again instead.
+- Stale id/ref: call `observe` or `ariaSnapshot` again, then reacquire the handle. An `aria-ref` stays with its element across snapshots of a document. It finds nothing while the element is out of the document and works again if the page puts that same element back; once a later snapshot shows the element with another role or name, the old ref is gone for good. A new document numbers from `e1` again. A click through a handle or an `aria-ref` whose element the page replaced fails at once; `tab.click`, `dblclick`, `check`, `uncheck`, `uploadFile` and `frame.click` given a selector look it up again instead.
 - Busy tab: await the active helper/run before issuing another.
 - Selector timeout: re-observe and use a supported selector.
 - Unresponsive WebKit renderer: if a quick read and an independent renderer probe both time out, further calls fail immediately. Explicitly `await browser.close({ name })`, then reopen the tab. Other tabs and user-owned Tern views are not terminated automatically.
