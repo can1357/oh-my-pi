@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { WatchdogConfigDoc } from "../../../src/advisor/advisor-config-types";
 import { loadWatchdogConfigFile, saveWatchdogConfigFile } from "../../../src/advisor/config";
 import { fullscreenMenuView } from "../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../helpers/native-shell";
@@ -39,6 +40,155 @@ test("prefs actions under the advisor sheet open, edit and save shared instructi
 	expect(saved).toBe("New policy");
 	ui.send({ ev: "action", sf, id, act: "close" });
 	expect(overlay.closed).toBe(true);
+});
+
+/** Let a settled save run its follow-ups. */
+async function settle() {
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
+/** The advisor sheet in a native shell, its saves recorded as they start. */
+async function openNative(save: (doc: WatchdogConfigDoc) => Promise<void> = async () => {}) {
+	const ui = await nativeShell();
+	const saves: (string | undefined)[] = [];
+	const overlay = ui.shell.overlays.show(() => {
+		const { root } = buildAdvisorConfig("native-prefs", "dark", {
+			save: async (_scope, doc) => {
+				saves.push(doc.advisors[0]?.name);
+				await save(doc);
+			},
+			close: () => ui.shell.overlays.closeAll(),
+		});
+		return fullscreenMenuView("advisor-config", root);
+	});
+	const prefs = ui.node("prefs").id;
+	const act = (name: string, value?: string) =>
+		ui.send({ ev: "action", sf: ui.sf, id: prefs, act: name, ...(value === undefined ? {} : { value }) });
+	return {
+		ui,
+		overlay,
+		saves,
+		rename: (value: string) => ui.send({ ev: "change", sf: ui.sf, id: prefs, item: "name", value }),
+		act,
+		close: () => act("close"),
+		openRow: (item: string) => ui.send({ ev: "activate", sf: ui.sf, id: prefs, item }),
+		typeShared: (text: string) => {
+			act("page", "shared");
+			const editor = ui.node("editor");
+			const len = String(editor.p.text).length;
+			ui.send({ ev: "edit", sf: ui.sf, id: editor.id, len, from: 0, to: len, text, cursor: text.length });
+		},
+		choose: async (item: string) => {
+			ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item });
+			await settle();
+		},
+		[Symbol.asyncDispose]: () => ui[Symbol.asyncDispose](),
+	};
+}
+
+test("closing with unsaved changes asks: save writes them, discard drops them", async () => {
+	await using saved = await openNative();
+	saved.rename("Reviewer");
+	saved.close();
+	expect(saved.overlay.closed).toBe(false);
+	await saved.choose("save");
+	expect(saved.saves).toEqual(["Reviewer"]);
+	expect(saved.overlay.closed).toBe(true);
+
+	await using dropped = await openNative();
+	dropped.rename("Reviewer");
+	dropped.close();
+	await dropped.choose("discard");
+	expect(dropped.saves).toEqual([]);
+	expect(dropped.overlay.closed).toBe(true);
+});
+
+test("a save that fails on close leaves the sheet open", async () => {
+	await using sheet = await openNative(() => Promise.reject(new Error("disk full")));
+	sheet.rename("Reviewer");
+	sheet.close();
+	await sheet.choose("save");
+	expect(sheet.overlay.closed).toBe(false);
+	sheet.close();
+	await sheet.choose("discard");
+	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("the page takes no edits while the close prompt saves", async () => {
+	const write = Promise.withResolvers<void>();
+	await using sheet = await openNative(() => write.promise);
+	const { ui } = sheet;
+	const pages = () => JSON.stringify(ui.node("prefs").p.pages);
+	sheet.rename("Reviewer");
+	sheet.close();
+	await sheet.choose("save");
+	// The file is already written without this edit, and the sheet closes once the save ends.
+	sheet.rename("Auditor");
+	expect(pages()).toContain("Reviewer");
+	expect(pages()).not.toContain("Auditor");
+	expect(sheet.overlay.closed).toBe(false);
+	write.resolve();
+	await settle();
+	expect(sheet.saves).toEqual(["Reviewer"]);
+	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("closing asks about changes made while Save & apply was running", async () => {
+	for (const change of ["rename", "typeShared"] as const) {
+		const write = Promise.withResolvers<void>();
+		await using sheet = await openNative(() => write.promise);
+		sheet.rename("Reviewer");
+		sheet.act("save");
+		sheet[change]("Auditor");
+		write.resolve();
+		await settle();
+		sheet.close();
+		expect(sheet.overlay.closed).toBe(false);
+	}
+});
+
+test("closing over the thinking levels keeps the model just picked", async () => {
+	let model: string | undefined;
+	await using sheet = await openNative(async doc => {
+		model = doc.advisors[1]?.model;
+	});
+	sheet.act("page", "advisor:1");
+	sheet.openRow("model");
+	await sheet.choose("anthropic/claude-sonnet-4-5");
+	expect(sheet.ui.node("picker").p.title).toBe("Thinking level");
+	sheet.close();
+	expect(sheet.overlay.closed).toBe(false);
+	await sheet.choose("save");
+	expect(model).toBe("anthropic/claude-sonnet-4-5");
+	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("closing over instructions still being typed asks before dropping them", async () => {
+	await using sheet = await openNative();
+	sheet.typeShared("New policy");
+	sheet.close();
+	expect(sheet.overlay.closed).toBe(false);
+	expect(sheet.ui.node("picker").p.title).toBe("Unsaved changes");
+});
+
+test("Esc on the terminal roster asks about unsaved changes; Esc again keeps editing", () => {
+	const env = corpusEnvironment("dark");
+	let closed = 0;
+	const { root } = buildAdvisorConfig("roster", "dark", { close: () => closed++ });
+	const driven = { root, height: HEIGHT };
+	const press = (...keys: string[]) => {
+		for (const key of keys) sendInput(env, driven, key, 100);
+	};
+	const screen = () => Bun.stripANSI(paintNode(env, root, 100, HEIGHT).rows.join("\n"));
+	// The first advisor's second row turns it off.
+	press("\r", "\x1b[B", "\r", "\x1b");
+	press("\x1b");
+	expect(screen()).toContain("Discard changes");
+	press("\x1b");
+	expect(screen()).not.toContain("Discard changes");
+	expect(closed).toBe(0);
+	press("\x1b", "\x1b[B", "\r");
+	expect(closed).toBe(1);
 });
 
 test("an unavailable advisor model survives confirmation until a replacement is selected", async () => {
