@@ -226,7 +226,7 @@ export class SessionPublisher {
 	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSpeculationState: () => void;
 	readonly #unsubscribeRequests: () => void;
-	/** The request whose facts main mirrors through reply finalization. */
+	/** The request whose facts main mirrors; undefined when no request is live. */
 	#requestTrace: RequestTrace | undefined;
 	#requestUnsubscribe: (() => void) | undefined;
 	#requestTimer: Timer | undefined;
@@ -372,20 +372,16 @@ export class SessionPublisher {
 				error: String(error),
 			});
 		}
-		// No more frames after settlement. The reply can still publish its final facts.
-		if (state.endedAt !== undefined && this.#requestTrace === trace) this.#stopRequestTimer();
-	}
-
-	#stopRequestTimer(): void {
-		if (this.#requestTimer === undefined) return;
-		clearInterval(this.#requestTimer);
-		this.#requestTimer = undefined;
+		if (state.endedAt !== undefined && this.#requestTrace === trace) this.#stopFollowingRequest();
 	}
 
 	#stopFollowingRequest(): void {
 		this.#requestUnsubscribe?.();
 		this.#requestUnsubscribe = undefined;
-		this.#stopRequestTimer();
+		if (this.#requestTimer !== undefined) {
+			clearInterval(this.#requestTimer);
+			this.#requestTimer = undefined;
+		}
 		this.#requestTrace = undefined;
 		this.#requestFrames = -1;
 		this.#requestPings = -1;

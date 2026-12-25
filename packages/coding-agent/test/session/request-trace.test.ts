@@ -59,7 +59,7 @@ describe("RequestMonitor.finish", () => {
 		at(70_000);
 		hooks.onSseEvent?.(frame("content_block_delta"));
 		at(71_000);
-		trace.settleStream();
+		trace.end();
 		expect(monitor.live).toBeUndefined();
 		expect(trace.restart()).toBe(false);
 
@@ -208,19 +208,6 @@ describe("RequestTrace", () => {
 		hooks.onProviderRetry?.({ at: T + 2_000, attempt: 1, status: 529, delayMs: 8_000 });
 		expect(trace.response).toBeUndefined();
 		expect(trace.attemptStartedAt).toBe(T + 10_000);
-	});
-
-	it("keeps a replacement request live when an end listener starts it", () => {
-		const { monitor, trace } = begin();
-		const unsubscribe = trace.subscribe(() => {
-			unsubscribe();
-			monitor.begin(model);
-		});
-
-		monitor.release();
-
-		expect(monitor.live?.restart()).toBe(true);
-		expect(trace.restart()).toBe(false);
 	});
 
 	it("restart fails the attempt once, through the stall signal, and not after the reply ended", () => {

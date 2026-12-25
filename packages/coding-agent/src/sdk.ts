@@ -5917,18 +5917,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							)
 						: send();
 				} catch (error) {
-					request.settleStream();
+					request.end();
 					throw error;
 				}
 				// The loop may wait for text-tool consent before message_end. Stop the clock
-				// on the outer stream's result, but keep the trace to annotate the reply.
-				const settle = () => request.settleStream();
+				// when the outer stream ends, but keep the trace to annotate the reply.
+				const end = () => request.end();
 				const observe = (sent: AssistantMessageEventStream) => {
-					sent.result().then(settle, settle);
+					sent.result().then(end, end);
 				};
 				if (stream instanceof Promise) {
 					stream.then(observe, error => {
-						settle();
+						request.end();
 						// A request that waited for a provider slot is checked again when it goes out.
 						if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
 					});
