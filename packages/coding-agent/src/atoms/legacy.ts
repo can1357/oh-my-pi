@@ -30,8 +30,6 @@ export interface LegacyAtomHost {
 	readonly mentionHost?: MentionChipHost;
 	readonly selectorFor?: (agent: string) => string | undefined;
 	readonly obfuscator?: SecretObfuscator;
-	/** For text only shown: math such as `$$2026$$` stays math (see {@link richTextFromProviderText}). */
-	readonly keepMath?: boolean;
 }
 
 type Media = Extract<RichTextAtom, { type: "image" | "video" | "audio" }>;
@@ -96,7 +94,7 @@ export function legacyVisionRanges(text: string, count = Infinity): (RichTextAto
 
 /** Display-only adapter for historical messages lacking structured parts. */
 export function legacyTextToRichText(text: string, host: LegacyAtomHost = {}): readonly RichTextPart[] {
-	const masked = richTextFromProviderText(text, host.obfuscator, undefined, host.keepMath);
+	const masked = richTextFromProviderText(text, host.obfuscator);
 	if (typeof masked === "string") return parseLegacyText(masked, host);
 	const converted: RichText[] = [];
 	for (const part of flattenRichText(masked))
