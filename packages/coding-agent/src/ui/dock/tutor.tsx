@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 import {
@@ -99,7 +99,8 @@ function nativeSkill(row: SkillRow): JSXNode[] {
 			wrap="none"
 		/>,
 		<text
-			spans={[{ t: row.name, s: row.focused ? "accent strong" : "text" }]}
+			role="omp.hud.job.name"
+			spans={[{ t: row.name, s: row.focused ? "strong" : "text" }]}
 			shrink={1}
 			min={{ w: 0 }}
 			wrap="none"
@@ -108,6 +109,15 @@ function nativeSkill(row: SkillRow): JSXNode[] {
 		<text spans={[{ t: row.description, s: "dim" }]} wrap="none" />,
 	];
 }
+
+/**
+ * Tern has no look for a widget of ours in every chat style: only its console style insets
+ * `omp.widget.*`. The background jobs' lines are styled in all of them, in the working row's column
+ * and its quiet type, so the native footer is a column of those.
+ */
+const COLUMN_ROLE = "omp.hud.jobs";
+const LINE_ROLE = "omp.hud.job";
+const FOLD = { click: "tutor.fold" } as const;
 
 /**
  * The native footer. Folded it is one line: the course and its overall progress, then the subskill
@@ -125,13 +135,14 @@ function nativeMap(rows: readonly TutorRow[], model: TutorMapModel): JSXNode[] {
 	const out: JSXNode[] = [
 		<row
 			key="head"
+			role={LINE_ROLE}
 			gap="sm"
 			align="center"
-			actions={{ click: "tutor.fold" }}
+			actions={FOLD}
 			title={expanded ? "Click to fold the course map" : (evidence ?? "Click to show every subskill")}
 		>
-			<text spans={[{ t: "Tutor", s: "accent strong" }]} wrap="none" />
-			<text text={header.name} shrink={1} min={{ w: 0 }} wrap="none" truncate="end" />
+			<text spans={[{ t: "Tutor", s: "accent" }]} wrap="none" />
+			<text role="omp.hud.job.name" text={header.name} shrink={1} min={{ w: 0 }} wrap="none" truncate="end" />
 			<text
 				spans={[
 					{ t: header.label, s: "num" },
@@ -148,18 +159,20 @@ function nativeMap(rows: readonly TutorRow[], model: TutorMapModel): JSXNode[] {
 	for (const row of rows) {
 		if (row.kind === "skill") {
 			out.push(
-				<row gap="sm" align="center">
+				<row role={LINE_ROLE} gap="sm" align="center" actions={FOLD}>
 					{nativeSkill(row)}
 				</row>,
 			);
 		} else if (row.kind !== "header") {
 			out.push(
-				<text
-					spans={[{ t: row.name, s: row.kind === "heading" ? "strong" : "dim" }]}
-					min={{ w: 0 }}
-					wrap="none"
-					truncate="end"
-				/>,
+				<row role={LINE_ROLE} align="center" actions={FOLD}>
+					<text
+						spans={[{ t: row.name, s: row.kind === "heading" ? "strong" : "dim" }]}
+						min={{ w: 0 }}
+						wrap="none"
+						truncate="end"
+					/>
+				</row>,
 			);
 		}
 	}
@@ -172,11 +185,10 @@ export function TutorMap(props: { readonly model: TutorMapModel }): JSXNode {
 		if (!course) return undefined;
 		const rows = mapRows(course, props.model.expanded(), props.model.focus());
 		return (
-			// Tern gives every `omp.widget.*` node in the dock the transcript's measure and inset.
+			// The terminal painter owns `omp.widget.tutor`.
 			<col
 				key="tutor"
-				role="omp.widget.tutor"
-				gap="xs"
+				role={() => (nativeRendering() ? COLUMN_ROLE : "omp.widget.tutor")}
 				term={{ rows }}
 				onAction={act => {
 					if (act === "tutor.fold") props.model.expanded.set(!props.model.expanded.peek());

@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -38,14 +38,19 @@ function paint(model: TutorMapModel, width = 80): string[] {
 
 /** The native tree of the map, as JSON text. */
 function native(model: TutorMapModel): string {
-	return createRoot(dispose => {
-		try {
-			const [root] = resolveChildren(<TutorMap model={model} />)();
-			return root ? JSON.stringify(describeTree(root, env)) : "";
-		} finally {
-			dispose();
-		}
-	});
+	setNativeRenderingForTest(true);
+	try {
+		return createRoot(dispose => {
+			try {
+				const [root] = resolveChildren(<TutorMap model={model} />)();
+				return root ? JSON.stringify(describeTree(root, env)) : "";
+			} finally {
+				dispose();
+			}
+		});
+	} finally {
+		setNativeRenderingForTest(false);
+	}
 }
 
 test("the native footer is one line when folded, with the reason as its tooltip, and a line per subskill unfolded", () => {
@@ -59,6 +64,10 @@ test("the native footer is one line when folded, with the reason as its tooltip,
 	// One row: the course, its progress, and the subskill in focus with a single bar.
 	expect(folded.match(/"k":"row"/g)).toHaveLength(1);
 	expect(folded.match(/"k":"progress"/g)).toHaveLength(1);
+	// Tern insets and styles job lines in every chat style; it has no look for the terminal's role.
+	expect(folded).toContain('"role":"omp.hud.jobs"');
+	expect(folded).toContain('"role":"omp.hud.job"');
+	expect(folded).not.toContain("omp.widget.tutor");
 	for (const text of ["Optics", "50%", "Reflection", "2/5", "follows along"]) expect(folded).toContain(text);
 	expect(folded).toContain('"title":"Measured angles"');
 	expect(folded).not.toContain("Dispersion");
