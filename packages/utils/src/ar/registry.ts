@@ -71,11 +71,6 @@ export const ARCHIVE_EXTENSION_ALTERNATION = EXTENSION_TABLE.map(([ext]) => ext.
 
 const SINGLE_STREAM_FORMATS: ReadonlySet<ArchiveFormat> = new Set(["gz", "bz2", "xz", "zst", "Z", "lzma"]);
 
-/** Whether `format` is a single-stream compressor whose sole member is its decompressed stem. */
-export function isSingleStreamFormat(format: ArchiveFormat): boolean {
-	return SINGLE_STREAM_FORMATS.has(format);
-}
-
 /** Whether `format` is a compressed container (single-stream codec or `tar.<codec>`). */
 export function isCompressedArchiveFormat(format: ArchiveFormat): boolean {
 	return SINGLE_STREAM_FORMATS.has(format) || format.startsWith("tar.");

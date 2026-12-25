@@ -2864,7 +2864,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let pdfImageRead: PdfImageReadTarget | null = null;
 
 		if (!rawPathIsLiteral) {
-			const archivePath = await resolveArchiveReadPath(this.session, readPath, suffixCache, signal);
+			const archivePath = await resolveArchiveReadPath(
+				this.session,
+				readPath,
+				suffixCache,
+				signal,
+				located?.jsonSelector !== undefined,
+			);
 			if (archivePath?.suffixResolution) {
 				markRawSuffixResolution(archivePath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
 			}

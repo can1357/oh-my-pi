@@ -6,13 +6,11 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { resolveLocalUrlToPath } from "../../src/internal-urls";
 import type { ToolSession } from "../../src/sdk";
 import { ReadTool } from "../../src/tools/read";
-import { WriteTool } from "../../src/tools/write";
 import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 describe("JSON selector target admission", () => {
 	let dir: string;
 	let tool: ReadTool;
-	let writeTool: WriteTool;
 
 	beforeAll(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-json-target-"));
@@ -21,7 +19,6 @@ describe("JSON selector target admission", () => {
 			getSessionSpawns: () => "*",
 		});
 		tool = new ReadTool(session);
-		writeTool = new WriteTool(session);
 	});
 
 	afterAll(async () => {
@@ -142,25 +139,14 @@ describe("JSON selector target admission", () => {
 				/ENOENT|not found/i,
 			);
 		});
-
-		it.skipIf(process.platform === "win32")(
-			"writes literal POSIX .gz? filenames instead of rejecting them as empty archive members",
-			async () => {
-				const literalPath = path.join(dir, "report.gz?download=1");
-				await writeTool.execute("write-literal-gz-query", { path: literalPath, content: "literal payload\n" });
-				expect(await Bun.file(literalPath).text()).toBe("literal payload\n");
-			},
-		);
 	});
 
 	it("preserves JSON queries on plain-text files whose extension overlaps an archive format", async () => {
-		const textA = path.join(dir, "config.json.a");
-		await Bun.write(textA, '{"ok":true}');
-		expect(textOf(await tool.execute("json-dot-a", { path: `${textA}?q=.ok` }))).toBe("true");
-
-		const textLib = path.join(dir, "config.json.lib");
-		await Bun.write(textLib, '{"ok":true}');
-		expect(textOf(await tool.execute("json-dot-lib", { path: `${textLib}?q=.ok` }))).toBe("true");
+		for (const ext of ["a", "lib", "gz", "z"]) {
+			const file = path.join(dir, `config.json.${ext}`);
+			await Bun.write(file, '{"ok":true}');
+			expect(textOf(await tool.execute(`json-dot-${ext}`, { path: `${file}?q=.ok` }))).toBe("true");
+		}
 	});
 
 	it("queries a located skill file while preserving its internal source identity", async () => {

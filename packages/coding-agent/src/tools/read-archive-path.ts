@@ -1,4 +1,4 @@
-import { splitPathAndSel } from "@oh-my-pi/pi-utils";
+import { IMAGE_METADATA_HEADER_BYTES, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	type ArchivePathCandidate,
@@ -7,9 +7,10 @@ import {
 	SINGLE_STREAM_EXTENSION_ALTERNATION,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
+import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import type { ToolSession } from "../sdk";
 import { resolveReadPath } from "./path-utils";
-import { type JsonSelector, parseJsonSelector } from "./read-json";
+import { isPlainJsonHeader, type JsonSelector, parseJsonSelector } from "./read-json";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
@@ -70,11 +71,23 @@ async function hasMagic(absolutePath: string, format: ArchiveFormat, length: num
 
 /**
  * Whether the non-directory at `absolutePath` is the archive its extension names; stat errors throw. `.lib` also
- * names text (SPICE models), so `ar` needs the `!<arch>` header; other extensions are trusted until opened.
+ * names text (SPICE models), so `ar` needs the `!<arch>` header; JSON-selector reads also defer plain JSON stored
+ * under an archive extension (e.g. HTTP-decoded `data.json.gz`) to `readJson`.
  */
-async function isClaimedArchive(archivePath: string, absolutePath: string): Promise<boolean> {
-	if ((await Bun.file(absolutePath).stat()).isDirectory()) return false;
-	return archiveFormatFromPath(archivePath) !== "ar" || hasMagic(absolutePath, "ar", 8);
+async function isClaimedArchive(archivePath: string, absolutePath: string, hasJsonSelector = false): Promise<boolean> {
+	const stat = await Bun.file(absolutePath).stat();
+	if (stat.isDirectory()) return false;
+	const format = archiveFormatFromPath(archivePath);
+	if (format === "ar") return hasMagic(absolutePath, "ar", 8);
+	if (hasJsonSelector && format !== undefined && stat.size > 0) {
+		const isPlainJson = await peekFile(
+			absolutePath,
+			Math.min(stat.size, IMAGE_METADATA_HEADER_BYTES),
+			isPlainJsonHeader,
+		).catch(() => false);
+		if (isPlainJson) return false;
+	}
+	return true;
 }
 
 /** `doc.docx:<member>` candidates: an existing ZIP file whose member part is no line selector. */
@@ -104,6 +117,7 @@ export async function resolveArchiveReadPath(
 	readPath: string,
 	suffixCache: SuffixMatchCache,
 	signal?: AbortSignal,
+	hasJsonSelector = false,
 ): Promise<ResolvedArchiveReadPath | null> {
 	const candidates: (ArchivePathCandidate & { jsonSelector?: JsonSelector })[] = parseArchivePathCandidates(readPath);
 	if (readPath.includes("?")) {
@@ -112,9 +126,10 @@ export async function resolveArchiveReadPath(
 	for (const { archivePath, subPath, jsonSelector } of candidates) {
 		const archiveSubPath = archivePath === readPath ? "" : subPath;
 		const resolvedSelector = jsonSelector ? { jsonSelector } : undefined;
+		const treatAsJsonSelector = archiveSubPath === "" && (jsonSelector !== undefined || hasJsonSelector);
 		const absolutePath = await resolveReadPath(archivePath, session.cwd);
 		try {
-			if (await isClaimedArchive(archivePath, absolutePath)) {
+			if (await isClaimedArchive(archivePath, absolutePath, treatAsJsonSelector)) {
 				return { absolutePath, archiveSubPath, ...resolvedSelector };
 			}
 			continue;
@@ -124,7 +139,7 @@ export async function resolveArchiveReadPath(
 		const suffixMatch = await findSuffixMatchCached(session, suffixCache, archivePath, signal);
 		if (!suffixMatch) continue;
 		try {
-			if (await isClaimedArchive(archivePath, suffixMatch.absolutePath)) {
+			if (await isClaimedArchive(archivePath, suffixMatch.absolutePath, treatAsJsonSelector)) {
 				return {
 					absolutePath: suffixMatch.absolutePath,
 					archiveSubPath,

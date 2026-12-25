@@ -54,6 +54,11 @@ function opensLikeJson(header: Uint8Array): boolean {
 	return header[index] === 0x7b || header[index] === 0x5b;
 }
 
+/** Whether `header` is plain JSON text rather than a sniffed archive container or binary stream (e.g. magicless `.lzma`). */
+export function isPlainJsonHeader(header: Uint8Array): boolean {
+	return sniffArchiveFormat(header) === undefined && opensLikeJson(header) && !header.includes(0);
+}
+
 const DEFAULT_JSON_QUERY_LIMIT = 100;
 const MAX_JSON_QUERY_LIMIT = 1000;
 const MAX_QUERY_CAPTURE_CHARS = 5 * 1024 * 1024;
@@ -404,16 +409,17 @@ export type ResolvedJsonReadResource = {
 } & (ResolvedJsonReadPath | { url: string; selector: JsonSelector });
 
 async function isJsonQueryFile(filePath: string): Promise<boolean> {
-	// Compressed containers (e.g. `example.json.gz`) are never raw JSON; their
-	// decompressed stem member is queried via the archive route instead.
 	const archiveFormat = archiveFormatFromPath(filePath);
-	if (archiveFormat !== undefined && isCompressedArchiveFormat(archiveFormat)) return false;
 	const stat = await Bun.file(filePath).stat();
 	if (!stat.isFile()) return false;
 	// JSON names always admit; other names must open like JSON, so media keeps its vision-question route.
 	const jsonName = JSON_FILE_PATTERN.test(filePath);
 	return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
 		if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
+		// Compressed names (e.g. HTTP-decoded `data.json.gz`, magicless `.lzma`) admit only JSON-opening text.
+		if (archiveFormat !== undefined && isCompressedArchiveFormat(archiveFormat)) {
+			return isPlainJsonHeader(header);
+		}
 		// Non-compressed archive extensions (e.g. `.a` / `.lib` in `config.json.a`) can hold plain text.
 		if (archiveFormat !== undefined && sniffArchiveFormat(header) !== undefined) return false;
 		return jsonName || opensLikeJson(header);
@@ -423,9 +429,11 @@ async function isJsonQueryFile(filePath: string): Promise<boolean> {
 /** Whether text read from `name` (a path or URL) takes a JSON selector: a JSON name, or content opening like JSON. */
 export function isJsonQueryText(name: string, content: string): boolean {
 	const archiveFormat = archiveFormatFromPath(name);
-	// Compressed containers may carry raw bytes (or UTF-8-decoded headers) and lzma has no magic.
-	if (archiveFormat !== undefined && isCompressedArchiveFormat(archiveFormat)) return false;
 	const header = Buffer.from(content.slice(0, IMAGE_METADATA_HEADER_BYTES), "utf-8");
+	// Compressed names may hold raw/UTF-8-decoded binary streams or plain JSON (e.g. HTTP-decoded `data.json.gz`).
+	if (archiveFormat !== undefined && isCompressedArchiveFormat(archiveFormat)) {
+		return isPlainJsonHeader(header);
+	}
 	if (archiveFormat !== undefined && sniffArchiveFormat(header) !== undefined) return false;
 	return JSON_FILE_PATTERN.test(name) || opensLikeJson(header);
 }
