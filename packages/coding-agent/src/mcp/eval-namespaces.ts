@@ -39,6 +39,7 @@ import namespaceJavascript from "./eval-namespace.js" with { type: "text" };
 import namespacePython from "./eval-namespace.py" with { type: "text" };
 import type { MCPManagerApi } from "./manager";
 import { buildMCPServerTrees, type MCPTreeMember, mcpToolRoute, PYTHON_KEYWORDS } from "./namespaces";
+import { sanitizeMCPToolNamePart } from "./tool-names";
 
 /** Eval bridge op a namespace method calls with an {@link MCPNamespaceCall}. */
 export const EVAL_MCP_BRIDGE_NAME = "__mcp__";
@@ -79,6 +80,24 @@ const RESERVED_NAMESPACES = new Set([
 	// namespace keeps its name across toggles.
 	..."archive browser commit computer dsm ratchet".split(" "),
 ]);
+
+/** Name a namespace takes, numbered until unique, when its sanitized server name `base` cannot be a global. */
+function fallbackNamespace(base: string): string {
+	return /^\d/.test(base) ? `mcp_${base}` : `${base}_mcp`;
+}
+
+/** Whether eval global `name` can only be an MCP namespace, never a built-in prelude. */
+export function isMCPNamespaceName(name: string): boolean {
+	return !RESERVED_NAMESPACES.has(name);
+}
+
+/** Whether {@link groupMCPNamespaces} can give the namespace of `server` the {@link isMCPNamespaceName} `name`. */
+export function canNameMCPNamespace(name: string, server: string): boolean {
+	const base = sanitizeMCPToolNamePart(server, "server", true);
+	if (name === base) return true;
+	const stem = fallbackNamespace(base);
+	return name.startsWith(stem) && /^\d*$/.test(name.slice(stem.length));
+}
 
 /** Whether a registry entry presents as an eval namespace method under `mcp.evalNamespaces`. */
 export function isEvalNamespaceTool(tool: object | undefined): boolean {
@@ -134,7 +153,7 @@ export function groupMCPNamespaces(
 	return bases.map(base => {
 		let name = base;
 		if (!free.has(base)) {
-			const stem = /^\d/.test(base) ? `mcp_${base}` : `${base}_mcp`;
+			const stem = fallbackNamespace(base);
 			name = stem;
 			for (let suffix = 2; assigned.has(name) || RESERVED_NAMESPACES.has(name); suffix++) name = `${stem}${suffix}`;
 			assigned.add(name);

@@ -190,6 +190,8 @@ export interface SessionToolsHost {
 	localProtocolOptions(): LocalProtocolOptions;
 	/** Live enabled eval preludes; candidates for the next base rebuild's advertised snapshot. */
 	evalPreludes(): readonly EvalPreludeDefinition[];
+	/** Whether prelude `name`, not live now, may be the namespace of an MCP server still connecting. */
+	evalPreludePending(name: string): boolean;
 	/** Live user-tagged model agents; candidates for the next base rebuild's advertised snapshot. */
 	sessionAgents(): readonly AgentDefinition[];
 	/** Runs a wait for the user's answer, such as an ACP client's permission request. */
@@ -2561,15 +2563,17 @@ export class SessionTools {
 	 * Known preludes are those the committed head advertises, then every prelude notice
 	 * still in context, applied in order. Deriving this from the transcript
 	 * rather than tracked state stays truthful across base rebuilds (which absorb
-	 * the live set), compaction (which drops old notices), and resume.
+	 * the live set), compaction (which drops old notices), and resume. A restored head
+	 * may name MCP namespaces whose servers are still connecting: those are not reported
+	 * as removed until the connect settles.
 	 */
 	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		// A restored head about to fold lists the live preludes itself.
 		const advertised = this.#headDrift && this.#headFoldAllowed(false) ? undefined : head?.evalPreludes;
-		const names = advertised ?? this.#promptSurface.evalPreludes.map(({ name }) => name);
-		const known = new Map(names.map(name => [name, base]));
+		const rendered = this.#promptSurface.evalPreludes.map(({ name }) => name);
+		const known = new Map((advertised ?? rendered).map(name => [name, base]));
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== EVAL_PRELUDE_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2584,7 +2588,11 @@ export class SessionTools {
 				!known.has(definition.name) ||
 				(Boolean(definition.guidance) && !known.get(definition.name)?.includes(definition.guidance!.trim())),
 		);
-		const removed = [...known.keys()].filter(name => !liveNames.has(name));
+		const removed = [...known.keys()].filter(
+			name =>
+				!liveNames.has(name) &&
+				!(advertised?.includes(name) && !rendered.includes(name) && this.#host.evalPreludePending(name)),
+		);
 		if (added.length === 0 && removed.length === 0) return undefined;
 		// Topic docs are served through `read`; sessions without it get them inline,
 		// matching the eval description's `inlineTopics` fallback.

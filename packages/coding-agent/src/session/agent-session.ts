@@ -242,7 +242,7 @@ import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
-import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
+import { canNameMCPNamespace, isMCPNamespaceName, type MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
 	isSkillListed,
@@ -1828,6 +1828,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * otherwise the prompt changes on the next turn and the provider prompt cache misses.
 	 */
 	#pendingMCPDiscovery: Promise<void> | (() => Promise<void>) | undefined;
+	/** The newest MCP discovery until it settles; unlike {@link #pendingMCPDiscovery}, kept once a turn stopped waiting. */
+	#runningMCPDiscovery: Promise<void> | undefined;
 	/** Whether a tool name belongs to an MCP server still in its startup connect (its mount is no change). */
 	#mcpStartupMount: ((toolName: string) => boolean) | undefined;
 	/**
@@ -3490,6 +3492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			evalPreludes: () => this.getEvalPreludes(),
+			evalPreludePending: name => this.#evalPreludePending(name),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
 		};
@@ -10084,10 +10087,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#trackMCPDiscovery(discovery: Promise<void>): Promise<void> {
 		const settled = () => {
 			if (this.#pendingMCPDiscovery === pending) this.#pendingMCPDiscovery = undefined;
+			if (this.#runningMCPDiscovery === pending) this.#runningMCPDiscovery = undefined;
 		};
 		const pending = discovery.then(settled, settled);
 		this.#pendingMCPDiscovery = pending;
+		this.#runningMCPDiscovery = pending;
 		return pending;
+	}
+
+	/** See {@link SessionToolsHost.evalPreludePending}. */
+	#evalPreludePending(name: string): boolean {
+		if (!isMCPNamespaceName(name)) return false;
+		// Until discovery settles, the manager may not know every configured server yet.
+		if (this.#runningMCPDiscovery) return true;
+		const toolSession = this.#evalToolSession;
+		const manager = toolSession?.mcpManager;
+		if (!manager) return false;
+		const servers = manager.listServers().filter(server => canNameMCPNamespace(name, server.name));
+		if (servers.length === 0) return false;
+		if (servers.some(server => server.status === "connecting")) return true;
+		// Connected, but the refresh that registers its tools here has not run yet.
+		const serverNames = new Set(servers.map(server => server.name));
+		return manager
+			.getTools(toolSession.mcpToolScope)
+			.some(tool => serverNames.has(tool.mcpServerName ?? "") && !this.getToolByName(tool.name));
 	}
 
 	/** Names the tools of MCP servers still in their startup connect: their mounts are not announced as changes. */

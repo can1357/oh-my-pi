@@ -308,6 +308,7 @@ describe("per-call model advertisement", () => {
 			notifyCommandMetadataChanged: () => {},
 			localProtocolOptions: () => ({}),
 			evalPreludes: () => [],
+			evalPreludePending: () => false,
 			sessionAgents: () => [],
 			waitForUser: dialog => dialog(),
 		};
