@@ -598,12 +598,12 @@ export class BlobRegistry {
 	 * expired or source-less entries 410; only GET/HEAD are read operations.
 	 * Fetcher attribution is logged, never gated.
 	 */
-	async serve(request: Request): Promise<Response> {
+	async serve(request: Request, pathname = new URL(request.url).pathname): Promise<Response> {
 		if (request.method !== "GET" && request.method !== "HEAD") {
 			return new Response(null, { status: 405 });
 		}
 		this.#sweep();
-		const token = BLOB_PATH_PATTERN.exec(new URL(request.url).pathname)?.[1];
+		const token = BLOB_PATH_PATTERN.exec(pathname)?.[1];
 		const entry = token ? this.#entries.get(token) : undefined;
 		const fetcher = identifyImageFetcher(request.headers);
 		const method: "GET" | "HEAD" = request.method === "GET" ? "GET" : "HEAD";
