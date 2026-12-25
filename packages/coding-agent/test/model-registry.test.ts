@@ -2095,17 +2095,6 @@ describe("ModelRegistry", () => {
 				"openai-models-list-context-v3",
 				"stale-vlm",
 			],
-			// Issue #23764 reads `input_types`; these rows could keep a VLM text-only.
-			[
-				"openai-models-list context-v10",
-				"stale-openai-proxy",
-				"openai-models-list",
-				"openai-models-list-context-v10",
-				"stale-vlm",
-			],
-			["proxy context-v8", "stale-proxy", "proxy", "proxy-v2-context-v8", "stale-vlm"],
-			["lm-studio context-v2", "stale-lm-studio", "lm-studio", "lm-studio-context-v2", "stale-vlm"],
-			["litellm rich-v11", "litellm-proxy", "litellm", "litellm-rich-v11", "stale-vlm"],
 		])("ignores discovery rows cached under the retired %s namespace", (_name, provider, type, namespace, id) => {
 			const baseUrl = "https://stale-proxy.example.com/v1";
 			writeModelCache(

@@ -2053,6 +2053,7 @@ describe("ModelRegistry runtime discovery", () => {
 			// Unmatched native LM Studio and rich LiteLLM endpoints return 404.
 			const fetch = routes({ [`${baseUrl}/models`]: { data: [{ id, input_types: ["text", "image"] }] } });
 			const registry = newRegistry(fetch);
+			expect(registry.find("gw", id)).toBeUndefined();
 
 			await registry.refreshDiscoverableProviders(["gw"], "online-if-uncached");
 
