@@ -10,6 +10,7 @@ import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createAssistantMessage } from "./helpers";
 import {
+	captureFetch,
 	HISTORY_TEXT,
 	makePreparation,
 	SPLIT_TURN,
@@ -160,6 +161,60 @@ describe("incomplete local summaries", () => {
 				: textReply("Complete history summary."),
 		);
 		expectIncompleteSummaryError(await run.catch((caught: unknown) => caught), "Turn prefix summarization failed");
+	});
+
+	test("rejects a reasoning-only history even when the split-turn prefix has text", async () => {
+		const { run, started } = runSplit(async kind =>
+			kind === "history"
+				? createAssistantMessage([{ type: "thinking", thinking: "Planning" }])
+				: textReply("Progress."),
+		);
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a whitespace-only turn prefix even when history has text", async () => {
+		const { run, started } = runSplit(async kind => textReply(kind === "prefix" ? " \t\n " : "History."));
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a blank history summary when carrying a previous summary without new messages", async () => {
+		const { run, started } = runSplit(async kind => textReply(kind === "history" ? "  \n" : "Turn prefix."), {
+			preparation: { messagesToSummarize: [], previousSummary: `${HISTORY_TEXT} prior task context.` },
+		});
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a whitespace-only summary returned by a remote endpoint", async () => {
+		const { fetch, requests } = captureFetch({
+			choices: [{ message: { content: " \n\t " } }],
+		});
+		const preparation = makePreparation(
+			{},
+			{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
+		);
+		await expect(compact(preparation, sonnet(), "key", undefined, undefined, { fetch })).rejects.toThrow(
+			/empty summary/i,
+		);
+		expect(requests).toHaveLength(1);
+	});
+
+	test("aborts a cancelled prefix-only split summary with empty content as AbortError", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller cancelled prefix");
+		const { run, started } = runSplit(
+			async (_kind, _ctx, signal) => {
+				controller.abort(reason);
+				expect(signal?.aborted).toBe(true);
+				return createAssistantMessage([], "aborted");
+			},
+			{ signal: controller.signal, preparation: { messagesToSummarize: [] } },
+		);
+		const error = await run.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(AIError.AbortError);
+		expect(started).toEqual({ history: 0, prefix: 1, short: 0 });
 	});
 });
 
