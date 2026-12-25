@@ -52,7 +52,8 @@ const snapshotRequest = (options: AriaSnapshotOptions) => ({ depth: options.dept
 
 /**
  * Capture a Playwright-format ARIA snapshot of `root` (or the whole document when null) in `ai`
- * mode: every node carries a `[ref=eN]` id, renumbered from e1 per call and valid until the next.
+ * mode: every node carries a `[ref=eN]` id, which later snapshots of the document keep for that
+ * element while its role and name stay the same and never give to another one.
  */
 export async function captureAriaSnapshot(
 	page: Page | Frame,
@@ -67,7 +68,7 @@ export async function captureAriaSnapshot(
 	return postProcessAriaSnapshot(snapshot, options, hrefs);
 }
 
-/** Resolve a `[ref=eN]` id from the latest snapshot to a live `ElementHandle`, or null when stale. */
+/** Resolve a `[ref=eN]` id from a snapshot of this document to a live `ElementHandle`, or null when stale. */
 export async function resolveAriaRefHandle(page: Page | Frame, ref: string): Promise<ElementHandle | null> {
 	const handle = (await page.evaluateHandle(evaluateResolveRef as never, ref as never)) as JSHandle;
 	const element = handle.asElement();

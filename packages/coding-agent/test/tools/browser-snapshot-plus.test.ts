@@ -64,8 +64,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 				await tab.run("return await tab.ariaSnapshot(undefined, { diff: true });"),
 			);
 			expect(changed).toMatchObject({ status: "delta", revision: 2, baseRevision: 1 });
-			expect(changed.delta).toContain("-    - paragraph [ref=e5]: Static introduction.");
-			expect(changed.delta).toContain("+    - paragraph [ref=e5]: Changed introduction.");
+			expect(changed.delta).toMatch(
+				/^- +- paragraph \[ref=(e\d+)\]: Static introduction\.\n\+ +- paragraph \[ref=\1\]: Changed introduction\.$/m,
+			);
 
 			await tab.call("goto", `data:text/html,${encodeURIComponent("<h1>Another page</h1>")}`);
 			const navigated = browserValue<{ status: string; revision: number; snapshot?: string }>(
@@ -127,6 +128,40 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 			expect(changed).toMatchObject({ status: "delta", revision: 2, baseRevision: 1 });
 			expect(changed.delta).toContain("Run all cells");
 			expect(await snapshot("#second")).toMatchObject({ status: "unchanged", revision: 1 });
+		} finally {
+			await tab.close();
+		}
+	}, 60_000);
+
+	test("keeps a ref on its element when a later snapshot sees a changed page", async () => {
+		const { tab: forTab } = browserHarness();
+		const tab = forTab(`snapshot-ref-identity-${crypto.randomUUID()}`);
+		await tab.open(
+			htmlUrl(`<ul><li><input aria-label="Note A"></li><li><input aria-label="Note B"></li></ul>
+				<button onclick="document.title += this.textContent">Archive</button><button>Delete</button>`),
+		);
+		try {
+			const result = browserValue<{ title: string; notes: string[]; stale: string }>(
+				await tab.run(`const snapshot = await tab.ariaSnapshot();
+const ref = name => snapshot.match(new RegExp(name + '".*?\\\\[ref=(e\\\\d+)\\\\]'))[1];
+await tab.evaluate(() => {
+	document.querySelector("ul").insertAdjacentHTML("afterbegin", '<li><input aria-label="Note new"></li>');
+	document.querySelector("button:last-of-type").remove();
+	document.body.insertAdjacentHTML("beforeend", "<button>Publish</button>");
+	document.title = "";
+});
+await tab.ariaSnapshot();
+await tab.ref(ref("Note B")).fill("for B");
+await tab.click(ref("Archive"));
+return {
+	title: await tab.title(),
+	notes: await tab.evaluate(() => Array.from(document.querySelectorAll("input"), input => input.value)),
+	stale: await tab.ref(ref("Delete")).click().then(() => "clicked", error => error.message),
+};`),
+			);
+			expect(result.notes).toEqual(["", "", "for B"]);
+			expect(result.title).toBe("Archive");
+			expect(result.stale).toContain("Unknown ARIA ref");
 		} finally {
 			await tab.close();
 		}

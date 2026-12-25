@@ -29,7 +29,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 {% if act %}
 - Tedious navigation through several known steps (a chain of links, menus, filters): loop `await tab.act(intent)` over them in one cell (the judge picks and clicks the element `intent` describes; throws with candidates when unsure), and check with `await tab.expect(condition)`, instead of an observe per step.
 {% endif %}
-- `tab.id(n)` (an id from the last `observe()`) and `tab.ref("e5")` (a ref from the last `ariaSnapshot()`)
+- `tab.id(n)` (an id from the last `observe()`) and `tab.ref("e5")` (a ref from any `ariaSnapshot()` of the current document)
   return element handles with `click`, `fill`, `type`, `press`, `select`, `check`, `text`, `value`, `evaluate` and more.
 - `await tab.run(fnOrCode, {args?, timeout?})` runs a function, called with `{tab, page, browser}` and then each `args` item,
   in a separate runtime with Puppeteer `page`; it is Node, not the page.

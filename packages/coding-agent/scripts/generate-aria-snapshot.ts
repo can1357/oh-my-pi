@@ -37,11 +37,15 @@ const VENDOR_FILES: Array<[string, string]> = [
 	["isomorphic/yaml.ts", "isomorphic/yaml.ts"],
 ];
 
+// Playwright counts refs in a module variable, which restarts with every evaluation of the
+// bundle. Counting on the document instead never gives a removed element's ref to another one.
+const MODULE_REF_COUNTER = "(++lastRef)";
+const DOCUMENT_REF_COUNTER = "(document._ariaLastRef = (document._ariaLastRef ?? 0) + 1)";
+
 // Entry wrapping the upstream modules. Always runs Playwright's `ai` mode so every
-// node carries a `[ref=eN]` id; matched nodes get an `_ariaRef` expando. Existing
-// expandos are cleared first so the fresh module's counter renumbers from e1
-// deterministically (refs are valid until the next snapshot). Installs nothing on
-// `window`.
+// node carries a `[ref=eN]` id; matched nodes get an `_ariaRef` expando. Playwright
+// keeps an element's expando while its role and name stay the same, so a ref names one
+// element across snapshots of a document. Installs nothing on `window`.
 const ENTRY_SOURCE = `
 import { generateAriaTree, renderAriaTree } from "./injected/ariaSnapshot";
 import type { AriaNode } from "./isomorphic/ariaSnapshot";
@@ -117,7 +121,6 @@ export function ariaSnapshot(root: Element | null, request: AriaSnapshotRequest 
 	const pinned: Array<[string, string]> = [];
 	try {
 		walkElements(el => {
-			if ((el as RefElement)._ariaRef) delete (el as RefElement)._ariaRef;
 			const input = el as HTMLInputElement;
 			if (input.localName !== "input" || input.type !== "password") return;
 			const own = Object.getOwnPropertyDescriptor(input, "value");
@@ -161,7 +164,12 @@ async function main(): Promise<void> {
 			const url = `${RAW_BASE}/${src}`;
 			const res = await fetch(url);
 			if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
-			await Bun.write(path.join(tmp, dst), await res.text());
+			let source = await res.text();
+			if (dst === "injected/ariaSnapshot.ts") {
+				if (!source.includes(MODULE_REF_COUNTER)) throw new Error(`${src}: ref counter not found`);
+				source = source.replace(MODULE_REF_COUNTER, DOCUMENT_REF_COUNTER);
+			}
+			await Bun.write(path.join(tmp, dst), source);
 		}
 		const entry = path.join(tmp, "entry.ts");
 		await Bun.write(entry, ENTRY_SOURCE);

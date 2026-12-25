@@ -4586,7 +4586,7 @@ export class WorkerCore {
 		);
 		if (!handle) {
 			throw new ToolError(
-				`Unknown ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
+				`Unknown ARIA ref ${JSON.stringify(ref)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
 			);
 		}
 		return handle;
@@ -4594,7 +4594,7 @@ export class WorkerCore {
 
 	/**
 	 * Resolve a selector to an ElementHandle for handle-based actions. An
-	 * `aria-ref=eN` selector resolves against the latest ariaSnapshot's refs
+	 * `aria-ref=eN` selector resolves to the element ariaSnapshot gave that ref
 	 * (main world); anything else goes through the normal locator wait.
 	 */
 	async #resolveActionHandle(selector: string, timeoutMs: number, sig: AbortSignal): Promise<ElementHandle> {
