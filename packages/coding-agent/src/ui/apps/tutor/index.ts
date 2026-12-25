@@ -14,6 +14,6 @@ export async function presentTutorDashboard(
 		const done = Promise.withResolvers<TutorDashboardResult>();
 		const model = new TutorDashboardModel(host, { rows, onClose: done.resolve });
 		void model.load().catch(done.reject);
-		return { view: () => TutorDashboard({ model }), done: done.promise };
+		return { view: () => TutorDashboard({ model }), done: done.promise, mouse: "click" };
 	});
 }

@@ -1,8 +1,11 @@
-import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { courseSummary, detailLines, EMPTY, HINTS, label, type TutorDashboardModel } from "../../../apps/tutor/model";
 
 import { termOf } from "../../messages/fill";
+
+/** Columns between two controls of the action bar. */
+const BUTTON_GAP = 2;
 
 defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 	const model = termOf<{ tutor: TutorDashboardModel }>(node).tutor;
@@ -14,9 +17,12 @@ defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 		index = model.selected(),
 		selected = courses[index];
 	const rows: string[] = [];
+	const hits: Hit[] = [];
 	if (height > 1) rows.push(cx.theme.style("strong", fit("Tutor courses")));
 	const status = model.status();
-	const slots = Math.max(1, height - rows.length - 1 - Number(Boolean(status)));
+	// Under the list and the map: the status line when there is one, the action bar, the key hints.
+	const footer = 2 + Number(Boolean(status));
+	const slots = Math.max(1, height - rows.length - footer);
 	const count = Math.min(courses.length, Math.ceil(slots / 2));
 	const start = Math.max(0, index - count + 1);
 	for (let i = start; i < start + count; i++) {
@@ -24,6 +30,8 @@ defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 		const meta = courseSummary(course, model.activeId);
 		const topic = truncate(label(course.topic), Math.max(1, width - visibleWidth(meta) - 2));
 		const text = `${topic}  ${meta}`;
+		// A click anywhere on the row selects its course.
+		hits.push({ row: rows.length, col: 0, width, height: 1, node, item: course.id });
 		rows.push(i === index ? cx.theme.style("inverse", truncate(text, width, "…", true)) : fit(text));
 	}
 	if (!selected) rows.push(fit(EMPTY));
@@ -36,8 +44,20 @@ defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 		for (let i = offset; i < lines.length && i < offset + limit; i++) rows.push(fit(lines[i]!));
 		if (overflow) rows.push(cx.theme.fg("dim", fit("PgUp/PgDn scroll course map")));
 	}
-	while (rows.length < height - 1 - Number(Boolean(status))) rows.push("");
+	while (rows.length < height - footer) rows.push("");
 	if (status) rows.push(cx.theme.fg("warning", fit(status)));
+	let bar = "";
+	let col = 0;
+	for (const button of model.buttons()) {
+		const face = `[ ${button.label}${button.keys?.length ? ` ${button.keys.join("/")}` : ""} ]`;
+		if (col + face.length > width) break;
+		hits.push({ row: rows.length, col, width: face.length, height: 1, node, act: button.id });
+		const tone = button.tone ?? "text";
+		bar += `${cx.theme.fg(tone, face)}${" ".repeat(BUTTON_GAP)}`;
+		col += face.length + BUTTON_GAP;
+	}
+	rows.push(bar.trimEnd());
 	rows.push(cx.theme.fg("dim", fit(HINTS)));
-	return { rows: rows.slice(0, height) };
+	const shown = rows.slice(0, height);
+	return { rows: shown, hits: hits.filter(hit => hit.row < shown.length) };
 });

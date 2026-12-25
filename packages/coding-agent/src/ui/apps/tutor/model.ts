@@ -32,6 +32,15 @@ export function* detailLines(course: TutorCourse): Generator<string> {
 	for (const preference of course.preferences) yield label(preference);
 }
 
+/** One control of the dashboard's action bar, for both renderers. */
+export interface TutorDashboardButton {
+	/** The action a click sends ({@link TutorDashboardModel.action}). */
+	readonly id: "resume" | "delete" | "delete-confirm" | "delete-cancel" | "close";
+	readonly label: string;
+	readonly tone?: "accent" | "error";
+	readonly keys?: readonly string[];
+}
+
 interface Options {
 	rows: () => number;
 	onClose: (result: TutorDashboardResult) => void;
@@ -85,6 +94,43 @@ export class TutorDashboardModel {
 			this.#removing = false;
 		}
 	}
+	/** The action bar: Resume, Delete and Close; a pointer Delete asks first, as Confirm and Cancel. */
+	buttons(): TutorDashboardButton[] {
+		const course = this.courses()[this.selected()];
+		if (course && this.pendingDelete() === course.id) {
+			return [
+				{ id: "delete-confirm", label: "Delete it", tone: "error", keys: ["d"] },
+				{ id: "delete-cancel", label: "Keep it" },
+			];
+		}
+		const close: TutorDashboardButton = { id: "close", label: "Close", keys: ["esc"] };
+		if (!course) return [close];
+		return [
+			{ id: "resume", label: "Resume", tone: "accent", keys: ["enter"] },
+			{ id: "delete", label: "Delete", keys: ["d"] },
+			close,
+		];
+	}
+
+	/** A click on the action bar: the keys' code. */
+	action(act: string): void {
+		switch (act) {
+			case "resume":
+				this.key("enter");
+				return;
+			case "delete":
+			case "delete-confirm":
+				this.key("d");
+				return;
+			case "delete-cancel":
+				this.#disarm();
+				return;
+			case "close":
+				this.key("escape");
+				return;
+		}
+	}
+
 	select(item: string, activate: boolean): void {
 		const i = this.courses.peek().findIndex(course => course.id === item);
 		if (i < 0) return;
@@ -119,7 +165,7 @@ export class TutorDashboardModel {
 					void this.#remove(course.id);
 				} else {
 					this.pendingDelete.set(course.id);
-					this.status.set(`Press d again to delete ${label(course.topic)}.`);
+					this.status.set(`Delete ${label(course.topic)}? Its progress goes with it.`);
 				}
 				break;
 			case "pageup":

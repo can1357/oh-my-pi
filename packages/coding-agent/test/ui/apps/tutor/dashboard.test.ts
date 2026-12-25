@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { createRoot, effect } from "@oh-my-pi/pi-tui";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { createRoot, effect, isUiNode } from "@oh-my-pi/pi-tui";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { TutorDashboardResult } from "../../../../src/modes/view-model/apps/tutor";
@@ -67,7 +67,7 @@ test("resume returns the selected id and escape chooses nothing", async () => {
 test("moving cancels delete; confirming removes only the selected course", async () => {
 	const { model, removed, paint } = await dashboard();
 	model.key("d");
-	expect(paint().join("\n")).toContain("Press d again to delete Algebra");
+	expect(paint().join("\n")).toContain("Delete Algebra?");
 	expect(removed).toEqual([]);
 	model.key("down");
 	model.key("d");
@@ -84,6 +84,53 @@ test("moving cancels delete; confirming removes only the selected course", async
 	const text = paint().join("\n");
 	expect(text).not.toContain("Geology");
 	expect(text).toContain("Factoring");
+});
+test("a click selects a course, activating it resumes it, and the bar's controls do what the keys do", async () => {
+	const { model, results, removed } = await dashboard();
+	model.select("Geology", false);
+	expect(model.selected()).toBe(1);
+	expect(results).toEqual([]);
+	expect(model.buttons().map(button => button.id)).toEqual(["resume", "delete", "close"]);
+
+	// Delete asks first: the bar turns into the confirmation, and declining deletes nothing.
+	model.action("delete");
+	expect(model.buttons().map(button => button.id)).toEqual(["delete-confirm", "delete-cancel"]);
+	model.action("delete-cancel");
+	expect(removed).toEqual([]);
+	expect(model.buttons().map(button => button.id)).toEqual(["resume", "delete", "close"]);
+
+	model.select("Algebra", true);
+	expect(results).toEqual([{ action: "resume", id: "Algebra" }]);
+	model.action("close");
+	expect(results).toEqual([{ action: "resume", id: "Algebra" }, undefined]);
+});
+test("the terminal screen has a click target on every course row and every control", async () => {
+	const { model } = await dashboard();
+	const block = createRoot(dispose => {
+		try {
+			const node = TutorDashboard({ model });
+			if (!isUiNode(node)) throw new Error("dashboard did not return a node");
+			return paintNode(env, node, 80);
+		} finally {
+			dispose();
+		}
+	});
+	const rows = block.rows.map(row => Bun.stripANSI(row));
+	const hits = block.hits ?? [];
+	// Each course's hit lies on the row that names it.
+	for (const id of ["Algebra", "Geology"]) {
+		const hit = hits.find(entry => entry.item === id);
+		expect(rows[hit!.row]).toContain(id);
+	}
+	// Each control's hit covers exactly its own face on the bar.
+	const faces = hits
+		.filter(entry => entry.act !== undefined)
+		.map(entry => [entry.act, rows[entry.row]!.slice(entry.col, entry.col + entry.width)]);
+	expect(faces).toEqual([
+		["resume", "[ Resume enter ]"],
+		["delete", "[ Delete d ]"],
+		["close", "[ Close esc ]"],
+	]);
 });
 test("narrow screen keeps the selected course on-screen and bounds every row", async () => {
 	const { model, paint } = await dashboard(

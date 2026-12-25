@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import "../../styles/apps/tutor/look";
+import { ActionButton } from "../../overlays/panels/common";
 import { courseSummary, detailLines, EMPTY, HINTS, label, type TutorDashboardModel } from "./model";
 
 export function TutorDashboard(props: { readonly model: TutorDashboardModel }): JSXNode {
@@ -13,6 +14,7 @@ export function TutorDashboard(props: { readonly model: TutorDashboardModel }): 
 			onKey={key => model.key(key.id)}
 			onSelect={item => model.select(item, false)}
 			onActivate={item => model.select(item, true)}
+			onAction={act => model.action(act)}
 		>
 			{() => {
 				const courses = model.courses();
@@ -41,6 +43,13 @@ export function TutorDashboard(props: { readonly model: TutorDashboardModel }): 
 				);
 			}}
 			{() => model.status() && <text spans={[{ s: "warning", t: model.status() }]} />}
+			{() => (
+				<row key="actions" gap="sm" align="center">
+					{model.buttons().map(button => (
+						<ActionButton id={button.id} label={button.label} tone={button.tone} keys={button.keys} />
+					))}
+				</row>
+			)}
 			<text spans={[{ s: "muted", t: HINTS }]} />
 		</col>
 	);
