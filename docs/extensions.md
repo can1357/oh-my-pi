@@ -1385,8 +1385,19 @@ ACP installs an elicitation-bridged UI context (`createAcpExtensionUiContext` in
 `modes/acp/acp-agent.ts`). `ctx.mode` is `"rpc"` and `ctx.hasUI` is `true`.
 `select`/`confirm`/`input`/`editor` and optional `askDialog` round-trip as ACP form
 elicitations; defaults are returned when the client lacks `elicitation.form`, and `input` returns `undefined` without emitting a form elicitation when `dialogOptions.secret` is `true`.
-The non-elicitation surface (widgets, editor control, theming, terminal input,
-autocomplete stacking) is inert; `notify` logs a debug notification.
+The remaining surface (widgets, editor control, theming, terminal input,
+autocomplete stacking) is inert.
+
+#### ACP notifications
+
+`setStatus` and `notify` reach the client as JSON-RPC extension notifications:
+
+| Method | Params |
+| --- | --- |
+| `_omp/extension/status` | `sessionId`, `statusKey`, optional `statusText` (absent when the status is cleared) |
+| `_omp/extension/notify` | `sessionId`, `message`, optional `type` (`info`, `warning`, `error`) |
+
+`sessionId` is the ACP session handle. The agent buffers these notifications until the client knows the session and does not replay them on `session/load` or `session/resume`. Clients that do not implement them can ignore them.
 
 ## Session and state patterns
 
