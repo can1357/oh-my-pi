@@ -749,11 +749,17 @@ function isWithin(parent: string, child: string): boolean {
  * config directories (`repo/.agents/`, `~/.codex/`) owned by other providers.
  * The project root itself (the repository root, or cwd without one) is exempt,
  * so a repository cloned to `~/.dotfiles` still loads its own files.
+ *
+ * When `overrideFileName` is given, each directory's slot is claimed by a
+ * nonempty override file when one exists (Codex-style `AGENTS.override.md`
+ * shadowing `AGENTS.md`); a missing or empty override falls back to the base
+ * file, and the override's path is what the item reports.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
 	providerId: string,
 	fileName: string,
+	options: { overrideFileName?: string } = {},
 ): Promise<LoadResult<ContextFile>> {
 	const items: ContextFile[] = [];
 	const warnings: string[] = [];
@@ -776,19 +782,36 @@ export async function loadStandaloneContextFiles(
 		const atHome = excludeHome && samePath(current, home);
 		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
 		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
-			const candidate = path.join(current, fileName);
-			const content = await readFile(candidate);
+			const baseCandidate = path.join(current, fileName);
+			const baseContent = await readFile(baseCandidate);
+			if (options.overrideFileName !== undefined) {
+				const overrideContent = await readFile(path.join(current, options.overrideFileName));
+				if (overrideContent !== null && overrideContent !== "") {
+					// The override is emitted before the base file so, at the same
+					// depth, it claims the directory's scope key first: while the
+					// override's extension is enabled the base is shadowed, but the
+					// base stays discoverable and survives when the override is
+					// disabled (a disabled row never claims its key).
+					items.push({
+						path: path.join(current, options.overrideFileName),
+						content: overrideContent,
+						level: "project",
+						depth: calculateDepth(cwd, current, path.sep),
+						_source: createSourceMeta(providerId, path.join(current, options.overrideFileName), "project"),
+					});
+				}
+			}
 
 			// Empty files contribute nothing and must not claim the depth scope:
 			// at a priority tie, an empty first-registered file would shadow a
 			// non-empty sibling (e.g. an empty AGENTS.md shadowing CLAUDE.md).
-			if (content !== null && content !== "") {
+			if (baseContent !== null && baseContent !== "") {
 				items.push({
-					path: candidate,
-					content,
+					path: baseCandidate,
+					content: baseContent,
 					level: "project",
 					depth: calculateDepth(cwd, current, path.sep),
-					_source: createSourceMeta(providerId, candidate, "project"),
+					_source: createSourceMeta(providerId, baseCandidate, "project"),
 				});
 			}
 		}
