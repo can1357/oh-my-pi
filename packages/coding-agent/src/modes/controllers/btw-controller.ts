@@ -30,7 +30,7 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
-import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { composerDraft, holdsDraft, type HeldDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { capturePage } from "../../tools/browser/page-shot";
 import { actionKey } from "../../ui/keys/hints";
 import type { SideFigureOptions } from "../../ui/overlays/panels/btw-figures";
@@ -91,6 +91,15 @@ export interface BtwSpanMessage {
 	/** The submission as typed: sent to main in its place, or handed back to the composer. */
 	draft: { text: string; richText?: readonly RichTextPart[]; imageLinks?: readonly (string | undefined)[] };
 }
+
+export type ReturnAsidesOptions =
+	| { readonly unrecorded?: false }
+	| {
+			/** Also those on their way to the agent, when the stop that follows would drop them. */
+			readonly unrecorded: true;
+			/** Puts other input back in the composer, behind the asides; `queued` of them waited on the agent's queue. */
+			readonly behind?: (queued: number) => void;
+	  };
 
 /** Optimistic mid-turn aside preview shown immediately on Enter while allowing a double-Enter direct steer. */
 export interface BtwAsideStage {
@@ -159,8 +168,8 @@ interface VerbatimSend {
 
 /** A user's message on its way to main (as is, or as an aside's request), which main has not recorded yet. */
 interface MainSend {
-	/** Puts the message back in the composer, for good, with any that waited behind it; returns them. */
-	giveBack(): BtwSpanMessage[];
+	/** Ends the send for good, and those that waited behind it: their messages, for the composer. */
+	take(): BtwSpanMessage[];
 	/** What main will record for it, once it waits on main's queue (`queued`) or its own turn is being prepared. */
 	recorded?: AgentMessage;
 	queued?: boolean;
@@ -297,8 +306,16 @@ export class BtwController {
 	#span: BtwSpan | undefined;
 	/** Spans whose run ended while a turn of theirs was still starting: their messages are on their way to main. */
 	readonly #closing = new Set<BtwSpan>();
-	/** The composer's text once messages went back to an empty one: while it is still that, the user has no draft. */
-	#returnedText: string | undefined;
+	/** When each message was sent, relative to the others: together they return in that order. */
+	readonly #sendOrder = new WeakMap<BtwSpanMessage, number>();
+	#sendCount = 0;
+	/**
+	 * The messages that last went back to the composer, the user's draft `behind` them, and what it `held` then. While
+	 * it still holds that, others that return take their place among them.
+	 */
+	#returned:
+		| { readonly messages: readonly BtwSpanMessage[]; readonly behind: HeldDraft; readonly held: HeldDraft }
+		| undefined;
 
 	constructor(
 		private readonly ctx: InteractiveModeContext,
@@ -697,6 +714,7 @@ export class BtwController {
 		if (!message.question.trim() || this.ctx.focusedAgentId || this.ctx.collabGuest) return undefined;
 		const span = this.#ensureSpan();
 		const createdAt = this.now();
+		this.#sendOrder.set(message, this.#sendCount++);
 		this.#ensureSpanCard(span, message.question, message.images, createdAt);
 		const { promise: runEnded, resolve: resolveRunEnded } = Promise.withResolvers<void>();
 		const entry: StagedSpanTurn = { message, createdAt, resolveRunEnded };
@@ -737,6 +755,7 @@ export class BtwController {
 		if (!message.question.trim() || this.ctx.focusedAgentId || this.ctx.collabGuest) return false;
 		const span = this.#ensureSpan();
 		const createdAt = this.now();
+		this.#sendOrder.set(message, this.#sendCount++);
 		this.#ensureSpanCard(span, message.question, message.images, createdAt);
 		await this.#enqueueInSpan(span, message, createdAt);
 		return true;
@@ -760,14 +779,19 @@ export class BtwController {
 	 * a block is cancelled and its message sent to main, then every queued message, in order. Stopped (the user
 	 * interrupted it): those messages go back to the composer instead, like queued steers.
 	 */
-	endWorkingSpan(outcome: "finished" | "stopped"): BtwSpanMessage[] {
+	endWorkingSpan(outcome: "finished" | "stopped"): void {
+		this.#restore(this.#endSpan(outcome));
+	}
+
+	/** {@link endWorkingSpan}, which leaves the messages of a stopped run to the caller. */
+	#endSpan(outcome: "finished" | "stopped"): BtwSpanMessage[] {
 		if (outcome === "finished") this.#autoFoldNotes();
 		const span = this.#span;
 		if (!span) return [];
 		this.#span = undefined;
-		const returned = this.#closeSpan(span, outcome);
+		const taken = this.#closeSpan(span, outcome);
 		if (span.starting) this.#closing.add(span);
-		return returned;
+		return taken;
 	}
 
 	/**
@@ -821,12 +845,12 @@ export class BtwController {
 		const moved = span.sessionId !== this.ctx.sessionManager.getSessionId();
 		// Fold before anything below can settle the card.
 		if (span.card && !moved) this.#autoFoldEntry(span.card);
-		const returned = this.#handBack(span);
+		const taken = this.#handBack(span);
 		const request = this.#activeSpanRequest;
 		if (request?.span === span && isRunning(request.record)) this.handleCancel(request);
 		if (span.card && moved) this.#dropCard(span.card);
 		if (!moved) this.placeHeldAside();
-		return returned;
+		return taken;
 	}
 
 	/**
@@ -846,9 +870,13 @@ export class BtwController {
 
 	/** Ends the span at once and returns the messages it had not judged, now back in the composer. */
 	returnAsides(): BtwSpanMessage[] {
+		return this.#restore(this.#takeAsides());
+	}
+
+	#takeAsides(): BtwSpanMessage[] {
 		const span = this.#span;
 		if (span) this.#takeStarting(span);
-		return this.endWorkingSpan("stopped");
+		return this.#endSpan("stopped");
 	}
 
 	/** Takes back the message `span` is starting a turn for; `#start` gives up once its message is no longer the one. */
@@ -864,10 +892,10 @@ export class BtwController {
 	/**
 	 * {@link returnAsides}, and the messages on their way to main it has not recorded: those a run that ended left
 	 * behind, a side turn still starting, and every send. The caller stops main's run next, unless that only waits for
-	 * background work. A request main refused keeps its retry.
+	 * background work. A request main refused keeps its retry. `behind`: see {@link ReturnAsidesOptions}.
 	 */
-	returnUnrecorded(): BtwSpanMessage[] {
-		return this.#returnAll({ aborting: true });
+	returnUnrecorded(behind?: (queued: number) => void): BtwSpanMessage[] {
+		return this.#returnAll({ aborting: true, behind });
 	}
 
 	/**
@@ -893,15 +921,19 @@ export class BtwController {
 	 * A session switch is being prepared, which makes a side turn still starting give up. Takes back those of a run
 	 * that ended: they would go to the session about to be left, and no run holds them should the switch be cancelled.
 	 */
-	returnClosing(): BtwSpanMessage[] {
-		const batches: BtwSpanMessage[][] = [];
-		for (const span of [...this.#closing].toReversed()) {
+	returnClosing(): void {
+		this.#restore(this.#takeClosing());
+	}
+
+	#takeClosing(): BtwSpanMessage[] {
+		const taken: BtwSpanMessage[] = [];
+		for (const span of this.#closing) {
 			span.ended = "stopped";
 			this.#takeStarting(span);
-			batches.push(this.#handBack(span));
+			taken.push(...this.#handBack(span));
 		}
 		this.#closing.clear();
-		return batches.toReversed().flat();
+		return taken;
 	}
 
 	/** Main is in another session now, its run perhaps still going: what was sent since it began to leave returns too. */
@@ -914,21 +946,26 @@ export class BtwController {
 		if (!this.#span) this.#activeSpanRequest = undefined;
 	}
 
-	/** Takes back everything not recorded, newest first: each goes in front of the draft. Returns it in send order. */
+	/** Returns everything not recorded, in send order, whether it was an aside or on its way to main. */
 	#returnAll(options: {
 		readonly aborting?: boolean;
 		readonly refused?: boolean;
 		readonly unrecordedRun?: boolean;
+		readonly behind?: (queued: number) => void;
 	}): BtwSpanMessage[] {
-		const batches = [this.returnAsides(), this.returnClosing()];
+		const taken = [...this.#takeAsides(), ...this.#takeClosing()];
 		if (options.refused) {
 			for (const cancel of this.#awaitingExtensions.values()) cancel();
 			this.#awaitingExtensions.clear();
 		}
-		for (const send of [...this.#sends.values()].toReversed()) {
-			if (send.failed ? options.refused : this.#withdraw(send, options)) batches.push(send.giveBack());
+		let queued = 0;
+		for (const send of this.#sends.values()) {
+			if (!(send.failed ? options.refused : this.#withdraw(send, options))) continue;
+			if (send.queued) queued++;
+			taken.push(...send.take());
 		}
-		return batches.toReversed().flat();
+		options.behind?.(queued);
+		return this.#restore(taken);
 	}
 
 	/** Whether main will not record `send` any more, so its message may return to the composer. */
@@ -945,6 +982,7 @@ export class BtwController {
 		return !queued && options.unrecordedRun === true;
 	}
 
+	/** Sends what an ended `span` has not judged to main, or returns it for the composer when the run was stopped. */
 	#handBack(span: BtwSpan): BtwSpanMessage[] {
 		// `#askInSpan` hands back once `#start` settles, so the message it carries stays first.
 		if (span.starting || !span.ended) return [];
@@ -985,8 +1023,6 @@ export class BtwController {
 		if (pending.length === 0) return [];
 		const what = pending.length === 1 ? "your message" : `your ${pending.length} messages`;
 		if (span.ended === "stopped") {
-			// Restored last-first: each goes in front of the draft, so the first sent ends up first.
-			for (const item of pending.toReversed()) this.#restoreDraft(item.message);
 			this.ctx.showStatus(`The agent stopped: ${what} went back to the editor`, feedback.hint);
 			return pending.map(item => item.message);
 		}
@@ -1222,16 +1258,31 @@ export class BtwController {
 
 	/** Whether the user has a draft in the composer, beyond messages that went back to it. */
 	hasUserDraft(): boolean {
-		const text = this.ctx.composer.text();
-		return text.trim().length > 0 && text !== this.#returnedText;
+		const { composer } = this.ctx;
+		const last = this.#returned;
+		const text = last && holdsDraft(composer, last.held) ? last.behind.text : composer.text();
+		return text.trim().length > 0;
 	}
 
-	/** Puts a message back in front of the composer's draft, with its images. */
-	#restoreDraft(message: BtwSpanMessage): void {
-		const { draft } = message;
-		const hadDraft = this.hasUserDraft();
-		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, message.images, draft.imageLinks);
-		this.#returnedText = hadDraft ? undefined : this.ctx.composer.text();
+	/** What the composer held when messages last went back to it: a new object each time. */
+	get returnedDraft(): HeldDraft | undefined {
+		return this.#returned?.held;
+	}
+
+	/** Puts messages back in front of the composer's draft, with their images, in the order they were sent. */
+	#restore(messages: readonly BtwSpanMessage[]): BtwSpanMessage[] {
+		if (messages.length === 0) return [];
+		const { composer } = this.ctx;
+		const bySendOrder = (a: BtwSpanMessage, b: BtwSpanMessage) => this.#sendOrder.get(a)! - this.#sendOrder.get(b)!;
+		const last = this.#returned && holdsDraft(composer, this.#returned.held) ? this.#returned : undefined;
+		const behind = last?.behind ?? composerDraft(composer);
+		const all = [...(last?.messages ?? []), ...messages].sort(bySendOrder);
+		if (last) composer.setRichText(behind.richText, behind.images, behind.links, behind.audios, behind.audioLinks);
+		// Each goes in front of the draft, so the first sent goes last.
+		for (const { draft, images } of all.toReversed())
+			restoreDetachedDraft(composer, draft.richText ?? draft.text, images, draft.imageLinks);
+		this.#returned = { messages: all, behind, held: composerDraft(composer) };
+		return messages.toSorted(bySendOrder);
 	}
 
 	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */
@@ -1264,7 +1315,7 @@ export class BtwController {
 		if (!span.ended) return started;
 		// Main's run ended while the turn was starting: hand back now, this message first.
 		if (!started && !returned) span.queue.unshift(item);
-		this.#handBack(span);
+		this.#restore(this.#handBack(span));
 		return true;
 	}
 
@@ -1346,13 +1397,10 @@ export class BtwController {
 		const settled = Promise.withResolvers<boolean>();
 		const behind = waiting.length;
 		const send: MainSend = {
-			giveBack: () => {
+			take: () => {
 				this.#endSend(key, send);
 				const unsent = waiting.length === behind ? [item, ...waiting.splice(0)] : [item];
-				for (const one of unsent.toReversed()) {
-					this.#restoreDraft(one.message);
-					this.#verbatimSettled(one, false);
-				}
+				for (const one of unsent) this.#verbatimSettled(one, false);
 				settled.resolve(false);
 				return unsent.map(one => one.message);
 			},
@@ -1369,7 +1417,7 @@ export class BtwController {
 					settled.resolve(true);
 					return;
 				}
-				send.giveBack();
+				this.#restore(send.take());
 				this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 			},
 			() => {},
@@ -1386,7 +1434,7 @@ export class BtwController {
 		return settled.promise;
 	}
 
-	/** `send` is back in the composer: nothing may send or return it again. */
+	/** `send` goes back to the composer: nothing may send or return it again. */
 	#endSend(key: string, send: MainSend): void {
 		send.returned = true;
 		this.#sends.delete(key);
@@ -1454,14 +1502,13 @@ export class BtwController {
 		if (send) send.failed = false;
 		else if (message && span && turnIndex !== undefined) {
 			const created: MainSend = {
-				giveBack: () => {
+				take: () => {
 					this.#endSend(key, created);
 					// Back in the composer: neither a retry nor a turn still answering may send it again.
 					this.#injects.set(key, "returned");
 					const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
 					span.metaByTurn.set(turnIndex, { ...prev, handBack: "editor", delivery: "failed" });
 					this.#syncSpanCard(span);
-					this.#restoreDraft(message);
 					this.#injectsChanged(record);
 					return [message];
 				},

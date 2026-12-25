@@ -1336,7 +1336,7 @@ export class InputController {
 				// withdrawn rather than left as an empty reply: its prompt returns to the editor,
 				// as a cancelled submission would. Queued input comes back ahead of the abort, so
 				// the rewind's queue clear cannot drop it.
-				if (this.ctx.restoreUnstartedTurn(() => this.#withdrawQueuedMessages({ forInterrupt: true }))) return;
+				if (this.ctx.restoreUnstartedTurn(() => this.#withdrawForStop())) return;
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			});
 		} else if (this.ctx.session.isBashRunning) {
@@ -3103,13 +3103,24 @@ export class InputController {
 	}
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
-		const queued = this.#withdrawQueuedMessages({
-			forInterrupt: options?.abort,
-			currentText: options?.currentText,
+		if (!options?.abort) return this.#withdrawQueuedMessages({ currentText: options?.currentText });
+		const queued = this.#withdrawForStop(options.currentText);
+		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: queued > 0 });
+		return queued;
+	}
+
+	/**
+	 * Hand all the agent has not recorded back to the editor before a stop: the asides and steers of the side
+	 * conversation in the order they were sent, then any other queued message. Returns how many were queued.
+	 */
+	#withdrawForStop(currentText?: string): number {
+		let queued = 0;
+		this.ctx.returnAsides({
+			unrecorded: true,
+			behind: steered => {
+				queued = steered + this.#withdrawQueuedMessages({ forInterrupt: true, currentText });
+			},
 		});
-		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: queued > 0 });
-		}
 		return queued;
 	}
 

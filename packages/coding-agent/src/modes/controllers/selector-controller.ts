@@ -7,7 +7,13 @@ import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, u
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
-import { type ComposerDraft, composerDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import {
+	type ComposerDraft,
+	composerDraft,
+	type HeldDraft,
+	holdsDraft,
+	restoreDetachedDraft,
+} from "../../slash-commands/helpers/draft";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -331,11 +337,10 @@ export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 	ctx.shell.focus(null);
 }
 
-/** Asides a rewind returned to the composer, and the draft right after. */
+/** Asides a rewind returned to the composer, and what it held right after. */
 interface ReturnedAsides {
 	readonly asides: readonly ComposerDraft[];
-	readonly text: string;
-	readonly images: readonly ImageContent[];
+	readonly held: HeldDraft;
 }
 
 export class SelectorController {
@@ -1755,7 +1760,7 @@ export class SelectorController {
 			return;
 		}
 		// The prompt has not reached the branch yet: still stop the unstarted turn.
-		await this.ctx.session.abortForRewind();
+		await this.ctx.session.abortForRewind(() => this.ctx.returnAsides({ unrecorded: true }));
 		await this.#rebuildEditedTranscript();
 	}
 
@@ -1800,18 +1805,15 @@ export class SelectorController {
 		// Once the user edited, sent or deleted any of them, only the composer knows which are left: keep all it holds.
 		const left = (returned: ReturnedAsides | undefined): readonly ComposerDraft[] => {
 			if (!returned) return [];
-			const untouched =
-				returned.text === composer.text() &&
-				returned.images.length === composer.pendingImages.length &&
-				returned.images.every((image, i) => image === composer.pendingImages[i]);
-			return untouched ? returned.asides : composer.text().trim() ? [composerDraft(composer)] : [];
+			if (holdsDraft(composer, returned.held)) return returned.asides;
+			return composer.text().trim() ? [composerDraft(composer)] : [];
 		};
 		const earlier = left(options.returned);
 		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot;
 		// A run that only waits for background work goes on, yet its asides must not reach the branch moved to. The stop
 		// below would return them too, but into a draft that is then replaced, and drops those main has queued.
 		const stopped = stops || this.ctx.session.isRunActive ? this.ctx.returnAsides({ unrecorded: true }) : [];
-		const asides: readonly ComposerDraft[] = [
+		let asides: readonly ComposerDraft[] = [
 			...earlier,
 			...stopped.map(({ draft, images }) => ({
 				richText: draft.richText ?? draft.text,
@@ -1819,8 +1821,7 @@ export class SelectorController {
 				links: draft.imageLinks,
 			})),
 		];
-		const draft = composerDraft(composer);
-		const reopened = asides.length > 0 ? { asides, text: composer.text(), images: draft.images } : undefined;
+		let reopened = asides.length > 0 ? { asides, held: composerDraft(composer) } : undefined;
 		/** Replaces the draft with the prompt, `behind` it the asides; Retry sends the prompt alone. */
 		const restorePrompt = (
 			rich: RichText,
@@ -1847,7 +1848,14 @@ export class SelectorController {
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
-				await this.ctx.session.abortForRewind();
+				const before = this.ctx.returnedDraft;
+				await this.ctx.session.abortForRewind(() => this.ctx.returnAsides({ unrecorded: true }));
+				// One sent while the run unwound took what the composer held with it, then returned.
+				const late = this.ctx.returnedDraft;
+				if (late && late !== before) {
+					asides = [late];
+					reopened = { asides, held: late };
+				}
 			}
 			// Before the first token the bubble exists, but the session may only record
 			// its user entry as the abort unwinds. Never substitute another turn by text.
@@ -1982,10 +1990,9 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
-				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
-				if (later && restoredRich) {
-					// The prompt the turn took, then whatever was typed or attached since Enter.
+				const later = options.mergeDraft ? composerDraft(composer) : undefined;
+				if (later && restoredRich && (later.richText.length > 0 || later.images.length > 0)) {
+					// The prompt the turn took, then whatever was typed, attached or returned since Enter.
 					const rich = shiftAudioAtoms(restoredRich, later.audios.length);
 					composer.setRichText(
 						later.richText.length > 0

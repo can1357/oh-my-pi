@@ -158,7 +158,7 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
-import { restoreDetachedDraft } from "../slash-commands/helpers/draft";
+import { type HeldDraft, restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
@@ -253,7 +253,12 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import {
+	type BtwAsideStage,
+	BtwController,
+	type BtwSpanMessage,
+	type ReturnAsidesOptions,
+} from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -8328,8 +8333,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleFoldKey();
 	}
 
-	returnAsides(options?: { readonly unrecorded?: boolean }): BtwSpanMessage[] {
-		return options?.unrecorded ? this.#btwController.returnUnrecorded() : this.#btwController.returnAsides();
+	returnAsides(options?: ReturnAsidesOptions): BtwSpanMessage[] {
+		return options?.unrecorded
+			? this.#btwController.returnUnrecorded(options.behind)
+			: this.#btwController.returnAsides();
+	}
+
+	get returnedDraft(): HeldDraft | undefined {
+		return this.#btwController.returnedDraft;
 	}
 
 	foldAnsweredAside(): void {

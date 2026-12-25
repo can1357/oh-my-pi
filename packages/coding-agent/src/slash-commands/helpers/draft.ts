@@ -1,5 +1,5 @@
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
-import type { RichText } from "@oh-my-pi/pi-wire";
+import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
@@ -18,15 +18,35 @@ export interface ComposerDraft {
 	readonly audioLinks?: readonly (string | undefined)[];
 }
 
+/** Everything a composer held at one time, and how it read. */
+export interface HeldDraft extends Required<ComposerDraft> {
+	readonly richText: readonly RichTextPart[];
+	readonly text: string;
+}
+
 /** What `composer` holds now. */
-export function composerDraft(composer: Composer) {
+export function composerDraft(composer: Composer): HeldDraft {
 	return {
+		text: composer.text(),
 		richText: composer.richText(),
 		images: composer.pendingImages.slice(),
 		links: composer.pendingImageLinks.slice(),
 		audios: composer.pendingAudios.slice(),
 		audioLinks: composer.pendingAudioLinks.slice(),
-	} satisfies ComposerDraft;
+	};
+}
+
+/** Whether `composer` still holds `draft`: nobody edited, sent or replaced it, and no attachment landed since. */
+export function holdsDraft(composer: Composer, draft: HeldDraft): boolean {
+	const same = <T>(held: readonly T[], now: readonly T[]) =>
+		held.length === now.length && held.every((item, i) => item === now[i]);
+	return (
+		draft.text === composer.text() &&
+		same(draft.images, composer.pendingImages) &&
+		same(draft.links, composer.pendingImageLinks) &&
+		same(draft.audios, composer.pendingAudios) &&
+		same(draft.audioLinks, composer.pendingAudioLinks)
+	);
 }
 
 /**

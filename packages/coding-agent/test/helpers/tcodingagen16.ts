@@ -10,6 +10,7 @@ import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ReturnAsidesOptions } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
@@ -260,7 +261,10 @@ export function createInputContext<C extends object = object, S extends object =
 		canFollowUpBtw: vi.fn(() => false),
 		handleBtwFollowUpKey: vi.fn(() => true),
 		hasActiveOmfg: vi.fn(() => false),
-		returnAsides: vi.fn(() => []),
+		returnAsides: vi.fn((options?: ReturnAsidesOptions) => {
+			if (options?.unrecorded) options.behind?.(0);
+			return [];
+		}),
 		handleOmfgEscape: vi.fn(() => true),
 		hasActiveCleanse: vi.fn(() => false),
 		handleCleanseEscape: vi.fn(() => true),

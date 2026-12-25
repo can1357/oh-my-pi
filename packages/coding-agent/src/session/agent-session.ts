@@ -15434,8 +15434,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnStopped?.();
 	}
 
-	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */
-	async abortForRewind(): Promise<void> {
+	/**
+	 * Stop work owned by the abandoned conversation before a transcript edit or retry. `beforeDrop` runs once the work
+	 * has settled, right before what is still queued is dropped: the caller's last chance to take messages back.
+	 */
+	async abortForRewind(beforeDrop?: () => void): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
 			this.#cancelOwnAsyncJobs();
@@ -15449,6 +15452,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Abort can put claimed input back on the queues. Drop it after settlement,
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
+			beforeDrop?.();
 			this.#sessionGeneration++;
 			this.#irc.clearPending();
 			this.#pendingNextTurnMessages = [];

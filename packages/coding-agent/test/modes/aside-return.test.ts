@@ -1138,6 +1138,111 @@ describe("undecided asides return to the prompt once", () => {
 		expect(await leave(how)).toBe(joined("held note", "my draft"));
 	});
 
+	describe.each(["aside", "steer"])("in the order they were sent, with the %s first", first => {
+		const returned = first === "aside" ? ["first aside", "held note"] : ["held note", "first aside"];
+
+		/** An undecided aside and a steer still on the agent's queue. */
+		async function both(): Promise<void> {
+			await working();
+			if (first === "aside") await ask("", ["first aside"]);
+			const { sent } = await hold();
+			await h.mode.composer.onSubmit?.("", []);
+			await sent;
+			await h.term.waitFor(queuedNote);
+			if (first === "steer") await ask("", ["first aside"]);
+			h.mode.composer.setText("my draft");
+		}
+
+		it.each(["/new", "resume", "quit"])("on %s", async how => {
+			const manager = h.session.sessionManager;
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			if (how === "resume") await h.mode.handleNewCommand();
+			await both();
+			expect(await leave(how, file)).toBe(joined(...returned, "my draft"));
+		});
+
+		it("behind the prompt on edit", async () => {
+			await both();
+			const user = h.session.messages.find(message => message.role === "user")!;
+			await new SelectorController(h.mode).runTurnAction("edit", { role: "user", at: user.timestamp });
+			expect(h.mode.composer.text()).toBe(joined("Long task", ...returned));
+		});
+
+		it("behind the prompt when Esc withdraws a turn without output", async () => {
+			await both();
+			h.term.press("escape");
+			await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(`Long task\n${joined(...returned, "my draft")}`);
+			expect(h.session.agent.hasQueuedMessages()).toBe(false);
+		});
+	});
+
+	describe.each(["left as an aside", "steered"])("for one sent while a stop unwinds and %s", kind => {
+		it.each([
+			["Esc", ""],
+			["Esc", "first aside"],
+			["edit", ""],
+			["edit", "first aside"],
+		])("behind the prompt on %s, with %p returned before", async (how, earlier) => {
+			await working();
+			if (earlier) await ask("", [earlier]);
+			await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+			const user = h.session.messages.find(message => message.role === "user")!;
+			// The run stays open until the abort is let go, as with a provider slow to end its stream.
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const abort = h.session.agent.abort.bind(h.session.agent);
+			vi.spyOn(h.session.agent, "abort").mockImplementationOnce((...args) => {
+				entered.resolve();
+				void gate.promise.then(() => abort(...args));
+			});
+			const rewound = vi.spyOn(h.session, "navigateTree");
+			let edited: Promise<void> | undefined;
+			if (how === "Esc") h.term.press("escape");
+			else edited = new SelectorController(h.mode).runTurnAction("edit", { role: "user", at: user.timestamp });
+			await entered.promise;
+			expect(h.session.isStreaming).toBe(true);
+			// Enter takes the composer's text, which an earlier aside went back to.
+			const text = joined(h.mode.composer.text(), "held note");
+			h.mode.composer.setText("");
+			const sent = Promise.resolve(h.mode.composer.onSubmit?.(text, [text]));
+			await h.term.waitFor(() => h.term.screen().join("\n").includes("Enter again to steer"));
+			if (kind === "steered") {
+				await h.mode.composer.onSubmit?.("", []);
+				await h.term.waitFor(queuedNote);
+			}
+			gate.resolve();
+			await edited;
+			await sent;
+			await h.term.waitFor(() => rewound.mock.calls.length > 0 && h.mode.composer.text().startsWith("Long task"));
+			await h.term.settle();
+			const separator = how === "Esc" ? "\n" : "\n\n";
+			expect(h.mode.composer.text()).toBe(`Long task${separator}${joined(earlier, "held note")}`);
+			expect(h.session.agent.hasQueuedMessages()).toBe(false);
+		});
+	});
+
+	it("once behind a prompt edited during its setup, for one sent while the setup unwinds", async () => {
+		const setup = heldSetup();
+		const pending = { text: "Long task", submittedAt: Date.now(), started: true, cancelled: false };
+		const prompted = h.session.prompt(pending.text, { submittedAt: pending.submittedAt }).catch(() => {});
+		await setup.entered();
+		const abort = vi.spyOn(h.session, "abort");
+		const edited = new SelectorController(h.mode).runTurnAction(
+			"edit",
+			{ role: "user", at: pending.submittedAt },
+			pending,
+		);
+		await h.term.waitFor(() => abort.mock.calls.length > 0);
+		const { sent } = await hold();
+		setup.answer(undefined);
+		await Promise.all([prompted, edited, sent]);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("Long task", "held note"));
+	});
+
 	describe.each(["held", "starting", "queued", "in setup", "recorded"])("for a message that is %s", state => {
 		/** Brings "held note" into `state`; `release` ends what holds it there. */
 		async function reach(): Promise<{ release: () => void }> {
@@ -1264,6 +1369,23 @@ describe("undecided asides return to the prompt once", () => {
 			expect(chips).toMatchObject([{ n: 1, link: "/tmp/clip.mp3" }]);
 		},
 	);
+
+	it("in front of a recording swapped since an earlier one returned", async () => {
+		const clip = (data: string) => ({ type: "audio" as const, data, mimeType: "audio/mpeg" });
+		const { composer } = h.mode;
+		await working();
+		await ask("", ["first aside"]);
+		composer.attachAudio(clip("b2xk"));
+		h.mode.returnAsides();
+		const text = composer.text();
+		await ask("", ["second aside"]);
+		// The new recording reads the same as the one it replaces.
+		composer.setRichText(["first aside\n\n", { type: "audio", n: 1 }, " "], [], [], [clip("bmV3")]);
+		expect(composer.text()).toBe(text);
+		h.mode.returnAsides();
+		expect(composer.text()).toContain("second aside");
+		expect(composer.pendingAudios.map(({ data }) => data)).toEqual(["bmV3"]);
+	});
 
 	it("but not when Esc cancels only a compaction and a background job can still resume the run", async () => {
 		const job = Promise.withResolvers<string>();
