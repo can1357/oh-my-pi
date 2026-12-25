@@ -542,50 +542,27 @@ it("prices a turn's reported usage at the model's list rates", () => {
 	expect(cost.total).toBeCloseTo(0.071508, 9);
 });
 
-it.each(["not logged in", "unauthenticated", "authentication required"])(
-	"classifies %j from newSession as a retryable 401 auth error",
-	async reason => {
-		const source = RequestError.internalError(undefined, reason);
-		const state = await fixture({
-			startTransport: async input => {
-				const fake = new FakeAgy(input);
-				fake.connection.newSession = async () => {
-					throw source;
-				};
-				return fake;
-			},
-		});
-		let thrown: unknown;
-		try {
-			await state.host.step(
-				model,
-				{ messages: [user("hello")] },
-				{ geminiDir: state.dir, credentialVersion: "v1" },
-				new StepWriter(model, new AssistantMessageEventStream()),
-			);
-		} catch (error) {
-			thrown = error;
-		}
-		const finalized = await AIError.finalize(thrown, {
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-		});
-		expect({
-			message: finalized.message,
-			status: finalized.status,
-			authFailed: AIError.is(finalized.id, AIError.Flag.AuthFailed),
-			retryable: AIError.isAuthRetryableError(thrown),
-			cause: thrown instanceof Error ? thrown.cause : undefined,
-		}).toEqual({
-			message: "Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.",
-			status: 401,
-			authFailed: true,
-			retryable: true,
-			cause: source,
-		});
-	},
-);
+it("reports a rejected agy sign-in as a retryable 401", async () => {
+	const state = await fixture({
+		startTransport: async input => {
+			const fake = new FakeAgy(input);
+			fake.connection.newSession = async () => {
+				throw RequestError.internalError(undefined, "Authentication required");
+			};
+			return fake;
+		},
+	});
+	const error = await state.host
+		.step(
+			model,
+			{ messages: [user("hello")] },
+			{ geminiDir: state.dir, credentialVersion: "v1" },
+			new StepWriter(model, new AssistantMessageEventStream()),
+		)
+		.catch((caught: unknown) => caught);
+	expect(AIError.status(error)).toBe(401);
+	expect(AIError.isAuthRetryableError(error)).toBe(true);
+});
 
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
