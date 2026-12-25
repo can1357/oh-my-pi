@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Local models are no longer downloaded automatically; run `omp tiny-models download <model>` or `omp setup speech` to download one ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
@@ -12,6 +16,12 @@
 - A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Leaving a model picker in `omp setup speech` without a choice no longer downloads the current model ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- Picking a local fallback in `omp setup speech` now downloads it without replacing your cloud speech or dictation model ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- A local model download that ends with a required file missing or cut off now fails instead of reporting success ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- Downloading a speech or tiny model in one profile no longer puts it in another profile's cache while that profile's model worker is running ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- `omp tiny-models download` now fetches the model files that `providers.tinyModelDevice` and `providers.tinyModelDtype` select ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Added
 
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
@@ -19,6 +29,9 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- `omp setup` offers the local models your configuration uses, or the default ones, with their download sizes; none is selected by default ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- Dictation and spoken replies move on to the next configured model when the selected local one is not downloaded ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- `omp tiny-models` lists and downloads memory search models, and shows which models are already downloaded ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 

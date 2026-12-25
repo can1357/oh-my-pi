@@ -73,7 +73,8 @@ import type { Settings } from "../config/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import type { JudgmentRecord, JudgmentRecordAnswer } from "../session/session-entries";
 import { isModelUsageLedger, type ModelUsageLedger } from "../session/model-usage-journal";
-import { getTinyLocalModelSpec } from "../tiny/models";
+import { LocalModelMissingError } from "../downloads/missing-model";
+import { getTinyLocalModelSpec, isTinyLocalModelKey, missingTinyModel } from "../tiny/models";
 import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
 import { tinyModelClient } from "../tiny/title-client";
 import { type JudgmentCache, judgmentStateId, sharedJudgmentCache } from "./cache";
@@ -681,6 +682,7 @@ export class ChainJudge implements Judge {
 		const signal = options.signal;
 		const timeoutMs = cfgJudgmentAttemptTimeoutMs.get(this.#deps.settings);
 		let lastFailure: string | undefined;
+		let missingModel: LocalModelMissingError | undefined;
 		let lastUnavailable: string | undefined;
 		let compatibleCandidate = false;
 		let unsupportedCandidate = false;
@@ -752,6 +754,7 @@ export class ChainJudge implements Judge {
 					timedOutBefore = true;
 				}
 				lastFailure = error instanceof Error ? error.message : String(error);
+				if (error instanceof Error && error.cause instanceof LocalModelMissingError) missingModel = error.cause;
 				logger.warn("judgment candidate failed", {
 					candidate: identity,
 					status: AIError.status(error),
@@ -776,7 +779,10 @@ export class ChainJudge implements Judge {
 			if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
 			throw new Error("judgment: no judge model available");
 		}
-		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
+		throw new Error(
+			`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`,
+			missingModel && { cause: missingModel },
+		);
 	}
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
@@ -949,7 +955,15 @@ class LocalTextBackend implements TextBackend {
 				signal: options.signal,
 			},
 		);
-		if (!text) throw new Error(`judgment: local model ${this.model} returned no output`);
+		if (!text) {
+			const spec = getTinyLocalModelSpec(this.model);
+			const missing =
+				spec && isTinyLocalModelKey(this.model) && (await tinyModelClient.needsDownload(this.model))
+					? new LocalModelMissingError(missingTinyModel(spec))
+					: undefined;
+			// The text stays the same: `omp find` prints it to stdout. The cause carries the hint.
+			throw new Error(`judgment: local model ${this.model} returned no output`, missing && { cause: missing });
+		}
 		// On-device work bills nothing. An empty result may never have reached the worker, so only a
 		// produced answer is reported.
 		this.#report({

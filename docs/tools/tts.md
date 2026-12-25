@@ -45,11 +45,11 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
    - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is `voice_id`, else the model's configured `voice`, else omitted. This includes compatible providers such as DeepInfra, not just OpenAI.
    - `xiaomi-tts` posts Xiaomi MiMo's TTS request to `<baseUrl>/chat/completions`: the text as an `assistant` message, `instructions` as a leading `user` message when given, and `{ format, voice? }` under `audio`; the reply carries base64 audio at `choices[0].message.audio.data`.
    - A cloud model whose `speechFormats` lacks the requested codec is asked for the other one (MP3 ↔ WAV) and the result goes to the sibling path with that extension; a model that returns neither is recorded as a failure and skipped.
-5. Missing API keys and provider HTTP errors advance to the next candidate. A local `null` response returns its error immediately; other failures do not trigger fallback.
+5. A local model that is not downloaded, a missing API key, and a provider HTTP error advance to the next candidate. When every candidate fails, the result lists each failure, including the command that downloads the local model. A `null` response from a downloaded local model returns its error immediately; other failures do not trigger fallback.
 
 ## Modes / Variants
 
-- Local: Phonon 31M on-device inference (native omp-natives runtime, English only, 24 kHz); always WAV/PCM16. Model weights (~68 MB) may need downloading before local inference can run.
+- Local: Phonon 31M on-device inference (native omp-natives runtime, English only, 24 kHz); always WAV/PCM16. Model weights (~68 MB) must be downloaded first with `omp setup speech`.
 - xAI: Grok Voice cloud synthesis; MP3 or WAV.
 - OpenAI-compatible speech: selected cloud model and endpoint; MP3 or WAV.
 - Xiaomi (`xiaomi-tts`): MiMo TTS preset voices; MP3 or WAV.
@@ -58,7 +58,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 ## Side Effects
 
 - Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local (or a WAV-only cloud model) for a non-WAV destination, or a sibling `.mp3` when an MP3-only cloud model serves a `.wav` destination.
-- Network: cloud synthesis calls the selected endpoint; local model loading may download/cache weights.
+- Network: cloud synthesis calls the selected endpoint; local synthesis never downloads weights.
 - Session state: reads cwd, model registry, session id, speech-role settings, `tts.localVoice`, and `tts.localSpeed`.
 - Cancellation: cloud requests combine the caller signal with a 60-second timeout; local synthesis receives the caller signal.
 - Streaming: single-shot; no `onUpdate` progress.
@@ -76,11 +76,12 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Empty candidate chain: `No available speech model matches the speech role.`
 - All retryable candidates failed: `Speech synthesis failed for every candidate: <provider/model>: <error>; ...`.
 - Cloud HTTP errors include status and at most the first 300 characters of provider detail.
-- A local worker `null` response reports the model id and possible worker/model-download issue.
+- A local model that is not downloaded is skipped; its download command is in the error when no other candidate works.
+- A local worker `null` response reports the model id and possible worker issue.
 - Caller cancellation, the cloud timeout, filesystem write errors, unsupported speech APIs, and thrown local-worker failures propagate rather than becoming fallback results.
 
 ## Notes
 
 - No local MP3 encoder is bundled. A local request for `speech.mp3` writes `speech.wav` and reports the substitution.
 - There is no per-call model selector. Configure the speech role and fallback chain; local voice selection remains a setting.
-- `speech.enabled` (vocalizer) stays on local Phonon unless `speech.cloud` is on. With it on, an explicitly configured cloud model first in the role chain speaks each segment as WAV (models whose `speechFormats` lack `wav` are skipped). A failing model is dropped for the rest of the utterance; one that fails with a missing key, a 4xx other than 408/425/429, or audio that is not decodable WAV is skipped for five minutes. Cloud segments use the model's configured `voice` and the provider's default rate; `speech.voice` and `speech.speed` apply to local synthesis only. Audio from a fallback model with another sample rate is resampled to the utterance's first rate, and a warning is logged when every model in the chain failed.
+- `speech.enabled` (vocalizer) stays on local Phonon unless `speech.cloud` is on. With it on, an explicitly configured cloud model speaks each segment as WAV when it is first in the role chain, or when the local model before it is not downloaded (models whose `speechFormats` lack `wav` are skipped). A downloaded local model that comes first speaks every reply itself, with short sentences joined for smoother speech. A failing model is dropped for the rest of the utterance; one that fails with a missing key, a 4xx other than 408/425/429, or audio that is not decodable WAV is skipped for five minutes. Cloud segments use the model's configured `voice` and the provider's default rate; `speech.voice` and `speech.speed` apply to local synthesis only. Audio from a fallback model with another sample rate is resampled to the utterance's first rate, and a warning is logged when every model in the chain failed.

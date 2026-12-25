@@ -9,7 +9,8 @@ import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleCha
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
-import { downloadSttModel, isSttModelCached } from "./downloader";
+import { claimMissingLocalModel, missingLocalModelMessage, reportMissingLocalModel } from "../downloads/missing-model";
+import { isSttModelCached, loadSttModel, missingSttFiles } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
@@ -70,14 +71,14 @@ export interface STTControllerDependencies {
 	getSessionProvider?: () => string | undefined;
 }
 
-/** First `modelRoles.dictation` candidate; offline mode keeps only the session provider's models. */
-function resolveDictationCandidate(
+/** `modelRoles.dictation` candidates in order; offline mode keeps only the session provider's models. */
+function resolveDictationCandidates(
 	settings: Settings,
 	registry: ModelBrowserRegistry,
 	sessionProvider: string | undefined,
-): RoleChainCandidate | undefined {
+): RoleChainCandidate[] {
 	const pool = roleCandidatePool("dictation", settings, registry);
-	return resolveRoleChain("dictation", settings, pool).find(
+	return resolveRoleChain("dictation", settings, pool).filter(
 		candidate => !cfgOffline.get(settings) || candidate.model.provider === sessionProvider,
 	);
 }
@@ -92,7 +93,7 @@ export function isDictationAvailable(
 	sessionProvider: string | undefined,
 ): boolean {
 	if (!cfgSttEnabled.get(settings)) return false;
-	return !cfgOffline.get(settings) || resolveDictationCandidate(settings, registry, sessionProvider) !== undefined;
+	return !cfgOffline.get(settings) || resolveDictationCandidates(settings, registry, sessionProvider).length > 0;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
@@ -203,30 +204,37 @@ export class STTController {
 		}
 	}
 
+	#resolveCandidates(): RoleChainCandidate[] {
+		if (!this.#registry) return [];
+		return resolveDictationCandidates(this.#settings, this.#registry, this.#getSessionProvider?.());
+	}
+
 	#resolveCandidate(): RoleChainCandidate | undefined {
-		if (!this.#registry) return undefined;
-		return resolveDictationCandidate(this.#settings, this.#registry, this.#getSessionProvider?.());
+		return this.#resolveCandidates()[0];
 	}
 
 	#resolveModelKey(model = this.#resolveCandidate()?.model): SttModelKey {
 		return resolveSttModelSpec(model?.id).key;
 	}
 
-	async #ensureDeps(options: SttCallbacks, modelKey: SttModelKey, signal: AbortSignal): Promise<SttModelKey | null> {
-		// Keyed on the resolved role model rather than a one-shot flag: changing
-		// modelRoles.dictation mid-session re-runs preflight for the new model.
-		if (this.#resolvedModelKey === modelKey) return modelKey;
+	/** Ready `modelKey` for recording: `undefined` when it is not downloaded, `null` when it failed (already reported). */
+	async #ensureDeps(
+		options: SttCallbacks,
+		modelKey: SttModelKey,
+		signal: AbortSignal,
+	): Promise<SttModelKey | null | undefined> {
 		try {
+			const spec = resolveSttModelSpec(modelKey);
+			// Checked on every start: files can go, and a precision change needs other ones.
+			if (!(await isSttModelCached(modelKey))) return undefined;
+			// Keyed on the resolved role model rather than a one-shot flag: changing
+			// modelRoles.dictation mid-session loads the new model.
+			if (this.#resolvedModelKey === modelKey) return modelKey;
 			// Native streaming needs a ready recognizer before the microphone opens;
 			// otherwise the first words queue behind a cold model load. Buffered
 			// models can still warm in the background while recording.
-			const spec = resolveSttModelSpec(modelKey);
-			const online = spec.engine === "sherpa" && spec.mode === "online";
-			if (!online && (await isSttModelCached(modelKey))) {
-				this.#warmModel(modelKey);
-			} else {
-				await downloadSttModel(modelKey, undefined, { signal });
-			}
+			if (spec.engine === "sherpa" && spec.mode === "online") await loadSttModel(modelKey, { signal });
+			else this.#warmModel(modelKey);
 			this.#resolvedModelKey = modelKey;
 			return modelKey;
 		} catch (err) {
@@ -241,12 +249,11 @@ export class STTController {
 
 	/** Warm the speech model in the worker without blocking recording. The worker
 	 *  memoizes the load, so the stream/transcribe path reuses it and the model is
-	 *  hot by the time recording stops. Only called when the weights are already
-	 *  cached, so no network fetch happens. On load failure (corrupt cache, OOM,
+	 *  hot by the time recording stops. On load failure (corrupt cache, OOM,
 	 *  runtime install) invalidate the resolved key so the next toggle re-runs
 	 *  preflight and retries instead of skipping it forever. */
 	#warmModel(modelKey: SttModelKey): void {
-		void downloadSttModel(modelKey).catch(err => {
+		void loadSttModel(modelKey).catch(err => {
 			// Guard against a concurrent model switch clobbering a newer resolution.
 			if (!this.#disposed && this.#resolvedModelKey === modelKey) this.#resolvedModelKey = null;
 			logger.debug("stt: background model warmup failed", {
@@ -293,7 +300,9 @@ export class STTController {
 			return;
 		}
 
-		let modelKey = await this.#ensureDeps(options, this.#resolveModelKey(model), signal);
+		const firstModelKey = this.#resolveModelKey(model);
+		let modelKey = await this.#ensureDeps(options, firstModelKey, signal);
+		if (modelKey === undefined) return this.#startWithoutModel(editor, options, firstModelKey, signal);
 		if (!modelKey || signal.aborted) return;
 		model = this.#resolveCandidate()?.model;
 		if (cfgOffline.get(this.#settings) && !model) {
@@ -311,6 +320,7 @@ export class STTController {
 		const startModelKey = this.#resolveModelKey(model);
 		if (startModelKey !== modelKey) {
 			modelKey = await this.#ensureDeps(options, startModelKey, signal);
+			if (modelKey === undefined) return this.#startWithoutModel(editor, options, startModelKey, signal);
 			if (!modelKey || signal.aborted) return;
 		}
 		if (cfgOffline.get(this.#settings) && model?.provider !== this.#getSessionProvider?.()) {
@@ -318,6 +328,43 @@ export class STTController {
 			return;
 		}
 		await this.#startStreaming(editor, options, modelKey, signal);
+	}
+
+	/**
+	 * `missingKey` is not downloaded: record with the next candidate that can run, a downloaded local
+	 * model or a cloud model the user configured. Audio never goes to an unconfigured cloud default.
+	 */
+	async #startWithoutModel(
+		editor: SttTarget,
+		options: SttCallbacks,
+		missingKey: SttModelKey,
+		signal: AbortSignal,
+	): Promise<void> {
+		const missing = await missingSttFiles(missingKey);
+		for (const { model, explicit } of this.#resolveCandidates()) {
+			if (signal.aborted) return;
+			if (explicit && isTranscriptionApi(model.api)) {
+				// Not `showWarning`: a warning marks the capture as failed for RPC clients.
+				reportMissingLocalModel(missing);
+				return this.#startBuffered(editor, options, model, signal);
+			}
+			if (model.api !== "local-inference") continue;
+			const modelKey = this.#resolveModelKey(model);
+			if (modelKey === missingKey) continue;
+			const ready = await this.#ensureDeps(options, modelKey, signal);
+			if (ready === undefined) continue;
+			if (ready && !signal.aborted) {
+				reportMissingLocalModel(missing);
+				await this.#startStreaming(editor, options, ready, signal);
+			}
+			return;
+		}
+		// The command is named once per process; later attempts only say why nothing is recording.
+		options.showWarning(
+			claimMissingLocalModel(missing)
+				? missingLocalModelMessage(missing)
+				: `Dictation is unavailable: ${missing.label} is not downloaded.`,
+		);
 	}
 
 	async #stop(options: SttCallbacks): Promise<void> {
@@ -595,7 +642,12 @@ export class STTController {
 		await this.#settleTranscript(
 			options,
 			"live",
-			() => stream.stop(),
+			() =>
+				stream.stop().catch(error => {
+					// The worker may have refused the model: the next start loads it again.
+					this.#resolvedModelKey = null;
+					throw error;
+				}),
 			() => this.#cleanupStream(),
 		);
 	}

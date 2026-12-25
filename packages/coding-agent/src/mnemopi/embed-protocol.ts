@@ -22,7 +22,8 @@ export type MnemopiEmbedModelId = string;
 
 export type MnemopiEmbedWorkerInbound =
 	| { type: "ping"; id: string }
-	| { type: "init"; id: string; model: MnemopiEmbedModelId; cacheDir?: string }
+	// `download` marks an explicit download, the only request that may fetch model files.
+	| { type: "init"; id: string; model: MnemopiEmbedModelId; cacheDir?: string; download?: true }
 	// `embed` always carries the same `model` / `cacheDir` the wrapper was
 	// initialized with so a fresh subprocess (after the parent SIGKILLed the
 	// previous one but mnemopi still holds the cached `LocalEmbeddingModel`)
@@ -33,6 +34,8 @@ export type MnemopiEmbedWorkerInbound =
 export type MnemopiEmbedWorkerOutbound =
 	| { type: "pong"; id: string }
 	| { type: "ready"; id: string }
+	// A download received bytes; the time limits on `init` start over.
+	| { type: "progress"; id: string }
 	| { type: "vectors"; id: string; vectors: number[][] }
 	| { type: "error"; id: string; error: string }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> };

@@ -1,5 +1,13 @@
-import { formatBytes } from "@oh-my-pi/pi-utils";
+import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
+import { formatBytes, getFastembedCacheDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { mnemopiEmbedClient, shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
+import {
+	fastembedModelId,
+	findLocalEmbeddingModel,
+	LOCAL_EMBEDDING_MODELS,
+	type LocalEmbeddingModelSpec,
+} from "../mnemopi/embedding-models";
 import {
 	DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY,
 	getTinyLocalModelSpec,
@@ -16,7 +24,7 @@ import {
 } from "../predict/smollm-weights";
 import { shutdownTinyTitleClient, tinyTitleClient, tinyWorkerUsesMlx } from "../tiny/title-client";
 
-/** CLI key for the word-completion model (`spelling.autocomplete` `auto`/`smollm`). */
+/** CLI key for the word-completion model (`spelling.autocomplete` `smollm`). */
 const SMOLLM_KEY = "smollm";
 
 export type TinyModelsAction = "download" | "list";
@@ -78,8 +86,8 @@ export function resolveModels(model: string | undefined, mlx = tinyWorkerUsesMlx
 			spec => mlx || !("onnxUnsupportedReason" in spec) || !spec.onnxUnsupportedReason,
 		).map(spec => spec.key);
 	if (!isTinyLocalModelKey(model)) {
-		const values = TINY_LOCAL_MODELS.map(spec => spec.key).join(", ");
-		throw new Error(`Unknown tiny local model: ${model}. Expected one of: ${values}, ${SMOLLM_KEY}, all`);
+		const values = [...TINY_LOCAL_MODELS, ...LOCAL_EMBEDDING_MODELS].map(spec => spec.key).join(", ");
+		throw new Error(`Unknown local model: ${model}. Expected one of: ${values}, ${SMOLLM_KEY}, all`);
 	}
 	return [model];
 }
@@ -88,25 +96,39 @@ async function listModels(json: boolean | undefined): Promise<void> {
 	const wordCompletion = {
 		key: SMOLLM_KEY,
 		label: SMOLLM_LABEL,
-		description: "Word completion (spelling.autocomplete auto/smollm)",
+		description: "Word completion (spelling.autocomplete smollm)",
 		bytes: SMOLLM_TOTAL_BYTES,
 		dir: getSmolLmModelDir(),
 		ready: await smolLmWeightsReady(),
 	};
+	const models = await Promise.all(
+		TINY_LOCAL_MODELS.map(async spec => ({ ...spec, ready: await tinyTitleClient.isDownloaded(spec.key) })),
+	);
+	const embeddings = await Promise.all(
+		LOCAL_EMBEDDING_MODELS.map(async spec => ({
+			...spec,
+			ready: await isFastembedModelCached(fastembedModelId(spec), getFastembedCacheDir()),
+		})),
+	);
 	if (json) {
-		writeLine(JSON.stringify({ models: TINY_LOCAL_MODELS, wordCompletion }));
+		writeLine(JSON.stringify({ models, wordCompletion, embeddings }));
 		return;
 	}
+	const status = (ready: boolean): string => (ready ? chalk.green("downloaded") : chalk.dim("not downloaded"));
 	writeLine(chalk.bold("Tiny local models"));
-	for (const spec of TINY_LOCAL_MODELS) {
-		const defaultMark = spec.key === DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY ? chalk.cyan(" default") : "";
-		writeLine(`${chalk.cyan(spec.key)}${defaultMark}`);
-		writeLine(`  ${spec.label} — ${spec.description}`);
+	for (const model of models) {
+		const defaultMark = model.key === DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY ? chalk.cyan(" default") : "";
+		writeLine(`${chalk.cyan(model.key)}${defaultMark} ${status(model.ready)}`);
+		writeLine(`  ${model.label} — ${model.description}`);
 	}
-	const status = wordCompletion.ready ? chalk.green("downloaded") : chalk.dim("not downloaded");
-	writeLine(`${chalk.cyan(SMOLLM_KEY)}`);
-	writeLine(`  ${SMOLLM_LABEL} — ${wordCompletion.description}, ${formatBytes(SMOLLM_TOTAL_BYTES)}, ${status}`);
+	writeLine(`${chalk.cyan(SMOLLM_KEY)} ${status(wordCompletion.ready)}`);
+	writeLine(`  ${SMOLLM_LABEL} — ${wordCompletion.description}, ${formatBytes(SMOLLM_TOTAL_BYTES)}`);
 	writeLine(`  ${chalk.dim(wordCompletion.dir)}`);
+	writeLine(chalk.bold("Memory search models"));
+	for (const model of embeddings) {
+		writeLine(`${chalk.cyan(model.key)} ${status(model.ready)}`);
+		writeLine(`  Mnemopi embeddings, ${formatBytes(model.bytes)}`);
+	}
 }
 
 function makeProgressReporter(label: string, json: boolean | undefined): ProgressReporter {
@@ -160,7 +182,18 @@ async function downloadOne(modelKey: TinyLocalModelKey, json: boolean | undefine
 	return result.error ? { model: modelKey, ok: result.ok, error: result.error } : { model: modelKey, ok: result.ok };
 }
 
-/** Fetch the word-completion model the composer would otherwise download on first use. */
+/** Fetch a Mnemopi embedding model; fastembed reports no byte progress. */
+async function downloadEmbeddingModel(
+	spec: LocalEmbeddingModelSpec,
+	json: boolean | undefined,
+): Promise<DownloadResult> {
+	if (!json) writeLine(`Downloading ${spec.key} (${formatBytes(spec.bytes)})...`);
+	const result = await mnemopiEmbedClient.download(fastembedModelId(spec));
+	if (!json) writeLine(result.ok ? `Downloaded ${spec.key}.` : `${spec.key} failed: ${result.error}`);
+	return { model: spec.key, ...result };
+}
+
+/** Fetch the word-completion model. */
 async function downloadSmolLm(json: boolean | undefined): Promise<DownloadResult> {
 	if (!json && !process.stdout.isTTY) writeLine(`Downloading ${SMOLLM_LABEL} (${SMOLLM_KEY})...`);
 	const progress = makeProgressReporter(SMOLLM_LABEL, json);
@@ -192,15 +225,18 @@ export async function runTinyModelsCommand(command: TinyModelsCommandArgs): Prom
 		return;
 	}
 
+	const embedding = command.model === undefined ? undefined : findLocalEmbeddingModel(command.model);
 	const wantsSmolLm = command.model === SMOLLM_KEY || command.model === "all";
-	const models = command.model === SMOLLM_KEY ? [] : resolveModels(command.model);
+	const models = command.model === SMOLLM_KEY || embedding ? [] : resolveModels(command.model);
 	const results: DownloadResult[] = [];
 	try {
 		for (const model of models) {
 			results.push(await downloadOne(model, command.flags.json));
 		}
+		if (embedding) results.push(await downloadEmbeddingModel(embedding, command.flags.json));
 	} finally {
 		await shutdownTinyTitleClient();
+		await shutdownMnemopiEmbedClient();
 	}
 	if (wantsSmolLm) results.push(await downloadSmolLm(command.flags.json));
 
@@ -208,6 +244,6 @@ export async function runTinyModelsCommand(command: TinyModelsCommandArgs): Prom
 		writeLine(JSON.stringify({ results }));
 	}
 	if (results.some(result => !result.ok)) {
-		throw new Error("One or more tiny title models failed to download");
+		throw new Error("One or more local models failed to download");
 	}
 }

@@ -8,6 +8,10 @@ import type { SpeechRequest, SpeechResult } from "@oh-my-pi/pi-ai/speech";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	onMissingLocalModel,
+	resetMissingLocalModelsForTests,
+} from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	ShellSpeechHost,
@@ -54,7 +58,7 @@ class FakeServices implements ShellSpeechServices {
 	streams: StreamCall[] = [];
 	players: FakePlayer[] = [];
 	cloud: Array<{ model: Model; request: SpeechRequest }> = [];
-	cached = false;
+	cached = true;
 	/** When set, a stream never produces audio until its signal aborts. */
 	stalled = false;
 	cloudAnswer: (model: Model) => SpeechResult = () => {
@@ -116,9 +120,13 @@ function createHost(session: ShellSpeechSession): { host: ShellSpeechHost; servi
 }
 
 /** A host over settings pinning the speech role to `role` then `chain`, with `provider`'s key stored. */
-async function cloudHost(provider: string, role: string, chain: string[] = []) {
+/** `chain` null leaves the fallback chain unset, so the built-in speech defaults follow `role`. */
+async function cloudHost(provider: string, role: string, chain: string[] | null = []) {
 	await authStorage.credentials.set(provider, [{ type: "api_key", key: `${provider}-test-key` }]);
-	const settings = Settings.isolated({ modelRoles: { speech: role }, "retry.fallbackChains": { speech: chain } });
+	const settings = Settings.isolated({
+		modelRoles: { speech: role },
+		...(chain && { "retry.fallbackChains": { speech: chain } }),
+	});
 	return createHost({
 		settings,
 		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
@@ -142,22 +150,102 @@ afterEach(() => {
 });
 
 describe("say through the session's speech setup", () => {
-	test("declines until speech is set up, and still speaks when the shell requires it", async () => {
+	test("declines until the local model is downloaded, even when the shell requires speech", async () => {
 		const { host, services } = createHost({ settings: Settings.isolated() });
+		services.cached = false;
 
 		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: false });
 		expect(await host.handle({ op: ShellSpeechOp.Voices })).toEqual({ configured: false });
 		expect(services.streams).toHaveLength(0);
 
-		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hello.", required: true })).toEqual({
-			configured: true,
-		});
-		expect(services.streams.map(call => call.modelKey)).toEqual(["phonon-31m"]);
-		expect(services.players[0]?.events).toEqual(["start:24000", "end"]);
+		const required = await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hello.", required: true });
+		expect(required.error).toContain("omp setup speech");
+		expect(services.streams).toHaveLength(0);
 
 		// An installed local model counts as set up.
 		services.cached = true;
 		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 3, text: "Again." })).toEqual({ configured: true });
+		expect(services.streams.map(call => call.modelKey)).toEqual(["phonon-31m"]);
+		expect(services.players[0]?.events).toEqual(["start:24000", "end"]);
+	});
+
+	test("leaves the text to the system synthesizer and names the command once when the chosen model is missing", async () => {
+		resetMissingLocalModelsForTests();
+		const hints: string[] = [];
+		const unsubscribe = onMissingLocalModel(message => hints.push(message));
+		try {
+			const { host, services } = createHost({ settings: Settings.isolated({ "speech.enabled": true }) });
+			services.cached = false;
+			for (const id of [1, 2]) {
+				expect(await host.handle({ op: ShellSpeechOp.Speak, id, text: "Hello." })).toEqual({ configured: false });
+			}
+			expect(services.streams).toHaveLength(0);
+			expect(hints).toEqual([expect.stringContaining("omp setup speech")]);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	test("never hands the text of a missing local model to a cloud default the user did not configure", async () => {
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const settings = Settings.isolated({ "speech.enabled": true });
+		const { host, services } = createHost({
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
+		});
+		services.cached = false;
+
+		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: false });
+		const required = await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hello.", required: true });
+		expect(required.error).toContain("omp setup speech");
+		expect(services.cloud).toHaveLength(0);
+	});
+
+	test("moves from a missing local model to the cloud fallback the user configured", async () => {
+		const { host, services } = await cloudHost("xai", "local/phonon-31m", [`${xai.provider}/${xai.id}`]);
+		services.cached = false;
+		services.cloudAnswer = () => ({
+			audio: encodeWav(new Float32Array([0, 0.5]), 16_000),
+			mimeType: "audio/wav",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
+		});
+
+		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: true });
+		expect(services.cloud.map(call => call.model.id)).toEqual([xai.id]);
+	});
+
+	test.each<{ order: string; role: string; chain: string[] | null; hinted: boolean }>([
+		{ order: "a working cloud model and no fallback", role: `${xai.provider}/${xai.id}`, chain: null, hinted: false },
+		{
+			order: "a cloud model and a local fallback the user configured",
+			role: `${xai.provider}/${xai.id}`,
+			chain: ["local/phonon-31m"],
+			hinted: true,
+		},
+		{
+			order: "a missing local model and a cloud fallback",
+			role: "local/phonon-31m",
+			chain: [`${xai.provider}/${xai.id}`],
+			hinted: true,
+		},
+	])("names a missing local model only if the user chose or needs it: $order", async ({ role, chain, hinted }) => {
+		resetMissingLocalModelsForTests();
+		const hints: string[] = [];
+		const unsubscribe = onMissingLocalModel(message => hints.push(message));
+		try {
+			const { host, services } = await cloudHost("xai", role, chain);
+			services.cached = false;
+			services.cloudAnswer = () => ({
+				audio: encodeWav(new Float32Array([0, 0.5]), 16_000),
+				mimeType: "audio/wav",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
+			});
+			expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: true });
+			expect(services.cloud.map(call => call.model.id)).toEqual([xai.id]);
+			expect(hints).toEqual(hinted ? [expect.stringContaining("omp setup speech")] : []);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	test("maps the say voice and words-per-minute rate onto the local model", async () => {

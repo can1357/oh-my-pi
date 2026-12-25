@@ -70,6 +70,18 @@ export interface MnemopiBackendConfig {
 	llmModel?: string;
 }
 
+/** The embedding model memory search uses: the configured override, else the variant's model. */
+export function configuredEmbeddingModel(settings: Settings): string {
+	// Map the variant explicitly rather than indexing an object with the raw config
+	// value (which could resolve an inherited property like `__proto__`); any value
+	// other than the multilingual variant falls back to the English default.
+	const variantModel =
+		cfgMnemopiEmbeddingVariant.get(settings) === "multilingual"
+			? "intfloat/multilingual-e5-large"
+			: "BAAI/bge-base-en-v1.5";
+	return cfgMnemopiEmbeddingModel.get(settings)?.trim() || variantModel;
+}
+
 export function loadMnemopiConfig(settings: Settings, agentDir: string): MnemopiBackendConfig {
 	const configuredDbPath = cfgMnemopiDbPath.get(settings);
 	const cwd = settings.getCwd();
@@ -82,14 +94,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 	const recallBanks =
 		scoping === "global" ? scope.recallBanks : extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd);
 	const llmMode = cfgMnemopiLlmMode.get(settings);
-	const embeddingOverride = cfgMnemopiEmbeddingModel.get(settings);
-	const embeddingVariant = cfgMnemopiEmbeddingVariant.get(settings);
-	// Map the variant explicitly rather than indexing an object with the raw config
-	// value (which could resolve an inherited property like `__proto__`); any value
-	// other than the multilingual variant falls back to the English default.
-	const variantModel =
-		embeddingVariant === "multilingual" ? "intfloat/multilingual-e5-large" : "BAAI/bge-base-en-v1.5";
-	const embeddingModel = embeddingOverride?.trim() || variantModel;
+	const embeddingModel = configuredEmbeddingModel(settings);
 	return {
 		dbPath,
 		baseBank: scope.baseBank,

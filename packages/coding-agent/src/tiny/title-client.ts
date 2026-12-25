@@ -1,8 +1,8 @@
 /**
  * Client for the per-model tiny-model workers.
  *
- * Each (model, backend, device, dtype) is one `infer` unit in the omp daemon
- * (`daemon/modules/infer.ts`), backed by the ONNX worker (`worker.ts`) or,
+ * Each (model, backend, device, dtype, model cache) is one `infer` unit in the omp
+ * daemon (`daemon/modules/infer.ts`), backed by the ONNX worker (`worker.ts`) or,
  * with `PI_TINY_DEVICE=mlx`, the MLX worker (`mlx-server.py`). This client
  * opens the unit, attaches a tunnel, and speaks the worker protocol over it;
  * the daemon shares the worker machine-wide and stops it once idle. Prompt
@@ -10,12 +10,20 @@
  * message-level `chat` requests.
  */
 import * as os from "node:os";
-import { $env, logger, prompt } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import { $env, getTinyModelsCacheDir, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import { isSettingsInitialized, settings } from "../config/settings";
 
 import { stageRunnerScript } from "../eval/runner-cache";
+import { reportMissingLocalModel } from "../downloads/missing-model";
 import { ModelDownloadActivity } from "../downloads/model-downloads";
+import {
+	mlxModelPresent,
+	modelCacheKey,
+	TEXT_GENERATION_LAYOUT,
+	transformersModelPresent,
+} from "../downloads/model-files";
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
 import {
 	INFER_CONNECTION_CLOSED,
@@ -25,11 +33,17 @@ import {
 } from "../daemon/modules/infer";
 import { inferenceWorkerEnv, resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import { MLX_DEVICE, resolveTinyModelDevicePreference, tinyMlxSupported, tinyModelDeviceSettingToEnv } from "./device";
-import { tinyModelDtypeSettingToEnv } from "./dtype";
+import { normalizeTinyModelDtype, tinyModelDtypeSettingToEnv } from "./dtype";
 import { formatTitleUserMessage } from "./message-preproc";
-import { ensureTinyMlxRuntime, getTinyMlxModelDir, MLX_LM_VERSION } from "./mlx-runtime";
+import { ensureTinyMlxRuntime, getTinyMlxModelDir, MLX_LM_VERSION, tinyMlxRuntimeFailed } from "./mlx-runtime";
 import MLX_SERVER_SCRIPT from "./mlx-server.py" with { type: "text" };
-import { getTinyLocalModelSpec, isTinyLocalModelKey, type TinyLocalModelKey } from "./models";
+import {
+	getTinyLocalModelSpec,
+	isTinyLocalModelKey,
+	missingTinyModel,
+	type TinyLocalModelKey,
+	type TinyTitleLocalModelSpec,
+} from "./models";
 import { normalizeGeneratedTitle } from "./text";
 import {
 	TINY_WORKER_ARG,
@@ -157,6 +171,17 @@ export function tinyWorkerUsesMlx(): boolean {
 	);
 }
 
+/**
+ * Whether inference with `spec` runs on MLX. When the MLX runtime could not be installed, a
+ * download fetched the ONNX files instead, so without MLX files the model belongs to ONNX in
+ * every process. A model ONNX cannot run stays with MLX: only a new download can help it.
+ */
+async function mlxServes(spec: TinyTitleLocalModelSpec): Promise<boolean> {
+	if (!tinyWorkerUsesMlx()) return false;
+	if (spec.onnxUnsupportedReason || !(await tinyMlxRuntimeFailed())) return true;
+	return mlxModelPresent(getTinyMlxModelDir(spec.mlxRepo));
+}
+
 // ── Worker launch ────────────────────────────────────────────────────
 
 /** Idle grace override from {@link TINY_WORKER_IDLE_MS_ENV}. */
@@ -165,13 +190,17 @@ function tinyIdleMs(): number | undefined {
 	return idleMs > 0 ? idleMs : undefined;
 }
 
-/** Unit key of one (model, backend, device, dtype) worker. */
+/**
+ * Unit key of one (model, backend, device, dtype, model cache) worker. `v2` workers
+ * download only on a `load` request; a worker an older omp started must not be reused.
+ */
 function tinyUnitKey(
 	modelKey: TinyLocalModelKey,
 	backend: TinyWorkerBackend,
 	modelEnv: Record<string, string>,
 ): string {
-	return `tiny:${modelKey}:${backend}:${modelEnv.PI_TINY_DEVICE ?? "auto"}:${modelEnv.PI_TINY_DTYPE ?? "auto"}`;
+	const { PI_TINY_DEVICE: device = "auto", PI_TINY_DTYPE: dtype = "auto" } = modelEnv;
+	return `tiny:v2:${modelKey}:${backend}:${device}:${dtype}:${modelCacheKey(getTinyModelsCacheDir())}`;
 }
 
 /** Daemon open spec for the ONNX worker serving `modelKey` with the resolved device/dtype env. */
@@ -195,11 +224,10 @@ function onnxOpenSpec(modelKey: TinyLocalModelKey, modelEnv: Record<string, stri
 /** Daemon open spec for the MLX worker; installs the mlx-lm runtime first (with progress). */
 async function mlxOpenSpec(
 	modelKey: TinyLocalModelKey,
+	spec: TinyTitleLocalModelSpec,
 	modelEnv: Record<string, string>,
 	emitProgress: (event: TinyTitleProgressEvent) => void,
 ): Promise<InferOpenSpec> {
-	const spec = getTinyLocalModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown tiny local model: ${modelKey}`);
 	const python = await ensureTinyMlxRuntime(phase =>
 		emitProgress({ modelKey, status: phase, name: `mlx-lm@${MLX_LM_VERSION}` }),
 	);
@@ -283,12 +311,17 @@ export class TinyTitleClient {
 	#downloads = new ModelDownloadActivity(modelKey => getTinyLocalModelSpec(modelKey)?.label ?? modelKey);
 	#nextRequestId = 0;
 
-	/** `active` turns false once the worker opening this spec was replaced or terminated. */
-	async #openSpec(modelKey: TinyLocalModelKey, active: () => boolean): Promise<InferOpenSpec> {
+	/**
+	 * `active` turns false once the worker opening this spec was replaced or terminated.
+	 * A `download` tries MLX again even after its runtime failed to install.
+	 */
+	async #openSpec(modelKey: TinyLocalModelKey, download: boolean, active: () => boolean): Promise<InferOpenSpec> {
+		const spec = getTinyLocalModelSpec(modelKey);
+		if (!spec) throw new Error(`Unknown tiny local model: ${modelKey}`);
 		const modelEnv = tinyModelEnv();
-		if (tinyWorkerUsesMlx()) {
+		if (download ? tinyWorkerUsesMlx() : await mlxServes(spec)) {
 			try {
-				return await mlxOpenSpec(modelKey, modelEnv, event => {
+				return await mlxOpenSpec(modelKey, spec, modelEnv, event => {
 					if (active()) this.#emitProgress(event);
 				});
 			} catch (error) {
@@ -317,18 +350,47 @@ export class TinyTitleClient {
 	 * Reach the model's worker ahead of first use without loading anything, so
 	 * the first {@link generate} finds a live unit instead of paying the
 	 * open/spawn latency on the submit hot path (issue #6462). No-ops for
-	 * online / non-local keys and for models already marked failed.
+	 * online / non-local keys, models already marked failed, and models that are
+	 * not downloaded (reaching an MLX worker would install its runtime).
 	 */
 	prewarm(modelKey: string): void {
 		if (!isTinyLocalModelKey(modelKey) || this.#hasFailed(modelKey)) return;
-		try {
-			this.#ensureWorker(modelKey).connection.send({ type: "ping", id: String(++this.#nextRequestId) });
-		} catch (error) {
-			logger.debug("tiny-title: prewarm failed", {
-				modelKey,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
+		this.isDownloaded(modelKey)
+			.then(downloaded => {
+				if (!downloaded) return;
+				this.#ensureWorker(modelKey).connection.send({ type: "ping", id: String(++this.#nextRequestId) });
+			})
+			.catch((error: unknown) => logger.debug("tiny-title: prewarm failed", { modelKey, error: String(error) }));
+	}
+
+	/** Whether the files the current device/dtype loads for `modelKey` are all on disk. */
+	async isDownloaded(modelKey: TinyLocalModelKey): Promise<boolean> {
+		const spec = getTinyLocalModelSpec(modelKey);
+		if (!spec) return false;
+		if (await mlxServes(spec)) return mlxModelPresent(getTinyMlxModelDir(spec.mlxRepo));
+		const dtype = normalizeTinyModelDtype(tinyModelEnv().PI_TINY_DTYPE) ?? spec.dtype;
+		return transformersModelPresent(path.join(getTinyModelsCacheDir(), spec.repo), TEXT_GENERATION_LAYOUT, dtype);
+	}
+
+	/**
+	 * Whether `modelKey` cannot run until it is downloaded. False for a model the ONNX worker
+	 * refuses to run: it says why before looking at files, and refuses the download as well.
+	 */
+	async needsDownload(modelKey: TinyLocalModelKey): Promise<boolean> {
+		if (!tinyWorkerUsesMlx() && getTinyLocalModelSpec(modelKey)?.onnxUnsupportedReason) return false;
+		return !(await this.isDownloaded(modelKey));
+	}
+
+	/** Whether `modelKey` can be sent to its worker; tells the user when it needs a download first. */
+	async #checkDownloaded(modelKey: TinyLocalModelKey): Promise<boolean> {
+		if (!(await this.needsDownload(modelKey))) return true;
+		this.#reportMissing(modelKey);
+		return false;
+	}
+
+	#reportMissing(modelKey: TinyLocalModelKey): void {
+		const spec = getTinyLocalModelSpec(modelKey);
+		if (spec) reportMissingLocalModel(missingTinyModel(spec));
 	}
 
 	async generate(modelKey: string, message: string, signal?: AbortSignal): Promise<string | null>;
@@ -341,6 +403,7 @@ export class TinyTitleClient {
 		const options = normalizeTinyTitleGenerateOptions(optionsOrSignal);
 		if (!isTinyLocalModelKey(modelKey)) return null;
 		if (options.signal?.aborted || this.#hasFailed(modelKey)) return null;
+		if (!(await this.#checkDownloaded(modelKey)) || options.signal?.aborted) return null;
 		const { promise, resolve } = Promise.withResolvers<string | null>();
 		const request: TinyWorkerRequest = {
 			type: "chat",
@@ -362,6 +425,7 @@ export class TinyTitleClient {
 	): Promise<string | null> {
 		if (!isTinyLocalModelKey(modelKey)) return null;
 		if (options.signal?.aborted || this.#hasFailed(modelKey)) return null;
+		if (!(await this.#checkDownloaded(modelKey)) || options.signal?.aborted) return null;
 		const requested = options.maxTokens ?? COMPLETION_DEFAULT_MAX_NEW_TOKENS;
 		const { promise, resolve } = Promise.withResolvers<string | null>();
 		const request: TinyWorkerRequest = {
@@ -381,6 +445,7 @@ export class TinyTitleClient {
 		return this.chat(modelKey, buildCompletionMessages(promptText, options.systemPrompt), options);
 	}
 
+	/** Explicit download: fetch missing model files, then load the model. */
 	async downloadModel(modelKey: string, options: TinyTitleDownloadOptions = {}): Promise<TinyTitleDownloadResult> {
 		if (!isTinyLocalModelKey(modelKey)) return { ok: false };
 		if (options.signal?.aborted) return { ok: false };
@@ -416,7 +481,7 @@ export class TinyTitleClient {
 			onAbort();
 		};
 		try {
-			worker = this.#ensureWorker(pending.modelKey);
+			worker = this.#ensureWorker(pending.modelKey, pending.kind === "load");
 			this.#pending.set(request.id, pending);
 			signal?.addEventListener("abort", abort, { once: true });
 			worker.connection.send(request);
@@ -445,7 +510,7 @@ export class TinyTitleClient {
 		await Promise.all(workers.map(worker => worker.connection.close()));
 	}
 
-	#ensureWorker(modelKey: TinyLocalModelKey): ModelWorker {
+	#ensureWorker(modelKey: TinyLocalModelKey, download = false): ModelWorker {
 		const envKey = tinyModelEnvKey();
 		const existing = this.#workers.get(modelKey);
 		if (existing) {
@@ -458,7 +523,7 @@ export class TinyTitleClient {
 		const worker: ModelWorker = {
 			envKey,
 			connection: new InferConnection<TinyWorkerRequest, TinyWorkerResponse>(
-				() => this.#openSpec(modelKey, () => this.#workers.get(modelKey) === worker),
+				() => this.#openSpec(modelKey, download, () => this.#workers.get(modelKey) === worker),
 				message => this.#handleMessage(modelKey, message),
 				error => {
 					// Only the current connection's loss matters; a replaced one was already dropped.
@@ -474,6 +539,15 @@ export class TinyTitleClient {
 		if (message.type === "pong") return;
 		if (message.type === "progress") {
 			this.#emitProgress(message.event);
+			return;
+		}
+		if (message.type === "error" && message.missing) {
+			// Not a failure to back off from: the model works as soon as the user downloads it.
+			this.#reportMissing(modelKey);
+			const waiting = this.#pending.get(message.id);
+			this.#pending.delete(message.id);
+			if (waiting?.kind === "load") waiting.resolve({ ok: false, error: message.error });
+			else waiting?.resolve(null);
 			return;
 		}
 		// Any answer settles the model's load, even for an abandoned request;

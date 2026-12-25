@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +15,10 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import {
+	reportMissingLocalModel,
+	resetMissingLocalModelsForTests,
+} from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -1355,6 +1359,41 @@ describe("ACP agent", () => {
 				params: expect.objectContaining({ sessionId, action: "context-full", aborted: false, willRetry: true }),
 			},
 		]);
+	});
+
+	describe("missing local model hints", () => {
+		const missing = { id: "tiny:test", label: "Test model", command: "omp tiny-models download test" };
+		const hints = (harness: AgentHarness, sessionId?: string) =>
+			chunkTexts(harness, sessionId).filter(text => text.includes(missing.command));
+
+		beforeEach(resetMissingLocalModelsForTests);
+		afterEach(resetMissingLocalModelsForTests);
+
+		it("reach the client once it knows a session, and only once", async () => {
+			const { harness, sessionId } = await openWithFakeTimers({ clientCapabilities: {} }, false);
+			reportMissingLocalModel(missing);
+			expect(hints(harness)).toEqual([]);
+			await advanceBootstrapGuard();
+			expect(hints(harness, sessionId)).toHaveLength(1);
+			reportMissingLocalModel(missing);
+			expect(hints(harness)).toHaveLength(1);
+		});
+
+		it("go to the session that is running a prompt", async () => {
+			const { harness, sessionId, session } = await openWithFakeTimers({ clientCapabilities: {} });
+			await harness.agent.newSession({ cwd: harness.cwdB, mcpServers: [] });
+			await advanceBootstrapGuard();
+			const idle = Promise.withResolvers<void>();
+			session.waitForIdleBlocker = () => idle.promise;
+			const prompt = promptText(harness, sessionId, "ping");
+			vi.useRealTimers();
+			await until(() => session.waitForIdleCalls > 0);
+			reportMissingLocalModel(missing);
+			expect(hints(harness, sessionId)).toHaveLength(1);
+			expect(hints(harness)).toHaveLength(1);
+			idle.resolve();
+			await prompt;
+		});
 	});
 
 	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {

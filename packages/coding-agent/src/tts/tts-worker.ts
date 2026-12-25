@@ -1,6 +1,8 @@
 import { PhononTts } from "@oh-my-pi/pi-natives";
+import { allowModelDownloads } from "../downloads/consent";
+import { LocalModelMissingError } from "../downloads/missing-model";
 import { errorText, replayCachedReady, sendLog } from "../subprocess/worker-runtime";
-import { ensureTtsCheckpoint } from "./checkpoint";
+import { ensureTtsCheckpoint, ttsCheckpointReady } from "./checkpoint";
 import {
 	getTtsLocalModelSpec,
 	resolveTtsSpeed,
@@ -64,8 +66,9 @@ function speechRequest(
 }
 
 /**
- * Install the model's checkpoint (first use downloads it, streaming per-file
- * byte progress) and load it through the native binding; memoized per model.
+ * Load the model's checkpoint through the native binding; memoized per model.
+ * A `download` request installs a missing checkpoint first, streaming per-file
+ * byte progress; any other request fails without one.
  */
 function loadModel(modelKey: TtsLocalModelKey, transport: TtsTransport, requestId: string): Promise<PhononTts> {
 	const spec = getTtsLocalModelSpec(modelKey);
@@ -112,6 +115,12 @@ function loadModel(modelKey: TtsLocalModelKey, transport: TtsTransport, requestI
 	return loaded;
 }
 
+/** The error reply for a failed request, marking a model that is not on disk. */
+function errorReply(id: string, error: unknown): TtsWorkerOutbound {
+	const reply = { type: "error" as const, id, error: errorText(error) };
+	return error instanceof LocalModelMissingError ? { ...reply, missing: true } : reply;
+}
+
 function enqueueRequest(
 	transport: TtsTransport,
 	request: Extract<TtsWorkerInbound, { type: "synthesize" | "download" }>,
@@ -132,7 +141,10 @@ async function handleQueuedRequest(
 ): Promise<void> {
 	try {
 		if (request.type === "download") {
-			await loadModel(request.modelKey, transport, request.id);
+			const spec = getTtsLocalModelSpec(request.modelKey);
+			// A download must not be answered by a model in memory whose files have gone.
+			if (spec && !(await ttsCheckpointReady(spec))) models.delete(request.modelKey);
+			await allowModelDownloads(() => loadModel(request.modelKey, transport, request.id));
 			transport.send({ type: "downloaded", id: request.id });
 			return;
 		}
@@ -141,7 +153,7 @@ async function handleQueuedRequest(
 		const pcm = await model.synthesize(request.text, options);
 		transport.send({ type: "audio", id: request.id, pcm, sampleRate: model.sampleRate });
 	} catch (error) {
-		transport.send({ type: "error", id: request.id, error: errorText(error) });
+		transport.send(errorReply(request.id, error));
 	}
 }
 
@@ -205,7 +217,7 @@ async function runStreamSession(transport: TtsTransport, id: string, session: St
 		}
 		if (!session.cancelled) transport.send({ type: "stream-done", id });
 	} catch (error) {
-		if (!session.cancelled) transport.send({ type: "error", id, error: errorText(error) });
+		if (!session.cancelled) transport.send(errorReply(id, error));
 	} finally {
 		streamSessions.delete(id);
 	}

@@ -17,7 +17,8 @@
 #   {"type": "error", "id", "error"}
 #
 # Weights are fetched straight from the Hub `resolve` endpoint into `--dir` so
-# per-byte progress can be reported; mlx-lm then loads that directory.
+# per-byte progress can be reported; mlx-lm then loads that directory. Only
+# `load` fetches; `chat` fails when the weights are not on disk.
 
 import argparse
 import json
@@ -81,6 +82,19 @@ def list_repo_files(repo):
     return files
 
 
+class ModelMissingError(RuntimeError):
+    """The weights are not on disk and the request may not download them."""
+
+
+def _is_downloaded(model_dir):
+    try:
+        with open(os.path.join(model_dir, COMPLETE_MARKER), encoding="utf-8") as fh:
+            files = json.load(fh).get("files")
+    except (OSError, ValueError):
+        return False
+    return bool(files) and all(os.path.isfile(os.path.join(model_dir, name)) for name in files)
+
+
 def _is_complete(model_dir, files):
     try:
         with open(os.path.join(model_dir, COMPLETE_MARKER), encoding="utf-8") as fh:
@@ -139,6 +153,9 @@ def download_repo(emit, request_id, model_key, repo, model_dir):
                 out.write(chunk)
                 loaded += len(chunk)
                 progress(name)
+        # A connection that closes early ends the read without an error.
+        if os.path.getsize(part) != size:
+            raise RuntimeError(f"{name} ({repo}) was not downloaded completely. Run the download again.")
         os.replace(part, target)
         progress(name, force=True)
     with open(os.path.join(model_dir, COMPLETE_MARKER), "w", encoding="utf-8") as fh:
@@ -156,9 +173,18 @@ class Model:
         self.model_dir = model_dir
         self.loaded = None
 
-    def ensure(self, emit, request_id):
+    def ensure(self, emit, request_id, download=False):
+        if download and not _is_downloaded(self.model_dir):
+            # A download must not be answered by a model in memory whose files have gone.
+            self.loaded = None
         if self.loaded is None:
-            download_repo(emit, request_id, self.model_key, self.repo, self.model_dir)
+            if download:
+                download_repo(emit, request_id, self.model_key, self.repo, self.model_dir)
+            elif not _is_downloaded(self.model_dir):
+                raise ModelMissingError(
+                    f"{self.model_key} is not downloaded. "
+                    f"Run `omp tiny-models download {self.model_key}` to download it."
+                )
             from mlx_lm import load
 
             started = time.monotonic()
@@ -233,7 +259,7 @@ def handle(model, req):
         emit({"type": "pong", "id": request_id})
         return
     if kind == "load":
-        model.ensure(emit, request_id)
+        model.ensure(emit, request_id, download=True)
         model.send_ready(emit, request_id)
         emit({"type": "loaded", "id": request_id})
         return
@@ -255,6 +281,8 @@ def serve(model):
             continue
         try:
             handle(model, req)
+        except ModelMissingError as error:
+            emit({"type": "error", "id": req.get("id"), "error": str(error), "missing": True})
         except Exception:  # noqa: BLE001 - every failure is reported to the client
             emit({"type": "error", "id": req.get("id"), "error": traceback.format_exc()})
     log("stdin closed; exiting")

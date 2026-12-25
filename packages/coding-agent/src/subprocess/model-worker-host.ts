@@ -1,5 +1,5 @@
 import * as os from "node:os";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../daemon/client";
 import {
 	decodeMessage,
@@ -7,6 +7,7 @@ import {
 	FrameDecoder,
 	FrameWriter,
 	SPEECH_MODULE_KIND,
+	SPEECH_MODULE_VERSION,
 	type SpeechFlavor,
 	speechUnitKey,
 	speechUnitParams,
@@ -19,14 +20,14 @@ import { resolveWorkerSpawnCmd } from "./worker-client";
 /**
  * Client-side plumbing for the warm model workers (speech-to-text and
  * text-to-speech). The worker process lives in the omp daemon's `speech`
- * module, keyed on the tiny-model device/dtype env and shared by every
- * session; this host opens (find-or-start) that unit, attaches a tunnel, and
+ * module, keyed on the tiny-model device/dtype env and the model cache, and
+ * shared by every session; this host opens (find-or-start) that unit, attaches a tunnel, and
  * speaks the binary frame protocol over it. It owns pending-request
  * bookkeeping, progress fan-out, model downloads, and teardown; each client
  * keeps its own request kinds, streaming, and message semantics.
  */
 
-/** Outcome of a {@link ModelWorkerHost.downloadModel} request. */
+/** Outcome of a {@link ModelWorkerHost.prepareModel} request. */
 export interface ModelDownloadResult {
 	ok: boolean;
 	error?: string;
@@ -142,7 +143,13 @@ export class ModelWorkerHost<
 			send: message => {
 				this.#holdWhileBusy();
 				void connection.then(
-					open => open.writer.write(encodeMessage(message)),
+					open => {
+						// A daemon an older omp started can put off its upgrade while busy, and drops a `load`
+						// unanswered. `load` only warms the model; the request that uses it loads it anyway.
+						const version = open.daemon.welcome.caps[SPEECH_MODULE_KIND] ?? 0;
+						if (message.type === "load" && version < SPEECH_MODULE_VERSION) this.#settle(message.id);
+						else open.writer.write(encodeMessage(message));
+					},
 					() => {
 						// Connection failure already settled every request.
 					},
@@ -201,21 +208,28 @@ export class ModelWorkerHost<
 		);
 	}
 
-	async downloadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
+	/**
+	 * Send the client's `download` or `load` request, built by `message`, and
+	 * wait until the model is loaded; a failure resolves with its reason.
+	 */
+	async prepareModel(
+		modelKey: Key,
+		message: (id: string) => Inbound,
+		options: ModelDownloadOptions<Progress> = {},
+	): Promise<ModelDownloadResult> {
 		if (options.signal?.aborted) return { ok: false };
 		const unsubscribe = options.onProgress ? this.onProgress(options.onProgress) : undefined;
 		try {
 			return await this.request<ModelDownloadResult>(
 				options.signal,
-				// Every model worker's Inbound union carries this `download` request; the generic cannot prove it.
-				id => ({ type: "download", id, modelKey }) as unknown as Inbound,
+				message,
 				resolve => ({ kind: "download", modelKey, resolve }),
 				resolve => resolve({ ok: false }),
 			);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			logger.debug(`${this.#options.name}: local model download failed`, { modelKey, error: message });
-			return { ok: false, error: message };
+			const reason = error instanceof Error ? error.message : String(error);
+			logger.debug(`${this.#options.name}: local model request failed`, { modelKey, error: reason });
+			return { ok: false, error: reason };
 		} finally {
 			unsubscribe?.();
 		}
@@ -255,7 +269,7 @@ export class ModelWorkerHost<
 
 	#connect(): Promise<Connection> {
 		const env = tinyWorkerEnv();
-		const baseKey = speechUnitKey(this.#options.name, env);
+		const baseKey = speechUnitKey(this.#options.name, env, getTinyModelsCacheDir());
 		const key = this.#options.smoke ? `${baseKey}:smoke` : baseKey;
 		if (this.#connection) {
 			if (this.#connectionKey === key || this.pending.size > 0 || this.#options.hasStreams?.()) {
@@ -332,17 +346,22 @@ export class ModelWorkerHost<
 		void connection?.then(open => this.#dispose(open)).catch(() => {});
 	}
 
+	/** Resolve the pending model load or ping `id`. */
+	#settle(id: string): void {
+		const request = this.pending.get(id);
+		if (!request) return;
+		this.deletePending(id);
+		if (request.kind === "download") (request as ModelDownloadRequest<Key>).resolve({ ok: true });
+		else if (request.kind === "ping") (request as PingRequest).resolve();
+	}
+
 	#handleMessage(message: Outbound): void {
 		if (message.type === "progress") {
 			if (message.event) this.emitProgress(message.event);
 			return;
 		}
 		if ((message.type === "downloaded" || message.type === "pong") && message.id !== undefined) {
-			const request = this.pending.get(message.id);
-			if (!request) return;
-			this.deletePending(message.id);
-			if (request.kind === "download") (request as ModelDownloadRequest<Key>).resolve({ ok: true });
-			else if (request.kind === "ping") (request as PingRequest).resolve();
+			this.#settle(message.id);
 			return;
 		}
 		if (message.type === "log") return;
