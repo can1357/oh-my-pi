@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
+import { cfgSecurityEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -371,6 +372,29 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
 		});
 
+		it.each([
+			["security.enabled", true, (settings: Settings) => cfgSecurityEnabled.override(settings, true)],
+			["secrets.enabled", "off", (settings: Settings) => cfgSecretsEnabled.override(settings, "off")],
+		] as const)("folds a warm head when %s changed while that head was rendering", async (setting, value, change) => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ sessionManager });
+			live.rebuild.mockImplementationOnce(async toolNames => {
+				await Promise.resolve();
+				change(live.session.settings);
+				return `tools:${toolNames.join(",")}`;
+			});
+			await roster(live, READ);
+			await live.session.prompt("first");
+			expect(live.systemPrompts[0]).toEqual(["tools:read"]);
+
+			const resumed = fixture({ sessionManager, settings: { [setting]: value } });
+			resumed.changePromptInputs(";guidance");
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;guidance"]);
+		});
+
 		it("records a security change that renders the same head, so a later resume holds it", async () => {
 			const settings = { "secrets.enabled": "off" };
 			const transcript = await liveTranscript(READ);
@@ -410,6 +434,8 @@ describe("tool roster changes against a warm prompt cache", () => {
 			const before = headEntries();
 			const resumed = await resume(transcript.sessionManager, { settings: { "secrets.enabled": "off" } });
 			cfgSecretsEnabled.override(resumed.session.settings, "auto");
+			// The settings listener folds on each security change (sdk.ts).
+			await resumed.session.forceHeadFold();
 			await resumed.session.prompt("second");
 
 			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);

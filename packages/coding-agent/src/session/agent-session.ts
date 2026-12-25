@@ -3515,6 +3515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			systemPromptSecurity: config.systemPromptSecurity,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
 			publishesSkills: config.publishesSkills,
@@ -9692,6 +9693,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.systemPromptSources;
 	}
 
+	/** Security settings the base prompt was rendered under, for a fork that sends the same prompt. */
+	get systemPromptSecurity(): string | undefined {
+		return this.#tools.systemPromptSecurity;
+	}
+
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */
 	get baseSystemPrompt(): string[] {
 		return this.#tools.baseSystemPrompt;
@@ -9949,8 +9955,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Opens this fork's head with `owner`'s tool wording where the schemas match (see `SessionTools.adoptWireTools`). */
-	adoptWireTools(owner: WireTools): void {
-		this.#tools.adoptWireTools(owner);
+	adoptWireTools(owner: WireTools, security: string | undefined): void {
+		this.#tools.adoptWireTools(owner, security);
 	}
 
 	/** Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it. */

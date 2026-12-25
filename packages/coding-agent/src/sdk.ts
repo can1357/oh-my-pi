@@ -318,6 +318,7 @@ import {
 	cfgSecuritySettings,
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
+	securityKey,
 	type SettingsGatedToolDelta,
 	type SkillVisibilitySnapshot,
 	type SystemPromptRebuilder,
@@ -5444,6 +5445,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
+		const systemPromptSecurity = securityKey(settings);
 		const { systemPrompt, sources: systemPromptSources } = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
@@ -6412,6 +6414,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			rebuildSystemPrompt,
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
+			systemPromptSecurity,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,

@@ -276,6 +276,8 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** {@link securityKey} from before `baseSystemPrompt` was rendered; the current one when absent. */
+	systemPromptSecurity?: string;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
@@ -425,6 +427,11 @@ export const cfgSecuritySettings = combine({
 	secrets: cfgSecretsEnabled,
 });
 
+/** The current security settings as a head records them. Read it before a render, so it is never newer than the prompt. */
+export function securityKey(settings: Settings): string {
+	return JSON.stringify(cfgSecuritySettings.get(settings));
+}
+
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
@@ -568,6 +575,7 @@ interface RenderedHead {
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
+	readonly security: string;
 }
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
@@ -647,6 +655,7 @@ export interface HeadsSnapshot {
 	readonly heads: ReadonlyMap<string, CommittedHead>;
 	readonly headModelKey: string | undefined;
 	readonly drift: boolean;
+	readonly security: string | undefined;
 }
 
 /** What a fold reports to the host. */
@@ -748,6 +757,8 @@ export class SessionTools {
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
+	/** The security settings `#baseSystemPrompt` was rendered under; see {@link PersistedHeadData.security}. */
+	#systemPromptSecurity: string | undefined;
 	/**
 	 * Per-turn system prompt returned by a `before_agent_start` extension hook
 	 * ("replace the system prompt for this turn"). While set, base-prompt
@@ -880,6 +891,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#systemPromptSecurity = options.systemPromptSecurity ?? securityKey(host.settings);
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
@@ -972,6 +984,11 @@ export class SessionTools {
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
 	get systemPromptSources(): SystemPromptSources | undefined {
 		return this.#systemPromptSources;
+	}
+
+	/** The security settings the base prompt was rendered under; see {@link PersistedHeadData.security}. */
+	get systemPromptSecurity(): string | undefined {
+		return this.#systemPromptSecurity;
 	}
 
 	/**
@@ -2113,10 +2130,11 @@ export class SessionTools {
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
+		const security = securityKey(this.#host.settings);
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
 		);
-		return { built, candidate, signature, activeToolNames };
+		return { built, candidate, signature, activeToolNames, security };
 	}
 
 	/**
@@ -2152,6 +2170,7 @@ export class SessionTools {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
+			this.#systemPromptSecurity = rendered.security;
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
@@ -2195,20 +2214,15 @@ export class SessionTools {
 		};
 	}
 
-	#securityKey(): string {
-		return JSON.stringify(cfgSecuritySettings.get(this.#host.settings));
-	}
-
 	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
-	 * wire. `restored` is a head the branch persisted earlier: its fold sequence, declared schemas and
-	 * security settings.
+	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
 	 */
 	#recordCommittedHead(
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: Pick<PersistedHead, "parameterHashes" | "security"> & { foldedAtSeq: number },
+		restored?: Pick<PersistedHead, "parameterHashes"> & { foldedAtSeq: number },
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2227,7 +2241,7 @@ export class SessionTools {
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
-			security: restored ? restored.security : this.#securityKey(),
+			security: this.#systemPromptSecurity,
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2245,6 +2259,7 @@ export class SessionTools {
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
 		this.#baseSystemPrompt = restored.systemPrompt;
+		this.#systemPromptSecurity = restored.security;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
 		this.#host.agent.setWireTools(restored.wire);
 		this.#recordCommittedHead(
@@ -2254,7 +2269,6 @@ export class SessionTools {
 			{
 				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
 				parameterHashes: restored.parameterHashes,
-				security: restored.security,
 			},
 		);
 		this.#headDrift = true;
@@ -2268,7 +2282,7 @@ export class SessionTools {
 	 * rendered under other security settings: they changed while the session was closed.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
-		const sameSecurity = persisted.security === undefined || persisted.security === this.#securityKey();
+		const sameSecurity = persisted.security === undefined || persisted.security === securityKey(this.#host.settings);
 		return persisted.version === VERSION && sameSecurity ? this.#restartSeq : this.#restartSeq - 1;
 	}
 
@@ -2276,6 +2290,7 @@ export class SessionTools {
 	#restoreCommittedHead(head: CommittedHead): void {
 		this.#baseSystemPrompt = head.systemPrompt;
 		this.#systemPromptSources = head.sources;
+		this.#systemPromptSecurity = head.security;
 		this.#promptSurface = head.surface;
 		this.#promptSkills = head.promptSkills;
 		this.#headSignature = head.signature;
@@ -2316,9 +2331,11 @@ export class SessionTools {
 
 	/**
 	 * Pins the live tools with `owner`'s spec for every tool whose schema matches, so a fork opens
-	 * with its owner's cached prefix, and records that as the committed head.
+	 * with its owner's cached prefix, and records that as the committed head. `security` is the owner's
+	 * {@link systemPromptSecurity}: the fork sends the owner's prompt.
 	 */
-	adoptWireTools(owner: WireTools): void {
+	adoptWireTools(owner: WireTools, security: string | undefined): void {
+		this.#systemPromptSecurity = security;
 		const model = this.#host.model();
 		const replaced = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		this.#host.agent.adoptWireTools(owner);
@@ -2334,6 +2351,7 @@ export class SessionTools {
 			heads: new Map(this.#heads),
 			headModelKey: this.#headModelKey,
 			drift: this.#headDrift,
+			security: this.#systemPromptSecurity,
 		};
 	}
 
@@ -2345,6 +2363,7 @@ export class SessionTools {
 		if (head) this.#restoreCommittedHead(head);
 		this.#headModelKey = snapshot.headModelKey;
 		this.#headDrift = snapshot.drift;
+		this.#systemPromptSecurity = snapshot.security;
 	}
 
 	/** The current model's committed head, as persisted. */
