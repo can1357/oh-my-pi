@@ -1,6 +1,6 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
-import type { Page, WaitForOptions } from "puppeteer-core";
+import type { Frame, Page, WaitForOptions } from "puppeteer-core";
 import { puppeteerTimeoutError } from "./launch";
 import { urlPattern } from "./network";
 
@@ -38,7 +38,7 @@ export type NavigationWaitUntil = "load" | "domcontentloaded" | "networkidle0" |
 
 /** CDP lifecycle event behind each `waitUntil` that is read from the main frame alone. */
 const MAIN_FRAME_LIFECYCLE_EVENTS = { load: "load", domcontentloaded: "DOMContentLoaded" } as const;
-/** How often the main-frame wait re-reads the frame's lifecycle events. */
+/** How often the document waits here look at the page again. */
 const MAIN_FRAME_POLL_MS = 50;
 const NAVIGATED_CONTEXT_ERROR =
 	/Execution context was destroyed|Cannot find context with specified id|should belong to the same JavaScript world/;
@@ -55,7 +55,11 @@ interface PageNavigationGlobal {
 		readonly href: string;
 		reload(): void;
 	};
-	document: { readonly readyState: string };
+	document: {
+		readonly readyState: string;
+		readonly documentElement: { readonly outerHTML: string };
+		querySelector(selector: string): unknown;
+	};
 	dispatchEvent(event: unknown): boolean;
 	Event: new (type: string) => unknown;
 	PopStateEvent: new (type: string, init: { state: unknown }) => unknown;
@@ -84,6 +88,34 @@ export function locationHrefInPage(): string {
 /** Read `document.readyState` inside a browser page. */
 export function readyStateInPage(): string {
 	return (globalThis as unknown as PageNavigationGlobal).document.readyState;
+}
+
+/** The document's HTML once it has a `<body>`, else `null`. Runs inside a browser page. */
+export function htmlWithBodyInPage(): string | null {
+	const { document } = globalThis as unknown as PageNavigationGlobal;
+	return document.querySelector("body") ? document.documentElement.outerHTML : null;
+}
+
+/** Whether the document was parsed without a `<body>` (XML, a frameset, a script removed it). Runs inside a browser page. */
+export function endedWithoutBodyInPage(): boolean {
+	const { document } = globalThis as unknown as PageNavigationGlobal;
+	return document.readyState !== "loading" && !document.querySelector("body");
+}
+
+/**
+ * Run `read`, which answers `null` where there is no `<body>`, until it answers or `signal` aborts; `null` only for a
+ * document that ended without one. Looking again after each `null` covers a navigation that lands between two calls.
+ */
+export async function readBody<T>(
+	target: Page | Frame,
+	signal: AbortSignal,
+	read: () => Promise<T | null>,
+): Promise<T | null> {
+	for (;;) {
+		const value = await read();
+		if (value !== null || (await untilAborted(signal, () => target.evaluate(endedWithoutBodyInPage)))) return value;
+		await untilAborted(signal, () => Bun.sleep(MAIN_FRAME_POLL_MS));
+	}
 }
 
 /**

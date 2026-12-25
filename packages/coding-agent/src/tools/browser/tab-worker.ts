@@ -273,11 +273,13 @@ import {
 	resolveFrame,
 } from "./frames";
 import {
+	htmlWithBodyInPage,
 	isNavigatedContextError,
 	type NavigationWaitUntil,
 	navigateMainFrame,
 	parseUrlPattern,
 	pushState,
+	readBody,
 	reloadPage,
 	traverseHistory,
 	waitForMainFrameDocument,
@@ -3407,7 +3409,9 @@ export class WorkerCore {
 			extract: async (formatArg, optsArg) => {
 				const { format, opts } = extractArgs(formatArg, optsArg);
 				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
-					const html = (await untilAborted(sig, () => page.content())) as string;
+					const html =
+						(await readBody(page, sig, () => untilAborted(sig, () => page.evaluate(htmlWithBodyInPage)))) ??
+						((await untilAborted(sig, () => page.content())) as string);
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
 						throw new ToolError(
@@ -3882,13 +3886,15 @@ export class WorkerCore {
 					return this.#requireDownloads().list();
 				}),
 			text: (selector = "body") =>
-				read(`tab.text(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryText(page, normalizeSelector(selector), sig),
-				),
+				read(`tab.text(${JSON.stringify(selector)})`, quickOpMs, sig => {
+					const readText = () => queryText(page, normalizeSelector(selector), sig);
+					return selector === "body" ? readBody(page, sig, readText) : readText();
+				}),
 			html: (selector = "body") =>
-				read(`tab.html(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryHtml(page, normalizeSelector(selector), sig),
-				),
+				read(`tab.html(${JSON.stringify(selector)})`, quickOpMs, sig => {
+					const readHtml = () => queryHtml(page, normalizeSelector(selector), sig);
+					return selector === "body" ? readBody(page, sig, readHtml) : readHtml();
+				}),
 			value: selector =>
 				read(`tab.value(${JSON.stringify(selector)})`, quickOpMs, sig =>
 					queryValue(page, normalizeSelector(selector), sig),

@@ -53,7 +53,7 @@ import {
 import { type BrowserFrameInfo, noFrameError } from "../frames";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
 import { loadedKnownDevices, loadPuppeteer } from "../launch";
-import { parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
+import { endedWithoutBodyInPage, parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
 import type {
 	HarContentPolicy,
 	NetworkPattern,
@@ -2914,22 +2914,47 @@ export class TernTab implements InProcessRunTab {
 		);
 	}
 
+	/**
+	 * Run `read`, again while it finds no page `<body>` and the document has not ended without one, under one quick-read
+	 * deadline. A frame is read once: WebKit never answers script sent to a frame whose document has no `<body>` yet.
+	 */
+	async #readBody<T>(
+		label: string,
+		selector: string | TernSelector,
+		frame: FramePath,
+		read: () => Promise<T | null>,
+	): Promise<T | null> {
+		if (selector !== "body" || frame !== null) return await read();
+		return await this.#quickRead(label, () =>
+			this.#poll(label, resolveOpTimeouts(this.#cellMs).quickOpMs, async () => {
+				const value = await read();
+				if (value !== null) return value;
+				const ended = await this.#eval(endedWithoutBodyInPage.toString(), [], "isolated", null);
+				return ended === false ? undefined : null;
+			}),
+		);
+	}
+
 	/** The element's rendered text (the page `<body>` without a selector), or null. */
 	async text(selector: string | TernSelector = "body", frame: FramePath = null): Promise<string | null> {
-		if (this.#native) {
-			const node = await this.#first(this.#spec(selector), frame, ["text"]);
-			return node ? (node.text ?? "").trim() : null;
-		}
-		return await this.#read<string>(selector, "text", undefined, frame);
+		return await this.#readBody("tab.text()", selector, frame, async () => {
+			if (this.#native) {
+				const node = await this.#first(this.#spec(selector), frame, ["text"]);
+				return node ? (node.text ?? "").trim() : null;
+			}
+			return await this.#read<string>(selector, "text", undefined, frame);
+		});
 	}
 
 	/** The element's inner HTML (the page `<body>` without a selector), or null. */
 	async html(selector: string | TernSelector = "body", frame: FramePath = null): Promise<string | null> {
-		if (this.#native) {
-			const node = await this.#first(this.#spec(selector), frame, ["html"]);
-			return node ? innerHtmlOf(node.html ?? "", node.tag ?? "") : null;
-		}
-		return await this.#read<string>(selector, "html", undefined, frame);
+		return await this.#readBody("tab.html()", selector, frame, async () => {
+			if (this.#native) {
+				const node = await this.#first(this.#spec(selector), frame, ["html"]);
+				return node ? innerHtmlOf(node.html ?? "", node.tag ?? "") : null;
+			}
+			return await this.#read<string>(selector, "html", undefined, frame);
+		});
 	}
 
 	/** The form element's value, or null. */
@@ -3370,15 +3395,19 @@ export class TernTab implements InProcessRunTab {
 	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
 		const { format, opts } = extractArgs(formatArg, optsArg);
 		const content = await this.#quickRead("tab.extract()", async () => {
-			const html = await this.#eval(
-				`function () {
-					const type = document.contentType;
-					return type === "application/pdf" || type === "text/pdf" ? null : document.documentElement.outerHTML;
-				}`,
-				[],
-				"isolated",
-				null,
-			);
+			const { html } = await this.#poll("tab.extract()", resolveOpTimeouts(this.#cellMs).quickOpMs, async () => {
+				const read = await this.#eval(
+					`function () {
+						if (document.readyState === "loading" && !document.querySelector("body")) return false;
+						const type = document.contentType;
+						return type === "application/pdf" || type === "text/pdf" ? null : document.documentElement.outerHTML;
+					}`,
+					[],
+					"isolated",
+					null,
+				);
+				return read === false ? undefined : { html: read };
+			});
 			if (html === null) return null;
 			const readable = await extractReadableFromHtml(typeof html === "string" ? html : "", this.#url, format, opts);
 			if (!readable)

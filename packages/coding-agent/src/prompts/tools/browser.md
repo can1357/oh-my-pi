@@ -56,7 +56,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 ## Interaction & Waiting
 - `observe()` returns an object, not text: read `.elements` (Python: `["elements"]`), NEVER `.split()` it. `viewportOnly` = on-screen only; `includeAll` adds non-interactive nodes.
 - `observe({filter})`: case-insensitive substring in role, name, path, or value; a RegExp tests role, name, and path. Matching elements keep their ids.
-- `text()`/`html()` without a selector read `<body>`.
+- `text()`/`html()` without a selector read `<body>`, waiting up to 20 s for a page still arriving to have one.
 - Navigation and re-renders invalidate `id`/`ref` handles → re-observe before acting.
 - A cover refusal lists the banner's buttons when available: click one (e.g. `text/Accept` scoped to the refusal's selector) and retry. For transient overlays on `click`/`dblclick`, pass `waitUnobscured: ms`.
 - `<select>`: MUST use `select(selector, …values)`, NEVER `fill`. Accepts strings (value or label), `{value}`, `{label}`, or `{index}` (returns array for `multiple`).

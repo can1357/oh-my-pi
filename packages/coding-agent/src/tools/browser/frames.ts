@@ -22,6 +22,7 @@ import {
 } from "./interactions";
 import { readPageViewport } from "./launch";
 import { clickOpTimeout } from "./op-timeouts";
+import { readBody } from "./navigation";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
@@ -260,6 +261,23 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
 			matchOptions(selector),
 		);
+	/** {@link evalFirst} for the frame's content: a read of its `<body>` waits while the document may still get one. */
+	const evalContent = (label: string, selector: string, read: (element: Element) => string) =>
+		selector !== "body"
+			? evalFirst(label, selector, read)
+			: hooks.op(
+					label,
+					hooks.quickOpMs,
+					async signal => {
+						const content = await readBody(frame, signal, async () => {
+							const body = await first(selector, signal);
+							return body && (await withHandle(body, found => untilAborted(signal, () => found.evaluate(read))));
+						});
+						// A document that ended without one gets `$eval`'s own refusal, as any selector without a match.
+						return content ?? (await untilAborted(signal, () => frame.$eval(selector, read)));
+					},
+					matchOptions(selector),
+				);
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
 	const actOn = <T>(
 		label: string,
@@ -395,11 +413,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		},
 		// Without a selector, the frame's `<body>`; any value passed, `null` included, is still checked as a selector.
 		text: (selector = "body") =>
-			evalFirst(call("text", selector), selector, element => {
+			evalContent(call("text", selector), selector, element => {
 				const rendered = "innerText" in element ? element.innerText : undefined;
 				return (typeof rendered === "string" ? rendered : (element.textContent ?? "")).trim();
 			}),
-		html: (selector = "body") => evalFirst(call("html", selector), selector, element => element.innerHTML),
+		html: (selector = "body") => evalContent(call("html", selector), selector, element => element.innerHTML),
 		value: selector =>
 			evalFirst(call("value", selector), selector, element => (element as unknown as { value: string }).value),
 		attr: (selector, name) =>
