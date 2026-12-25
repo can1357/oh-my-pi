@@ -127,6 +127,8 @@ const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd 
 process.stdout.write("offline");
 const lines = console[Symbol.asyncIterator]();
 await lines.next();
+// A named pipe cannot be checked for a daemon, so on Windows the first claim already probed and backs off for 1 s.
+if (process.platform === "win32") await Bun.sleep(1_100);
 enroll();
 ${act}
 process.stdout.write(lease ? "held" : "refused");
