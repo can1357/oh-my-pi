@@ -95,7 +95,7 @@ The tool returns a single text block in `content[0].text` plus structured `detai
 - exact explicit files or fanned-out multi-targets: JS loops over targets, merges `grep()` results itself, and deduplicates overlapping targets by absolute path + line number;
 - single file/directory base: one `grep()` call handles native scanning.
 
-12. Native result paths are root-relative with raw entry names; below a URL root `resolveSearchResultPath()` joins them back into full URLs with percent-encoded segments (`local://notes/a%20b.md`). Archive scratch paths are remapped back to user-facing selectors before rendering.
+12. Native result paths are root-relative with raw entry names; below a URL root `resolveSearchResultPath()` joins them back into full URLs with percent-encoded segments (`local://notes/a%20b.md`). Archive scratch paths are remapped back to user-facing selectors before rendering, and fetched pages to their URL without credentials, query, or fragment; different pages whose names match get ` [1 of 2]`, ` [2 of 2]` in list order, and URLs that redirect to one page share a heading naming each.
 13. JS output shaping then:
 
 - caps multi-file output to 20 files per page (`DEFAULT_FILE_LIMIT`), using `skip` as the next file offset;

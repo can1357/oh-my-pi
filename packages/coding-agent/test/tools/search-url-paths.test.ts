@@ -4,6 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import {
+	parseSearchPath,
+	relativeSearchResultPath,
+	searchResultName,
+} from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { mockFetch } from "../helpers/fetch-mock";
 import { rejectionOf } from "../helpers/rejection";
@@ -29,6 +34,7 @@ function createSession(testDir: string, request: Parameters<typeof mockFetch>[0]
 			"grep.contextAfter": 0,
 			"astGrep.enabled": true,
 			"astEdit.enabled": true,
+			"edit.mode": "hashline",
 			"tools.commands": false,
 		}),
 	};
@@ -162,6 +168,79 @@ describe("search tools with external URL paths", () => {
 		const error = await rejectionOf(tool.execute("missing", { pat: "needle", path }));
 		expect(String(error)).toContain("example.com:8080/missing.ts:raw");
 		expect(String(error)).not.toContain("private-marker");
+	});
+
+	/** The `name` tool of a session whose fetches follow `redirects`, answer `pages` and 404 for the rest. */
+	async function toolWithPages(name: string, pages: Record<string, string>, redirects: Record<string, string> = {}) {
+		const session = createSession(testDir, input => {
+			// As over the wire: the fragment is never sent, and the response reports the URL that answered.
+			const requested = String(input).split("#", 1)[0];
+			const url = redirects[requested] ?? requested;
+			if (!(url in pages)) return new Response(null, { status: 404 });
+			const type = url.endsWith(".json") ? "application/json" : "text/plain";
+			const response = new Response(pages[url], { headers: { "content-type": type } });
+			return Object.defineProperty(response, "url", { value: url });
+		});
+		const tool = (await createTools(session)).find(entry => entry.name === name);
+		if (!tool) throw new Error(`${name} is not available`);
+		return tool;
+	}
+
+	it.each([
+		["grep", { pattern: "needle" }],
+		["ast_grep", { pat: "needle", lang: "ts" }],
+	])("%s names each page of a URL list", async (name, query) => {
+		const tool = await toolWithPages(name, {
+			"https://example.com/none.ts": "other;\n",
+			"https://example.com/a.ts?token=private-marker": "needle;\n",
+			"https://example.com/b.ts": "other;\nneedle;\n",
+		});
+		await Bun.write(path.join(testDir, "local.ts"), "needle;\n");
+		const none = "https://example.com/none.ts";
+		const list = [none, "https://example.com/a.ts?token=private-marker", "https://example.com/b.ts", "local.ts"];
+		const hits = resultText(await tool.execute("hits", { ...query, path: list.join(";") }));
+		expect(hits).toMatch(/^# https:\/\/example\.com\/a\.ts\n\*1\|needle/m);
+		expect(hits).toMatch(/^# https:\/\/example\.com\/b\.ts\n\*2\|needle/m);
+		// Only the local file can be edited, so only it gets an anchor.
+		expect(hits).toMatch(/^# local\.ts#[0-9A-F]{4}\n/m);
+		expect(hits).not.toContain("none.ts");
+		expect(hits).not.toContain("private-marker");
+	});
+
+	it("heads matches per page, not per entry, when names match", async () => {
+		const url = "https://example.com/data.json";
+		const tool = await toolWithPages("grep", { [url]: '{"a":"needle one","b":"needle two"}' });
+		const text = resultText(
+			await tool.execute("pages", { pattern: "needle", path: `${url}?q=.a;${url}?q=.b;${url}?q=.b#top` }),
+		);
+		expect(text).toMatch(/^# https:\/\/example\.com\/data\.json \[1 of 2\]\n.*needle one/m);
+		expect(text).toMatch(/^# https:\/\/example\.com\/data\.json \[2 of 2\]\n.*needle two/m);
+	});
+
+	it("names one page by every URL that redirects to it, in matches and parse issues", async () => {
+		const [first, second, target] = ["old", "older", "new"].map(name => `https://example.com/${name}.ts`);
+		const pages = { [target]: "needle;\nfunction ( {{{\n", "https://example.com/b.ts": "needle;\n" };
+		const tool = await toolWithPages("ast_grep", pages, { [first]: target, [second]: target });
+		const path = [first, second, "https://example.com/b.ts"].join(";");
+		const text = resultText(await tool.execute("redirects", { pat: "needle", lang: "ts", path }));
+		expect(text.match(/^# .*/gm)?.sort()).toEqual(["# https://example.com/b.ts", `# ${first}, ${second}`]);
+		expect(text).toContain(`- ${first}, ${second}: parse error`);
+	});
+
+	it("finds a page's name from the spellings Windows gives its cache file", () => {
+		vi.spyOn(path, "isAbsolute").mockImplementation(path.win32.isAbsolute);
+		vi.spyOn(path, "relative").mockImplementation(path.win32.relative);
+		vi.spyOn(path, "resolve").mockImplementation(path.win32.resolve);
+		try {
+			const file = "C:\\Users\\me\\url-search\\h.ts";
+			const names = new Map([[file, "https://example.com/a.ts"]]);
+			// Searched alone, then beside a project on another drive.
+			expect(searchResultName(names, parseSearchPath(file).basePath)).toBe("https://example.com/a.ts");
+			const rel = relativeSearchResultPath("D:\\repo", file);
+			expect(searchResultName(names, "D:\\repo", rel)).toBe("https://example.com/a.ts");
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("ast_grep materializes URL content with the source extension", async () => {

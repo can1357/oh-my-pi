@@ -19,7 +19,7 @@ export interface GrepToolDetails {
 	 * `result.text` lines but uses a `│` gutter and `*` to mark match lines (vs space for
 	 * context). The TUI uses this directly so it never parses model-facing hashline anchors. */
 	displayContent?: string;
-	/** Filesystem hyperlink targets resolved for internal URL headers at execution time. */
+	/** Filesystem hyperlink targets of internal URL and web page headers, resolved at execution time. */
 	displayTargets?: Record<string, string>;
 	/** Absolute base directory used during search. Used by the renderer to resolve
 	 * display-relative paths to absolute paths for OSC 8 hyperlinks. */
