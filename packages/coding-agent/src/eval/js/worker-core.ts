@@ -1,5 +1,7 @@
 import { ToolError } from "../../tools/tool-errors";
-import { isRecord } from "@oh-my-pi/pi-utils";
+// Deep import: the `@oh-my-pi/pi-utils` barrel loads `pi_natives` eagerly, which is
+// absent inside the extracted standalone JS eval worker (and under `--no-addons`).
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
 import { trackRun } from "./shared/file-tracking";
 import {

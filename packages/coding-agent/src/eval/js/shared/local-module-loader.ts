@@ -391,7 +391,9 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 		resolved = Bun.resolveSync(source, baseDir);
 	} catch (error) {
 		const installed = findInstalledPackageDir(source, baseDir);
-		if (!installed || !String(error).includes("Cannot find package")) throw error;
+		if (!installed || !String(error).includes("Cannot find package") || canResolvePackageManifest(source, baseDir)) {
+			throw error;
+		}
 		// Bun caches node_modules listings per process: a package installed after this worker
 		// first looked there stays invisible to it until the worker restarts.
 		throw new Error(
@@ -404,8 +406,7 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 			`Refusing non-file resolution ${JSON.stringify(resolved)} for bare package ${JSON.stringify(source)} from ${baseDir}`,
 		);
 	}
-	const segments = source.split("/");
-	const packageName = source.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1);
+	const packageName = packageNameSegments(source);
 	const target = path.resolve(resolved);
 	let ancestor = path.resolve(baseDir);
 	for (;;) {
@@ -422,10 +423,24 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 	);
 }
 
+function packageNameSegments(source: string): string[] {
+	const segments = source.split("/");
+	return source.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1);
+}
+
+/** True when Bun's resolver can already see the package manifest in `baseDir` (so `node_modules` cache is not stale). */
+function canResolvePackageManifest(source: string, baseDir: string): boolean {
+	try {
+		Bun.resolveSync(`${packageNameSegments(source).join("/")}/package.json`, baseDir);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** The nearest `node_modules/<package>` directory with a manifest above `baseDir`, if any. */
 function findInstalledPackageDir(source: string, baseDir: string): string | undefined {
-	const segments = source.split("/");
-	const packageName = source.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1);
+	const packageName = packageNameSegments(source);
 	let ancestor = path.resolve(baseDir);
 	for (;;) {
 		const candidate = path.join(ancestor, "node_modules", ...packageName);
