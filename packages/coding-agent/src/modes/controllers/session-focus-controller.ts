@@ -299,14 +299,17 @@ export class SessionFocusController {
 			});
 			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
+			let committed = false;
 			await this.#runSerialized(generation, async () => {
+				// A failed replay leaves the previous transcript visible. Only a commit can resume side surfaces.
 				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);
 				shown = rebuilt?.shown;
 				restored = rebuilt?.restored;
+				committed = rebuilt?.committed === true;
 			});
 			await restored;
 			if (generation !== this.#attachGeneration) return;
-			this.ctx.setBtwViewReady?.(true);
+			if (committed) this.ctx.setBtwViewReady?.(true);
 			await this.ctx.reloadTodos(target);
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
@@ -326,9 +329,6 @@ export class SessionFocusController {
 							"Focus attachment and main-session recovery both failed",
 						);
 					}
-				} else {
-					// The main view keeps its subscription after a failed replay: resume the side surfaces.
-					this.ctx.setBtwViewReady?.(true);
 				}
 			}
 			throw error;
@@ -361,7 +361,7 @@ export class SessionFocusController {
 		generation: number,
 		arrivals: () => number,
 		restoreAssistant: (message: AssistantMessage) => Promise<void>,
-	): Promise<{ shown: ShownByRebuild; restored: Promise<void> } | undefined> {
+	): Promise<{ shown: ShownByRebuild; restored: Promise<void>; committed: boolean } | undefined> {
 		// A tool result emitted while nothing listened must be in the transcript rebuilt below.
 		await target.settleInFlightMessagePersistence();
 		if (generation !== this.#attachGeneration) return undefined;
@@ -392,11 +392,13 @@ export class SessionFocusController {
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
 		const resultTools = new Set<string>();
+		let committed = false;
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			renew: true,
 			focus: true,
 			onCommit: context => {
+				committed = true;
 				for (const message of context.messages) {
 					const key = transcriptKey(message);
 					const colliding = replayed.get(key);
@@ -448,6 +450,6 @@ export class SessionFocusController {
 					return false;
 			}
 		};
-		return { shown, restored };
+		return { shown, restored, committed };
 	}
 }

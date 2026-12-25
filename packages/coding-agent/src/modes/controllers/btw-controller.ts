@@ -231,8 +231,6 @@ export class BtwController {
 	#visible = false;
 	#inlineRequest: BtwRequest | undefined;
 	#transitioning = false;
-	/** Parked main blocks may need removing if a preview is cancelled while viewing a worker. */
-	readonly #pendingRemovals = new Map<TranscriptBlock, string>();
 	/** All unified side cards (`aside` and `btw`) by topic id. */
 	readonly #cards = new Map<string, SideCardView>();
 	/** Cards in creation order, for `Tab` fold targeting and rebuild restoration. */
@@ -301,11 +299,6 @@ export class BtwController {
 			return;
 		}
 		if (!this.ctx.focusedAgentId) {
-			const sessionId = this.ctx.sessionManager.getSessionId();
-			for (const [block, owner] of this.#pendingRemovals) {
-				if (owner === sessionId) this.ctx.shell.transcript.remove(block);
-			}
-			this.#pendingRemovals.clear();
 			if (this.#heldCard && this.#returns(this.#heldCard)) this.#showHeld(this.#heldCard);
 		}
 		const request = this.#inlineRequest;
@@ -948,8 +941,8 @@ export class BtwController {
 
 	#removeBlock(card: SideCardView): void {
 		if (!card.block) return;
-		if (this.#returns(card)) this.ctx.shell.transcript.remove(card.block);
-		else if (card.focusedAgentId === undefined) this.#pendingRemovals.set(card.block, card.sessionId);
+		if (card.focusedAgentId === undefined) this.ctx.shell.transcript.remove(card.block, { includeParked: true });
+		else if (this.#returns(card)) this.ctx.shell.transcript.remove(card.block);
 		card.block = undefined;
 	}
 
@@ -1591,7 +1584,6 @@ export class BtwController {
 			this.#replays.clear();
 			this.#store = undefined;
 			this.#stores.clear();
-			this.#pendingRemovals.clear();
 			this.#storeKey = undefined;
 			this.#storeSession = undefined;
 		} finally {
@@ -1725,6 +1717,7 @@ export class BtwController {
 				sessionId !== sessionManager.getSessionId();
 			if (stale()) return false;
 			if (!trimmedQuestion) {
+				if (this.#transitioning) return false;
 				const panel = this.#showHistory(store);
 				const active = this.#activeBtwRequest;
 				if (active?.store === store && this.#isActiveRequest(active)) {
@@ -1839,7 +1832,7 @@ export class BtwController {
 			this.#refreshHistory();
 			return this.#historyPanel;
 		}
-		this.#hideInline();
+		if (this.#inlineRequest?.store === store) this.#hideInline();
 		// Fixed here: the sheet keeps its names when the view behind it changes.
 		const session = this.#storeSession;
 		const historySessionId = this.#sessionManager.getSessionId();
@@ -1956,12 +1949,8 @@ export class BtwController {
 		const panel = request.panel;
 		if (!panel) return;
 		this.#inlineRequest = request;
-		if (
-			this.#transitioning ||
-			request.session !== this.#viewSession ||
-			request.sessionId !== this.#sessionManager.getSessionId()
-		)
-			return;
+		// Worker answers remain readable on main; follow-ups still require the worker's own view.
+		if (this.#transitioning || (this.ctx.focusedAgentId && request.session !== this.#viewSession)) return;
 		this.#visible = true;
 		if (isRunning(request.record)) panel.setAnswer(getBtwLatestTurn(request.record).answer);
 		this.ctx.shell.dock.slot("btw").set(() =>

@@ -808,7 +808,40 @@ describe("BtwController", () => {
 		});
 	});
 
-	it("parks a focused answer and restores its completed panel only on re-focus", async () => {
+	it("keeps a completed main panel parked while worker history opens and closes", async () => {
+		const ctx = makeCtx(fakeSession(answering("Main answer")));
+		const controller = track(new BtwController(ctx));
+		await controller.start("Main question?");
+		await drain();
+		expect(inlineText(ctx.shell)).toContain("Main answer");
+		controller.setViewReady(false);
+		focus(ctx, focusedSession(answering()));
+		controller.setViewReady(true);
+		await controller.start("");
+		const sheet = historySheet(ctx.shell);
+		sheet.press("escape");
+		expect(sheet.closed).toBe(true);
+		expect(inlineText(ctx.shell)).toBe("");
+		controller.setViewReady(false);
+		Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+		controller.setViewReady(true);
+		expect(inlineText(ctx.shell)).toContain("Main answer");
+	});
+
+	it("refuses bare /btw during focus replay until the destination is ready", async () => {
+		const ctx = makeCtx(fakeSession(answering()));
+		const controller = track(new BtwController(ctx));
+		controller.setViewReady(false);
+		focus(ctx, focusedSession(answering()));
+		const before = ctx.shell.focused();
+		expect(await controller.start("")).toBe(false);
+		expect(ctx.shell.focused()).toBe(before);
+		controller.setViewReady(true);
+		expect(await controller.start("")).toBe(true);
+		expect(ctx.shell.focused()).toBe(historySheet(ctx.shell).overlay);
+	});
+
+	it("keeps rendering a focused answer after returning to main, parking follow-ups until re-focus", async () => {
 		const { pending, turn } = held();
 		const ctx = focus(makeCtx(fakeSession(answering())), focusedSession(turn));
 		const controller = track(new BtwController(ctx));
@@ -820,8 +853,8 @@ describe("BtwController", () => {
 		pending.resolve(reply("Streaming worker answer"));
 		await drain();
 
-		expect(inlineText(ctx.shell)).toBe("");
-		expect(controller.canCopy()).toBe(false);
+		expect(inlineText(ctx.shell, 120)).toContain("Streaming worker answer");
+		expect(controller.canCopy()).toBe(true);
 		expect(controller.canFollowUp()).toBe(false);
 		expect(controller.canBranch()).toBe(false);
 		controller.setViewReady(false);

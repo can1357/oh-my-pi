@@ -38,22 +38,30 @@ it("restores a parked main card after an agent replay fails", async () => {
 	}
 });
 
-it("restores a parked main card after the main replay fails", async () => {
+it("keeps main cards suspended while a failed main replay leaves worker rows visible", async () => {
 	const h = await createModeHarness({ startTerminal: true });
 	const { mode } = h;
 	const { session } = createTestSession();
+	await session.sessionManager.appendMessage(createAssistantMessage("worker row"));
+	const workerVisible = () =>
+		mode.shell.transcript.blocks().some(block => nodeText(block.node).includes("worker row"));
 	spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(session);
 	const dock = () => renderRows(() => mode.shell.dock.slot("btwAside").view(), 120).join("\n");
 	try {
 		const stage = mode.stageBtwAside({ question: "parked", draft: { text: "parked" } })!;
 		expect(dock()).toContain("parked");
 		await mode.focusAgentSession("Worker");
+		expect(workerVisible()).toBe(true);
 		expect(dock()).not.toContain("parked");
 		spyOn(mode, "renderInitialMessages").mockImplementationOnce(async () => {
 			throw new Error("failed main replay");
 		});
 		await expect(mode.unfocusSession()).rejects.toThrow("failed main replay");
 		expect(mode.focusedAgentId).toBeUndefined();
+		expect(workerVisible()).toBe(true);
+		expect(dock()).not.toContain("parked");
+		await mode.focusAgentSession("Worker");
+		await mode.unfocusSession();
 		expect(dock()).toContain("parked");
 		stage.cancel();
 	} finally {
@@ -113,6 +121,9 @@ for (const native of [false, true]) {
 			const stage = () => mode.stageBtwAside({ question, draft: { text: question } })!;
 			try {
 				await using ui = native ? await nativeShell(mode.shell, { features: ["inline"] }) : undefined;
+				await mode.renderInitialMessages();
+				mode.initialChatRendered = true;
+				const unpark = spyOn(mode.shell.transcript, "unpark");
 				const first = stage();
 				expect(hold ? dock() : transcript()).toContain(question);
 				await mode.focusAgentSession("Worker");
@@ -135,6 +146,7 @@ for (const native of [false, true]) {
 					expect(dock() + transcript()).not.toContain(question);
 				});
 				await mode.unfocusSession();
+				expect(unpark).toHaveBeenCalled();
 				expect(pending).toHaveBeenCalled();
 				expect(hold ? dock() : transcript()).toContain(question);
 				staged!.cancel();
