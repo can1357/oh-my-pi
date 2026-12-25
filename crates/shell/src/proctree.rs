@@ -1162,14 +1162,19 @@ async fn wait_for_root_exit(
 #[allow(clippy::missing_const_for_fn, reason = "Dispatches to platform-specific implementation")]
 #[must_use]
 pub fn kill_process_group(pgid: i32, signal: i32) -> bool {
-	// Defense in depth: refuse to deliver a signal to the harness's own
-	// process group. Doing so terminates the harness along with the targets.
-	// Callers only ever hold pgids of processes they spawned (never the
-	// harness pgid); this catches any future caller that gets that wrong.
-	if pgid <= 0 || is_self_process_group(pgid) {
+	if is_protected_pgid(pgid) {
 		return false;
 	}
 	platform_kill_process_group(pgid, signal)
+}
+
+/// True when `pgid` must never be signalled. Non-positive ids resolve to the
+/// caller's own process group under `kill(0)` / `kill(-1)` semantics, and pgid
+/// 1 would broadcast via `kill(-1, signal)` to every permitted process,
+/// including the harness. Kept as a pure predicate so the boundary can be
+/// regression-tested without ever issuing a real signal.
+fn is_protected_pgid(pgid: i32) -> bool {
+	pgid <= 1 || is_self_process_group(pgid)
 }
 
 #[cfg(unix)]
@@ -1475,22 +1480,27 @@ mod tests {
 	/// `kill_process_group` is the last line of defense: even if a future
 	/// caller manages to feed the harness's own pgid into the signal path,
 	/// this wrapper must refuse to deliver the signal.
+	///
+	/// The protected-pgid boundary itself is asserted against the pure
+	/// [`is_protected_pgid`] predicate instead of by calling
+	/// `kill_process_group`: if the guard ever regressed, a call with pgid 0
+	/// or 1 would really run `kill(0)` / `kill(-1)` and signal this test
+	/// process (or everything it may signal), which must never be a test
+	/// side effect.
 	#[cfg(unix)]
 	#[test]
-	fn kill_process_group_refuses_self_pgroup() {
+	fn protected_pgid_boundary_rejects_own_and_broadcast_groups() {
 		// SAFETY: `getpgid(0)` queries the calling process and does not touch
 		// caller-owned memory.
 		let self_pgid = unsafe { libc::getpgid(0) };
 		assert!(self_pgid > 0, "getpgid(0) failed");
-		assert!(
-			!kill_process_group(self_pgid, TERM_SIGNAL),
-			"kill_process_group must refuse the harness pgid; otherwise the test process would have \
-			 been SIGTERMed",
-		);
-		assert!(
-			!kill_process_group(0, TERM_SIGNAL),
-			"kill_process_group must reject non-positive pgids",
-		);
+		for pgid in [-1, 0, 1, self_pgid] {
+			assert!(
+				is_protected_pgid(pgid),
+				"is_protected_pgid must refuse pgid {pgid}: kill(-pgid) would target this process \
+				 or every permitted process",
+			);
+		}
 	}
 
 	/// Regression test for the macOS `proc_listchildpids` brokenness: on
