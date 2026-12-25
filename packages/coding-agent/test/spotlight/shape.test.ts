@@ -1038,20 +1038,18 @@ describe("spotlight shaping", () => {
 		];
 		const ctx = context({ intent: "Find retryBackoff" });
 		const out = await shape(bash("./report", lines.join("\n")), { ctx, rank: 0.1 });
-		const rank = out.lines?.rank;
-		if (!rank) throw new Error("expected a windowed result");
-		expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);
+		expect(out.lines?.rank?.used).toBeLessThanOrEqual(out.lines?.rank?.budget ?? 0);
 		expect(out.text.split(wide("== config "))[1]).toContain("\nretryBackoff: 30\n");
 		expect(out.text.split(wide("== tests "))[1]).toContain(last);
 	});
 
-	it("does not take the file names or deleted bullets of a plain unified diff for labels", async () => {
+	it("does not take the file names or deleted comments of a plain unified diff for labels", async () => {
 		const lines = ["a", "b", "c"].flatMap(name => [
 			`diff -ru old/${name}.md new/${name}.md`,
 			`--- old/${name}.md`,
 			`+++ new/${name}.md`,
 			"@@ -1,30 +1,60 @@",
-			...Array.from({ length: 30 }, (_, i) => `-- ${name} ${"x".repeat(i + 20)}`),
+			...Array.from({ length: 30 }, (_, i) => `--- ${name} ${"x".repeat(i + 20)}`),
 			...Array.from({ length: 60 }, (_, i) => `+${name} ${"x".repeat(i + 40)}`),
 		]);
 		const hot = `+b ${"x".repeat(80)}`;
@@ -1059,7 +1057,7 @@ describe("spotlight shaping", () => {
 			rank: item => (item === hot ? 1 : item.startsWith("+b") ? 0.1 : 0),
 		});
 		expect(out.text).toContain(hot);
-		expect(out.text).not.toMatch(/^--- old\/b|^-- b/m);
+		expect(out.text).not.toMatch(/^--- (?:old\/)?b/m);
 	});
 
 	it("does not show a git log's last commit under the label of the section before the log", async () => {
@@ -1113,11 +1111,11 @@ describe("spotlight shaping", () => {
 	it("shows an already-seen section label again over a new line in that section", async () => {
 		const state = newShapeState();
 		const print = (last: string) =>
-			["cache", "queue"].flatMap(name => [`== ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
+			["cache", "queue"].flatMap(name => [`## ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
 		await shape(bash("./status", print("")), { state });
 		const out = await shape(bash("./status", print("\nqueue is now draining")), { state });
 		expect(out.text).toContain("↺");
-		expect(out.text.split("== queue\n")[1]).toContain("queue is now draining");
+		expect(out.text.split("## queue\n")[1]).toContain("queue is now draining");
 	});
 
 	it.each([

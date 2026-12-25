@@ -265,19 +265,17 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 }
 
 /**
- * A line opened by a run of `=`, `-` or `#`: `== a.ts`, `--- tests ---`, `==> a.log <==`; not an option (`--json`) or
- * a table's rule (`----+----`).
+ * A line opened by a run of `=`, `-` or `#`: `== a.ts`, `--- tests ---`, `==> a.log <==`; not an option (`--json`),
+ * a SQL or Lua comment (`-- users`) or a table's rule (`----+----`).
  */
-const LABEL = /^(={2,}>?|-{3,}|--(?= )|#{2,}) ?[^\s=#>+|-]/;
-/** Runs that also open lines inside printed files: Markdown headings and SQL or Lua comments. */
-const FILE_RUN = /^(?:#+|--)$/;
+const LABEL = /^(={2,}>?|-{3,}|#{2,}) ?[^\s=#>+|-]/;
 
 /**
  * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines under none.
  * Scripts print a label between their parts, and `head` and `tail` over each file. One run opens all of an output's
- * labels: the first used at least twice, a {@link FILE_RUN} only when no other is. A run of `#` needs text right under
- * most of its lines (a Markdown heading has a blank line there), and its sections end at a `# Title`. A label an earlier
- * result showed is far from the new lines it names here, so it no longer counts as seen.
+ * labels: the first used at least twice, a run of `#` only when no other is. `#` also needs text right under most of its
+ * lines (a Markdown heading has a blank line there), and its sections end at a `# Title`. A label an earlier result
+ * showed is far from the new lines it names here, so it no longer counts as seen.
  */
 export function labelsOf(
 	lines: readonly string[],
@@ -298,7 +296,7 @@ export function labelsOf(
 	let opener: string | undefined;
 	for (const [run, { text, blank }] of uses) {
 		if (run[0] === "#" ? text < 2 || text <= blank : text + blank < 2) continue;
-		if (opener === undefined || (FILE_RUN.test(opener) && !FILE_RUN.test(run))) opener = run;
+		if (opener === undefined || (opener[0] === "#" && run[0] !== "#")) opener = run;
 	}
 	if (opener === undefined) return undefined;
 	let label = -1;
