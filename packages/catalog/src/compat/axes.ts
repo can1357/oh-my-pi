@@ -415,6 +415,17 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: [true, false],
 	},
+	/**
+	 * The model line takes Anthropic `tool_addition`/`tool_removal` blocks, whatever host serves it. Without it
+	 * `supports-mid-conversation-tool-changes` resolves to `false`, even when a `compat` override sets it.
+	 * Declared per class in `classes/*.kdl`.
+	 */
+	"mid-conversation-tool-changes": {
+		key: "midConversationToolChanges",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
 	"clamp-context-override": { key: "clampContextOverride", set: "catalog", shape: "scalar" },
 	"context-promotion-target": { key: "contextPromotionTarget", set: "catalog", shape: "scalar" },
 	"context-window-floor": { key: "contextWindowFloor", set: "catalog", shape: "scalar" },

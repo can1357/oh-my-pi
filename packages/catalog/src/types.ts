@@ -790,7 +790,10 @@ export interface AnthropicCompat {
 	supportsMidConversationSystem?: boolean;
 	/** Whether turn-scoped system messages accept `clear_at`. */
 	supportsTurnScopedSystem?: boolean;
-	/** Whether tool availability can change through system-message tool references. */
+	/**
+	 * Whether the endpoint passes on tool changes made through system-message tool references. Resolves to
+	 * `false` for model lines that do not take them (`mid-conversation-tool-changes`), whatever is set here.
+	 */
 	supportsMidConversationToolChanges?: boolean;
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;

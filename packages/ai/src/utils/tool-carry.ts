@@ -20,8 +20,8 @@ export function sendsAdditionalTools(model: Model): boolean {
 }
 
 /**
- * Whether `model` sends Anthropic's `tool_addition`/`tool_removal` blocks: its rules allow them and the request
- * reaches the official endpoint or the provider's own catalog host, or its configuration turns them on itself.
+ * Whether `model` sends Anthropic's `tool_addition`/`tool_removal` blocks: its rules allow them, and the request
+ * reaches the official endpoint or the provider's own catalog host, or its configuration vouches for the endpoint.
  * Any other endpoint may refuse the block, or drop it with a 200 and leave the model with the old tools.
  */
 export function sendsAnthropicToolChanges(model: Model): boolean {

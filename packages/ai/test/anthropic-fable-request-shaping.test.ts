@@ -198,6 +198,26 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			true,
 		],
 		[
+			"a custom provider id configured to take them",
+			{
+				provider: "corp-proxy",
+				baseUrl: "https://proxy.example/anthropic",
+				compat: { supportsMidConversationToolChanges: true },
+			},
+			undefined,
+			true,
+		],
+		[
+			"a configured endpoint serving a model line that predates them",
+			{
+				id: "claude-haiku-4-5",
+				baseUrl: "https://proxy.example/anthropic",
+				compat: { supportsMidConversationToolChanges: true },
+			},
+			undefined,
+			false,
+		],
+		[
 			"Cloudflare AI Gateway",
 			{ provider: "cloudflare-ai-gateway", baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic" },
 			undefined,
