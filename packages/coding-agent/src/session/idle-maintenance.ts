@@ -14,7 +14,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { combine } from "../config/registry";
 import { cfgRecap } from "../modes/settings";
 import idleRecapPrompt from "../prompts/system/recap-user.md" with { type: "text" };
-import { nextActionableTask } from "../tools/todo";
+import { nextActionableTask } from "../tools/details/todo";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { evaluateIdleCompactionGate } from "./compaction";

@@ -5,6 +5,7 @@ import {
 	type TodoPhase,
 	type TodoCompletionTransition,
 	type TodoToolDetails,
+	nextActionableTask,
 	todoTaskTargets,
 } from "./details/todo";
 import { type } from "@oh-my-pi/omptype";
@@ -18,6 +19,8 @@ import type { ToolSession } from "../sdk";
 import type { SessionEntry } from "../session/session-entries";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
+
+export { nextActionableTask };
 
 /** Whether an unknown value is a persisted todo phase. */
 export function isTodoPhase(value: unknown): value is TodoPhase {
@@ -138,18 +141,6 @@ function normalizeInProgressTask(phases: TodoPhase[]): void {
 
 	const firstPendingTask = orderedTasks.find(task => task.status === "pending");
 	if (firstPendingTask) firstPendingTask.status = "in_progress";
-}
-
-/** Return the active todo task, preferring an in-progress item over the first pending item. */
-export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | undefined {
-	let firstPending: TodoItem | undefined;
-	for (const phase of phases) {
-		for (const task of phase.tasks) {
-			if (task.status === "in_progress") return task;
-			if (!firstPending && task.status === "pending") firstPending = task;
-		}
-	}
-	return firstPending;
 }
 
 export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
