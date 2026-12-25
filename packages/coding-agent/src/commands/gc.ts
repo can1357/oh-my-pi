@@ -16,7 +16,8 @@ export default class Gc extends Command {
 		archive: Flags.boolean({ description: "Archive cold sessions" }),
 		wal: Flags.boolean({ description: "Checkpoint history/model database WAL files" }),
 		stale: Flags.boolean({
-			description: "Prune dangling session markers/breadcrumbs and old debug reports and collab replicas",
+			description:
+				"Prune dangling session markers/breadcrumbs, old debug reports and collab replicas, and abandoned model downloads",
 		}),
 		compress: Flags.boolean({
 			description: "Store idle sessions with filesystem compression in place (APFS, NTFS)",

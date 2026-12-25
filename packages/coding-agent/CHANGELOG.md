@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `omp gc --stale` now finds partial model downloads left behind when omp was killed mid-download, and removes them with `--apply` once they are a week old and the process that wrote them is gone ([#24150](https://github.com/can1357/oh-my-pi/pull/24150) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
