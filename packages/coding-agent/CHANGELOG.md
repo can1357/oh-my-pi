@@ -34,6 +34,7 @@
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
 ### Fixed
+- PTY launch failures identify the executable that could not be started. ([#21707](https://github.com/can1357/oh-my-pi/pull/21707) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Sessions keep saving after the omp daemon takes more than 10 seconds to answer; before, every later save in that process could fail with "Another writer holds session" ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
