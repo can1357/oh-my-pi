@@ -906,7 +906,7 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
-	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
+	/** Interrupt key id a working row's stop control names; undefined while Esc would not cancel the run. */
 	maintenanceInterruptKey(): KeyId | undefined;
 	/** A click on a working row's stop control: stops the viewed session's run. */
 	interruptFromPointer(): void;

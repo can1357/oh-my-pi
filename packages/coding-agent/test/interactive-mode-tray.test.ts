@@ -32,6 +32,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { nativeShell } from "./helpers/native-shell";
 
 /** A node as the native backend describes it. */
 interface NativeNode {
@@ -544,14 +545,84 @@ describe("InteractiveMode tray", () => {
 		await mode.focusAgentSession("TrayNext");
 		mode.composer.setText("half a thought");
 		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
-		// Esc is no key for it here: the working row, whose control names one, shows none.
-		expect(dockNode("omp.working.stop")).toBeUndefined();
 		hostAction(mode.composer.node, "interrupt");
 
 		expect(stopped.mock.calls).toEqual([[{ reason: USER_INTERRUPT_LABEL }]]);
 		expect(mainStopped).not.toHaveBeenCalled();
 		expect(mode.composer.text()).toBe("half a thought");
 		expect(mode.focusedAgentId).toBe("TrayNext");
+	});
+
+	it("stops only the viewed subagent on the working row's Stop, clicked in Tern while the composer reads Skip & send", async () => {
+		/** A session working on a mock provider's reply that comes only after the test: Stop ends it. */
+		const working = async () => {
+			const requested = Promise.withResolvers<void>();
+			const reply = (): MockResponse => {
+				requested.resolve();
+				return { delayMs: 60_000, content: ["done"] };
+			};
+			const mock = createMockModel({ responses: [reply] });
+			await authStorage.credentials.set(mock.model.provider, { type: "api_key", key: "test-key" });
+			const built = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model: mock.model, systemPrompt: [], tools: [] },
+					streamFn: mock.stream,
+				}),
+				sessionManager: SessionManager.inMemory(tempDir.path()),
+				settings: Settings.isolated({ "startup.quiet": true, "compaction.enabled": false, "retry.enabled": false }),
+				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			});
+			return { built, requested: requested.promise };
+		};
+		const main = await working();
+		session = main.built;
+		const child = await working();
+		const agent = child.built;
+		sessions.push(agent);
+		term = createModeTerminal();
+		await using ui = await nativeShell(term.frame.shell, {
+			features: ["tray"],
+			start: driver => term.frame.start({ resizeScrollback: "rebuild", native: true, driver }),
+		});
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
+		await mode.init({ suppressWelcomeIntro: true });
+		const turns = [session.prompt("main work"), agent.prompt("agent work")];
+		await Promise.all([main.requested, child.requested]);
+		sub("TrayNext", { session: agent, status: "running" });
+
+		// Main asks, then the user opens the running agent and types.
+		const asked = new AbortController();
+		const form = mode.getToolUIContext()?.formDialog?.("<form><input name='db'></form>", { signal: asked.signal });
+		await mode.focusAgentSession("TrayNext");
+		mode.composer.setText("half a thought");
+		const stop = ui.node("row", "stop");
+		const drawn = [...ui.tern.docs.values()].flatMap(doc => [...doc.nodes.values()].map(node => node.p.role));
+		expect(drawn).toContain("omp.composer.skip");
+		expect(drawn).not.toContain("omp.composer.stop");
+		// Esc leaves the view, so the control names no key.
+		expect(stop.p).toMatchObject({ role: "omp.working.stop", title: "Stop" });
+		expect(ui.children(stop).map(child => child.k)).toEqual(["text"]);
+		expect([session.isStreaming, agent.isStreaming]).toEqual([true, true]);
+
+		ui.click("row", "stop");
+		await turns[1];
+		await agent.waitForIdle();
+		expect([session.isStreaming, agent.isStreaming]).toEqual([true, false]);
+		expect(mode.composer.text()).toBe("half a thought");
+		expect(mode.focusedAgentId).toBe("TrayNext");
+
+		asked.abort();
+		await form;
+		await session.abort();
+		await turns[0];
+	});
+
+	it("offers no Stop on a maintenance row that names no key: nothing would stop it", async () => {
+		const mode = await open();
+		mode.showWorking("maintenance", { label: "Creating worktree…", startedAt: Date.now() });
+		expect(dockNode("omp.working")).toBeDefined();
+		expect(dockNode("omp.working.stop")).toBeUndefined();
 	});
 
 	it("shows no Stop over an idle subagent while the main session works", async () => {
