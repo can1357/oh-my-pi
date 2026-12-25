@@ -14,9 +14,9 @@ import { throwOnUsageAuthFailure } from "./shared";
 const PROVIDER = "deepseek";
 const DEFAULT_BASE_URL = "https://api.deepseek.com";
 
-/** DeepSeek serves `/user/balance` at the API root, even when inference is configured with the `/v1` base URL. */
+/** DeepSeek serves `/user/balance` at the API root, even when inference uses `/v1`, `/beta`, or `/anthropic`. */
 function balanceEndpoint(baseUrl: string | undefined): string {
-	const root = (baseUrl?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "").replace(/\/v1$/i, "");
+	const root = (baseUrl?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "").replace(/(?:\/(?:v1|beta|anthropic))+$/i, "");
 	return `${root}/user/balance`;
 }
 
@@ -83,7 +83,7 @@ async function fetchDeepSeekUsage(params: UsageFetchParams, ctx: UsageFetchConte
 		return null;
 	}
 	// `is_available` is account-wide, so every currency carries the same status:
-	// one zeroed currency must not mark an account that still holds another spent.
+	// a zeroed currency must not mark an account exhausted while another currency still has funds.
 	const status: UsageStatus = payload.is_available ? "ok" : "exhausted";
 
 	const limits: UsageLimit[] = [];

@@ -178,13 +178,18 @@ describe("deepseek usage provider", () => {
 		expect(requests).toHaveLength(0);
 	});
 
-	it("normalizes a /v1 inference base URL to the API root and honors custom gateways", async () => {
-		const versioned = captureFetch(() => Response.json(BALANCE_FIXTURE));
-		await deepseekUsageProvider.fetchUsage(makeParams("deepseek", "api_key", "https://api.deepseek.com/v1/"), {
-			fetch: versioned.fetch,
-		});
-		expectBearerProbe(versioned.requests, "https://api.deepseek.com/user/balance", "sk_test");
+	it.each([
+		"https://api.deepseek.com/v1/",
+		"https://api.deepseek.com/beta",
+		"https://api.deepseek.com/anthropic",
+		"https://api.deepseek.com/anthropic/v1/",
+	])("normalizes inference base URL %s to the balance API root", async baseUrl => {
+		const { fetch, requests } = captureFetch(() => Response.json(BALANCE_FIXTURE));
+		await deepseekUsageProvider.fetchUsage(makeParams("deepseek", "api_key", baseUrl), { fetch });
+		expectBearerProbe(requests, "https://api.deepseek.com/user/balance", "sk_test");
+	});
 
+	it("honors custom gateway base URLs", async () => {
 		const gateway = captureFetch(() => Response.json(BALANCE_FIXTURE));
 		await deepseekUsageProvider.fetchUsage(
 			makeParams("deepseek", "api_key", "https://gateway.example.test/deepseek"),
