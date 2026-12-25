@@ -2608,7 +2608,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 ### Catalog model handling
 - **Provider entry (`bitdeer`)**: default model `zai-org/GLM-5.3`.
 - **Thinking controls** (from the model pages, 2026-12-25), sent as `reasoning_effort`:
-  - GLM 5.3, 5.3 Flash and 5.4: low/high/max. The pages report that reasoning cannot be disabled, so off sends the lowest tier.
+  - GLM 5.3, 5.3 Flash and 5.4: low/high/max. The pages report that reasoning cannot be disabled, and GLM 5.3 answers `none` with a 400 (verified live 2026-12-25), so off sends the lowest tier.
   - DeepSeek V4.1 Flash 1017 and 1214: low/high/max; off sends `none`.
   - Qwen 3.8 27B: low/medium/xhigh; Qwen4 35B A3B: low/high/xhigh; off sends `none`.
   - Nemotron 3.5 Super VL: no effort levels listed, so the ladder is a single `high` tier; off sends `none`.

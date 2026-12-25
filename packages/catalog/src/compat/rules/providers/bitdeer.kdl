@@ -72,9 +72,9 @@ provider "bitdeer" {
 	supports-developer-role #false
 	reasoning-content-field "reasoning_content"
 	// Every model takes OpenAI `reasoning_effort`, and `none` turns reasoning off
-	// where the model allows it. The GLM 5.3, 5.3 Flash and 5.4 model pages report
-	// that reasoning cannot be disabled (`canDisableReasoning: false`), which is
-	// what classes/glm.kdl already sets.
+	// where the model allows it. GLM 5.3 answers `none` with a 400 (verified
+	// 2026-12-25), and the 5.3 Flash and 5.4 model pages also report that reasoning
+	// cannot be disabled; classes/glm.kdl already sets this.
 	thinking-mode "effort"
 	reasoning-disable-mode "none-effort"
 
