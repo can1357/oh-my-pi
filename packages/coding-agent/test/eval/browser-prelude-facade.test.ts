@@ -465,6 +465,7 @@ describe("browser facade in real Eval runtimes", () => {
 				"await tab.ariaSnapshot(None, interactive=True)",
 				'await tab.extract(None, selector="main")',
 				"await tab.ariaSnapshot(None)",
+				"await tab.snapshot()",
 				"await tab.close()",
 				// #8246: open timeout and persist travel side by side.
 				'opts = await browser.open(name="py-opts", timeout=7, persist=True)',
@@ -496,6 +497,7 @@ describe("browser facade in real Eval runtimes", () => {
 			[{ method: "evaluate", args: ["abc", { matcher: { __omp_re: { source: "a", flags: "i" } } }] }],
 			[{ method: "ariaSnapshot", args: [null, { interactive: true }] }],
 			[{ method: "extract", args: [null, { selector: "main" }] }],
+			[{ method: "ariaSnapshot", args: [] }],
 			[{ method: "ariaSnapshot", args: [] }],
 		]);
 		expect(calls).toContainEqual({ action: "run", name: "real-py", code: "return 42;", timeout: 2 });
@@ -586,6 +588,7 @@ describe("browser facade Chromium helper E2E", () => {
 				expect(await run('tab.waitFor("text/Go")')).toBe(true);
 				// Python `ariaSnapshot(None, interactive=True)` arrives as a null selector plus options (issue #16618).
 				expect(await run("tab.ariaSnapshot(null, { interactive: true })")).toContain('button "Go"');
+				expect(await run("tab.snapshot()")).toContain('button "Go"');
 			} finally {
 				await prelude
 					.invoke({ action: "close", name }, { session, toolCallId: `browser-e2e-cleanup-${crypto.randomUUID()}` })

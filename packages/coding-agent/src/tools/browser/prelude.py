@@ -294,6 +294,9 @@ def _make_browser():
         async def ariaSnapshot(self, *args, **kwargs):
             return await self._method("ariaSnapshot", args, kwargs)
 
+        # The name other browser tools give this look, and what some models call before they have read the guide.
+        snapshot = ariaSnapshot
+
         async def a11y(self, *args, **kwargs):
             return await self._method("a11y", args, kwargs)
 
