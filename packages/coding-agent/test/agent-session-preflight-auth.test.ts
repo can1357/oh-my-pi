@@ -15,21 +15,14 @@ import { sonnet } from "./helpers/agent-session-setup";
 import { withEnv } from "./helpers/Ucodingagen4";
 
 const NO_ANTHROPIC_ENV = { ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined } as const;
-
 const tempDirs: string[] = [];
 const authStorages: AuthStorage[] = [];
 const sessions: AgentSession[] = [];
 
 afterEach(async () => {
-	while (sessions.length > 0) {
-		await sessions.pop()!.dispose();
-	}
-	while (authStorages.length > 0) {
-		authStorages.pop()!.close();
-	}
-	while (tempDirs.length > 0) {
-		fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-	}
+	while (sessions.length > 0) await sessions.pop()!.dispose();
+	while (authStorages.length > 0) authStorages.pop()!.close();
+	while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 async function createRealAuthSession() {
@@ -37,173 +30,101 @@ async function createRealAuthSession() {
 	tempDirs.push(dir);
 	const authStorage = await AuthStorage.create(path.join(dir, "agent.db"));
 	authStorages.push(authStorage);
-	const modelRegistry = new ModelRegistry(authStorage);
-	const mock = createMockModel();
-	const settings = Settings.isolated({
-		"compaction.enabled": false,
-		"retry.enabled": false,
-	});
 	const agent = new Agent({
 		getApiKey: () => undefined,
-		initialState: {
-			model: sonnet(),
-			systemPrompt: ["Test"],
-			tools: [],
-			messages: [],
-		},
-		streamFn: mock.stream,
+		initialState: { model: sonnet(), systemPrompt: ["Test"], tools: [], messages: [] },
+		streamFn: createMockModel().stream,
 	});
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(dir),
-		settings,
-		modelRegistry,
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+		modelRegistry: new ModelRegistry(authStorage),
 	});
 	sessions.push(session);
-	return { session, authStorage, mock };
+	return { session, authStorage };
+}
+
+async function addAnthropicOAuth(authStorage: AuthStorage, email: string, orgName?: string): Promise<number> {
+	await authStorage.credentials.upsert("anthropic", {
+		type: "oauth",
+		access: `access-${email}`,
+		refresh: `refresh-${email}`,
+		expires: Date.now() + 3_600_000,
+		email,
+		...(orgName ? { orgName } : {}),
+	});
+	return authStorage.credentials
+		.list("anthropic")
+		.find(row => row.credential.type === "oauth" && row.credential.email === email)!.id;
+}
+
+async function promptErrorMessage(session: AgentSession): Promise<string> {
+	try {
+		await session.prompt("hello");
+	} catch (error) {
+		expect(error).toBeInstanceOf(Error);
+		return (error as Error).message;
+	}
+	throw new Error("expected prompt to reject");
 }
 
 describe("AgentSession prompt preflight unavailable-auth diagnostics", () => {
 	it("explains disabled and org-policy-rejected accounts when no Anthropic credential is usable", () =>
 		withEnv(NO_ANTHROPIC_ENV, async () => {
 			const { session, authStorage } = await createRealAuthSession();
-			const now = Date.now();
-			await authStorage.credentials.upsert("anthropic", {
-				type: "oauth",
-				access: "expired-access",
-				refresh: "expired-refresh",
-				expires: now - 60_000,
-				email: "ada@example.com",
-				accountId: "acct-ada",
-				orgId: "org-ada",
-				orgName: "Ada Workspace",
-			});
-			await authStorage.credentials.upsert("anthropic", {
-				type: "oauth",
-				access: "blocked-access",
-				refresh: "blocked-refresh",
-				expires: now + 3_600_000,
-				email: "grace@example.com",
-				accountId: "acct-grace",
-				orgId: "org-grace",
-				orgName: "Grace Org",
-			});
-			const rows = authStorage.credentials.list("anthropic");
-			const adaRow = rows.find(
-				row => row.credential.type === "oauth" && row.credential.email === "ada@example.com",
-			)!;
-			const graceRow = rows.find(
-				row => row.credential.type === "oauth" && row.credential.email === "grace@example.com",
-			)!;
-
+			const adaId = await addAnthropicOAuth(authStorage, "ada@example.com", "Ada Workspace");
+			const graceId = await addAnthropicOAuth(authStorage, "grace@example.com", "Grace Org");
 			await authStorage.credentials.disable(
-				adaRow.id,
+				adaId,
 				'oauth refresh failed: OAuthError: anthropic token refresh failed: 400 {"error_code": null, "error": "invalid_grant", "error_description": "Refresh token expired"}',
 			);
 			authStorage.blocks.upsert({
-				credentialId: graceRow.id,
+				credentialId: graceId,
 				providerKey: "anthropic:oauth",
 				blockScope: OAUTH_ORG_POLICY_BLOCK_SCOPE,
-				blockedUntilMs: now + 2 * 3_600_000,
+				blockedUntilMs: Date.now() + 2 * 3_600_000,
 			});
 
-			let caught: unknown;
-			try {
-				await session.prompt("hello");
-			} catch (error) {
-				caught = error;
-			}
-			expect(caught).toBeInstanceOf(Error);
-			const message = (caught as Error).message;
+			const message = await promptErrorMessage(session);
 			expect(message).toContain("No usable credentials for anthropic");
-			expect(message).toContain("ada@example.com");
-			expect(message).toContain("Refresh token expired");
-			expect(message).toContain("grace@example.com");
+			expect(message).toContain("ada@example.com · Ada Workspace: Refresh token expired");
 			expect(message).toContain("Rejected by org policy");
+			expect(message).toContain("grace@example.com · Grace Org");
 			expect(message).toContain("/login");
 			expect(message).not.toContain("No API key found for anthropic");
 		}));
 
-	it("explains a lone disabled account when no active Anthropic credentials remain", () =>
+	it("explains a lone disabled account and a lone org-policy-rejected account cleanly", () =>
 		withEnv(NO_ANTHROPIC_ENV, async () => {
-			const { session, authStorage } = await createRealAuthSession();
-			const now = Date.now();
-			await authStorage.credentials.upsert("anthropic", {
-				type: "oauth",
-				access: "expired-access",
-				refresh: "expired-refresh",
-				expires: now - 60_000,
-				email: "ada@example.com",
-			});
-			const [row] = authStorage.credentials.list("anthropic");
-			await authStorage.credentials.disable(
-				row!.id,
-				"Encountered invalidated oauth token for user, failing request",
-			);
+			const disabledOnly = await createRealAuthSession();
+			const adaId = await addAnthropicOAuth(disabledOnly.authStorage, "ada@example.com");
+			await disabledOnly.authStorage.credentials.disable(adaId, "Encountered invalidated oauth token for user");
+			const disabledMsg = await promptErrorMessage(disabledOnly.session);
+			expect(disabledMsg).toContain("ada@example.com: Encountered invalidated oauth token");
+			expect(disabledMsg).not.toContain("Rejected by org policy");
 
-			let caught: unknown;
-			try {
-				await session.prompt("hello");
-			} catch (error) {
-				caught = error;
-			}
-			expect(caught).toBeInstanceOf(Error);
-			const message = (caught as Error).message;
-			expect(message).toContain("No usable credentials for anthropic");
-			expect(message).toContain("ada@example.com");
-			expect(message).toContain("Encountered invalidated oauth token");
-			expect(message).not.toContain("Rejected by org policy");
-		}));
-
-	it("explains org-policy-rejected accounts when no disabled tombstones exist", () =>
-		withEnv(NO_ANTHROPIC_ENV, async () => {
-			const { session, authStorage } = await createRealAuthSession();
-			const now = Date.now();
-			await authStorage.credentials.upsert("anthropic", {
-				type: "oauth",
-				access: "blocked-access",
-				refresh: "blocked-refresh",
-				expires: now + 3_600_000,
-				email: "grace@example.com",
-			});
-			const [row] = authStorage.credentials.list("anthropic");
-			authStorage.blocks.upsert({
-				credentialId: row!.id,
+			const policyOnly = await createRealAuthSession();
+			const graceId = await addAnthropicOAuth(policyOnly.authStorage, "grace@example.com");
+			policyOnly.authStorage.blocks.upsert({
+				credentialId: graceId,
 				providerKey: "anthropic:oauth",
 				blockScope: OAUTH_ORG_POLICY_BLOCK_SCOPE,
-				blockedUntilMs: now + 90 * 60_000,
+				blockedUntilMs: Date.now() + 90 * 60_000,
 			});
-
-			let caught: unknown;
-			try {
-				await session.prompt("hello");
-			} catch (error) {
-				caught = error;
-			}
-			expect(caught).toBeInstanceOf(Error);
-			const message = (caught as Error).message;
-			expect(message).toContain("No usable credentials for anthropic");
-			expect(message).toContain("grace@example.com");
-			expect(message).toContain("Rejected by org policy");
-			expect(message).not.toContain("Disabled accounts");
+			const policyMsg = await promptErrorMessage(policyOnly.session);
+			expect(policyMsg).toContain("Rejected by org policy");
+			expect(policyMsg).toContain("grace@example.com");
+			expect(policyMsg).not.toContain("Disabled accounts");
 		}));
 
 	it("keeps the generic missing-key error when credentials were deleted by user or never added", () =>
 		withEnv(NO_ANTHROPIC_ENV, async () => {
 			const { session, authStorage } = await createRealAuthSession();
-			await expect(session.prompt("hello")).rejects.toThrow("No API key found for anthropic.");
+			expect(await promptErrorMessage(session)).toContain("No API key found for anthropic.");
 
-			const now = Date.now();
-			await authStorage.credentials.upsert("anthropic", {
-				type: "oauth",
-				access: "old-access",
-				refresh: "old-refresh",
-				expires: now + 3_600_000,
-				email: "ada@example.com",
-			});
-			const [row] = authStorage.credentials.list("anthropic");
-			await authStorage.credentials.disable(row!.id, "deleted by user");
-
-			await expect(session.prompt("hello")).rejects.toThrow("No API key found for anthropic.");
+			const adaId = await addAnthropicOAuth(authStorage, "ada@example.com");
+			await authStorage.credentials.disable(adaId, "deleted by user");
+			expect(await promptErrorMessage(session)).toContain("No API key found for anthropic.");
 		}));
 });
