@@ -1318,25 +1318,12 @@ function calculateIterationTurnCost(
 	return true;
 }
 
-/** Rejections of a replayed unsigned thinking block: Anthropic's and Bedrock-backed proxies' wording. */
-const INVALID_THINKING_SIGNATURE_PATTERN = /invalid\s+`?signature`?\s+in\s+`?thinking`?(?:\s+block)?/i;
+/** Bedrock-backed proxies' wording for a replayed unsigned thinking block. */
 const MISSING_THINKING_SIGNATURE_PATTERN = /thinking\.signature\b[^"\n]{0,32}\brequired\b/i;
-const THINKING_PREFIX_BINDING_PATTERN =
-	/(?:bound to a different conversation|block_binding\.prefix_mismatch_behavior|prefix_mismatch_behavior)/i;
-const COMPACTION_ERROR_PATTERN = /\bcompaction_[a-z_]+\b/i;
-
-/** Detects the preserved-thinking error caused by rewriting a signed block's conversation prefix. */
-export function isThinkingPrefixBindingError(message: string): boolean {
-	return (
-		!COMPACTION_ERROR_PATTERN.test(message) &&
-		INVALID_THINKING_SIGNATURE_PATTERN.test(message) &&
-		THINKING_PREFIX_BINDING_PATTERN.test(message)
-	);
-}
 
 export function isInvalidThinkingSignatureError(message: string): boolean {
-	if (COMPACTION_ERROR_PATTERN.test(message)) return false;
-	return INVALID_THINKING_SIGNATURE_PATTERN.test(message) || MISSING_THINKING_SIGNATURE_PATTERN.test(message);
+	if (AIError.COMPACTION_ERROR_PATTERN.test(message)) return false;
+	return AIError.INVALID_THINKING_SIGNATURE_PATTERN.test(message) || MISSING_THINKING_SIGNATURE_PATTERN.test(message);
 }
 
 const INPUT_TRANSFORMATION_PATH_PATTERN = /^messages\.(\d+)\.content\.(\d+)$/;
@@ -1483,7 +1470,7 @@ function applyReportedInputTransformations(
 
 /** Prepend a remediation to a signature rejection from an unmarked custom signing proxy (#4297). */
 export function maybeAddReplayUnsignedThinkingHint(model: Model<"anthropic-messages">, message: string): string {
-	if (!isInvalidThinkingSignatureError(message) || isThinkingPrefixBindingError(message)) return message;
+	if (!isInvalidThinkingSignatureError(message) || AIError.isThinkingPrefixBindingError(message)) return message;
 	if (model.compat.officialEndpoint) return message;
 	if (model.compatConfig?.replayUnsignedThinking !== undefined) return message;
 	const hint = `Provider "${model.provider}" looks like an Anthropic-compatible signing proxy: it rejected a replayed unsigned thinking block. Set \`compat.replayUnsignedThinking: false\` under \`providers.${model.provider}\` in your models.yml and retry. See https://github.com/can1357/oh-my-pi/issues/4297.`;
@@ -2871,7 +2858,7 @@ const streamAnthropicOnce = (
 						!prefixBindingRetryAttempted &&
 						options?.anthropicPrefixMismatchBehavior !== "error" &&
 						beforeContent &&
-						isThinkingPrefixBindingError(streamFailureMessage)
+						AIError.isThinkingPrefixBindingError(streamFailureMessage)
 					) {
 						logger.warn("anthropic: thinking prefix changed, stripping bound thinking and retrying", routeLog);
 						prefixBindingRetryAttempted = true;
@@ -2911,7 +2898,7 @@ const streamAnthropicOnce = (
 					}
 					const signatureRejected =
 						beforeContent &&
-						!isThinkingPrefixBindingError(streamFailureMessage) &&
+						!AIError.isThinkingPrefixBindingError(streamFailureMessage) &&
 						isInvalidThinkingSignatureError(streamFailureMessage);
 					if (signatureRejected && !forceDemoteUnsignedThinking) {
 						if (providerSessionState && !providerSessionState.replayUnsignedThinkingDisabled) {
