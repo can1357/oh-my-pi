@@ -238,6 +238,14 @@ describe("summarization input budget", () => {
 		expect(prompts.at(-1)).toContain("turn 11");
 	});
 
+	test("stops at a blank history window instead of continuing without the earlier summary", async () => {
+		const spy = spyComplete(textReply("Later summary."))
+			.mockResolvedValueOnce(textReply("First summary."))
+			.mockResolvedValueOnce(textReply(" \n"));
+		await expect(generateSummary(turns(30), model(40_000), 16_384, "key")).rejects.toThrow(/empty summary/i);
+		expect(spy).toHaveBeenCalledTimes(2);
+	});
+
 	test("shrinks windows when the provider rejects a prompt the catalog said would fit", async () => {
 		// The catalog's window can exceed what the credential gets (beta-gated 1M windows):
 		// the rejection is the only authority, so the fold halves the window instead of failing.
@@ -342,12 +350,6 @@ describe("summarization input budget", () => {
 			if (i > 0) expect(window).toContain(`<previous-summary>\nwindow ${i}\n</previous-summary>`);
 		}
 		expect(result.summary).toContain(`window ${accepted.length}`);
-	});
-
-	test("a blank continuation cannot erase the summary of earlier windows", async () => {
-		const spy = spyComplete(textReply("  \n")).mockResolvedValueOnce(textReply("first window"));
-		await expect(generateSummary(turns(12), model(40_000), 16_384, "key")).rejects.toThrow("empty summary");
-		expect(spy).toHaveBeenCalledTimes(2);
 	});
 
 	test("stops retrying a context overflow when no feasible request remains", async () => {

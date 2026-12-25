@@ -4,11 +4,13 @@
 
 ### Added
 
+- Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
 - `/compact` no longer drops the end of oversized messages in earlier history and can carry a large summary over to a smaller model ([#24314](https://github.com/can1357/oh-my-pi/pull/24314) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
 
 ## [19.8.13] - 2026-12-24
 

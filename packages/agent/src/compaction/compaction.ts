@@ -1076,7 +1076,6 @@ export async function generateSummary(
 				customInstructions,
 				options,
 			);
-			if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		} catch (error) {
 			if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) throw error;
 			// The catalog window can overstate what the provider actually accepts:
@@ -1108,6 +1107,7 @@ export async function generateSummary(
 			}
 			continue;
 		}
+		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		// Commit both cursors only after success. An overflow retries the same
 		// input with a smaller budget, including in the middle of a message.
 		if (replay) replay = nextRest;
@@ -2818,6 +2818,9 @@ async function generateTurnPrefixSummary(
 		"compaction_turn_prefix",
 	);
 
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);
 	}
@@ -2825,5 +2828,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }
