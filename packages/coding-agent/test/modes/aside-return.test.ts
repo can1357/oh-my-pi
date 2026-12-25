@@ -31,7 +31,7 @@ describe("undecided asides return to the prompt once", () => {
 	let teardown: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
 	let sideCalls = 0;
 	let extensions: Extension[];
-	/** Main's answer, for a test that ends its turn. */
+	/** Main's next answer, for a test that ends its turn; the request that reads it uses it up. */
 	let mainReply: Promise<MockResponse> | undefined;
 	/** The next side turn's answer, for a test that needs one. */
 	let sideReply: Promise<MockResponse> | undefined;
@@ -59,7 +59,13 @@ describe("undecided asides return to the prompt once", () => {
 			return register(id, callback);
 		});
 		jobs = new AsyncJobManager({});
-		const live = createMockModel({ handler: (context, options) => mainReply ?? hang(context, options) });
+		const live = createMockModel({
+			handler: (context, options) => {
+				const reply = mainReply;
+				mainReply = undefined;
+				return reply ?? hang(context, options);
+			},
+		});
 		const side = createMockModel({
 			handler: (context, options) => {
 				sideCalls++;
@@ -94,14 +100,16 @@ describe("undecided asides return to the prompt once", () => {
 
 	const joined = (...parts: string[]) => parts.filter(Boolean).join("\n\n");
 
-	/** Sends `asides` (the first one answering, the others queued behind it), then types `draft`. */
+	/**
+	 * Sends `asides` (the first one answering, the others queued behind it), then types `draft`. They skip Enter's
+	 * wait for a second one, a real 400 ms each, which has its own tests.
+	 */
 	async function ask(draft: string, asides: readonly string[] = ["first aside", "second aside"]): Promise<void> {
 		const calls = sideCalls;
 		for (const text of asides) {
-			h.mode.composer.setText("");
-			await h.mode.composer.onSubmit?.(text, [text]);
-			await h.term.waitFor(() => sideCalls > calls);
+			expect(await h.mode.askBtwWhileWorking({ question: text, draft: { text, richText: [text] } })).toBe(true);
 		}
+		await h.term.waitFor(() => sideCalls > calls);
 		h.mode.composer.setText(draft);
 	}
 
@@ -113,7 +121,6 @@ describe("undecided asides return to the prompt once", () => {
 		await h.term.waitFor(() => h.session.isRunActive);
 		return {
 			finish: () => {
-				mainReply = undefined;
 				reply.resolve({ content: ["Done."] });
 			},
 		};
@@ -284,7 +291,6 @@ describe("undecided asides return to the prompt once", () => {
 			mainReply = Promise.resolve({ content: ["Done."] });
 			await h.session.prompt("Long task");
 			await idle();
-			mainReply = undefined;
 			const user = h.session.messages.find(message => message.role === "user")!;
 			const left = h.session.sessionManager.getSessionId();
 			const setup = heldSetup();
@@ -419,7 +425,6 @@ describe("undecided asides return to the prompt once", () => {
 		job.resolve("done");
 		await h.term.waitFor(() => h.session.agent.state.isStreaming);
 		await ask("my draft", ["third aside"]);
-		mainReply = undefined;
 		next.resolve({ content: ["Done."] });
 		await h.term.waitFor(() => sent.mock.calls.length === 1);
 		await h.term.settle();
@@ -440,7 +445,6 @@ describe("undecided asides return to the prompt once", () => {
 			await h.term.waitFor(
 				() => h.session.isRunActive && !h.session.isStreaming && h.session.wakeSources !== undefined,
 			);
-			mainReply = undefined;
 			expect(h.session.isRunActive).toBe(true);
 		}
 
@@ -591,9 +595,8 @@ describe("undecided asides return to the prompt once", () => {
 			await h.term.waitFor(() => h.session.agent.state.isStreaming);
 			await h.term.settle();
 			expect(h.mode.composer.text()).toBe("");
-			mainReply = undefined;
 			reply.resolve({ content: ["Done."] });
-			await finishJob();
+			await wake();
 			await h.term.waitFor(() => next.sent().length === 2);
 			expect(next.sent()).toEqual(["first aside", "second aside"]);
 			expect(h.mode.composer.text()).toBe("");
@@ -657,7 +660,6 @@ describe("undecided asides return to the prompt once", () => {
 		await h.term.settle();
 		expect(h.mode.composer.text()).toBe("my draft");
 		cfgCompactionEnabled.set(h.session.settings, false);
-		mainReply = undefined;
 		reply.resolve({ content: ["Done."] });
 		await h.term.waitFor(() => sent.mock.calls.length === 2);
 		await h.term.settle();
@@ -821,7 +823,6 @@ describe("undecided asides return to the prompt once", () => {
 		await h.term.waitFor(() => h.session.isRunActive);
 		await h.term.settle();
 		expect(h.mode.composer.text()).toBe("my draft");
-		mainReply = undefined;
 		reply.resolve({ content: ["Done."] });
 		await h.term.waitFor(() => sent.mock.calls.length === 2);
 		await h.term.settle();
@@ -853,7 +854,6 @@ describe("undecided asides return to the prompt once", () => {
 		await h.term.settle();
 		expect(h.mode.composer.text()).toBe("my draft");
 		const sent = vi.spyOn(h.session, "prompt");
-		mainReply = undefined;
 		next.resolve({ content: ["Done."] });
 		await h.term.waitFor(() => sent.mock.calls.length === 2);
 		await h.term.settle();
@@ -870,7 +870,6 @@ describe("undecided asides return to the prompt once", () => {
 		await h.session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
 		await h.term.waitFor(() => h.session.agent.state.isStreaming);
 		const sent = vi.spyOn(h.session, "prompt");
-		mainReply = undefined;
 		next.resolve({ content: ["Done."] });
 		await h.term.waitFor(() => sent.mock.calls.length === 2);
 		await h.term.settle();
@@ -905,7 +904,6 @@ describe("undecided asides return to the prompt once", () => {
 		void h.mode.composer.onSubmit?.(text, [text]);
 		await h.term.waitFor(() => h.session.isRunActive && skills().length === 1);
 		// A finished step gives the turn an answer to pick Retry on; the next one stays open.
-		mainReply = undefined;
 		step.resolve({ content: [{ type: "toolCall", name: "missing", arguments: {} }] });
 		await h.term.waitFor(() => h.session.messages.some(message => message.role === "toolResult"));
 		await ask("");
