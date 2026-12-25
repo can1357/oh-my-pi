@@ -1146,6 +1146,18 @@ If the composer is empty when a turn ends, omp can ask the active model to predi
 
 ### Providers and services
 
+#### Migrating from `antigravity-cli`
+
+Existing OAuth credentials from `antigravity-cli` are imported once per process into isolated `antigravity` account homes. The import does not open a browser, change the legacy login, or overwrite a newer token. The first provider request waits for it to finish.
+
+Selector migration is explicit; OMP does not rewrite these settings automatically:
+
+1. Start one `antigravity` request, then check the imported accounts in `/usage`.
+2. In `config.yml`, replace `antigravity-cli/` with `antigravity/` in `modelRoles`, `task.agentModelOverrides`, `retry.fallbackChains`, `perCallModelAllow`, and `auth.accountPolicies`.
+3. Keep `antigravity-cli` enabled only while you need the legacy transport. After validation, add it to `disabledProviders`.
+
+The migration does not imply an account-safety guarantee. ACP metadata, OAuth handling, and automatic account rotation still have their own policy risks.
+
 Model/backend ordering for image generation, web search, speech, dictation, and judgments is configured through the corresponding `modelRoles` and `retry.fallbackChains` entries in [Models](#models). This section contains transport and service behavior that remains independent of model selection.
 
 ```yaml

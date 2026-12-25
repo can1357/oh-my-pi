@@ -1,5 +1,7 @@
 import { getCustomApi, type Model } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { installAntigravityHooks, registerAntigravityProvider } from "../../antigravity";
+import { importLegacyAccounts } from "../../antigravity/accounts";
 import { imageModel } from "../../antigravity/catalog";
 import { provider } from "../../antigravity/cli";
 import { api } from "../../antigravity/stream";
@@ -46,6 +48,9 @@ export async function registerCliProviders(
 /** The registry can be shared by a session, its children and the login picker. */
 export function ensureBuiltinProvider(registry: ModelRegistry, providerId: string): void {
 	if (providerId !== provider || registry.getDiscoveryProviderId(provider) || registry.hasProvider(provider)) return;
+	void importLegacyAccounts(registry.authStorage).catch(error => {
+		logger.warn("Could not import legacy Antigravity accounts", { error: String(error) });
+	});
 	registerAntigravityProvider({
 		registerProvider: (name, config) => registry.registerProvider(name, config, builtinProviderSource),
 	});

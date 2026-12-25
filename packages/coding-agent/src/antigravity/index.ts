@@ -4,6 +4,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	accountsForRequest,
 	antigravityOAuth,
+	importLegacyAccounts,
 	clearAccountFailure,
 	ensureAccounts,
 	familyOfModel,
@@ -40,8 +41,9 @@ function isRequestOwner(value: unknown): value is RequestOwner {
 // A worker owns the extension context even when the shared ACP transport runs on main.
 // Only the user event and non-secret routing data cross the link.
 export function installAntigravityHooks(pi: Pick<ExtensionAPI, "on">) {
-	pi.on("before_provider_request", ({ payload }, ctx) => {
+	pi.on("before_provider_request", async ({ payload }, ctx) => {
 		if (ctx.model?.provider !== provider || !isRecord(payload) || payload.event !== "user") return;
+		await importLegacyAccounts(ctx.modelRegistry.authStorage);
 		const session = payload.credentialSessionId;
 		if (typeof session !== "string") return;
 		const storage = ctx.modelRegistry.authStorage;

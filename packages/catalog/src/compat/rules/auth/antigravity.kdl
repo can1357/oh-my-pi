@@ -4,7 +4,7 @@ auth "antigravity" {
 	name "Antigravity (agy)"
 	connected-name "Antigravity"
 	logo "google-antigravity"
-	login-warning "Uses the official agy CLI with a separate isolated home per account."
+	login-warning "Uses official agy ACP with an isolated home per account. Existing antigravity-cli OAuth credentials are imported once without a browser login."
 	login "custom" hook="antigravity"
 	paste-code #true
 	refresh hook="antigravity"

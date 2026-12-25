@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai";
+import type { AuthStorage, OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { isEexist, isEnoent, isRecord, pathExists, withFileLock } from "@oh-my-pi/pi-utils";
 import {
@@ -367,6 +367,63 @@ async function migrateLegacyAccounts() {
 		const next = path.join(accountsRoot, name);
 		if ((await pathExists(old)) && !(await pathExists(next))) await fs.rename(old, next);
 	}
+}
+
+let legacyImport: Promise<number> | undefined;
+
+/** Import legacy OMP credentials without a browser flow or changing the legacy provider. */
+export function importLegacyAccounts(authStorage: AuthStorage): Promise<number> {
+	legacyImport ??= (async () => {
+		const legacy = authStorage.credentials.list("antigravity-cli").flatMap(entry => {
+			if (entry.credential.type !== "oauth" || !entry.credential.email) return [];
+			const { access, refresh, expires, email } = entry.credential;
+			return access && refresh ? [{ access, refresh, expires, email: email.toLowerCase() }] : [];
+		});
+		if (!legacy.length) return 0;
+		await ensureDir(accountsRoot);
+		return withFileLock(accountsFile, async () => {
+			const accounts = await loadAccounts();
+			let added = 0;
+			for (const credential of legacy) {
+				const id = accountId(credential.email);
+				const existing = accounts.find(account => account.id === id);
+				const home = existing?.home ?? path.join(accountsRoot, id);
+				await ensureAccountHome(home);
+				const tokenFile = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified");
+				if (!(await pathExists(tokenFile))) {
+					const expiry = Number.isFinite(credential.expires)
+						? new Date(credential.expires).toISOString()
+						: new Date(0).toISOString();
+					await Bun.write(
+						tokenFile,
+						JSON.stringify({
+							token: {
+								access_token: credential.access,
+								token_type: "Bearer",
+								refresh_token: credential.refresh,
+								expiry,
+							},
+							auth_method: "consumer",
+							unified: true,
+							id_token_email: credential.email,
+						}),
+						{ mode: 0o600 },
+					);
+					await fs.chmod(tokenFile, 0o600);
+				}
+				if (!existing) {
+					accounts.push({ id, email: credential.email, home });
+					added++;
+				}
+			}
+			if (added) await saveAccounts(accounts);
+			return added;
+		});
+	})().catch(error => {
+		legacyImport = undefined;
+		throw error;
+	});
+	return legacyImport;
 }
 
 export async function ensureAccounts(): Promise<AgyAccount[]> {
