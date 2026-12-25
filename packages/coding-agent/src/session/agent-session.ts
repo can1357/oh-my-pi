@@ -15556,6 +15556,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/** Put this transcript's own role edits back over a config overlay. Launch flags stay above them. */
+	#revealRecordedRolesOverOverlay(): void {
+		const roles = this.settings.sessionModelPreset?.roles;
+		if (!roles) return;
+		for (const role of Object.keys(roles)) {
+			if (role === "default") continue;
+			const value = roles[role];
+			if (typeof value !== "string" || value.length === 0) continue;
+			if (this.settings.getModelRoleProvenance(role) !== "overlay") continue;
+			this.settings.overrideModelRoles({ [role]: value });
+		}
+	}
+
 	/**
 	 * Put the settings back on the launch state for another transcript: the launch role flags
 	 * (`--model`, `--smol`, …) a preset switch or role edit dropped, and the preset the transcript
@@ -15568,6 +15581,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? startupSessionModelPreset(this.settings, undefined, this.#launch.modelPreset)
 				: (recorded ?? undefined),
 		);
+		// The preset edit is what the transcript keeps. It ranks under a config overlay,
+		// so a hub pick that beat the overlay has to be put back with the same edit.
+		this.#revealRecordedRolesOverOverlay();
 		// A settings-derived scope may name roles (`@smol`) the restored state decides differently.
 		if (this.scopedModelsFromSettings) await this.refreshScopedModels();
 	}

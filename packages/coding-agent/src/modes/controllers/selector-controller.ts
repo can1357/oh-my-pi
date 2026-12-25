@@ -1251,7 +1251,7 @@ export class SelectorController {
 						}
 						const sessionRoleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
 						editSessionModelRole(this.ctx.settings, this.ctx.session, role, sessionRoleValue);
-						liftHubRoleOverOverlay(this.ctx.settings, role, sessionRoleValue);
+						liftHubRoleOverOverlay(this.ctx.settings, role, sessionRoleValue, "session");
 						this.ctx.showStatus(
 							`${roleLabel(role)} model: ${selector ?? model.id} (this session)`,
 							feedback.state,
@@ -1311,7 +1311,12 @@ export class SelectorController {
 						} else {
 							this.ctx.settings.setModelRole(role, modelRoleValue);
 						}
-						liftHubRoleOverOverlay(this.ctx.settings, role, modelRoleValue);
+						liftHubRoleOverOverlay(
+							this.ctx.settings,
+							role,
+							modelRoleValue,
+							targetScope === "project" ? "project" : "global",
+						);
 						this.ctx.showStatus(`${scopeLabel}${roleLabel(role)} model: ${selector ?? model.id}`, feedback.state);
 					}
 					return true;

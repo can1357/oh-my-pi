@@ -191,6 +191,8 @@ function replayWrite(target: Settings, write: SettingsMirrorWrite): void {
 			return target.setModelRole(write.role, write.modelId);
 		case "setProjectModelRole":
 			return target.setProjectModelRole(write.role, write.modelId);
+		case "holdProjectModelRole":
+			return target.holdProjectModelRole(write.role, write.modelId);
 		case "clearProjectModelRole":
 			return target.clearProjectModelRole(write.role);
 		case "overrideModelRoles":

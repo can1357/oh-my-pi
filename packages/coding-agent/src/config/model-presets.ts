@@ -174,8 +174,19 @@ export function editSessionModelRole(
  * overlay value. Lift the pick when the overlay still owns the role. `default`
  * is unchanged: the hub switches that role through `session.setModel`.
  */
-export function liftHubRoleOverOverlay(settings: Settings, role: string, value: string): void {
+export function liftHubRoleOverOverlay(
+	settings: Settings,
+	role: string,
+	value: string,
+	scope: "global" | "project" | "session",
+): void {
 	if (role === "default" || settings.getModelRoleProvenance(role) !== "overlay") return;
+	// A project pick has to stay inside the cwd capture. A process-wide override
+	// survives reloadForCwd and shows this project's model in the next one.
+	if (scope === "project") {
+		settings.holdProjectModelRole(role, value);
+		return;
+	}
 	settings.overrideModelRoles({ [role]: value });
 }
 

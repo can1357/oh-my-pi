@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
@@ -64,10 +65,11 @@ describe("SelectorController model selector writes", () => {
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
+		sessionManager: SessionManager = SessionManager.inMemory(),
 	): AgentSession {
 		return new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
 			obfuscator: new SecretObfuscator([]),
@@ -79,8 +81,9 @@ describe("SelectorController model selector writes", () => {
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
+		sessionManager?: SessionManager,
 	): { controller: SelectorController; showError: () => unknown } {
-		const live = createSession(settings, initial, scope);
+		const live = createSession(settings, initial, scope, sessionManager);
 		session = live;
 		const showError = vi.fn();
 		const focused = signal<UiNode | null>(null);
@@ -462,5 +465,76 @@ describe("SelectorController model selector writes", () => {
 
 		expect(await refreshed.promise).toBe(1_050_000);
 		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("keeps a project hub pick inside that project when an overlay already assigns the role", async () => {
+		const overlayPath = tempDir.join("overlay.yml");
+		const overlayRole = "anthropic/claude-sonnet-4-5";
+		await Bun.write(overlayPath, `modelRoles:\n  smol: ${overlayRole}\n  plan: ${overlayRole}\n`);
+		await Bun.write(tempDir.join("agent", "config.yml"), "modelRoleStorage: project\n");
+		const projectA = tempDir.join("project-a");
+		const projectB = tempDir.join("project-b");
+		fs.mkdirSync(projectA);
+		fs.mkdirSync(projectB);
+		const settings = await Settings.init({
+			agentDir: tempDir.join("agent"),
+			cwd: projectA,
+			configFiles: [overlayPath],
+		});
+		const picked = model("claude-opus-4-5");
+		const selector = `anthropic/${picked.id}`;
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const hub = openModelHub(controller);
+
+		for (const role of ["smol", "plan"] as const) {
+			await hub.onAssign(picked, role, undefined, selector, "project");
+			expect(settings.getModelRole(role)).toBe(selector);
+		}
+		expect(showError).not.toHaveBeenCalled();
+
+		await settings.reloadForCwd(projectB);
+		expect(settings.getModelRole("smol")).toBe(overlayRole);
+		expect(settings.getModelRole("plan")).toBe(overlayRole);
+	});
+
+	it("restores a session hub pick over an overlay when the same transcript is opened again", async () => {
+		const overlayPath = tempDir.join("overlay.yml");
+		const overlayRole = "anthropic/claude-sonnet-4-5";
+		await Bun.write(overlayPath, `modelRoles:\n  smol: ${overlayRole}\n  advisor: ${overlayRole}\n`);
+		await Bun.write(tempDir.join("agent", "config.yml"), "modelRoleStorage: session\n");
+		const settings = await Settings.init({
+			agentDir: tempDir.join("agent"),
+			cwd: tempDir.path(),
+			configFiles: [overlayPath],
+		});
+		const picked = model("claude-opus-4-5");
+		const selector = `anthropic/${picked.id}`;
+		const sessionsDir = tempDir.join("sessions");
+		fs.mkdirSync(sessionsDir);
+		const { controller, showError } = start(
+			settings,
+			model("claude-sonnet-4-5"),
+			undefined,
+			SessionManager.create(tempDir.path(), sessionsDir),
+		);
+		const hub = openModelHub(controller);
+
+		for (const role of ["smol", "advisor"] as const) {
+			await hub.onAssign(picked, role, undefined, selector);
+			expect(settings.getModelRole(role)).toBe(selector);
+		}
+		session!.sessionManager.appendMessage({ role: "user", content: "keep this transcript", timestamp: 1 });
+		const original = session!.sessionFile;
+		if (!original) throw new Error("the transcript was not recorded");
+		await session!.sessionManager.ensureOnDisk();
+		expect(showError).not.toHaveBeenCalled();
+
+		expect(await session!.newSession()).toBe(true);
+		expect(settings.getModelRole("smol")).toBe(overlayRole);
+		expect(settings.getModelRole("advisor")).toBe(overlayRole);
+
+		expect(await session!.switchSession(original)).toBe(true);
+		expect(settings.getModelRole("smol")).toBe(selector);
+		expect(settings.getModelRole("advisor")).toBe(selector);
 	});
 });
