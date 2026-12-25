@@ -48,11 +48,11 @@ async function settle() {
 }
 
 /** The advisor sheet in a native shell, its saves recorded as they start. */
-async function openNative(save: (doc: WatchdogConfigDoc) => Promise<void> = async () => {}) {
+async function openNative(save: (doc: WatchdogConfigDoc) => Promise<void> = async () => {}, caseName = "native-prefs") {
 	const ui = await nativeShell();
 	const saves: (string | undefined)[] = [];
 	const overlay = ui.shell.overlays.show(() => {
-		const { root } = buildAdvisorConfig("native-prefs", "dark", {
+		const { root } = buildAdvisorConfig(caseName, "dark", {
 			save: async (_scope, doc) => {
 				saves.push(doc.advisors[0]?.name);
 				await save(doc);
@@ -161,6 +161,32 @@ test("closing over the thinking levels keeps the model just picked", async () =>
 	await sheet.choose("save");
 	expect(model).toBe("anthropic/claude-sonnet-4-5");
 	expect(sheet.overlay.closed).toBe(true);
+});
+
+test("closing over the thinking levels keeps a configured level the list does not show", async () => {
+	for (const page of ["advisor:0", "advisor:1", "advisor:2"]) {
+		await using sheet = await openNative(undefined, "unlisted-levels");
+		sheet.act("page", page);
+		sheet.openRow("model");
+		await sheet.choose("anthropic/claude-sonnet-4-5");
+		expect(sheet.ui.node("picker").p.title).toBe("Thinking level");
+		sheet.close();
+		expect(sheet.overlay.closed).toBe(true);
+	}
+});
+
+test("closing over a newly highlighted thinking level asks and saves it", async () => {
+	let model: string | undefined;
+	await using sheet = await openNative(async doc => {
+		model = doc.advisors[0]?.model;
+	}, "unlisted-levels");
+	sheet.openRow("model");
+	await sheet.choose("anthropic/claude-sonnet-4-5");
+	sheet.ui.send({ ev: "select", sf: sheet.ui.sf, id: sheet.ui.node("picker").id, item: "low" });
+	sheet.close();
+	expect(sheet.overlay.closed).toBe(false);
+	await sheet.choose("save");
+	expect(model).toBe("anthropic/claude-sonnet-4-5:low");
 });
 
 test("closing over instructions still being typed asks before dropping them", async () => {

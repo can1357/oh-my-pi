@@ -108,6 +108,17 @@ const CASES: Record<string, CaseOptions> = {
 		withData: false,
 	},
 	"native-prefs": { doc: mainDoc, withData: true },
+	// Levels and model spellings the thinking list has no row for.
+	"unlisted-levels": {
+		doc: () => ({
+			advisors: [
+				{ name: "Auto", model: "anthropic/claude-sonnet-4-5:auto" },
+				{ name: "Off", model: "anthropic/claude-sonnet-4-5:off" },
+				{ name: "Bare id", model: "claude-sonnet-4-5:high" },
+			],
+		}),
+		withData: false,
+	},
 	"scope-switch-dirty": { doc: mainDoc, withData: false },
 	"empty-seeded": {
 		doc: () => ({ advisors: [] }),

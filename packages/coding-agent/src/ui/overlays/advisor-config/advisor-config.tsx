@@ -437,19 +437,21 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		});
 	};
 
-	const showThinkingPicker = (index: number, selector: string, efforts: readonly string[]): void => {
+	/** The row the thinking levels open on: the configured level, else the model default. */
+	const thinkingCursor = (index: number, selector: string, efforts: readonly string[]): number => {
 		const model = untrack(advisors)[index]?.model?.trim();
 		const current =
 			model === selector ? "" : model?.startsWith(`${selector}:`) ? model.slice(selector.length + 1) : undefined;
-		const cursor =
-			current === undefined
-				? 0
-				: Math.max(
-						0,
-						thinkingItems(efforts).findIndex(item => item.value === current),
-					);
-		setScreen({ k: "thinking", index, selector, efforts, cursor });
+		return current === undefined
+			? 0
+			: Math.max(
+					0,
+					thinkingItems(efforts).findIndex(item => item.value === current),
+				);
 	};
+
+	const showThinkingPicker = (index: number, selector: string, efforts: readonly string[]): void =>
+		setScreen({ k: "thinking", index, selector, efforts, cursor: thinkingCursor(index, selector, efforts) });
 
 	const commitModel = (index: number, model: string): void => {
 		edit(current => {
@@ -695,10 +697,15 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				if (open.line.text.trim() !== advisor?.name) submitName(open);
 				return true;
 			case "thinking": {
+				// Same model, cursor not moved: keep the configured selector, whose level (`:auto`, `:off`) may have no row.
+				if (
+					untrack(() => modelChoice(advisor)?.selected) === open.selector &&
+					open.cursor === thinkingCursor(open.index, open.selector, open.efforts)
+				)
+					return true;
 				// The model is already picked; only its level is still open.
 				const level = thinkingItems(open.efforts)[open.cursor]?.value;
-				const model = level ? `${open.selector}:${level}` : open.selector;
-				if (model !== advisor?.model?.trim()) commitModel(open.index, model);
+				commitModel(open.index, level ? `${open.selector}:${level}` : open.selector);
 				return true;
 			}
 			case "tools": {
