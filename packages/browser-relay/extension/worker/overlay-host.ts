@@ -6,6 +6,7 @@ import type { OverlayAction, OverlayInput } from "../../../coding-agent/src/tool
 import type { OverlayCommand, OverlayEvent, PanelEvent, TabActivity } from "../messages";
 import { setBusy } from "./relay";
 import { SessionValue } from "./session-store";
+import { isYielded } from "./yielded-tabs";
 
 /** The overlay bundle, relative to the extension root. */
 const OVERLAY_SCRIPT = "overlay.js";
@@ -43,15 +44,23 @@ function send<T>(tabId: number, command: OverlayCommand): Promise<T> {
 	return chrome.tabs.sendMessage<OverlayCommand, T>(tabId, command, { frameId: 0 });
 }
 
+function refuseYielded(tabId: number): void {
+	if (isYielded(tabId)) throw new Error("another extension asked omp to stay out of this tab");
+}
+
 /** Ensure the overlay runs in `tabId`'s top frame and send it `command`; resolves with the overlay's answer. */
 export async function overlay<T = unknown>(tabId: number, command: OverlayCommand): Promise<T> {
+	refuseYielded(tabId);
 	try {
 		return await send<T>(tabId, command);
 	} catch (error) {
 		if (!isNoReceiver(error)) throw error;
 	}
+	refuseYielded(tabId);
 	// The script is idempotent: a concurrent injection into the same document reuses the first one's host.
 	await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: [OVERLAY_SCRIPT] });
+	// It draws nothing before its first command.
+	refuseYielded(tabId);
 	return await send<T>(tabId, command);
 }
 
@@ -71,7 +80,8 @@ export async function relayOverlay(tabId: number, action: OverlayAction): Promis
 	switch (action) {
 		case "mount":
 			await overlay(tabId, { omp: "overlay", op: "mount" });
-			if (!tabs.includes(tabId)) {
+			// Yielded meanwhile: `releaseOverlay` already forgot it.
+			if (!tabs.includes(tabId) && !isYielded(tabId)) {
 				tabs.push(tabId);
 				void mounted.save();
 			}
@@ -180,6 +190,17 @@ export async function forgetTab(tabId: number): Promise<void> {
 		void activities.save();
 		reportWorking(stored);
 	}
+}
+
+/** Take everything the overlay shows out of `tabId`, still open, and forget what it showed. */
+export async function releaseOverlay(tabId: number): Promise<void> {
+	await forgetTab(tabId);
+	const commands: OverlayCommand[] = [
+		{ omp: "overlay", op: "activity", activity: { state: "idle" }, role: "main" },
+		{ omp: "overlay", op: "unmount" },
+	];
+	// A page no extension may script has no overlay.
+	await Promise.allSettled(commands.map(command => overlayIfPresent(tabId, command, true)));
 }
 
 /** What the overlay's controls reach in the rest of the worker. */

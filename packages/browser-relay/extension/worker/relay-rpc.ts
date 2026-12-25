@@ -9,10 +9,11 @@ import { relayOverlay } from "./overlay-host";
 import type { RelayLink } from "./relay";
 import { allowAutomaticDownloads, downloadForTab, nameDownload, setDownloadNaming } from "./relay-events";
 import { navigateTab, removeTab, selectTab, snapshot } from "./tabs";
-import { isYielded } from "./yielded-tabs";
+import { isYielded, yieldedTabsLoaded } from "./yielded-tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
 export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): Promise<unknown> {
+	await yieldedTabsLoaded();
 	if ("tabId" in request && isYielded(request.tabId)) {
 		throw new Error("another extension asked omp to stay out of this tab");
 	}
@@ -22,7 +23,9 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 			await attachTab(
 				request.tabId,
 				origin,
-				request.clearForeignFrames ? () => pastForeignFrames(request.tabId, attach) : attach,
+				request.clearForeignFrames
+					? () => pastForeignFrames(request.tabId, attach, () => isYielded(request.tabId))
+					: attach,
 			);
 			return {};
 		}
@@ -36,7 +39,10 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 					request.method,
 					request.params,
 				);
-			const run = () => (request.clearForeignFrames ? pastForeignFrames(request.tabId, send) : send());
+			const run = () =>
+				request.clearForeignFrames
+					? pastForeignFrames(request.tabId, send, () => isYielded(request.tabId))
+					: send();
 			if (request.sessionId) return await run();
 			return await sendToTab(request.tabId, origin, request.method, request.params, run);
 		}
