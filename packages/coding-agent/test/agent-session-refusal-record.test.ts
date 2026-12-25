@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { formatRefusalReport, PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, sonnet, useSessionHarness, ZERO_USAGE } from "./helpers/agent-session-9";
@@ -13,6 +14,8 @@ import { assistantMessage, sonnet, useSessionHarness, ZERO_USAGE } from "./helpe
 const REFUSED_THINKING = "Planning entr.rs around the watcher core";
 const DONE: MockResponse = { content: ["Done"] };
 const h = useSessionHarness();
+
+afterEach(() => vi.restoreAllMocks());
 
 function refusal(thinking?: string): MockResponse {
 	return {
@@ -183,6 +186,48 @@ it("writes no refusal report for a turn that fails without a refusal", async () 
 		? fs.readdirSync(artifactsDir).filter(name => name.startsWith("refusal-"))
 		: [];
 	expect(reports).toEqual([]);
+});
+
+// Failure mode: a view rebuilt from the saved session right after a settle (focus attach) lacks rows the refused run
+// drew while its refusal report was still being written.
+it("settles the saves of rows a refused run kept out of context behind its refusal report", async () => {
+	const KEPT_TYPE = "job-report";
+	const kept = ["First job report", "Second job report", "Third job report"];
+	const reportWriting = Promise.withResolvers<void>();
+	const reportWritten = Promise.withResolvers<void>();
+	const writeArtifact = artifacts.writeArtifact;
+	vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+		reportWriting.resolve();
+		await reportWritten.promise;
+		return writeArtifact(file, content);
+	});
+	const refused = createMockModel({ responses: [refusal()] });
+	const { session } = h.create({
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("sessions")),
+		settings: { "compaction.enabled": false, "retry.enabled": false },
+		defaultRole: true,
+		streamFn: async (model, context, options) => {
+			for (const content of kept) {
+				await session.sendCustomMessage({
+					customType: KEPT_TYPE,
+					content,
+					display: true,
+					excludeFromContext: true,
+				});
+			}
+			return refused.stream(model, context, options);
+		},
+	});
+	await session.prompt("Implement entr");
+	await reportWriting.promise;
+	const settled = session.settleInFlightMessagePersistence();
+	reportWritten.resolve();
+	await settled;
+
+	const saved = session.sessionManager
+		.getBranch()
+		.flatMap(entry => (entry.type === "custom_message" && entry.customType === KEPT_TYPE ? [entry.content] : []));
+	expect(saved).toEqual(kept);
 });
 
 it("marks a missing capture without fabricating events or attaching a private path or error body", () => {
