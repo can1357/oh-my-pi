@@ -100,6 +100,7 @@ import type {
 	ChatCompletionContentPartImage,
 	ChatCompletionContentPartInputAudio,
 	ChatCompletionContentPartText,
+	ChatCompletionContentPartVideoUrl,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
 	ChatCompletionMistralThinkingPart,
@@ -173,8 +174,10 @@ import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
 	flattenFallbackMediaBlocks,
+	type InlineVideo,
 	NON_AUDIO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsVideoInputOnWire,
 } from "./vision-guard";
 import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
@@ -2908,6 +2911,10 @@ function convertCompletionsAudio(
 	}
 }
 
+function convertCompletionsVideo(video: InlineVideo): ChatCompletionContentPartVideoUrl {
+	return { type: "video_url", video_url: { url: `data:${video.mimeType};base64,${video.data}` } };
+}
+
 export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,
@@ -2918,6 +2925,7 @@ export function convertMessages(
 	const reasoningPlaceholder = toolReasoningPlaceholder(compat);
 	const supportsImages = isOpenAICompletionsVisionSupported(model);
 	const supportsAudio = model.input.includes("audio");
+	const supportsVideo = sendsVideoInputOnWire(model);
 
 	const maxNormalizedToolCallIdLength = compat.requiresMistralToolIds
 		? 9
@@ -3023,7 +3031,7 @@ export function convertMessages(
 			} else {
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content, true)) {
+				for (const item of flattenFallbackMediaBlocks(msg.content, { audio: true, video: supportsVideo })) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -3033,6 +3041,8 @@ export function convertMessages(
 						} satisfies ChatCompletionContentPartText);
 					} else if (item.type === "audio") {
 						content.push(convertCompletionsAudio(item, supportsAudio));
+					} else if (item.type === "video") {
+						content.push(convertCompletionsVideo(item));
 					} else if (supportsImages) {
 						if (isUnresolvedBlobRef(item.data) && !item.url) {
 							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
@@ -3368,26 +3378,30 @@ export function convertMessages(
 		} else if (msg.role === "toolResult") {
 			// Tool messages only carry text. Hoist media after the contiguous batch.
 			const mediaBlocks: ChatCompletionContentPart[] = [];
-			let hasAudioAttachments = false;
+			let hasClips = false;
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
 				const textBlocks: string[] = [];
 				let hasImages = false;
-				for (const block of toolMsg.content) {
+				for (const block of flattenFallbackMediaBlocks(toolMsg.content, { audio: true, video: supportsVideo })) {
 					if (block.type === "text") {
 						textBlocks.push(block.text);
+					} else if (block.type === "video") {
+						hasClips = true;
+						mediaBlocks.push(convertCompletionsVideo(block));
+						textBlocks.push("(video attached in following user message)");
 					} else if (block.type === "audio") {
 						const part = convertCompletionsAudio(block, supportsAudio);
 						if (part.type === "input_audio") {
-							hasAudioAttachments = true;
+							hasClips = true;
 							mediaBlocks.push(part);
 							textBlocks.push("(audio attached in following user message)");
 						} else {
 							textBlocks.push(part.text);
 						}
-					} else if (block.type === "image") {
+					} else {
 						hasImages = true;
 						if (!supportsImages) continue;
 						if (isUnresolvedBlobRef(block.data) && !block.url) {
@@ -3444,9 +3458,7 @@ export function convertMessages(
 					content: [
 						{
 							type: "text",
-							text: hasAudioAttachments
-								? "Attached media from tool result:"
-								: "Attached image(s) from tool result:",
+							text: hasClips ? "Attached media from tool result:" : "Attached image(s) from tool result:",
 						},
 						...mediaBlocks,
 					],
