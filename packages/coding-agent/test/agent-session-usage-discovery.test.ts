@@ -9,19 +9,14 @@ const PROVIDER = "fresh-quota-test";
 const DISCOVERED_KEY = "installed-in-discovery";
 const DISCOVERED_BASE_URL = "https://new.invalid/v1";
 
-/** Installs the first gateway key while resolving the provider endpoint, like an SDK/extension override. */
-class DiscoveryRegistry extends ModelRegistry {
-	override getProviderBaseUrl(provider: string): string | undefined {
-		if (provider !== PROVIDER) return super.getProviderBaseUrl(provider);
-		this.authStorage.keys.setConfig(provider, DISCOVERED_KEY);
-		return DISCOVERED_BASE_URL;
-	}
-}
-
-test("session usage fetches with the key and endpoint installed during provider discovery", async () => {
+test.each(["before", "during"])("session usage honors a resolver installed %s refresh", async timing => {
 	const auth = await AuthStorage.create(":memory:", { usageProviderResolver: () => undefined });
 	h.defer(() => auth.close());
+	const registry = new ModelRegistry(auth, h.dir.join("models.yml"));
+	const { session } = h.create({ modelRegistry: registry });
 	const seen: UsageFetchParams[] = [];
+	// Resolving the first adapter's key yields before the gateway is visited.
+	auth.usage.setProvider("first", { id: "first", fetchUsage: async () => null }, "first-key");
 	auth.usage.setProvider(PROVIDER, {
 		id: PROVIDER,
 		async fetchUsage(params) {
@@ -29,9 +24,15 @@ test("session usage fetches with the key and endpoint installed during provider 
 			return null;
 		},
 	});
-	const { session } = h.create({ modelRegistry: new DiscoveryRegistry(auth, h.dir.join("models.yml")) });
 
-	await session.fetchUsageReports(undefined, true);
+	const pending = timing === "during" ? session.fetchUsageReports(undefined, true) : undefined;
+	const builtin = registry.getProviderBaseUrl.bind(registry);
+	registry.getProviderBaseUrl = provider => {
+		if (provider !== PROVIDER) return builtin(provider);
+		auth.keys.setConfig(provider, DISCOVERED_KEY);
+		return DISCOVERED_BASE_URL;
+	};
+	await (pending ?? session.fetchUsageReports(undefined, true));
 
 	expect(seen).toMatchObject([
 		{ baseUrl: DISCOVERED_BASE_URL, credential: { type: "api_key", apiKey: DISCOVERED_KEY } },

@@ -19491,11 +19491,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async fetchUsageReports(signal?: AbortSignal, background = false): Promise<UsageReport[] | null> {
-		const authStorage = this.#modelRegistry.authStorage;
+		const registry = this.#modelRegistry;
+		const authStorage = registry.authStorage;
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
-			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
-			skipUnconfiguredProviders: ModelRegistry.canSkipUnconfiguredUsageProviders(this.#modelRegistry),
+			baseUrlResolver: provider => registry.getProviderBaseUrl?.(provider),
+			// Discovery can change while another provider's key is being resolved.
+			get skipUnconfiguredProviders() {
+				return ModelRegistry.canSkipUnconfiguredUsageProviders(registry);
+			},
 			background,
 			signal,
 		});
