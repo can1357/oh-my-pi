@@ -59,8 +59,16 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
-export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+/**
+ * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
+ * `ledgerForConversation` supplies a checkpoint conversation's recorded ledger so local elisions do not
+ * invalidate its checkpoints when the live ledger cannot resume.
+ */
+export function planTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+	ledgerForConversation?: (conversationId: string) => Ledger | undefined,
+): TurnPlan {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -85,6 +93,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	let hashed = 0;
 	let latest: AntigravityCliPayload | undefined;
 	let replayStart = 0;
+	const ledgers = new Map<string, LedgerPrefixState>();
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
@@ -92,7 +101,15 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		hash ??= new Bun.CryptoHasher("sha256");
 		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
-		if (hash.copy().digest("hex") !== payload.digest) continue;
+		if (hash.copy().digest("hex") !== payload.digest) {
+			if (!ledgerForConversation) continue;
+			let state = ledgers.get(payload.conversationId);
+			if (!state) {
+				state = { entries: ledgerForConversation(payload.conversationId)?.entries, matched: 0, failed: false };
+				ledgers.set(payload.conversationId, state);
+			}
+			if (!holdsCheckpointPrefix(state, messages, index, payload.digest)) continue;
+		}
 		latest = payload;
 		replayStart = hashed;
 	}
@@ -172,6 +189,34 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	if (dropped === undefined || dropped === 0) return false;
 	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
+}
+
+type LedgerPrefixState = {
+	entries: readonly LedgerEntry[] | undefined;
+	matched: number;
+	failed: boolean;
+};
+
+/**
+ * Whether a conversation's recorded ledger proves it produced `digest` from this prefix modulo local elisions.
+ * Tracks progress in `state` so later checkpoints for the same ledger inspect only newly reached messages.
+ */
+function holdsCheckpointPrefix(
+	state: LedgerPrefixState,
+	messages: readonly Message[],
+	end: number,
+	digest: string,
+): boolean {
+	const entries = state.entries;
+	if (state.failed || !entries || entries.length <= end || entries[end]?.turnDigest !== digest) return false;
+	while (state.matched <= end) {
+		if (!holds(entries[state.matched]!, messages[state.matched]!)) {
+			state.failed = true;
+			return false;
+		}
+		state.matched++;
+	}
+	return true;
 }
 
 /**

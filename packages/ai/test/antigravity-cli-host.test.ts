@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple } from "@oh-my-pi/pi-ai";
+import { formatProviderImageOmission } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -1282,7 +1283,7 @@ describe("AgyHost on-disk conversations", () => {
 	});
 
 	/** Turn-end loop whose SQLite store carries all four tables `readConversationCheckpoint` hashes. */
-	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][]) {
+	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][], replyText?: (turn: number) => string) {
 		const createCheckpointedStore = (geminiDir: string, id: string): void => {
 			const file = conversationStorePath(geminiDir, id);
 			fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1326,7 +1327,11 @@ describe("AgyHost on-disk conversations", () => {
 					} finally {
 						db.close();
 					}
-					harness.emitText(options, params.sessionId, `reply ${prompts.length}`);
+					harness.emitText(
+						options,
+						params.sessionId,
+						replyText ? replyText(prompts.length) : `reply ${prompts.length}`,
+					);
 					return { stopReason: "end_turn" };
 				},
 				cancel: async () => undefined,
@@ -1430,8 +1435,13 @@ describe("AgyHost on-disk conversations", () => {
 				rotated.close();
 			}
 
-			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId.
-			const dirtyMessages: Message[] = [user("clean 1")];
+			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId,
+			// even when an earlier message was locally elided before reopening.
+			const dirtyMessages: Message[] = [
+				user("clean 1"),
+				assistantMessage([{ type: "toolCall", id: "t-dirty", name: "read", arguments: { path: "note" } }]),
+				toolResultMessage("t-dirty", "original dirty tool body", { toolName: "read" }),
+			];
 			const dirtyTurn = await run(dirtyFirst, harness, dirtyMessages, accountA, "a");
 			dirtyFirst.close();
 			const dirtyId = harness.sessions[1]!;
@@ -1441,16 +1451,207 @@ describe("AgyHost on-disk conversations", () => {
 			} finally {
 				db.close();
 			}
+			dirtyMessages[2] = toolResultMessage("t-dirty", "[Uneventful result elided]", {
+				toolName: "read",
+				prunedAt: 1,
+			});
 			dirtyMessages.push(dirtyTurn.output, user("clean 2"));
-			await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
-			expect(harness.loadSessions[3]).not.toBe(dirtyId);
-			expect(storedSteps(accountA, harness.loadSessions[3]!)).toEqual(["clean 1", "clean 2"]);
+			const dirtyAnswer = await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
+			expect(dirtyAnswer.output.stopReason).toBe("stop");
+			const dirtyForkId = harness.loadSessions[3]!;
+			expect(dirtyForkId).not.toBe(dirtyId);
+			const dirtySteps = storedSteps(accountA, dirtyForkId);
+			expect(dirtySteps).toHaveLength(2);
+			expect(dirtySteps[0]).toContain("original dirty tool body");
+			expect(dirtySteps[1]).toBe("clean 2");
 			expect(branched.output.stopReason).toBe("stop");
 		} finally {
 			first.close();
 			resumed.close();
 			dirtyFirst.close();
 			dirtyResumed.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	/** Eight agy turns with a 30KB tool result whose native store outgrows the 150KB replay limit. */
+	async function longConversation(
+		harness: Harness,
+		host: AgyHost,
+	): Promise<{ messages: Message[]; toolBody: string }> {
+		const toolBody = "x".repeat(30_000);
+		const messages: Message[] = [
+			user("read the file"),
+			assistantMessage([{ type: "toolCall", id: "t0", name: "read", arguments: { path: "big" } }]),
+			toolResultMessage("t0", toolBody, { toolName: "read" }),
+		];
+		for (let turn = 0; turn < 8; turn++) {
+			const step = await run(host, harness, messages, harness.geminiDir, "v1");
+			expect(step.output.stopReason).toBe("stop");
+			messages.push(step.output);
+			if (turn < 7) messages.push(user(`continue ${turn}`));
+		}
+		return { messages, toolBody };
+	}
+
+	it("restores a checkpoint across local tool-result pruning after a fallback turn instead of a full replay", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			const { messages, toolBody } = await longConversation(harness, host);
+			const originalConversation = harness.sessions[0]!;
+			expect(harness.sessions).toHaveLength(1);
+
+			messages[2] = toolResultMessage("t0", "[Uneventful result elided]", { toolName: "read", prunedAt: 1 });
+			messages.push(
+				assistantMessage([{ type: "text", text: "answer from a fallback model" }], { stopReason: "stop" }),
+				user("short follow-up"),
+			);
+
+			const answer = await run(host, harness, messages, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(originalConversation);
+			const steps = storedSteps(harness.geminiDir, forkId);
+			expect(steps).toHaveLength(9);
+			// The forked checkpoint still holds agy's original tool result; only the suffix was replayed.
+			expect(steps[0]).toContain(toolBody);
+			expect(steps[8]).toContain("answer from a fallback model");
+			expect(steps[8]).toContain("short follow-up");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores an earlier conversation's checkpoint from its on-disk ledger while the live ledger belongs to a branch", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			const { messages, toolBody } = await longConversation(harness, host);
+			const originalConversation = harness.sessions[0]!;
+
+			// Rewind to an earlier checkpoint so the host's live ledger moves to the forked branch conversation.
+			const branch: Message[] = [...messages.slice(0, 6), user("branch prompt")];
+			const branchTurn = await run(host, harness, branch, harness.geminiDir, "v1");
+			expect(branchTurn.output.stopReason).toBe("stop");
+			branch.push(branchTurn.output);
+			const branchConversation = host.conversationId!;
+			expect(branchConversation).not.toBe(originalConversation);
+			expect(harness.sessions).toHaveLength(1);
+
+			messages[2] = toolResultMessage("t0", "[Uneventful result elided]", { toolName: "read", prunedAt: 1 });
+			const target: Message[] = [
+				...messages,
+				assistantMessage([{ type: "text", text: "answer from a fallback model" }], { stopReason: "stop" }),
+				user("back on the original branch"),
+			];
+
+			const answer = await run(host, harness, target, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			const restoredFork = harness.loadSessions.at(-1)!;
+			expect(restoredFork).not.toBe(originalConversation);
+			expect(restoredFork).not.toBe(branchConversation);
+			const steps = storedSteps(harness.geminiDir, restoredFork);
+			expect(steps).toHaveLength(9);
+			expect(steps[0]).toContain(toolBody);
+			expect(steps[8]).toContain("back on the original branch");
+			expect(steps[8]).not.toContain("branch prompt");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores the same conversation's checkpoint from its on-disk ledger when the live ledger lost more images", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const img = (seed: string) => ({ type: "image" as const, data: btoa(`img-${seed}`), mimeType: "image/png" });
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			const originalImages = [img("1"), img("2"), img("3"), img("4"), img("5")];
+			const messages: Message[] = [
+				{ role: "user", content: [{ type: "text", text: "five images" }, ...originalImages], timestamp: 0 },
+			];
+			for (let turn = 0; turn < 8; turn++) {
+				const step = await run(host, harness, messages, harness.geminiDir, "v1");
+				expect(step.output.stopReason).toBe("stop");
+				messages.push(step.output);
+				if (turn < 7) messages.push(user(`continue ${turn}`));
+			}
+			const originalConversation = harness.sessions[0]!;
+
+			// Turn 9 adds two images, clamping two older images out of the live ledger while disk keeps all five.
+			const turn9Messages: Message[] = [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "five images" },
+						...originalImages.slice(2),
+						{ type: "text", text: formatProviderImageOmission(2) },
+					],
+					timestamp: 0,
+				},
+				...messages.slice(1),
+				{ role: "user", content: [{ type: "text", text: "two more" }, img("6"), img("7")], timestamp: 0 },
+			];
+			const turn9 = await run(host, harness, turn9Messages, harness.geminiDir, "v1");
+			expect(turn9.output.stopReason).toBe("stop");
+			expect(host.conversationId).toBe(originalConversation);
+			expect(harness.loadSessions).toHaveLength(0);
+
+			// Rewind to turn 8 and add one image so only one older image is omitted; the live ledger now has only three.
+			const rewound: Message[] = [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "five images" },
+						...originalImages.slice(1),
+						{ type: "text", text: formatProviderImageOmission(1) },
+					],
+					timestamp: 0,
+				},
+				...messages.slice(1),
+				{ role: "user", content: [{ type: "text", text: "one more" }, img("8")], timestamp: 0 },
+			];
+			const answer = await run(host, harness, rewound, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(originalConversation);
+			const steps = storedSteps(harness.geminiDir, forkId);
+			expect(steps).toHaveLength(9);
+			expect(steps[0]).toContain("five images");
+			expect(steps[8]).toContain("one more");
+			expect(steps[8]).not.toContain("two more");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+			const sentImages = prompts.at(-1)!.filter(block => block.type === "image");
+			expect(sentImages).toHaveLength(1);
+		} finally {
+			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
