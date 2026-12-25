@@ -123,6 +123,21 @@ function sentImageBytes(message: Message, model: Model, metadataWire: boolean): 
 	return bytes;
 }
 
+/** On a snapcompact frame sent in place of text. */
+const kTextFrame = Symbol("providerImageBudget.textFrame");
+
+interface TextFrame extends ImageContent {
+	[kTextFrame]?: true;
+}
+
+/**
+ * Marks `frames` as the only copy of the text they replaced: {@link clampProviderContextImageBytes} never drops them.
+ * Set on the blocks themselves, which a frame sink finds by identity; copies made by spreading keep the mark.
+ */
+export function markTextFrames(frames: readonly TextFrame[]): void {
+	for (const frame of frames) frame[kTextFrame] = true;
+}
+
 /** Where an image's eviction key starts: the message's stable identity across requests. */
 function evictionMessageKey(message: Message): string | undefined {
 	switch (message.role) {
@@ -252,7 +267,10 @@ function clampContent(
 			}
 			if (needsImageDrop(state)) {
 				const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : inlineImageBytes(part, state.model);
-				if (state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)) {
+				if (
+					state.remainingDrops > 0 ||
+					(state.inlineBytes > state.byteBudget && bytes > 0 && !(part as TextFrame)[kTextFrame])
+				) {
 					clamped ??= content.slice(0, index);
 					if (state.remainingDrops > 0) state.remainingDrops--;
 					state.inlineBytes -= bytes;
