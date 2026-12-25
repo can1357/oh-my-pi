@@ -322,7 +322,7 @@ export class IrcBus implements IrcBusApi {
 		if (mesh && peer && peer.pid !== process.pid) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
-			return mesh.send(peer, message.from, message.body, message.progress);
+			return mesh.send(peer, message.from, message.body, message.progress, message.wakeRelay);
 		}
 		if (!ref) {
 			return {
