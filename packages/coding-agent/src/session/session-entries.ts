@@ -469,6 +469,8 @@ export interface CredentialPinEntry extends SessionEntryBase {
 export interface PersistedSessionInit {
 	/** System prompt blocks exactly as sent to the model. */
 	systemPrompt: string[];
+	/** Security settings `systemPrompt` was rendered under (`securityKey`); absent on older files. */
+	systemPromptSecurity?: string;
 	/** Initial task/user message */
 	task: string;
 	/**

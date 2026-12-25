@@ -538,7 +538,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
+			// Replayed as persisted, security guidance included: signed thinking is bound to these blocks.
 			systemPrompt: () => [...init.systemPrompt],
+			systemPromptReplay: { security: init.systemPromptSecurity },
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,

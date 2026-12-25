@@ -311,8 +311,10 @@ import {
 	startSpotlightExperiment,
 } from "./spotlight/session";
 import {
+	cfgSecuritySettings,
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
+	securityKey,
 	type SettingsGatedToolDelta,
 	type SkillVisibilitySnapshot,
 	type SystemPromptRebuilder,
@@ -335,6 +337,7 @@ import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import {
 	type BuildSystemPromptResult,
+	type SystemPromptReplay,
 	buildSystemPrompt as buildSystemPromptInternal,
 	composeAppendPrompt,
 	loadDiscoveredAppendSystemPrompt,
@@ -450,7 +453,6 @@ import {
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
 	cfgGenerateImageEnabled,
-	cfgSecurityEnabled,
 	cfgSpeechgenEnabled,
 	cfgToolsAbortOnFabricatedResult,
 	cfgToolsIntentTracing,
@@ -562,15 +564,6 @@ import {
 } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
-
-/**
- * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
- * holds (see the session's listener).
- */
-const cfgSecuritySettings = combine({
-	security: cfgSecurityEnabled,
-	secrets: cfgSecretsEnabled,
-});
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -873,6 +866,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
+	/** @internal `systemPrompt` copies the prompt of an earlier render (a `/tan` fork, a cold revive). */
+	systemPromptReplay?: SystemPromptReplay;
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -4964,6 +4959,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelInstructions,
 				(session ? session.retryFallbackPrimary() : initialFallbackPrimary) ?? active,
 			);
+		// A fixed prompt was made before this session, so no later settings change can have shaped it.
+		const systemPromptReplay: SystemPromptReplay | undefined =
+			options.systemPromptReplay ??
+			(options.systemPrompt !== undefined && typeof options.systemPrompt !== "function"
+				? { security: securityKey(cfgSecuritySettings.get(settings)) }
+				: undefined);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -5057,6 +5058,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					security: systemPromptReplay?.security,
 				};
 			}
 
@@ -5195,6 +5197,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
 					: { mode: "full" },
 			);
+			// Read once, after the last await before the render: the head records what its prompt was rendered under.
+			const securitySettings = cfgSecuritySettings.get(settings);
+			const security = securityKey(securitySettings);
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
@@ -5231,13 +5236,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
 				ovnfs: ovnfsCommand(settings),
-				secretsEnabled: isSecretsPasteEnabled(cfgSecretsEnabled.get(settings)),
+				secretsEnabled: isSecretsPasteEnabled(securitySettings.secrets),
 				// Shaping needs `read` to bring cut lines back; without it nothing is shaped (`shapingExperiment`).
 				resultShaping: spotlightExperiment && toolNames.includes("read") ? SHAPE_RULE : undefined,
 				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
 				includeWorkspaceTree,
 				memoryBackend: memoryBackend?.id,
-				securityEnabled: cfgSecurityEnabled.get(settings),
+				securityEnabled: securitySettings.security,
 				settingsApproval: toolSession.settingsApproval === true,
 				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
@@ -5259,7 +5264,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
-				return defaultPrompt;
+				return { ...defaultPrompt, security };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -5271,6 +5276,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
+				security: systemPromptReplay ? systemPromptReplay.security : security,
 			};
 		};
 
@@ -5448,7 +5454,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			security: systemPromptSecurity,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6415,6 +6425,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			rebuildSystemPrompt,
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
+			systemPromptSecurity,
+			replaysSystemPrompt: options.systemPromptReplay !== undefined,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
@@ -6536,7 +6548,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Security settings apply at once, warm cache or not: Hide Secrets re-keys the obfuscator,
 		// `security.enabled` gates its tools, and either change is a forced head fold, so the guidance
-		// the prompt renders for them reaches the model with the first request they shape.
+		// the prompt renders for them reaches the model with the first request they shape. A replayed
+		// prompt (`systemPromptReplay`) keeps the guidance it was copied with.
 		cfgSecuritySettings.listen(session, async (current, previous) => {
 			if (current.secrets !== previous.secrets) {
 				try {

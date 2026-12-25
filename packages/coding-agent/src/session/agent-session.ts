@@ -1674,8 +1674,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#inheritedProviderPromptCacheKey: string | undefined;
 	/** Forced head-fold events so far (see {@link SessionToolsHost.forcedSeq}). */
 	#forcedHeadSeq = 0;
-	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
-	#unpersistedHead: HeadFold | undefined;
+	/** Each model's latest fold not yet written to the branch, by model key; written when a primary call to that model sends it. */
+	#unpersistedHeads = new Map<string, HeadFold>();
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
 	/**
@@ -3517,6 +3517,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			systemPromptSecurity: config.systemPromptSecurity,
+			replaysSystemPrompt: config.replaysSystemPrompt,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
 			publishesSkills: config.publishesSkills,
@@ -3576,11 +3578,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
 			this.#stats.capturePendingHead();
-			this.#inFlightFold = this.#unpersistedHead;
+			const model = this.agent.state.model;
+			this.#inFlightFold = model && this.#unpersistedHeads.get(wireModelKey(model));
 			this.#recordModelCallSystemPrompt(prompt);
 			// Set here, not at dispatch: transforms and credentials may take a while, and this request
 			// caches the head it captured whatever changes meanwhile.
-			const model = this.agent.state.model;
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
@@ -8051,7 +8053,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#prefixEpoch++;
 		this.#prefixEpochGuard.reset();
 		this.#pinnedTextVerbosity.clear();
-		this.#unpersistedHead = undefined;
+		this.#unpersistedHeads.clear();
 		this.#inFlightFold = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
@@ -8085,19 +8087,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
-		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
-		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
-		if (
+		const persisted = this.#persistedHeadFor(this.model);
+		// The prefix moves only when the bytes differ from the head this fold replaces, not when it records
+		// other security settings. The head the model kept may have been sent without an entry on the
+		// branch (a rewind cut it), so the persisted one stands in only when the model kept none.
+		const replaced = fold.replaced ?? persisted;
+		const sameBytes = replaced?.promptHash === fold.promptHash && replaced.toolsHash === fold.toolsHash;
+		// A fold that reproduced the branch's persisted head changes nothing on disk. A fold a call in
+		// flight captured is still to be written, so the head replacing it is recorded after it.
+		const recorded =
+			this.#inFlightFold?.modelKey !== fold.modelKey &&
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash
-		) {
-			return;
-		}
-		this.#unpersistedHead = fold;
+			persisted.toolsHash === fold.toolsHash &&
+			persisted.security === fold.security;
+		if (recorded) this.#unpersistedHeads.delete(fold.modelKey);
+		else this.#unpersistedHeads.set(fold.modelKey, fold);
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
-		if (fold.cause !== "tool-change") {
+		if (fold.cause !== "tool-change" && !sameBytes) {
 			const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
 			this.#moveModelPrefix(provider, modelId);
 		}
@@ -8213,13 +8221,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
-		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
+		if (this.#unpersistedHeads.get(fold.modelKey) === fold) this.#unpersistedHeads.delete(fold.modelKey);
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			security: fold.security,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -9696,17 +9705,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.systemPromptSources;
 	}
 
+	/** Security settings {@link systemPrompt} was rendered under, for whatever copies it; undefined when unknown. */
+	get systemPromptSecurity(): string | undefined {
+		return this.#tools.baseOfSystemPrompt(this.systemPrompt).security;
+	}
+
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */
 	get baseSystemPrompt(): string[] {
 		return this.#tools.baseSystemPrompt;
 	}
 
 	/**
-	 * Keeps a subagent transcript's latest `session_init` on the base prompt and work-pool yield items
-	 * its model calls are built from, appending a newer one when either changes: signed thinking is
-	 * bound to the system prompt and tools, so cold revival must replay them. A per-turn override is
-	 * stored as the base its hook was given, since the revived turn re-runs the hook. Transcripts
-	 * without a `session_init` are left alone.
+	 * Keeps a subagent transcript's latest `session_init` on the base prompt (with the security settings
+	 * it was rendered under) and work-pool yield items its model calls are built from, appending a newer
+	 * one when any of them changes: signed thinking is bound to the system prompt and tools, so cold
+	 * revival must replay them. A per-turn override is stored as the base its hook was given, since the
+	 * revived turn re-runs the hook. Transcripts without a `session_init` are left alone.
 	 */
 	#recordModelCallSystemPrompt(prompt: string[]): void {
 		const sessionFile = this.sessionManager.getSessionFile();
@@ -9717,12 +9731,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const { init } = cached;
 		if (!init) return;
-		const base = this.#tools.baseOfSystemPrompt(prompt);
+		const { base, security } = this.#tools.baseOfSystemPrompt(prompt);
 		const items = this.#workPoolYieldItems;
 		const persistedItems = init.workPoolYieldItems ?? [];
 		if (
 			base.length === init.systemPrompt.length &&
 			base.every((block, index) => block === init.systemPrompt[index]) &&
+			security === init.systemPromptSecurity &&
 			items.length === persistedItems.length &&
 			items.every(
 				(item, index) => item.id === persistedItems[index]?.id && item.index === persistedItems[index]?.index,
@@ -9734,6 +9749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		cached.init = {
 			...init,
 			systemPrompt: base,
+			systemPromptSecurity: security,
 			workPoolYieldItems: items.length > 0 || init.workPoolYieldItems ? [...items] : undefined,
 		};
 		this.sessionManager.appendSessionInit(cached.init);
@@ -16727,7 +16743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The branch cut may drop the entry of a fold made while exploring; the rewind branch
 		// continues under the live head, so record it there again.
 		const head = this.#tools.committedHead;
-		if (head) this.#unpersistedHead = { ...head, changed: false, cause: "rewind" };
+		if (head) this.#unpersistedHeads.set(head.modelKey, { ...head, changed: false, cause: "rewind" });
 
 		if (activeMessages) {
 			for (const message of activeMessages) {
@@ -18112,7 +18128,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		const previousBaseSystemPromptBeforeMemoryPromotion = this.#memory.promotionSnapshot;
 		const previousHeads = this.#tools.captureHeads();
-		const previousUnpersistedHead = this.#unpersistedHead;
+		const previousUnpersistedHeads = new Map(this.#unpersistedHeads);
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
 		const previousPromptCacheKey = this.agent.promptCacheKey;
@@ -18435,7 +18451,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#memory.rekeyForCurrentSessionId();
 			this.agent.setTools(previousTools);
 			this.#tools.restoreHeads(previousHeads);
-			this.#unpersistedHead = previousUnpersistedHead;
+			this.#unpersistedHeads = previousUnpersistedHeads;
 			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);

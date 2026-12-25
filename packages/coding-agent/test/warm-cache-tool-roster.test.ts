@@ -3,12 +3,14 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
+import { cfgSecurityEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -65,6 +67,8 @@ interface SessionOptions {
 	sessionManager?: SessionManager;
 	/** Runs after a request captured its prompt, before its reply starts. */
 	beforeRequest?: () => Promise<void>;
+	/** Runs when a prompt render starts, before it reads the security settings. */
+	beforeRender?: (settings: Settings) => Promise<void>;
 	/** Prompt-cache key inherited from the session a fork was taken from. */
 	forkPromptCacheKey?: string;
 	/** Replies report prompt-cache usage, so the model's cache is warm after them. Default true. */
@@ -75,6 +79,11 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	settings?: Record<string, unknown>;
+	/** Registered besides `read` and `bash`. */
+	extraTools?: AgentTool[];
+	/** Replies sent before the plain ones. */
+	replies?: MockResponse[];
 }
 
 const FIRST_MODEL = createModel();
@@ -90,6 +99,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const toolRegistry = new Map<string, AgentTool>([
 		[read.name, read],
 		[bash.name, bash],
+		...(options.extraTools ?? []).map((tool): [string, AgentTool] => [tool.name, tool]),
 	]);
 	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
 	// Replies name the model they were sent to, so they count as its cache observations.
@@ -99,7 +109,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			createMockModel({
 				id: candidate.id,
 				provider: candidate.provider,
-				responses: Array.from({ length: 4 }, () => ({ content: ["ok"], usage })),
+				responses: [...(options.replies ?? []), ...Array.from({ length: 4 }, () => ({ content: ["ok"], usage }))],
 			}),
 		]),
 	);
@@ -136,16 +146,20 @@ function newSession(options: SessionOptions = {}): TestSession {
 			return mocks.get(requestModel.id)!.stream(requestModel, context, streamOptions);
 		},
 	});
+	const settings = Settings.isolated({ "compaction.enabled": false, ...options.settings });
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings,
 		agentKind: options.agentKind,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
 			find: (provider: string, id: string) =>
 				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
 			isUsingOAuth: () => false,
+			hasConfiguredAuth: () => true,
+			refreshSelectedModelMetadata: async (candidate: Model) => candidate,
+			clearSuppressedSelector: () => {},
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
@@ -156,9 +170,15 @@ function newSession(options: SessionOptions = {}): TestSession {
 					emit: async () => undefined,
 				} as unknown as ExtensionRunner)
 			: undefined,
-		rebuildSystemPrompt: async toolNames => ({
-			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
-		}),
+		rebuildSystemPrompt: async toolNames => {
+			await options.beforeRender?.(settings);
+			// The record as saved in session files (`securityKey`), spelled out so a format change shows here.
+			const security = JSON.stringify({
+				security: cfgSecurityEnabled.get(settings),
+				secrets: cfgSecretsEnabled.get(settings),
+			});
+			return { systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)], security };
+		},
 	});
 	return {
 		session,
@@ -313,12 +333,12 @@ describe("tool roster changes against a warm prompt cache", () => {
 			},
 		);
 
-		/** A transcript whose committed heads another omp version wrote. */
+		/** A transcript whose committed heads an older omp version wrote, before heads recorded security settings. */
 		async function upgradedTranscript() {
 			const transcript = await liveTranscript(READ);
 			for (const entry of transcript.sessionManager.getEntries()) {
 				const data = entry.type === "custom" && entry.customType === "committed-head" ? entry.data : undefined;
-				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1" });
+				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1", security: undefined });
 			}
 			return transcript;
 		}
@@ -343,6 +363,112 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(resumed.wireTools[0]).toEqual(READ);
 			// No byte change, no fold: the inherited cache key still routes to the cached prefix.
 			expect(resumed.promptCacheKeys[0]).toBe("parent-cache-key");
+		});
+
+		it.each([
+			["security.enabled", true],
+			["secrets.enabled", "off"],
+		])("folds a warm head when %s changed while the session was closed", async (setting, value) => {
+			const transcript = await liveTranscript(READ);
+			const resumed = fixture({
+				sessionManager: transcript.sessionManager,
+				settings: { [setting]: value },
+			});
+			resumed.changePromptInputs();
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		it.each([
+			["security.enabled", true, (settings: Settings) => cfgSecurityEnabled.override(settings, true)],
+			["secrets.enabled", "off", (settings: Settings) => cfgSecretsEnabled.override(settings, "off")],
+		] as const)("folds a warm head when %s changed while that head was rendering", async (setting, value, change) => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ sessionManager });
+			live.rebuild.mockImplementationOnce(async toolNames => {
+				await Promise.resolve();
+				change(live.session.settings);
+				return `tools:${toolNames.join(",")}`;
+			});
+			await roster(live, READ);
+			await live.session.prompt("first");
+			expect(live.systemPrompts[0]).toEqual(["tools:read"]);
+
+			const resumed = fixture({ sessionManager, settings: { [setting]: value } });
+			resumed.changePromptInputs(";guidance");
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;guidance"]);
+		});
+
+		it("folds a warm head when a security setting changed between that render's start and its settings read", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({
+				sessionManager,
+				beforeRender: async settings => {
+					await Promise.resolve();
+					cfgSecretsEnabled.override(settings, "off");
+				},
+			});
+			await roster(live, READ);
+			await live.session.prompt("first");
+
+			const resumed = fixture({ sessionManager });
+			resumed.changePromptInputs(";guidance");
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;guidance"]);
+		});
+
+		it("records a security change that renders the same head, so a later resume holds it", async () => {
+			const settings = { "secrets.enabled": "off" };
+			const transcript = await liveTranscript(READ);
+			const changed = await resume(transcript.sessionManager, { settings });
+			await changed.session.prompt("second");
+			const resumed = fixture({ sessionManager: transcript.sessionManager, settings });
+			resumed.changePromptInputs();
+			await roster(resumed, READ);
+			await resumed.session.prompt("third");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+		});
+
+		it.each([
+			["differs", () => liveTranscript(READ), { "secrets.enabled": "off" }],
+			["is missing", () => upgradedTranscript(), {}],
+		] as const)(
+			"keeps sent forms through the first resumed request when only the security record %s",
+			async (_label, load, settings) => {
+				const transcript = await load();
+				const resumed = fixture({ sessionManager: transcript.sessionManager, settings });
+				const before = resumed.session.sentFormEpochFor(FIRST_MODEL);
+				await roster(resumed, READ);
+				await resumed.session.prompt("second");
+
+				expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+				expect(resumed.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
+			},
+		);
+
+		it("writes no head entry when a security change is undone before the first resumed request", async () => {
+			const transcript = await liveTranscript(READ);
+			const headEntries = () =>
+				transcript.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "custom" && entry.customType === "committed-head").length;
+			const before = headEntries();
+			const resumed = await resume(transcript.sessionManager, { settings: { "secrets.enabled": "off" } });
+			cfgSecretsEnabled.override(resumed.session.settings, "auto");
+			// The settings listener folds on each security change (sdk.ts).
+			await resumed.session.forceHeadFold();
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(headEntries()).toBe(before);
 		});
 
 		it("holds the head after a resumed request when /tree returns to the restored reply", async () => {
@@ -915,6 +1041,64 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
 	});
 
+	it.each([
+		["at once", []],
+		["after a round trip to a second model", [SECOND_MODEL, FIRST_MODEL]],
+	] as const)(
+		"moves the sent-form epoch when a fold returns to the persisted head after a rewind cut the sent one: %s",
+		async (_label, switches) => {
+			const tools = ["read", "checkpoint", "rewind"];
+			const callTool = (name: string): MockResponse => ({
+				content: [{ type: "toolCall", id: `call_${name}`, name, arguments: { value: "x" } }],
+				stopReason: "toolUse",
+				// The first model's cache is warm, so a switch back to it keeps the head it was last sent.
+				usage: { input: 10, cacheWrite: 100 },
+			});
+			const checkpoint = createTool("checkpoint");
+			const sessionManager = SessionManager.inMemory();
+			const harness = fixture({
+				sessionManager,
+				settings: { "context.applyToolChangesImmediately": true },
+				extraTools: [
+					{
+						...checkpoint,
+						execute: async (...args) => {
+							await roster(harness, [...tools, "bash"]);
+							return checkpoint.execute(...args);
+						},
+					},
+					createTool("rewind"),
+				],
+				replies: [callTool("checkpoint"), callTool("rewind")],
+			});
+			const { session } = harness;
+			const headEntries = () =>
+				sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "committed-head")
+					.length;
+			await roster(harness, tools);
+			// The run stops after the rewind, before the next request records the live head again.
+			const removeGate = session.agent.addBeforeModelCall(() =>
+				harness.wireTools.length === 2 ? { stop: true, reason: "test gate" } : undefined,
+			);
+			await session.prompt("explore");
+			removeGate();
+			expect(session.getLastCompletedRewind()).toBeDefined();
+			expect(harness.wireTools).toEqual([tools, ["read", "bash", "checkpoint", "rewind"]]);
+			expect(headEntries()).toBe(1);
+			const before = session.sentFormEpochFor(FIRST_MODEL);
+			for (const model of switches) await session.setModelTemporary(model);
+			expect(session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
+
+			await roster(harness, tools);
+			expect(session.sentFormEpochFor(FIRST_MODEL)).toBe(before + 1);
+
+			await session.prompt("next");
+			expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
+			expect(harness.wireTools[2]).toEqual(tools);
+			expect(headEntries()).toBe(1);
+		},
+	);
+
 	it("keeps a warm model's head when a model-dependent tool change lands before the switch back reconciles", async () => {
 		const harness = await firstTurn();
 		harness.session.agent.setModel(SECOND_MODEL);
@@ -946,6 +1130,55 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 			expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
 			expect(resumed.wireTools[0]).toEqual(READ);
+		});
+
+		it("keeps a model's sent forms when its identical head folds after another model's unsent one", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ sessionManager });
+			await roster(live, READ);
+			await live.session.prompt("on the first model");
+			live.session.agent.setModel(SECOND_MODEL);
+			await live.session.prompt("on the second model");
+
+			const resumed = fixture({ sessionManager, model: SECOND_MODEL, settings: { "secrets.enabled": "off" } });
+			const before = resumed.session.sentFormEpochFor(FIRST_MODEL);
+			await roster(resumed, READ);
+			resumed.session.agent.setModel(FIRST_MODEL);
+			await resumed.session.prompt("back on the first");
+
+			expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
+			expect(resumed.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
+		});
+
+		it("records a model's new security settings only when that model's request sends its head", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const settings = { "secrets.enabled": "off" };
+			const first = fixture({ sessionManager });
+			await roster(first, READ);
+			await first.session.prompt("on the first model");
+			const second = fixture({ sessionManager, model: SECOND_MODEL, settings });
+			await roster(second, READ);
+			await second.session.prompt("on the second model");
+			const headModels = () =>
+				sessionManager
+					.getBranch()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === "committed-head"
+							? [(entry.data as { modelKey: string }).modelKey.split("\u0000")[1]]
+							: [],
+					);
+			expect(headModels()).toEqual([FIRST_MODEL.id, SECOND_MODEL.id]);
+
+			// The first model's head renders the same bytes under other settings; the second model's record matches.
+			const resumed = fixture({ sessionManager, settings });
+			await roster(resumed, READ);
+			resumed.session.agent.setModel(SECOND_MODEL);
+			await resumed.session.prompt("switched before the first model sent anything");
+			expect(headModels()).toEqual([FIRST_MODEL.id, SECOND_MODEL.id]);
+
+			resumed.session.agent.setModel(FIRST_MODEL);
+			await resumed.session.prompt("back on the first model");
+			expect(headModels()).toEqual([FIRST_MODEL.id, SECOND_MODEL.id, FIRST_MODEL.id]);
 		});
 
 		it("tells the model about a declared tool reshaped since the transcript's run", async () => {

@@ -24,7 +24,9 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import { combine, type SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgSecretsEnabled } from "../secrets/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
@@ -274,6 +276,10 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** {@link securityKey} of the settings `baseSystemPrompt` was rendered under; absent when unknown. */
+	systemPromptSecurity?: string;
+	/** Every render returns a copied prompt unchanged, so a security difference alone never folds a warm head. */
+	replaysSystemPrompt?: boolean;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
@@ -414,6 +420,20 @@ interface ToolRosterNoticeDetails {
 
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
 
+/**
+ * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
+ * holds (see the session's listener).
+ */
+export const cfgSecuritySettings = combine({
+	security: cfgSecurityEnabled,
+	secrets: cfgSecretsEnabled,
+});
+
+/** Security settings as a head records them: pass the values its prompt was rendered from, not a later read. */
+export function securityKey(settings: SettingValueOf<typeof cfgSecuritySettings>): string {
+	return JSON.stringify(settings);
+}
+
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
@@ -533,6 +553,8 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
+	/** See {@link PersistedHeadData.security}. */
+	readonly security: string | undefined;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -569,6 +591,8 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** The security settings the head was rendered under, serialized. Absent in older entries. */
+	readonly security?: string;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +615,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const security = typeof data.security === "string" ? data.security : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -599,6 +624,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			security,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -620,6 +646,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		security,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -629,6 +656,7 @@ export interface HeadsSnapshot {
 	readonly heads: ReadonlyMap<string, CommittedHead>;
 	readonly headModelKey: string | undefined;
 	readonly drift: boolean;
+	readonly security: string | undefined;
 }
 
 /** What a fold reports to the host. */
@@ -640,6 +668,10 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.security}. */
+	readonly security?: string;
+	/** The head this one replaced for the same model; absent when none was kept since the heads started over. */
+	readonly replaced?: Pick<PersistedHead, "promptHash" | "toolsHash">;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -726,6 +758,9 @@ export class SessionTools {
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
+	/** The security settings `#baseSystemPrompt` was rendered under; see {@link PersistedHeadData.security}. */
+	#systemPromptSecurity: string | undefined;
+	readonly #replaysSystemPrompt: boolean;
 	/**
 	 * Per-turn system prompt returned by a `before_agent_start` extension hook
 	 * ("replace the system prompt for this turn"). While set, base-prompt
@@ -735,8 +770,8 @@ export class SessionTools {
 	 * drop it before the request. Cleared when the turn ends.
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
-	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/** The latest per-turn override and the base (with its security settings) its hook was given; kept after the turn ends. */
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; security: string | undefined } | undefined;
 	#headSignature: string | undefined;
 	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
@@ -858,6 +893,8 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#systemPromptSecurity = options.systemPromptSecurity;
+		this.#replaysSystemPrompt = options.replaysSystemPrompt === true;
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
@@ -969,16 +1006,18 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#lastTurnSystemPromptOverride = { prompt, base, security: this.#systemPromptSecurity };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
 	/**
 	 * The base prompt a system prompt the agent sent was built from: the hook's input when it is a
 	 * per-turn override, else the prompt itself, since every other prompt applied to the agent is a base.
+	 * `security` is what that base was rendered under; see {@link PersistedHeadData.security}.
 	 */
-	baseOfSystemPrompt(prompt: string[]): string[] {
-		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
+	baseOfSystemPrompt(prompt: string[]): { base: string[]; security: string | undefined } {
+		const override = this.#lastTurnSystemPromptOverride;
+		return prompt === override?.prompt ? override : { base: prompt, security: this.#systemPromptSecurity };
 	}
 
 	/**
@@ -2123,13 +2162,14 @@ export class SessionTools {
 			this.#heads.set(head.modelKey, head);
 			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
 			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
-			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
+			this.#host.onHeadFolded({ ...this.#foldOf(head), replaced: previous, changed: false, cause });
 			return;
 		}
 		if (rendered) {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
+			this.#systemPromptSecurity = built.security;
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
@@ -2150,7 +2190,7 @@ export class SessionTools {
 			previous !== undefined &&
 			this.#headSent(previous) &&
 			(previous.promptHash !== head.promptHash || previous.toolsHash !== head.toolsHash);
-		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
+		this.#host.onHeadFolded({ ...this.#foldOf(head), replaced: previous, changed, cause });
 	}
 
 	/** {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with. */
@@ -2160,8 +2200,8 @@ export class SessionTools {
 		);
 	}
 
-	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+	#foldOf(head: CommittedHead): PersistedHead {
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, security } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2169,6 +2209,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			security,
 		};
 	}
 
@@ -2199,6 +2240,7 @@ export class SessionTools {
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
+			security: this.#systemPromptSecurity,
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2216,6 +2258,7 @@ export class SessionTools {
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
 		this.#baseSystemPrompt = restored.systemPrompt;
+		this.#systemPromptSecurity = restored.security;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
 		this.#host.agent.setWireTools(restored.wire);
 		this.#recordCommittedHead(
@@ -2231,16 +2274,23 @@ export class SessionTools {
 	 * The fold sequence a persisted head counts as folded at: the restart, so a fold needs a forced event
 	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
 	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
-	 * this version renders different bytes, and an identical render keeps its cache.
+	 * this version renders different bytes, and an identical render keeps its cache. So does a head
+	 * rendered under other security settings: they changed while the session was closed. A session that
+	 * replays a copied prompt is exempt: a fold could not change its guidance, only re-pin its tool specs.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
-		return persisted.version === VERSION ? this.#restartSeq : this.#restartSeq - 1;
+		const sameSecurity =
+			this.#replaysSystemPrompt ||
+			persisted.security === undefined ||
+			persisted.security === securityKey(cfgSecuritySettings.get(this.#host.settings));
+		return persisted.version === VERSION && sameSecurity ? this.#restartSeq : this.#restartSeq - 1;
 	}
 
 	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
 	#restoreCommittedHead(head: CommittedHead): void {
 		this.#baseSystemPrompt = head.systemPrompt;
 		this.#systemPromptSources = head.sources;
+		this.#systemPromptSecurity = head.security;
 		this.#promptSurface = head.surface;
 		this.#promptSkills = head.promptSkills;
 		this.#headSignature = head.signature;
@@ -2281,14 +2331,17 @@ export class SessionTools {
 
 	/**
 	 * Pins the live tools with `owner`'s spec for every tool whose schema matches, so a fork opens
-	 * with its owner's cached prefix, and records that as the committed head.
+	 * with its owner's cached prefix, and records that as the committed head. The fork's prompt and its
+	 * security settings stay: it sends the head its transcript holds, which the owner may have folded since.
 	 */
 	adoptWireTools(owner: WireTools): void {
+		const model = this.#host.model();
+		const replaced = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		this.#host.agent.adoptWireTools(owner);
 		// The owner's wording is already in its cache: the fork's head counts as sent.
 		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
 		// Persisted, so a revived or resumed fork keeps the owner's wording.
-		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
+		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), replaced, changed: false, cause: "fork" });
 	}
 
 	/** Every model's head and the current one, for a caller that may roll a transcript change back. */
@@ -2297,6 +2350,7 @@ export class SessionTools {
 			heads: new Map(this.#heads),
 			headModelKey: this.#headModelKey,
 			drift: this.#headDrift,
+			security: this.#systemPromptSecurity,
 		};
 	}
 
@@ -2308,21 +2362,13 @@ export class SessionTools {
 		if (head) this.#restoreCommittedHead(head);
 		this.#headModelKey = snapshot.headModelKey;
 		this.#headDrift = snapshot.drift;
+		this.#systemPromptSecurity = snapshot.security;
 	}
 
 	/** The current model's committed head, as persisted. */
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
-		return {
-			modelKey,
-			systemPrompt,
-			wire,
-			promptHash,
-			toolsHash,
-			parameterHashes: Object.fromEntries(parameterHashes),
-		};
+		return head && this.#foldOf(head);
 	}
 
 	/**
