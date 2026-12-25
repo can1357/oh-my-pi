@@ -316,6 +316,14 @@ export async function executeSearchIssues(
 	});
 }
 
+function assertSearchRefScope(scope: SearchScope, ref: string | undefined): void {
+	if (ref && scope.scope !== "project") {
+		throw new ToolError(
+			`ref requires project scope. Pass repo, run in a GitLab repo, or omit ref for ${scope.scope} search.`,
+		);
+	}
+}
+
 export async function executeSearchCode(
 	session: ToolSession,
 	params: GitlabInput,
@@ -333,6 +341,7 @@ export async function executeSearchCode(
 	);
 	const limit = resolveSearchLimit(params.limit);
 	const refName = normalizeOptionalString(params.ref);
+	assertSearchRefScope(scope, refName);
 
 	const items = await glabApiJson<GlSearchCodeItemApi[]>(
 		session.cwd,
@@ -342,7 +351,7 @@ export async function executeSearchCode(
 			query: {
 				scope: "blobs",
 				search: query,
-				ref: scope.scope === "project" ? refName : undefined,
+				ref: refName,
 				per_page: limit,
 			},
 		},
@@ -397,6 +406,7 @@ export async function executeSearchCommits(
 
 	let items: GlSearchCommitItemApi[];
 	if (query) {
+		assertSearchRefScope(scope, refName);
 		items = await glabApiJson<GlSearchCommitItemApi[]>(
 			session.cwd,
 			scope.host,
@@ -405,7 +415,7 @@ export async function executeSearchCommits(
 				query: {
 					scope: "commits",
 					search: query,
-					ref: scope.scope === "project" ? refName : undefined,
+					ref: refName,
 					per_page: limit,
 				},
 			},
