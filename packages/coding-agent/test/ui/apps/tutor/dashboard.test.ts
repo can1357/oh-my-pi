@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { createRoot, effect, isUiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isUiNode, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -131,6 +132,35 @@ test("the terminal screen has a click target on every course row and every contr
 		["delete", "[ Delete d ]"],
 		["close", "[ Close esc ]"],
 	]);
+});
+test("the native sheet lists courses, draws the selected one's subskills as bars and offers the three controls", async () => {
+	const { model } = await dashboard();
+	setNativeRenderingForTest(true);
+	try {
+		const tree = createRoot(dispose => {
+			try {
+				const node = TutorDashboard({ model });
+				if (!isUiNode(node)) throw new Error("dashboard did not return a node");
+				return JSON.stringify(describeTree(node, env));
+			} finally {
+				dispose();
+			}
+		});
+		// A report sheet's body, not the terminal screen's role.
+		expect(tree).toContain("omp.report.body");
+		expect(tree).not.toContain("omp.app.tutor");
+		// Both courses are list rows with their progress; only the selected one's subskill is drawn, as a bar.
+		expect(tree).toContain("Algebra");
+		expect(tree).toContain("Geology");
+		expect(tree).toContain("50%");
+		expect(tree).toContain("Factoring");
+		expect(tree).not.toContain("Strata");
+		expect(tree).toContain('"progress"');
+		expect(tree).not.toContain("░");
+		for (const control of ["Resume", "Delete", "Close"]) expect(tree).toContain(control);
+	} finally {
+		setNativeRenderingForTest(false);
+	}
 });
 test("narrow screen keeps the selected course on-screen and bounds every row", async () => {
 	const { model, paint } = await dashboard(
