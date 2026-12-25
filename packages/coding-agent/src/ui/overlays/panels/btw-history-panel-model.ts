@@ -18,6 +18,7 @@ import {
 	getBtwTurns,
 } from "../../../session/btw-history-model";
 import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
+import type { SideFigureOptions } from "./btw-figures";
 import type { DictationTarget } from "../../../stt";
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { providerDisplayText } from "../../transcript/provider-text";
@@ -41,6 +42,8 @@ export interface BtwHistoryInject {
 export interface BtwHistoryOptions {
 	readonly records: readonly BtwHistoryRecord[];
 	readonly showImages?: Accessor<boolean>;
+	/** How the answers' figures draw; absent: they stay Markdown. */
+	readonly figures?: SideFigureOptions;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;
