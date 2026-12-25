@@ -6,10 +6,12 @@
  * rendered their call so rewinding a turn keeps its tool output.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/rewind-selector";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
@@ -229,6 +231,77 @@ describe("RewindSelector", () => {
 		expect(boxed).toContain("second prompt");
 		expect(boxed).not.toContain("first prompt");
 		expect(lines.join("\n")).toContain("first prompt");
+	});
+
+	it("finds a stowed tool result above the replay tail and rewinds to the result without warming it", () => {
+		const entries = longEntriesWithBoundaryTool();
+		const result = entries.find(entry => entry.id === "t39")!.message;
+		const output = `${"file.txt\n".repeat(300)}needle`;
+		Object.assign(result, { content: [{ type: "text", text: output }], details: { exitCode: 0, output } });
+		const store = ColdStore.open(os.tmpdir())!;
+		store.stow(result, "content");
+		store.stow(result, "details");
+
+		const { press, screen, selected } = mount({ entries });
+		press("f", "ls needle", "\x0f"); // Expand the matching tool card.
+		expect(screen()).toContain("1/1");
+		press(ENTER);
+		expect(selected).toEqual(["t39"]);
+		expect(Object.getOwnPropertyDescriptor(result, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
+	});
+
+	it("skips unrelated stowed turns while a filter grows and restores candidates on backspace", () => {
+		const entries = [
+			entry("u1", null, userMessage("profile.txt ".repeat(220))),
+			entry("u2", "u1", userMessage("unrelated ".repeat(220))),
+		];
+		const store = ColdStore.open(os.tmpdir())!;
+		for (const { message } of entries) store.stow(message, "content");
+		const { press, screen, selected } = mount({ entries });
+		press("f");
+		const reads = [0, 0];
+		for (const [index, { message }] of entries.entries()) {
+			const load = Object.getOwnPropertyDescriptor(message, "content")!.get!;
+			Object.defineProperty(message, "content", {
+				get() {
+					reads[index]!++;
+					return load.call(message);
+				},
+			});
+		}
+
+		press("f");
+		expect(reads).toEqual([1, 1]);
+		press("ile");
+		expect(screen()).toContain("no matches");
+		// Punctuation changes the whole-word query into a substring of profile.txt.
+		press(".", "txt");
+		expect(screen()).toContain("1/1");
+		press("x");
+		expect(screen()).toContain("no matches");
+		press("\x7f", ENTER);
+		expect(selected).toEqual(["u1"]);
+		expect(reads[1]).toBe(1);
+	});
+
+	it("reuses search text for a resident turn as the filter changes", () => {
+		const entries = makeEntries();
+		const message = entries[0]!.message;
+		let reads = 0;
+		Object.defineProperty(message, "content", {
+			get() {
+				reads++;
+				return "first prompt";
+			},
+		});
+		const { press, screen } = mount({ entries });
+		press("f", "s");
+		expect(screen()).toContain("no matches");
+		const afterSearch = reads;
+		press("econd");
+		expect(screen()).toContain("1/1");
+		expect(reads).toBe(afterSearch);
 	});
 
 	it("keeps only items containing every filter word as a whole word", () => {
