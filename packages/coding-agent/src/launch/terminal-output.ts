@@ -68,7 +68,8 @@ function cellStyle(cell: BufferCell): string {
 
 /** One row as styled text, trailing blank cells dropped. */
 function styledRow(line: BufferLine, cell: BufferCell): string {
-	let rendered = "";
+	// Joined at the end: a string built with `+=` keeps every piece alive for as long as the row is kept.
+	const rendered: string[] = [];
 	let pending = "";
 	let style: string | undefined;
 	for (let column = 0; column < line.length;) {
@@ -81,12 +82,12 @@ function styledRow(line: BufferLine, cell: BufferCell): string {
 		}
 		pending += chars;
 		if (chars !== " ") {
-			rendered += pending;
+			rendered.push(pending);
 			pending = "";
 		}
 		column += Math.max(1, cell.getWidth());
 	}
-	return rendered;
+	return rendered.join("");
 }
 
 /** End of the chunk starting at `start`: after its last newline when it has one, never inside a surrogate pair. */
@@ -107,7 +108,8 @@ function chunkEnd(output: string, start: number): number {
  */
 class RowSink {
 	lines: string[] = [];
-	styled: (BufferLine | undefined)[] = [];
+	/** Rows in order: a cell grid until a read draws it, its styled text after ("" when blank). */
+	styled: (BufferLine | string)[] = [];
 	// The logical line being read: its earlier rows' text, and its latest row.
 	#joined = "";
 	#last: BufferLine | undefined;
@@ -139,7 +141,7 @@ class RowSink {
 			this.#blankRows++;
 			return;
 		}
-		for (; this.#blankRows > 0; this.#blankRows--) this.styled.push(undefined);
+		for (; this.#blankRows > 0; this.#blankRows--) this.styled.push("");
 		this.styled.push(row);
 		// Trim in batches so a long tail does not shift the window on every row.
 		if (!head && this.styled.length >= 2 * rows) this.styled.splice(0, this.styled.length - rows);
@@ -208,13 +210,17 @@ export class TerminalReplay {
 		tail.end();
 		const { head, lines: lineLimit, rows: rowLimit } = sink.options;
 		const lines = [...sink.lines, ...tail.lines];
-		const styled = [...sink.styled, ...tail.styled];
 		const cell = screen.getNullCell();
+		const draw = (row: BufferLine | string) => (typeof row === "string" ? row : styledRow(row, cell));
+		if (!head && sink.styled.length > rowLimit) sink.styled.splice(0, sink.styled.length - rowLimit);
+		// Rows that left the screen no longer change, so keep their text: a cell grid is many times its size.
+		for (let i = 0; i < sink.styled.length; i++) sink.styled[i] = draw(sink.styled[i]);
+		const styled = [...sink.styled, ...tail.styled];
 		// `slice(-0)` keeps everything: a zero limit keeps nothing.
 		const rows = rowLimit === 0 ? [] : head ? styled.slice(0, rowLimit) : styled.slice(-rowLimit);
 		return {
 			lines: lineLimit === 0 ? [] : head ? lines.slice(0, lineLimit) : lines.slice(-lineLimit),
-			rows: rows.map(row => (row ? styledRow(row, cell) : "")),
+			rows: rows.map(draw),
 		};
 	}
 }
