@@ -345,7 +345,7 @@ export class BtwController {
 		return this.#branchUnavailableReason() === undefined;
 	}
 
-	/** Whether plain `b` is currently reserved for a completed or pending branch action. */
+	/** Whether `Alt+J` is currently reserved for a completed or pending branch action. */
 	handlesBranchKey(): boolean {
 		if (this.#branchInFlight) return true;
 		const request = this.#activeBtwRequest;

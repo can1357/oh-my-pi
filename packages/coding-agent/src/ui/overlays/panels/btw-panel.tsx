@@ -87,9 +87,9 @@ interface Footer {
 
 /** Keys that act on a complete answer. */
 const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onBranch" | "onFollowUp" | "onInject">> = {
-	c: "onCopy",
-	b: "onBranch",
-	f: "onFollowUp",
+	"alt+c": "onCopy",
+	"alt+j": "onBranch",
+	"alt+q": "onFollowUp",
 	"alt+i": "onInject",
 };
 
@@ -114,9 +114,9 @@ function footerOf(props: BtwPanelProps): Footer {
 		if (!hasText) return { hints: [close] };
 		const hints: KeyHint[] = [];
 		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to steer" });
-		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
-		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
-		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
+		hints.push({ keys: ["alt", "c"], label: copied ? "to copy again" : "to copy" });
+		if (props.canBranch?.() ?? true) hints.push({ keys: ["alt", "j"], label: "to branch" });
+		if (props.canFollowUp()) hints.push({ keys: ["alt", "q"], label: "to follow up" });
 		hints.push(close);
 		return copied ? { status: { s: "success", t: "✓ Copied to clipboard" }, hints } : { hints };
 	});

@@ -363,7 +363,7 @@ than a byte-for-byte native provider transcript.
   turn's block shows pending, sent turns keep their marks, and blocks from earlier turns or
   runs read as plain text. Side answers about a focused subagent, and collab guests, get
   neither the instruction nor the block.
-- After an inline BTW answer completes, `f` opens that topic's follow-up input
+- After an inline BTW answer completes, `Alt+Q` opens that topic's follow-up input
   directly, without requiring `/btw` first. The main editor must be empty and focused.
 - In history, `f` or `Enter` opens a native follow-up input for the selected topic.
   Inside the input, `Enter` sends a nonempty question and `Esc` cancels the draft

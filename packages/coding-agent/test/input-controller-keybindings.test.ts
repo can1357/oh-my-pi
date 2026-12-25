@@ -9,6 +9,7 @@ import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-sou
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
 import { parseHtmlForm } from "../src/tools/html-form/parse";
@@ -197,14 +198,14 @@ describe("InputController keybinding setup", () => {
 	);
 
 	it.each([
-		["b", "handlesBtwBranchKey", "", false, "composer"],
-		["b", "handlesBtwBranchKey", "build", false, "unhandled"],
-		["b", "hasActiveBtw", "", false, "unhandled"],
-		["b", "handlesBtwBranchKey", "", true, "unhandled"],
-		["c", "canCopyBtw", "", false, "composer"],
-		["c", "canCopyBtw", "continue", false, "unhandled"],
-		["c", undefined, "", false, "unhandled"],
-		["c", "canCopyBtw", "", true, "unhandled"],
+		["alt+j", "handlesBtwBranchKey", "", false, "composer"],
+		["alt+j", "handlesBtwBranchKey", "build", false, "unhandled"],
+		["alt+j", "hasActiveBtw", "", false, "unhandled"],
+		["alt+j", "handlesBtwBranchKey", "", true, "unhandled"],
+		["alt+c", "canCopyBtw", "", false, "composer"],
+		["alt+c", "canCopyBtw", "continue", false, "unhandled"],
+		["alt+c", undefined, "", false, "unhandled"],
+		["alt+c", "canCopyBtw", "", true, "unhandled"],
 		["x", "hasActiveBtw", "", false, "unhandled"],
 	] as const)("/btw key %s with %s, draft %p, input focused %p → %s", (id, enable, draft, focusInput, stage) => {
 		const t = createContext();
@@ -241,18 +242,68 @@ describe("InputController keybinding setup", () => {
 
 	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", () => {
 		const { editor, fn, press, setFocused } = wired();
-		expect(press("f")).toBe("unhandled");
+		expect(press("alt+q")).toBe("unhandled");
 		fn.canFollowUpBtw.mockReturnValue(true);
 		editor.setText("finish this draft");
-		expect(press("f")).toBe("unhandled");
+		expect(press("alt+q")).toBe("unhandled");
 		editor.setText("");
 		setFocused(fakeNode("input"));
-		expect(press("f")).toBe("unhandled");
+		expect(press("alt+q")).toBe("unhandled");
 		expect(fn.handleBtwFollowUpKey).not.toHaveBeenCalled();
 
 		setFocused(editor.field);
-		expect(press("f")).toBe("composer");
+		expect(press("alt+q")).toBe("composer");
 		expect(fn.handleBtwFollowUpKey).toHaveBeenCalledTimes(1);
+	});
+
+	describe.each([false, true])("raw keys over a shown /btw answer, kitty protocol %p", kitty => {
+		function shown() {
+			const t = wired();
+			t.fn.handlesBtwBranchKey.mockReturnValue(true);
+			t.fn.canFollowUpBtw.mockReturnValue(true);
+			t.fn.canCopyBtw.mockReturnValue(true);
+			return {
+				...t,
+				send(raw: string) {
+					const decoded = decodeKey(raw, { kitty, backspaceIsCtrl: false });
+					if (!decoded) throw new Error(`undecodable key ${JSON.stringify(raw)}`);
+					sendKey(t.editor.node, t.editor.field, decoded);
+				},
+				acted: () => ({
+					branch: t.fn.handleBtwBranchKey.mock.calls.length,
+					followUp: t.fn.handleBtwFollowUpKey.mock.calls.length,
+					copy: t.fn.handleBtwCopyKey.mock.calls.length,
+				}),
+			};
+		}
+
+		// ESC b/f (macOS Terminal.app), ESC B/F (older terminals), then the CSI form.
+		it.each(["\x1bb", "\x1bf", "\x1bB", "\x1bF", "\x1b[1;3D", "\x1b[1;3C"])(
+			"Option+arrow %j does nothing to it",
+			raw => {
+				const t = shown();
+				t.send(raw);
+				expect(t.acted()).toEqual({ branch: 0, followUp: 0, copy: 0 });
+			},
+		);
+
+		// ESC-prefixed, kitty CSI u, and xterm modifyOtherKeys.
+		it.each([
+			["\x1bj", "\x1b[106;3u", "\x1b[27;3;106~", { branch: 3, followUp: 0, copy: 0 }],
+			["\x1bq", "\x1b[113;3u", "\x1b[27;3;113~", { branch: 0, followUp: 3, copy: 0 }],
+			["\x1bc", "\x1b[99;3u", "\x1b[27;3;99~", { branch: 0, followUp: 0, copy: 3 }],
+		])("its chord acts in every encoding: %j, %j, %j", (escape, csiU, otherKeys, acted) => {
+			const t = shown();
+			for (const raw of [escape, csiU, otherKeys]) t.send(raw);
+			expect(t.acted()).toEqual(acted);
+		});
+
+		it.each(["b", "c", "f", "j", "q"])("a bare %s starts a message", letter => {
+			const t = shown();
+			t.send(letter);
+			expect(t.editor.text()).toBe(letter);
+			expect(t.acted()).toEqual({ branch: 0, followUp: 0, copy: 0 });
+		});
 	});
 
 	it("leaves ← to an overlay open over a focused subagent's view", () => {

@@ -790,15 +790,17 @@ export class InputController {
 			return true;
 		}
 		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
+			// With Alt: a bare letter is the start of a message. Not Alt+B or Alt+F, with or without
+			// Shift: terminals without the kitty protocol send those bytes for Option+←/→.
+			if (key.id === "alt+j" && this.ctx.handlesBtwBranchKey()) {
 				void this.ctx.handleBtwBranchKey();
 				return true;
 			}
-			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
+			if (key.id === "alt+q" && this.ctx.canFollowUpBtw()) {
 				this.ctx.handleBtwFollowUpKey();
 				return true;
 			}
-			if (key.id === "c" && this.ctx.canCopyBtw()) {
+			if (key.id === "alt+c" && this.ctx.canCopyBtw()) {
 				void this.ctx.handleBtwCopyKey();
 				return true;
 			}
