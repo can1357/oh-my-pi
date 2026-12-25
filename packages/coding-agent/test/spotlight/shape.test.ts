@@ -1021,6 +1021,47 @@ describe("spotlight shaping", () => {
 		}
 	});
 
+	it("leaves room for the line the call asks for when long section labels fill the window's frame", async () => {
+		const wide = (name: string) => name.padEnd(399, "x");
+		const words = (name: string) => Array.from({ length: 40 }, (_, i) => `${name} ${"x".repeat(i + 60)}`);
+		const last = wide("done ");
+		const lines = [
+			...[1, 2, 3].map(i => wide(`start ${i} `)),
+			wide("== config "),
+			...words("config"),
+			"retryBackoff: 30",
+			...words("config"),
+			wide("== tests "),
+			...words("tests"),
+			...[1, 2, 3].map(i => wide(`test ${i} `)),
+			last,
+		];
+		const ctx = context({ intent: "Find retryBackoff" });
+		const out = await shape(bash("./report", lines.join("\n")), { ctx, rank: 0.1 });
+		const rank = out.lines?.rank;
+		if (!rank) throw new Error("expected a windowed result");
+		expect(rank.used).toBeLessThanOrEqual(rank.budget ?? 0);
+		expect(out.text.split(wide("== config "))[1]).toContain("\nretryBackoff: 30\n");
+		expect(out.text.split(wide("== tests "))[1]).toContain(last);
+	});
+
+	it("does not take the file names or deleted bullets of a plain unified diff for labels", async () => {
+		const lines = ["a", "b", "c"].flatMap(name => [
+			`diff -ru old/${name}.md new/${name}.md`,
+			`--- old/${name}.md`,
+			`+++ new/${name}.md`,
+			"@@ -1,30 +1,60 @@",
+			...Array.from({ length: 30 }, (_, i) => `-- ${name} ${"x".repeat(i + 20)}`),
+			...Array.from({ length: 60 }, (_, i) => `+${name} ${"x".repeat(i + 40)}`),
+		]);
+		const hot = `+b ${"x".repeat(80)}`;
+		const out = await shape(bash("diff -ru old new", lines.join("\n")), {
+			rank: item => (item === hot ? 1 : item.startsWith("+b") ? 0.1 : 0),
+		});
+		expect(out.text).toContain(hot);
+		expect(out.text).not.toMatch(/^--- old\/b|^-- b/m);
+	});
+
 	it("does not show a git log's last commit under the label of the section before the log", async () => {
 		const words = (name: string) => Array.from({ length: 90 }, (_, i) => `${name} ${"x".repeat(i + 1)}`);
 		const commits = Array.from({ length: 8 }, (_, i) => [
