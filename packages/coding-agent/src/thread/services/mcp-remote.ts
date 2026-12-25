@@ -69,6 +69,7 @@ export type McpManagerProtocol = {
 	>;
 	unmountServer: RpcMethod<[name: string], void>;
 	restartServer: RpcMethod<[name: string], MCPServerSummary>;
+	isDiscovering: RpcMethod<[], boolean>;
 	listServers: RpcMethod<[], MCPServerSummary[]>;
 	describeServer: RpcMethod<[name: string], MCPServerDetail | undefined>;
 };
@@ -91,6 +92,7 @@ export class RemoteMCPManager
 		mountServer: "call",
 		unmountServer: "call",
 		restartServer: "call",
+		isDiscovering: "callSync",
 		listServers: "callSync",
 		describeServer: "callSync",
 	})

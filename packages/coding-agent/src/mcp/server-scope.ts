@@ -161,6 +161,10 @@ class ServerScopedMCPManager implements MCPManagerApi {
 		return this.base.restartServer(name);
 	}
 
+	isDiscovering(): boolean {
+		return this.base.isDiscovering();
+	}
+
 	listServers(): MCPServerSummary[] {
 		return this.base.listServers().filter(server => this.#has(server.name));
 	}

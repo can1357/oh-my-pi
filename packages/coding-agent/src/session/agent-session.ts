@@ -10102,14 +10102,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Until discovery settles, the manager may not know every configured server yet.
 		if (this.#runningMCPDiscovery) return true;
 		const toolSession = this.#evalToolSession;
-		const manager = toolSession?.mcpManager;
+		const manager = toolSession?.mcpManager ?? toolSession?.mcpToolSource;
 		if (!manager) return false;
+		if (manager.isDiscovering()) return true;
 		// A mounting server can also rename another server's namespace, so ask what the whole roster is named
 		// once every pending server has mounted.
 		const servers = new Set<string>();
 		for (const server of manager.listServers()) if (server.status === "connecting") servers.add(server.name);
 		// Connected, but the refresh that registers its tools here has not run yet.
-		for (const tool of manager.getTools(toolSession.mcpToolScope)) {
+		for (const tool of manager.getTools(toolSession?.mcpToolScope)) {
 			if (tool.mcpServerName && !this.getToolByName(tool.name)) servers.add(tool.mcpServerName);
 		}
 		if (servers.size === 0) return false;

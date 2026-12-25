@@ -313,6 +313,7 @@ export class TanCommandController {
 								hasUI: false,
 								enableMCP: false,
 								mcpTools: mcpFollower?.proxyTools(),
+								mcpToolSource: mcpManager,
 								mcpToolScope: mcpFollower?.scope,
 								syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 								enableLsp,

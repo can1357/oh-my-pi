@@ -1055,6 +1055,8 @@ export interface CreateAgentSessionOptions {
 	 * entry keeps precedence and drops the proxy. Ignored for restricted sessions.
 	 */
 	mcpTools?: CustomTool[];
+	/** Manager {@link mcpTools} follow when {@link enableMCP} is `false`; see `ToolSession.mcpToolSource`. */
+	mcpToolSource?: ToolSession["mcpToolSource"];
 	/** This session's view of {@link mcpManager} when it shares one it does not own (subagents); see `MCPManagerApi.getTools`. */
 	mcpToolScope?: MCPToolScope;
 	/** Refreshes this session's MCP tools from {@link mcpManager}'s current view at once; set by the follower of a shared manager (`ToolSession.syncMCPTools`). */
@@ -3422,6 +3424,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
+		toolSession.mcpToolSource = options.mcpToolSource;
 		toolSession.mcpToolScope = options.mcpToolScope;
 		toolSession.mcpServers = mcpServers;
 		toolSession.syncMCPTools = options.syncMCPTools;
