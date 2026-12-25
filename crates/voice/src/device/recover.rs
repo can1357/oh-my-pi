@@ -176,15 +176,15 @@ mod tests {
 				)
 			});
 			// The first reopen is immediate, the second waits a minute.
-			for _ in 0..2 {
-				losses
-					.recv_timeout(Duration::from_secs(5))
-					.expect("the first loss reopens at once");
-			}
+			let reopened = (0..2).try_for_each(|_| losses.recv_timeout(Duration::from_secs(5)));
 			thread::sleep(POLL);
 			let stopping = Instant::now();
+			// Before any assertion: the scope joins the worker even when one
+			// fails.
 			stop.store(true, Ordering::Release);
-			assert_eq!(worker.join().unwrap(), Ok(()));
+			let ended = worker.join().unwrap();
+			assert_eq!(reopened, Ok(()), "the first loss reopens at once");
+			assert_eq!(ended, Ok(()));
 			assert!(stopping.elapsed() < Duration::from_secs(10), "stop waited out the backoff");
 		});
 		assert!(losses.try_recv().is_err(), "reopened after stop");
