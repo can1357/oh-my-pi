@@ -47,6 +47,10 @@ export interface FocusProbe {
 	prompt(id: string, text: string): Promise<void>;
 	/** Release the reply's remaining deltas. */
 	release(): Promise<void>;
+	/** Hold the preparation of every queued batch the session takes for delivery from now on. */
+	holdPreparation(id: string): Promise<void>;
+	/** Let held preparations go on. */
+	releasePreparation(): Promise<void>;
 	report(id: string): Promise<FocusSessionReport>;
 	/** Drop every queued follow-up for good, as queue editing does. */
 	dropFollowUps(id: string): Promise<void>;
@@ -70,6 +74,7 @@ if (!port) throw new Error("fixture must run in a worker");
 
 const sessions = new Map<string, AgentSession>();
 let gate = Promise.withResolvers<void>();
+const preparation = Promise.withResolvers<void>();
 
 function zeroUsage(): AssistantMessage["usage"] {
 	return {
@@ -171,6 +176,17 @@ const probe: FocusProbe = {
 	release: async () => {
 		gate.resolve();
 		gate = Promise.withResolvers<void>();
+	},
+	holdPreparation: async id => {
+		const agent = local(id).agent;
+		const prepare = agent.prepareQueuedMessages;
+		agent.prepareQueuedMessages = async (messages, signal, queue) => {
+			await preparation.promise;
+			return prepare?.(messages, signal, queue);
+		};
+	},
+	releasePreparation: async () => {
+		preparation.resolve();
 	},
 	report: async id => {
 		const session = local(id);
