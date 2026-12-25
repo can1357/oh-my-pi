@@ -152,16 +152,12 @@ function excerptOf(body: string): string {
 	return text.length <= EXCERPT_MAX_CHARS ? text : `${text.slice(0, EXCERPT_MAX_CHARS - 1)}…`;
 }
 
-/** An answer can double as a question. Only a wait before the next direct send can insist on that reply. */
-export interface AnswerMark {
-	seq: number;
-	lastDirectSeq: number;
-}
-
 /** A direct message still waiting for its answer; see {@link IrcBusApi.unansweredSends}. */
 export interface UnansweredSend {
 	/** The agent asked. */
 	to: string;
+	/** Send order distinguishes questions sent in the same millisecond. */
+	seq: number;
 	/** When the latest unanswered message to it went out. */
 	sentAt: number;
 	/** The agent asked sent progress since: it promised a later reply. */
@@ -173,8 +169,9 @@ export interface UnansweredSend {
 	/**
 	 * This message answered what the agent asked, so it may ask nothing back. Unset once `promised`. A message
 	 * that follows up on such an answer asks again: whoever asked first still waits for what it asked for.
+	 * Only a wait before the next direct send can insist on a reply to the answer.
 	 */
-	answer?: AnswerMark;
+	answer?: { lastDirectSeq: number };
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
@@ -423,9 +420,15 @@ export class IrcBus implements IrcBusApi {
 			const { mark } = open;
 			if (!sameGeneration(mark.senderGeneration, sender?.generation)) continue;
 			if (!sameGeneration(mark.recipientGeneration, this.#registry.get(to)?.generation)) continue;
-			const row: UnansweredSend = { to, sentAt: mark.ts, promised: open.promise !== undefined, ask: mark.excerpt };
+			const row: UnansweredSend = {
+				to,
+				seq: mark.seq,
+				sentAt: mark.ts,
+				promised: open.promise !== undefined,
+				ask: mark.excerpt,
+			};
 			if (open.promise !== undefined) row.promise = open.promise;
-			else if (open.answer) row.answer = { seq: mark.seq, lastDirectSeq: this.#lastDirectSeq.get(from) ?? mark.seq };
+			else if (open.answer) row.answer = { lastDirectSeq: this.#lastDirectSeq.get(from) ?? mark.seq };
 			unanswered.push(row);
 		}
 		return unanswered;

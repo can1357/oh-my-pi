@@ -1187,6 +1187,8 @@ describe("wait", () => {
 			const result = await waiting;
 			expect(pending).toBe(false);
 			expect(result.details).toMatchObject({ op: "wait", jobs: [] });
+			// The loop guard must count batches of nothing but waits as empty polls.
+			expect(result).toMatchObject({ useless: true, noop: true });
 		});
 
 		test("a foreground result reaches the model before a reply wait, without spending the question", async () => {
@@ -1417,7 +1419,7 @@ describe("wait", () => {
 			expect(await idleText(childWait())).toContain(OWES_NONE);
 			// A wake relay asks for no reply back; an answer may.
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject(
-				wakeRelay ? [] : [{ to: "Child", answer: { seq: expect.any(Number) } }],
+				wakeRelay ? [] : [{ to: "Child", answer: { lastDirectSeq: expect.any(Number) } }],
 			);
 		});
 
@@ -1521,17 +1523,81 @@ describe("wait", () => {
 			expect(report(await waiting)).toContain(OWES_NONE);
 		});
 
-		test("a peer finishing without a reply does not silently turn a question into a wait for the parent", async () => {
-			const { registry } = registerParentAndChild({ subagent: true });
+		test("a missed reply ends the current wait once, then a subagent can wait for its parent", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
 			const peer = new LiveSession();
 			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer.session });
+			const tool = new WaitTool(session(quietManager(), "Child"));
 			await send("Child", "Peer", "which interface?");
-			const waiting = childWait();
+			const waiting = tool.execute("question", {});
 			expect(await stillPending(waiting)).toBe(true);
 			peer.endTurn();
 			const stuck = await stillPending(waiting);
 			if (stuck) await answer();
 			expect(report(await waiting)).toContain("`Peer` finished its turn without replying");
+			const next = tool.execute("parent", {});
+			expect(registry.awaits.blocksOn("Child", "Main", 0)).toBe(true);
+			expect(await blocksUntilAnswer(next, child, "go")).toMatchObject([{ from: "Main", body: "go" }]);
+		});
+
+		test("waiting again after answering a peer can return to the parent when the peer stops", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
+			const peer = new LiveSession();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer.session });
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			await send("Peer", "Child", "which branch?");
+			await send("Child", "Peer", "main");
+			expect(report(await tool.execute("notice", {}))).toContain("owe you no reply");
+			const followUp = tool.execute("follow-up", {});
+			expect(await stillPending(followUp)).toBe(true);
+			peer.endTurn();
+			expect(await idleText(followUp)).toContain("`Peer` finished its turn without replying");
+			expect(await blocksUntilAnswer(tool.execute("parent", {}), child, "go")).toMatchObject([
+				{ from: "Peer" },
+				{ from: "Main", body: "go" },
+			]);
+		});
+
+		test("a stopped peer is reported once per send even for two questions in one millisecond", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
+			const peer = new LiveSession();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer.session });
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+			await send("Child", "Peer", "which branch?");
+			peer.endTurn();
+			expect(report(await tool.execute("stopped", {}))).toContain("`Peer` finished its turn without replying");
+			expect(await blocksUntilAnswer(tool.execute("parent", {}), child, "ask again")).toMatchObject([
+				{ from: "Main" },
+			]);
+			peer.isStreaming = true;
+			await send("Child", "Peer", "which file?");
+			const retry = tool.execute("retry", {});
+			expect(await stillPending(retry)).toBe(true);
+			peer.endTurn();
+			if (await stillPending(retry)) await answer();
+			expect(report(await retry)).toContain("`Peer` finished its turn without replying");
+		});
+
+		test("a late progress note reopens a missed reply until the peer disappears", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
+			const peer = new LiveSession();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer.session });
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			await send("Child", "Peer", "which branch?");
+			peer.endTurn();
+			expect(report(await tool.execute("stopped", {}))).toContain("`Peer` finished its turn without replying");
+			peer.isStreaming = true;
+			await send("Peer", "Child", "checking", { progress: true });
+			const waiting = tool.execute("promised", {});
+			expect(registry.awaits.blocksOn("Child", "Peer", 0)).toBe(true);
+			registry.unregister("Peer");
+			if (await stillPending(waiting)) await answer();
+			expect(report(await waiting)).toContain("`Peer` finished its turn without replying");
+			expect(await blocksUntilAnswer(tool.execute("parent", {}), child, "go")).toMatchObject([
+				{ from: "Peer", progress: true },
+				{ from: "Main", body: "go" },
+			]);
 		});
 
 		test("a replacement agent does not inherit the previous generation's question", async () => {
@@ -1675,7 +1741,14 @@ describe("wait", () => {
 			await send("Child", "Main", "checking", { progress: true });
 			IrcBus.recordReply("Child", "Main");
 			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([
-				{ to: "Child", sentAt: expect.any(Number), promised: true, ask: "which codeword?", promise: "checking" },
+				{
+					to: "Child",
+					seq: expect.any(Number),
+					sentAt: expect.any(Number),
+					promised: true,
+					ask: "which codeword?",
+					promise: "checking",
+				},
 			]);
 		});
 

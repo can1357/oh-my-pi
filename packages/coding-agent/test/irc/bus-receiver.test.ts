@@ -64,7 +64,7 @@ describe("IrcBus receivers", () => {
 		});
 		await bus.send({ from: "A", to: "B", body: "which branch?" });
 		expect(bus.unansweredSends("A", 0)).toEqual([]);
-		expect(bus.unansweredSends("B", 0)).toMatchObject([{ to: "A", answer: { seq: expect.any(Number) } }]);
+		expect(bus.unansweredSends("B", 0)).toMatchObject([{ to: "A", answer: { lastDirectSeq: expect.any(Number) } }]);
 	});
 
 	it("keeps a follow-up question open when all three deliveries finish in reverse order", async () => {
@@ -80,7 +80,7 @@ describe("IrcBus receivers", () => {
 		await bus.send({ from: "A", to: "B", body: "which branch?" });
 		expect(bus.unansweredSends("B", 0)).toEqual([]);
 		expect(bus.unansweredSends("A", 0)).toEqual([
-			{ to: "B", sentAt: expect.any(Number), ask: "which file?", promised: false },
+			{ to: "B", seq: expect.any(Number), sentAt: expect.any(Number), ask: "which file?", promised: false },
 		]);
 	});
 
@@ -100,7 +100,7 @@ describe("IrcBus receivers", () => {
 		finish.resolve();
 		expect((await failed).outcome).toBe("failed");
 		expect(bus.unansweredSends("B", 0)).toEqual([
-			{ to: "A", sentAt: expect.any(Number), ask: "which file?", promised: false },
+			{ to: "A", seq: expect.any(Number), sentAt: expect.any(Number), ask: "which file?", promised: false },
 		]);
 	});
 });

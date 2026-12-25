@@ -2,7 +2,6 @@ Wait only when blocked with nothing else to do.
 Blocks on background jobs/services you started, or on the answer to a question you sent this run{% if subagent %}, or on your parent's next message{% endif %}.
 Nothing you started running and no answer owed? Returns at once; so does a wait on an agent that is idle with nothing to wake it, or that is waiting on you.
 - MUST wait only on your own jobs/services, or rarely the answer to a question that blocks you.
-- Call `wait` alone for a message. In a batch it only blocks on jobs or services.
 - NEVER wait for another agent's progress or for messages nobody owes you.
 - Agent you wait on is waiting on you? Answer it first.
 - Result in, other jobs still running? SHOULD act on it before waiting again.
