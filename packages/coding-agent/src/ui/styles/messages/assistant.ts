@@ -112,14 +112,14 @@ interface ReplyFrame {
 // The markdown renderer already reuses the settled paragraphs of the open block. Earlier message
 // blocks (often the entire thinking trace) are *not* streams: keep their final render with the node.
 const kCompleted = Symbol("omp.assistant.completed-markdown");
-const linkTargetIds = new WeakMap<ReadonlyMap<string, string>, string>();
-let nextLinkTargetId = 0;
+const linkTargetKeys = new WeakMap<ReadonlyMap<string, string>, string>();
 
 function linkTargetKey(links: ReadonlyMap<string, string>): string {
-	let key = linkTargetIds.get(links);
+	let key = linkTargetKeys.get(links);
 	if (key === undefined) {
-		key = `omp.assistant:${++nextLinkTargetId}`;
-		linkTargetIds.set(links, key);
+		// Transcript rebuilds allocate equal maps; their entries still identify the resolver's outputs.
+		key = `omp.assistant:${JSON.stringify([...links])}`;
+		linkTargetKeys.set(links, key);
 	}
 	return key;
 }
