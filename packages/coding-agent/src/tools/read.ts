@@ -2872,14 +2872,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
 				const archiveSubPath = located
 					? { path: archivePath.archiveSubPath, sel: located.sel }
-					: splitPathAndSel(archivePath.archiveSubPath);
+					: archivePath.archiveSubPath
+						? splitPathAndSel(archivePath.archiveSubPath)
+						: { path: "", sel: literalSplit.sel };
 				// Only a resolved archive needs the member reader and its index cache.
 				const { readArchive } = await import("./read-archive");
 				return readArchive(
 					this.session,
-					located?.url ?? readPath,
+					located?.url ?? (archivePath.archiveSubPath ? readPath : literalSplit.path),
 					archiveSubPath.sel,
-					{ ...archivePath, archiveSubPath: archiveSubPath.path },
+					{
+						...archivePath,
+						archiveSubPath: archiveSubPath.path,
+						jsonSelector: archivePath.jsonSelector ?? located?.jsonSelector,
+					},
 					options => this.#readPdfPageScreenshot(options),
 					async options => {
 						const { content, details, sourcePath } = await this.#loadImageContent(options);

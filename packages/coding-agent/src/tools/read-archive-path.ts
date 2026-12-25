@@ -1,11 +1,15 @@
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
+	type ArchivePathCandidate,
 	archiveFormatFromPath,
 	parseArchivePathCandidates,
+	SINGLE_STREAM_EXTENSION_ALTERNATION,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
 import type { ToolSession } from "../sdk";
 import { resolveReadPath } from "./path-utils";
+import { type JsonSelector, parseJsonSelector } from "./read-json";
 import {
 	findSuffixMatchCached,
 	isNotFoundError,
@@ -21,10 +25,39 @@ export interface ResolvedArchiveReadPath {
 	suffixResolution?: { from: string; to: string };
 	/** Container format, when the file's extension does not name it (`report.docx:word/document.xml`). */
 	format?: ArchiveFormat;
+	/** Parsed JSON selector from a bare single-stream query (`example.json.gz?q=.ok`). */
+	jsonSelector?: JsonSelector;
 }
 
 /** ZIP-container documents followed by a `:member` part (`doc.docx:word/document.xml`); bare reads convert to text. */
 const ZIP_DOCUMENT_MEMBER_RE = /\.(?:docx|docm|dotx|xlsx|xlsm|pptx|pptm|odt|ods|odp|epub)(?=:)/gi;
+/** Bare `?` selector boundary on single-stream compressed files (`example.json.gz?q=.ok`). */
+const SINGLE_STREAM_QUERY_RE = new RegExp(`(?:${SINGLE_STREAM_EXTENSION_ALTERNATION})(?=\\?)`, "gi");
+
+/**
+ * Bare `?` JSON-selector candidates on single-stream compressed files. Only
+ * recognized JSON selectors qualify, so literal names like `report.gz?download=1`
+ * are never treated as archives.
+ */
+function parseSingleStreamQueryCandidates(readPath: string): (ArchivePathCandidate & { jsonSelector: JsonSelector })[] {
+	const queryPath = splitPathAndSel(readPath).path;
+	const normalized = queryPath.replace(/\\/g, "/");
+	const seen = new Set<string>();
+	const candidates: (ArchivePathCandidate & { jsonSelector: JsonSelector })[] = [];
+	for (const match of normalized.matchAll(SINGLE_STREAM_QUERY_RE)) {
+		const index = match.index;
+		// `.tar.gz` is a compound container, not a single stream.
+		if (normalized.slice(0, index).toLowerCase().endsWith(".tar")) continue;
+		const end = index + match[0].length;
+		const jsonSelector = parseJsonSelector(queryPath.slice(end + 1));
+		if (!jsonSelector) continue;
+		const archivePath = queryPath.slice(0, end);
+		if (seen.has(archivePath)) continue;
+		seen.add(archivePath);
+		candidates.push({ archivePath, subPath: "", jsonSelector });
+	}
+	return candidates.sort((left, right) => right.archivePath.length - left.archivePath.length);
+}
 
 /** Whether the file's first `length` bytes sniff as `format`; an unreadable file does not. */
 async function hasMagic(absolutePath: string, format: ArchiveFormat, length: number): Promise<boolean> {
@@ -72,11 +105,18 @@ export async function resolveArchiveReadPath(
 	suffixCache: SuffixMatchCache,
 	signal?: AbortSignal,
 ): Promise<ResolvedArchiveReadPath | null> {
-	for (const { archivePath, subPath } of parseArchivePathCandidates(readPath)) {
+	const candidates: (ArchivePathCandidate & { jsonSelector?: JsonSelector })[] = parseArchivePathCandidates(readPath);
+	if (readPath.includes("?")) {
+		candidates.push(...parseSingleStreamQueryCandidates(readPath));
+	}
+	for (const { archivePath, subPath, jsonSelector } of candidates) {
 		const archiveSubPath = archivePath === readPath ? "" : subPath;
+		const resolvedSelector = jsonSelector ? { jsonSelector } : undefined;
 		const absolutePath = await resolveReadPath(archivePath, session.cwd);
 		try {
-			if (await isClaimedArchive(archivePath, absolutePath)) return { absolutePath, archiveSubPath };
+			if (await isClaimedArchive(archivePath, absolutePath)) {
+				return { absolutePath, archiveSubPath, ...resolvedSelector };
+			}
 			continue;
 		} catch (error) {
 			if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
@@ -89,6 +129,7 @@ export async function resolveArchiveReadPath(
 					absolutePath: suffixMatch.absolutePath,
 					archiveSubPath,
 					suffixResolution: { from: archivePath, to: suffixMatch.displayPath },
+					...resolvedSelector,
 				};
 			}
 		} catch (error) {

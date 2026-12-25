@@ -1,7 +1,13 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { formatBytes, type ImageMetadata, parseImageMetadata, TempDir } from "@oh-my-pi/pi-utils";
-import { type ArchiveFormat, type ArchiveReader, formatArchiveEntryLines, openArchive } from "@oh-my-pi/pi-utils/ar";
+import {
+	type ArchiveFormat,
+	type ArchiveReader,
+	formatArchiveEntryLines,
+	isSingleStreamFormat,
+	openArchive,
+} from "@oh-my-pi/pi-utils/ar";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
@@ -102,10 +108,21 @@ export async function readArchive(
 	let node = archive.getNode(archiveSubPath);
 	// A literal member containing `?` wins; only a miss admits a JSON query.
 	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
-	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
+	let jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
 	if (jsonTarget && jsonSelector) {
 		archiveSubPath = jsonTarget.jsonPath;
 		node = archive.getNode(archiveSubPath);
+	}
+	// A bare `?` selector on a single-stream compressed file (`example.json.gz?q=.ok`)
+	// targets the sole decompressed stem member, not a member path. A stream
+	// holding a tar keeps the root node so the directory branch rejects the
+	// selector even when the tar has one entry.
+	if (archiveSubPath === "" && isSingleStreamFormat(archive.format) && resolvedArchivePath.jsonSelector) {
+		jsonSelector ??= resolvedArchivePath.jsonSelector;
+		if (archive.singleStreamMemberPath !== undefined) {
+			archiveSubPath = archive.singleStreamMemberPath;
+			node = archive.getNode(archiveSubPath);
+		}
 	}
 	if (!node && archiveSubPath) {
 		// `archive.zip:500` / `archive.zip:raw`: a subPath naming no member is a selector on the archive root.

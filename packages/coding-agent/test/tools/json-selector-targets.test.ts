@@ -6,11 +6,13 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { resolveLocalUrlToPath } from "../../src/internal-urls";
 import type { ToolSession } from "../../src/sdk";
 import { ReadTool } from "../../src/tools/read";
+import { WriteTool } from "../../src/tools/write";
 import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 describe("JSON selector target admission", () => {
 	let dir: string;
 	let tool: ReadTool;
+	let writeTool: WriteTool;
 
 	beforeAll(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-json-target-"));
@@ -19,6 +21,7 @@ describe("JSON selector target admission", () => {
 			getSessionSpawns: () => "*",
 		});
 		tool = new ReadTool(session);
+		writeTool = new WriteTool(session);
 	});
 
 	afterAll(async () => {
@@ -105,6 +108,59 @@ describe("JSON selector target admission", () => {
 				);
 			}
 		});
+
+		it("queries a single-stream gzip JSON file and applies trailing line selectors", async () => {
+			const gzPath = path.join(dir, "example.json.gz");
+			await Bun.write(gzPath, Bun.gzipSync(Buffer.from(JSON.stringify({ ok: true, items: [1, 2, 3] }))));
+			expect(textOf(await tool.execute("gzip-query", { path: `${gzPath}?q=.ok` }))).toBe("true");
+			expect(textOf(await tool.execute("gzip-member-query", { path: `${gzPath}:example.json?q=.ok` }))).toBe("true");
+			expect(textOf(await tool.execute("gzip-query-line", { path: `${gzPath}?q=.items[]:raw:2` }))).toBe("2\n");
+			expect(
+				textOf(await tool.execute("gzip-compact-query-line", { path: `${gzPath}?q=.items[]&compact=true:raw:2` })),
+			).toBe("2\n");
+		});
+
+		it("rejects JSON queries on gzip-compressed tar archives even with one member", async () => {
+			const oneTarGz = path.join(dir, "one.gz");
+			await writeArchive(oneTarGz, "tar.gz", [["unrelated.json", '{"ok":true}']]);
+			const twoTarGz = path.join(dir, "two.gz");
+			await writeArchive(twoTarGz, "tar.gz", [
+				["a.json", '{"ok":true}'],
+				["b.json", '{"ok":false}'],
+			]);
+			for (const tarGzPath of [oneTarGz, twoTarGz]) {
+				await expect(tool.execute("tar-gz-query", { path: `${tarGzPath}?q=.ok` })).rejects.toThrow(
+					"JSON selectors require a text archive member, not a directory.",
+				);
+			}
+		});
+
+		it("does not treat non-selector .gz? suffixes as archives on read", async () => {
+			const gzPath = path.join(dir, "report.gz");
+			await Bun.write(gzPath, Bun.gzipSync(Buffer.from('{"ok":true}')));
+			await expect(tool.execute("gz-download-param", { path: `${gzPath}?download=1` })).rejects.toThrow(
+				/ENOENT|not found/i,
+			);
+		});
+
+		it.skipIf(process.platform === "win32")(
+			"writes literal POSIX .gz? filenames instead of rejecting them as empty archive members",
+			async () => {
+				const literalPath = path.join(dir, "report.gz?download=1");
+				await writeTool.execute("write-literal-gz-query", { path: literalPath, content: "literal payload\n" });
+				expect(await Bun.file(literalPath).text()).toBe("literal payload\n");
+			},
+		);
+	});
+
+	it("preserves JSON queries on plain-text files whose extension overlaps an archive format", async () => {
+		const textA = path.join(dir, "config.json.a");
+		await Bun.write(textA, '{"ok":true}');
+		expect(textOf(await tool.execute("json-dot-a", { path: `${textA}?q=.ok` }))).toBe("true");
+
+		const textLib = path.join(dir, "config.json.lib");
+		await Bun.write(textLib, '{"ok":true}');
+		expect(textOf(await tool.execute("json-dot-lib", { path: `${textLib}?q=.ok` }))).toBe("true");
 	});
 
 	it("queries a located skill file while preserving its internal source identity", async () => {
