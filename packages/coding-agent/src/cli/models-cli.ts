@@ -17,6 +17,7 @@ import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
+import { registerCliProviders } from "../extensibility/extensions/builtin";
 import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { SessionManager } from "../session/session-manager";
@@ -240,10 +241,11 @@ export interface RunModelsListingOptions {
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
 	const { modelRegistry, cwd, action = "ls", additionalExtensionPaths = [] } = options;
 	const discover = !options.disableExtensionDiscovery;
+	const eventBus = new EventBus();
 	const extensionsResult = await discoverAndLoadExtensions(
 		discover ? [...additionalExtensionPaths, ...(options.settingsExtensions ?? [])] : additionalExtensionPaths,
 		cwd,
-		new EventBus(),
+		eventBus,
 		discover ? (options.disabledExtensionIds ?? []) : undefined,
 		{ ambient: discover, includeAmbientHooks: false },
 	);
@@ -257,16 +259,12 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 		for (const { path: extPath, error } of errors) {
 			process.stderr.write(`Failed to load extension: ${extPath}: ${error}\n`);
 		}
-		// Mirror sdk.ts: drain pending provider registrations into the registry.
-		const activeSources = extensions.map(extension => extension.path);
-		modelRegistry.syncExtensionSources(activeSources);
-		modelRegistry.clearSourceRegistrations(new Set(activeSources));
-		for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
-			modelRegistry.registerProvider(name, config, sourceId);
-		}
-		runtime.pendingProviderRegistrations = [];
-		// Discover runtime (extension) provider catalogs now that they are registered.
-		await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
+		await registerCliProviders(
+			modelRegistry,
+			extensionsResult,
+			action === "refresh" ? "online" : "online-if-uncached",
+			options.pattern,
+		);
 
 		for (const warning of modelRegistry.drainConfigWarnings()) {
 			process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);

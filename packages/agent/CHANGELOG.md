@@ -4,6 +4,7 @@
 
 ### Added
 
+- Compaction can pass the session working directory to summary requests through `SummaryOptions.cwd` ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 - Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 

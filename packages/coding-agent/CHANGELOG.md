@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Added harness-neutral prompting and all native subagent types, including coding aliases, browser, image-generator, and self through the equivalent coding profile ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
+- Fixed Antigravity chat rejecting `manage_task` and `invoke_subagent` by allowing orchestration and read-only tools, with an explicit read-only research subagent profile ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
@@ -14,6 +16,8 @@
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 ### Added
 
+- Added the built-in `antigravity` provider backed by official `agy` ACP, with persistent per-session hosts, isolated multi-account sign-in, quota-aware rotation, standard OMP tool cards, and Agent Hub subagent rows ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
+- Added one-time migration of existing `antigravity-cli` OAuth accounts without a browser login, with explicit selector migration documented in settings ([#23629](https://github.com/can1357/oh-my-pi/pull/23629) by [@itskaism](https://github.com/itskaism)).
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))

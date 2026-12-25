@@ -780,6 +780,7 @@ export interface SummaryOptions {
 	liveEffort?: { effort: Effort | undefined };
 	/** Session routing key for remote compaction transports with sticky provider sessions. */
 	sessionId?: string;
+	cwd?: string;
 	/** Prompt-cache key for conventional summary requests, gated against the summarizing model. */
 	promptCacheKey?: string;
 	/**
@@ -1113,6 +1114,7 @@ function completeSummaryPrompt(
 			metadata: options?.metadata,
 			fetch: options?.fetch,
 			sessionId: options?.sessionId,
+			cwd: options?.cwd,
 			promptCacheKey: options?.promptCacheKey,
 			cacheAffinitySessionId: options?.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
@@ -1412,6 +1414,7 @@ async function generateShortSummary(
 					metadata: options?.metadata,
 					fetch: options?.fetch,
 					sessionId: options?.sessionId,
+					cwd: options?.cwd,
 					promptCacheKey: options?.promptCacheKey,
 					cacheAffinitySessionId: options?.cacheAffinitySessionId,
 					providerSessionState: options?.providerSessionState,

@@ -6,7 +6,7 @@ auth "antigravity-cli" {
 	name "Antigravity CLI (Gemini, Claude, GPT-OSS)"
 	connected-name "Antigravity CLI"
 	logo "google-antigravity"
-	login-warning "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login."
+	login-warning "Compatibility provider for migration. Prefer antigravity; existing OAuth credentials are imported once without a browser login. Account-safety guarantees are not implied."
 	login "custom" hook="antigravity-cli"
 	refresh hook="antigravity-cli"
 	api-key-format "structured"

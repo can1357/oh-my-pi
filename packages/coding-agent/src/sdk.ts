@@ -161,6 +161,14 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
+import {
+	bindBuiltinChatModel,
+	builtinProviderSource,
+	createBuiltinHookLoader,
+	pendingBuiltinDefault,
+	registerCliProviders,
+	registerSessionBuiltinProviders,
+} from "./extensibility/extensions/builtin";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
@@ -1416,11 +1424,19 @@ export async function loadCliExtensionProviders(
 ): Promise<void> {
 	const eventBus = new EventBus();
 	const extensionsResult = await loadSessionExtensions(options, cwd, settings, eventBus);
+	if (!options.skipInvalid) {
+		await registerCliProviders(
+			modelRegistry,
+			extensionsResult,
+			options.discoverModels === false ? false : "online-if-uncached",
+		);
+		return;
+	}
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
 	const pending = extensionsResult.runtime.pendingProviderRegistrations;
-	const registrations = options.skipInvalid ? await usableProviderRegistrations(pending, settings) : pending;
+	const registrations = await usableProviderRegistrations(pending, settings);
 	for (const { name, config, sourceId } of registrations) {
 		modelRegistry.registerProvider(name, config, sourceId);
 	}
@@ -2285,6 +2301,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? [options.modelPattern.trim()]
 			: [];
 	const hasExplicitModel = options.model !== undefined || deferredModelPatterns.length > 0;
+	const settingsSeed =
+		options.modelFromSettings && options.scopedModelsFromSettings && deferredModelPatterns.length === 0
+			? options.model
+			: undefined;
 	const hydrateStartupModelCaches =
 		options.hydrateStartupModelCaches ?? modelRegistry.createStartupModelCacheHydrator();
 	const startStartupModelCacheHydration = (providers?: ReadonlySet<string>) => {
@@ -2736,7 +2756,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// so the final model's own defaults aren't masked by an earlier fallback
 	// model's.
 	const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
-		let level = options.thinkingLevel;
+		const replacedSeed = settingsSeed !== undefined && defaultRoleSpec.model !== undefined;
+		let level = replacedSeed && options.thinkingLevelFromSettings ? undefined : options.thinkingLevel;
 		if (level === undefined && hasExistingSession && hasThinkingEntry) {
 			level =
 				parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
@@ -2747,9 +2768,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		if (level !== undefined) return level;
 		const roleLevel =
-			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
-				? defaultRoleSpec.thinkingLevel
-				: undefined;
+			!hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel ? defaultRoleSpec.thinkingLevel : undefined;
 		const presetLevel =
 			sessionModelPreset && !hasThinkingEntry ? sessionModelPresetThinkingLevel(settings) : undefined;
 		return newSessionThinkingLevel(
@@ -3711,15 +3730,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// extensions are available for model selection on session resume / fallback.
 		if (!restrictToolNames) {
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
+			const reloadedSources = new Set(activeExtensionSources);
+			// A child using a different model must not evict the parent's built-in provider.
+			activeExtensionSources.push(builtinProviderSource);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
-			modelRegistry.clearSourceRegistrations(new Set(activeExtensionSources));
+			modelRegistry.clearSourceRegistrations(reloadedSources);
 		}
-		if (extensionsResult.runtime.pendingProviderRegistrations.length > 0) {
-			for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
+		const registrations = extensionsResult.runtime.pendingProviderRegistrations;
+		if (registrations.length > 0) {
+			for (const { name, config, sourceId } of registrations) {
 				modelRegistry.registerProvider(name, config, sourceId);
 			}
 			extensionsResult.runtime.pendingProviderRegistrations = [];
 		}
+		registerSessionBuiltinProviders(
+			modelRegistry,
+			settings,
+			model?.provider,
+			hasExplicitModel && !settingsSeed ? deferredModelPatterns : defaultRoleValue,
+			sessionModelStrings,
+			options.modelPatternParentFallback,
+			registrations,
+		);
 		// Hydrate cached runtime (extension) provider catalogs before model
 		// resolution. Dynamic-only providers have no synchronous registration side
 		// effect, so a cold --model/provider resume must see the same fresh SQLite
@@ -4148,6 +4180,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		let seedIndex: number | undefined;
+		if ((!hasExplicitModel || settingsSeed) && restoredSessionModelIndex < 0 && defaultRoleValue) {
+			if (settingsSeed) {
+				seedIndex = resolveModelRoleValue(defaultRoleValue, [settingsSeed], {
+					settings,
+					matchPreferences: modelMatchPreferences,
+				}).matchedPatternIndex;
+			}
+			const pending = pendingBuiltinDefault(
+				modelRegistry,
+				settings,
+				settingsSeed ? (seedIndex ?? 0) : defaultRoleSpec.matchedPatternIndex,
+			);
+			if (pending) {
+				await pending;
+				// Re-run the normal ordered, scope-aware resolver even if a later pattern matched early.
+				model = undefined;
+			}
+		}
+
 		// Fall back to first available model with a valid API key, honoring the
 		// path-scoped `enabledModels` allow-list when configured. Skip when the
 		// user explicitly requested a model via --model that wasn't found.
@@ -4165,7 +4217,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// a stray `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` is in the environment.
 			// (issues #3569, #6162)
 			const tryResolveDefaultRole = async (): Promise<boolean> => {
-				if (hasExplicitModel) return false;
+				if (hasExplicitModel && !settingsSeed) return false;
 				// Re-resolve the allowed set: extension factories and discovery
 				// refreshes above may have registered models not visible earlier.
 				const fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
@@ -4174,6 +4226,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					matchPreferences: modelMatchPreferences,
 				});
 				if (!reResolvedRoleSpec.model) return false;
+				if (seedIndex !== undefined && (reResolvedRoleSpec.matchedPatternIndex ?? seedIndex) >= seedIndex)
+					return false;
 				defaultRoleSpec = reResolvedRoleSpec;
 				const resolvedDefaultModel = reResolvedRoleSpec.model;
 				model = resolvedDefaultModel;
@@ -4262,7 +4316,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return false;
 			};
 
-			await tryResolveDefaultRole();
+			if (!(await tryResolveDefaultRole())) model = settingsSeed;
 
 			if (!model) {
 				let fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
@@ -4349,11 +4403,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		if (model) {
-			const selectedModel = model;
+			const selectedModel = bindBuiltinChatModel(modelRegistry, model);
 			const refreshedModel = await logger.time("refreshInitialModelMetadata", () =>
 				modelRegistry.refreshSelectedModelMetadata(selectedModel),
 			);
-			if (refreshedModel !== selectedModel) {
+			if (refreshedModel !== model) {
 				model = refreshedModel;
 				adoptThinkingForModel(refreshedModel);
 			}
@@ -4385,6 +4439,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				logger.error("Failed to load custom command", { path, error });
 			}
 		}
+
+		const loadBuiltinHooks = createBuiltinHookLoader(extensionsResult, cwd, eventBus);
+		await loadBuiltinHooks(model);
 
 		// The runner is created unconditionally — even with zero extensions loaded — because the
 		// `ExtensionToolWrapper` installed below is the only place the per-tool approval gate runs.
@@ -5628,6 +5685,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const mainReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
+			const binding = loadBuiltinHooks(model, extensionRunner);
+			if (binding) await binding;
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
 		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {

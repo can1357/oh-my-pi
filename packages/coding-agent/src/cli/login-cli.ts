@@ -32,7 +32,7 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
 		// Extensions may register OAuth providers; load them so they are listed.
-		await loadCliExtensionProviders(modelRegistry, settings, cwd);
+		await loadCliExtensionProviders(modelRegistry, settings, cwd, { discoverModels: false });
 
 		const providers = getOAuthProviders().filter(p => p.available);
 		// The picker offers listed logins; an id given outright may name any of them.

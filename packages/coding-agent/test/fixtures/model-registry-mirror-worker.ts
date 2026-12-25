@@ -2,6 +2,7 @@ import { type MessagePort, parentPort } from "node:worker_threads";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import type { SessionCredential } from "@oh-my-pi/pi-ai/auth/affinity";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
@@ -26,6 +27,7 @@ export interface MirrorProbe {
 	find(registry: ModelRegistry, provider: string, id: string): Promise<string | undefined>;
 	available(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
 	apiKey(registry: ModelRegistry, provider: string): Promise<string | undefined>;
+	sticky(registry: ModelRegistry, provider: string, sessionId: string): Promise<SessionCredential | undefined>;
 	/** `hasConfiguredAuth` of `provider/id` on the mirror: the pre-flight every model switch runs. */
 	hasConfiguredAuth(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
 	/**
@@ -114,6 +116,7 @@ const probe: MirrorProbe = {
 	available: async (registry, provider, id) =>
 		registry.getAvailable("all").some(model => model.provider === provider && model.id === id),
 	apiKey: (registry, provider) => registry.getApiKeyForProvider(provider),
+	sticky: async (registry, provider, sessionId) => registry.authStorage.sessions.sticky?.(provider, sessionId),
 	hasConfiguredAuth: async (registry, provider, id) => {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
