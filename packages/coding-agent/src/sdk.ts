@@ -293,6 +293,8 @@ import {
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
+import { defaultCodexAutoRedeemCoordinator } from "./session/codex-auto-reset";
+import { savedResetOutlook } from "./session/saved-reset-outlook";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
@@ -4000,7 +4002,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							error: String(error),
 						});
 					}
-					if (usageHealth?.state === "depleted") {
+					// Keep a preferred model that a saved reset would restore: the session spends the reset before
+					// its first request, and still has a fallback if that fails.
+					let restorable = false;
+					if (
+						(usageHealth?.state === "depleted" || usageHealth?.state === "reserve") &&
+						!retryFallback &&
+						!usageSkips &&
+						(usageReservePolicy === "fail-closed" ||
+							options.modelPatternFallbackRole !== undefined ||
+							expandedModelPatterns.some(entry => entry.retryFallback?.originalSelector === pattern))
+					) {
+						const outlook = await savedResetOutlook({
+							authStorage: modelRegistry.authStorage,
+							settings,
+							model: primary.model,
+							health: usageHealth,
+							coordinator: defaultCodexAutoRedeemCoordinator,
+							sessionId: providerSessionId,
+						});
+						// Used-up quota may also be restored by asking; the reserve question never offers a reset.
+						restorable =
+							outlook === "yes" ||
+							(outlook === "unset" && usageHealth.state === "depleted" && options.hasUI === true);
+					}
+					if (usageHealth?.state === "depleted" && !restorable) {
 						if (usageReservePolicy === "fail-closed") {
 							throw new Error(
 								`Usage depleted for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`,
@@ -4019,6 +4045,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 						if (
 							modelFallbackEnabled &&
+							!restorable &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
 							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
