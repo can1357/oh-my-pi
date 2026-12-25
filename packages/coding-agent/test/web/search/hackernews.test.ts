@@ -182,6 +182,23 @@ describe("Hacker News search provider", () => {
 		expect(response.sources.map(source => source.url.split("=")[1])).toEqual(expected);
 	});
 
+	it("decodes entities once and keeps double-encoded quotes and apostrophes encoded", async () => {
+		const capture = captureFetch({
+			comment: [
+				{
+					objectID: "301",
+					author: "simonw",
+					story_title: "Quoting",
+					comment_text: "He said &amp;quot;hi&amp;quot; and it&amp;#39;s fine.",
+				},
+			],
+		});
+
+		const response = await searchHackerNews(makeParams("quoting", capture.fetchMock));
+
+		expect(response.sources[0]?.snippet).toBe("He said &quot;hi&quot; and it&#39;s fine.");
+	});
+
 	it("surfaces a non-2xx response as a provider error carrying the status", async () => {
 		const failure = searchHackerNews(makeParams("tern", captureFetch({}, 429).fetchMock));
 		await expect(failure).rejects.toBeInstanceOf(SearchProviderError);

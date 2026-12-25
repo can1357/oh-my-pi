@@ -180,4 +180,19 @@ describe("DuckDuckGo web search provider", () => {
 			"https://example.com/undated-span",
 		]);
 	});
+
+	it("decodes entities once and keeps double-encoded markup encoded", async () => {
+		const response = await searchPage(
+			[
+				resultBlock(
+					"https://example.com/tag",
+					"Tag &amp;lt;tag&amp;gt; and &amp;#39;ok&amp;#39;",
+					"Snippet &amp;lt;b&amp;gt;ok&amp;lt;/b&amp;gt;",
+				),
+			],
+			"tag",
+		);
+		expect(response.sources[0]?.title).toBe("Tag &lt;tag&gt; and &#39;ok&#39;");
+		expect(response.sources[0]?.snippet).toBe("Snippet &lt;b&gt;ok&lt;/b&gt;");
+	});
 });
