@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Devin SWE-2 Flash's fallback price no longer carries the schedule of the enterprise promo that ended November 18, 2026, so `omp models --json` drops its `timeBased` field. Its list price is unchanged.
+- Devin SWE-2 Flash's fallback price no longer carries the schedule of the enterprise promo that ended November 18, 2026, so `omp models --json` drops its `timeBased` field. Its list price is unchanged ([#24434](https://github.com/can1357/oh-my-pi/pull/24434) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
