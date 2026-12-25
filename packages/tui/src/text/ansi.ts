@@ -52,8 +52,8 @@ export function stripEscapes(text: string): string {
 	return start === 0 ? text : out + text.slice(start);
 }
 
-/** Closes an OSC 8 hyperlink: an empty target, BEL-terminated like the links the renderer opens. */
-export const HYPERLINK_CLOSE = "\x1b]8;;\x07";
+/** Closes an OSC 8 hyperlink: an empty target. */
+export const HYPERLINK_CLOSE = "\x1b]8;;\x1b\\";
 
 /**
  * `text` closed when it ends inside an OSC 8 hyperlink. A cut that lands inside a link otherwise leaves

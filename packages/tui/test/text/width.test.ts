@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { visibleWidth as nativeVisibleWidth } from "@oh-my-pi/pi-natives";
-import { normalizeRow } from "../../src/driver/output/ansi";
-import { hyperlinkOpen, SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
+import { normalizeRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
+import { SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import {
 	align,
 	padTo,
@@ -259,46 +260,69 @@ describe("truncate", () => {
 	});
 });
 
-describe("hyperlink state across a cut", () => {
-	const target = "https://example.com/a/long/target";
-	const open8 = `\x1b]8;;${target}\x07`;
-	const CLOSE8 = "\x1b]8;;\x07";
+describe.each([
+	["BEL", BEL],
+	["ST", ST],
+])("hyperlink state across a cut (%s-terminated)", (_name, terminator) => {
+	const open = `\x1b]8;;https://example.com/a${terminator}`;
+	const close = `\x1b]8;;${terminator}`;
+	const wide = "界".repeat(7);
+	/** Per cell of `row` and of the column drawn after it: `L` opens the link, `.` does not. */
+	const links = (row: string) =>
+		cellRow(`${row}|`)
+			.map(cell => (cell.link ? "L" : "."))
+			.join("");
+	const backgrounds = (row: string) => cellRow(`${row}|`).map(cell => cell.bg);
 
-	it("closes the retained label before native and custom ellipses", () => {
-		const text = `${open8}abcdefghijklmnop${CLOSE8}`;
-		expect(truncate(text, 8)).toBe(`${open8}abcdefg${CLOSE8}…`);
-		expect(truncate(text, 8, "~>")).toBe(`${open8}abcdef${CLOSE8}~>`);
+	// Each width leaves one fill cell where the next wide character does not fit.
+	it.each([
+		["…", 12, "LLLLLLLLLL..."],
+		["...", 12, "LLLLLLLL....."],
+		["", 11, "LLLLLLLLLL.."],
+		["~>", 13, "LLLLLLLLLL...."],
+	])("links the kept text but not the ellipsis %j or the fill", (ellipsis, width, expected) => {
+		const cut = truncate(`${open}${wide}${close}`, width, ellipsis, true);
+		expect(visibleWidth(cut)).toBe(width);
+		expect(links(cut)).toBe(expected);
 	});
 
-	it("keeps a wide-character fill outside the link and inside the row background", () => {
-		const text = `\x1b[41m${open8}${"界".repeat(7)}${CLOSE8}`;
-		const cut = truncate(text, 12, "…", true);
-		expect(cut).toBe(`\x1b[41m${open8}${"界".repeat(5)}${CLOSE8}\x1b[0m\x1b[41m… \x1b[49m`);
-		expect(visibleWidth(cut)).toBe(12);
-		expect(padTo(`${open8}${"界".repeat(7)}${CLOSE8}`, 11)).toBe(`${open8}${"界".repeat(5)}${CLOSE8} `);
+	it.each([
+		["…", 12],
+		["...", 12],
+		["", 11],
+	])("keeps the row background through the ellipsis %j and the fill of a cut link", (ellipsis, width) => {
+		for (const text of [`\x1b[41m${open}${wide}${close}`, `${open}\x1b[41m${wide}\x1b[49m${close}`]) {
+			const cut = truncate(text, width, ellipsis, true);
+			expect(backgrounds(cut)).toEqual([...Array<string>(width).fill("p1"), ""]);
+			expect(links(cut).slice(width - ellipsis.length - 1)).toMatch(/^\.+$/);
+		}
 	});
 
-	it("closes each retained slice independently", () => {
-		const text = `${open8}abcdefghijklmnop${CLOSE8}`;
-		expect(truncateStart(text, 8)).toBe(`…${open8}jklmnop${CLOSE8}`);
-		expect(truncateMiddle(text, 8)).toBe(`${open8}abc${CLOSE8}…${open8}mnop${CLOSE8}`);
-		const middle = truncateMiddle(`${open8}abcdefgh${CLOSE8}ijklmnop`, 8);
-		expect(middle).toContain(`${open8}abc${CLOSE8}…`);
-		expect(hyperlinkOpen(middle)).toBe(false);
+	it("keeps spaces the label itself ends in linked", () => {
+		expect(links(truncate(`${open}ab  ${wide}${close}`, 6, "…", true))).toBe("LLLL...");
 	});
 
-	it("closes a link opened with an ST terminator", () => {
-		const st = `\x1b]8;;${target}\x1b\\abcdefghijklmnop\x1b]8;;\x1b\\`;
-		expect(truncate(st, 6)).toBe(`\x1b]8;;${target}\x1b\\abcde${CLOSE8}…`);
+	it("leaves text without a link, or after a link that closed, unlinked", () => {
+		expect(links(truncate(`\x1b[41m${wide}`, 12, "…", true))).toBe(".............");
+		expect(links(truncate(`${open}界${close}${wide}`, 12, "…", true))).toBe("LL...........");
 	});
 
-	it("does not mistake a tmux DCS payload for a top-level closer", () => {
+	it("closes the head before a middle ellipsis and the tail at the row end", () => {
+		// A style change inside the link keeps the slicer from reaching the link's own closer.
+		const label = "abcd\x1b[1mefgh\x1b[22mijkl";
+		expect(links(truncateMiddle(`${open}${label}${close}mnop`, 8))).toBe("LLL......");
+		expect(links(truncateMiddle(`${open}${label}`, 8))).toBe("LLL.LLLL.");
+		expect(links(truncateStart(`${open}${label}`, 8))).toBe(".LLLLLLL.");
+	});
+
+	it("ignores a closer inside a tmux passthrough", () => {
 		const payload = "\x1bPtmux;\x1b\x1b]8;;\x07\x1b\\";
-		expect(hyperlinkOpen(`${open8}${payload}`)).toBe(true);
+		expect(truncate(`${open}ab${payload}cdefgh${close}`, 5)).toBe(`${open}ab${payload}cd\x1b]8;;\x1b\\…`);
 	});
 
-	it("row normalization does not append a second closer to a cut link", () => {
-		expect(normalizeRow(`${open8}abcdefghijklmnop${CLOSE8}`, 8)).toBe(`${open8}abcdefgh${CLOSE8}`);
+	it("does not close a link the row already closed again when normalizing", () => {
+		expect(normalizeRow(`${open}ab${close}cdefghijkl`, 6)).toBe(`${open}ab${close}cdef`);
+		expect(links(normalizeRow(`${open}abcdefghijkl${close}`, 6))).toBe("LLLLLL.");
 	});
 });
 
