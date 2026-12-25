@@ -626,31 +626,19 @@ describe("edit tool in magic mode", () => {
 		});
 		expect(result.isError).toBeUndefined();
 
-		const callsFor = (file: string) => calls.filter(call => textOf(call.messages[0]!.content).includes(file));
-		const firstCalls = callsFor("first.ts");
-		const secondCalls = callsFor("second.ts");
-		expect(firstCalls).toHaveLength(1);
-		expect(secondCalls).toHaveLength(2);
-		const firstOptions = firstCalls[0]?.options;
-		const secondOptions = secondCalls[0]?.options;
-		expect(firstOptions?.sessionId).toBeDefined();
-		expect(secondOptions?.sessionId).toBeDefined();
-		expect(firstOptions?.sessionId).not.toBe(secondOptions?.sessionId);
-		expect(secondCalls[1]?.options?.sessionId).toBe(secondOptions?.sessionId);
-		expect(firstOptions?.providerSessionState).toBeDefined();
-		expect(secondOptions?.providerSessionState).toBeDefined();
-		expect(firstOptions?.providerSessionState).not.toBe(secondOptions?.providerSessionState);
-		expect(secondCalls[1]?.options?.providerSessionState).toBe(secondOptions?.providerSessionState);
-		for (const call of calls) expect(call.options?.preferWebsockets).toBe(false);
-
-		const firstState = states.get(firstOptions?.sessionId ?? "");
-		const secondState = states.get(secondOptions?.sessionId ?? "");
-		for (const [state, sessionId] of [
-			[firstState, firstOptions?.sessionId],
-			[secondState, secondOptions?.sessionId],
-		] as const) {
-			expect(state?.releaseSession).toHaveBeenCalledWith(sessionId);
-			expect(state?.close).toHaveBeenCalledTimes(1);
+		const [first, second, retry] = ["first.ts", "second.ts"].flatMap(file =>
+			calls.filter(call => textOf(call.messages[0]!.content).includes(file)).map(call => call.options!),
+		);
+		expect(calls).toHaveLength(3);
+		expect(first!.sessionId).not.toBe(second!.sessionId);
+		expect(first!.providerSessionState).not.toBe(second!.providerSessionState);
+		expect(retry!.sessionId).toBe(second!.sessionId);
+		expect(retry!.providerSessionState).toBe(second!.providerSessionState);
+		for (const call of calls) expect(call.options!.preferWebsockets).toBe(false);
+		expect(states.size).toBe(2);
+		for (const [sessionId, state] of states) {
+			expect(state.releaseSession).toHaveBeenCalledWith(sessionId);
+			expect(state.close).toHaveBeenCalledTimes(1);
 		}
 	});
 

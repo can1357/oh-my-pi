@@ -341,24 +341,18 @@ interface Applier {
 	complete(messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage>;
 }
 
-/**
- * Release and close every provider record a finished section retained, so nothing a stateful provider
- * opened for the edit (an Antigravity CLI host process and its conversations, a Codex socket) outlives
- * it. Releasing lets a provider clean up records keyed by the section's throwaway routing id; closing is
- * the fallback for providers without targeted release. A failure of either must not replace the section's
- * own outcome.
- */
-function closeSectionSession(section: SectionSession): void {
-	for (const state of section.providerSessionState.values()) {
+/** End a finished section's provider sessions: release deletes what they stored, close stops what they run. */
+function closeSectionSession({ sessionId, providerSessionState }: SectionSession): void {
+	for (const state of providerSessionState.values()) {
 		try {
-			state.releaseSession?.(section.sessionId);
+			try {
+				state.releaseSession?.(sessionId);
+			} finally {
+				state.close();
+			}
 		} catch (error) {
-			logger.warn("magic edit provider session state release failed", { error: String(error) });
-		}
-		try {
-			state.close();
-		} catch (error) {
-			logger.warn("magic edit provider session state close failed", { error: String(error) });
+			// The edit's own outcome stands.
+			logger.warn("Could not end a magic edit provider session", { error: String(error) });
 		}
 	}
 }
@@ -419,8 +413,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						tools,
 					},
 					{
-						// The credential stays sticky to the calling conversation; the request itself runs as the
-						// section's own provider session, so concurrent sections share no provider state.
+						// The credential stays sticky to the calling conversation.
 						apiKey: registry.resolver(model, sessionId),
 						sessionId: section.sessionId,
 						providerSessionState: section.providerSessionState,
