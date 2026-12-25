@@ -23,6 +23,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { TanResultDetails } from "../session/transcript/messages";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isWaitingOnOwnWork } from "../task/task-details";
+import type { SessionRunState } from "../thread/session-mirror";
 import type { TangentsModel } from "../ui/dock/tangents";
 import type { TanBody, TanCard, TangentView } from "../ui/fleet/tangent";
 import { trayAgentDetail } from "./tray";
@@ -353,7 +354,8 @@ export class TangentFeed {
 		this.schedule();
 	}
 
-	#onRunState(id: string, live: Live, state: "running" | "idle"): void {
+	#onRunState(id: string, live: Live, state: SessionRunState): void {
+		if (state === "paused") return;
 		const asked = this.#asked.get(id);
 		if (state === "running") {
 			if (!live.running) live.start = live.session.runStartedAt ?? Date.now();

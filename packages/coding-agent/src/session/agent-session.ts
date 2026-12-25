@@ -367,6 +367,7 @@ import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
+import type { SessionRunState } from "../thread/session-mirror";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -996,6 +997,8 @@ interface LoopEnd {
 	readonly yielded: boolean;
 	/** `agent_pause` was emitted for this loop. */
 	paused: boolean;
+	/** Run-state listeners were told `paused` for this loop. */
+	awaiting: boolean;
 }
 
 type PostPromptSkipReason = "aborted" | "stale-generation";
@@ -1446,7 +1449,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * is the call's final state, which {@link #recordJobResult} persists.
 	 */
 	#runningJobCalls = new Set<string>();
-	#runStateListeners = new Set<(state: "running" | "idle") => void>();
+	#runStateListeners = new Set<(state: SessionRunState) => void>();
 	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
@@ -5298,7 +5301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#emitRunState(state: "running" | "idle"): void {
+	#emitRunState(state: SessionRunState): void {
 		if (state === "idle") this.#runStartedAt = undefined;
 		else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
@@ -7517,7 +7520,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
-		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
+		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false, awaiting: false };
 		this.#loopEnd = end;
 		if (options?.continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
@@ -7537,6 +7540,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Announce `end` as a pause of the open run, once; `awaiting` when only outside work resumes it. */
 	#pauseLoop(end: LoopEnd, awaiting = false): void {
+		if (awaiting && !end.awaiting) {
+			end.awaiting = true;
+			this.#emitRunState("paused");
+		}
 		if (end.paused) return;
 		end.paused = true;
 		void this.#emitSessionEvent({
@@ -7605,6 +7612,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			activeMessages: [...this.agent.state.messages],
 			yielded: true,
 			paused: false,
+			awaiting: false,
 		};
 		// An agent may start blocking on this one after its loop stopped (a paused run): the
 		// stall guard's notice turn then continues the run, as at the loop's end.
@@ -7757,11 +7765,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Observe run-state transitions: `running` when a run opens, `idle` when it ends
-	 * (just before its `agent_end`) or a transition abandons it. A paused run stays
-	 * `running`. The registry mirrors these into the agent's ref status.
+	 * Observe run-state transitions: `running` when a run opens, `paused` each time its
+	 * turn ends and only outside work can resume it, `idle` when it ends (just before its
+	 * `agent_end`) or a transition abandons it. The registry mirrors these into the agent's
+	 * ref status, where a paused run stays `running`.
 	 */
-	subscribeRunState(listener: (state: "running" | "idle") => void): () => void {
+	subscribeRunState(listener: (state: SessionRunState) => void): () => void {
 		this.#runStateListeners.add(listener);
 		return () => this.#runStateListeners.delete(listener);
 	}

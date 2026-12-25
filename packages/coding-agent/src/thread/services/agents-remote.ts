@@ -112,8 +112,8 @@ export class RemoteAgentRegistry
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
-		return session.subscribeRunState(status => {
-			this.#remote.notify("setStatus", id, status, session);
+		return session.subscribeRunState(state => {
+			if (state !== "paused") this.#remote.notify("setStatus", id, state, session);
 		});
 	}
 

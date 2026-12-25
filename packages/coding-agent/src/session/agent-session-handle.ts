@@ -28,6 +28,7 @@ import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { SessionRunState } from "../thread/session-mirror";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
@@ -156,8 +157,8 @@ export interface AgentSessionHandle {
 	readonly hindsightActive: boolean;
 	/** Subscribe to every session event; returns the unsubscribe function. */
 	subscribe(listener: AgentSessionEventListener): () => void;
-	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */
-	subscribeRunState(listener: (state: "running" | "idle") => void): () => void;
+	/** Subscribe to authoritative run-state transitions; returns the unsubscribe function. */
+	subscribeRunState(listener: (state: SessionRunState) => void): () => void;
 	/** Token, request, tool, and cost totals of the session. */
 	getSessionStats(): SessionStats;
 	/** Advisor overview of the session. */
