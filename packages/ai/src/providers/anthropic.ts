@@ -3148,6 +3148,7 @@ const streamAnthropicOnce = (
 			const result = await AIError.finalize(error, {
 				api: sourceModel.api,
 				provider: sourceModel.provider,
+				model: sourceModel.id,
 				abortTracker: activeAbortTracker,
 				rawRequestDump,
 			});
