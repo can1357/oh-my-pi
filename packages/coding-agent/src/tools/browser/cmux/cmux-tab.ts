@@ -322,7 +322,8 @@ const findElement = spec => {
 		const wanted = spec.value;
 		const scan = root => {
 			for (const el of Array.from(root.querySelectorAll("*"))) {
-				if (el._ariaRef && el._ariaRef.ref === wanted) return el;
+				const issued = el[Symbol.for("omp.ariaRef")];
+				if (issued && issued.ref === wanted && issued.document === document) return el;
 				if (el.shadowRoot) {
 					const found = scan(el.shadowRoot);
 					if (found) return found;

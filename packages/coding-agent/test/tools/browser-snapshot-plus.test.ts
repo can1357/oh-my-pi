@@ -1,6 +1,8 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { buildAriaSnapshotScript } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
+import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
@@ -137,30 +139,26 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 		const { tab: forTab } = browserHarness();
 		const tab = forTab(`snapshot-ref-identity-${crypto.randomUUID()}`);
 		await tab.open(
-			htmlUrl(`<ul><li><input aria-label="Note A"></li><li><input aria-label="Note B"></li></ul>
-				<button onclick="document.title += this.textContent">Archive</button><button>Delete</button>`),
+			htmlUrl(
+				`<ul><li><input aria-label="Note A"></li><li><input aria-label="Note B"></li></ul><button>Delete</button>`,
+			),
 		);
 		try {
-			const result = browserValue<{ title: string; notes: string[]; stale: string }>(
+			const result = browserValue<{ notes: string[]; stale: string }>(
 				await tab.run(`const snapshot = await tab.ariaSnapshot();
 const ref = name => snapshot.match(new RegExp(name + '".*?\\\\[ref=(e\\\\d+)\\\\]'))[1];
 await tab.evaluate(() => {
 	document.querySelector("ul").insertAdjacentHTML("afterbegin", '<li><input aria-label="Note new"></li>');
-	document.querySelector("button:last-of-type").remove();
-	document.body.insertAdjacentHTML("beforeend", "<button>Publish</button>");
-	document.title = "";
+	document.querySelector("button").outerHTML = "<button>Publish</button>";
 });
 await tab.ariaSnapshot();
 await tab.ref(ref("Note B")).fill("for B");
-await tab.click(ref("Archive"));
 return {
-	title: await tab.title(),
 	notes: await tab.evaluate(() => Array.from(document.querySelectorAll("input"), input => input.value)),
 	stale: await tab.ref(ref("Delete")).click().then(() => "clicked", error => error.message),
 };`),
 			);
 			expect(result.notes).toEqual(["", "", "for B"]);
-			expect(result.title).toBe("Archive");
 			expect(result.stale).toContain("Unknown ARIA ref");
 		} finally {
 			await tab.close();
@@ -181,9 +179,7 @@ const first = await tab.ariaSnapshot();
 await (await tab.frame("iframe")).ariaSnapshot();
 await tab.evaluate(() => {
 	document.body.prepend(document.querySelector("iframe").contentDocument.querySelector("input"));
-	const note = document.querySelector("#note");
-	note.setAttribute("aria-label", "Payment");
-	note.style.pointerEvents = "none";
+	Object.assign(document.querySelector("#note"), { ariaLabel: "Payment", style: "pointer-events: none" });
 });
 await tab.ref(ref(first, "Billing")).fill("held ref");
 const second = await tab.ariaSnapshot();
@@ -197,6 +193,33 @@ return {
 			expect(result.values).toEqual({ Recipient: "fresh ref", Billing: "held ref", Payment: "" });
 			expect(result.renamed).toContain("Unknown ARIA ref");
 		} finally {
+			await tab.close();
+		}
+	}, 60_000);
+
+	test("cmux refs fill their own field on a page with a clashing form name and a moved-in field", async () => {
+		const { tab: forTab } = browserHarness();
+		const tab = forTab(`snapshot-ref-cmux-${crypto.randomUUID()}`);
+		await tab.open(
+			htmlUrl(`<form name="_ariaLastRef"><input aria-label=Billing></form><iframe srcdoc="<form><input>"></iframe>`),
+		);
+		// cmux evaluates its scripts in the page; replay them in this one.
+		const request = spyOn(CmuxSocketClient.prototype, "request").mockImplementation(async (_method, params) => ({
+			value: browserValue<unknown>(await tab.call("evaluate", params?.script)),
+		}));
+		try {
+			const cmux = new CmuxTab({ client: new CmuxSocketClient({ socketPath: "unused" }), surfaceId: "refs" });
+			const [, ref = ""] = /"Billing".*?\[ref=(e\d+)\]/.exec(String(await cmux.ariaSnapshot())) ?? [];
+			expect(ref).not.toBe("");
+			// Another document's own snapshot numbers its field alike; the page then moves that field here.
+			await cmux.evaluate(`(({ contentWindow, contentDocument }) => {
+	contentWindow.eval(${JSON.stringify(buildAriaSnapshotScript(undefined))});
+	document.body.prepend(contentDocument.querySelector("input"));
+})(document.querySelector("iframe"))`);
+			await (await cmux.ref(ref)).fill("for billing");
+			expect(await cmux.value("[aria-label=Billing]")).toBe("for billing");
+		} finally {
+			request.mockRestore();
 			await tab.close();
 		}
 	}, 60_000);

@@ -42,7 +42,10 @@ const REF_IDENTITY_EDITS: Array<[string, string]> = [
 	// The module counter restarts with every evaluation of the bundle; counting on the document
 	// never gives a removed element's ref to another one. The expando records that document, since
 	// an element moved here from a frame carries a number this document may have given out too.
-	["(++lastRef)", "(document._ariaLastRef = (document._ariaLastRef ?? 0) + 1), document"],
+	[
+		"(++lastRef)",
+		`(document[Symbol.for("omp.ariaLastRef")] = (document[Symbol.for("omp.ariaLastRef")] ?? 0) + 1), document`,
+	],
 	// Playwright skips elements that take no pointer events before it compares role and name, which
 	// would leave a renamed one its old ref.
 	[
@@ -52,10 +55,12 @@ const REF_IDENTITY_EDITS: Array<[string, string]> = [
     delete ariaNodeElement(ariaNode)._ariaRef;
   if (options.refs === 'interactable' &&`,
 	],
+	// A form or control with a matching `name` shadows a string key on the document or its form.
+	["._ariaRef", `[Symbol.for("omp.ariaRef")]`],
 ];
 
 // Entry wrapping the upstream modules. Always runs Playwright's `ai` mode so every
-// node carries a `[ref=eN]` id; matched nodes get an `_ariaRef` expando, kept while
+// node carries a `[ref=eN]` id; matched nodes get an `omp.ariaRef` symbol expando, kept while
 // snapshots show the element with the same role and name. Installs nothing on `window`.
 const ENTRY_SOURCE = `
 import { generateAriaTree, renderAriaTree } from "./injected/ariaSnapshot";
@@ -77,7 +82,8 @@ function walkElements(fn: (el: Element) => void): void {
 	};
 	walk(document as unknown as { querySelectorAll(s: string): ArrayLike<Element> });
 }
-type RefElement = Element & { _ariaRef?: { role: string; name: string; ref: string; document: Document } };
+const ARIA_REF = Symbol.for("omp.ariaRef");
+type RefElement = Element & { [ARIA_REF]?: { role: string; name: string; ref: string; document: Document } };
 
 // Masks every [text, bullets] pair in every name, prop and text child of the tree. Matches are found
 // in the original text, so overlapping passwords (\`abc\`, \`bcd\` in \`abcd\`) are masked whole.
@@ -161,7 +167,7 @@ export function ariaSnapshot(root: Element | null, request: AriaSnapshotRequest 
 export function resolveAriaRef(ref: string): Element | null {
 	let found: Element | null = null;
 	walkElements(el => {
-		const issued = (el as RefElement)._ariaRef;
+		const issued = (el as RefElement)[ARIA_REF];
 		if (!found && issued?.ref === ref && issued.document === document) found = el;
 	});
 	return found;
@@ -180,7 +186,7 @@ async function main(): Promise<void> {
 			if (dst === "injected/ariaSnapshot.ts") {
 				for (const [anchor, replacement] of REF_IDENTITY_EDITS) {
 					if (!source.includes(anchor)) throw new Error(`${src}: ${JSON.stringify(anchor)} not found`);
-					source = source.replace(anchor, replacement);
+					source = source.replaceAll(anchor, replacement);
 				}
 			}
 			await Bun.write(path.join(tmp, dst), source);

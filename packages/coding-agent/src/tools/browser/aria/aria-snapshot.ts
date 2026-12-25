@@ -35,7 +35,7 @@ const collectHrefs = (refs: string): string =>
 /**
  * Page-side evaluator built once in the worker, never inside the page, so page CSP never applies.
  * Our Puppeteer patch routes these unmarked functions through its isolated world, so capture and
- * ref resolution share one `_ariaRef` expando namespace hidden from page scripts. The cmux backend
+ * ref resolution share one `omp.ariaRef` expando namespace hidden from page scripts. The cmux backend
  * evaluates its standalone script in the page world, so refs are backend-local.
  */
 function buildEvaluator(params: string[], body: string): (...args: unknown[]) => unknown {
