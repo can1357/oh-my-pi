@@ -354,9 +354,6 @@ export const toolChoiceSchema = type("'auto' | 'none' | 'required'")
 
 export const reasoningConfigSchema = type({
 	"effort?": "string",
-	// `none` maps to hideThinkingSummary; auto/concise/detailed mean "show
-	// summary". pi-ai has no per-level plumbing for the latter — walker logs
-	// once and treats them as default.
 	"summary?": "'auto' | 'concise' | 'detailed' | 'none' | null",
 });
 
@@ -376,15 +373,15 @@ export const openaiResponsesRequestSchema = type({
 	"temperature?": "number | null",
 	"top_p?": "number | null",
 	"stop?": stopSchema,
-	"stream?": "boolean",
+	"stream?": "boolean | null",
 	"reasoning?": reasoningConfigSchema.or("null"),
-	"store?": "boolean",
-	"previous_response_id?": "string",
-	"parallel_tool_calls?": "boolean",
+	"store?": "boolean | null",
+	"previous_response_id?": "string | null",
+	"parallel_tool_calls?": "boolean | null",
 	"prompt_cache_key?": "string",
 	"metadata?": "unknown",
 	"user?": "string",
-	"service_tier?": "string",
+	"service_tier?": "string | null",
 	"presence_penalty?": "number",
 	"frequency_penalty?": "number",
 	// `reasoning.encrypted_content` and computer screenshot refs must survive

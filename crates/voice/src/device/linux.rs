@@ -15,6 +15,11 @@ use std::{
 use super::{CaptureSink, DeviceConfig, PlaybackFill};
 use crate::VoiceResult;
 
+mod devices;
+
+use devices::Selection;
+pub use devices::list_devices;
+
 const PA_STREAM_PLAYBACK: c_int = 1;
 const PA_STREAM_RECORD: c_int = 2;
 #[cfg(target_endian = "little")]
@@ -274,10 +279,12 @@ struct PulseStream(*mut c_void);
 unsafe impl Send for PulseStream {}
 
 impl PulseStream {
+	/// Open `device` (a sink or source name; `None`: the server default).
 	fn open(
 		api: &PulseApi,
 		config: DeviceConfig,
 		direction: c_int,
+		device: Option<&CStr>,
 		attr: &PaBufferAttr,
 	) -> Result<Self, String> {
 		let spec = PaSampleSpec {
@@ -293,7 +300,7 @@ impl PulseStream {
 				ptr::null(),
 				c"omp".as_ptr(),
 				direction,
-				ptr::null(),
+				device.map_or(ptr::null(), CStr::as_ptr),
 				c"voice".as_ptr(),
 				&raw const spec,
 				ptr::null(),
@@ -309,6 +316,16 @@ impl PulseStream {
 	}
 }
 
+fn open_pulse(
+	config: DeviceConfig,
+	direction: c_int,
+	device: Option<&CStr>,
+	attr: &PaBufferAttr,
+) -> Result<(&'static PulseApi, PulseStream), String> {
+	let api = PulseApi::get()?;
+	PulseStream::open(api, config, direction, device, attr).map(|stream| (api, stream))
+}
+
 struct AlsaStream(*mut c_void);
 
 // SAFETY: the pointer is transferred to and exclusively dereferenced by its
@@ -316,12 +333,22 @@ struct AlsaStream(*mut c_void);
 unsafe impl Send for AlsaStream {}
 
 impl AlsaStream {
-	fn open(api: &AlsaApi, config: DeviceConfig, direction: c_int) -> Result<Self, String> {
+	/// Open the PCM `device` (`None`: `default`, then `plug:default`).
+	fn open(
+		api: &AlsaApi,
+		config: DeviceConfig,
+		direction: c_int,
+		device: Option<&CStr>,
+	) -> Result<Self, String> {
 		let latency = config
 			.period_ms
 			.checked_mul(3)
 			.and_then(|value| value.checked_mul(1000))
 			.ok_or_else(|| "audio period is too large".to_owned())?;
+		if let Some(name) = device {
+			return Self::open_named(api, config, direction, latency, name)
+				.map_err(AlsaOpenError::message);
+		}
 		match Self::open_named(api, config, direction, latency, c"default") {
 			Ok(stream) => Ok(stream),
 			Err(AlsaOpenError::Open(error)) => Err(error),
@@ -871,22 +898,32 @@ pub struct Device {
 }
 
 impl Device {
-	/// Opens the default playback device and starts its worker thread.
-	pub fn start_playback(config: DeviceConfig, fill: PlaybackFill) -> VoiceResult<Self> {
-		Self::start(config, fill, &PLAYBACK)
+	/// Opens the playback device (`None`: default) and starts its worker thread.
+	pub fn start_playback(
+		config: DeviceConfig,
+		device: Option<&str>,
+		fill: PlaybackFill,
+	) -> VoiceResult<Self> {
+		Self::start(config, device, fill, &PLAYBACK)
 	}
 
-	/// Opens the default capture device and starts its worker thread.
-	pub fn start_capture(config: DeviceConfig, sink: CaptureSink) -> VoiceResult<Self> {
-		Self::start(config, sink, &CAPTURE)
+	/// Opens the capture device (`None`: default) and starts its worker thread.
+	pub fn start_capture(
+		config: DeviceConfig,
+		device: Option<&str>,
+		sink: CaptureSink,
+	) -> VoiceResult<Self> {
+		Self::start(config, device, sink, &CAPTURE)
 	}
 
 	fn start<C: Send + 'static>(
 		config: DeviceConfig,
+		device: Option<&str>,
 		mut callback: C,
 		direction: &Direction<C>,
 	) -> VoiceResult<Self> {
 		let &Direction { name, pulse, alsa, pulse_loop, alsa_loop } = direction;
+		let selection = Selection::parse(device)?;
 		let samples = config.period_samples();
 		let attr = pulse_attr(config, pulse, pulse_latency_ms(config.period_ms))?;
 		let timeout_ms = c_int::try_from(config.period_ms)
@@ -907,9 +944,14 @@ impl Device {
 			.spawn(move || {
 				let _done = ThreadDone(done_tx);
 				let _ = worker_device.worker_id.set(thread::current().id());
-				let pulse_error = match PulseApi::get().and_then(|api| {
-					PulseStream::open(api, config, pulse, &attr).map(|stream| (api, stream))
-				}) {
+				let pulse_opened = match &selection {
+					Selection::Alsa(_) => Err("not selected".to_owned()),
+					Selection::Pulse(device) => {
+						open_pulse(config, pulse, Some(device.as_c_str()), &attr)
+					},
+					Selection::Default => open_pulse(config, pulse, None, &attr),
+				};
+				let pulse_error = match pulse_opened {
 					Ok((api, stream)) => {
 						let _ = opened_tx.send(Ok(()));
 						if let Err(error) = pulse_loop(
@@ -926,9 +968,18 @@ impl Device {
 					},
 					Err(error) => error,
 				};
-				match AlsaApi::get()
-					.and_then(|api| AlsaStream::open(api, config, alsa).map(|stream| (api, stream)))
-				{
+				let alsa_device = match &selection {
+					Selection::Pulse(_) => {
+						let _ =
+							opened_tx.send(Err(format!("PulseAudio {name} open failed: {pulse_error}")));
+						return;
+					},
+					Selection::Alsa(device) => Some(device.as_c_str()),
+					Selection::Default => None,
+				};
+				match AlsaApi::get().and_then(|api| {
+					AlsaStream::open(api, config, alsa, alsa_device).map(|stream| (api, stream))
+				}) {
 					Ok((api, stream)) => {
 						let _ = opened_tx.send(Ok(()));
 						if let Err(error) = alsa_loop(
@@ -944,10 +995,14 @@ impl Device {
 						}
 					},
 					Err(alsa_error) => {
-						let _ = opened_tx.send(Err(format!(
-							"no Linux {name} backend available; PulseAudio: {pulse_error}; ALSA: \
-							 {alsa_error}"
-						)));
+						let _ = opened_tx.send(Err(if alsa_device.is_some() {
+							format!("ALSA {name} open failed: {alsa_error}")
+						} else {
+							format!(
+								"no Linux {name} backend available; PulseAudio: {pulse_error}; ALSA: \
+								 {alsa_error}"
+							)
+						}));
 					},
 				}
 			})

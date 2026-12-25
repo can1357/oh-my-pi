@@ -157,6 +157,22 @@ export function setRunStatus(status: RunFlowStatus): void {
 }
 
 /**
+ * Report `working` for a prompt the UI accepted, ahead of the `agent_start` its
+ * preparation (input hooks, `before_agent_start`, pre-prompt compaction) delays.
+ * The returned settle goes back to `idle` unless a later transition replaced the
+ * hold, so a prompt withdrawn, failed, or consumed without a turn does not stay
+ * `working`. A status already `working` is left to whatever reported it.
+ */
+export function holdAcceptedRun(): () => void {
+	if (runtime.status.state === "working") return () => {};
+	const held: RunFlowStatus = { state: "working" };
+	setRunStatus(held);
+	return () => {
+		if (runtime.status === held) setRunStatus({ state: "idle" });
+	};
+}
+
+/**
  * Show the run as `blocked` while a dialog waits on the user, whatever the event
  * flow reports meanwhile: a run that ends under an open dialog still waits on
  * the user. The returned release drops the hold, and the surfaces show the next

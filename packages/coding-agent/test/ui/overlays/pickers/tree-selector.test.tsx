@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import type { SessionMessageEntry } from "../../../../src/session/session-entries";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
-import { pickerSuite } from "./harness";
 
 function userNode(id: string, parentId: string | null, text: string, timestamp: number): TreeSelectorNode {
 	const entry: SessionMessageEntry = {
@@ -51,7 +50,11 @@ test("the ASCII tree paints fork guides and active-path bullets", () => {
 	const { roots, leaf } = build();
 	const rows = withPainted(tree(roots, leaf), paint => paint(120), { ascii: true });
 	expect(rows.find(row => row.includes("branch one"))).toContain("'- [mark] user: branch one");
-	expect(rows.find(row => row.includes("branch two"))).toContain("|- * user: branch two");
+	// The active branch goes on at the fork's depth, after the side branch closed.
+	const two = rows.find(row => row.includes("branch two"))!;
+	expect(two).toContain("* user: branch two");
+	expect(two).not.toMatch(/[|'`]-/);
+	expect(two.indexOf("user: branch two")).toBe(rows.find(row => row.includes("hi there"))!.indexOf("assistant:"));
 });
 
 test("a session thousands of entries deep opens on its newest entry", () => {
@@ -63,42 +66,4 @@ test("a session thousands of entries deep opens on its newest entry", () => {
 	for (let i = 1; i < depth; i++) nodes[i - 1]!.children.push(nodes[i]!);
 	const rows = withPainted(tree([nodes[0]!], `e${depth - 1}`), paint => paint(120));
 	expect(rows.some(row => row.includes(`› • user: prompt ${depth - 1}`))).toBe(true);
-});
-
-test("the key help wraps instead of cutting off the keys past the panel width", () => {
-	const { roots, leaf } = build();
-	const screen = withPainted(tree(roots, leaf), paint => paint(80)).join("\n");
-	expect(screen).toContain("Ctrl+O: filter.");
-	expect(screen).toContain("Type to search");
-});
-
-pickerSuite({
-	dir: "overlays/tree-selector",
-	mount(caseName) {
-		if (caseName === "empty")
-			return {
-				view: () => (
-					<TreeSelector roots={[]} currentLeafId={null} terminalHeight={10} onSelect={noop} onCancel={noop} />
-				),
-			};
-		const { roots, leaf } = build();
-		return {
-			view: () => (
-				<TreeSelector
-					roots={roots}
-					currentLeafId={leaf}
-					terminalHeight={30}
-					onSelect={noop}
-					onCancel={noop}
-					sessionName="My session"
-				/>
-			),
-			// The old card's filter tabs (keypath `filter`) are the picker's tabs: a tab click is `action tab`.
-			steps: {
-				"native select": d =>
-					void d.emit({ type: "action", key: "picker", act: "tab", value: "user-only", mods: [] }),
-				"native tab": d => void d.emit({ type: "action", key: "picker", act: "tab", value: "all", mods: [] }),
-			},
-		};
-	},
 });

@@ -161,6 +161,7 @@ export class ModelDocument {
 				const old = this.nodes.get(node.parent)!;
 				old.c.splice(old.c.indexOf(id), 1);
 				node.parent = parentId;
+				this.settled.delete(id);
 				return this.#insert(parent, id, before);
 			}
 			case "del": {
@@ -263,6 +264,7 @@ const CAPABILITIES: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: null,
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: true,

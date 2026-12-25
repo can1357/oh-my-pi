@@ -15,7 +15,9 @@
  * the border color after it. With `contextLine: "embedded"` (default) the
  * context segments leave the groups and the gauge carries their percent and
  * window labels; `annotated`/`embedded` also mark where background
- * compaction starts and where auto-compaction fires.
+ * compaction starts, where auto-compaction fires and, while a compaction is
+ * queued for the next send, the tokens it cuts down to (the share it cuts
+ * dotted).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -119,18 +121,26 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 
 	let speculationAt = -1;
 	let thresholdAt = -1;
-	if ((mode === "annotated" || mode === "embedded") && look.autoCompact && look.compaction && width >= 8) {
-		const cell = (at: number) => Math.min(scale - 1, Math.max(0, Math.round((at / 100) * scale)));
+	let shrinkAt = -1;
+	const marked = (mode === "annotated" || mode === "embedded") && width >= 8;
+	const cell = (at: number) => Math.min(scale - 1, Math.max(0, Math.round((at / 100) * scale)));
+	if (marked && look.autoCompact && look.compaction) {
 		thresholdAt = cell(look.compaction.thresholdPercent);
 		if (look.compaction.speculationPercent !== null) speculationAt = cell(look.compaction.speculationPercent);
 		if (speculationAt === thresholdAt) speculationAt = -1;
 	}
+	if (marked && look.shrink) {
+		const target = look.shrink.targetTokens;
+		// Without a target (a summary) the mark ends the fill.
+		shrinkAt = target !== undefined && window > 0 ? cell((target / window) * 100) : used - 1;
+		if (thresholdAt === shrinkAt) thresholdAt = -1;
+		if (speculationAt === shrinkAt) speculationAt = -1;
+	}
 	if (percentLabel && percentStart < 0) {
 		const last = scale - percentLabel.length - 1;
 		const preferred = Math.min(last, Math.max(1, used));
-		const hitsMark = (start: number) =>
-			(speculationAt >= start && speculationAt < start + percentLabel.length) ||
-			(thresholdAt >= start && thresholdAt < start + percentLabel.length);
+		const marks = [speculationAt, thresholdAt, shrinkAt];
+		const hitsMark = (start: number) => marks.some(mark => mark >= start && mark < start + percentLabel.length);
 		for (let distance = 0; distance <= last; distance++) {
 			const before = preferred - distance;
 			if (before >= 1 && !hitsMark(before)) {
@@ -148,6 +158,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 
 	const dimmed = fgSgr(adjustHsv(accentHex ?? theme.hex("borderAccent"), { s: 0.7, v: 0.75 }), theme.depth);
 	const unused = theme.fgSgr("border");
+	const dotted = theme.symbols.symbol("boxDotted.horizontal");
 	const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
 	const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
 	let out = BG_DEFAULT;
@@ -161,6 +172,10 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 			color = overflow ? theme.fgSgr("error") : lit;
 			text = percentLabel.slice(i - percentStart, end - percentStart);
 			i = end;
+		} else if (i === shrinkAt) {
+			color = theme.fgSgr("accent");
+			text = theme.symbols.symbol("context.shrink");
+			i++;
 		} else if (i === thresholdAt) {
 			color = dimmed;
 			text = theme.symbols.symbol("context.compaction");
@@ -172,7 +187,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 		} else {
 			const inWindow = i >= windowStart && i < windowEnd;
 			let end = Math.min(inWindow ? windowEnd : i < used ? used : width, width);
-			for (const mark of [percentStart, thresholdAt, speculationAt, inWindow ? -1 : windowStart]) {
+			for (const mark of [percentStart, thresholdAt, speculationAt, shrinkAt, inWindow ? -1 : windowStart]) {
 				if (mark > i && mark < end) end = mark;
 			}
 			if (inWindow) {
@@ -180,7 +195,8 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 				text = windowLabel.slice(i - windowStart, end - windowStart);
 			} else {
 				color = i < used ? lit : unused;
-				text = rule.repeat(end - i);
+				// Past the queued compaction's mark, the used share it cuts is dotted.
+				text = (i < used && shrinkAt >= 0 && i > shrinkAt ? dotted : rule).repeat(end - i);
 			}
 			i = end;
 		}

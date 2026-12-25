@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import {
 	AuthStorage,
 	type ListResetCreditsOptions,
@@ -31,6 +31,8 @@ interface ResetState {
 	postArrived?: () => void;
 	usageGate?: Promise<void>;
 	usageArrived?: () => void;
+	/** Further Cedar grants listed after the offered one. */
+	extraGrants?: unknown[];
 }
 
 const LOST_RESPONSE = { responseStatus: 502, response: { error: "upstream response lost" } };
@@ -117,6 +119,7 @@ async function fixture(initial?: Partial<ResetState>) {
 											percent_used: { five_hour: 100 },
 											blocking: [],
 										},
+										...(state.extraGrants ?? []),
 									]
 								: [],
 					},
@@ -266,6 +269,35 @@ describe("Claude saved reset account safety", () => {
 		expect(f.posts).toEqual([]);
 	});
 
+	it("never spends the offered grant without its id when the account banks grants that clear different limits", async () => {
+		const f = await fixture();
+		const hour = 3_600_000;
+		f.state.extraGrants = [
+			{
+				id: "launch-fable",
+				label: "New model launch: one Fable reset",
+				resets_total: 1,
+				resets_left: 1,
+				starts_at: new Date(Date.now() - hour).toISOString(),
+				ends_at: new Date(Date.now() + 48 * hour).toISOString(),
+				clears: ["five_hour", "seven_day_overage_included"],
+				paused: false,
+				usable_now: false,
+				use_requires_limit: true,
+				percent_used: {},
+				blocking: [],
+			},
+		];
+		const { creditId: _named, ...unnamed } = f.target;
+		const refused = await f.storage.resets.redeem({ target: unnamed, baseUrlResolver: f.baseUrlResolver });
+		expect(refused).toMatchObject({ ok: false, code: "credit_choice_required" });
+		expect(f.posts).toEqual([]);
+
+		const named = await f.storage.resets.redeem({ target: f.target, baseUrlResolver: f.baseUrlResolver });
+		expect(named.ok).toBe(true);
+		expect(f.posts.map(post => post.body.grant_id)).toEqual(["saved-reset"]);
+	});
+
 	it("retains the request ID after an indeterminate response so a multi-use grant cannot double-spend", async () => {
 		const f = await fixture(LOST_RESPONSE);
 		const first = await f.redeem();
@@ -404,7 +436,10 @@ describe("Claude saved reset account safety", () => {
 	it("keeps a report fetched after a lost reset response when the spend is reconciled", async () => {
 		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
 		await f.redeem();
-		// This report postdates the lost spend: its exhausted 5h window is real.
+		// This report postdates the lost spend: its exhausted 5h window is real. A real
+		// round trip outlasts the millisecond the claim was stamped in; loopback may not.
+		cleanups.push(() => setSystemTime());
+		setSystemTime(Date.now() + 1);
 		await f.storage.usage.invalidate("anthropic");
 		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
 		f.state.remaining = 1;

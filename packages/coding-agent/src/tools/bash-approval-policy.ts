@@ -178,6 +178,7 @@ const LAUNCHERS: Record<string, LauncherSpec> = {
 	stdbuf: { valueOpts: ["-i", "-o", "-e", "--input", "--output", "--error"] },
 	exec: { valueOpts: ["-a"] },
 	nohup: {},
+	setsid: {},
 	command: {},
 	builtin: {},
 	noglob: {},

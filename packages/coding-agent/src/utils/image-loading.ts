@@ -12,6 +12,7 @@ import type { Context, ImageContent, Message, Model, ProviderPayload, TextConten
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { noteBlobSourceFile } from "../session/blob-store";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
 import { decodeStillImageJpeg, VideoError } from "./video";
@@ -385,8 +386,9 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 	}
 
 	const inputBuffer = await fs.readFile(resolvedPath);
-	return loadInMemoryImageInput({
-		image: { type: "image", data: inputBuffer.toBase64(), mimeType },
+	const data = inputBuffer.toBase64();
+	const loaded = await loadInMemoryImageInput({
+		image: { type: "image", data, mimeType },
 		bytes: inputBuffer,
 		resolvedPath,
 		textNotePrefix: "Read image file",
@@ -394,6 +396,9 @@ export async function loadImageInput(options: LoadImageInputOptions): Promise<Lo
 		maxBytes,
 		excludeWebP: options.excludeWebP,
 	});
+	// Kept unchanged: a terminal drawing the image may load it from the file itself.
+	if (loaded.data === data) noteBlobSourceFile(inputBuffer, resolvedPath, stat);
+	return loaded;
 }
 
 /** Rasterizes an explicitly selected local SVG/SVGZ into a vision-model image input. */

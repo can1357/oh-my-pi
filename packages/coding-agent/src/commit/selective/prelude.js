@@ -10,6 +10,9 @@
 	const log = (text, silent) => {
 		if (!silent && text) globalThis.__omp_log__("log", text);
 	};
+	// Each method prints its own output unless silent, so the value it returns stays out of the cell's
+	// final-expression echo; console.log(d) and later cells still show it.
+	const quiet = value => globalThis.__omp_skip_echo__(value);
 	const units = list => {
 		const ids = list.flat().map(String);
 		return ids.length > 0 ? ids : undefined;
@@ -41,18 +44,18 @@
 		return positional ?? option;
 	};
 	class Draft {
-		#text;
+		#summary;
 		#details;
-		constructor(details, text) {
+		constructor(details, summary) {
 			this.id = details.id;
 			this.#details = details;
-			this.#text = text;
+			this.#summary = summary;
 		}
 		details() {
 			return this.#details;
 		}
 		toString() {
-			return this.#text;
+			return this.#summary;
 		}
 		async #run(action, params, silent) {
 			const response = await call(action, { ...params, draft: this.id });
@@ -60,35 +63,36 @@
 			return response;
 		}
 		[Symbol.for("nodejs.util.inspect.custom")]() {
-			return this.#text;
+			return this.#summary;
 		}
 		async show(...args) {
 			const [[path], { silent }] = parse("show", args, ["silent"], 1);
-			return (await this.#run("show", { path }, silent)).text;
+			return quiet((await this.#run("show", { path }, silent)).text);
 		}
 		async take(...args) {
-			this.#text = (await this.#select("take", args)).text;
-			return this;
+			return this.#select("take", args);
 		}
 		async drop(...args) {
-			this.#text = (await this.#select("drop", args)).text;
-			return this;
+			return this.#select("drop", args);
 		}
 		async #select(method, args) {
 			const [[path, ...ids], options] = parse(method, args, ["units", "grep", "silent"]);
 			const given = either(method, "units", ids.length > 0 ? ids : undefined, options.units);
-			return this.#run(method, { path, units: units([given ?? []]), grep: options.grep }, options.silent);
+			const target = { path, units: units([given ?? []]), grep: options.grep };
+			const { details } = await this.#run(method, target, options.silent);
+			this.#summary = details.summary;
+			return quiet(this);
 		}
 		async only(...args) {
 			const [globs, { silent }] = parse("only", args, ["silent"]);
-			this.#text = (await this.#run("only", { globs: globs.flat() }, silent)).text;
-			return this;
+			this.#summary = (await this.#run("only", { globs: globs.flat() }, silent)).details.summary;
+			return quiet(this);
 		}
 		async diff(...args) {
 			const [, { silent }] = parse("diff", args, ["silent"], 0);
 			const { text, details } = await this.#run("diff", {}, silent);
 			// What printed may show long edited lines as word rows; the patch is returned as it is.
-			return details?.patch ?? text;
+			return quiet(details?.patch ?? text);
 		}
 		async commit(...args) {
 			const [[subject, body], options] = parse(
@@ -98,7 +102,7 @@
 				2,
 			);
 			const { fixes, amend, noVerify, allowEmpty, silent } = options;
-			const response = await this.#run(
+			const { details } = await this.#run(
 				"commit",
 				{
 					subject,
@@ -111,10 +115,11 @@
 				silent,
 			);
 			// The committed draft is gone; continue with what remains.
-			this.id = response.details.remaining.id;
-			this.#details = response.details.remaining;
-			this.#text = response.text;
-			return response.details;
+			const { receipt, summary } = details;
+			this.id = receipt.remaining.id;
+			this.#details = receipt.remaining;
+			this.#summary = summary;
+			return quiet(receipt);
 		}
 	}
 	globalThis.commit = Object.freeze({
@@ -124,7 +129,7 @@
 			const agents = either("draft", "agents", scope, options.agents);
 			const { text, details } = await call("draft", { agents, repo });
 			log(text, silent);
-			return new Draft(details, text);
+			return quiet(new Draft(details, text));
 		},
 	});
 }

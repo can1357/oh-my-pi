@@ -1,9 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The Tape (`omp.tape`, native only): the fleet over time. One lane per tray
- * item in glance order, each holding spans of what the item did — its tool
- * calls, the asks it waited on, its result, a job's lifetime — with when they
- * began and ended; a shell call or job may highlight one long-running command
+ * item and per background job of the session, in urgency order, each holding
+ * spans of what the item did — its tool calls, the asks it waited on, its
+ * result, a job's lifetime — with when they began and ended; a shell call or
+ * job may highlight one long-running command
  * (`omp.tape.cmd`). Tern draws the axis, the cursor and the inspector; omp
  * only says what happened and when (the `TrayFeed` records it).
  *

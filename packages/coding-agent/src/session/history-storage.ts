@@ -1,6 +1,7 @@
-import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
+import { constants, Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	AsyncDrain,
 	checkpointWal,
@@ -122,6 +123,28 @@ function escapeLikePattern(text: string): string {
 }
 
 /**
+ * Ids of the first `limit` matches `stmt` (a {@link HistoryStorage} search
+ * scan) returns, yielding at every beat. Stopping early, by `limit` or by the
+ * caller's `return()`, resets the statement, which releases its read snapshot.
+ */
+function* scanIds(
+	stmt: Statement<ScanRow, SQLQueryBindings[]>,
+	params: SQLQueryBindings[],
+	limit: number,
+): Generator<void, number[], void> {
+	const ids: number[] = [];
+	for (const row of stmt.iterate(...params)) {
+		if (!row.hit) {
+			yield;
+			continue;
+		}
+		ids.push(row.id);
+		if (ids.length === limit) break;
+	}
+	return ids;
+}
+
+/**
  * Canonical stored form of a prompt: CRLF/CR folded to LF, trailing whitespace
  * stripped from every line, outer whitespace trimmed. Terminal copies pad each
  * line with spaces to the screen width, so without this a resubmitted copy of
@@ -156,11 +179,132 @@ CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
 /** Rows {@link HistoryStorage.getRecent} reads first; checked on open for decoded foreign rows. */
 const RECENT_WINDOW = 100;
 
+/**
+ * Stored prompts a {@link HistoryStorage.searchSteps} scan reads between two
+ * steps, give or take: every prompt whose id it divides comes back as a beat,
+ * so a scan matching nothing still returns control while it reads.
+ */
+const SCAN_BEAT = 256;
+
+/** A row of a {@link HistoryStorage.searchSteps} scan: a match (`hit` 1) or a beat. */
+type ScanRow = { id: number; hit: number };
+
 let cancelExitCleanup: (() => void) | undefined;
 
 /** An integrity-check failure as SQLITE_CORRUPT, which hands the store to quarantine and salvage. */
 function corruptStoreError(detail: string): Error {
 	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
+}
+
+/** Every prompt of the damaged store `db` that can still be read. */
+function readablePrompts(db: Database): HistoryRow[] {
+	return readSalvageableRows<Record<keyof HistoryRow, unknown>>(
+		db,
+		"history",
+		"id, prompt, created_at, cwd, session_id, use_count",
+	)
+		.filter(
+			(row): row is typeof row & Pick<HistoryRow, "id" | "prompt" | "created_at" | "use_count"> =>
+				Number.isSafeInteger(row.id) &&
+				typeof row.prompt === "string" &&
+				row.prompt.trim() !== "" &&
+				Number.isSafeInteger(row.created_at) &&
+				Number.isSafeInteger(row.use_count),
+		)
+		.map(row => ({
+			...row,
+			cwd: typeof row.cwd === "string" ? row.cwd : null,
+			session_id: typeof row.session_id === "string" ? row.session_id : null,
+		}));
+}
+
+/** The prompts in the main file of a damaged store, without its write-ahead log; none when it cannot be read. */
+function promptsWithoutLog(dbPath: string): HistoryRow[] {
+	try {
+		// Immutable: SQLite ignores the log.
+		using db = new Database(
+			`${pathToFileURL(dbPath).href}?immutable=1`,
+			constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
+		);
+		return readablePrompts(db);
+	} catch (error) {
+		logger.warn("HistoryStorage could not read history.db without its log", { dbPath, error: String(error) });
+		return [];
+	}
+}
+
+/**
+ * The rows of `saved` that the damaged store `db` lost with their table page: `readable` lacks them, but every
+ * index that can be read still lists them. All change in the same transaction as the table, so a row missing
+ * from one was deleted. The unique index must also hold the same text: after an unfinished checkpoint, a long
+ * prompt in the main file can continue with the text of another. Without that index, none count as lost.
+ * The row takes the newest time the chronological index lists, as an outdated page can still list an older one.
+ * When that differs from the saved time, the log held a later submission, so the row drops its outdated project
+ * and session.
+ */
+function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]): HistoryRow[] {
+	const known = new Set(readable.map(row => row.id));
+	const missing = saved.filter(row => !known.has(row.id));
+	if (missing.length === 0) return [];
+	const listings: Map<number, { prompt?: string; created_at?: number }[]>[] = [];
+	for (const listing of [
+		"id, prompt FROM history INDEXED BY sqlite_autoindex_history_1",
+		"id, created_at FROM history INDEXED BY idx_history_created_at ORDER BY created_at DESC",
+		"id FROM history_fts_docsize",
+	]) {
+		try {
+			const rows = db.query<{ id: number; prompt?: string; created_at?: number }, []>(`SELECT ${listing}`).all();
+			listings.push(Map.groupBy(rows, row => row.id));
+		} catch {}
+	}
+	const recovered: HistoryRow[] = [];
+	for (const row of missing) {
+		let promptMatches = false;
+		let time = -Infinity;
+		let inAll = true;
+		for (const ids of listings) {
+			const entries = ids.get(row.id);
+			if (!entries) {
+				inAll = false;
+				break;
+			}
+			for (const entry of entries) {
+				if (entry.prompt === row.prompt) promptMatches = true;
+				if (typeof entry.created_at === "number" && entry.created_at > time) time = entry.created_at;
+			}
+		}
+		if (!inAll || !promptMatches) continue;
+		const resolvedTime = time === -Infinity ? row.created_at : time;
+		// A row over about 4000 bytes continues on other pages, where its project and session can be mixed up too.
+		const long =
+			Buffer.byteLength(row.prompt) +
+				(row.cwd ? Buffer.byteLength(row.cwd) : 0) +
+				(row.session_id ? Buffer.byteLength(row.session_id) : 0) >
+			4000;
+		recovered.push(
+			resolvedTime === row.created_at && !long
+				? row
+				: { ...row, created_at: resolvedTime, cwd: null, session_id: null },
+		);
+	}
+	return recovered;
+}
+
+/**
+ * Rebuilds `history`'s b-tree indexes: quick_check does not compare index entries with the table, so a
+ * stale index passes it and fails the next write that updates its row. A stale unique index can also
+ * have let a prompt in twice; rebuilding then fails, and the store goes to quarantine, whose salvage
+ * merges the copies.
+ */
+function reindexHistory(db: Database): void {
+	try {
+		db.run("REINDEX main.history");
+	} catch (error) {
+		const constraint =
+			error instanceof Error && "code" in error && String(error.code).startsWith("SQLITE_CONSTRAINT");
+		if (!constraint) throw error;
+		throw corruptStoreError(error.message);
+	}
 }
 
 /** Statements prepared on one connection; replaced together when the store is repaired. */
@@ -169,6 +313,7 @@ interface HistoryStatements {
 	recent: Statement;
 	search: Statement;
 	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
+	row: Statement<HistoryRow, [number]>;
 }
 
 /** Stores searchable prompts with only their latest project and session metadata. */
@@ -194,8 +339,8 @@ export class HistoryStorage {
 
 	// Prepared statements, made by #attach for each connection
 	#stmts: HistoryStatements;
-	// Cache substring-fallback prepared statements keyed by token count.
-	#substringStmts = new Map<number, Statement>();
+	// Search scans by whether they query the full-text index and by term count ({@link #scanStmt}).
+	#scanStmts = new Map<string, Statement<ScanRow, SQLQueryBindings[]>>();
 
 	private constructor(db: Database, dbPath: string) {
 		this.#dbPath = dbPath;
@@ -262,7 +407,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 	session_id = excluded.session_id,
 	use_count = history.use_count + 1
 		`);
-		return { upsertRow, recent, search, sessionMatches };
+		const row = this.#db.prepare<HistoryRow, [number]>(
+			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
+		);
+		return { upsertRow, recent, search, sessionMatches, row };
 	}
 
 	/**
@@ -330,12 +478,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 	#closeConnection(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
-		for (const stmt of this.#substringStmts.values()) stmt.finalize();
-		this.#substringStmts.clear();
+		for (const stmt of this.#scanStmts.values()) stmt.finalize();
+		this.#scanStmts.clear();
 		this.#stmts.upsertRow.finalize();
 		this.#stmts.recent.finalize();
 		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
+		this.#stmts.row.finalize();
 		this.#db.close();
 	}
 
@@ -393,6 +542,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * repaired; the instance then reopens the store as it is, so recall keeps working.
 	 */
 	#reopenRepaired(): unknown {
+		// Read first: closing the last connection writes damaged pages of the log over good ones in history.db.
+		const saved = promptsWithoutLog(this.#dbPath);
 		// Closed first: Windows cannot move history.db aside while this handle holds it.
 		this.#closeConnection();
 		// Windows cannot move history.db aside while the session index holds it open.
@@ -402,6 +553,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
 				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").get()) reindexHistory(db);
 				// quick_check passes some full-text index damage (a lost averages record) that fails every
 				// insert; the index is derived from `history`, so rebuild it.
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
@@ -415,7 +567,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			this.#reopenUnrepaired();
 			return error;
 		}
-		if (backupPath) this.#salvage(backupPath);
+		if (backupPath) this.#salvage(backupPath, saved);
 		return undefined;
 	}
 
@@ -521,8 +673,27 @@ ON CONFLICT(prompt) DO UPDATE SET
 		}
 	}
 
-	/** Finds unique prompts matching every whitespace-delimited query term, newest first. */
+	/**
+	 * Finds unique prompts matching every whitespace-delimited query term, newest
+	 * first: each term as a literal substring (so "mit" finds "commit"), or every
+	 * term as a word prefix in the full-text index (which folds case and accents).
+	 */
 	search(query: string, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
+		const steps = this.searchSteps(query, limit, filter);
+		for (;;) {
+			const step = steps.next();
+			if (step.done) return step.value;
+		}
+	}
+
+	/**
+	 * {@link search} in steps, for a caller that keeps its event loop responsive
+	 * while a scan reads a large history: each `next()` reads about
+	 * {@link SCAN_BEAT} stored prompts or fetches one matching row, and the last
+	 * returns the result. `return()` abandons the scan; so does starting another,
+	 * whose statement it shares.
+	 */
+	*searchSteps(query: string, limit: number, filter: HistoryFilter = {}): Generator<void, HistoryEntry[], void> {
 		const safeLimit = this.#normalizeLimit(limit);
 		if (safeLimit === 0) return [];
 
@@ -532,36 +703,45 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (terms.length === 0 || !words) return [];
 		const queued = this.#queuedEntries().filter(entry => promptMatchesTerms(entry.prompt, terms, words));
 		// Each matching queued prompt can displace its own stored row, so read that many more.
-		const fetchLimit = safeLimit + queued.length;
-
-		// 1. FTS5 prefix match (term AND); a malformed expression leaves only the substring path.
-		const ftsRows = this.#ftsRows(words, fetchLimit, filter);
-
-		// 2. Substring fallback (term-AND LIKE, each term literal). Catches infix
-		//    matches FTS5's prefix-only wildcard cannot reach (e.g. "mit" ->
-		//    "commit"). Bounded by fetchLimit, ordered by recency - no full-table
-		//    load into JS.
-		let subRows: HistoryRow[] = [];
+		const ids = yield* this.#scanMatches(terms, words, safeLimit + queued.length, filter);
+		// The scan read only ids: whole prompts (some megabytes) are fetched for the winners alone.
+		const rows: HistoryRow[] = [];
 		try {
-			subRows = this.#searchSubstring(terms, fetchLimit, filter);
+			for (const id of ids) {
+				yield;
+				const row = this.#stmts.row.get(id);
+				if (row) rows.push(row);
+			}
 		} catch (error) {
-			logger.error("HistoryStorage substring search failed", { error: String(error) });
+			logger.error("HistoryStorage search row fetch failed", { error: String(error) });
 		}
-
-		if (ftsRows.length === 0) {
-			return this.#withQueued(queued, subRows, filter, safeLimit);
-		}
-
-		const rowsById = new Map<number, HistoryRow>();
-		for (const row of ftsRows) {
-			rowsById.set(row.id, row);
-		}
-		for (const row of subRows) {
-			if (!rowsById.has(row.id)) rowsById.set(row.id, row);
-		}
-
-		const rows = [...rowsById.values()].sort((a, b) => b.created_at - a.created_at || b.id - a.id);
 		return this.#withQueued(queued, rows, filter, safeLimit);
+	}
+
+	/**
+	 * Ids of the newest `limit` stored prompts matching every term as a substring
+	 * or `words` in the full-text index, newest first. A failed full-text query
+	 * (a damaged index) leaves the substring scan alone.
+	 */
+	*#scanMatches(
+		terms: string[],
+		words: WordQuery,
+		limit: number,
+		filter: HistoryFilter,
+	): Generator<void, number[], void> {
+		const likes = terms.map(term => `%${escapeLikePattern(term)}%`);
+		const filterParams = historyFilterParams(filter);
+		try {
+			return yield* scanIds(this.#scanStmt(terms.length, true), [words.match, ...likes, ...filterParams], limit);
+		} catch (error) {
+			logger.debug("HistoryStorage full-text scan failed", { error: String(error) });
+		}
+		try {
+			return yield* scanIds(this.#scanStmt(terms.length, false), [...likes, ...filterParams], limit);
+		} catch (error) {
+			logger.error("HistoryStorage substring scan failed", { error: String(error) });
+			return [];
+		}
 	}
 
 	/**
@@ -836,25 +1016,15 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
-	 * a prompt both hold merges like a resubmission. Best-effort: the backup
-	 * stays on disk whatever happens here.
+	 * a prompt both hold merges like a resubmission. Prompts of `saved` that
+	 * the store lost are added too. Best-effort: the backup stays on disk
+	 * whatever happens here.
 	 */
-	#salvage(backupPath: string): void {
+	#salvage(backupPath: string, saved: HistoryRow[] = []): void {
 		let source: Database | undefined;
 		try {
 			source = new Database(backupPath, { readonly: true });
-			const prompts = readSalvageableRows<Record<keyof HistoryRow, unknown>>(
-				source,
-				"history",
-				"id, prompt, created_at, cwd, session_id, use_count",
-			).filter(
-				row =>
-					Number.isSafeInteger(row.id) &&
-					typeof row.prompt === "string" &&
-					row.prompt.trim() !== "" &&
-					Number.isSafeInteger(row.created_at) &&
-					Number.isSafeInteger(row.use_count),
-			);
+			const prompts = readablePrompts(source);
 			let sequence: number | undefined;
 			try {
 				sequence = source
@@ -862,7 +1032,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 					.get()?.seq;
 			} catch {}
 			const target = this.#db;
-			const counts = target.transaction(() => {
+			const salvageRows = target.transaction((rows: HistoryRow[]) => {
 				using insert = target.prepare(`
 INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM history WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5, ?6)
@@ -872,24 +1042,29 @@ ON CONFLICT(prompt) DO UPDATE SET
 	cwd = iif(excluded.created_at > history.created_at, excluded.cwd, history.cwd),
 	session_id = iif(excluded.created_at > history.created_at, excluded.session_id, history.session_id)
 				`);
-				for (const row of prompts) {
-					insert.run(
-						row.id as number,
-						row.prompt as string,
-						row.created_at as number,
-						typeof row.cwd === "string" ? row.cwd : null,
-						typeof row.session_id === "string" ? row.session_id : null,
-						row.use_count as number,
-					);
+				for (const row of rows) {
+					insert.run(row.id, row.prompt, row.created_at, row.cwd, row.session_id, row.use_count);
 				}
 				// Keep ids above every id the damaged store handed out: the prediction
 				// daemon's cursor reads `id > cursor` and would skip lower new ids.
 				if (Number.isSafeInteger(sequence)) {
 					target.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'history'", [sequence as number]);
 				}
-				return { prompts: prompts.length, ...salvageSessionIndex(source as Database, target) };
-			})();
-			logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
+				return { prompts: rows.length, ...salvageSessionIndex(source as Database, target) };
+			});
+			const lost = lostPrompts(source, prompts, saved);
+			// Together: added later, they could bring back what another process deleted in between.
+			const salvage = (rows: HistoryRow[]): void => {
+				const counts = salvageRows(rows);
+				logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
+			};
+			try {
+				salvage([...prompts, ...lost]);
+			} catch (error) {
+				// The lost prompts can be what did not fit on the disk.
+				if (lost.length === 0) throw error;
+				salvage(prompts);
+			}
 		} catch (error) {
 			logger.error("HistoryStorage salvage failed; the damaged store is preserved", {
 				backupPath,
@@ -917,25 +1092,30 @@ ON CONFLICT(prompt) DO UPDATE SET
 			.filter(term => /[\p{L}\p{N}]/u.test(term));
 	}
 
-	#searchSubstring(terms: string[], limit: number, filter: HistoryFilter): HistoryRow[] {
-		const stmt = this.#getSubstringStmt(terms.length);
-		const params: SQLQueryBindings[] = terms.map(term => `%${escapeLikePattern(term)}%`);
-		params.push(...historyFilterParams(filter), limit);
-		return stmt.all(...params) as HistoryRow[];
-	}
-
-	#getSubstringStmt(tokenCount: number): Statement {
-		let stmt = this.#substringStmts.get(tokenCount);
+	/**
+	 * The newest-first scan of {@link #scanMatches}: `termCount` substring terms
+	 * from `?1` (`?2` with `fts`, whose `?1` is the full-text query), then the
+	 * {@link historyFilterClause} parameters. It returns the matches and the
+	 * {@link SCAN_BEAT} beats, never whole prompts; the full-text matches are
+	 * materialized once, on the first prompt no substring term finds.
+	 */
+	#scanStmt(termCount: number, fts: boolean): Statement<ScanRow, SQLQueryBindings[]> {
+		const key = `${fts ? "fts" : "like"}:${termCount}`;
+		let stmt = this.#scanStmts.get(key);
 		if (stmt) return stmt;
-		const tokenClauses = Array.from(
-			{ length: tokenCount },
-			(_, index) => `prompt LIKE ?${index + 1} ESCAPE '\\' COLLATE NOCASE`,
+		const first = fts ? 2 : 1;
+		const likes = Array.from(
+			{ length: termCount },
+			(_, index) => `prompt LIKE ?${first + index} ESCAPE '\\' COLLATE NOCASE`,
+		).join(" AND ");
+		const hit = fts ? `((${likes}) OR id IN fts)` : `(${likes})`;
+		const matches = fts
+			? "WITH fts(id) AS MATERIALIZED (SELECT rowid FROM history_fts WHERE history_fts MATCH ?1) "
+			: "";
+		stmt = this.#db.prepare<ScanRow, SQLQueryBindings[]>(
+			`${matches}SELECT id, ${hit} AS hit FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", first + termCount)} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`,
 		);
-		const whereClause = [...tokenClauses, historyFilterClause("", tokenCount + 1)].join(" AND ");
-		stmt = this.#db.prepare(
-			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${whereClause} ORDER BY created_at DESC, id DESC LIMIT ?${tokenCount + HISTORY_FILTER_PARAMS + 1}`,
-		);
-		this.#substringStmts.set(tokenCount, stmt);
+		this.#scanStmts.set(key, stmt);
 		return stmt;
 	}
 

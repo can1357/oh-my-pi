@@ -70,7 +70,6 @@ it.each([
 
 		const settings = Settings.isolated({
 			"task.agentIdleTtlMs": 0,
-			"async.enabled": false,
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,

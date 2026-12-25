@@ -1,12 +1,14 @@
 import type * as fs from "node:fs";
+import type { CompactionEntry } from "../../../session/session-entries";
 import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**
- * Parsed message and model metadata relevant to a transcript viewer, plus the custom entries holding
+ * Parsed messages, compaction entries and model metadata relevant to a transcript viewer, plus the custom entries holding
  * the last frames of backgrounded calls' jobs (`jobResultOf`).
  */
 export type AgentTranscriptEntry =
 	| SessionMessageEntryLike
+	| CompactionEntry
 	| { type: "model_change"; model: string }
 	| { type: "custom"; customType: string; timestamp: string; data?: unknown };
 

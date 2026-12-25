@@ -65,7 +65,7 @@ describe("SDK session dialogs and the computer display hold", () => {
 			notify: () => {},
 		} as unknown as ExtensionUIContext;
 		const created = await kit.create({
-			settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false, ...settings }),
+			settings: Settings.isolated({ ...settings }),
 			hasUI: true,
 			toolNames: ["ask", "bash"],
 		});

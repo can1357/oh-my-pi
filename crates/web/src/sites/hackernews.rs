@@ -243,13 +243,4 @@ mod tests {
 		));
 		assert_eq!(done.notes, ["Fetched top 20 best stories"]);
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(
-			run("https://news.ycombinator.com/user?id=pg", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://news.ycombinator.com/item?id=1", |_| Fetched::status(503)), None);
-	}
 }

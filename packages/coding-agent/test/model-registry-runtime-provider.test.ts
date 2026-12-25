@@ -12,11 +12,10 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import {
-	ModelRegistry,
-	type ModelRegistryMirrorBatch,
-	type ProviderConfigInput,
-} from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -393,10 +392,18 @@ describe("ModelRegistry runtime provider registration", () => {
 		});
 	});
 
-	test("re-discovering one provider resends mirrors no catalog and keeps them in step", async () => {
-		for (const provider of ["first-runtime-provider", "second-runtime-provider"]) {
-			register(provider, runtime({ models: [], fetchDynamicModels: async () => [spec(`${provider}-model`)] }));
-		}
+	test("mirrors reordered, replaced and removed discovery rows across source cleanup", async () => {
+		let firstIds = ["first-runtime-provider-model", "first-retained"];
+		register(
+			"first-runtime-provider",
+			runtime({ models: [], fetchDynamicModels: async () => firstIds.map(id => spec(id)) }),
+			"ext://first",
+		);
+		register(
+			"second-runtime-provider",
+			runtime({ models: [], fetchDynamicModels: async () => [spec("second-runtime-provider-model")] }),
+			"ext://second",
+		);
 		await registry.refreshRuntimeProviders("online");
 		const runtimeIds = (catalog: ModelRegistry) =>
 			catalog
@@ -404,22 +411,52 @@ describe("ModelRegistry runtime provider registration", () => {
 				.filter(model => model.provider.endsWith("-runtime-provider"))
 				.map(model => model.id);
 		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
-		const batches: ModelRegistryMirrorBatch[] = [];
-		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => {
-			batches.push(batch);
-			mirror.applyMirrorBatch(batch);
+		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
+		try {
+			mirror.applyMirrorBatch(snapshot);
+			expect(runtimeIds(mirror)).toEqual([...firstIds, "second-runtime-provider-model"]);
+			await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
+			expect(runtimeIds(mirror)).toEqual(runtimeIds(registry));
+
+			firstIds = ["first-new", "first-retained"];
+			await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
+			expect(runtimeIds(mirror)).toEqual(["second-runtime-provider-model", ...firstIds]);
+
+			registry.clearSourceRegistrations("ext://second");
+			await Promise.resolve(); // coalesced delivery
+			expect(runtimeIds(mirror)).toEqual(firstIds);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	test("a mirror resolves the same catalog metrics when one id names two models", async () => {
+		// Live discovery classifies DeepSeek's own `deepseek-v4-flash` as V4.1 and Aimlapi's as V4; both carry V4's baked speed.
+		for (const provider of ["deepseek", "aimlapi"])
+			authStorage.credentials.set(provider, { type: "api_key", key: "k" });
+		const owner = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = String(input);
+				if (url === "https://api.deepseek.com/models" || url === "https://api.aimlapi.com/v1/models") {
+					return Response.json({ data: [{ id: "deepseek-v4-flash", tool_call: true }] });
+				}
+				throw new Error("network disabled in model-registry runtime test");
+			},
 		});
+		await owner.refresh("online");
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner });
+		const { snapshot, unsubscribe } = owner.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
 		mirror.applyMirrorBatch(snapshot);
-		expect(runtimeIds(mirror)).toEqual(["first-runtime-provider-model", "second-runtime-provider-model"]);
-
-		// The pass queues its mirror flush before it settles.
-		await registry.refreshDiscoverableProviders(["first-runtime-provider"], "online");
 		unsubscribe();
-
-		// It re-landed the first provider unchanged: the mirror already holds every row.
-		expect(batches.some(batch => batch.discovery?.catalog !== undefined)).toBe(false);
-		expect(batches.some(batch => batch.discovery?.reorder !== undefined)).toBe(true);
-		expect(runtimeIds(mirror)).toEqual(runtimeIds(registry));
+		const metrics = (target: ModelRegistry) => {
+			const model = target.find("deepseek", "deepseek-v4-flash");
+			return [model?.identity.revision, model?.int, model?.tps];
+		};
+		const [revision, int, tps] = metrics(owner);
+		expect(revision).toBe("4.1.0");
+		expect(int).toBeDefined();
+		expect(tps).toBeDefined();
+		expect(metrics(mirror)).toEqual([revision, int, tps]);
 	});
 
 	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {
@@ -713,6 +750,34 @@ describe("ModelRegistry runtime provider registration", () => {
 		await expectHeader("anthropic", "X-Source-B-Header", "from-source-b");
 	});
 
+	test("a provider takeover installs the new source's hooks and rules and drops the old source's", () => {
+		const provider = "taken-over-provider";
+		const generateImage: NonNullable<ProviderConfigInput["generateImage"]> = async () => {
+			throw new Error("unused");
+		};
+		const webSearch: NonNullable<ProviderConfigInput["webSearch"]> = async () => {
+			throw new Error("unused");
+		};
+		const config = (extra: ProviderConfigInput) => runtime({ models: [spec("m")], ...extra });
+		const cacheOf = () => resolveSideTurnCache(registry.find(provider, "m")!);
+		register(provider, config({ generateImage, rules: { "side-turn-cache": "turn-end" } }), "ext://a");
+
+		// A rejected takeover leaves the current owner in place.
+		expect(() =>
+			register(provider, config({ stream: streamSimple, rules: { "no-such-directive": 1 } }), "ext://b"),
+		).toThrow("no-such-directive");
+		expect(getProviderHooks(provider)).toEqual({ generateImage });
+		expect(cacheOf()).toBe("turn-end");
+
+		register(provider, config({ stream: streamSimple, webSearch, rules: { "side-turn-cache": "never" } }), "ext://b");
+		expect(getProviderHooks(provider)).toEqual({ stream: streamSimple });
+		expect(registry.getProviderWebSearch(provider)).toBe(webSearch);
+		expect(cacheOf()).toBe("never");
+
+		registry.clearSourceRegistrations("ext://b");
+		expect(getProviderHooks(provider)).toBeUndefined();
+	});
+
 	test("clearSourceRegistrations and syncExtensionSources remove source-scoped API and OAuth providers", () => {
 		const config = oauthConfig("oauth-provider", undefined, { baseUrl: undefined, models: undefined });
 		const expectRegistered = (registered: boolean) => {
@@ -979,6 +1044,56 @@ describe("ModelRegistry runtime provider registration", () => {
 		if (modelUrl) expect(configured.find("charm-hyper", "glm-5.3")?.baseUrl).toBe(modelUrl);
 		else expect(configured.getAll().some(model => model.provider === "charm-hyper")).toBe(false);
 		expect(configured.getProviderBaseUrl("charm-hyper")).toBe("https://gateway.internal");
+	});
+
+	test("optionalRules skip unknown directives but still reject invalid values", () => {
+		const provider = "optional-rules-provider";
+		const config = (rules: ProviderConfigInput) => runtime({ models: [spec("m")], ...rules });
+		const cacheOf = () => resolveSideTurnCache(registry.find(provider, "m")!);
+
+		register(provider, config({ optionalRules: { "from-a-newer-omp": 1, "side-turn-cache": "never" } }));
+		expect(cacheOf()).toBe("never");
+		register(
+			provider,
+			config({ rules: { "side-turn-cache": "turn-end" }, optionalRules: { "side-turn-cache": "never" } }),
+		);
+		expect(cacheOf()).toBe("turn-end");
+
+		expect(() => register(provider, config({ rules: { "from-a-newer-omp": 1 } }))).toThrow("from-a-newer-omp");
+		expect(() => register(provider, config({ optionalRules: { "side-turn-cache": "sometimes" } }))).toThrow(
+			"sometimes",
+		);
+		registry.unregisterProvider(provider);
+	});
+
+	test("a model's own sideTurnCache and omitMaxOutputTokens beat the provider's rules", () => {
+		const provider = "model-policy-provider";
+		const policies = (target: ModelRegistry) =>
+			getProviderModels(target, provider).map(model => [
+				model.id,
+				resolveSideTurnCache(model),
+				supportsOutputTokenLimit(model),
+			]);
+		const models = [spec("a"), spec("b", { sideTurnCache: "always", omitMaxOutputTokens: false })];
+		const rules = { "side-turn-cache": "never", "omit-max-output-tokens": true };
+		register(provider, runtime({ models, rules }));
+		expect(policies(registry)).toEqual([
+			["a", "never", false],
+			["b", "always", true],
+		]);
+		registry.unregisterProvider(provider);
+
+		const configured = withConfig({
+			[provider]: {
+				...runtime(),
+				models: [spec("a"), spec("b", { sideTurnCache: "turn-end" })],
+				modelOverrides: { a: { sideTurnCache: "never" } },
+			},
+		});
+		expect(policies(configured)).toEqual([
+			["a", "never", true],
+			["b", "turn-end", true],
+		]);
 	});
 
 	describe("auth-gated discovery and the model cache", () => {

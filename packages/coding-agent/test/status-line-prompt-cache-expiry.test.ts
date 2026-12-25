@@ -37,6 +37,7 @@ function cacheSession(touchedAt: number) {
 				tier: "short",
 				touchedAt,
 				ttlMs: TTL_MS,
+				expiresAt,
 				cachedTokens: 1000,
 				nextTokens: 1000,
 			};

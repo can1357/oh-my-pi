@@ -385,16 +385,3 @@ provider "devin" {
 on-api "devin-agent" {
 	trust-explicit-thinking-only #true
 }
-
-// Gemini 4 Carbon and Hydrogen read snapcompact's 1568px pages back far more
-// exactly than its 2048px Gemini pages, identifiers most; Neon was not shown
-// to. Scoped to Devin's wire so a target without a provider gets it too.
-// residue: these lines have no family, so the rule names each logical id
-// plus its raw effort uids.
-on-api "devin-agent" {
-	models "gemini-4-carbon" "gemini-4-carbon-low" "gemini-4-carbon-medium" "gemini-4-carbon-high" \
-		"gemini-4-hydrogen" "gemini-4-hydrogen-low" "gemini-4-hydrogen-medium" "gemini-4-hydrogen-high" \
-		"gemini-4-hydrogen-xhigh" {
-		snapcompact-frame-size 1568
-	}
-}

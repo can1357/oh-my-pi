@@ -6,7 +6,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
-export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
+export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "kwh" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 
@@ -65,6 +65,12 @@ export interface UsageScope {
 	sharedGroup?: string;
 }
 
+/** A model's share of usage so far, not a limit or a fraction of the full allowance. */
+export interface UsageModelShare {
+	modelId: string;
+	usedPercentage: number;
+}
+
 /** Normalized limit entry for a single window or quota bucket. */
 export interface UsageLimit {
 	/** Stable identifier for this limit entry. */
@@ -75,6 +81,8 @@ export interface UsageLimit {
 	window?: UsageWindow;
 	amount: UsageAmount;
 	status?: UsageStatus;
+	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
+	modelUsages?: UsageModelShare[];
 	notes?: string[];
 }
 
@@ -194,6 +202,33 @@ export function isWithinUsageReserve(remainingFraction: number, reserveFraction:
 	return remainingFraction <= reserveFraction + RESERVE_BOUNDARY_EPSILON;
 }
 
+/** Whether a banked reset credit is still unspent and unexpired at `nowMs`. */
+export function isSpendableResetCredit(credit: UsageResetCreditDetail, nowMs = Date.now()): boolean {
+	if (credit.status === "expired" || credit.status === "redeemed" || credit.remainingCount === 0) return false;
+	const expiresAtMs = credit.expiresAt === undefined ? undefined : Date.parse(credit.expiresAt);
+	return expiresAtMs === undefined || !Number.isFinite(expiresAtMs) || expiresAtMs > nowMs;
+}
+
+/**
+ * Banked credits that can still be spent, grouped by the exact limits each clears, in
+ * listing order. Expired, redeemed and empty credits are left out. More than one group
+ * means the account holds different kinds of reset, so which one to spend is a choice.
+ */
+export function groupResetCreditsByClears<T extends UsageResetCreditDetail>(
+	credits: readonly T[],
+	nowMs = Date.now(),
+): T[][] {
+	const groups = new Map<string, T[]>();
+	for (const credit of credits) {
+		if (!isSpendableResetCredit(credit, nowMs)) continue;
+		const key = [...new Set(credit.clears ?? [])].sort().join(",");
+		const group = groups.get(key);
+		if (group) group.push(credit);
+		else groups.set(key, [credit]);
+	}
+	return [...groups.values()];
+}
+
 /**
  * One recorded usage-limit snapshot: a single limit window of one account at
  * a point in time. The usage cache itself is latest-snapshot-only; history
@@ -306,7 +341,7 @@ export interface ClientUsageSummary {
 // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
 
 export const usageUnitSchema = type(
-	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
+	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'kwh' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
 
@@ -339,6 +374,9 @@ export const usageScopeSchema = type({
 	"sharedGroup?": "string",
 });
 
+/** Validates the optional model breakdown on local and brokered quota reports. */
+export const usageModelSharesSchema = type({ modelId: "string", usedPercentage: "number" }).array();
+
 export const usageLimitSchema = type({
 	id: "string",
 	label: "string",
@@ -346,6 +384,7 @@ export const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": usageStatusSchema,
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 
@@ -380,6 +419,7 @@ export const usageReportSchema = type({
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
 	"notes?": "string[]",
+	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
 	// `raw` is provider-specific and may be anything; the broker strips it before
 	// sending the report over the wire, so accept-but-ignore here.
@@ -409,8 +449,6 @@ export interface UsageCredential {
 	enterpriseUrl?: string;
 	/** Account residency used for region-aware provider routing. */
 	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
-	activeOrganizationId?: string;
 	metadata?: Record<string, unknown>;
 	apiEndpoint?: string;
 	/** Kiro profile ARN the login routes by (see OAuthCredentials.kiroProfileArn). */
@@ -430,6 +468,8 @@ export interface UsageFetchParams {
 /** Shared runtime utilities for fetchers. */
 export interface UsageFetchContext {
 	fetch: FetchImpl;
+	/** This credential's recorded limits since `sinceMs`, oldest first. */
+	history?: (sinceMs: number) => UsageHistoryEntry[];
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
@@ -447,6 +487,10 @@ export interface UsageProvider {
 	id: Provider;
 	/** Bump to retire cached reports of an older shape during last-good retention. */
 	cacheVersion?: number;
+	/** Minimum time between successful usage queries for the same account. */
+	minRefreshIntervalMs?: number;
+	/** Only probe on user actions or after turns, never on idle polls or during credential selection. */
+	onDemandOnly?: boolean;
 	fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null>;
 	/** Parse provider rate-limit response headers (lowercased keys) into a usage report, if supported. */
 	parseRateLimitHeaders?(
@@ -538,6 +582,14 @@ export interface CredentialRankingStrategy {
 	 */
 	blockScopes?(context?: CredentialRankingContext): string[];
 	/**
+	 * Backoff scope for a usage-limit refusal whose fresh report shows the
+	 * requested model's own limits ({@link scopeLimits}) spent, overriding
+	 * {@link blockScope}; `undefined` keeps it. Lets a provider confine a spent
+	 * quota to the models that draw on it once the report confirms the cause;
+	 * the returned scope must be among {@link blockScopes} for those models.
+	 */
+	usageLimitBlockScope?(report: UsageReport, context: CredentialRankingContext): string | undefined;
+	/**
 	 * Backoff scopes a fresh usage report can vouch for, each with the limits
 	 * gating it. {@link AuthStorage} clears a stale block under a returned scope
 	 * once every listed limit is below exhaustion, so a 429 whose retry-after
@@ -564,12 +616,14 @@ export interface CredentialRankingStrategy {
 	};
 	/**
 	 * Optional: priority boost for specific credential states (e.g., fresh 5h
-	 * ticker start). `primaryUncapped` is true only when the fetched report has
-	 * an applicable secondary window but no applicable primary window.
+	 * ticker start, or a plan that serves the model outside its quota).
+	 * `primaryUncapped` is true only when the fetched report has an applicable
+	 * secondary window but no applicable primary window.
 	 */
 	hasPriorityBoost?(
 		primary: UsageLimit | undefined,
 		primaryUncapped?: boolean,
 		context?: CredentialRankingContext,
+		report?: UsageReport | null,
 	): boolean;
 }

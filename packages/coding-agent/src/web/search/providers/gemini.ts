@@ -17,7 +17,7 @@ import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-cat
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { concreteThinkingLevel, toReasoningEffort } from "../../../thinking/levels";
-import { fetchWithRetry, readSseJson, USER_AGENT, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, readSseJson, readSseJsonOrText, USER_AGENT, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import type { ModelRegistry } from "../../../config/model-registry";
@@ -152,101 +152,68 @@ async function parseGeminiSearchStream(
 	let model = fallbackModel;
 	let usage: SearchUsage | undefined;
 
-	const reader = body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
+	for await (const responseData of readSseJsonOrText<GeminiModelResponse>(body)) {
+		// A malformed frame must not discard grounded results from later events.
+		if (!responseData || typeof responseData !== "object") continue;
 
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
+		const candidate = responseData.candidates?.[0];
+		if (candidate?.content?.parts) {
+			for (const part of candidate.content.parts) {
+				if (part.text) answerParts.push(part.text);
+			}
+		}
 
-			buffer += decoder.decode(value, { stream: true });
-			const lines = buffer.split("\n");
-			buffer = lines.pop() || "";
-
-			for (const line of lines) {
-				if (!line.startsWith("data:")) continue;
-
-				const jsonStr = line.slice(5).trim();
-				if (!jsonStr) continue;
-
-				let responseData: GeminiModelResponse;
-				try {
-					responseData = JSON.parse(jsonStr) as GeminiModelResponse;
-				} catch {
-					continue;
-				}
-
-				const candidate = responseData.candidates?.[0];
-
-				if (candidate?.content?.parts) {
-					for (const part of candidate.content.parts) {
-						if (part.text) {
-							answerParts.push(part.text);
+		const groundingMetadata = candidate?.groundingMetadata;
+		if (groundingMetadata) {
+			if (groundingMetadata.groundingChunks) {
+				for (const grChunk of groundingMetadata.groundingChunks) {
+					if (grChunk.web?.uri) {
+						const sourceUrl = grChunk.web.uri;
+						if (!seenUrls.has(sourceUrl)) {
+							seenUrls.add(sourceUrl);
+							sources.push({
+								title: grChunk.web.title ?? sourceUrl,
+								url: sourceUrl,
+							});
 						}
 					}
 				}
+			}
 
-				const groundingMetadata = candidate?.groundingMetadata;
-				if (groundingMetadata) {
-					if (groundingMetadata.groundingChunks) {
-						for (const grChunk of groundingMetadata.groundingChunks) {
-							if (grChunk.web?.uri) {
-								const sourceUrl = grChunk.web.uri;
-								if (!seenUrls.has(sourceUrl)) {
-									seenUrls.add(sourceUrl);
-									sources.push({
-										title: grChunk.web.title ?? sourceUrl,
-										url: sourceUrl,
-									});
-								}
-							}
-						}
-					}
+			if (groundingMetadata.groundingSupports && groundingMetadata.groundingChunks) {
+				for (const support of groundingMetadata.groundingSupports) {
+					const citedText = support.segment?.text;
+					const chunkIndices = support.groundingChunkIndices ?? [];
 
-					if (groundingMetadata.groundingSupports && groundingMetadata.groundingChunks) {
-						for (const support of groundingMetadata.groundingSupports) {
-							const citedText = support.segment?.text;
-							const chunkIndices = support.groundingChunkIndices ?? [];
-
-							for (const idx of chunkIndices) {
-								const grChunk = groundingMetadata.groundingChunks[idx];
-								if (grChunk?.web?.uri) {
-									citations.push({
-										url: grChunk.web.uri,
-										title: grChunk.web.title ?? grChunk.web.uri,
-										citedText,
-									});
-								}
-							}
-						}
-					}
-
-					if (groundingMetadata.webSearchQueries) {
-						for (const q of groundingMetadata.webSearchQueries) {
-							if (!searchQueries.includes(q)) {
-								searchQueries.push(q);
-							}
+					for (const idx of chunkIndices) {
+						const grChunk = groundingMetadata.groundingChunks[idx];
+						if (grChunk?.web?.uri) {
+							citations.push({
+								url: grChunk.web.uri,
+								title: grChunk.web.title ?? grChunk.web.uri,
+								citedText,
+							});
 						}
 					}
 				}
+			}
 
-				if (responseData.usageMetadata) {
-					usage = {
-						inputTokens: responseData.usageMetadata.promptTokenCount ?? 0,
-						outputTokens: responseData.usageMetadata.candidatesTokenCount ?? 0,
-						totalTokens: responseData.usageMetadata.totalTokenCount ?? 0,
-					};
-				}
-
-				if (responseData.modelVersion) {
-					model = responseData.modelVersion;
+			if (groundingMetadata.webSearchQueries) {
+				for (const q of groundingMetadata.webSearchQueries) {
+					if (!searchQueries.includes(q)) searchQueries.push(q);
 				}
 			}
 		}
-	} finally {
-		reader.releaseLock();
+
+		if (responseData.usageMetadata) {
+			usage = {
+				inputTokens: responseData.usageMetadata.promptTokenCount ?? 0,
+				outputTokens: responseData.usageMetadata.candidatesTokenCount ?? 0,
+				totalTokens: responseData.usageMetadata.totalTokenCount ?? 0,
+			};
+		}
+
+		if (responseData.modelVersion) model = responseData.modelVersion;
 	}
 
 	return {

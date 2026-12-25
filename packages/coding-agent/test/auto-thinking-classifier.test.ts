@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	AUTO_THINKING,
 	clampAutoThinkingEffort,
+	clampThinkingLevelToCeiling,
 	parseConfiguredThinkingLevel,
 	parseEffort,
 	parseThinkingLevel,
@@ -287,6 +288,14 @@ describe("auto thinking classifier helpers", () => {
 			expect(clampAutoThinkingEffort(devinModel, effort)).toBeUndefined();
 		}
 		expect(resolveProvisionalAutoLevel(devinModel)).toBeUndefined();
+	});
+
+	it("keeps persistent out of automatic and capped task efforts, even above max on the selector", () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		expect(resolveTaskEffortLevel(astra, "hi")).toBe(Effort.Max);
+		expect(clampAutoThinkingEffort(astra, Effort.Max)).toBe(Effort.Max);
+		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.Max)).toBe(Effort.Max);
+		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.High)).toBe(Effort.High);
 	});
 
 	it("maps task effort selectors onto each model's supported thinking range", () => {

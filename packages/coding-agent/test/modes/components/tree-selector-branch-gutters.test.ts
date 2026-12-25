@@ -10,7 +10,7 @@ afterAll(() => setCurrentTheme(restoreTheme));
 const rows = (roots: SessionTreeNode[], leaf: SessionTreeNode) =>
 	treeListRows({ roots, currentLeafId: leaf.entry.id }, { columns: 120, rows: 60 });
 
-/** `original → resp` forking into two user heads; the second is the active branch (renders first). */
+/** `original → resp` forking into two user heads; the second is the active branch (renders last, after the side branch closes). */
 function forked() {
 	const root = messageNode("user", "original");
 	const fork = messageNode("assistant", "resp", root);
@@ -37,36 +37,36 @@ describe("linear branch continuations stay compact", () => {
 		}
 	});
 
-	// Branched grandchildren keep the standard convention so a `│` never floats below an unrelated `└─`.
-	it("does not extend the gutter through branched descendants of a last-sibling parent", () => {
+	// A fork inside a side branch follows the same rule: its larger branch (the newer of equals) goes on at the side
+	// head's depth, the other closes under it first, and no `│` floats below the side branch's own `└─`.
+	it("lays a fork inside a side branch out as the main line is laid out", () => {
 		const { root, branch1, leaf } = forked();
-		const c = messageNode("user", "grandchild c", branch1);
 		const d = messageNode("user", "grandchild d", branch1);
+		const c = messageNode("user", "grandchild c", branch1);
 		messageNode("assistant", "c continuation", c);
 		messageNode("assistant", "d continuation", d);
 		const rendered = rows([root], leaf);
 
-		const branch1Column = rowWith(rendered, "user: branch1 head").search(/└─/);
-		for (const needle of ["grandchild c", "grandchild d"]) {
+		const headRow = rowWith(rendered, "user: branch1 head");
+		const head = headRow.indexOf("user: branch1 head");
+		const dRow = rowWith(rendered, "user: grandchild d");
+		expect(dRow).toMatch(/└─ user: grandchild d/);
+		expect(dRow.search(/└─/)).toBe(head);
+		expect(rowWith(rendered, "assistant: d continuation").indexOf("assistant: d continuation")).toBe(
+			dRow.indexOf("user: grandchild d"),
+		);
+		for (const needle of ["user: grandchild c", "assistant: c continuation"]) {
 			const row = rowWith(rendered, needle);
-			expect(row[branch1Column]).toBe(" ");
-			expect(row).toMatch(/[├└]─/);
+			expect(row).not.toMatch(/[│├└]/);
+			expect(row.indexOf(needle)).toBe(head);
 		}
-		// The non-last branch keeps its sibling gutter; the terminal branch needs no synthetic anchor.
-		for (const [name, gutter] of [
-			["c", true],
-			["d", false],
-		] as const) {
-			const row = rowWith(rendered, `${name} continuation`);
-			expect(row.includes("│")).toBe(gutter);
-			expect(row.indexOf(`assistant: ${name} continuation`)).toBe(
-				rowWith(rendered, `grandchild ${name}`).indexOf(`user: grandchild ${name}`),
-			);
-		}
+		// The side branch closes before the line it left goes on.
+		expect(rendered.indexOf(dRow)).toBeLessThan(rendered.indexOf(rowWith(rendered, "user: grandchild c")));
+		expect(rendered.indexOf(headRow)).toBeLessThan(rendered.indexOf(rowWith(rendered, "user: branch2 head")));
 	});
 
-	// A terminal branch whose linear chain branches again keeps every row at its logical depth.
-	it("aligns chain rows with their branch heads and terminates last-sibling gutters", () => {
+	// A side branch whose linear chain branches again keeps every row at its logical depth.
+	it("aligns chain rows with their branch heads and closes each side branch before its line goes on", () => {
 		const root = messageNode("user", "proceed with implementation");
 		const asst = messageNode("assistant", "resp", root);
 		const b1 = messageNode("user", "first review head", asst);
@@ -79,27 +79,31 @@ describe("linear branch continuations stay compact", () => {
 		messageChain(t1, ["user", "all findings done"], ["user", "still have findings"]);
 		const rendered = rows([root], leaf);
 
+		expect(rowWith(rendered, "user: plain review head")).toMatch(/├─ \S/);
 		const headRow = rowWith(rendered, "user: second review head");
 		expect(headRow).toMatch(/└─ \S/);
 		const head = headRow.indexOf("user: second review head");
-		for (const needle of ["assistant: fix-asst", "user: fix it all", "assistant: rev-asst"]) {
-			const row = rowWith(rendered, needle);
-			expect(row).not.toContain("│");
-			expect(row.indexOf(needle)).toBe(head);
-		}
-		// The deeper branch point advances one level from the compact chain.
-		const reviewRow = rowWith(rendered, "user: review the fixes");
-		expect(reviewRow).toMatch(/├─ \S/);
-		expect(reviewRow.search(/├─/)).toBe(head);
 		const otherRow = rowWith(rendered, "user: other thread");
 		expect(otherRow).toMatch(/└─ \S/);
 		expect(otherRow.search(/└─/)).toBe(head);
-		// Continuations of the non-last grandchild align with it while its sibling gutter stays visible.
-		for (const needle of ["user: all findings done", "user: still have findings"]) {
+		for (const needle of [
+			"assistant: fix-asst",
+			"user: fix it all",
+			"assistant: rev-asst",
+			"user: review the fixes",
+			"user: all findings done",
+			"user: still have findings",
+		]) {
 			const row = rowWith(rendered, needle);
-			expect(row[head]).toBe("│");
-			expect(row.indexOf(needle)).toBe(reviewRow.indexOf("user: review the fixes"));
+			expect(row).not.toMatch(/[│├└]/);
+			expect(row.indexOf(needle)).toBe(head);
 		}
+		// The current branch goes on at the top fork's depth, after both side branches.
+		const leafRow = rowWith(rendered, "user: active leaf");
+		expect(rendered.indexOf(leafRow)).toBe(rendered.length - 1);
+		expect(leafRow.indexOf("user: active leaf")).toBe(
+			rowWith(rendered, "assistant: resp").indexOf("assistant: resp"),
+		);
 	});
 });
 
@@ -134,14 +138,13 @@ it("does not indent past a fork whose other branches the filter hides entirely",
 	}
 });
 
-// The guide belongs to the fork, not to the head's row: a hidden head (a bookkeeping entry the
-// default view drops) still has siblings below it, and the rows under it must say so.
-it("keeps the fork's guide on the rows under a branch head the filter hides", () => {
+// The current branch's head is a bookkeeping entry the default view drops: the side branch still closes under the
+// fork, and the rows under the hidden head go on at the fork's depth.
+it("closes the side branch before the line under a hidden head goes on", () => {
 	const root = messageNode("user", "original");
 	const fork = messageNode("assistant", "resp", root);
 	messageNode("user", "other branch", fork);
 	const hiddenHead = treeNode({ type: "custom", customType: "marker" }, fork);
-	// The leaf sits under the hidden head: that branch renders first, `other` is the last sibling.
 	const rendered = rows(
 		[root],
 		messageChain(hiddenHead, ["user", "under the hidden head"], ["assistant", "its reply"]),
@@ -150,8 +153,11 @@ it("keeps the fork's guide on the rows under a branch head the filter hides", ()
 	expect(rendered.some(line => line.includes("[custom: marker]"))).toBe(false);
 	const otherRow = rowWith(rendered, "user: other branch");
 	expect(otherRow).toMatch(/└─\s+user: other branch/);
-	const corner = otherRow.indexOf("└");
+	const column = rowWith(rendered, "assistant: resp").indexOf("assistant: resp");
 	for (const needle of ["user: under the hidden head", "assistant: its reply"]) {
-		expect(rowWith(rendered, needle)[corner]).toBe("│");
+		const row = rowWith(rendered, needle);
+		expect(rendered.indexOf(row)).toBeGreaterThan(rendered.indexOf(otherRow));
+		expect(row).not.toMatch(/[│├└]/);
+		expect(row.indexOf(needle)).toBe(column);
 	}
 });

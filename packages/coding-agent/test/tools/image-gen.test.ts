@@ -3,8 +3,6 @@ import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
-import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -172,6 +170,23 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
+	it("reaches Stencil's image model by default, after any other image provider", async () => {
+		// Cloud runs no hosted image tool, so a Stencil GPT session must not carry the request itself.
+		const session = catalogModel("stencil", "openai/gpt-6.3-astra", "openai-responses", "chat");
+		const stencil = [
+			session,
+			catalogModel("stencil", "xai/grok-imagine-image", "openai-images"),
+			catalogModel("stencil", "xai/grok-imagine-image-2.0", "openai-images"),
+		];
+		const alone = imageClient({ models: stencil, activeModel: session });
+		expect((await alone.run()).details).toMatchObject({ provider: "stencil", model: "xai/grok-imagine-image-2.0" });
+		expect(alone.requests.map(req => req.url)).toEqual(["https://stencil.example/v1/images/generations"]);
+
+		const flux = catalogModel("deepinfra", "black-forest-labs/FLUX-2-pro", "openai-images");
+		const both = imageClient({ models: [...stencil, flux], activeModel: session });
+		expect((await both.run()).details?.provider).toBe("deepinfra");
+	});
+
 	it("tries the session model's image swap before the default chain", async () => {
 		const openai = catalogModel("openai", "gpt-image-2", "openai-responses");
 		const { run, requests } = imageClient({ models: [openai, xai, active], activeModel: active });
@@ -267,27 +282,6 @@ describe("imageGenTool catalog routing", () => {
 		);
 		expect((await run()).details?.model).toBe("gemini-selected-image");
 		expect(requests[0]?.url).toBe("https://google.example/v1/models/gemini-selected-image:generateContent");
-	});
-
-	it.each([
-		{ label: "explicit Factory role", explicit: true, alternate: false, id: "gpt-image-2.5-sunburst" },
-		{ label: "Factory login alone", explicit: false, alternate: false, id: "gpt-image-2.6-sunburst" },
-		{ label: "higher priority default", explicit: false, alternate: true, id: "grok-imagine-image" },
-	])("routes $label through the expected backend", async ({ explicit, alternate, id }) => {
-		const factory = factoryDroidRegistry()
-			.filter(({ spec }) => spec.id === "kimi-k3" || buildModel(spec).kind === "image")
-			.map(row => buildModel(buildFactoryDroidModel(row)));
-		const models = alternate ? [...factory, xai] : factory;
-		const chosen = factory.find(model => model.id === id);
-		const { run, requests } = imageClient({
-			models,
-			activeModel: factory.find(model => model.id === "kimi-k3"),
-			settings: explicit && chosen ? imageRole(chosen) : undefined,
-		});
-		expect((await run()).details?.model).toBe(id);
-		expect(requests.map(req => [req.url, req.body.model])).toEqual([
-			[alternate ? xaiGenerate : "https://api.factory.ai/api/llm/o/v1/images/generations", id],
-		]);
 	});
 
 	it("routes OpenAI hosted images through the active same-provider carrier", async () => {

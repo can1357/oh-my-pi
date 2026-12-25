@@ -10,6 +10,8 @@ import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAcpToolApprovals } from "@oh-my-pi/pi-coding-agent/session/acp-tool-approvals";
+import type { ClientBridgePermissionOutcome } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import {
@@ -189,6 +191,67 @@ it.each([
 	expect(executed).toEqual(denied ? [] : [args]);
 });
 
+describe("ACP tool-command approval inside a bash run", () => {
+	function acpRunner(
+		sessionManager: SessionManager,
+		request: (signal: AbortSignal | undefined) => Promise<ClientBridgePermissionOutcome>,
+	): ExtensionRunner {
+		const runner = runnerWith(sessionManager, async () => undefined);
+		runner.acpToolApprovals = createAcpToolApprovals(
+			{
+				agent: { getInterruptMode: () => "immediate" } as never,
+				steeringArrivalSignal: () => new AbortController().signal,
+				steeringArrivalPromote: () => false,
+				waitForUser: dialog => dialog(),
+			},
+			{
+				capabilities: { requestPermission: true },
+				requestPermission: (_call, _options, signal) => request(signal),
+			},
+		);
+		return runner;
+	}
+
+	it("cancels the ACP permission dialog when its bash run is cancelled", async () => {
+		const manager = SessionManager.inMemory(root.path());
+		const executed: unknown[] = [];
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+		let dialogSignal: AbortSignal | undefined;
+		const runner = acpRunner(manager, async signal => {
+			dialogSignal = signal;
+			opened.resolve();
+			return await answer.promise;
+		});
+		const state = commandState(runner, mountedTool(COMMENT_TOOL, executed, "exec"));
+		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
+		const bash = new BashTool(
+			toolSession(root.path(), {
+				settings: Settings.isolated(),
+				toolCommands: state,
+				isToolActive: name => name === "bash",
+			}),
+		);
+		const abort = new AbortController();
+		const run = bash.execute(
+			"acp-cancel",
+			{ command: `${COMMENT_TOOL} --body hi`, timeout: 0 },
+			abort.signal,
+			undefined,
+			context(manager, settings),
+		);
+		try {
+			await opened.promise;
+			abort.abort();
+			await run.catch(() => undefined);
+			expect(dialogSignal?.aborted).toBe(true);
+			expect(executed).toEqual([]);
+		} finally {
+			answer.resolve({ outcome: "cancelled" });
+		}
+	});
+});
+
 describe("tool-command approval inside a bash run", () => {
 	it("pauses the run's deadline while the approval dialog is open (#22214)", async () => {
 		const sessionManager = SessionManager.inMemory(root.path());
@@ -203,7 +266,7 @@ describe("tool-command approval inside a bash run", () => {
 		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
 		const bash = new BashTool(
 			toolSession(root.path(), {
-				settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+				settings: Settings.isolated(),
 				toolCommands: state,
 				isToolActive: name => name === "bash",
 			}),

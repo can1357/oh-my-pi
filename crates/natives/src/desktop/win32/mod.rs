@@ -1,7 +1,7 @@
 #[cfg(any(target_os = "windows", test))]
 mod activity;
 #[cfg(target_os = "windows")]
-mod ax;
+pub(super) mod ax;
 #[cfg(target_os = "windows")]
 mod capture;
 pub mod delivery;
@@ -19,6 +19,8 @@ mod session;
 pub(super) use session::screen_state;
 #[cfg(any(target_os = "windows", test))]
 mod value_write;
+#[cfg(target_os = "windows")]
+pub(crate) mod wgc;
 #[cfg(target_os = "windows")]
 mod window;
 
@@ -67,6 +69,13 @@ impl Win32Backend {
 
 #[cfg(target_os = "windows")]
 impl Backend for Win32Backend {
+	fn gesture_route(
+		&mut self,
+		window: &DesktopWindow,
+	) -> CoreResult<Box<dyn crate::desktop::gesture::Route>> {
+		input::gesture_route(window)
+	}
+
 	fn capabilities(&mut self) -> DesktopCapabilities {
 		let display_count =
 			capture::displays().map_or(0, |displays| displays.len().min(u32::MAX as usize) as u32);
@@ -124,6 +133,33 @@ impl Backend for Win32Backend {
 		capture::windows()
 	}
 
+	fn canvas_logical_size(&mut self, w: &DesktopWindow) -> CoreResult<(u32, u32)> {
+		use windows_sys::Win32::{
+			Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+			UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+		};
+
+		let id = w
+			.id
+			.parse::<u32>()
+			.map_err(|_| DesktopError::invalid_target("invalid HWND"))?;
+		let hwnd = std::ptr::with_exposed_provenance_mut(id as usize);
+		let (mut x, mut y) = (0, 0);
+		// SAFETY: Win32 validates both opaque handles. The worker is already
+		// per-monitor DPI aware; both DPI outputs are writable.
+		unsafe {
+			let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+			if monitor.is_null() || GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) < 0 {
+				return Err(DesktopError::window_unavailable("cannot resolve the canvas window's DPI"));
+			}
+		}
+		Ok((geometry::logical_edge(w.width, x)?, geometry::logical_edge(w.height, y)?))
+	}
+
+	fn validate_canvas_presentation_window(&mut self, w: &DesktopWindow) -> CoreResult<()> {
+		wgc::validate_presentation_window(w)
+	}
+
 	fn capture(
 		&mut self,
 		target: &Target,
@@ -132,6 +168,40 @@ impl Backend for Win32Backend {
 	) -> CoreResult<(RgbaImage, FrameGeometry)> {
 		let explicit = target.display_selector();
 		capture::capture(selector.or(explicit.as_ref()).unwrap_or(&self.display), target)
+	}
+
+	fn window_capture_isolated(&self) -> bool {
+		wgc::supported()
+	}
+
+	fn validate_isolated_window(
+		&mut self,
+		window: &DesktopWindow,
+		frame: &FrameGeometry,
+	) -> CoreResult<()> {
+		wgc::validate(window, frame)
+	}
+
+	fn capture_scoped(
+		&mut self,
+		target: &Target,
+		caps: &CaptureCaps,
+		base: Option<&FrameGeometry>,
+		owner: Option<&DesktopWindow>,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(RgbaImage, FrameGeometry, super::observation::Acquisition)> {
+		if let Target::Window(id) = target {
+			let window = owner.filter(|window| &window.id == id).ok_or_else(|| {
+				DesktopError::window_unavailable("missing verified Win32 window owner")
+			})?;
+			return wgc::capture(window, base, check);
+		}
+		check()?;
+		let (image, frame) =
+			self.capture(target, caps, base.and_then(FrameGeometry::capture_selector).as_ref())?;
+		let acquired = super::observation::Acquisition::now();
+		check()?;
+		Ok((image, frame, acquired))
 	}
 
 	fn pointer(
@@ -791,6 +861,7 @@ mod tests {
 	/// Windows lets it, where a test process outside the foreground is refused.
 	const FRONT: u32 = WM_APP + 14;
 	const BACK: u32 = WM_APP + 15;
+	const ONE_PAGE_AT_END: u32 = WM_APP + 16;
 	const WPF_LIST: &str = r#"
 Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes,WindowsFormsIntegration,System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System; using System.Windows; using System.Windows.Controls; using System.Windows.Interop;
@@ -905,15 +976,22 @@ public static class Fixture {
 	/// Two lists side by side in a horizontal `ScrollViewer`, each scrolling
 	/// vertically on its own: a horizontal scroll brings the second list under
 	/// a point the first list held. MARK prints the strip's horizontal offset,
-	/// then each list's vertical offset.
+	/// then each list's vertical offset. `ONE_PAGE_AT_END` removes the second
+	/// list, so nothing scrolls horizontally, and scrolls the first to its end.
 	const WPF_PAGER: &str = r#"
-Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml -TypeDefinition @'
+Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes -TypeDefinition @'
 using System; using System.Windows; using System.Windows.Controls; using System.Windows.Interop;
+using System.Windows.Automation.Peers; using System.Windows.Automation.Provider;
 public static class Pager {
 	static ScrollViewer strip; static double across; static double[] offsets = new double[2];
 	static IntPtr Hook(IntPtr hwnd, int message, IntPtr w, IntPtr l, ref bool handled) {
 		if (message == 0x8007) { strip.UpdateLayout(); Console.WriteLine("{0} {1} {2}", across, offsets[0], offsets[1]); Console.Out.Flush(); }
 		else if (message == 0x800E) Window.GetWindow(HwndSource.FromHwnd(hwnd).RootVisual).Activate();
+		else if (message == 0x8010) {
+			var pages = (StackPanel)strip.Content; var first = (ListBox)pages.Children[0];
+			pages.Children.RemoveAt(1); strip.UpdateLayout();
+			((IScrollProvider)UIElementAutomationPeer.CreatePeerForElement(first).GetPattern(PatternInterface.Scroll)).SetScrollPercent(-1, 100);
+			strip.UpdateLayout(); }
 		return IntPtr.Zero; }
 	public static void Run() {
 		var pages = new StackPanel { Orientation = Orientation.Horizontal };
@@ -1002,7 +1080,8 @@ public static class Pager {
 		const ACROSS: usize = 4;
 		const NATIVE_WHEELS: usize = 5;
 		let mut list = WpfList::open();
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		let target = Target::Window(list.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;
@@ -1133,7 +1212,8 @@ public static class Pager {
 		const FIRST: usize = 1;
 		const SECOND: usize = 2;
 		let mut pager = WpfList::launch(WPF_PAGER);
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		let target = Target::Window(pager.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;
@@ -1183,5 +1263,14 @@ public static class Pager {
 		);
 		assert_eq!(end[FIRST], start[FIRST], "the list that left the point must not scroll");
 		result.unwrap();
+		// The first list is back under the point at its end, and nothing
+		// scrolls horizontally: the real wheel decides, with nothing sent.
+		pager.post(ONE_PAGE_AT_END);
+		let pinned: [f64; 3] = pager.read();
+		assert!(pinned[FIRST] > 0.0, "the first list must be at its end: {pinned:?}");
+		let error = worker.execute(&request, &token).map(drop).unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert!(error.message.ends_with("; nothing was sent"), "{error}");
+		assert_eq!(pager.read::<3>(), pinned);
 	}
 }

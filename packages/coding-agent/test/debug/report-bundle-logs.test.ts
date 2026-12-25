@@ -4,9 +4,13 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { snapshotAgents } from "@oh-my-pi/pi-coding-agent/debug/agents";
 import { collectMemoryStats } from "@oh-my-pi/pi-coding-agent/debug/profiler";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
 import { createReportBundle, type ReportBundleOptions } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { getConfigRootDir, getLogsDir, localDay, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
@@ -206,7 +210,7 @@ describe("report bundle contents", () => {
 		expect(names.some(name => name.includes("OTHERA") || name.includes("OTHERB"))).toBe(false);
 	});
 
-	it("includes captured raw SSE text with its dropped-record disclosure", async () => {
+	it("bundles every agent's state, latest request and raw SSE, and names an agent that does not answer", async () => {
 		await isolatedRoot();
 		const model: Model<"anthropic-messages"> = buildModel({
 			id: "claude-test",
@@ -231,10 +235,47 @@ describe("report bundle contents", () => {
 		}
 		const rawSseText = buffer.toRawText();
 		expect(rawSseText).toContain(": omp-debug-dropped records=");
+		const requests = new RequestMonitor();
+		void requests
+			.begin(model)
+			.instrument({})
+			.onResponse?.({ status: 429, headers: { "retry-after": "30" } });
+		const live = (rawSse: Promise<string>, monitor = new RequestMonitor()) =>
+			({
+				activeToolExecutionUpdates: () => [],
+				requests: monitor,
+				sessionManager: { flush: async () => {} },
+				rawSseText: () => rawSse,
+				model,
+				thinkingLevel: "high",
+			}) as unknown as AgentSessionHandle;
+		const registry = new AgentRegistry();
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: live(Promise.resolve(rawSseText), requests),
+		});
+		// A worker that never answers must not hold the report up.
+		registry.register({
+			id: "Stuck/1",
+			displayName: "Stuck",
+			kind: "sub",
+			parentId: "Main",
+			session: live(new Promise(() => {})),
+		});
+		registry.register({ id: "Done-1", displayName: "Done-1", kind: "sub", session: null, status: "parked" });
 
-		const { result, text } = await bundle({ sessionFile: undefined, rawSseText });
+		const { result, text } = await bundle({ sessionFile: undefined, agents: await snapshotAgents(registry, 20) });
 
-		expect(result.files).toContain("raw-sse.txt");
-		expect(await text("raw-sse.txt")).toBe(rawSseText);
+		expect(result.files.filter(name => name.startsWith("raw-sse/"))).toEqual(["raw-sse/Main.txt"]);
+		expect(await text("raw-sse/Main.txt")).toBe(rawSseText);
+		const agents = await text("agents.md");
+		expect(agents).toContain("- model: anthropic/claude-test");
+		expect(agents).toContain("429");
+		expect(agents).toContain("retry-after: 30");
+		expect(agents).toContain("## Stuck/1 (Stuck)");
+		expect(agents).toContain("- unreadable: raw SSE read: no answer within 20 ms");
+		expect(agents).toMatch(/## Done-1\n\n- kind: sub\n- status: parked/);
 	});
 });

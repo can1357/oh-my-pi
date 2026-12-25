@@ -135,12 +135,12 @@ describe("runSubprocess per-agent prewalk", () => {
 	});
 
 	it("waits for background discovery before resolving a configured prewalk target", async () => {
-		const models = [primary];
-		const modelRegistry = fakeModelRegistry(models);
+		const modelRegistry = fakeModelRegistry(primary);
 		const refreshGate = Promise.withResolvers<void>();
 		vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
 			await refreshGate.promise;
-			models.push(target);
+			// Discovery publishes a new catalog snapshot, as the registry does; it never grows an array it already returned.
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([primary, target]);
 		});
 		const spy = mockCreateAgentSession(yieldingSession().session);
 		const run = runSubprocess(executorOptions({ modelRegistry, agent: { ...taskAgent, model: [P], prewalk: T } }));

@@ -519,6 +519,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#encrypt: boolean;
 	/** One warning per store for rows sealed under a key this machine does not hold. */
 	#warnedUnopenable = false;
+	/** Sealed OAuth rows still owe their identity key: the constructor reads them only with a cipher. */
+	#sealedIdentityKeysPending: boolean;
 	#listActiveStmt: Statement;
 	#listActiveByProviderStmt: Statement;
 	#listDisabledStmt: Statement;
@@ -532,6 +534,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#getCacheIncludingExpiredStmt: Statement;
 	#upsertCacheStmt: Statement;
 	#deleteCachePrefixStmt: Statement;
+	#deleteCachePrefixExceptStmt: Statement;
+	#listCacheKeysStmt: Statement;
 	#deleteExpiredCacheStmt: Statement;
 	#getCredentialBlockStmt: Statement;
 	#listCredentialBlockScopesStmt: Statement;
@@ -564,6 +568,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#db = db;
 		this.#borrowConnection = options.borrowConnection === true;
 		this.#cipher = options.cipher;
+		this.#sealedIdentityKeysPending = options.cipher === undefined;
 		this.#encrypt = options.encrypt === true && options.cipher !== undefined;
 		this.#initializeSchema();
 		this.#dataVersion = this.#readDataVersion();
@@ -607,6 +612,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
 			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+			this.#deleteCachePrefixExceptStmt = prepare(
+				"DELETE FROM cache WHERE substr(key, 1, ?) = ? AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE substr(cache.key, 1, length(value)) = value)",
+			);
+			this.#listCacheKeysStmt = prepare(
+				`SELECT key FROM cache WHERE substr(key, 1, ?) = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
+			);
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 			this.#getCredentialBlockStmt = prepare(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -723,7 +734,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			},
 		);
 		if (preservedPath) store.salvageQuarantinedCredentials(preservedPath);
-		await store.unlock(options);
+		try {
+			await store.unlock(options);
+		} catch (error) {
+			store.close();
+			throw error;
+		}
 		return store;
 	}
 
@@ -749,8 +765,25 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (!this.#cipher && (encrypt || sealedRows)) {
 			this.#cipher = await loadCredentialCipher({ create: encrypt });
 		}
+		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
 		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
+	}
+
+	/**
+	 * Identity keys of sealed rows, once a key can open them. A busy writer only postpones
+	 * this: a row without an identity key still resolves it from its data, and the next
+	 * unlock retries.
+	 */
+	#backfillSealedIdentityKeys(): void {
+		try {
+			this.#backfillCredentialIdentityKeys("sealed");
+		} catch (error) {
+			if (!isSqliteBusyError(error)) throw error;
+			logger.debug("Postponed the identity-key backfill of sealed credentials: the database is busy");
+			return;
+		}
+		this.#sealedIdentityKeysPending = false;
 	}
 
 	/** Rewrite every row `cipher` opens in plaintext; rows sealed under another key stay sealed. */
@@ -1175,7 +1208,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			this.#createAuthCredentialBlockCompatibilityObjects();
 		}
 		this.#createAuthChangeTrackingObjects();
-		this.#backfillCredentialIdentityKeys();
+		// Sealed rows wait for `unlock()`: before it loads the key they would read as unopenable.
+		this.#backfillCredentialIdentityKeys(this.#cipher ? "all" : "plaintext");
 		// Rewriting an already-current version row is a no-op write transaction
 		// on every boot; only persist when the recorded version actually changes.
 		if (recordedVersion !== AUTH_SCHEMA_VERSION && schemaVersion <= AUTH_SCHEMA_VERSION) {
@@ -1740,31 +1774,37 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	#backfillCredentialIdentityKeys(): void {
-		const selectRowsStmt = this.#db.prepare(
-			"SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL ORDER BY id ASC",
-		);
-		let rows: AuthRow[];
-		try {
-			rows = (selectRowsStmt.all() as AuthRow[]).map(row => this.#reveal(row));
-		} finally {
-			selectRowsStmt.finalize();
+	/**
+	 * Records the identity key of OAuth rows stored without one. Rows are read without a write lock;
+	 * each update then applies only while the row still holds the data it was derived from, so a
+	 * peer's concurrent rewrite never receives an identity computed from the data it replaced. The
+	 * updates share one write transaction, taken only when one is due.
+	 */
+	#backfillCredentialIdentityKeys(rows: "plaintext" | "sealed" | "all"): void {
+		const saltFilter = { plaintext: " AND salt IS NULL", sealed: " AND salt IS NOT NULL", all: "" }[rows];
+		const pending = this.#db
+			.query<AuthRow, []>(
+				`SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL${saltFilter} ORDER BY id ASC`,
+			)
+			.all();
+		const updates: Array<{ id: number; storedData: string; identityKey: string }> = [];
+		for (const row of pending) {
+			const identityKey = resolveRowCredentialIdentityKey(row.provider, this.#reveal(row));
+			// Rows whose identity cannot be derived stay NULL; writing NULL over
+			// NULL would just burn a write transaction on every boot.
+			if (identityKey !== null) updates.push({ id: row.id, storedData: row.data, identityKey });
 		}
-		if (rows.length === 0) return;
-
-		let updateIdentity: Statement | null = null;
-		try {
-			for (const row of rows) {
-				const identityKey = resolveRowCredentialIdentityKey(row.provider, row);
-				// Rows whose identity cannot be derived stay NULL; writing NULL over
-				// NULL would just burn a write transaction on every boot.
-				if (identityKey === null) continue;
-				updateIdentity ??= this.#db.prepare("UPDATE auth_credentials SET identity_key = ? WHERE id = ?");
-				updateIdentity.run(identityKey, row.id);
-			}
-		} finally {
-			updateIdentity?.finalize();
-		}
+		if (updates.length === 0) return;
+		this.#db
+			.transaction(() => {
+				for (const { id, storedData, identityKey } of updates) {
+					this.#db.run(
+						"UPDATE auth_credentials SET identity_key = ? WHERE id = ? AND identity_key IS NULL AND data = ?",
+						[identityKey, id, storedData],
+					);
+				}
+			})
+			.immediate();
 	}
 
 	// ─── AuthCredentialStore interface ──────────────────────────────────────
@@ -2014,20 +2054,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// Sealed rows differ byte-wise on every write, so the compare-and-set runs on
 		// opened `data` under the write lock instead of in the UPDATE's WHERE clause.
 		let rewrittenProvider: string | undefined;
-		const matched = this.#db
-			.transaction((): boolean => {
-				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
-				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
-				const serialized = serializeCredential(row.provider, credential);
-				if (!serialized) return false;
-				// Rewriting identical bytes would only churn the revision.
-				if (storesSerializedCredential(row, serialized)) return true;
-				this.#updateRow(id, serialized);
-				rewrittenProvider = row.provider;
-				return true;
-			})
-			.immediate();
+		const update = (locked: boolean): boolean | undefined => {
+			const row = this.#credentialState(id);
+			if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
+			if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+			const serialized = serializeCredential(row.provider, credential);
+			if (!serialized) return false;
+			// Rewriting identical bytes would only churn the revision.
+			if (storesSerializedCredential(row, serialized)) return true;
+			if (!locked) return undefined;
+			this.#updateRow(id, serialized);
+			rewrittenProvider = row.provider;
+			return true;
+		};
+		// Requests save the credential they selected, which is usually already stored. Settle
+		// that by reading, so a peer holding the write lock cannot fail a request with nothing to write.
+		const matched = update(false) ?? this.#db.transaction(() => update(true) === true).immediate();
 		if (rewrittenProvider) {
 			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
 		}
@@ -2091,12 +2133,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix(prefix: string): void {
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		try {
-			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+			if (except?.length) this.#deleteCachePrefixExceptStmt.run(prefix.length, prefix, JSON.stringify(except));
+			else this.#deleteCachePrefixStmt.run(prefix.length, prefix);
 		} catch {
 			// Ignore cache delete failures
+		}
+	}
+
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys(prefix: string): string[] {
+		try {
+			return (this.#listCacheKeysStmt.all(prefix.length, prefix) as { key: string }[]).map(row => row.key);
+		} catch {
+			return [];
 		}
 	}
 

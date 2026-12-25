@@ -116,15 +116,24 @@ export class WorkerCore {
 	#recentCellFiles = new Set<string>();
 	#lateRejections: string[] = [];
 	#omittedLateRejections = 0;
-	#unsubscribe: () => void;
+	#unsubscribe: () => void = () => {};
 	#uninstallRejectionGuard: () => void;
 	#options: WorkerCoreOptions;
+	/** Set by a close; a stopped core takes no more messages. */
+	#stopped = false;
 
 	constructor(transport: Transport, options: WorkerCoreOptions) {
 		this.#transport = transport;
 		this.#options = options;
-		this.#unsubscribe = transport.onMessage(msg => this.#handle(msg));
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns, while the replay goes on to the messages queued behind that close; the
+		// rejection guard must already be installed.
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
+		const unsubscribe = transport.onMessage(msg => {
+			if (!this.#stopped) this.#handle(msg);
+		});
+		if (this.#stopped) unsubscribe();
+		else this.#unsubscribe = unsubscribe;
 	}
 
 	/**
@@ -319,7 +328,7 @@ export class WorkerCore {
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId, output }),
-			callTool: (name, args) => this.#callTool(active, name, args),
+			callTool: (name, args, signal) => this.#callTool(active, name, args, signal),
 		};
 		for (const notice of this.#lateRejections.splice(0)) hooks.onText(notice);
 		if (this.#omittedLateRejections > 0) {
@@ -367,7 +376,7 @@ export class WorkerCore {
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId: msg.runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId: msg.runId, output }),
-			callTool: (name, args) => this.#callTool(active, name, args),
+			callTool: (name, args, signal) => this.#callTool(active, name, args, signal),
 		};
 
 		try {
@@ -422,10 +431,23 @@ export class WorkerCore {
 		}
 	}
 
-	async #callTool(active: ActiveRun, name: string, args: unknown): Promise<unknown> {
+	async #callTool(active: ActiveRun, name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.#pendingTools.set(id, { resolve, reject });
+		// The cell's own abort signal for this call (e.g. a codemode script ending or timing out) settles it at
+		// once with the signal's reason and cancels the host-side call; a tool that ignores its cancel cannot
+		// hold the cell's await, and its late reply finds no pending call.
+		const cancel = (): void => {
+			if (!this.#pendingTools.delete(id)) return;
+			reject(signal!.reason);
+			try {
+				this.#transport.send({ type: "tool-cancel", id, runId: active.runId });
+			} catch {
+				// Transport gone: the pending call is failed by close/release.
+			}
+		};
+		signal?.addEventListener("abort", cancel, { once: true });
 		try {
 			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
 		} catch (error) {
@@ -441,7 +463,8 @@ export class WorkerCore {
 			// Bridge errors are constructed outside the cell, so retain its origin
 			// even when the call rejects after the run has finished.
 			this.#rememberCellFile(active.filename);
-			if (error instanceof Error) {
+			// The signal's reason belongs to the cell and may be shared by other calls: rethrow it untouched.
+			if (error instanceof Error && error !== signal?.reason) {
 				let call = name;
 				if (name === "__prelude__" && isRecord(args) && typeof args.name === "string") {
 					call = args.name;
@@ -452,6 +475,8 @@ export class WorkerCore {
 				error.stack = `${error.stack ?? error.message}\n    at ${call} (${active.filename})`;
 			}
 			throw error;
+		} finally {
+			signal?.removeEventListener("abort", cancel);
 		}
 	}
 
@@ -475,6 +500,7 @@ export class WorkerCore {
 	}
 
 	#close(): void {
+		this.#stopped = true;
 		this.#releaseRuntime();
 		this.#transport.send({ type: "closed" });
 		this.#uninstallRejectionGuard();

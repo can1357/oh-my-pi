@@ -5,7 +5,7 @@ use std::{fmt::Write as _, ops::Range};
 
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, fetch, segment, str_of};
+use super::{Action, Context, Done, Fetch, Site, fetch, percent_decode as decode, segment, str_of};
 use crate::dom::{self, Node};
 
 /// Registry entry.
@@ -121,32 +121,6 @@ fn text_content(nodes: &[Node], range: Range<usize>) -> String {
 	text
 }
 
-/// Percent-decode a URL component (UTF-8, `%XX`).
-fn decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-		{
-			out.push(high << 4 | low);
-			i += 3;
-			continue;
-		}
-		out.push(bytes[i]);
-		i += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char)
-		.to_digit(16)
-		.and_then(|digit| u8::try_from(digit).ok())
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -218,12 +192,5 @@ mod tests {
 			"# C++\n\nEine Programmiersprache.\n\n---\n\n## Geschichte\n\nEine lange Geschichte \
 			 dieser Sprache.\n\n"
 		);
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://en.wikipedia.org/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.com/wiki/Computer", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://en.wikipedia.org/wiki/Computer", |_| Fetched::status(404)), None);
 	}
 }

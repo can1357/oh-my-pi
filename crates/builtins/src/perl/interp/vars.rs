@@ -1230,10 +1230,10 @@ impl Interp<'_> {
 			return Err(self.die_msg(format!("Can't use string (\"{s}\") as {kind} ref while \"strict refs\" in use")));
 		}
 		let name = v.to_pstr();
-		let mut name = name.to_string_lossy().into_owned();
+		let mut name = name.to_string_lossy();
 		// `${"\cX"}` is `${^X}`: a leading control character names the caret variable.
 		if let Some(first) = name.bytes().next().filter(|b| (1..0x20).contains(b)) {
-			name.replace_range(..1, &format!("^{}", char::from(first ^ 64)));
+			name.to_mut().replace_range(..1, &format!("^{}", char::from(first ^ 64)));
 		}
 		Ok(self.package_slot(sigil, &self.qualify(&name)))
 	}
@@ -1531,11 +1531,11 @@ impl Interp<'_> {
 		if cx == Cx::Scalar && matches!(select, Select::ArrayPairs(false) | Select::HashPairs(false))
 			&& let ExprKind::Variable(_, name) = &ungroup(base).kind {
 			let hash = matches!(select, Select::HashPairs(_));
-			let inner = match &ungroup(key).kind {
-				ExprKind::String(s) if hash => format!("\"{}\"", s.to_string_lossy()),
-				ExprKind::String(s) => s.to_string_lossy().into_owned(),
-				ExprKind::Int(n) if !hash => n.to_string(),
-				_ => "...".to_owned(),
+			let inner: std::borrow::Cow<str> = match &ungroup(key).kind {
+				ExprKind::String(s) if hash => format!("\"{}\"", s.to_string_lossy()).into(),
+				ExprKind::String(s) => s.to_string_lossy(),
+				ExprKind::Int(n) if !hash => n.to_string().into(),
+				_ => "...".into(),
 			};
 			let (open, close) = if hash { ('{', '}') } else { ('[', ']') };
 			self.warn_category("syntax", format!("%{name}{open}{inner}{close} in scalar context better written as ${name}{open}{inner}{close}"));
@@ -2298,16 +2298,18 @@ impl Interp<'_> {
 			Value::Ref(Ref::Code(c)) => {
 				let old = g.code.borrow().clone();
 				if let Some(old) = &old && !Rc::ptr_eq(old, &c) {
-					let (was, now) = (old.prototype.borrow().clone(), c.prototype.borrow().clone());
-					// cv_ckproto runs only for a defined sub or a stub declared with a prototype.
-					let checked = was.is_some() || !matches!(*old.body.borrow(), CodeImpl::Undefined);
-					if checked && was != now {
-						let show = |p: &Option<PStr>| p.as_ref().map_or_else(|| "none".to_owned(), |p| format!("({})", p.to_string_lossy()));
-						let name = format!("{}::{}", g.pkg, g.name);
-						let msg = if was.is_none() { format!("Prototype mismatch: sub {name}: none vs {}", show(&now)) }
-							else { format!("Prototype mismatch: sub {name} {} vs {}", show(&was), show(&now)) };
-						self.warn_category_default("prototype", msg);
-					}
+					let msg = {
+						let (was, now) = (old.prototype.borrow(), c.prototype.borrow());
+						// cv_ckproto runs only for a defined sub or a stub declared with a prototype.
+						let checked = was.is_some() || !matches!(*old.body.borrow(), CodeImpl::Undefined);
+						(checked && *was != *now).then(|| {
+							let show = |p: &Option<PStr>| p.as_ref().map_or_else(|| "none".to_owned(), |p| format!("({})", p.to_string_lossy()));
+							let name = format!("{}::{}", g.pkg, g.name);
+							if was.is_none() { format!("Prototype mismatch: sub {name}: none vs {}", show(&*now)) }
+							else { format!("Prototype mismatch: sub {name} {} vs {}", show(&*was), show(&*now)) }
+						})
+					};
+					if let Some(msg) = msg { self.warn_category_default("prototype", msg); }
 				}
 				if let Some(old) = old && !Rc::ptr_eq(&old, &c) && !matches!(*old.body.borrow(), CodeImpl::Undefined) {
 					let name = format!("{}::{}", g.pkg, g.name);
@@ -2756,7 +2758,7 @@ impl Interp<'_> {
 						&& let Some((parent, _)) = self.stashes.iter().find(|(_, stash)| Rc::ptr_eq(stash, &h)) {
 						let name = PStr::new(suffix.to_vec(), name.utf8);
 						let name = name.to_string_lossy();
-						let package = if parent.as_ref() == "main" { name.into_owned() } else { format!("{parent}::{name}") };
+						let package: std::borrow::Cow<str> = if parent.as_ref() == "main" { name } else { format!("{parent}::{name}").into() };
 						self.remove_package(&package);
 					}
 					sv

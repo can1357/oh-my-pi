@@ -2160,18 +2160,17 @@ fn drop_attrs(ex: &mut Expander<'_, '_>, name: &[u8], attrs: Attrs) -> X<()> {
 
 /// Remove the tie record naming `name`.
 fn drop_tie(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
-	let words = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshTies))? {
-		Some(Record::Words(w)) => w.clone(),
+	let kept: Vec<BString> = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshTies))? {
+		Some(Record::Words(w)) => w
+			.as_chunks::<3>()
+			.0
+			.iter()
+			.filter(|t| t[0].as_slice() != name && t[1].as_slice() != name)
+			.flatten()
+			.cloned()
+			.collect(),
 		_ => return Ok(()),
 	};
-	let kept: Vec<BString> = words
-		.as_chunks::<3>()
-		.0
-		.iter()
-		.filter(|t| t[0].as_slice() != name && t[1].as_slice() != name)
-		.flatten()
-		.cloned()
-		.collect();
 	let rec = if kept.is_empty() {
 		None
 	} else {

@@ -13,13 +13,14 @@ import {
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
-import { callSessionTool } from "../../eval/js/tool-bridge";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
+import { cursorAppearance, cursorSlot } from "../cursor-appearance";
+import { cfgAgentCursorStyle } from "../settings";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
@@ -27,7 +28,6 @@ import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget }
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
-import { cfgComputerEnabled } from "../settings";
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -1403,12 +1403,20 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
 			};
+	// Only the relay draws a cursor. Assign a slot to the caller, not the agent who opened the tab.
+	let cursor: SessionSnapshot["cursor"];
+	if (tabs.get(name)?.kindTag === "relay") {
+		const slot = cursorSlot(opts.session.getAgentId?.() ?? undefined);
+		cursor = { slot, appearance: cursorAppearance(slot, cfgAgentCursorStyle.get(opts.session.settings) === "umbra") };
+	}
 	const result = await runInTabWithSnapshot(name, invocation, {
 		cwd: opts.session.cwd,
 		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
 		excludeWebP: webpExclusionForModel(model),
 		screenshotLimits: model && screenshotLimits(model),
-		computerWindows: cfgComputerEnabled.get(opts.session.settings),
+		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
+		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
+		cursor,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
@@ -2790,6 +2798,8 @@ async function dispatchToolCall(
 	if (pending.signal?.aborted) onParentAbort();
 	else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
 	try {
+		// Browser navigation and reads do not need the eval tool bridge.
+		const { callSessionTool } = await import("../../eval/js/tool-bridge");
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.session,
 			signal: ctrl.signal,

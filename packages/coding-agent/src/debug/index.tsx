@@ -6,13 +6,17 @@
  *
  * Everything runs against a {@link DebugHost}: the interactive session's
  * shell (overlays, driver), composer, status HUD and transcript, shaped after
- * the interactive mode context so the context passes as the host.
+ * the interactive mode context so the context passes as the host. Session
+ * tools (transcript, artifacts, raw SSE viewer) read the viewed session;
+ * `request` and the report bundles cover every agent of the process.
  */
 import * as fs from "node:fs/promises";
 import * as url from "node:url";
 import { getWorkProfile } from "@oh-my-pi/pi-natives";
-import { type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, nativeRendering, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { isNotificationSuppressed, type TerminalNotification } from "@oh-my-pi/pi-tui/driver/notify";
+import { padTo } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatBytes, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { getKeybindings } from "../config/keybindings/keybindings";
@@ -20,8 +24,6 @@ import type { Settings } from "../config/settings";
 import { buildSampleImage } from "../modes/view-model/apps/debug/protocol-probe";
 import { collectTerminalState, formatTerminalState } from "../modes/view-model/apps/debug/terminal-info";
 import { cfgTuiHyperlinks, cfgTuiTextSizing } from "../modes/settings";
-import type { AgentSession } from "../session/agent-session";
-import type { SessionManager } from "../session/session-manager";
 import { type FullscreenShell, presentFullscreen } from "../ui/apps/fullscreen";
 import { LogViewer, LogViewerModel } from "../ui/apps/log-viewer";
 import { ProtocolProbe } from "../ui/apps/protocol-probe";
@@ -29,12 +31,12 @@ import { presentRawSseViewer } from "../ui/apps/raw-sse";
 import type { Composer } from "../ui/composer";
 import type { StatusHudModel } from "../ui/dock/status";
 import { actionKey } from "../ui/keys/hints";
-import { SelectCard } from "../ui/overlays/panels/select-card";
+import { HookSelector } from "../ui/overlays/pickers/hook-selector";
 import { SelectSheet } from "../ui/overlays/pickers/select-sheet";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
+import { liveAgents, snapshotAgents } from "./agents";
 import { collectMemoryStats, type ProfilerSession, startCpuProfile } from "./profiler";
-import { resolveRawSseDebugBuffer } from "./raw-sse-buffer";
 import { getRemoteDebugger, type RemoteDebuggerInfo, startRemoteDebuggerServer } from "./remote-debugger";
 import {
 	clearArtifactCache,
@@ -45,8 +47,9 @@ import {
 } from "./report-bundle";
 import { collectSystemInfo, formatSystemInfo } from "./system-info";
 import { ARTIFACT_CACHE_MAX_AGE_DAYS, DEBUG_TOOLS, type DebugTool, isDebugTool } from "./menu";
+import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import { RequestReport } from "../ui/transcript/messages/request-line";
+import { type RequestRow, requestReportRows } from "../ui/transcript/messages/request-line";
 
 /**
  * What the debug tools use from the interactive session (the C2 interactive
@@ -56,10 +59,8 @@ export interface DebugHost {
 	readonly shell: FullscreenShell;
 	readonly composer: Pick<Composer, "addKeyHandler">;
 	readonly hud: { readonly status: Pick<StatusHudModel, "row"> };
-	readonly session: AgentSession;
-	/** The session the transcript shows (a focused subagent, else the main session). */
+	/** The session the transcript shows (a focused subagent, else the main session); every session-scoped tool reads it. */
 	readonly viewSession: AgentViewSession;
-	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
 	readonly planModeEnabled: boolean;
 	readonly toolOutputExpanded: boolean;
@@ -71,8 +72,6 @@ export interface DebugHost {
 	showError(message: string): void;
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	handleDebugTranscriptCommand(): Promise<void>;
-	/** Reopen the debug menu (a viewer closed). */
-	showDebugSelector(): Promise<void>;
 	/** Show a closable report panel (`/debug request`). */
 	showCommandReport(options: { title: string; body: () => JSXNode }): void;
 }
@@ -117,6 +116,53 @@ function Framed(props: { readonly text: string }): JSXNode {
 	);
 }
 
+/** Refresh cadence of `/debug request`. */
+const REQUESTS_TICK_MS = 1_000;
+
+/** An agent's heading in `/debug request`: its id, kind and status, and whether the transcript shows it. */
+function agentHeading(ref: AgentRef, viewed: boolean): RequestRow {
+	const name = ref.displayName === ref.id ? ref.id : `${ref.id} (${ref.displayName})`;
+	return [
+		{ t: name, s: "accent" },
+		{ t: ` · ${ref.kind} · ${ref.status}${viewed ? " · viewing" : ""}`, s: "dim" },
+	];
+}
+
+/**
+ * `/debug request`: the latest provider request of every live agent (main,
+ * subagents at any depth, advisors), every fact refreshed each second; agents
+ * join and leave as their sessions open and close.
+ */
+export function AgentRequests(props: {
+	readonly viewed: AgentViewSession;
+	/** Defaults to the process-wide registry. */
+	readonly registry?: AgentRegistryApi;
+}): JSXNode {
+	const tick = signal(0);
+	const timer = setInterval(() => tick.set(untrack(tick) + 1), REQUESTS_TICK_MS);
+	timer.unref?.();
+	onCleanup(() => clearInterval(timer));
+	return (
+		<col role="omp.debug.request">
+			{() => {
+				tick();
+				const now = Date.now();
+				return liveAgents(props.registry).flatMap(({ ref, session }, index) => {
+					const trace = session.requests.last;
+					const rows: readonly RequestRow[] = trace
+						? requestReportRows(trace, now)
+						: [[{ t: "No request yet: the next one it sends shows here.", s: "muted" }]];
+					return [
+						...(index > 0 ? [<spacer key={`${ref.id}:gap`} />] : []),
+						<text key={`${ref.id}:head`} spans={agentHeading(ref, session === props.viewed)} />,
+						...rows.map((row, line) => <text key={`${ref.id}:${line}`} spans={[...row]} />),
+					];
+				});
+			}}
+		</col>
+	);
+}
+
 /** `+ <title>`, the bundle path (a file link) and its file count. */
 function reportLines(title: string, result: { path: string; files: readonly string[] }): TspSpan[][] {
 	return [
@@ -129,12 +175,9 @@ function reportLines(title: string, result: { path: string; files: readonly stri
 /** The debug tools against one host. */
 export class DebugTools {
 	readonly #host: DebugHost;
-	readonly #fromMenu: boolean;
 
-	/** `fromMenu`: the tools run from the debug menu, so closing a viewer reopens it. */
-	constructor(host: DebugHost, options: { fromMenu?: boolean } = {}) {
+	constructor(host: DebugHost) {
 		this.#host = host;
-		this.#fromMenu = options.fromMenu === true;
 	}
 
 	/** Run debug tool `tool` (a menu entry or a `/debug` subcommand). */
@@ -228,9 +271,9 @@ export class DebugTools {
 			const result = await this.#working("Generating report…", async () => {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
-					sessionFile: this.#host.sessionManager.getSessionFile(),
+					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: this.#rawSseText(),
+					agents: await snapshotAgents(),
 					cpuProfile,
 					workProfile: getWorkProfile(30),
 				});
@@ -259,11 +302,11 @@ export class DebugTools {
 
 	async #dumpReport(): Promise<void> {
 		try {
-			const result = await this.#working("Creating report bundle…", () =>
+			const result = await this.#working("Creating report bundle…", async () =>
 				createReportBundle({
-					sessionFile: this.#host.sessionManager.getSessionFile(),
+					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: this.#rawSseText(),
+					agents: await snapshotAgents(),
 				}),
 			);
 			this.#present(reportLines("Report bundle saved", result));
@@ -274,13 +317,13 @@ export class DebugTools {
 
 	async #memoryReport(): Promise<void> {
 		try {
-			const result = await this.#working("Collecting memory statistics…", setLabel => {
+			const result = await this.#working("Collecting memory statistics…", async setLabel => {
 				const memoryStats = collectMemoryStats();
 				setLabel("Creating report bundle…");
 				return createReportBundle({
-					sessionFile: this.#host.sessionManager.getSessionFile(),
+					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
-					rawSseText: this.#rawSseText(),
+					agents: await snapshotAgents(),
 					memoryStats,
 				});
 			});
@@ -328,20 +371,21 @@ export class DebugTools {
 			});
 			return { view: () => <LogViewer model={model} />, done: done.promise };
 		});
-		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
 	async #viewRawSse(): Promise<void> {
-		await presentRawSseViewer(this.#host.shell, resolveRawSseDebugBuffer(this.#host.session), message =>
+		await presentRawSseViewer(this.#host.shell, this.#host.viewSession.rawSseDebugBuffer, message =>
 			this.#host.showStatus(message, { dim: true }),
 		);
-		if (this.#fromMenu) await this.#host.showDebugSelector();
 	}
 
-	/** The viewed session's latest provider request, refreshed live until the report closes. */
+	/** Every live agent's latest provider request, refreshed until the report closes. */
 	#viewRequest(): void {
-		const monitor = this.#host.viewSession.requests;
-		this.#host.showCommandReport({ title: "Live provider request", body: () => <RequestReport monitor={monitor} /> });
+		const viewed = this.#host.viewSession;
+		this.#host.showCommandReport({
+			title: "Live provider requests",
+			body: () => <AgentRequests viewed={viewed} />,
+		});
 	}
 
 	async #startRemoteDebugger(): Promise<void> {
@@ -391,7 +435,7 @@ export class DebugTools {
 		const suppressed = isNotificationSuppressed(Bun.env);
 		if (!suppressed && driver) {
 			const notification: TerminalNotification = {
-				title: this.#host.sessionManager.getSessionName() || "omp",
+				title: this.#host.viewSession.sessionManager.getSessionName() || "omp",
 				body: "Terminal protocol test",
 				type: "test",
 				actions: "focus",
@@ -421,7 +465,7 @@ export class DebugTools {
 	}
 
 	async #openArtifacts(): Promise<void> {
-		const sessionFile = this.#host.sessionManager.getSessionFile();
+		const sessionFile = await this.#viewSessionFile();
 		if (!sessionFile) {
 			this.#host.showWarning("No active session file.");
 			return;
@@ -454,10 +498,7 @@ export class DebugTools {
 			"Clear Artifact Cache",
 			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days? Transcripts and other session files stay.`,
 		);
-		if (!confirmed) {
-			this.#host.showStatus("Cache clear cancelled.");
-			return;
-		}
+		if (!confirmed) return;
 		try {
 			const result = await this.#working("Clearing artifact cache…", () =>
 				clearArtifactCache(sessionsDir, ARTIFACT_CACHE_MAX_AGE_DAYS),
@@ -478,15 +519,17 @@ export class DebugTools {
 		}
 	}
 
-	#rawSseText(): string | undefined {
-		const rawSseText = resolveRawSseDebugBuffer(this.#host.session).toRawText();
-		return rawSseText.trim().length > 0 ? rawSseText : undefined;
+	/** The viewed session's file after its writer flushed (a worker-homed session buffers there). */
+	async #viewSessionFile(): Promise<string | undefined> {
+		const manager = this.#host.viewSession.sessionManager;
+		await manager.flush();
+		return manager.getSessionFile();
 	}
 
 	#resolvedSettings(): Record<string, unknown> {
 		return {
-			model: this.#host.session.model?.id,
-			thinkingLevel: this.#host.session.thinkingLevel,
+			model: this.#host.viewSession.model?.id,
+			thinkingLevel: this.#host.viewSession.thinkingLevel,
 			planModeEnabled: this.#host.planModeEnabled,
 			toolOutputExpanded: this.#host.toolOutputExpanded,
 			hideThinkingBlock: this.#host.hideThinkingBlock,
@@ -502,32 +545,42 @@ export interface DebugSelectorProps {
 }
 
 /**
- * The debug tools menu: in a Tern terminal a card in the composer's place (focus its `list`), on
- * terminal rows a select sheet (focus its `picker` child).
+ * The debug tools menu: in a Tern terminal the hook selector's card in the composer's place (focus
+ * its `list`), on terminal rows a select sheet (focus its `picker` child).
  */
 export function DebugSelector(props: DebugSelectorProps): JSXNode {
-	const tools = new DebugTools(props.host, { fromMenu: true });
+	const tools = new DebugTools(props.host);
 	if (props.host.shell.native()) {
 		return (
-			<SelectCard
+			<HookSelector
 				title="Debug Tools"
-				items={DEBUG_TOOLS.map(item => ({ value: item.id, label: item.label, description: item.detail }))}
-				maxVisible={7}
-				onPick={id => {
+				options={DEBUG_TOOLS.map(item => ({ label: item.label, description: item.detail, icon: item.icon }))}
+				inline
+				onSelect={label => {
 					props.onDone();
-					if (isDebugTool(id)) void tools.run(id);
+					const tool = DEBUG_TOOLS.find(item => item.label === label);
+					if (tool) void tools.run(tool.id);
 				}}
 				onCancel={() => props.onDone()}
 			/>
 		);
 	}
+	// The sheet's rows lead with each tool's glyph, padded to the widest (an emoji) so the labels line
+	// up; the ascii preset has none worth drawing.
+	const symbols = currentTheme().symbols;
+	const labels = Object.fromEntries(
+		DEBUG_TOOLS.map(item => {
+			const glyph = symbols.preset === "ascii" ? "" : symbols.icon(item.icon);
+			return [item.id, { label: glyph ? `${padTo(glyph, 2)} ${item.label}` : item.label, detail: item.detail }];
+		}),
+	);
 	return (
 		<SelectSheet
 			title="Debug Tools"
 			icon="bug"
 			noun="tools"
-			items={DEBUG_TOOLS.map(item => ({ id: item.id, label: item.label, detail: item.detail }))}
-			term={{ maxRows: 7 }}
+			items={DEBUG_TOOLS.map(item => ({ id: item.id, label: item.label, detail: item.detail, icon: item.icon }))}
+			term={{ maxRows: 7, labels }}
 			onPick={id => {
 				props.onDone();
 				if (isDebugTool(id)) void tools.run(id);

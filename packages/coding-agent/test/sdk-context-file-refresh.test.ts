@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
-import { cfgDisabledExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+import { cfgDisabledExtensionList } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -53,6 +53,18 @@ describe("context-file prompt refresh", () => {
 		}
 	});
 
+	it("applies on /reload a context file edited on disk with no event", async () => {
+		await Bun.write(kit.dir.join("AGENTS.md"), INITIAL_CONTEXT);
+		const session = await start();
+		expect(prompt(session)).toContain(INITIAL_CONTEXT);
+
+		await Bun.write(kit.dir.join("AGENTS.md"), UPDATED_CONTEXT);
+
+		expect(await session.foldHead()).toBe(true);
+		expect(prompt(session)).toContain(UPDATED_CONTEXT);
+		expect(prompt(session)).not.toContain(INITIAL_CONTEXT);
+	});
+
 	it("removes a context file disabled in the session's own settings, ignoring the process-global ones", async () => {
 		await Bun.write(kit.dir.join("AGENTS.md"), INITIAL_CONTEXT);
 		const settings = Settings.isolated({});
@@ -68,7 +80,7 @@ describe("context-file prompt refresh", () => {
 			initializeWithSettings(settings);
 		}
 
-		cfgDisabledExtensions.set(settings, [PROJECT_CONTEXT_EXTENSION_ID]);
+		cfgDisabledExtensionList.set(settings, [PROJECT_CONTEXT_EXTENSION_ID]);
 		await session.refreshSkills();
 		expect(prompt(session)).not.toContain(INITIAL_CONTEXT);
 	});

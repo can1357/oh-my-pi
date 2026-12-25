@@ -15,6 +15,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
     `text(selector?)`, `extract("markdown"|"text"?, {selector?, outline?, filter?})`, `value`, `attr`, `count`, `isVisible`,
     `form(selector?)` (a form's fields with labels and current values, hidden inputs, submit buttons; no raw HTML),
     `screenshot({selector?, fullPage?})`. `text()` without a selector reads `<body>`.
+    By default, `extract()` returns the main article if it contains most of the page's text, otherwise the whole visible page.
   - Act: `click(selector, {button?, count?, waitUnobscured?})` (`waitUnobscured: ms` waits for an overlay to clear), `dblclick`, `hover`, `check`, `uncheck`,
     `fill(selector, text)`, `type(selector, text)`, `press(key, {selector?})`,
     `select(selector, …values)` (for `<select>`; `fill` does not handle them; returns the chosen `{value, label, index}`), `uploadFile(selector, …paths)`,

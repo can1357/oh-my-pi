@@ -98,10 +98,12 @@ function fakeSession() {
 		return messages;
 	};
 	const session = {
-		modelRegistry: { authStorage: {} },
+		modelRegistry: { authStorage: { credentials: { hasOAuth: () => true } } },
 		model: { provider: "openai-codex" },
 		settings: Settings.isolated({}),
 		sessionId: "s1",
+		messages: [],
+		sessionManager: { appendCustomEntry: () => "" },
 		subscribe: () => () => {},
 		sendCustomMessage: (message: { customType: string; content: string; attribution: "user" | "agent" }) => {
 			const target = current;

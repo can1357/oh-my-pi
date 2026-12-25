@@ -63,7 +63,7 @@ export interface TerminalInput extends Pick<
 	"columns" | "rows" | "capabilities" | "start" | "onInput" | "onResize" | "onCapabilities" | "setTitle"
 > {
 	readonly identity: TerminalIdentity;
-	/** Quiesce input and consume trailing replies in raw mode before a graceful or fatal handoff. */
+	/** Quiesce input, request a bounded output flush, then consume trailing replies in raw mode. */
 	drainInput?(flush: () => Promise<void>): Promise<void>;
 	/** Restore sequence for terminal input modes (cached after stop). */
 	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;
@@ -80,6 +80,11 @@ export interface TerminalInput extends Pick<
 	queryCursor(): Promise<{ readonly row: number; readonly col: number } | null>;
 	/** `sequence` wrapped so it reaches the outer terminal through the multiplexer. */
 	passthrough(sequence: string): string;
+	/**
+	 * Ask whether the terminal loads kitty images from our files, naming the PNG at `path`; false
+	 * when it refuses, does not answer, or is not asked (see `kittyFilesProbeable`).
+	 */
+	queryKittyFile?(path: string): Promise<boolean>;
 	/** Show or clear the terminal's progress indicator (OSC 9;4). */
 	setProgress(active: boolean): void;
 	/** Set the hardware cursor's shape; a stop hands the user's own back. */
@@ -91,7 +96,8 @@ export interface TerminalInput extends Pick<
 	/**
 	 * A Tern pane (`TERM_PROGRAM=tern`) got the TSP `hello` with the startup
 	 * probes: a host may render natively before the reply arrives. False
-	 * before `start()` and where the `hello` was not sent.
+	 * before `start()`, where the `hello` was not sent, and once its batch
+	 * settled without a reply (`TERM_PROGRAM` was inherited from a Tern shell).
 	 */
 	readonly tspExpected: boolean;
 	/**

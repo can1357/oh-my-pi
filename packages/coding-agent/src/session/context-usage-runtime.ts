@@ -9,8 +9,9 @@ import {
 } from "./context-usage";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
+import { cfgImagesEvictionStep } from "../modes/settings";
 import type { AgentSession } from "./agent-session";
-import { resolveSpeculationMethod } from "./compaction-methods";
+import { resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";
@@ -49,7 +50,12 @@ export function estimateSessionSnapcompactSavings(
 	const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
 	if (renderSystemPrompt === "none" && !renderToolResults) return undefined;
 	return estimateInlineSavings({
-		options: { renderSystemPrompt, renderToolResults, shape: cfgSnapcompactShape.get(session.settings) },
+		options: {
+			renderSystemPrompt,
+			renderToolResults,
+			shape: cfgSnapcompactShape.get(session.settings),
+			evictionStepPercent: cfgImagesEvictionStep.get(session.settings),
+		},
 		model: session.model,
 		systemPrompt: session.systemPrompt ?? [],
 		messages: session.messages ?? [],

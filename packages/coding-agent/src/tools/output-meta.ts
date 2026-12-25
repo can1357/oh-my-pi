@@ -11,12 +11,18 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 
-import { type OutputSummary, type TruncationResult, truncateMiddle, truncateTail } from "./streaming-output";
+import {
+	type OutputSinkOptions,
+	type OutputSummary,
+	type TruncationResult,
+	truncateMiddle,
+	truncateTail,
+} from "./streaming-output";
 import { formatOutputNotice, type MinimizedMeta, type OutputMeta, type TruncationMeta } from "./output-meta-format";
 import { renderError } from "./tool-errors";
 import {
@@ -420,10 +426,7 @@ export function outputMeta(): OutputMetaBuilder {
 /**
  * Append output notice to tool result content if meta is present.
  */
-function appendOutputNotice(
-	content: (TextContent | ImageContent)[],
-	meta: OutputMeta | undefined,
-): (TextContent | ImageContent)[] {
+function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
 
@@ -458,12 +461,17 @@ function getSpillConfig(s: Settings | undefined) {
 }
 
 /**
- * Resolve the OutputSink `headBytes` budget from session settings.
- * Exposed so streaming executors (bash/python/ssh/eval) can opt into
- * middle elision with the same per-user configuration.
+ * Resolve the OutputSink inline windows from session settings: the spill
+ * threshold and the head/tail windows kept once output exceeds it. Streaming
+ * executors (bash/python/ssh/eval) spread these into their sink so their
+ * inline result honors the same `tools.artifact*` settings as
+ * {@link spillLargeResultToArtifact}, which skips their self-spilled results.
  */
-export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
-	return getSpillConfig(s).headBytes;
+export function resolveOutputSinkWindows(
+	s: Settings | undefined,
+): Pick<OutputSinkOptions, "spillThreshold" | "headBytes" | "tailBytes" | "tailLines"> {
+	const { threshold, headBytes, tailBytes, tailLines } = getSpillConfig(s);
+	return { spillThreshold: threshold, headBytes, tailBytes, tailLines };
 }
 
 /**
@@ -597,8 +605,8 @@ async function spillLargeResultToArtifact(
 				maxLines: tailLines,
 			});
 
-	// Replace text blocks with single truncated block, keep images
-	const newContent: (TextContent | ImageContent)[] = [];
+	// Replace text blocks with single truncated block, keep non-text media blocks
+	const newContent: UserContentBlock[] = [];
 	for (const block of result.content) {
 		if (block.type !== "text") {
 			newContent.push(block);

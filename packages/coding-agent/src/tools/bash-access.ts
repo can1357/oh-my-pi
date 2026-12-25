@@ -10,7 +10,7 @@ import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { ShellAccess, ShellFileChange } from "@oh-my-pi/pi-natives";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import type { BashAccess } from "./details/bash";
-import { FileChanges } from "./file-changes";
+import { type FileChangeDetails, FileChanges } from "./file-changes";
 import type { ToolCommandDispatch } from "./tool-commands";
 
 const ACCESS_RANK: Readonly<Record<BashAccess, number>> = { read: 1, write: 2, execute: 3 };
@@ -49,12 +49,10 @@ export class BashRunAccess {
 		return access ? { access } : {};
 	}
 
-	/** `details.access` and `details.changes` of the settled run. */
-	async details(toolCommands: readonly ToolCommandDispatch[] = []): Promise<{
-		access?: BashAccess;
-		changes?: ToolCommandDispatch[];
-	}> {
-		const changes = await this.#changes.dispatches();
-		return { ...this.access(toolCommands), ...(changes ? { changes } : {}) };
+	/** `details.access`, `details.changes` and `details.changesOmitted` of the settled run. */
+	async details(
+		toolCommands: readonly ToolCommandDispatch[] = [],
+	): Promise<{ access?: BashAccess } & FileChangeDetails> {
+		return { ...this.access(toolCommands), ...(await this.#changes.details()) };
 	}
 }

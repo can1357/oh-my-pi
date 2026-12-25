@@ -13,7 +13,7 @@ import {
 	unknownWeight,
 } from "../../config";
 import { hasCjk, matchesWordForm } from "../../util/regex";
-import { currentEmbeddingModel, embedQuery } from "../embeddings";
+import { currentEmbeddingModel, effectiveDenseMinCosine, embedQuery } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
 import { POLYPHONIC_MAX_COMBINED_SCORE } from "../polyphonic-recall";
@@ -814,12 +814,13 @@ function scoreCandidate(
 	weights: readonly [number, number, number],
 	trust: TrustWeights,
 	options: RecallOptionsInternal,
+	denseFloor: number,
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < 0.65) return null;
+	if (lexical < minRel && candidate.signals.dense < denseFloor) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =
@@ -1082,8 +1083,9 @@ export async function recall(
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
 		const scored: RecallResult[] = [];
+		const denseFloor = effectiveDenseMinCosine(currentEmbeddingModel());
 		for (const candidate of candidates) {
-			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
+			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, denseFloor);
 			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
@@ -1106,20 +1108,19 @@ function diversifyByCoverage(
 	topK: number,
 ): RecallResult[] {
 	const selected: RecallResult[] = [];
-	const covered = new Set<string>();
-	const pool = [...results];
-	const querySet = new Set(tokens);
+	const uncovered = new Set(tokens);
+	const pool = results.map(row => ({ row, matches: tokenize(row.content).filter(uncovered.has, uncovered) }));
 	while (pool.length > 0 && selected.length < topK) {
 		let bestIdx = 0;
 		let bestScore = Number.NEGATIVE_INFINITY;
 		for (let i = 0; i < pool.length; i += 1) {
-			const row = pool[i];
-			if (row === undefined) continue;
+			const candidate = pool[i];
+			if (candidate === undefined) continue;
 			let additions = 0;
-			for (const token of tokenize(row.content)) {
-				if (querySet.has(token) && !covered.has(token)) additions += 1;
+			for (const token of candidate.matches) {
+				if (uncovered.has(token)) additions += 1;
 			}
-			const score = (row.score ?? 0) + 0.06 * additions;
+			const score = (candidate.row.score ?? 0) + 0.06 * additions;
 			if (score > bestScore) {
 				bestScore = score;
 				bestIdx = i;
@@ -1127,8 +1128,8 @@ function diversifyByCoverage(
 		}
 		const picked = pool.splice(bestIdx, 1)[0];
 		if (picked === undefined) break;
-		selected.push(picked);
-		for (const token of tokenize(picked.content)) if (querySet.has(token)) covered.add(token);
+		selected.push(picked.row);
+		for (const token of picked.matches) uncovered.delete(token);
 	}
 	return selected;
 }
@@ -1361,6 +1362,7 @@ function enhancedRecallCacheScope(
 		sessionId: beam.sessionId,
 		polyphonic,
 		topK,
+		denseMinCosine: effectiveDenseMinCosine(currentEmbeddingModel()),
 	};
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {

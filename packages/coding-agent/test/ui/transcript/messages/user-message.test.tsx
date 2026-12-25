@@ -1,66 +1,16 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
+import { setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import "../../../../src/ui/styles/messages";
 import { replaysPromptMarks } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { type MemoryTerminalInit, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
-import { legacyTextToRichText } from "../../../../src/atoms";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
-import { screenSuite, single } from "./harness";
 
-interface UserInputs {
-	text: string;
-	options: {
-		images?: { type: "image"; mimeType: string; data: string }[];
-		imageLinks?: string[];
-		timestamp?: number;
-		liveSteered?: boolean;
-		synthetic?: boolean;
-		skillPath?: Record<string, string>;
-	};
-	transcriptActions: boolean;
-}
-
-/** The 1×1 PNG the capture attached (`"1x1 png"` in the inputs). */
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-
-screenSuite("user-message", corpusCase => {
-	const inputs = corpusCase.inputs as UserInputs;
-	const o = inputs.options;
-	const reaction = signal<string | undefined>(undefined);
-	const zones = signal(true);
-	const height = signal<number | undefined>(undefined);
-	const model: UserMessageModel = {
-		richText: legacyTextToRichText(inputs.text, { skillPath: name => o.skillPath?.[name] }),
-		images: o.images?.map(image => ({
-			...image,
-			data: image.data === "1x1 png" ? PNG_1X1 : image.data,
-		})),
-		imageLinks: o.imageLinks,
-		timestamp: o.timestamp,
-		liveSteered: o.liveSteered,
-		synthetic: o.synthetic,
-		reaction,
-		actions: inputs.transcriptActions,
-		promptZones: zones,
-	};
-	return {
-		node: single(<UserMessage model={model} />),
-		height: height,
-		apply(label) {
-			if (label.startsWith("reaction ")) reaction.set(label.slice("reaction ".length));
-			else if (label === "allocation 1 row") height.set(1);
-			else if (label === "allocation 2 rows") height.set(2);
-			else if (label === "allocation unlimited") height.set(undefined);
-			else if (label === "prompt zones off") zones.set(false);
-			else if (label === "prompt zones on") zones.set(true);
-			else throw new Error(`unknown stage ${label}`);
-		},
-	};
-});
 
 const ED3 = "\x1b[3J";
 
@@ -198,6 +148,63 @@ test("marks the copy an append-mode width change writes below the kept history o
 		expect(output().slice(settled)).not.toContain("\x1b]133;");
 	} finally {
 		await session.dispose();
+	}
+});
+
+// A sent recording used to show only its chip; a host that shows `media` (Tern) plays it in the bubble.
+test("UserMessage plays attached recordings where the host shows media, and leaves terminal rows to the chip", () => {
+	const model: UserMessageModel = {
+		richText: [{ type: "audio", n: 1, duration: 20 }, " whats this"],
+		audioFiles: ["/tmp/song.mp3"],
+	};
+	const players = () => {
+		const surface = createSurface(() => ({ main: <UserMessage model={model} /> }));
+		try {
+			return surface
+				.main()[0]!
+				.children()
+				.flatMap(node => (node.kind === "row" ? node.children().filter(child => child.kind === "media") : []))
+				.map(media => media.props());
+		} finally {
+			surface.dispose();
+		}
+	};
+	expect(players()).toEqual([]);
+	setNativeRenderingForTest(true);
+	try {
+		expect(players()).toEqual([expect.objectContaining({ role: "omp.user.audio", path: "/tmp/song.mp3" })]);
+	} finally {
+		setNativeRenderingForTest(false);
+	}
+});
+
+// A sent video showed only its contact sheet; a host that shows `media` (Tern) plays the file in its place.
+test("UserMessage plays an attached video in its contact sheet's place where the host shows media", () => {
+	const model: UserMessageModel = {
+		richText: [{ type: "video", n: 1, dims: { w: 960, h: 468 }, link: "/tmp/clip.mp4" }, " whats this video"],
+		images: [{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
+	};
+	const pictures = () => {
+		const surface = createSurface(() => ({ main: <UserMessage model={model} /> }));
+		try {
+			return surface
+				.main()[0]!
+				.children()
+				.flatMap(node => (node.kind === "row" ? node.children() : []))
+				.map(node => {
+					const props = node.props();
+					return { kind: node.kind, path: "path" in props ? props.path : undefined };
+				});
+		} finally {
+			surface.dispose();
+		}
+	};
+	expect(pictures()).toEqual([{ kind: "image", path: undefined }]);
+	setNativeRenderingForTest(true);
+	try {
+		expect(pictures()).toEqual([{ kind: "media", path: "/tmp/clip.mp4" }]);
+	} finally {
+		setNativeRenderingForTest(false);
 	}
 });
 

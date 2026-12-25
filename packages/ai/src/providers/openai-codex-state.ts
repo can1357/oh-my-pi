@@ -45,6 +45,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 		webSocketPublicToPrivate: new Map(),
 		metadataSessions: new Map(),
 		effortControls: new Map(),
+		livePrefixes: new Map(),
 		releaseSession: sessionId => {
 			const normalizedSessionId = normalizeOpenAIPromptCacheKey(sessionId);
 			if (!normalizedSessionId) return;
@@ -55,6 +56,9 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 				for (const [publicKey, privateKey] of state.webSocketPublicToPrivate) {
 					if (privateKey === key) state.webSocketPublicToPrivate.delete(publicKey);
 				}
+			}
+			for (const [key, entry] of state.livePrefixes) {
+				if (entry.sessionId === normalizedSessionId) state.livePrefixes.delete(key);
 			}
 			state.metadataSessions.delete(normalizedSessionId);
 			releaseOpenAIEffortControlSession(state.effortControls, normalizedSessionId);
@@ -67,6 +71,7 @@ export function createCodexProviderSessionState(): CodexProviderSessionState {
 			state.webSocketPublicToPrivate.clear();
 			state.metadataSessions.clear();
 			state.effortControls.clear();
+			state.livePrefixes.clear();
 		},
 	};
 	return state;
@@ -84,6 +89,14 @@ function isCodexProviderSessionState(state: ProviderSessionState | undefined): s
 		"effortControls" in state &&
 		state.effortControls instanceof Map
 	);
+}
+
+/** The Codex state a session's requests already created, without creating one. */
+export function peekCodexProviderSessionState(
+	providerSessionState: Map<string, ProviderSessionState>,
+): CodexProviderSessionState | undefined {
+	const existing = providerSessionState.get(CODEX_PROVIDER_SESSION_STATE_KEY);
+	return isCodexProviderSessionState(existing) ? existing : undefined;
 }
 
 /** Return or initialize the Codex state shared by a session's streaming requests. */

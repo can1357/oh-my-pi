@@ -24,7 +24,7 @@ export class Laps {
 	}
 
 	/** Each phase's milliseconds, plus `totalMs` since the start. */
-	record(): Record<string, number> {
+	record(): { [phase: string]: number; totalMs: number } {
 		return { ...this.#phases, totalMs: Math.round(performance.now() - this.#start) };
 	}
 }

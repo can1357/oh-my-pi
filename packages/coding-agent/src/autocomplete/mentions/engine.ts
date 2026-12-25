@@ -12,7 +12,7 @@ import { parseMentionQuery } from "./parse";
 import { ChatMentionSource } from "./sources/chat";
 import { FilesMentionSource } from "./sources/files";
 import { GitMentionSource } from "./sources/git";
-import { McpMentionSource } from "./sources/mcp";
+import { IntegrationsMentionSource } from "./sources/integrations";
 import { ModelsMentionSource, type ModelsMentionHost } from "./sources/models";
 import { SecretsMentionSource, type SecretsMentionHost } from "./sources/secrets";
 import { SshMentionSource } from "./sources/ssh";
@@ -102,7 +102,7 @@ export class UnifiedMentionEngine {
 		sources.push(
 			chatSource,
 			gitSource,
-			new McpMentionSource(),
+			new IntegrationsMentionSource(),
 			new SshMentionSource({ getCwd: options.getBasePath }),
 		);
 		if (options.secrets) {

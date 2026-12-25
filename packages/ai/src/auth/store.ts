@@ -89,8 +89,10 @@ export interface CredentialRowStore {
 export interface CredentialCacheStore {
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
 	setCache(key: string, value: string, expiresAtSec: number): void;
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix?(prefix: string): void;
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix?(prefix: string, except?: readonly string[]): void;
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys?(prefix: string): string[];
 	cleanExpiredCache(): void;
 }
 
@@ -232,7 +234,14 @@ export interface CredentialUpstream {
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
 	/**
-	 * Whether {@link getUsageReport}, {@link fetchUsageReports}, and
+	 * The report {@link getUsageReport} last answered for `credential`, from what
+	 * the store already holds and without a round trip; null when it holds none.
+	 * Expired and failed fetches keep the last success. `UsageService.known`
+	 * reads this so credential selection never waits on the upstream.
+	 */
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null;
+	/**
+	 * Whether {@link getUsageReport}, {@link knownUsageReport}, {@link fetchUsageReports}, and
 	 * {@link ingestUsageReport} answer for `credential`. A login lent by a
 	 * `CredentialSource` is not the upstream's: `AuthStorage` probes and caches
 	 * its usage on this machine. Absent, the hooks cover every credential.

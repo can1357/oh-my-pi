@@ -473,7 +473,7 @@ pub(super) fn after_cleanup<T>(result: CoreResult<T>, cleanup: CoreResult<()>) -
 /// window, while typing in their own window is not. Presses posted to the HID
 /// event tap advance these counters, omp's own included; events posted to a
 /// pid do not.
-fn hid_counter(event_type: u32) -> u32 {
+pub(super) fn hid_counter(event_type: u32) -> u32 {
 	// SAFETY: HIDSystemState (1) and these public CGEventType values are
 	// defined by CGEventSource.h / CGEventTypes.h; this is a read-only query.
 	unsafe { CGEventSourceCounterForEventType(1, event_type) }
@@ -1467,13 +1467,13 @@ pub(super) fn with_background_watch<T>(
 				.map_err(start_failed)?;
 		}
 		let result = run_then_settle(
+			|| action(TargetVisit(&visited)),
 			|| {
-				let result = action(TargetVisit(&visited));
-				// An AX step's app can come forward as the step returns.
+				// AX can bring an app forward as the step returns. A disarmed
+				// lease can't send it back, so there is nothing to wait for.
 				note_send();
-				result
+				(!lease.lock().disarmed).then_some(BACKGROUND_SETTLE)
 			},
-			BACKGROUND_SETTLE,
 		);
 		drop(stop);
 		let cleanup = observer.join().unwrap_or_else(|_| {
@@ -1820,9 +1820,14 @@ fn guard_focus(
 /// Chrome's Open panel fails with -25205 within 20 ms and Chrome comes to the
 /// front some 20 ms later. A cancel during the settle leaves the action's
 /// result as it was ([`control::settle`]).
-fn run_then_settle<T>(action: impl FnOnce() -> CoreResult<T>, settle: Duration) -> CoreResult<T> {
+fn run_then_settle<T>(
+	action: impl FnOnce() -> CoreResult<T>,
+	settle: impl FnOnce() -> Option<Duration>,
+) -> CoreResult<T> {
 	let result = action();
-	control::settle(settle);
+	if let Some(delay) = settle() {
+		control::settle(delay);
+	}
 	result
 }
 
@@ -2574,7 +2579,7 @@ pub(super) fn with_foreground<T>(
 	})?;
 	let focused = ax::focused_window_id(pid);
 	if preserves_exact_existing_focus(Some(previous.psn), target, focused, wid) {
-		let result = run_then_settle(|| action(false), FOREGROUND_SETTLE);
+		let result = run_then_settle(|| action(false), || Some(FOREGROUND_SETTLE));
 		report_focus_return(false, None, previous.pid);
 		return result;
 	}
@@ -2712,7 +2717,7 @@ pub(super) fn with_foreground<T>(
 	let result = if let Err(error) = prepare {
 		after_cleanup(Err(error), control::cleanup(restore))
 	} else {
-		let result = run_then_settle(|| action(true), FOREGROUND_SETTLE);
+		let result = run_then_settle(|| action(true), || Some(FOREGROUND_SETTLE));
 		after_cleanup(result, control::cleanup(restore))
 	};
 	report_focus_return(handed_back.get(), keyboard.get(), previous.pid);
@@ -3833,7 +3838,7 @@ mod tests {
 		let started = Instant::now();
 		let result: CoreResult<()> = run_then_settle(
 			|| Err(DesktopError::ax_failed("AX action 'AXOpen' failed (AXError(-25205))")),
-			BACKGROUND_SETTLE,
+			|| Some(BACKGROUND_SETTLE),
 		);
 		assert!(started.elapsed() >= BACKGROUND_SETTLE);
 		let error = result.expect_err("the action failed");
@@ -3854,7 +3859,7 @@ mod tests {
 					source.cancel();
 					Ok(7)
 				},
-				FOREGROUND_SETTLE,
+				|| Some(FOREGROUND_SETTLE),
 			)
 		});
 		assert_eq!(result.ok(), Some(7));

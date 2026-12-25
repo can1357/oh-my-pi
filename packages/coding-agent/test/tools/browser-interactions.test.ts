@@ -526,6 +526,8 @@ const refused = {
 };
 const tern = await aim("#name", ["fill", "type", "press"]);
 return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+		const modal = '<dialog#modal> saying "Stay signed in"; its buttons: "Stay signed in"';
+		const framed = '<dialog#framed> saying "OK"; its buttons: "OK"';
 		expect(await runInTab(modalHtml, code, 30)).toEqual({
 			disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
 			banner: {
@@ -540,18 +542,18 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 			offscreenPressScrolled: false,
 			farDrag: "sent",
 			farDragMisses: [],
-			fill: 'tab.fill("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			type: 'tab.type("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleFill: 'handle.fill() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleType: 'handle.type() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handlePress: 'handle.press() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed> saying "OK"',
-			framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed> saying "OK"',
-			drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal> saying "Stay signed in"',
+			fill: `tab.fill("#name") blocked: covered by ${modal}`,
+			type: `tab.type("#name") blocked: covered by ${modal}`,
+			press: `tab.press("Enter", { selector: "#name" }) blocked: covered by ${modal}`,
+			handleFill: `handle.fill() blocked: covered by ${modal}`,
+			handleType: `handle.type() blocked: covered by ${modal}`,
+			handlePress: `handle.press() blocked: covered by ${modal}`,
+			frameFill: `frame.fill("#deep") blocked: covered by ${framed}`,
+			framePress: `frame.press("Enter", { selector: "#deep" }) blocked: covered by ${framed}`,
+			drag: `tab.drag() from "#src" blocked: covered by ${modal}`,
 			received: [],
 			name: "",
-			tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
+			tern: { fill: modal, type: modal, press: modal },
 		});
 	});
 
@@ -945,7 +947,9 @@ return { value: await tab.value("#msg"), text: await tab.text("#composer"), sent
 	test("fill ends with key events on the field for pages that search on them, typing nothing twice", async () => {
 		// `#q` searches only on `keyup`, as CyberChef's operation search does, and its input spends the page's user
 		// activation on a popup; input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip`
-		// makes it a checkbox; `#box` is a MathML element named like a text field.
+		// makes it a checkbox; `#box` is a MathML element named like a text field. Chrome does not always spend the
+		// activation on the popup (a loaded host shows it still active right after `window.open`), and with it intact
+		// a renewal would not show; such a fill is retried, so the keyup reports on one whose activation was spent.
 		const html = `<!doctype html><input id="q" value="old"><p id="results"></p><input id="opens"><input id="hops">
 <input id="flip"><button id="ok">OK</button><math><textarea id="box" tabindex="0"></textarea></math>
 <script>
@@ -953,22 +957,33 @@ window.events = [];
 for (const type of ["keydown", "keypress", "beforeinput", "input", "keyup", "click"]) {
   addEventListener(type, event => events.push([type, event.target.id, event.key ?? "", event.target.value].join(":")), true);
 }
-q.addEventListener("input", () => window.open()?.close());
-q.addEventListener("keyup", () => { results.textContent = q.value + " active:" + navigator.userActivation.isActive; });
+let spent = false;
+q.addEventListener("input", () => {
+  const popup = window.open();
+  spent = !navigator.userActivation.isActive;
+  popup?.close();
+});
+q.addEventListener("keyup", () => {
+  results.textContent = q.value + (spent ? " renewed:" + navigator.userActivation.isActive : " unspent");
+});
 opens.addEventListener("input", () => ok.focus());
 hops.addEventListener("keydown", () => ok.focus());
 flip.addEventListener("keydown", () => { flip.type = "checkbox"; });
 </script>`;
 		const code = `await tab.fill("#box", "x");
 const boxKeys = await tab.evaluate(() => window.events.splice(0).filter(event => event.startsWith("key")));
-await tab.fill("#q", "to base64");
-const results = await tab.text("#results");
+let results = "";
+for (let attempt = 0; attempt < 5 && !results.includes("renewed:"); attempt++) {
+  if (attempt > 0) await tab.evaluate(() => void window.events.splice(0));
+  await tab.fill("#q", "to base64");
+  results = await tab.text("#results");
+}
 await tab.fill("#opens", " ");
 await tab.fill("#hops", "x");
 const flip = await tab.fill("#flip", "x").then(() => "", error => error.message);
 return { boxKeys, results, flip, events: await tab.evaluate(() => window.events) };`;
 		expect(await runInTab(html, code, 25)).toEqual({
-			results: "to base64 active:false",
+			results: "to base64 renewed:false",
 			flip: expect.stringContaining("could not verify the value"),
 			events: [
 				"beforeinput:q::",

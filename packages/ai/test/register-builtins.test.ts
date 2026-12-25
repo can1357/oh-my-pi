@@ -79,6 +79,43 @@ function stalledProvider(progress = true) {
 	};
 }
 
+async function resultAfterCallerAbort(reason?: unknown): Promise<AssistantMessage> {
+	const abortController = new AbortController();
+	const partialMessage = message("stop");
+	let providerSignal: AbortSignal | undefined;
+	const source = {
+		async *[Symbol.asyncIterator]() {
+			yield { type: "start", partial: partialMessage } as const;
+			const { promise, reject } = Promise.withResolvers<never>();
+			if (providerSignal?.aborted) {
+				reject(new Error("transport stopped"));
+			}
+			providerSignal?.addEventListener("abort", () => reject(new Error("transport stopped")), {
+				once: true,
+			});
+			await promise;
+		},
+	} as unknown as AssistantMessageEventStream;
+
+	setBedrockProviderModule({
+		streamBedrock: (_model, _context, options) => {
+			providerSignal = options.signal;
+			return source;
+		},
+	});
+
+	const stream = streamBedrock(createModel(), baseContext, {
+		signal: abortController.signal,
+		streamIdleTimeoutMs: 500,
+	});
+	const iterator = stream[Symbol.asyncIterator]();
+	const firstEvent = await iterator.next();
+	expect(firstEvent.value?.type).toBe("start");
+
+	abortController.abort(reason);
+	return stream.result();
+}
+
 describe("register-builtins lazy streams", () => {
 	it.each([false, true])(
 		"forwards a nonterminal iterator's result or thrown error (throws=%s)",
@@ -189,6 +226,38 @@ describe("register-builtins lazy streams", () => {
 			}
 		},
 	);
+
+	it("forwards a caller's abort label instead of replacing it with generic text", async () => {
+		const result = await resultAfterCallerAbort("Interrupted by user");
+
+		expect(result.stopReason).toBe("aborted");
+		expect(result.errorMessage).toBe("Interrupted by user");
+		expect(AIError.is(result.errorId, AIError.Flag.Abort)).toBe(false);
+	});
+
+	it("reports a bare caller abort as a generic abort", async () => {
+		const result = await resultAfterCallerAbort();
+
+		expect(result.stopReason).toBe("aborted");
+		expect(result.errorMessage).toBe("Request was aborted");
+		expect(AIError.is(result.errorId, AIError.Flag.Abort)).toBe(true);
+	});
+
+	it("keeps structural flags from the original caller abort reason, even with an empty message", async () => {
+		const labelled = await resultAfterCallerAbort(new AIError.StreamTimeoutError("budget spent"));
+		expect(labelled.stopReason).toBe("aborted");
+		expect(labelled.errorMessage).toBe("budget spent");
+		expect(AIError.is(labelled.errorId, AIError.Flag.Timeout)).toBe(true);
+		expect(AIError.is(labelled.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(labelled.errorId, AIError.Flag.Abort)).toBe(false);
+
+		const emptyMessage = await resultAfterCallerAbort(new AIError.StreamTimeoutError(""));
+		expect(emptyMessage.stopReason).toBe("aborted");
+		expect(emptyMessage.errorMessage).toBe("Request was aborted");
+		expect(AIError.is(emptyMessage.errorId, AIError.Flag.Timeout)).toBe(true);
+		expect(AIError.is(emptyMessage.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(emptyMessage.errorId, AIError.Flag.Abort)).toBe(false);
+	});
 
 	describe("stallSignal", () => {
 		function hungProvider() {

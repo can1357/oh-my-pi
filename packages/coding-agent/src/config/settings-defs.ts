@@ -68,7 +68,7 @@ export const TAB_GROUPS: Record<SettingTab, readonly string[]> = {
 		"Developer",
 	],
 	tasks: ["Modes", "Subagents", "Isolation", "Commands & Skills"],
-	providers: ["Services", "Fireworks", "Tiny Model", "Protocol", "Timeouts", "Privacy"],
+	providers: ["Services", "Fireworks", "Tiny Model", "Protocol", "Timeouts", "Privacy", "Beta"],
 };
 
 /** Submenu choice metadata. */
@@ -76,6 +76,11 @@ export type SubmenuOption<V extends string = string> = {
 	value: V;
 	label: string;
 	description?: string;
+	/**
+	 * Condition function name, as {@link UiBase.condition}: a multi-select offers and shows the option only while it
+	 * holds, and keeps a configured value it hides ({@link editedValues}).
+	 */
+	condition?: string;
 };
 
 export interface UiBase {
@@ -111,6 +116,8 @@ export interface SettingsDisplayEntry {
 	enumValues?: readonly string[];
 	credential?: boolean;
 	condition?: () => boolean;
+	/** Whether the named option {@link SubmenuOption.condition} holds; omitted, every option shows. */
+	optionCondition?: (name: string) => boolean;
 }
 
 export interface SettingsHost {
@@ -175,8 +182,32 @@ export interface ProviderLimitsSettingDef extends BaseSettingDef {
 /** Array-of-enum setting edited as a toggle list; `ordered` lists render positions and support reordering. */
 export interface MultiSelectSettingDef extends BaseSettingDef {
 	type: "multiselect";
+	/** Every choice, hidden ones included; the panel lists {@link offeredOptions}. */
 	options: OptionList;
 	ordered: boolean;
+	optionCondition?: (name: string) => boolean;
+}
+
+/** The choices `def` offers now: its options whose {@link SubmenuOption.condition} holds. */
+export function offeredOptions(def: MultiSelectSettingDef): OptionList {
+	const holds = def.optionCondition;
+	return holds ? def.options.filter(option => !option.condition || holds(option.condition)) : def.options;
+}
+
+/**
+ * The value a multi-select edit stores: the offered choices of `edit`, plus the values of `current` that `def` hides,
+ * at their old positions, so editing what the panel shows never drops a choice it cannot show.
+ */
+export function editedValues(def: MultiSelectSettingDef, current: unknown, edit: readonly string[]): string[] {
+	const offered = offeredOptions(def);
+	const next = edit.filter(value => offered.some(option => option.value === value));
+	if (offered.length === def.options.length || !Array.isArray(current)) return next;
+	current.forEach((value, index) => {
+		if (typeof value !== "string" || next.includes(value)) return;
+		if (offered.some(option => option.value === value) || !def.options.some(option => option.value === value)) return;
+		next.splice(Math.min(index, next.length), 0, value);
+	});
+	return next;
 }
 
 export type SettingDef =
@@ -250,7 +281,13 @@ function entryToSettingDef(entry: SettingsDisplayEntry): SettingDef | null {
 		if (ui.editor === "json") return { ...base, type: "text", secret: entry.credential === true };
 		if (!options) return null;
 		if (options === "runtime") return null;
-		return { ...base, type: "multiselect", options, ordered: ui.ordered === true };
+		return {
+			...base,
+			type: "multiselect",
+			options,
+			ordered: ui.ordered === true,
+			optionCondition: entry.optionCondition,
+		};
 	}
 
 	if (schemaType === "record") {

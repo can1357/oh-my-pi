@@ -1,4 +1,4 @@
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { isTransientErrnoCode, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api, AssistantMessage, Usage } from "../types";
 import { AwsCredentialsError } from "./aws";
@@ -54,10 +54,11 @@ export const Flag = {
 	 */
 	CacheControlUnsupported: 0x0000_0800,
 	/**
-	 * The transport already spent its own retry budget on this transient status
-	 * (e.g. 503 backed off twice); every replay re-sends a request the provider
-	 * may already have charged for, so no later layer retries it. A low bit like
-	 * {@link Flag.CacheControlUnsupported}: 0x400 is 1024, above every HTTP status.
+	 * No layer may replay this transient failure on the same model: the transport
+	 * already spent its own retry budget on the status (e.g. 503 backed off twice),
+	 * or the server answered `x-should-retry: false`. Turn recovery still walks the
+	 * fallback chain. A low bit like {@link Flag.CacheControlUnsupported}: 0x400 is
+	 * 1024, above every HTTP status.
 	 */
 	RetriesExhausted: 0x0000_0400,
 	/** HTTP 413 byte/media rejection — token compaction cannot shrink bytes or media budgets (#9235). */
@@ -131,6 +132,12 @@ const OVERFLOW_PATTERNS = [...CONTEXT_OVERFLOW_EVIDENCE_PATTERNS, GENERIC_LIMIT_
 /** Provider error codes (`error.code` / `error.type`) that name a context-window overflow. An overflow the code names needs no message match. */
 const CONTEXT_OVERFLOW_CODE_PATTERN =
 	/^(?:context_length_exceeded|context_window_exceeded|model_context_window_exceeded)$/;
+
+/**
+ * A gateway's generic 400 for a request body over its byte cap, with no token count (#22302).
+ * Overflow, not PayloadRejected: the cap can fire below the occupancy ceiling payload arbitration uses.
+ */
+const REQUEST_BODY_READ_FAILURE_PATTERN = /\bread body failed\b/i;
 
 /** Token-context evidence only — excludes GENERIC_LIMIT_OVERFLOW_PATTERN which media budgets also match (#9235). */
 function hasTokenContextOverflowEvidence(text: string): boolean {
@@ -248,13 +255,15 @@ export const TRANSIENT_TRANSPORT_PATTERN =
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
-	/\b(?:malformed[_. ]?(?:function[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
+	/\b(?:malformed[_. ]?(?:(?:function|tool)[_. ]?call|response)|unexpected[_. ]?tool[_. ]?call)\b/i;
 const PROVIDER_FINISH_ERROR_PATTERN = /\bProvider (?:returned error finish_reason|finish_reason:\s*error)\b/i;
 const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i;
 /** Gemini's MALFORMED_RESPONSE finish is a backend fault: the same request can succeed. Kept narrow so
  *  other "malformed response" errors (e.g. an image API's) stay terminal. */
 export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
+/** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
+const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
@@ -264,6 +273,21 @@ const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
  * so the credential is parked rather than invalidated.
  */
 const GOOGLE_AI_PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
+
+/**
+ * Google AI Studio's device-verification gate on a Gemini account: "Your
+ * account must be verified before it can continue using the Gemini API. Verify
+ * your account at https://aistudio.google.com/verify-account." The sign-in is
+ * valid and only the user can clear the gate, so the credential is parked like
+ * a plan refusal rather than invalidated.
+ */
+const GEMINI_VERIFICATION_REQUIRED_PATTERN = /\bmust be verified before it can continue using the Gemini API\b/i;
+
+/** Whether Gemini refused the account until the user completes Google AI Studio verification. */
+export function isGeminiVerificationRequiredText(text: string): boolean {
+	return GEMINI_VERIFICATION_REQUIRED_PATTERN.test(text);
+}
+
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
@@ -681,12 +705,27 @@ function isProviderFinishErrorText(text: string): boolean {
 	return PROVIDER_FINISH_ERROR_PATTERN.test(text);
 }
 
+/** Whether error text (or a raw response body) carries a provider usage-policy refusal of the prompt. */
+export function isPromptPolicyRefusal(text: string): boolean {
+	return PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+}
+
 function isContentBlockedText(text: string): boolean {
-	return CONTENT_FILTER_PATTERN.test(text);
+	return CONTENT_FILTER_PATTERN.test(text) || isPromptPolicyRefusal(text);
 }
 
 function matchesOverflowText(text: string): boolean {
 	return OVERFLOW_PATTERNS.some(p => p.test(text)) || OVERFLOW_NO_BODY_PATTERN.test(text);
+}
+
+/**
+ * Overflow evidence in error text under its HTTP status. A 429/402 is a throughput or quota
+ * decision, never window excess, even when worded like one (Bedrock: "429 Too many tokens, please
+ * wait…"): overflow would skip retry and the fallback chain for a compaction that cannot clear a rate cap.
+ */
+function isOverflowText(text: string, errorStatus: number | undefined): boolean {
+	if (errorStatus === 400 && REQUEST_BODY_READ_FAILURE_PATTERN.test(text)) return true;
+	return matchesOverflowText(text) && !isUsageLimitStatus(errorStatus);
 }
 
 /**
@@ -711,10 +750,7 @@ function classifyText(
 	let kinds = 0;
 	if (errorMessage) {
 		const statusClean = errorStatus ? errorStatus : (status({ message: errorMessage }) ?? undefined);
-		// A 429/402 is a throughput or quota decision, never window excess, even when
-		// worded like one (Bedrock: "429 Too many tokens, please wait…"): overflow would
-		// skip retry and the fallback chain for a compaction that cannot clear a rate cap.
-		if (matchesOverflowText(errorMessage) && !isUsageLimitStatus(statusClean)) kinds |= Flag.ContextOverflow;
+		if (isOverflowText(errorMessage, statusClean)) kinds |= Flag.ContextOverflow;
 		if (matchesPayloadRejectionText(errorMessage)) kinds |= Flag.PayloadRejected;
 		if (isMalformedFunctionCallText(errorMessage)) kinds |= Flag.MalformedFunctionCall;
 		if (isProviderFinishErrorText(errorMessage)) kinds |= Flag.ProviderFinishError;
@@ -731,7 +767,8 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
+			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage) ||
+			isGeminiVerificationRequiredText(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
@@ -1053,7 +1090,7 @@ function isAntigravityCliUnknownModelError(error: unknown, provider: string, mod
 	const denied = antigravityCliUnknownModelId(error);
 	if (denied === undefined || !denied.startsWith(modelId)) return false;
 	const suffix = denied.slice(modelId.length);
-	return suffix === "" || THINKING_EFFORTS.some(effort => suffix === `-${effort}`);
+	return suffix === "" || STANDARD_EFFORTS.some(effort => suffix === `-${effort}`);
 }
 
 // Gemini's per-user quota endpoint refuses a model the signed-in plan does not
@@ -1231,7 +1268,13 @@ export function classifyMessage(message: {
 	errorMessage?: string;
 	errorClassificationMessage?: string;
 	errorStatus?: number;
+	errorRequiresCompaction?: boolean;
 }): number {
+	if (message.errorRequiresCompaction === true) {
+		const id = create(Flag.ContextOverflow);
+		message.errorId = id;
+		return id;
+	}
 	const existingId = message.errorId;
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);
 	const existingOverflowOnly =
@@ -1276,7 +1319,7 @@ export function attach<E extends object>(error: E, id: number): E {
 /** Overflow-classification evidence, including errors received before token usage is available. */
 export interface ContextOverflowMessage extends Pick<
 	AssistantMessage,
-	"errorId" | "errorStatus" | "stopReason" | "errorMessage"
+	"errorId" | "errorStatus" | "stopReason" | "errorMessage" | "errorRequiresCompaction"
 > {
 	readonly usage?: Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "contextTokens">;
 }
@@ -1298,16 +1341,14 @@ export function isUsageBackedContextOverflow(message: ContextOverflowMessage, co
 
 /** Classify overflow from error flags, available token usage, or provider error text. */
 export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
+	if (message.stopReason === "error" && message.errorRequiresCompaction === true) return true;
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
 	if (isUsageBackedContextOverflow(message, contextWindow)) return true;
-	if (message.stopReason !== "error" || !message.errorMessage || !matchesOverflowText(message.errorMessage)) {
-		return false;
-	}
-	// A rate-limit status (field, raw-status id, or the text's own "429") vetoes
-	// the text arm, as in classifyText: "tokens" wording on a 429/402 is a throughput cap.
+	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// The status comes from the field, a raw-status id, or the text's own code, as in classifyText.
 	const errorStatus =
 		message.errorStatus ?? statusFromId(message.errorId) ?? status({ message: message.errorMessage });
-	return !isUsageLimitStatus(errorStatus);
+	return isOverflowText(message.errorMessage, errorStatus);
 }
 
 /** HTTP 413 byte/media rejection (#9235); may co-occur with {@link isContextOverflow} for bare `413 (no body)`.
@@ -1327,6 +1368,7 @@ export function isTextAmbiguousContextOverflow(
 	message: ContextOverflowMessage | undefined,
 	contextWindow?: number,
 ): boolean {
+	if (message?.errorRequiresCompaction === true) return false;
 	const overflowFlagged =
 		is(errorId, Flag.ContextOverflow) || (message !== undefined && isContextOverflow(message, contextWindow));
 	if (!overflowFlagged) return false;
@@ -1365,13 +1407,14 @@ export function isTransientStreamParseError(error: unknown): boolean {
  *
  * Distinct from {@link STREAM_PARSE_TRUNCATION_PATTERN} (mid-body JSON
  * truncation) — these name the transport itself dropping (proxy/gateway closing
- * the SSE stream, socket dying before the TLS handshake completes). The wording
- * is the statusless twin of a `408 stream disconnected`, which the status path
- * already retries; an identical replay recovers it, so callers under a
- * non-terminal status treat it as transient (#11805).
+ * the SSE stream, a relay's upstream HTTP/2 stream failing, socket dying before
+ * the TLS handshake completes). The wording is the statusless twin of a
+ * `408 stream disconnected`, which the status path already retries; an
+ * identical replay recovers it, so callers under a non-terminal status treat it
+ * as transient (#11805, #23444).
  */
 const STREAM_DROP_PATTERN =
-	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream (?:was )?interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection/i;
+	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|websocket closed \((?:1001|1006|1012|1013)\)|tunnel (?:closed before the response ended|response was cut short)|stream (?:was )?interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection|\bupstream_http2_stream_error\b|upstream http\/2 stream failed/i;
 
 /**
  * Transport stream-drop diagnostic (see {@link STREAM_DROP_PATTERN}). Unlike

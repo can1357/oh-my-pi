@@ -23,7 +23,7 @@ function makeToolSession(...tools: AgentTool[]): ToolSession {
 	return {
 		cwd: process.cwd(),
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false }),
+		settings: Settings.isolated(),
 		taskDepth: 0,
 		enableLsp: false,
 		getSessionFile: () => null,

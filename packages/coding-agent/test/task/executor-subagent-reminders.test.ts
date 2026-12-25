@@ -260,7 +260,7 @@ describe("runSubprocess", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain('"batch": true');
 		expect(result.output).not.toContain("intruder");
-		await expect(yieldTool.execute("empty-after-race", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("empty-after-race", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("waits out a running turn before installing the pooled contract", async () => {
@@ -545,8 +545,10 @@ describe("runSubprocess", () => {
 
 	it("fails after 3 reminders when yield is never called for a structured task", async () => {
 		let prompts = 0;
+		const texts: string[] = [];
 		const session = createMockSession(ctx => {
 			prompts++;
+			texts.push(ctx.text);
 			stop(ctx, "still no yield");
 		});
 		const { result } = await run(session, {
@@ -555,6 +557,35 @@ describe("runSubprocess", () => {
 		expect(prompts).toBe(4);
 		expect(result).toMatchObject({ exitCode: 1, aborted: false, stderr: SUBAGENT_WARNING_MISSING_YIELD });
 		expect(result.abortReason).toBeUndefined();
+		for (const reminder of [texts[1], texts[2]]) {
+			expect(reminder).toContain("**Resume work**");
+			expect(reminder).not.toMatch(/last reminder/i);
+		}
+		expect(texts[3]).toMatch(/last reminder/i);
+		expect(texts[3]).not.toContain("**Resume work**");
+	});
+
+	it("asks a workpool worker for keyed items, never the unkeyed whole-result yield", async () => {
+		const texts: string[] = [];
+		const session = createMockSession(
+			ctx => {
+				texts.push(ctx.text);
+				stop(ctx, "still no yield");
+			},
+			{ getWorkPoolYieldItems: () => [{ id: "batch#1", index: 1 }] },
+		);
+		await run(session, { outputSchema: { type: "object" } });
+		for (const reminder of texts.slice(1)) {
+			expect(reminder).toContain("numbered `key`");
+			expect(reminder).not.toContain("**Yield the result**");
+			expect(reminder).not.toContain("**Yield success**");
+			expect(reminder).not.toContain("incremental section");
+		}
+		expect(texts[1]).toContain("**Yield an item**");
+		expect(texts[3]).toMatch(/last reminder/i);
+		expect(texts[3]).toMatch(/only one more `yield`/i);
+		expect(texts[3]).not.toContain("every remaining");
+		expect(texts[3]).not.toContain("per item not yet submitted");
 	});
 
 	it("surfaces abort reason when yield reports aborted status", async () => {
@@ -589,6 +620,20 @@ describe("runSubprocess", () => {
 		expect(result.stderr).toBe("error" in expected ? expected.error : "");
 		if (expected.aborted) expect(result.error).toBeUndefined();
 	});
+
+	// A provider may end a turn aborted without an errorMessage; nobody cancelled, so the caller is not blamed.
+	it.each([
+		["missing", undefined, undefined],
+		["blank", "   ", undefined],
+		["missing, with a live caller signal", undefined, new AbortController().signal],
+	] as const)(
+		"reports an internal abort with a %s errorMessage as having no cause",
+		async (_, errorMessage, signal) => {
+			const session = createMockSession(ctx => stop(ctx, assistant("", { stopReason: "aborted", errorMessage })));
+			const { result } = await run(session, signal ? { signal } : {});
+			expect(result).toMatchObject({ exitCode: 1, aborted: true, abortReason: "Aborted with no reported cause" });
+		},
+	);
 
 	it("reuses the parent registry and its authStorage without refreshing; forwards no absent telemetry", async () => {
 		const authStorage = { sentinel: "registry-storage" } as unknown as AuthStorage;
@@ -644,11 +689,13 @@ describe("runSubprocess", () => {
 
 		const { opts } = await run(yieldingSession(), { id: "subagent-telemetry-derive", parentTelemetry });
 
-		// Child loop falls back to its own session id for gen_ai.conversation.id.
+		// Child loop falls back to its own session id for gen_ai.conversation.id; the
+		// trace-wide Judgment session stays the parent's conversation.
 		expect(opts?.telemetry).toEqual({
 			...parentTelemetry,
 			agent: { id: "subagent-telemetry-derive", name: baseAgent.name, description: baseAgent.description },
 			conversationId: undefined,
+			sessionId: "parent-conversation",
 		});
 		expect(opts?.telemetry?.tracer).toBe(parentTelemetry.tracer);
 	});

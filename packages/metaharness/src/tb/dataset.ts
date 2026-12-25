@@ -131,7 +131,6 @@ export async function loadTasks(tasksDir: string, filter?: TaskFilter): Promise<
 			image,
 			cpus: asNumber(environment.cpus, 0),
 			memoryMb: asNumber(environment.memory_mb, 0),
-			storageMb: asNumber(environment.storage_mb, 10_240),
 			agentTimeoutSec: asNumber(agent.timeout_sec, 900),
 			verifierTimeoutSec: asNumber(verifier.timeout_sec, 900),
 			environmentEnv: stringRecord(environment.env),

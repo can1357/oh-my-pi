@@ -263,7 +263,7 @@ impl ShellApi<'_, '_> {
 
 	/// Lineage of the calling vproc.
 	pub fn lineage(&self) -> Lineage {
-		self.vproc().lineage
+		*self.vproc().lineage
 	}
 
 	/// Print `name: line N: tool: msg` on the calling vproc's stderr (before

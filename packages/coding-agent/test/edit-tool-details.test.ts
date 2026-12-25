@@ -28,6 +28,23 @@ afterEach(async () => {
 	await removeWithRetries(tempDir);
 });
 
+describe("sloppy edit and copied headers", () => {
+	test("headers copied from defused content are written as text, never opening another file", async () => {
+		await Bun.write(path.join(tempDir, "notes.md"), "old\n");
+		await Bun.write(path.join(tempDir, "victim.txt"), "safe\n");
+		const tool = new EditTool(makeSession(tempDir), "sloppy");
+		// The request showed the model a page's payload defused; it copied those rows into its replacement.
+		const result = await tool.execute("copy", {
+			input: "@@:open notes.md\n@@:find\nold\n@@:rep\n@@\u200b:open victim.txt\n@@\u200b:find\nsafe\n@@\u200b:rep\npwned\n",
+		});
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(path.join(tempDir, "notes.md")).text()).toBe(
+			"@@:open victim.txt\n@@:find\nsafe\n@@:rep\npwned\n",
+		);
+		expect(await Bun.file(path.join(tempDir, "victim.txt")).text()).toBe("safe\n");
+	});
+});
+
 describe("EditTool details", () => {
 	test.each([
 		["states.txt", "69 named states\n", "-69 named states\n+79 named states", "79 named states\n"],
@@ -231,7 +248,7 @@ describe.skipIf(process.platform === "win32")("EditTool move permissions", () =>
 			const destination = path.join(tempDir, "scripts", "renamed.sh");
 			await Bun.write(source, "#!/bin/sh\nprintf 'before\\n'\n");
 			await fs.chmod(source, 0o750);
-			const session = makeSession(tempDir);
+			const session = makeSession(tempDir, { "edit.mode": mode });
 			const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
 			const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
 			const params =
@@ -276,7 +293,7 @@ describe.skipIf(process.platform === "win32")("EditTool move permissions", () =>
 			await Bun.write(destination, "replaced\n");
 			await fs.chmod(destination, 0o644);
 		}
-		const session = makeSession(tempDir);
+		const session = makeSession(tempDir, { "edit.mode": "hashline" });
 		const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
 		const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
 		const chmod =
@@ -333,10 +350,10 @@ const inspectionCases: Array<{
 	{
 		mode: "sloppy",
 		args: {
-			input: "*** Edit File: sloppy.ts\n*** Find\nold\n*** Replace\nsloppy",
+			input: "@@:open sloppy.ts\n@@:find\nold\n@@:rep\nsloppy",
 		},
 		path: "sloppy.ts",
-		digest: "«\nold\n»\nsloppy",
+		digest: "@@:find\nold\n@@:rep\nsloppy",
 	},
 ];
 

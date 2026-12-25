@@ -69,8 +69,10 @@ describe("skill:// resolution honors skills.customDirectories (#7190)", () => {
 		const tool = new ReadTool(session);
 		return (path: string) => tool.execute("read-skill", { path });
 	}
-	const text = (result: { content: readonly ({ type: "text"; text: string } | { type: "image" })[] }) =>
-		result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+	const text = (result: { content: ReadonlyArray<{ type: string; text?: string }> }) =>
+		result.content
+			.flatMap(block => (block.type === "text" && typeof block.text === "string" ? [block.text] : []))
+			.join("\n");
 
 	it("resolves the custom skill and uses only the selected tail plus its context", async () => {
 		const body = Array.from({ length: 30 }, (_, i) => `body-${i + 1}`).join("\n");

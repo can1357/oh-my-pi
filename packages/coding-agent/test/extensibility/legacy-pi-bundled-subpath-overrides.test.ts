@@ -146,6 +146,9 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		"@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl",
 		"@oh-my-pi/pi-coding-agent/web/search/providers/duckduckgo",
 		"@oh-my-pi/pi-coding-agent/registry/agent-registry",
+		// RPC/SDK hosts call `renderGuidedGoalInterview` from extensions (#16073, #22268).
+		"@oh-my-pi/pi-coding-agent/goals",
+		"@oh-my-pi/pi-coding-agent/goals/guided-interview",
 		// `*` matches across `/`; a real extension (`quota-hud.ts`) broke on this nested key.
 		"@oh-my-pi/pi-coding-agent/slash-commands/helpers/active-oauth-account",
 	])("bundles %s behind its virtual specifier", key => {
@@ -179,6 +182,23 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		const overrides = __buildLegacyPiPackageRootOverrides(false);
 		expect(overrides).not.toHaveProperty("@oh-my-pi/pi-ai/oauth");
 		expect(overrides).not.toHaveProperty("@oh-my-pi/pi-coding-agent/tools");
+	});
+
+	it("registers the explicit cli-commands export in the bundled registry (issue #22254)", async () => {
+		// The explicit `./cli-commands` export is what puts the module in the registry;
+		// `coding-agent`'s skipped root `./*` never served it, so an extension importing
+		// `@oh-my-pi/pi-coding-agent/cli-commands` from a compiled binary found no loader.
+		const key = "@oh-my-pi/pi-coding-agent/cli-commands";
+		const entry = bundledEntries.find(candidate => candidate.key === key);
+		if (!entry) throw new Error("Cli-commands import is missing from the bundled registry");
+
+		const observed = await runRegistryProbe(
+			[entry],
+			`const { isSubcommand } = await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]();\nexport const observed = [isSubcommand("login"), isSubcommand("nope")];`,
+		);
+		expect(observed).toEqual([true, false]);
+		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
+		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
 	});
 
 	it("loads autolearn settings through the bundled registry in compiled mode (issue #16454)", async () => {

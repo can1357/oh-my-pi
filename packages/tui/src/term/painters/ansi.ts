@@ -12,7 +12,8 @@
  */
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspAnsiProps } from "@oh-my-pi/pi-wire";
-import { escapeLength, SgrState, sgrParams } from "../../text/ansi";
+import { escapeLength } from "@oh-my-pi/pi-utils/ansi-escape";
+import { SgrState, sgrParams } from "../../text/ansi";
 import { replaceTabs, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
 

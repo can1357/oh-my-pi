@@ -14,6 +14,7 @@ describe("/dirs", () => {
 	test("shows the workspace directories as a report in the TUI", async () => {
 		const reports: { title: string; rows: string[] }[] = [];
 		const h = tuiSlash({
+			session: { sessionManager },
 			sessionManager,
 			showCommandReport: (options: { title: string; body: () => JSXNode }) => {
 				const rows = printRows(options.body, 100).map(row => stripVTControlCharacters(row).trimEnd());

@@ -604,7 +604,6 @@ describe("a parked subagent's MCP tool view", () => {
 					"todo.enabled": false,
 					"todo.reminders": false,
 					"advisor.enabled": false,
-					"async.enabled": false,
 					modelRoles: { default: MODEL },
 				}),
 				authStorage,

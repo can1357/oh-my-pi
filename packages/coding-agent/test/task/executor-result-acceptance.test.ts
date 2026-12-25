@@ -22,6 +22,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
+	type IrcWakeTurnMonitorOptions,
 	runSubagentFollowUpTurn,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -39,6 +40,8 @@ import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodi
 
 const AGENT_ID = "accepted-result";
 const ACCEPTED = '{"report":"accepted verdict"}';
+/** The output schema a structured (yield-returning) agent such as a workpool worker carries; ACCEPTED satisfies it. */
+const REPORT_SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
 
 type WakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -160,7 +163,11 @@ const registerRunning = (session: AgentSession) =>
 	AgentRegistry.global().register({ id: AGENT_ID, displayName: AGENT_ID, kind: "sub", session, status: "running" });
 
 /** Register the harness as an idle child of "Parent" with a wake monitor and return its wake observer. */
-function idleChild(harness: SessionHarness, artifactsDir?: string): WakeObserver {
+function idleChild(
+	harness: SessionHarness,
+	artifactsDir?: string,
+	monitor: Partial<IrcWakeTurnMonitorOptions> = {},
+): WakeObserver {
 	AgentRegistry.global().register({
 		id: AGENT_ID,
 		displayName: AGENT_ID,
@@ -170,10 +177,20 @@ function idleChild(harness: SessionHarness, artifactsDir?: string): WakeObserver
 		status: "idle",
 	});
 	if (artifactsDir) harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
-	attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, artifactsDir });
+	attachIrcWakeTurnMonitor(harness.session, { ...monitor, id: AGENT_ID, agent: taskAgent, artifactsDir });
 	const observer = harness.wakeObserver();
 	if (!observer) throw new Error("wake-turn observer was not registered");
 	return observer;
+}
+
+/** Observes the child's lifecycle frames on `eventBus` as the tray card and the fleet receipt do. */
+function statusObserver(eventBus: EventBus) {
+	const observers = new SessionObserverRegistry();
+	observers.subscribeToEventBus(eventBus, eventBus);
+	return {
+		status: () => observers.getSession(AGENT_ID)?.status,
+		[Symbol.dispose]: () => observers.dispose(),
+	};
 }
 
 function ircRecord(from: string, body: string, id = `msg-${from}`): AgentMessage {
@@ -576,7 +593,9 @@ describe("runSubprocess result acceptance", () => {
 				session: createHarness().session,
 				status: "running",
 			});
-			const observer = idleChild(harness);
+			const eventBus = new EventBus();
+			using observed = statusObserver(eventBus);
+			const observer = idleChild(harness, undefined, { eventBus });
 
 			const finish = observer([ircRecord("Parent", "report your findings")]);
 			if (alreadyMessaged) {
@@ -591,6 +610,8 @@ describe("runSubprocess result acceptance", () => {
 			const job = (await waiting).details?.jobs?.[0];
 
 			expect(job?.status).toBe("completed");
+			// An empty final message does not fail a turn nothing asked for a result.
+			expect(observed.status()).toBe("completed");
 			expect(job?.resultText).toContain(`history://${AGENT_ID}`);
 			expect(job?.resultText?.includes("produced no output")).toBe(!alreadyMessaged);
 			if (alreadyMessaged) expect(job?.resultText).toContain(`${AGENT_ID} sent a message during this turn`);
@@ -606,7 +627,9 @@ describe("runSubprocess result acceptance", () => {
 				delivered.push(text);
 			});
 			const harness = createHarness({ asyncJobManager: jobs });
-			const finish = idleChild(harness)([ircRecord(waker, "check the file")]);
+			const eventBus = new EventBus();
+			using observed = statusObserver(eventBus);
+			const finish = idleChild(harness, undefined, { eventBus })([ircRecord(waker, "check the file")]);
 			harness.emitReadResult();
 			if (waker === "Parent") harness.emitAssistantContent([]);
 			harness.emitAgentEnd();
@@ -614,6 +637,7 @@ describe("runSubprocess result acceptance", () => {
 			await jobs.drainDeliveries({ timeoutMs: 1000 });
 
 			expect(jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status)).toEqual(["failed"]);
+			expect(observed.status()).toBe("failed");
 			expect(delivered).toEqual([expect.stringContaining("ended after a tool result without answering")]);
 			expect(delivered[0]).toContain(`history://${AGENT_ID}`);
 		},
@@ -656,6 +680,45 @@ describe("runSubprocess result acceptance", () => {
 		// The job carries the answer; a relay message would deliver it twice.
 		expect(IrcBus.global().take("Parent")).toBeUndefined();
 	});
+
+	it.each(["Parent", "OtherAgent"])(
+		"settles a structured agent's prose answer to a wake from %s as completed, delivers it, and keeps its accepted result",
+		async waker => {
+			const jobs = manager();
+			const eventBus = new EventBus();
+			using observed = statusObserver(eventBus);
+			const harness = createHarness({ asyncJobManager: jobs });
+			AgentRegistry.global().register({
+				id: "OtherAgent",
+				displayName: "OtherAgent",
+				kind: "sub",
+				session: createHarness().session,
+				status: "running",
+			});
+			const observer = idleChild(harness, artifactsDir, { outputSchema: REPORT_SCHEMA, eventBus });
+			await writeAccepted(artifactsDir);
+			const relay =
+				waker === "OtherAgent" ? IrcBus.global().wait("OtherAgent", { from: AGENT_ID }, 1000) : undefined;
+
+			const finish = observer([ircRecord(waker, "which finding matters most?")]);
+			// A conversational answer: nothing asked this undriven turn for a new structured result.
+			harness.emitAssistantText("finding 2 matters most");
+			await finish?.(undefined);
+			await jobs.waitForAll();
+
+			expect(observed.status()).toBe("completed");
+			await expectAcceptedKept(artifactsDir);
+			const owned = jobs.getAllJobs({ ownerId: "Parent" });
+			if (waker === "Parent") {
+				// The parent's wake job carries the answer.
+				expect(owned).toMatchObject([{ status: "completed", resultText: "finding 2 matters most" }]);
+			} else {
+				// A peer has no job: the wake relay delivers the answer to it.
+				expect(owned).toEqual([]);
+				expect((await relay)?.body).toBe("finding 2 matters most");
+			}
+		},
+	);
 
 	it("owes the parent no reply once the wake job its message started has delivered the turn's answer", async () => {
 		const jobs = manager();

@@ -37,7 +37,11 @@ const THREE_BLOCKS = [
 ].join("\n");
 
 function createSession(directory: string): ToolSession {
-	return toolSession(directory, { enableLsp: false, getSessionSpawns: () => "*" });
+	return toolSession(directory, {
+		enableLsp: false,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "edit.mode": "hashline" }),
+	});
 }
 
 type ToolCall = { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> };

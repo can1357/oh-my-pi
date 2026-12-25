@@ -59,9 +59,7 @@ describe("task agent revived after its run ended", () => {
 			return taskResult(options.id, "worker", { exitCode: 1, error: "connection dropped" });
 		});
 		const frames: AgentToolResult<TaskToolDetails>[] = [];
-		const tool = await TaskTool.create(
-			taskSession({ "async.enabled": true }, { asyncJobManager: manager, getAgentId: () => "Parent" }),
-		);
+		const tool = await TaskTool.create(taskSession({}, { asyncJobManager: manager, getAgentId: () => "Parent" }));
 		const started = await tool.execute("tc-task", { agent: "worker", task: "Do the work." }, undefined, update => {
 			frames.push(update);
 		});

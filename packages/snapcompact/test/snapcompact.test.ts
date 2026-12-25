@@ -7,6 +7,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	type Archive,
 	type ArchiveView,
+	archiveInShape,
 	archiveSourceText,
 	type CompactionPreparation,
 	type CompactionResult,
@@ -472,17 +473,22 @@ describe("shape resolution", () => {
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
 	});
 
-	it("draws Gemini 4 Carbon and Hydrogen on Devin at 1568px, below a configured shape", () => {
-		const devin = (id: string) => ({ api: "devin-agent", provider: "devin", id }) as const;
-		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"]) {
-			expect(resolveShape(devin(id))).toMatchObject({ cellWidth: 8, cellHeight: 22, frameSize: 1568 });
+	it("draws Gemini 4 Neon/Carbon at 2048px and Gemini 4 Hydrogen at 1568px across providers", () => {
+		const gemini4 = { cellWidth: 8, cellHeight: 22, frameSize: 2048 };
+		const hydrogen = { cellWidth: 8, cellHeight: 22, frameSize: 1568 };
+		expect(resolveShape(getBundledModel("openrouter", "google/gemini-4-neon"))).toMatchObject(gemini4);
+		// Devin lists effort uids as standalone rows; Neon/Carbon stay at 2048px while Hydrogen uses 1568px.
+		for (const id of ["gemini-4-carbon", "gemini-4-neon"]) {
+			expect(resolveShape({ api: "devin-agent", provider: "devin", id })).toMatchObject(gemini4);
 		}
-		expect(resolveShape({ api: "devin-agent", id: "gemini-4-carbon" }).frameSize).toBe(1568);
-		const configured = { ...devin("gemini-4-carbon"), snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } };
-		expect(resolveShape(configured).frameSize).toBe(1024);
-		// Neon on Devin and the same models on other hosts keep Gemini's 2048px frames.
-		expect(resolveShape(devin("gemini-4-neon")).frameSize).toBe(2048);
-		expect(resolveShape(getBundledModel("google", "gemini-4-carbon")).frameSize).toBe(2048);
+		for (const target of [
+			getBundledModel("google-ai-ultra", "gemini-4-hydrogen"),
+			{ api: "devin-agent", provider: "devin", id: "gemini-4-hydrogen-xhigh" },
+			{ api: "openai-completions", provider: "openrouter", id: "google/gemini-4-hydrogen" },
+			getBundledModel("openrouter", "~google/gemini-hydrogen-latest"),
+		] as const) {
+			expect(resolveShape(target)).toMatchObject(hydrogen);
+		}
 	});
 
 	it("renders frames no wider than the host's image edge", async () => {
@@ -740,6 +746,57 @@ describe("serializeConversation", () => {
 		expect(serializeConversation(blank, raw)).toBe('¶call:read(path="a.ts")\n<out>\nbody\n</out>');
 	});
 
+	it("pairs duplicate historical IDs with the next result after each call", () => {
+		const first = call("ollama:0:read", "read", { path: "AGENTS.md" });
+		const second = call("ollama:0:read", "read", { path: "services.ts" });
+		const history = [
+			assistant([first]),
+			toolResult("AGENTS file", { toolCallId: first.id, toolName: first.name }),
+			assistant([second]),
+			toolResult("services file", { toolCallId: second.id, toolName: second.name }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:read(path="AGENTS.md")\n<out>\nAGENTS file\n</out>\n' +
+				'read(path="services.ts")\n<out>\nservices file\n</out>',
+		);
+	});
+
+	it("pairs repeated assistant message objects by call occurrence", () => {
+		const turn = assistant([call("ollama:0:read", "read", { path: "a.ts" })]);
+		const history = [
+			turn,
+			toolResult("first result", { toolCallId: "ollama:0:read", toolName: "read" }),
+			turn,
+			toolResult("second result", { toolCallId: "ollama:0:read", toolName: "read" }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:read(path="a.ts")\n<out>\nfirst result\n</out>\n' + 'read(path="a.ts")\n<out>\nsecond result\n</out>',
+		);
+	});
+
+	it("does not attach an earlier orphan to a later call with the same ID", () => {
+		const later = call("ollama:0:read", "read", { path: "current.ts" });
+		const history = [
+			toolResult("old orphan", { toolCallId: later.id, toolName: later.name }),
+			assistant([later]),
+			toolResult("current result", { toolCallId: later.id, toolName: later.name }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:\n<out>\nold orphan\n</out>\nread(path="current.ts")\n<out>\ncurrent result\n</out>',
+		);
+	});
+
+	it("does not let an unanswered call consume a later same-ID result", () => {
+		const history = [
+			assistant([call("shared", "read", { path: "unanswered.ts" })]),
+			assistant([call("shared", "read", { path: "answered.ts" })]),
+			toolResult("answered result", { toolCallId: "shared", toolName: "read" }),
+		];
+		expect(serializeConversation(history, raw)).toBe(
+			'¶call:read(path="unanswered.ts")\nread(path="answered.ts")\n<out>\nanswered result\n</out>',
+		);
+	});
+
 	it("folds thinking into its own sections, dropped when includeThinking is false", () => {
 		const turn = [assistant([think("weigh options"), say("the answer")])];
 		expect(serializeConversation(turn)).toBe("¶think:weigh options\n\n¶ai:the answer");
@@ -760,6 +817,14 @@ describe("serializeConversation", () => {
 			useless,
 		];
 		expect(serializeConversation(mixed, raw)).toBe('¶call:search(pattern="alpha")\n<out>\nalpha match found\n</out>');
+		expect(serializeConversation([toolResult("no matches", { toolCallId: "c-orphan", useless: true })], raw)).toBe(
+			"",
+		);
+		const emptyPair = [
+			assistant([call("c-empty", "read", { path: "empty.ts" })]),
+			toolResult("", { toolCallId: "c-empty" }),
+		];
+		expect(serializeConversation(emptyPair, raw)).toBe('¶call:read(path="empty.ts")');
 	});
 
 	it("truncates oversized tool results keeping head and tail at configured budgets", () => {
@@ -848,15 +913,46 @@ describe("compact", () => {
 		expect(statedGrids(result.summary)).toEqual(frameGrids(archive.frames));
 	});
 
-	it("states both grids of a 2048px reader's overflowing archive", async () => {
+	it("states both grids of an overflowing 8on22/8on16 archive", async () => {
 		// 8on22-bw edges with an 8on16-bw middle: same width, more rows.
-		const lines = Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`);
-		const model = { api: "google-generative-ai", id: "gemini-3.8-flash" };
+		const lines = Array.from({ length: 20_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`);
+		const model = { api: "openai-responses", id: "gpt-5.5" };
 		const result = await compactWith([user(lines.join("\n"))], { model, maxFrames: 10, frameSize: undefined });
 		const archive = archiveOf(result)!;
 		expect(archive.truncatedChars).toBeGreaterThan(0);
-		expect(frameGrids(archive.frames)).toEqual(["256x93", "256x128"]);
-		expect(statedGrids(result.summary)).toEqual(["256x93", "256x128"]);
+		expect(frameGrids(archive.frames)).toEqual(["196x71", "196x98"]);
+		expect(statedGrids(result.summary)).toEqual(["196x71", "196x98"]);
+	});
+
+	it("keeps overflowing 2048px Gemini archives in 8on22-bw while preserving 1568px foveation", async () => {
+		const messages = [
+			user(Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(i % 40)} id ${i * 7}`).join("\n")),
+		];
+		const model = { api: "google-interactions", provider: "google-ai-ultra", id: "gemini-4-neon" } as const;
+		const compact10 = (target: ShapeTarget) =>
+			compactWith(messages, { model: target, maxFrames: 10, frameSize: undefined });
+		const result = await compact10(model);
+		const archive = archiveOf(result)!;
+		expect(archive.truncatedChars).toBeGreaterThan(0);
+		expect(frameGrids(archive.frames)).toEqual(["256x93"]);
+		expect(statedGrids(result.summary)).toEqual(["256x93"]);
+		expect(archiveInShape(archive, resolveShape(model), model)).toBe(true);
+		// Below 1568px, dense middle foveation stays active.
+		const small = await compact10({ ...model, snapcompactShape: { variant: "8on22-bw", frameSize: 1568 } });
+		expect(frameGrids(archiveOf(small)!.frames)).toEqual(["196x71", "196x98"]);
+		// Non-Google wires (Devin, OpenRouter) follow the same rule and reject legacy 256x128 middle frames.
+		const devinCarbon = { api: "devin-agent", provider: "devin", id: "gemini-4-carbon" } as const;
+		const openrouterNeon = { api: "openai-completions", provider: "openrouter", id: "google/gemini-4-neon" } as const;
+		const openrouterArchive = archiveOf(await compact10(openrouterNeon))!;
+		expect(frameGrids(openrouterArchive.frames)).toEqual(["256x93"]);
+		const legacy = (base: Archive): Archive => ({
+			...base,
+			frames: base.frames.map((f, i) => (i === 3 ? { ...f, rows: 128 } : f)),
+		});
+		expect(archiveInShape(legacy(archive), resolveShape(model), model)).toBe(false);
+		expect(archiveInShape(archive, resolveShape(devinCarbon), devinCarbon)).toBe(true);
+		expect(archiveInShape(legacy(archive), resolveShape(devinCarbon), devinCarbon)).toBe(false);
+		expect(archiveInShape(legacy(openrouterArchive), resolveShape(openrouterNeon), openrouterNeon)).toBe(false);
 	});
 
 	it("states the dense grid alone when an archive's only frame is its dense middle", async () => {
@@ -1017,12 +1113,6 @@ describe("frame data budget", () => {
 		expect(frameDataBytesBudget(throughProxy(sol))).toBe(budget);
 		expect(frameDataBytesBudget(getBundledModel("openrouter", "anthropic/claude-opus-5.5"))).toBe(budget);
 		expect(frameDataBytesBudget(undefined)).toBe(budget);
-		// Factory Droid's own hosts carry a smaller budget; a custom gateway in front of Factory keeps the default.
-		const haiku = toModelSpec(getBundledModel("anthropic", "claude-haiku-4-5"));
-		const factory = (baseUrl: string) =>
-			buildModel({ ...haiku, api: "factory-droid-agent", provider: "factory-droid", baseUrl });
-		expect(frameDataBytesBudget(factory("https://api.factory.ai/api/llm/a"))).toBeLessThan(budget);
-		expect(frameDataBytesBudget(factory("https://factory-gateway.example/api/llm/a"))).toBe(budget);
 		// Opus's 1932px frames: 17 under the default, 352 under Anthropic's share.
 		expect(maxFramesForDataBudget(resolveShape(opus), budget)).toBe(17);
 		expect(maxFramesForDataBudget(resolveShape(opus), frameDataBytesBudget(opus))).toBe(352);
@@ -1054,12 +1144,19 @@ describe("frame data budget", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		// The archive gets half the image budget, so live images have the other half.
+		expect(providerFrameBudget(ramp)).toBe(Math.floor(DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
 		// The frame cap never exceeds the default frame count, even under a 600-image budget.
 		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
-		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
-		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+		expect(providerFrameBudget(haiku)).toBe(Math.floor(providerImageBudget(haiku) / 2));
+		// A one-image budget still carries one frame.
+		try {
+			setFallbackProviderImageBudget(1);
+			expect(providerFrameBudget(ramp)).toBe(1);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
 	});
 
 	it("applies the configured fallback only to hosts no rule budgets", () => {

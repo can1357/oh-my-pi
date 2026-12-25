@@ -18,9 +18,10 @@ use super::{
 	filter::WorktreeFilter,
 	normalize_path,
 	open::{
-		load_index_at, load_index_or_empty, load_index_or_head, status_with_fresh_index,
-		status_with_index,
+		load_index_at, load_index_or_empty, load_index_or_head, lock_index, status_with_fresh_index,
+		status_with_index, write_index_to_lock,
 	},
+	patch::{worktree_leaf, write_worktree_blob},
 	read::literal_pathspec,
 };
 use crate::{
@@ -35,6 +36,24 @@ const INDEX_WRITE: gix::index::write::Options = gix::index::write::Options {
 	extensions: gix::index::write::Extensions::None,
 	skip_hash:  false,
 };
+
+enum CloneAttemptError {
+	Unavailable(String),
+	Other(Error),
+}
+
+impl From<Error> for CloneAttemptError {
+	fn from(err: Error) -> Self {
+		Self::Other(err)
+	}
+}
+
+impl From<io::Error> for CloneAttemptError {
+	fn from(err: io::Error) -> Self {
+		Self::from(Error::from(err))
+	}
+}
+
 /// Apply a ref update, synthesizing a committer for the reflog entry when no
 /// identity is configured. Reflog lines require a signature, but git never
 /// fails branch/reset/stash ref updates over missing identity — only
@@ -139,6 +158,7 @@ impl GitRepo {
 	/// and distinct NFC/NFD files when precompose is off stay separate.
 	pub fn stage_files(&self, files: &[String]) -> Result<()> {
 		let repo = self.gix()?;
+		let lock = lock_index(&repo, None)?;
 		let mut index = load_index_or_head(&repo, "git add")?;
 		// Whole seconds since the epoch before any file is stat'ed (see
 		// `stage_one`).
@@ -213,9 +233,10 @@ impl GitRepo {
 			);
 		}
 		index.sort_entries();
-		index
-			.write(INDEX_WRITE)
-			.map_err(|err| Error::backend("git add", err))
+		write_index_to_lock(&index, lock, INDEX_WRITE, "git add")?
+			.commit()
+			.map_err(|err| Error::backend("git add", err.error))?;
+		Ok(())
 	}
 
 	/// Reset selected index entries to HEAD while preserving the worktree.
@@ -994,7 +1015,13 @@ impl GitRepo {
 					Ok(()) => {
 						return Ok(WorktreeAddResult { cloned_with: Some(kind), clone_error });
 					},
-					Err(err) => {
+					Err(CloneAttemptError::Unavailable(reason)) => {
+						cleanup_worktree_add(path, &self.info().common_dir);
+						if matches!(options.clone, WorktreeClone::Prefer(_)) {
+							clone_error = Some(reason);
+						}
+					},
+					Err(CloneAttemptError::Other(err)) => {
 						clone_error = Some(err.to_string());
 						cleanup_worktree_add(path, &self.info().common_dir);
 					},
@@ -1091,26 +1118,33 @@ impl GitRepo {
 		head: &str,
 		kind: omp_iso::BackendKind,
 		keep_changes: bool,
-	) -> Result<()> {
+	) -> std::result::Result<(), CloneAttemptError> {
 		let repo = self.gix()?;
 		for key in ["core.sparseCheckout", "core.splitIndex"] {
 			if repo.config_snapshot().string(key).is_some_and(|value| {
 				!matches!(value.to_str_lossy().as_ref(), "false" | "no" | "off" | "0")
 			}) {
-				return Err(Error::backend("git worktree add", format!("{key} is enabled")));
+				return Err(Error::backend("git worktree add", format!("{key} is enabled")).into());
 			}
 		}
 		let source_index = self.info().git_dir.join("index");
 		if !source_index.is_file() {
-			return Err(Error::backend("git worktree add", "source index is missing"));
+			return Err(Error::backend("git worktree add", "source index is missing").into());
 		}
 
 		// The destination and the other worktrees may sit inside the source
 		// (`.worktrees/x`): cloning them would copy the clone into itself and
 		// drag other checkouts along.
 		let holes = self.clone_holes(path)?;
-		clone_tree_with_holes(omp_iso::backend(kind), self.root(), path, &holes, true)
-			.map_err(|err| Error::backend("git worktree add", err))?;
+		clone_tree_with_holes(omp_iso::backend(kind), self.root(), path, &holes, true).map_err(
+			|err| {
+				if err.is_unavailable() {
+					CloneAttemptError::Unavailable(format!("git worktree add: {err}"))
+				} else {
+					CloneAttemptError::Other(Error::backend("git worktree add", err))
+				}
+			},
+		)?;
 		let admin = register_worktree(path, &self.info().common_dir, head)?;
 		fs::copy(&source_index, admin.join("index"))?;
 
@@ -1144,7 +1178,7 @@ impl GitRepo {
 			refresh_clean_index_stats(&mut current, path, &dirty_tracked)?;
 			return current
 				.write(INDEX_WRITE)
-				.map_err(|err| Error::backend("git worktree add", err));
+				.map_err(|err| Error::backend("git worktree add", err).into());
 		}
 		let tree = commit_tree(&linked_repo, &id)?;
 		let mut target = linked_repo
@@ -1240,14 +1274,17 @@ impl GitRepo {
 			)
 			.map_err(|err| Error::backend("git worktree add", with_causes(&err)))?;
 			if !outcome.collisions.is_empty() || !outcome.errors.is_empty() {
-				return Err(Error::backend(
-					"git worktree add",
-					format!(
-						"checkout reported {} collisions and {} errors",
-						outcome.collisions.len(),
-						outcome.errors.len()
-					),
-				));
+				return Err(
+					Error::backend(
+						"git worktree add",
+						format!(
+							"checkout reported {} collisions and {} errors",
+							outcome.collisions.len(),
+							outcome.errors.len()
+						),
+					)
+					.into(),
+				);
 			}
 			Some(changed)
 		};
@@ -1273,7 +1310,9 @@ impl GitRepo {
 		// versa. Only now are the target's ignore files and index in place.
 		// Clean this fresh clone through the existing repository-safe walk;
 		// keep target-ignored caches and never enter nested repositories.
-		linked.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
+		linked
+			.clean_with(&CleanOptions::default(), |full| force_remove(path, full))
+			.map_err(Into::into)
 	}
 
 	/// Resolve the executable hook `name` as git's `find_hook` does: under
@@ -2215,11 +2254,11 @@ fn checkout_tree(
 		.collect();
 	for entry in current.entries() {
 		let path = entry.path(&current).to_str_lossy();
-		if !target_paths.contains(path.as_ref()) {
-			let full = owner.root().join(path.as_ref());
-			if full.is_file() || fs::symlink_metadata(&full).is_ok() {
-				fs::remove_file(full)?;
-			}
+		if !target_paths.contains(path.as_ref())
+			&& let Some(full) = worktree_leaf(owner.root(), &path)?
+			&& fs::symlink_metadata(&full).is_ok()
+		{
+			fs::remove_file(full)?;
 		}
 	}
 	let mut opts = repo
@@ -2340,11 +2379,7 @@ fn restore_index_paths(
 			let mut blob = object
 				.try_into_blob()
 				.map_err(|e| Error::backend("git restore", e))?;
-			let full = root.join(path.as_ref());
-			if let Some(parent) = full.parent() {
-				fs::create_dir_all(parent)?;
-			}
-			fs::write(full, filter.git_to_worktree(&path, blob.take_data())?)?;
+			write_worktree_blob(root, &mut filter, &path, entry.mode, blob.take_data())?;
 		}
 	}
 	Ok(())
@@ -3595,6 +3630,26 @@ mod tests {
 	}
 
 	#[test]
+	fn stage_files_waits_for_another_process_to_release_the_index_lock() {
+		// Regression: `git add` gave up at once on a held `index.lock` (an
+		// agent's `git status`), so AI staging left its new files unstaged.
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("new.txt"), "new\n").unwrap();
+		let lock = temp.path().join(".git/index.lock");
+		fs::write(&lock, b"").unwrap();
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				std::thread::sleep(std::time::Duration::from_millis(150));
+				fs::remove_file(&lock).unwrap();
+			});
+			repo
+				.stage_files(&["new.txt".to_owned()])
+				.expect("stage once the lock is free");
+		});
+		assert_eq!(git(temp.path(), &["status", "--porcelain", "new.txt"]), "A  new.txt");
+	}
+
+	#[test]
 	fn stage_applies_worktree_to_git_filters() {
 		// Regression: staging stored raw worktree bytes, so under
 		// `*.cmd text eol=crlf` a CRLF checkout staged a CRLF blob over the LF
@@ -4403,10 +4458,7 @@ mod tests {
 			assert_eq!(fs::read_to_string(linked.join("build/out.txt")).unwrap(), "ignored\n");
 		} else {
 			assert!(!linked.join("build/out.txt").exists());
-			assert!(
-				result.clone_error.is_some() || omp_iso::clone_candidates(None).is_empty(),
-				"a failed clone attempt must surface its reason"
-			);
+			assert!(result.clone_error.is_none(), "{:?}", result.clone_error);
 		}
 		let _ = repo.worktree_remove(&linked, true);
 	}
@@ -4648,14 +4700,60 @@ mod tests {
 				result.clone_error
 			);
 		} else {
-			assert!(
-				result.clone_error.is_some() || omp_iso::clone_candidates(None).is_empty(),
-				"a failed clone attempt must surface its reason"
-			);
+			assert!(result.cloned_with.is_none());
+			assert!(result.clone_error.is_none(), "{:?}", result.clone_error);
 		}
 		assert_eq!(git(&linked, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
 		assert_eq!(git(&linked, &["status", "--porcelain"]), "");
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	#[test]
+	fn automatic_worktree_clone_reports_sparse_checkout_failure() {
+		if omp_iso::clone_candidates(None).is_empty() {
+			return;
+		}
+		let (temp, repo) = fixture();
+		git(temp.path(), &["config", "core.sparseCheckout", "true"]);
+		let linked = temp.path().join("linked");
+		let result = repo
+			.worktree_add(&linked, "HEAD", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Auto,
+				keep_changes: false,
+			})
+			.unwrap();
+
+		assert!(result.cloned_with.is_none());
+		assert!(
+			result
+				.clone_error
+				.is_some_and(|reason| reason.contains("core.sparseCheckout"))
+		);
+		assert_eq!(fs::read_to_string(linked.join("a")).unwrap(), "one\n");
+	}
+
+	#[test]
+	fn preferred_worktree_clone_reports_unsupported_filesystem() {
+		let Some(kind) = omp_iso::clone_candidates(None).into_iter().next() else {
+			return;
+		};
+		let (temp, repo) = fixture();
+		if clone_works_on(temp.path()) {
+			return;
+		}
+		let linked = temp.path().join("linked");
+		let result = repo
+			.worktree_add(&linked, "HEAD", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Prefer(kind),
+				keep_changes: false,
+			})
+			.unwrap();
+
+		assert!(result.cloned_with.is_none());
+		assert!(result.clone_error.is_some());
+		assert_eq!(fs::read_to_string(linked.join("a")).unwrap(), "one\n");
 	}
 
 	// `git -C <bare> worktree add` must use the bare repository even when it is

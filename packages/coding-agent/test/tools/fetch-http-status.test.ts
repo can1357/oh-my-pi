@@ -197,9 +197,21 @@ describe("read URL answered by a bot wall", () => {
 	});
 });
 
-describe("read URL behind a login wall when the headless browser cannot start", () => {
+describe("read URL browser fallback", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	it("does not launch a browser on HTTP 401 when browser.enabled is false", async () => {
+		const browse = spyOn(browseModule, "browse").mockResolvedValue({ status: 0, url: "", headers: [] });
+		spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => new Response(null, { status: 401 })));
+		const session = { ...makeSession(), settings: Settings.isolated({ "browser.enabled": false }) };
+
+		const result = await new ReadTool(session).execute("call", { path: "https://example.com/private" });
+
+		expect(browse).not.toHaveBeenCalled();
+		expect(result.details?.method).toBe("failed");
+		expect(result.details?.notes?.join(" ")).toContain("401");
 	});
 
 	it("notes the login wall and the browser failure once each, without calling the 200 a failed fetch", async () => {

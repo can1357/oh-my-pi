@@ -237,6 +237,9 @@ export interface ShellTrace {
 	diags?: ShellTraceDiag[];
 }
 
+// Validators read every field by name: a journal holds up to 20,000 records, and keyed reads over a key list
+// (`value[key]`) go megamorphic on a hot poll.
+
 function record(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -245,11 +248,18 @@ function finite(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
 
+function every(value: unknown, check: (item: unknown) => boolean): boolean {
+	if (!Array.isArray(value)) return false;
+	for (let index = 0; index < value.length; index++) if (!check(value[index])) return false;
+	return true;
+}
+
+function byte(value: unknown): boolean {
+	return finite(value) && Number.isInteger(value) && value >= 0 && value <= 255;
+}
+
 function byteValues(value: unknown): value is number[] {
-	return (
-		Array.isArray(value) &&
-		value.every((byte: unknown) => finite(byte) && Number.isInteger(byte) && byte >= 0 && byte <= 255)
-	);
+	return every(value, byte);
 }
 
 function bytes(value: unknown): value is ShellTraceBytes {
@@ -257,44 +267,96 @@ function bytes(value: unknown): value is ShellTraceBytes {
 }
 
 function byteList(value: unknown): value is ShellTraceBytes[] {
-	return Array.isArray(value) && value.every(bytes);
+	return every(value, bytes);
 }
 
 function numbers(value: unknown): value is number[] {
-	return Array.isArray(value) && value.every(finite);
+	return every(value, finite);
+}
+
+function bytePair(item: unknown): boolean {
+	return Array.isArray(item) && item.length === 2 && bytes(item[0]) && bytes(item[1]);
 }
 
 function bytePairs(value: unknown): value is [ShellTraceBytes, ShellTraceBytes][] {
-	return (
-		Array.isArray(value) &&
-		value.every((item: unknown) => Array.isArray(item) && item.length === 2 && bytes(item[0]) && bytes(item[1]))
-	);
+	return every(value, bytePair);
 }
 
-function optional(value: Record<string, unknown>, key: string, check: (item: unknown) => boolean): boolean {
-	return value[key] === undefined || check(value[key]);
+/** An optional field: absent, or passing `check`. */
+function optional(value: unknown, check: (item: unknown) => boolean): boolean {
+	return value === undefined || check(value);
+}
+
+function optionalFinite(value: unknown): boolean {
+	return value === undefined || finite(value);
+}
+
+function optionalBoolean(value: unknown): boolean {
+	return value === undefined || typeof value === "boolean";
 }
 
 function string(value: unknown): value is string {
 	return typeof value === "string";
 }
 
-function boolean(value: unknown): value is boolean {
-	return typeof value === "boolean";
-}
+const RESOLVED: ReadonlySet<unknown> = new Set<ShellTraceResolved>([
+	"function",
+	"intrinsic",
+	"tool",
+	"native",
+	"device",
+	"self_shell",
+	"external",
+	"not_found",
+	"none",
+]);
+
+const NODE_KINDS: ReadonlySet<unknown> = new Set<ShellTraceNodeKind>([
+	"and_or",
+	"pipeline",
+	"simple",
+	"brace",
+	"subshell",
+	"if",
+	"while",
+	"until",
+	"for",
+	"arith_for",
+	"select",
+	"case",
+	"arith",
+	"cond",
+	"func_def",
+	"coproc",
+	"assign",
+	"word",
+]);
+
+const STATES: ReadonlySet<unknown> = new Set<ShellTraceState>(["pending", "running", "ok", "fail", "skipped"]);
+
+const HISTORY_KINDS: ReadonlySet<unknown> = new Set<ShellTraceHistoryEvent["kind"]>([
+	"CmdStart",
+	"CmdExpanded",
+	"CmdEnd",
+	"Pipeline",
+	"Branch",
+	"IterStart",
+	"LoopEnd",
+	"Background",
+	"FuncEnter",
+	"FuncExit",
+	"Assign",
+	"RunStart",
+	"RunEnd",
+	"Output",
+	"Diag",
+	"Exit",
+	"ErrExit",
+	"Spawn",
+]);
 
 function resolved(value: unknown): value is ShellTraceResolved {
-	return (
-		value === "function" ||
-		value === "intrinsic" ||
-		value === "tool" ||
-		value === "native" ||
-		value === "device" ||
-		value === "self_shell" ||
-		value === "external" ||
-		value === "not_found" ||
-		value === "none"
-	);
+	return RESOLVED.has(value);
 }
 
 function redirection(value: unknown): value is ShellTraceRedir {
@@ -302,54 +364,34 @@ function redirection(value: unknown): value is ShellTraceRedir {
 }
 
 function redirections(value: unknown): value is ShellTraceRedir[] {
-	return Array.isArray(value) && value.every(redirection);
+	return every(value, redirection);
 }
 
 function traceNode(value: unknown): value is ShellTraceNode {
-	if (!record(value) || !finite(value.lo) || !finite(value.hi)) return false;
-	if (
-		!string(value.k) ||
-		![
-			"and_or",
-			"pipeline",
-			"simple",
-			"brace",
-			"subshell",
-			"if",
-			"while",
-			"until",
-			"for",
-			"arith_for",
-			"select",
-			"case",
-			"arith",
-			"cond",
-			"func_def",
-			"coproc",
-			"assign",
-			"word",
-		].includes(value.k)
-	)
-		return false;
-	if (
-		value.state !== "pending" &&
-		value.state !== "running" &&
-		value.state !== "ok" &&
-		value.state !== "fail" &&
-		value.state !== "skipped"
-	)
-		return false;
-	for (const key of ["p", "runs", "live", "st", "fails", "ns", "at", "argc", "iter", "iters", "pid"]) {
-		if (!optional(value, key, finite)) return false;
-	}
 	return (
-		optional(value, "argv", byteList) &&
-		optional(value, "env", bytePairs) &&
-		optional(value, "res", resolved) &&
-		optional(value, "redirs", redirections) &&
-		optional(value, "pipe", numbers) &&
-		optional(value, "taken", boolean) &&
-		optional(value, "bg", boolean)
+		record(value) &&
+		finite(value.lo) &&
+		finite(value.hi) &&
+		NODE_KINDS.has(value.k) &&
+		STATES.has(value.state) &&
+		optionalFinite(value.p) &&
+		optionalFinite(value.runs) &&
+		optionalFinite(value.live) &&
+		optionalFinite(value.st) &&
+		optionalFinite(value.fails) &&
+		optionalFinite(value.ns) &&
+		optionalFinite(value.at) &&
+		optionalFinite(value.argc) &&
+		optionalFinite(value.iter) &&
+		optionalFinite(value.iters) &&
+		optionalFinite(value.pid) &&
+		optional(value.argv, byteList) &&
+		optional(value.env, bytePairs) &&
+		optional(value.res, resolved) &&
+		optional(value.redirs, redirections) &&
+		optional(value.pipe, numbers) &&
+		optionalBoolean(value.taken) &&
+		optionalBoolean(value.bg)
 	);
 }
 
@@ -357,12 +399,11 @@ function traceUnit(value: unknown): value is ShellTraceUnit {
 	return (
 		record(value) &&
 		finite(value.line) &&
-		optional(value, "at", finite) &&
-		optional(value, "bytes", finite) &&
-		optional(value, "source", bytes) &&
-		optional(value, "callout", boolean) &&
-		Array.isArray(value.nodes) &&
-		value.nodes.every(traceNode)
+		optionalFinite(value.at) &&
+		optionalFinite(value.bytes) &&
+		optional(value.source, bytes) &&
+		optionalBoolean(value.callout) &&
+		every(value.nodes, traceNode)
 	);
 }
 
@@ -375,97 +416,72 @@ function outputContributor(value: unknown): value is ShellTraceOutputContributor
 		record(value) &&
 		finite(value.t_ns) &&
 		byteValues(value.bytes) &&
-		optional(value, "u", finite) &&
-		optional(value, "n", finite) &&
-		optional(value, "vpid", finite) &&
-		optional(value, "command", commandTag)
+		optionalFinite(value.u) &&
+		optionalFinite(value.n) &&
+		optionalFinite(value.vpid) &&
+		optional(value.command, commandTag)
 	);
 }
 
+function outputContributors(value: unknown): value is ShellTraceOutputContributor[] {
+	return every(value, outputContributor);
+}
+
 function historyEntry(value: unknown): value is ShellTraceHistoryEvent {
-	if (!record(value) || !finite(value.seq) || !finite(value.t_ns)) return false;
-	if (
-		!string(value.kind) ||
-		![
-			"CmdStart",
-			"CmdExpanded",
-			"CmdEnd",
-			"Pipeline",
-			"Branch",
-			"IterStart",
-			"LoopEnd",
-			"Background",
-			"FuncEnter",
-			"FuncExit",
-			"Assign",
-			"RunStart",
-			"RunEnd",
-			"Output",
-			"Diag",
-			"Exit",
-			"ErrExit",
-			"Spawn",
-		].includes(value.kind)
-	)
-		return false;
-	for (const key of [
-		"event_seq",
-		"segment",
-		"logicalStatus",
-		"vpid",
-		"u",
-		"n",
-		"status",
-		"dur_ns",
-		"full_len",
-		"iteration",
-		"iterations",
-		"fd",
-		"pid",
-	]) {
-		if (!optional(value, key, finite)) return false;
-	}
-	for (const key of ["name", "value", "text"]) {
-		if (!optional(value, key, bytes)) return false;
-	}
-	for (const key of ["scope", "construct"]) {
-		if (!optional(value, key, string)) return false;
-	}
+	if (!record(value) || !finite(value.seq) || !finite(value.t_ns) || !HISTORY_KINDS.has(value.kind)) return false;
 	return (
-		optional(value, "argv", byteList) &&
-		optional(value, "assigns", bytePairs) &&
-		optional(value, "redirs", redirections) &&
-		optional(value, "resolved", resolved) &&
-		optional(value, "pipestatus", numbers) &&
-		optional(value, "taken", boolean) &&
-		optional(value, "logicalEnd", boolean) &&
-		optional(value, "command", commandTag) &&
-		optional(value, "contributors", items => Array.isArray(items) && items.every(outputContributor)) &&
+		optionalFinite(value.event_seq) &&
+		optionalFinite(value.segment) &&
+		optionalFinite(value.logicalStatus) &&
+		optionalFinite(value.vpid) &&
+		optionalFinite(value.u) &&
+		optionalFinite(value.n) &&
+		optionalFinite(value.status) &&
+		optionalFinite(value.dur_ns) &&
+		optionalFinite(value.full_len) &&
+		optionalFinite(value.iteration) &&
+		optionalFinite(value.iterations) &&
+		optionalFinite(value.fd) &&
+		optionalFinite(value.pid) &&
+		optional(value.name, bytes) &&
+		optional(value.value, bytes) &&
+		optional(value.text, bytes) &&
+		optional(value.scope, string) &&
+		optional(value.construct, string) &&
+		optional(value.argv, byteList) &&
+		optional(value.assigns, bytePairs) &&
+		optional(value.redirs, redirections) &&
+		optional(value.resolved, resolved) &&
+		optional(value.pipestatus, numbers) &&
+		optionalBoolean(value.taken) &&
+		optionalBoolean(value.logicalEnd) &&
+		optional(value.command, commandTag) &&
+		optional(value.contributors, outputContributors) &&
 		(value.kind !== "Output" || (string(value.text) && finite(value.fd))) &&
 		(value.kind !== "Assign" ||
 			(bytes(value.name) && bytes(value.value) && finite(value.full_len) && string(value.scope)))
 	);
 }
 
+function diag(value: unknown): value is ShellTraceDiag {
+	return record(value) && string(value.code) && bytes(value.message);
+}
+
 /** Validate an untrusted persisted/native trace, including nested nodes and replay entries.
  * Callers should memoize by input reference; validating a journal is linear in its retained size.
  * This guard never caches mutable input objects as trusted. */
 export function isShellTrace(value: unknown): value is ShellTrace {
-	if (!record(value) || value.v !== 1 || !finite(value.seq) || !finite(value.t_ns) || !string(value.script))
-		return false;
 	return (
-		optional(value, "status", finite) &&
-		optional(value, "rootVpid", finite) &&
-		Array.isArray(value.units) &&
-		value.units.every(traceUnit) &&
-		optional(
-			value,
-			"diags",
-			items =>
-				Array.isArray(items) &&
-				items.every((item: unknown) => record(item) && string(item.code) && bytes(item.message)),
-		) &&
-		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
-		optional(value, "historyTruncated", boolean)
+		record(value) &&
+		value.v === 1 &&
+		finite(value.seq) &&
+		finite(value.t_ns) &&
+		string(value.script) &&
+		optionalFinite(value.status) &&
+		optionalFinite(value.rootVpid) &&
+		every(value.units, traceUnit) &&
+		(value.diags === undefined || every(value.diags, diag)) &&
+		(value.history === undefined || every(value.history, historyEntry)) &&
+		optionalBoolean(value.historyTruncated)
 	);
 }

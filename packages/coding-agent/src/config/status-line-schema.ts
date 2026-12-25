@@ -43,6 +43,49 @@ export const CUSTOM_STATUS_LINE_DEFAULTS: {
 	right: ["session_name", "token_total", "cost", "context_pct"],
 };
 
+/**
+ * What the native composer bar (Tern's) can show beside its model chip, context meter and Send
+ * (`composer.bar`): the folder (`path`), branch (`git`) and pull request (`pr`) are Tern's own chips,
+ * the session's spend (`cost`) its usage readout, the rest facts drawn as their status-line segments.
+ */
+export const COMPOSER_BAR_ITEMS = [
+	"mode",
+	"path",
+	"git",
+	"pr",
+	"cost",
+	"usage",
+	"tree",
+	"cache",
+	"cache_hit",
+	"cache_read",
+	"cache_write",
+	"token_total",
+	"token_in",
+	"token_out",
+	"time_spent",
+	"time",
+	"status",
+	"collab",
+	"stream",
+	"hostname",
+	"session",
+] as const satisfies readonly StatusLineSegmentId[];
+
+/** One item of the native composer bar. */
+export type ComposerBarItem = (typeof COMPOSER_BAR_ITEMS)[number];
+
+/** What the native composer bar shows unless `composer.bar` says otherwise, in order. */
+export const DEFAULT_COMPOSER_BAR: readonly ComposerBarItem[] = [
+	"mode",
+	"path",
+	"git",
+	"pr",
+	"collab",
+	"stream",
+	"cost",
+];
+
 export const CONTEXT_LINE_MODE_VALUES = ["off", "percentage", "annotated", "embedded"] as const;
 
 export type ContextLineMode = (typeof CONTEXT_LINE_MODE_VALUES)[number];

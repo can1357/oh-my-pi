@@ -9,7 +9,6 @@ import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
-import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
@@ -48,9 +47,6 @@ import {
 import type { JsStatusEvent } from "./shared/types";
 import type { FileChange } from "../../tools/file-changes";
 
-const NO_REPLY_SINK =
-	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
-
 export type { JsStatusEvent } from "./shared/types";
 
 export interface ToolBridgeOptions {
@@ -60,12 +56,6 @@ export interface ToolBridgeOptions {
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/**
-	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
-	 * `details.replies` of a call whose commands wrote there. Throws to refuse a reply. Absent: nothing
-	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
-	 */
-	onReply?: (text: string) => void;
 	/** Appends to the cell's output while a bridged call runs ({@link EvalPreludeContext.print}). */
 	onText?: (chunk: string) => void;
 	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
@@ -91,7 +81,7 @@ type ToolValue =
 			text: string;
 			details?: unknown;
 			images?: Omit<ImageContent, "type">[];
-			hasError?: boolean;
+			isError?: boolean;
 	  };
 function toolResultHasError(result: AgentToolResult): boolean {
 	if (isRecord(result) && result.isError === true) return true;
@@ -155,13 +145,25 @@ const summarizeToolResult: StatusSummarizer = (name, args, result, text, hasErro
 				count: details.fileCount ?? undefined,
 				matches: Array.isArray(details.files) ? details.files.slice(0, 20) : undefined,
 			});
-		case "bash":
+		case "bash": {
+			let backgroundJobIds: string[] | undefined;
+			if (Array.isArray(details.backgroundJobs)) {
+				for (const job of details.backgroundJobs) {
+					if (isRecord(job) && typeof job.id === "string") (backgroundJobIds ??= []).push(job.id);
+				}
+			}
+			const job = details.async;
+			if (isRecord(job) && job.type === "bash" && job.state === "running" && typeof job.jobId === "string") {
+				(backgroundJobIds ??= []).push(job.jobId);
+			}
 			return withError({
 				op: "run",
 				cmd: record.command,
 				code: typeof details.exitCode === "number" ? details.exitCode : undefined,
 				output: text.slice(0, 500),
+				...(backgroundJobIds && { backgroundJobIds }),
 			});
+		}
 		case "todo":
 			return withError({ op: "todo", chars: text.length, committed: committedTodoPhases(result) !== undefined });
 		default:
@@ -212,7 +214,7 @@ export function bridgeValueFromToolResult(
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
 	}
-	if (hasError) value.hasError = true;
+	if (hasError) value.isError = true;
 	return value;
 }
 
@@ -423,15 +425,6 @@ async function runSessionTool(
 		});
 		throw error;
 	}
-	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
-	const reply =
-		isReplyWrite(name, validatedArgs) === true && isRecord(validatedArgs) && typeof validatedArgs.content === "string"
-			? validatedArgs.content
-			: undefined;
-	if (reply !== undefined && !options.onReply) {
-		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
-		throw new ToolError(NO_REPLY_SINK);
-	}
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
 	const onUpdate: AgentToolUpdateCallback | undefined =
@@ -468,11 +461,6 @@ async function runSessionTool(
 			// next resume/rewind/fork and stale todos trigger a false reminder.
 			const phases = committedTodoPhases(result);
 			if (phases) options.session.commitTodoPhases?.(phases);
-		}
-		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
-		if (replies.length > 0) {
-			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
-			for (const text of replies) options.onReply(text);
 		}
 		return { name, args: validatedArgs, result };
 	} catch (error) {

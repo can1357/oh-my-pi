@@ -8,10 +8,14 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
-import type { SessionFamilyShape } from "../../../modes/view-model/overlays/session-families";
+import {
+	type LaneWindow,
+	laneWindow,
+	type SessionFamilyShape,
+} from "../../../modes/view-model/overlays/session-families";
 import css from "./session-graph.css" with { type: "text" };
 
-/** Lanes the stylesheet positions; a deeper lane is left undrawn. */
+/** Lanes the stylesheet positions: a wider graph shows those around the selected row's node. */
 const GRAPH_LANES = 16;
 /** Lane colors in the stylesheet (Tern's git palette), cycled left to right. */
 const GRAPH_COLORS = 10;
@@ -50,31 +54,54 @@ export interface SessionGraphProps {
 	readonly pickSplits?: boolean;
 }
 
-/** The lane pieces of one row: rails past it, its node with the line into and out of it, and the forks it opens. */
-function laneParts(shape: SessionFamilyShape, current: boolean, split: boolean, stub: boolean): JSXNode[] {
+/**
+ * The lane pieces of one row in `window`: rails past it, its node with the line into and out of it, and the forks
+ * it opens. Forks into lanes past the right edge draw one dashed curve cut short at it; a node left of the window
+ * draws its forks into shown lanes in from the left edge. Lanes keep their colors wherever the window puts them.
+ */
+function laneParts(
+	shape: SessionFamilyShape,
+	current: boolean,
+	split: boolean,
+	stub: boolean,
+	window: LaneWindow,
+): JSXNode[] {
 	const node = shape.cells.indexOf("node");
 	const color = (lane: number): string => `c${lane % GRAPH_COLORS}`;
+	const shown = (lane: number): boolean => lane >= window.start && lane < window.end;
+	const at = node - window.start;
 	const parts: JSXNode[] = [];
+	let cut = false;
 	shape.cells.forEach((cell, lane) => {
-		if (lane >= GRAPH_LANES) return;
-		if (cell === "rail" || cell === "cross")
-			parts.push(<el key={`bar${lane}`} tag="div" class={`sg-bar l${lane} ${color(lane)}`} />);
-		else if (cell === "tee" || cell === "corner")
-			parts.push(<el key={`fork${lane}`} tag="div" class={`sg-fork l${node} w${lane - node} ${color(lane)}`} />);
+		if (cell === "rail" || cell === "cross") {
+			if (shown(lane))
+				parts.push(<el key={`bar${lane}`} tag="div" class={`sg-bar l${lane - window.start} ${color(lane)}`} />);
+		} else if (cell === "tee" || cell === "corner") {
+			if (lane >= window.end) cut = true;
+			else if (shown(node))
+				parts.push(<el key={`fork${lane}`} tag="div" class={`sg-fork l${at} w${lane - node} ${color(lane)}`} />);
+			else if (shown(lane))
+				parts.push(
+					<el key={`fork${lane}`} tag="div" class={`sg-fork edge w${lane - window.start + 1} ${color(lane)}`} />,
+				);
+		}
 	});
-	if (stub && node + 1 < GRAPH_LANES)
-		parts.push(<el key="stub" tag="div" class={`sg-fork stub l${node} w1 ${color(node + 1)}`} />);
-	if (node < GRAPH_LANES) {
-		if (shape.depth > 0) parts.push(<el key="top" tag="div" class={`sg-top l${node} ${color(node)}`} />);
-		if (shape.below[node]) parts.push(<el key="bot" tag="div" class={`sg-bot l${node} ${color(node)}`} />);
+	if (!shown(node)) return parts;
+	if (cut && window.end - 1 > node)
 		parts.push(
-			<el
-				key="node"
-				tag="div"
-				class={`sg-node l${node} ${color(node)}${current ? " cur" : ""}${split ? " split" : ""}`}
-			/>,
+			<el key="cut" tag="div" class={`sg-fork stub l${at} w${window.end - 1 - node} ${color(window.end)}`} />,
 		);
-	}
+	if (stub && shown(node + 1))
+		parts.push(<el key="stub" tag="div" class={`sg-fork stub l${at} w1 ${color(node + 1)}`} />);
+	if (shape.top) parts.push(<el key="top" tag="div" class={`sg-top l${at} ${color(node)}`} />);
+	if (shape.below[node]) parts.push(<el key="bot" tag="div" class={`sg-bot l${at} ${color(node)}`} />);
+	parts.push(
+		<el
+			key="node"
+			tag="div"
+			class={`sg-node l${at} ${color(node)}${current ? " cur" : ""}${split ? " split" : ""}`}
+		/>,
+	);
 	return parts;
 }
 
@@ -84,11 +111,14 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 		<el key="graph-rows" tag="div" class="sg" role="omp.picker.sessions.graph">
 			{() => {
 				const rows = props.rows();
-				const lanes = Math.min(
-					GRAPH_LANES,
-					Math.max(1, ...rows.map(row => row.shape.cells.length + (row.stub ? 1 : 0))),
-				);
 				const selected = props.selected();
+				const focus = rows.find(row => row.path === selected)?.shape.cells.indexOf("node") ?? 0;
+				const window = laneWindow(
+					Math.max(1, ...rows.map(row => row.shape.cells.length + (row.stub ? 1 : 0))),
+					Math.max(0, focus),
+					GRAPH_LANES,
+				);
+				const lanes = window.end - window.start;
 				return rows.map(row => {
 					const node = row.shape.cells.indexOf("node");
 					return (
@@ -107,7 +137,7 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 									})}
 						>
 							<el key="lanes" tag="div" class={`sg-lanes n${lanes}`}>
-								{laneParts(row.shape, row.current, row.split === true, row.stub === true)}
+								{laneParts(row.shape, row.current, row.split === true, row.stub === true, window)}
 							</el>
 							{row.badge ? <el key="badge" tag="span" class="sg-badge" text={row.badge} /> : null}
 							<el key="sum" tag="span" class="sg-sum">

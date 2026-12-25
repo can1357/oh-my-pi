@@ -87,6 +87,7 @@ fn launcher(words: &[String]) -> Option<(usize, bool)> {
 		},
 		"nice" => operand(words, 1, |w| matches!(w, "-n" | "--adjustment")),
 		"nohup" | "time" => operand(words, 1, |w| matches!(w, "-o" | "--output" | "-f" | "--format")),
+		"setsid" => operand(words, 1, |_| false),
 		"stdbuf" => {
 			operand(words, 1, |w| matches!(w, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"))
 		},

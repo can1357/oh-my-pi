@@ -48,26 +48,48 @@ describe("JS console output", () => {
 		});
 	});
 
-	it("prints JSON text as text plus a JSON view, other long strings and short objects as text only", async () => {
+	it("prints JSON text as text plus a JSON view, other long strings and non-plain objects as text only", async () => {
 		const value = { items: Array.from({ length: 30 }, (_, i) => i) };
 		const text = JSON.stringify(value);
 		const json = await output(`console.log(${JSON.stringify(text)}); console.log('{' + 'x'.repeat(100));`);
 		expect(json.texts.join("")).toBe(`${text}\n{${"x".repeat(100)}\n`);
-		expect(json.displays).toEqual([{ type: "view", text, view: { kind: "json", value } }]);
+		expect(json.displays).toEqual([{ type: "view", text, view: { kind: "json", value }, site: expect.any(String) }]);
 
-		const plain = await output(
-			"console.log({ a: 1 }); console.log(new Map(Array.from({ length: 20 }, (_, i) => [i, 'value'])));",
-		);
-		expect(plain.texts[0]).toBe("{ a: 1 }\n");
+		const plain = await output("console.log(new Map(Array.from({ length: 20 }, (_, i) => [i, 'value'])));");
 		expect(plain.displays).toEqual([]);
+	});
+
+	it("marks short one-line structures small, with one site per printing statement", async () => {
+		const { displays } = await output(
+			"for (const n of [1, 30]) console.log({ n, items: Array.from({ length: n }, (_, i) => i) }); console.log({ a: 1 });",
+		);
+		const views = displays.flatMap(display => (display.type === "view" ? [display] : []));
+		expect(views.map(view => [view.text, view.small === true])).toEqual([
+			["{ n: 1, items: [ 0 ] }", true],
+			[expect.stringContaining("n: 30"), false],
+			["{ a: 1 }", true],
+		]);
+		expect(views[0]?.site).toBe(views[1]?.site);
+		expect(views[2]?.site).not.toBe(views[0]?.site);
+	});
+
+	it("keeps only a view that ends its line alone; a label may lead it", async () => {
+		const long = "{ items: Array.from({ length: 30 }, (_, i) => i) }";
+		const texts = async (code: string) =>
+			(await output(code)).displays.flatMap(display => (display.type === "view" ? [display.text] : []));
+		expect(await texts(`console.log('rows:', ${long});`)).toHaveLength(1);
+		expect(await texts(`console.log(${long}, 'total');`)).toEqual([]);
+		expect(await texts(`console.log(${long}, ${long});`)).toEqual([]);
+		expect(await texts(`console.log(${long}, '\\n', ${long});`)).toHaveLength(2);
 	});
 
 	it("echoes a final expression exactly as console.log does, and nothing for undefined", async () => {
 		const value = "({ nested: { list: Array.from({ length: 30 }, (_, i) => i) }, label: 'x' })";
 		const logged = await output(`console.log(${value});`);
 		const echoed = echo(await run(value));
+		const unsited = (displays: unknown[]) => displays.map(display => ({ ...(display as object), site: undefined }));
 		expect(echoed.texts).toEqual(logged.texts);
-		expect(echoed.displays).toEqual(logged.displays);
+		expect(unsited(echoed.displays)).toEqual(unsited(logged.displays));
 		expect(echoed.displays[0]?.type).toBe("view");
 
 		const nothing = echo(undefined);

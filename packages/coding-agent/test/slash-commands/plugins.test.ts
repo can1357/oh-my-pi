@@ -21,15 +21,18 @@ import { tuiSlash } from "../helpers/codingagen-29";
 // (`--no-extensions` in an earlier in-process `runRootCommand` leaves it at explicit-only).
 const ROOTS: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
 
-const harness = (cwd: string, refreshSkillState: () => Promise<void>, extra: object = {}) =>
-	tuiSlash({
-		session: { effectiveExtensionRoots: ROOTS },
-		sessionManager: { getCwd: () => cwd },
-		settings: Settings.isolated({}),
+const harness = (cwd: string, refreshSkillState: () => Promise<void>, extra: object = {}) => {
+	const sessionManager = { getCwd: () => cwd };
+	const settings = Settings.isolated({});
+	return tuiSlash({
+		session: { effectiveExtensionRoots: ROOTS, sessionManager, settings },
+		sessionManager,
+		settings,
 		refreshSkillState,
 		refreshSlashCommandState: async () => {},
 		...extra,
 	});
+};
 
 const skill = (name: string) => `---\nname: ${name}\ndescription: Fixture\n---\nSkill body\n`;
 

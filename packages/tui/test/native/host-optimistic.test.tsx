@@ -170,6 +170,21 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(rows(h.out())).toContain("hello there");
 	});
 
+	it("never opens the surface when DA1 answers the hello batch while the driver starts", async () => {
+		// A terminal that inherited TERM_PROGRAM=tern from a Tern shell; xterm.js prints APC bodies holding non-ASCII.
+		const stdin = new Stdin();
+		const writes: string[] = [];
+		const surface = createSurface(() => ({ main: <text>hello there</text> }));
+		const host = await launch(
+			surface,
+			stdin,
+			{ env: TERN, probeTimeoutMs: 50, write: data => void writes.push(data) },
+			() => stdin.emit("data", Buffer.from(DA1 + DA1 + DA1)),
+		);
+		expect(host.native).toBe(false);
+		expect(writes.join("")).not.toContain("\x1b_tsp;o;");
+	});
+
 	it("falls back to rows when the terminal answers an unsupported version", async () => {
 		const h = await start(TERN);
 		h.feed(encodeTspJson("r", { r: "hello", v: 2, term: "tern", kinds: [] }));
