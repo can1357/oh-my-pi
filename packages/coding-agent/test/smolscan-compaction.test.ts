@@ -200,6 +200,31 @@ describe("smolscan compaction", () => {
 		expect(result!.summary).toContain("Turn #1: `bun test` → ERROR: assertion failed");
 	});
 
+	it("keeps clipped commands in the @smol prompt within the limit and well-formed", async () => {
+		const command = `${"a".repeat(139)}😀 tail`;
+		const entries: SessionEntry[] = [
+			userMsg("Run a long command"),
+			assistantWithCall("c1", "bash", { command }, "Running."),
+			toolOut("c1", "bash", "z".repeat(10_000)),
+			assistantText("Ran it."),
+			userMsg("Second turn kept live"),
+			assistantText("Ready."),
+		];
+		let capturedPrompt = "";
+		const result = await runSmolscanCompaction({
+			entries,
+			tokenizer,
+			smolModel: SMOL_MODEL,
+			completeImpl: async (_model, context) => {
+				capturedPrompt = promptOf(context);
+				return fakeReply("");
+			},
+		});
+		expect(result).toBeDefined();
+		expect(capturedPrompt).toContain(`Commands: ${"a".repeat(139)}…`);
+		expect(capturedPrompt.isWellFormed()).toBe(true);
+	});
+
 	it("propagates @smol call failures instead of committing a fallback compaction", async () => {
 		const entries: SessionEntry[] = [
 			userMsg("First turn to compact"),

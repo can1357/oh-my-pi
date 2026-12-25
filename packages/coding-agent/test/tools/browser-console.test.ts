@@ -335,23 +335,40 @@ await wait(5_000);`,
 			]);
 			const oversized = entries[2]?.text ?? "";
 			expect(oversized.startsWith('{"blob":"xxx')).toBe(true);
-			expect(oversized.length).toBe(8_193);
+			expect(oversized.length).toBe(8_192);
+		});
+	}, 30_000);
+
+	it("bounds long console text without splitting an emoji at the limit", async () => {
+		const fill = "x".repeat(8_190);
+		await withTab("data:text/html,<title>emoji limit</title>", async () => {
+			await call("evaluate", [
+				`console.info(${JSON.stringify(fill)}, ${JSON.stringify(fill)}, ${JSON.stringify("x😀tail")})`,
+			]);
+			const result = (await call("console")) as CaptureResult;
+			const text = result.entries.find(entry => entry.text.startsWith(fill))?.text ?? "";
+			expect(text).toBe(`${fill} ${fill} x…`);
+			expect(text.length).toBeLessThanOrEqual(16_384);
+			expect(text.isWellFormed()).toBe(true);
 		});
 	}, 30_000);
 
 	it("keeps the cmux page hook safe from throwing conversions and keeps non-Error rejection fields", async () => {
+		const oversized = `${"x".repeat(8189)}😀 tail`;
+		const longArg = `"${"x".repeat(8189)}…`;
 		await withTab("data:text/html,<title>cmux hook</title>", async () => {
 			const result = await call("evaluate", [
 				`(async () => {
 					${CMUX_CONSOLE_CAPTURE_SCRIPT};
 					console.log("hostile", { toString: "x", valueOf: "y" });
+					console.log("emoji", ${JSON.stringify(oversized)});
 					const { proxy, revoke } = Proxy.revocable({}, {});
 					revoke();
 					console.log("revoked", proxy);
 					Promise.reject({ name: "ProbeObject", message: "OMP_OBJECT_DETAILS", code: "SAFE_TEST" });
 					Promise.reject(new Error("native rejection"));
 					const capture = globalThis.__ompConsoleCapture;
-					for (let attempt = 0; attempt < 100 && capture.entries.length < 4; attempt++) {
+					for (let attempt = 0; attempt < 100 && capture.entries.length < 5; attempt++) {
 						await new Promise(resolve => setTimeout(resolve, 10));
 					}
 					return capture.entries;
@@ -362,6 +379,10 @@ await wait(5_000);`,
 					type: "console",
 					text: 'hostile {"toString":"x","valueOf":"y"}',
 					args: ["hostile", { toString: "x", valueOf: "y" }],
+				}),
+				expect.objectContaining({
+					type: "console",
+					args: ["emoji", longArg],
 				}),
 				expect.objectContaining({
 					type: "console",

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool cards in shared sessions no longer show a broken emoji when a long command, URL, or pattern is truncated, and labels stay within their character limit ([#24410](https://github.com/can1357/oh-my-pi/pull/24410) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
