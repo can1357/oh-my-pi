@@ -314,16 +314,22 @@ export class ChangeJournal {
 		const archiveId = await readArchiveId(this.dir);
 		const seen = this.#seen;
 		if (stat && seen && archiveId === seen.archiveId && stat.size === seen.size && stat.ino === seen.ino) return;
-		// Another writer or a compression may have changed any path, so no tip can be trusted.
-		this.#tips.clear();
-		this.#tipChars = 0;
+		let last: RecordedWrite | undefined;
+		// Without a plain file, compression took its records, and every tip goes.
 		if (stat) {
 			const records = parseJsonlLenient<ChangeRecord | null>(await Bun.file(journal).text()).filter(
 				(record): record is ChangeRecord => record?.type === "change" && record.path === file,
 			);
-			const last = (await this.snapshots(records))?.at(-1);
-			if (last) this.#setTip(file, last.after);
+			last = (await this.snapshots(records))?.at(-1);
 		}
+		// The journal may also have grown with records for other paths (another context or
+		// thread). Those paths' cached tips no longer describe their current chain, so drop
+		// them: their next write stores a base instead of changes against stale content.
+		for (const other of this.#tips.keys()) {
+			if (other !== file) this.#takeTip(other);
+		}
+		this.#takeTip(file);
+		if (last) this.#setTip(file, last.after);
 		this.#seen = stat && { archiveId, size: stat.size, ino: stat.ino };
 	}
 
