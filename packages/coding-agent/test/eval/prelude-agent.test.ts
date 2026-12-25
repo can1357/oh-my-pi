@@ -128,6 +128,115 @@ describe("eval js wait() timeout (issue #12549)", () => {
 		await expect(run(code)).rejects.toThrow(/do not mix both forms/);
 		expect(timeouts()).toEqual([]);
 	});
+
+	it("caches settled sibling results and failures before throwing TimeoutError for a running handle", async () => {
+		let nextId = 0;
+		let waitCalls = 0;
+		const { calls, run } = prelude({
+			__agent__: () => ({ id: `a-${++nextId}`, agent: "task" }),
+			__wait__: () => {
+				waitCalls++;
+				return {
+					items: [
+						{ kind: "agent", id: "a-1", status: "running" },
+						{ kind: "agent", id: "a-2", status: "completed", text: "fast-done" },
+						{ kind: "agent", id: "a-3", status: "failed", error: "boom" },
+						{ kind: "agent", id: "a-4", status: "cancelled", error: "stopped" },
+					],
+				};
+			},
+		});
+		const result = await run(`(async () => {
+			const slow = await agent("slow");
+			const fast = await agent("fast");
+			const failed = await agent("failed");
+			const cancelled = await agent("cancelled");
+			let timeoutName;
+			try {
+				await wait([slow, fast, failed, cancelled], { timeout: 0.05 });
+			} catch (error) {
+				timeoutName = error.name;
+			}
+			const cached = await wait([fast, failed, cancelled], { raiseErrors: false });
+			let singleError;
+			try {
+				await failed.wait();
+			} catch (error) {
+				singleError = error.message;
+			}
+			return {
+				timeoutName,
+				cached: [cached[0], cached[1].message, cached[2].message],
+				singleError,
+			};
+		})()`);
+		expect(result).toEqual({
+			timeoutName: "TimeoutError",
+			cached: ["fast-done", "boom", "stopped"],
+			singleError: "boom",
+		});
+		expect(waitCalls).toBe(1);
+		expect(calls.filter(call => call.name === "__wait__")).toHaveLength(1);
+	});
+
+	it("does not cache synthetic unresolved handle errors", async () => {
+		let waitCalls = 0;
+		const { run } = prelude({
+			__agent__: () => ({ id: "a-1", agent: "task" }),
+			__wait__: () => {
+				waitCalls++;
+				return waitCalls === 1
+					? {
+							items: [
+								{
+									kind: "agent",
+									id: "a-1",
+									status: "failed",
+									error: "unknown agent handle a-1",
+									unresolved: true,
+								},
+							],
+						}
+					: { items: [{ kind: "agent", id: "a-1", status: "completed", text: "recovered" }] };
+			},
+		});
+		const result = await run(`(async () => {
+			const handle = await agent("flaky");
+			const first = await wait([handle], { raiseErrors: false });
+			const second = await wait([handle]);
+			return { first: first[0].message, second };
+		})()`);
+		expect(result).toEqual({ first: "unknown agent handle a-1", second: ["recovered"] });
+		expect(waitCalls).toBe(2);
+	});
+
+	it("forwards raiseErrors: false and keeps per-handle failure snapshots alongside sibling results", async () => {
+		const { calls, run } = prelude({
+			__agent__: () => ({ id: "ok-1", agent: "task" }),
+			__wait__: () => ({
+				items: [
+					{ kind: "agent", id: "missing", status: "failed", error: "unknown agent handle missing" },
+					{ kind: "agent", id: "ok-1", status: "completed", text: "ok" },
+				],
+			}),
+		});
+		const result = await run(`(async () => {
+			const ok = await agent("ok");
+			const values = await wait(["missing", ok], { raiseErrors: false });
+			return [values[0].message, values[1]];
+		})()`);
+		expect(result).toEqual(["unknown agent handle missing", "ok"]);
+		expect(calls.at(-1)).toEqual({
+			name: "__wait__",
+			args: {
+				items: [
+					{ kind: "agent", id: "missing" },
+					{ kind: "agent", id: "ok-1" },
+				],
+				raiseErrors: false,
+			},
+		});
+	});
 });
 
 describe("eval js read() URI delegation", () => {
@@ -145,7 +254,7 @@ describe("eval js read() URI delegation", () => {
 
 	it("rejects write() when the write tool reports a failed delivery", async () => {
 		const failed = "Failed: Lemmas is not running. ENOENT: no such file or directory";
-		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, hasError: true }) });
+		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, isError: true }) });
 		sandbox.__omp_helpers__ = { hasRoot: () => false };
 
 		await expect(run(`write("agent://Lemmas", "resume")`)).rejects.toThrow(

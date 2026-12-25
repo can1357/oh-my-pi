@@ -55,7 +55,10 @@ import { AssistantMessageEventStream } from "./event-stream";
 import { generateHealedToolCallId, type MarkupHealingOptions, MarkupHealingScanner } from "./stream-markup-healing";
 
 /** What {@link wrapLeakedThinkingStream} heals out of the visible text besides reasoning. */
-export type LeakedMarkupOptions = Pick<MarkupHealingOptions, "toolCallPattern" | "context" | "callsRun">;
+export type LeakedMarkupOptions = Pick<
+	MarkupHealingOptions,
+	"toolCallPattern" | "context" | "callsRun" | "textCallLacksIntent"
+>;
 
 /** A natural `stop` becomes `toolUse` once a healed call joins the turn; any other finish stands. */
 function healedStopReason<T extends StopReason>(reason: T, healedToolCall: boolean): T | "toolUse" {

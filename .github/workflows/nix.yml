@@ -51,3 +51,15 @@ jobs:
         run: nix flake check --all-systems --no-build --show-trace
       - name: Verify generated Bun dependencies
         run: nix build --no-link .#checks.x86_64-linux.bun-lock --show-trace
+      - name: Evaluate staged nix-release flake across every supported system
+        run: |
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cat > "$stage/SHA256SUMS.txt" <<'EOF'
+          0000000000000000000000000000000000000000000000000000000000000001  omp-darwin-arm64
+          0000000000000000000000000000000000000000000000000000000000000002  omp-darwin-x64
+          0000000000000000000000000000000000000000000000000000000000000003  omp-linux-arm64
+          0000000000000000000000000000000000000000000000000000000000000004  omp-linux-x64
+          EOF
+          bash nix/release.sh --stage "$stage/flake" v0.0.0 "$stage/SHA256SUMS.txt"
+          nix flake check --all-systems --no-build --show-trace "path:$stage/flake"
