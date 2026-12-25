@@ -185,8 +185,6 @@ export interface TernKitApi {
 	activeEditable(): boolean;
 }
 
-export const INTERACTIVE_ROLES = Object.keys(INTERACTIVE_ROLE_TABLE);
-
 const SEMANTIC_SOURCE = Object.entries(SEMANTIC_QUERY_HANDLERS)
 	.map(([name, handler]) => `${JSON.stringify(name)}: ${handler.toString()}`)
 	.join(",\n");
@@ -1171,7 +1169,7 @@ export const TERN_KIT_SOURCE = [
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
 	`const describeCover = ${describeCover.toString()};`,
-	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(INTERACTIVE_ROLES)});`,
+	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(Object.keys(INTERACTIVE_ROLE_TABLE))});`,
 	`const DEFAULT_STYLES = ${JSON.stringify(DEFAULT_STYLE_PROPERTIES)};`,
 	KIT_BODY,
 	FRAME_ANNOUNCE_BODY,
