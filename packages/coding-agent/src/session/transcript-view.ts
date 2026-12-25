@@ -12,10 +12,10 @@
  * `grep`, `find`) group per tool, their paths merged into one tree of shared
  * prefixes. Kinds left to `auto` walk
  * {@link AUTO_LADDER} from whole text toward one-line summaries until the
- * rendering fits; when the tersest rung still overflows, blocks too large for
- * the budget drop first, then from the middle of the conversation outward,
- * agent work before user prompts, and each dropped run leaves a marker
- * counting what it held.
+ * rendering fits; when the tersest rung still overflows, blocks drop from the
+ * middle of the conversation outward, agent work before user prompts, and
+ * each dropped run leaves a marker counting what it held. A block too large to
+ * show even alone is left out before any that fits.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
@@ -648,9 +648,9 @@ function indent(text: string): string {
 
 /**
  * The lines of `blocks` within `room` characters, with how many records were
- * dropped: blocks too large for `room` alone go first, then those nearest the
- * middle, prompts after agent work, and each dropped run becomes one marker of
- * at most `markerChars`.
+ * dropped: blocks nearest the middle go first, prompts after agent work, and
+ * each dropped run becomes one marker of at most `markerChars`. A block too
+ * large for `room` alone is left out before any of them.
  */
 function dropToFit(blocks: readonly Block[], room: number, markerChars: number): { lines: string[]; omitted: number } {
 	const count = blocks.length;
