@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { createRoot, effect, isUiNode, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isUiNode, jsx, setNativeRenderingForTest } from "@oh-my-pi/pi-tui";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { TutorDashboardResult } from "../../../../src/modes/view-model/apps/tutor";
 import type { TutorCourse } from "../../../../src/tutor/course";
-import { TutorDashboard } from "../../../../src/ui/apps/tutor/dashboard";
+import { presentTutorDashboard, TutorDashboard } from "../../../../src/ui/apps/tutor";
+import { createModeTerminal } from "../../../helpers/mode-terminal";
 import { TutorDashboardModel } from "../../../../src/ui/apps/tutor/model";
 import { paintAppRows } from "../harness";
 
@@ -127,17 +128,79 @@ test("a click selects a course, activating it resumes it, and the bar's controls
 	model.action("close");
 	expect(results).toEqual([{ action: "resume", id: "Algebra" }, undefined]);
 });
-test("the terminal screen has a click target on every course row and every control", async () => {
-	const { model } = await dashboard();
-	const block = createRoot(dispose => {
+function paintBlock(model: TutorDashboardModel, width: number) {
+	return createRoot(dispose => {
 		try {
 			const node = TutorDashboard({ model });
 			if (!isUiNode(node)) throw new Error("dashboard did not return a node");
-			return paintNode(env, node, 80);
+			return paintNode(env, node, width);
 		} finally {
 			dispose();
 		}
 	});
+}
+test.each([80, 60])("each resume choice remains clickable at %i columns", async width => {
+	const taught = { ...course("Algebra", "Factoring", 2), session: "/sessions/algebra.jsonl" };
+	for (const [act, key, face] of [
+		["resume-conversation", "enter", "[ Continue that conversation enter ]"],
+		["resume-fresh", "n", "[ Start fresh from my progress n ]"],
+		["resume-cancel", "escape", "[ Back esc ]"],
+	] as const) {
+		const click = await dashboard([taught], 8);
+		const keyboard = await dashboard([taught], 8);
+		click.model.key("enter");
+		keyboard.model.key("enter");
+		const block = paintBlock(click.model, width);
+		const hit = block.hits?.find(entry => entry.act === act);
+		if (!hit?.act) throw new Error(`No hit for ${act}`);
+		expect(Bun.stripANSI(block.rows[hit.row]!).slice(hit.col, hit.col + hit.width)).toBe(face);
+		expect(Bun.stripANSI(block.rows.at(-1)!)).toContain("Esc back");
+		click.model.action(hit.act);
+		keyboard.model.key(key);
+		expect(click.results).toEqual(keyboard.results);
+		expect(click.paint(width)).toEqual(keyboard.paint(width));
+	}
+});
+test("Page Down reveals the next skill in a long outline and Page Up restores the first page", async () => {
+	const algebra = course("Algebra", "Factoring", 2);
+	algebra.subskills = Array.from({ length: 20 }, (_, i) => ({ name: `Skill ${i}`, level: 0 }));
+	const { model, paint } = await dashboard([algebra], 8);
+	const before = paint();
+	expect(before.join("\n")).not.toContain("Skill 2");
+	model.key("pageDown");
+	expect(paint().join("\n")).toContain("Skill 2");
+	model.key("pageUp");
+	expect(paint()).toEqual(before);
+});
+test("a focus request under the dashboard waits until the dashboard receives Escape", async () => {
+	const term = createModeTerminal();
+	const shell = term.frame.shell;
+	try {
+		await term.start();
+		const closed = presentTutorDashboard(shell, {
+			list: async () => [],
+			hasConversation: async () => false,
+			remove: async () => {},
+		});
+		const dashboardFocus = shell.focused();
+		const slot = shell.dock.slot("ask");
+		slot.set(() => jsx("input", {}));
+		const ask = slot.view();
+		if (!isUiNode(ask)) throw new Error("Missing ask input");
+		shell.focus(ask);
+		expect(shell.focused()).toBe(dashboardFocus);
+		term.press("escape");
+		await closed;
+		expect(shell.focused()).toBe(ask);
+	} finally {
+		await shell.stop();
+		shell.surface.dispose();
+		term.dispose();
+	}
+});
+test("the terminal screen has a click target on every course row and every control", async () => {
+	const { model } = await dashboard();
+	const block = paintBlock(model, 80);
 	const rows = block.rows.map(row => Bun.stripANSI(row));
 	const hits = block.hits ?? [];
 	// Each course's hit lies on the row that names it.

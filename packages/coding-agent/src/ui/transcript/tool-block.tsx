@@ -979,7 +979,9 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		? view?.open === true && !compact
 			? false
 			: (input.fold ??
-				(view?.folded === true ? true : !(input.expanded || (live && input.streamsBody === true && !compact))))
+				(view?.folded === true
+					? true
+					: !(input.expanded || (!compact && (view?.openByDefault || (live && input.streamsBody === true))))))
 		: undefined;
 	const settled = status !== "pending" && status !== "running";
 	const tone: TspTone | undefined = input.interruptSkip ? "info" : view?.tone;

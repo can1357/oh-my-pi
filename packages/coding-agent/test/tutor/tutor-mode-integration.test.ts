@@ -61,7 +61,14 @@ describe("InteractiveMode tutor mode integration", () => {
 			new TutorTool({
 				...toolSession,
 				getTutorCourse: () => session.getTutorCourse(),
-				setTutorCourse: course => session.setTutorCourse(course, { known: true }),
+				// As the SDK wires it.
+				setTutorCourse: (course, options) => session.setTutorCourse(course, { known: options?.seen !== false }),
+				isTutorInterviewLive: () => session.isTutorInterviewLive(),
+				startTutorCourse: course => {
+					if (!session.endTutorInterview()) return false;
+					session.setTutorCourse(course);
+					return true;
+				},
 			}) as unknown as Tool,
 		);
 		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
@@ -112,6 +119,32 @@ describe("InteractiveMode tutor mode integration", () => {
 		);
 	}
 
+	/** Custom entries the journal holds, by type. */
+	function journaled() {
+		return session.sessionManager
+			.getBranch()
+			.flatMap(entry => ("customType" in entry && typeof entry.customType === "string" ? [entry.customType] : []));
+	}
+	function interviewBriefs() {
+		return session.agent.state.messages.filter(
+			message => message.role === "custom" && message.customType === "tutor-interview-context",
+		);
+	}
+	function createCall() {
+		replies.push({
+			...createAssistantMessage(""),
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "toolCall",
+					id: "create",
+					name: "tutor",
+					arguments: { op: "create", topic, subskills: [{ name: skill }] },
+				},
+			],
+		});
+	}
+
 	it("starts the named lesson with one saved course and the tutor tool enabled", async () => {
 		expect(await mode.handleTutorCommand(topic)).toContain(topic);
 		const course = activeCourse();
@@ -140,7 +173,7 @@ describe("InteractiveMode tutor mode integration", () => {
 		await mode.handleTutorCommand(topic);
 		for (const args of [
 			{ op: "outline", subskills: [{ name: skill }] },
-			{ op: "level", subskill: skill, level: 2 },
+			{ op: "level", subskill: skill, level: 2, because: "traced an elided signature" },
 		]) {
 			replies.push({
 				...createAssistantMessage(""),
@@ -150,7 +183,7 @@ describe("InteractiveMode tutor mode integration", () => {
 		}
 		await session.prompt("Record placement");
 		const course = activeCourse();
-		expect(course.subskills).toEqual([{ name: skill, level: 2 }]);
+		expect(course.subskills).toEqual([{ name: skill, level: 2, evidence: "traced an elided signature" }]);
 		expect(await loadCourse(course.id, temp.path())).toEqual(course);
 		const first = contexts();
 		expect(first).toHaveLength(1);
@@ -167,6 +200,73 @@ describe("InteractiveMode tutor mode integration", () => {
 		expect(session.getTutorCourse()).toBeUndefined();
 		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
 		expect(contexts()).toEqual([]);
+	});
+
+	it("keeps hidden tutor instructions out of the journal, also when a context send finds the run over", async () => {
+		await mode.handleTutorCommand(topic);
+		// The SDK steers the context into the interview's run; here that run has already ended.
+		await session.sendTutorModeContext({ deliverAs: "steer" });
+		await session.prompt("Begin");
+		expect(contexts()).toHaveLength(1);
+		expect(journaled()).not.toContain("tutor-mode-context");
+	});
+
+	it("re-sends the course after a hand edit the model's own tool call did not show it", async () => {
+		await mode.handleTutorCommand(topic);
+		await session.prompt("Begin");
+		const stored = activeCourse();
+		await saveCourse({ ...stored, terms: [{ term: "elision", meaning: "edited by hand" }] }, temp.path());
+		replies.push({
+			...createAssistantMessage(""),
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "note", name: "tutor", arguments: { op: "note", text: "covered" } }],
+		});
+		await session.prompt("Record it");
+		await session.prompt("Next question");
+		expect(contexts().at(-1)).toContain("edited by hand");
+	});
+
+	it("cancels an interview for good: its brief leaves history, and a late create starts nothing", async () => {
+		await mode.handleTutorCommand("new lifetimes");
+		expect(session.isTutorInterviewLive()).toBe(true);
+		expect(interviewBriefs()).toHaveLength(1);
+		// The open interview keeps another mode, and the prompt sent with it, out.
+		const turns = session.agent.state.messages.length;
+		expect(await mode.handlePreciseModeCommand("Fix the parser")).toBe(false);
+		expect(session.agent.state.messages).toHaveLength(turns);
+
+		await mode.handleTutorCommand("off");
+		expect(session.isTutorInterviewLive()).toBe(false);
+		expect(interviewBriefs()).toEqual([]);
+		expect(journaled()).not.toContain("tutor-interview-context");
+		createCall();
+		await session.prompt("go on");
+		expect(await listCourses(temp.path())).toEqual([]);
+		expect(session.getTutorCourse()).toBeUndefined();
+		expect(session.sessionManager.buildSessionContext().mode).not.toBe("tutor");
+	});
+
+	it("turns the mode on when the interview creates its course, and drops the brief", async () => {
+		createCall();
+		await mode.handleTutorCommand("new lifetimes");
+		expect(activeCourse().topic).toBe(topic);
+		expect(session.isTutorInterviewLive()).toBe(false);
+		expect(interviewBriefs()).toEqual([]);
+		expect(journaled()).not.toContain("tutor-interview-context");
+	});
+
+	it("does not send the prompt that came with a mode command refused during a lesson", async () => {
+		await mode.handleTutorCommand(topic);
+		const turns = session.agent.state.messages.length;
+		for (const enter of [
+			() => mode.handlePlanModeCommand("Plan a release"),
+			() => mode.handleVibeModeCommand("Ship it"),
+			() => mode.handlePreciseModeCommand("Fix the parser"),
+		]) {
+			expect(await enter()).toBe(false);
+		}
+		expect(session.agent.state.messages).toHaveLength(turns);
+		expect(session.sessionManager.buildSessionContext().mode).toBe("tutor");
 	});
 
 	it("refuses tutor entry during planning without creating a course", async () => {
@@ -214,6 +314,8 @@ describe("InteractiveMode tutor mode integration", () => {
 		} else {
 			expect(session.getTutorCourse()).toEqual(course);
 			expect(session.getEnabledToolNames()).toContain("tutor");
+			// The progress map is drawn from the restored course, not only from its next change.
+			expect(mode.hud.tutor.course.peek()).toEqual(course);
 		}
 	});
 });

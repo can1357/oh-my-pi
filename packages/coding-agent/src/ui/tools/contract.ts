@@ -70,6 +70,8 @@ export interface ToolView {
 	readonly preview?: TspPreview | { readonly tail: number } | "none" | "children";
 	/** Starts expanded whatever the transcript's expand state. */
 	readonly open?: boolean;
+	/** Expanded in full presentation unless the user explicitly folds this card. */
+	readonly openByDefault?: boolean;
 	/** Starts collapsed whatever the transcript's expand state. */
 	readonly folded?: boolean;
 	/** Frameless: a head line plus a disclosed body. */

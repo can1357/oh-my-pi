@@ -23,6 +23,12 @@ export async function presentTutorDashboard(
 		const done = Promise.withResolvers<TutorDashboardResult>();
 		const model = new TutorDashboardModel(host, { rows, onClose: done.resolve });
 		void model.load().catch(done.reject);
-		return { view: () => TutorDashboard({ model }), sheet: TUTOR_SHEET, done: done.promise, mouse: "click" };
+		return {
+			view: () => TutorDashboard({ model }),
+			sheet: TUTOR_SHEET,
+			done: done.promise,
+			mouse: "click",
+			blockUnderlyingFocus: true,
+		};
 	});
 }

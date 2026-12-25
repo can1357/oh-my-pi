@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	courseProgress,
@@ -14,6 +15,7 @@ import {
 	listCourses,
 	loadCourse,
 	saveCourse,
+	updateCourseInTurn,
 } from "@oh-my-pi/pi-coding-agent/tutor/store";
 import { tutorTermGroups } from "../../src/ui/overlays/panels/tutor-terms";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -148,6 +150,38 @@ describe("course store", () => {
 		await Bun.write(path.join(getTutorDir(agentDir), "readme.md"), "not a course\n");
 		const made = await createCourse("SQL joins", undefined, agentDir);
 		expect((await listCourses(agentDir)).map(entry => entry.id)).toEqual([made.id]);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"keeps the course owner-only from creation through replacement",
+		async () => {
+			using dir = TempDir.createSync("omp-tutor-store-");
+			const course = await createCourse("SQL joins", undefined, dir.path());
+			const file = path.join(getTutorDir(dir.path()), `${course.id}.md`);
+			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+			await saveCourse({ ...course, notes: "practice left joins" }, dir.path());
+			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+		},
+	);
+
+	it("does not resurrect a course when deletion is requested during an update", async () => {
+		using dir = TempDir.createSync("omp-tutor-store-");
+		const course = await createCourse("SQL joins", undefined, dir.path());
+		const started = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const update = updateCourseInTurn(course.id, dir.path(), async (stored, save) => {
+			started.resolve();
+			await resume.promise;
+			return save({ ...stored!, notes: "practice left joins" });
+		});
+		await started.promise;
+		const deletion = deleteCourse(course.id, dir.path());
+		resume.resolve();
+		await update;
+		expect(await deletion).toBe(true);
+		expect(await loadCourse(course.id, dir.path())).toBeUndefined();
+		await expect(saveCourse(course, dir.path())).rejects.toThrow("no longer exists");
+		expect(await loadCourse(course.id, dir.path())).toBeUndefined();
 	});
 
 	it("deletes a course once", async () => {

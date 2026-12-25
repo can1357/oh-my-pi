@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { TutorCourse } from "../../../src/tutor/course";
 import type { TutorToolDetails, TutorToolInput } from "../../../src/tutor/tools/tutor-tool";
 import "../../../src/ui/tools";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
+import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { plainToolRows } from "./screens";
 const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 const course: TutorCourse = {
@@ -68,6 +70,49 @@ test("course outlines group even non-adjacent subskills; creation includes prefe
 			/TCP.*Explain congestion control.*Growth.*2\/5  Slow start.*0\/5  Avoidance.*Loss.*1\/5  Fast recovery/s,
 		);
 		expect(rows.includes("Use diagrams")).toBe(op === "create");
+	}
+});
+test("folding an outline hides its subskills in the terminal and closes the native card", () => {
+	const call = new ToolCall({ id: "outline", name: "tutor", args: { op: "outline" } });
+	call.updateResult({ content: [], details: { op: "outline", course } }, false);
+	try {
+		createRoot(dispose => {
+			try {
+				const node = ToolBlock({ call });
+				if (!isUiNode(node)) throw new Error("Missing outline card");
+				expect(node.props()).toMatchObject({ collapsed: false });
+				call.toggle(true);
+				expect(node.props()).toMatchObject({ collapsed: true });
+				const rows = plainToolRows(call, env).filter(Boolean);
+				expect(rows).toHaveLength(1);
+				expect(rows[0]).toContain("Tutor · outline  TCP");
+				call.toggle(false);
+				expect(plainToolRows(call, env).join("\n")).toContain("Slow start");
+			} finally {
+				dispose();
+			}
+		});
+	} finally {
+		call.dispose();
+	}
+});
+test("a shadowing tutor extension stays concise even for an outline operation", () => {
+	const ctx = createInteractiveModeContext({ session: { hasBuiltInTool: () => false } });
+	contextDisplay(ctx).toolActivity.set("concise");
+	try {
+		const pending = ctx.presentToolCall({
+			id: "extension",
+			name: "tutor",
+			args: { op: "outline" },
+			tool: undefined,
+			cwd: ".",
+		});
+		pending.updateResult({ content: [{ type: "text", text: "Extension outline body" }] }, false, "extension");
+		expect(renderTranscript(ctx).join("\n")).not.toContain("Extension outline body");
+		contextDisplay(ctx).toolActivity.set("detailed");
+		expect(renderTranscript(ctx).join("\n")).toContain("Extension outline body");
+	} finally {
+		ctx.shell.surface.dispose();
 	}
 });
 test("get is a quiet progress summary; notes and preferences stay distinct", () => {

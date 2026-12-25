@@ -29,7 +29,24 @@ defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 	if (height > 1) rows.push(cx.theme.style("strong", fit("Tutor courses")));
 	const status = model.status();
 	// Under the list and the map: the status line when there is one, the action bar, the key hints.
-	const footer = 2 + Number(Boolean(status));
+	const bar: string[] = [];
+	const controls: Hit[] = [];
+	let col = 0;
+	for (const button of model.buttons()) {
+		const face = fit(`[ ${button.label}${button.keys?.length ? ` ${button.keys.join("/")}` : ""} ]`);
+		const size = visibleWidth(face);
+		if (!bar.length || col + BUTTON_GAP + size > width) {
+			bar.push("");
+			col = 0;
+		} else {
+			bar[bar.length - 1] += " ".repeat(BUTTON_GAP);
+			col += BUTTON_GAP;
+		}
+		controls.push({ row: bar.length - 1, col, width: size, height: 1, node, act: button.id });
+		bar[bar.length - 1] += cx.theme.fg(button.tone ?? "text", face);
+		col += size;
+	}
+	const footer = bar.length + 1 + Number(Boolean(status));
 	const slots = Math.max(1, height - rows.length - footer);
 	const count = Math.min(courses.length, Math.ceil(slots / 2));
 	const start = Math.max(0, index - count + 1);
@@ -54,17 +71,8 @@ defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 	}
 	while (rows.length < height - footer) rows.push("");
 	if (status) rows.push(cx.theme.fg("warning", fit(status)));
-	let bar = "";
-	let col = 0;
-	for (const button of model.buttons()) {
-		const face = `[ ${button.label}${button.keys?.length ? ` ${button.keys.join("/")}` : ""} ]`;
-		if (col + face.length > width) break;
-		hits.push({ row: rows.length, col, width: face.length, height: 1, node, act: button.id });
-		const tone = button.tone ?? "text";
-		bar += `${cx.theme.fg(tone, face)}${" ".repeat(BUTTON_GAP)}`;
-		col += face.length + BUTTON_GAP;
-	}
-	rows.push(bar.trimEnd());
+	for (const hit of controls) hits.push({ ...hit, row: rows.length + hit.row });
+	rows.push(...bar);
 	rows.push(cx.theme.fg("dim", fit(model.pendingResume() === undefined ? HINTS : RESUME_HINTS)));
 	const shown = rows.slice(0, height);
 	return { rows: shown, hits: hits.filter(hit => hit.row < shown.length) };

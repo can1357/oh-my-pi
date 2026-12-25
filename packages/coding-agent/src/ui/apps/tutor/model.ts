@@ -216,10 +216,10 @@ export class TutorDashboardModel {
 					this.status.set(`Delete ${label(course.topic)}? Its progress goes with it.`);
 				}
 				break;
-			case "pageup":
+			case "pageUp":
 				this.detailOffset.set(Math.max(0, this.detailOffset.peek() - 1));
 				break;
-			case "pagedown":
+			case "pageDown":
 				if (course)
 					this.detailOffset.set(
 						Math.min(this.detailOffset.peek() + 1, Array.from(detailLines(course)).length - 1),

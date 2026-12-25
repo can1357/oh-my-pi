@@ -80,7 +80,8 @@ const tutorPresenter: ToolPresenter<Partial<TutorToolInput>, TutorToolDetails> =
 			return {
 				label: label(callDescription(args).action),
 				tone: "error",
-				open: true,
+				openByDefault: true,
+				preview: "none",
 				body: (
 					<text
 						role="omp.tool.error"
@@ -150,7 +151,7 @@ const tutorPresenter: ToolPresenter<Partial<TutorToolInput>, TutorToolDetails> =
 		return {
 			label: label(op === "prefer" ? "standing preference" : ACTION[op], subject),
 			body,
-			open: true,
+			openByDefault: true,
 			preview: "none",
 		};
 	},

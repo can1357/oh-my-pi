@@ -4,8 +4,15 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import tutorDescription from "../../prompts/tools/tutor.md" with { type: "text" };
 import type { ToolSession } from "../../tools";
 import { ToolError } from "../../tools/tool-errors";
-import { findSubskill, TUTOR_MAX_LEVEL, type TutorCourse, type TutorSubskill, type TutorTerm } from "../course";
-import { createCourse, loadCourse, saveCourse, updateCourseInTurn } from "../store";
+import {
+	findSubskill,
+	TUTOR_MAX_LEVEL,
+	type TutorCourse,
+	tutorCourseSignature,
+	type TutorSubskill,
+	type TutorTerm,
+} from "../course";
+import { createCourse, deleteCourse, InvalidCourseYamlError, saveCourse, updateCourseInTurn } from "../store";
 
 const subskillsSchema = type({
 	name: type("string").describe("subskill name"),
@@ -29,6 +36,11 @@ const tutorSchema = type({
 });
 
 export type TutorToolInput = typeof tutorSchema.infer;
+
+export type TutorToolSession = Pick<
+	ToolSession,
+	"cwd" | "getTutorCourse" | "setTutorCourse" | "isTutorInterviewLive" | "startTutorCourse"
+> & { settings: Pick<ToolSession["settings"], "getAgentDir"> };
 
 /** Tutor operation outcome displayed in the transcript. */
 export interface TutorToolDetails {
@@ -119,6 +131,7 @@ function applyOp(
 			}
 			const level = requireLevel(params.level, "level", 0);
 			const because = params.because?.trim() ? requireLine(params.because, "because", MAX_TEXT_LENGTH) : undefined;
+			if (level !== skill.level && !because) throw new ToolError("because is required when the level changes");
 			const evidence = because ?? skill.evidence;
 			return {
 				course: {
@@ -179,44 +192,53 @@ export class TutorTool implements AgentTool<typeof tutorSchema, TutorToolDetails
 	readonly parameters = tutorSchema;
 	readonly strict = true;
 	readonly intent = "omit" as const;
-	readonly #session: ToolSession;
+	readonly #session: TutorToolSession;
 
-	constructor(session: ToolSession) {
+	constructor(session: TutorToolSession) {
 		this.#session = session;
 	}
 
 	async execute(_toolCallId: string, params: TutorToolInput): Promise<AgentToolResult<TutorToolDetails>> {
-		const agentDir = this.#session.settings.getAgentDir();
-		const active = this.#session.getTutorCourse?.();
-		if (!active) {
-			// The `/tutor new` interview ends here: the course starts with what the interview settled.
-			if (params.op !== "create" || !this.#session.startTutorCourse)
-				throw new ToolError("Tutor mode is not active.");
-			const topic = requireLine(params.topic, "topic", MAX_NAME_LENGTH);
-			const subskills = buildOutline(params.subskills, []);
-			const preferences = buildPreferences(params.preferences);
-			const goal = params.goal?.trim() ? requireLine(params.goal, "goal", MAX_TEXT_LENGTH) : undefined;
-			const target = params.target === undefined ? undefined : requireLevel(params.target, "target", 1);
-			const blank = await createCourse(topic, this.#session.cwd, agentDir);
-			const course = await saveCourse(
-				{ ...blank, subskills, preferences, ...(goal ? { goal } : {}), ...(target ? { target } : {}) },
-				agentDir,
-			);
-			this.#session.startTutorCourse(course);
-			return this.#result(params.op, { course });
-		}
-		return updateCourseInTurn(active.id, agentDir, async () => {
-			// The file is the course: the user may have edited it since the last call.
-			const stored = await loadCourse(active.id, agentDir);
-			// The user can leave the mode or delete the course while this call waits on the disk.
-			if (!stored || this.#session.getTutorCourse?.()?.id !== active.id) {
-				throw new ToolError(stored ? "Tutor mode is not active." : "The course was deleted.");
+		try {
+			const agentDir = this.#session.settings.getAgentDir();
+			const active = this.#session.getTutorCourse?.();
+			if (!active) {
+				// The `/tutor new` interview ends here: the course starts with what the interview settled.
+				if (params.op !== "create" || !this.#session.isTutorInterviewLive?.() || !this.#session.startTutorCourse)
+					throw new ToolError("Tutor mode is not active.");
+				const topic = requireLine(params.topic, "topic", MAX_NAME_LENGTH);
+				const subskills = buildOutline(params.subskills, []);
+				const preferences = buildPreferences(params.preferences);
+				const goal = params.goal?.trim() ? requireLine(params.goal, "goal", MAX_TEXT_LENGTH) : undefined;
+				const target = params.target === undefined ? undefined : requireLevel(params.target, "target", 1);
+				const blank = await createCourse(topic, this.#session.cwd, agentDir);
+				const course = await saveCourse(
+					{ ...blank, subskills, preferences, ...(goal ? { goal } : {}), ...(target ? { target } : {}) },
+					agentDir,
+				);
+				if (!this.#session.startTutorCourse(course)) {
+					await deleteCourse(course.id, agentDir);
+					throw new ToolError("The interview was cancelled; no course was created.");
+				}
+				return this.#result(params.op, { course });
 			}
-			const applied = applyOp(stored, params);
-			const course = applied.course === stored ? stored : await saveCourse(applied.course, agentDir);
-			this.#session.setTutorCourse?.(course);
-			return this.#result(params.op, { ...applied, course });
-		});
+			return await updateCourseInTurn(active.id, agentDir, async (stored, save) => {
+				// Earlier queued calls may already have updated the session while this call waited for the file.
+				const current = this.#session.getTutorCourse?.();
+				if (!stored || current?.id !== active.id) {
+					throw new ToolError(stored ? "Tutor mode is not active." : "The course was deleted.");
+				}
+				const applied = applyOp(stored, params);
+				const course = applied.course === stored ? stored : await save(applied.course);
+				this.#session.setTutorCourse?.(course, {
+					seen: tutorCourseSignature(stored) === tutorCourseSignature(current),
+				});
+				return this.#result(params.op, { ...applied, course });
+			});
+		} catch (error) {
+			if (error instanceof InvalidCourseYamlError) throw new ToolError(error.message);
+			throw error;
+		}
 	}
 
 	#result(

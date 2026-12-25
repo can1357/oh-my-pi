@@ -3166,15 +3166,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getGoalRuntime: () => session?.goalRuntime,
 			getTutorCourse: () => session?.getTutorCourse(),
 			// A call that outlived `/tutor off` or a switch to another course must not bring its course back.
-			setTutorCourse: course => {
-				if (session?.getTutorCourse()?.id === course.id) session.setTutorCourse(course, { known: true });
+			setTutorCourse: (course, options) => {
+				if (session?.getTutorCourse()?.id === course.id) {
+					session.setTutorCourse(course, { known: options?.seen !== false });
+				}
 			},
+			isTutorInterviewLive: () => session?.isTutorInterviewLive() ?? false,
 			// The interview's run goes straight on to the first lesson, so the rules join it as a steer.
+			// An interview cancelled while the course file was written starts nothing.
 			startTutorCourse: course => {
-				session?.setTutorCourse(course);
+				if (!session?.endTutorInterview()) return false;
+				session.setTutorCourse(course);
 				session
-					?.sendTutorModeContext({ deliverAs: "steer" })
+					.sendTutorModeContext({ deliverAs: "steer" })
 					.catch((error: unknown) => logger.warn("Tutor context steer failed", { error: String(error) }));
+				return true;
 			},
 			getUsageStatistics: () => sessionManager.getUsageStatistics(),
 			getTurnBudget: () => sessionManager.getTurnBudget(),

@@ -1,5 +1,5 @@
 import { YAML } from "bun";
-import { parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { isRecord, parseFrontmatter } from "@oh-my-pi/pi-utils";
 
 /** Highest level a subskill can reach. */
 export const TUTOR_MAX_LEVEL = 5;
@@ -70,22 +70,26 @@ function text(value: unknown): string | undefined {
 }
 
 /** Read a course file. A file with no topic is not a course; every other field tolerates hand edits. */
-export function parseCourse(id: string, content: string): TutorCourse | undefined {
-	const { frontmatter, body } = parseFrontmatter(content, { rawKeys: true, level: "off" });
+export function parseCourse(id: string, content: string, mode: "read" | "update" = "read"): TutorCourse | undefined {
+	const { frontmatter, body } = parseFrontmatter(content, {
+		rawKeys: true,
+		level: mode === "update" ? "fatal" : "off",
+		repair: mode === "read",
+		source: `${id}.md`,
+	});
 	const topic = text(frontmatter.topic);
 	if (!topic) return undefined;
 	const subskills: TutorSubskill[] = [];
 	if (Array.isArray(frontmatter.subskills)) {
 		for (const entry of frontmatter.subskills) {
-			if (!entry || typeof entry !== "object") continue;
-			const record = entry as Record<string, unknown>;
-			const name = text(record.name);
+			if (!isRecord(entry)) continue;
+			const name = text(entry.name);
 			if (!name) continue;
-			const group = text(record.group);
-			const evidence = text(record.evidence);
+			const group = text(entry.group);
+			const evidence = text(entry.evidence);
 			subskills.push({
 				name,
-				level: clampLevel(record.level, 0),
+				level: clampLevel(entry.level, 0),
 				...(group ? { group } : {}),
 				...(evidence ? { evidence } : {}),
 			});
@@ -94,12 +98,11 @@ export function parseCourse(id: string, content: string): TutorCourse | undefine
 	const terms: TutorTerm[] = [];
 	if (Array.isArray(frontmatter.terms)) {
 		for (const entry of frontmatter.terms) {
-			if (!entry || typeof entry !== "object") continue;
-			const record = entry as Record<string, unknown>;
-			const term = text(record.term);
-			const meaning = text(record.meaning);
+			if (!isRecord(entry)) continue;
+			const term = text(entry.term);
+			const meaning = text(entry.meaning);
 			if (!term || !meaning) continue;
-			const subskill = text(record.subskill);
+			const subskill = text(entry.subskill);
 			terms.push({ term, meaning, ...(subskill ? { subskill } : {}) });
 		}
 	}

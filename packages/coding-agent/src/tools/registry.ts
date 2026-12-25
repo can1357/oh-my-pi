@@ -507,10 +507,19 @@ export interface ToolSession {
 	getGoalRuntime?: () => GoalRuntime | undefined;
 	/** Course tutor mode is teaching (if active). */
 	getTutorCourse?: () => TutorCourse | undefined;
-	/** Replace the active course after the `tutor` tool stored a change. */
-	setTutorCourse?: (course: TutorCourse) => void;
-	/** Turn tutor mode on for a course the `tutor` tool created at the end of the `/tutor new` interview. */
-	startTutorCourse?: (course: TutorCourse) => void;
+	/**
+	 * Replace the active course after the `tutor` tool stored a change. `seen: false` when the file held
+	 * a hand edit the model has not read (the tool's result does not carry the whole course), so the
+	 * next prompt sends the course again.
+	 */
+	setTutorCourse?: (course: TutorCourse, options?: { seen?: boolean }) => void;
+	/** Whether a `/tutor new` interview is open: only then may the `tutor` tool create a course. */
+	isTutorInterviewLive?: () => boolean;
+	/**
+	 * Turn tutor mode on for a course the `tutor` tool created at the end of the `/tutor new` interview.
+	 * False when the interview was cancelled meanwhile: the mode stays off and the caller removes the file.
+	 */
+	startTutorCourse?: (course: TutorCourse) => boolean;
 	/** Get cumulative session usage statistics (input/output tokens, cost). */
 	getUsageStatistics?: () => UsageStatistics;
 	/** Current per-turn token budget {total, spent, hard} for the eval `budget` helper. */

@@ -1,6 +1,15 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, isEexist, isEnoent, slugify } from "@oh-my-pi/pi-utils";
+import {
+	FrontmatterError,
+	getAgentDir,
+	isEexist,
+	isEnoent,
+	sanitizeText,
+	slugify,
+	withFileLock,
+} from "@oh-my-pi/pi-utils";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { parseCourse, serializeCourse, TUTOR_DEFAULT_TARGET, type TutorCourse } from "./course";
 
 /** Folder holding one markdown file per course. */
@@ -20,10 +29,21 @@ function isCourseId(id: string): boolean {
 /** The course stored under `id`, or `undefined` when there is none or its file is not a course. */
 export async function loadCourse(id: string, agentDir?: string): Promise<TutorCourse | undefined> {
 	if (!isCourseId(id)) return undefined;
+	return readCourse(id, coursePath(id, agentDir), "read");
+}
+
+export class InvalidCourseYamlError extends Error {}
+
+async function readCourse(id: string, file: string, mode: "read" | "update"): Promise<TutorCourse | undefined> {
 	try {
-		return parseCourse(id, await Bun.file(coursePath(id, agentDir)).text());
+		return parseCourse(id, await Bun.file(file).text(), mode);
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
+		if (error instanceof FrontmatterError) {
+			throw new InvalidCourseYamlError(
+				`${sanitizeText(file)} has front matter that is not valid YAML; fix it by hand`,
+			);
+		}
 		throw error;
 	}
 }
@@ -45,36 +65,50 @@ export async function listCourses(agentDir?: string): Promise<TutorCourse[]> {
 		.sort((a, b) => b.updated.localeCompare(a.updated));
 }
 
-/** Staging files written by this process, so two saves in flight never share one. */
-let stagingCount = 0;
-
-/** Store `course` with a fresh `updated` time and return it. The file is replaced whole. */
-export async function saveCourse(course: TutorCourse, agentDir?: string): Promise<TutorCourse> {
-	if (!isCourseId(course.id)) throw new Error(`Invalid course id: ${course.id}`);
-	const saved = { ...course, updated: new Date().toISOString() };
-	const target = coursePath(course.id, agentDir);
-	const staging = `${target}.${process.pid}.${stagingCount++}.tmp`;
-	await Bun.write(staging, serializeCourse(saved));
-	await fs.rename(staging, target);
-	return saved;
+/** Replace an existing, valid course file. */
+export function saveCourse(course: TutorCourse, agentDir?: string): Promise<TutorCourse> {
+	return updateCourseInTurn(course.id, agentDir, (_stored, save) => save(course));
 }
 
 /** The last read-change-write in flight for each course file. */
 const courseUpdates = new Map<string, Promise<unknown>>();
 
-/**
- * Run `update` after every earlier update of the same course in this process has finished. The
- * model sends several `tutor` calls at once; each must build on what the one before it stored.
- */
-export function updateCourseInTurn<T>(id: string, agentDir: string | undefined, update: () => Promise<T>): Promise<T> {
+/** Preserve call order here and exclude writers in other omp processes for the entire transaction. */
+async function inCourseTurn<T>(
+	id: string,
+	agentDir: string | undefined,
+	update: (file: string) => Promise<T>,
+): Promise<T> {
+	if (!isCourseId(id)) throw new Error(`Invalid course id: ${sanitizeText(id)}`);
 	const key = coursePath(id, agentDir);
-	const run = (courseUpdates.get(key) ?? Promise.resolve()).then(update, update);
+	const run = (courseUpdates.get(key) ?? Promise.resolve()).then(async () => {
+		await fs.mkdir(getTutorDir(agentDir), { recursive: true });
+		return withFileLock(key, () => update(key));
+	});
 	const settled = run.catch(() => {});
 	courseUpdates.set(key, settled);
 	void settled.then(() => {
 		if (courseUpdates.get(key) === settled) courseUpdates.delete(key);
 	});
 	return run;
+}
+
+/** Read the current file and optionally replace it, holding the same lock until the callback finishes. */
+export function updateCourseInTurn<T>(
+	id: string,
+	agentDir: string | undefined,
+	update: (stored: TutorCourse | undefined, save: (course: TutorCourse) => Promise<TutorCourse>) => Promise<T>,
+): Promise<T> {
+	return inCourseTurn(id, agentDir, async file => {
+		const stored = await readCourse(id, file, "update");
+		return update(stored, async course => {
+			if (!stored) throw new Error("The course no longer exists or has no topic.");
+			if (course.id !== id) throw new Error("Cannot save a different course in this transaction.");
+			const saved = { ...course, updated: new Date().toISOString() };
+			await writeFileAtomically(file, serializeCourse(saved));
+			return saved;
+		});
+	});
 }
 
 /** Start an empty course on `topic` under an id no other course has. */
@@ -97,7 +131,7 @@ export async function createCourse(topic: string, cwd: string | undefined, agent
 			notes: "",
 		};
 		try {
-			await fs.writeFile(coursePath(id, agentDir), serializeCourse(course), { flag: "wx" });
+			await fs.writeFile(coursePath(id, agentDir), serializeCourse(course), { flag: "wx", mode: 0o600 });
 			return course;
 		} catch (error) {
 			if (!isEexist(error)) throw error;
@@ -108,11 +142,13 @@ export async function createCourse(topic: string, cwd: string | undefined, agent
 /** Remove a course; returns whether it existed. */
 export async function deleteCourse(id: string, agentDir?: string): Promise<boolean> {
 	if (!isCourseId(id)) return false;
-	try {
-		await fs.rm(coursePath(id, agentDir));
-		return true;
-	} catch (error) {
-		if (isEnoent(error)) return false;
-		throw error;
-	}
+	return inCourseTurn(id, agentDir, async file => {
+		try {
+			await fs.rm(file);
+			return true;
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			throw error;
+		}
+	});
 }

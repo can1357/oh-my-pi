@@ -60,6 +60,13 @@ export const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
  */
 export const TUTOR_MODE_CONTEXT_MESSAGE_TYPE = "tutor-mode-context";
 
+/**
+ * Custom message type for the `/tutor new` interview's brief. Sent while the
+ * interview is open, never persisted, and dropped from live history and the
+ * queues when the interview ends or is cancelled.
+ */
+export const TUTOR_INTERVIEW_CONTEXT_MESSAGE_TYPE = "tutor-interview-context";
+
 /** Fallback type for extension-injected messages that omit a custom type. */
 export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 
