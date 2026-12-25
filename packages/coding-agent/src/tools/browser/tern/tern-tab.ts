@@ -207,7 +207,7 @@ import {
 } from "./page-kit";
 import { parseTernSelector, type TernSelector } from "./selectors";
 import { listTernBlocks, type TernBlockEntry } from "./blocks";
-import { TernError, type TernSocketClient } from "./wire";
+import { TernError, type TernSocketClient, TernWaitTimeoutError } from "./wire";
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
@@ -1394,7 +1394,7 @@ export class TernTab implements InProcessRunTab {
 			const left = deadline - Date.now();
 			if (left <= 0) {
 				const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
-				throw new ToolError(`${label} timed out after ${timeoutMs}ms${note}`);
+				throw new TernWaitTimeoutError(`${label} timed out after ${timeoutMs}ms${note}`);
 			}
 			const interval = Math.min(delay, left);
 			if (waitForEvents) {

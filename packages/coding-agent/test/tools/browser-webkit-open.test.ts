@@ -10,6 +10,7 @@ import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { isolateEnv } from "../helpers/Ucodingagen6";
+import { rejectionOf } from "../helpers/rejection";
 import { createFakeHost, type FakeHost, type FakeHostMode, isProcessAlive } from "./webkit-fake-host";
 
 // Ambient browser env of the developer's shell (and of an omp running the suite) must not pick the backend.
@@ -220,5 +221,17 @@ describe("browser.open on omp's WebKit host", () => {
 		expect(String(failure)).toContain("host not found");
 		expect(preflight).not.toHaveBeenCalled();
 		expect(supervisor.getTab("wk-nav")).toBeUndefined();
+	});
+
+	it("keeps the tab of a page that arrived but never finished loading", async () => {
+		const host = await useFakeHost("never-loads");
+		// Straight to the supervisor: `browser.open` adds a deadline of its own that would race this one.
+		const browser = await registry.acquireBrowser({ kind: "webkit", path: host.executable }, { cwd: "/tmp" });
+		opened.push("wk-slow");
+		const failure = await rejectionOf(
+			supervisor.acquireTab("wk-slow", browser, { url: "https://slow.invalid/", timeoutMs: 1_000 }),
+		);
+		expect(String(failure)).toContain('reach it with browser.tab("wk-slow")');
+		expect(supervisor.getTab("wk-slow")).toMatchObject({ state: "alive", info: { url: "https://slow.invalid/" } });
 	});
 });

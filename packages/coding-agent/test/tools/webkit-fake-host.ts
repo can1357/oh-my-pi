@@ -19,10 +19,18 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
  * - `exit-on-hello`: exits with code 3 instead of welcoming.
  * - `fail-open`: answers `open` with a `failed` error.
  * - `fail-navigation`: reports a `failed` load for every `goto`.
+ * - `never-loads`: commits every `goto` but never reports its load, like a page with a hung image.
  * - `ignore-eof`: keeps running after its input ended.
  * - `late-welcome`: holds its welcome until {@link FakeHost.welcome} lets it answer.
  */
-export type FakeHostMode = "ok" | "exit-on-hello" | "fail-open" | "fail-navigation" | "ignore-eof" | "late-welcome";
+export type FakeHostMode =
+	| "ok"
+	| "exit-on-hello"
+	| "fail-open"
+	| "fail-navigation"
+	| "never-loads"
+	| "ignore-eof"
+	| "late-welcome";
 
 /** A fake engine directory. */
 export interface FakeHost {
@@ -57,6 +65,7 @@ const events = new Map();
 // The events call with wait each block holds, as the host does: { id, after }.
 const waiting = new Map();
 let nextBlock = 1;
+let unfinishedUrl;
 const eventsAfter = (block, after) => {
 	const list = events.get(block) ?? [];
 	return { ok: { events: list.filter(event => event.seq > (after ?? 0)), next: list.length, dropped: 0 } };
@@ -93,7 +102,15 @@ function answer(op, id) {
 		}
 		case "state":
 			return {
-				ok: { url: "about:blank", title: "", loading: false, shown: false, focused: true, width: 1280, height: 800 },
+				ok: {
+					url: unfinishedUrl ?? "about:blank",
+					title: "",
+					loading: unfinishedUrl !== undefined,
+					shown: false,
+					focused: true,
+					width: 1280,
+					height: 800,
+				},
 			};
 		case "viewport":
 			if (op.width > 16384) return { error: { kind: "invalid", message: "width is out of range" } };
@@ -102,7 +119,8 @@ function answer(op, id) {
 			if (mode === "fail-navigation") push(op.block, { type: "failed", message: "host not found" });
 			else {
 				push(op.block, { type: "committed", url: op.url });
-				push(op.block, { type: "loaded", url: op.url });
+				if (mode === "never-loads") unfinishedUrl = op.url;
+				else push(op.block, { type: "loaded", url: op.url });
 			}
 			return { ok: {} };
 		case "eval":

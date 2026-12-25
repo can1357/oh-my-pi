@@ -52,6 +52,9 @@ export class TernError extends ToolError {
 	}
 }
 
+/** A wait on the block ran out of time while the block kept answering. */
+export class TernWaitTimeoutError extends ToolError {}
+
 /** Whether `error` says Tern cannot host a browser at all (auto mode falls back to Chromium). */
 export function isTernUnavailable(error: unknown): error is TernError {
 	return error instanceof TernError && UNAVAILABLE_KINDS[error.kind] === true;
