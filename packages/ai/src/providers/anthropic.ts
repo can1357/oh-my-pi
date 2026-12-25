@@ -3910,14 +3910,12 @@ function foldCallerToolChanges(
 			else active.delete(change.name);
 		}
 	}
-	const hasDeferred = tools.some(tool => tool.deferLoading);
-	if (!active && !hasDeferred) return tools;
+	if (!active && !tools.some(tool => tool.deferLoading)) return tools;
 	const folded: Tool[] = [];
 	let searched: Set<string> | undefined;
 	for (const tool of tools) {
 		const isActive = active ? active.has(tool.name) : ignoreDeferral || !tool.deferLoading;
 		if (!isActive) {
-			if (!hasDeferred) continue;
 			searched ??= searchedToolNames(wireMessages);
 			if (!searched.has(wireName(tool.name))) continue;
 		}

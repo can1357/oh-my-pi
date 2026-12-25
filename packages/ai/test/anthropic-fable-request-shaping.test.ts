@@ -311,13 +311,20 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		});
 	});
 
-	describe("a deferred tool that a replayed tool search references, on a request without tool-change blocks", () => {
+	describe("a tool that a replayed tool search references, on a request without tool-change blocks", () => {
 		const official = { id: "claude-sonnet-5", baseUrl: "https://api.anthropic.com" };
 		const custom = { id: "claude-opus-5-6", baseUrl: "https://proxy.example" };
 		const removal = (name: string) => ({ type: "tool_removal", tool: { type: "tool_reference", name } });
 		const captureTools = async (
 			spec: { id: string; baseUrl: string },
-			{ isOAuth = false, reference = "lookup", removed = [] as string[], killSwitch = false, bareList = false } = {},
+			{
+				isOAuth = false,
+				reference = "lookup",
+				removed = [] as string[],
+				killSwitch = false,
+				bareList = false,
+				deferred = true,
+			} = {},
 		) => {
 			const schema = { type: "object", properties: {} };
 			const references = [{ type: "tool_reference", tool_name: reference }];
@@ -326,8 +333,8 @@ describe("Anthropic preserved-thinking request shaping", () => {
 				max_tokens: 1024,
 				tools: [
 					{ name: "read", input_schema: schema },
-					{ name: "lookup", input_schema: schema, defer_loading: true },
-					{ name: "search", input_schema: schema, defer_loading: true },
+					{ name: "lookup", input_schema: schema, defer_loading: deferred },
+					{ name: "search", input_schema: schema, defer_loading: deferred },
 				],
 				messages: [
 					{ role: "user", content: "a" },
@@ -394,6 +401,13 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			expect(await captureTools(custom, { removed: ["lookup"] })).toEqual([
 				["read", false],
 				["lookup", true],
+			]);
+		});
+
+		it("stays declared after the caller removes it when no tool is deferred", async () => {
+			expect(await captureTools(custom, { removed: ["lookup", "search"], deferred: false })).toEqual([
+				["read", false],
+				["lookup", false],
 			]);
 		});
 
