@@ -1150,9 +1150,9 @@ composer:
    predictionModel: "@smol"
 ```
 
-Set this in your global `config.yml` or a `--config` overlay. Project settings cannot redirect predictions. By default, omp uses the active model and reuses the conversation's prompt cache where supported. Selecting the active model keeps that behavior.
+Set this in your global `config.yml` or a `--config` overlay. Project settings cannot redirect predictions. By default, omp uses the active model and reuses the conversation's prompt cache where supported. Selecting the active model keeps that behavior, unless you add a different thinking level (such as `@smol:low`): that sends a separate request at the level you chose.
 
-A different model receives redacted excerpts from up to three recent user messages and the latest assistant reply. Its provider can still see what you wrote. The request omits tools and attachments and cannot reuse the conversation's cache, so it can cost more even at a lower token price.
+A different model or thinking level receives redacted excerpts from up to three recent user messages and the latest assistant reply. The provider can still see what you wrote. The request omits tools and attachments and cannot reuse the conversation's cache, so it can cost more even at a lower token price.
 
 If the model is unavailable, omp tries configured fallbacks within the same timeout, then skips the suggestion. Each fallback provider also receives the excerpt. Use an explicitly assigned role and check its `retry.fallbackChains` before enabling this. Omp never switches the conversation model or silently retries on it.
 

@@ -100,11 +100,15 @@ export function fitPredictionOutput(model: Model, context: Context, cap: number 
 	if (model.contextWindow === null) return limit;
 	const tokenizer = new Tokenizer(model);
 	const { maxTokens, estimatedPromptTokens } = fitOutputTokensToContextWindow(model, context, limit, tokenizer);
-	const overrun =
+	const room =
 		estimatedPromptTokens === undefined
+			? undefined
+			: model.contextWindow - estimatedPromptTokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
+	const overrun =
+		room === undefined
 			? model.contextWindow <= 0 || countContextOverrun(context, model, tokenizer) !== undefined
-			: estimatedPromptTokens + (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS) + (maxTokens ?? 0) >
-				model.contextWindow;
+			: // An uncapped request goes out with the fitter's own cap, floor included.
+				room < (limit === undefined ? (maxTokens ?? 1) : 1);
 	if (overrun) throw new Error("Prediction input does not fit the target model's context window.");
-	return limit === undefined ? undefined : maxTokens;
+	return limit === undefined || room === undefined ? limit : Math.min(limit, room);
 }

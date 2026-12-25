@@ -7,6 +7,10 @@
 - Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- Fitting a request to a nearly full context window no longer raises an output cap below 1,024 tokens ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

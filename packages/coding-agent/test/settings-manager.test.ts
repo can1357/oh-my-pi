@@ -389,6 +389,37 @@ describe("Settings", () => {
 		expect(cfgComposerPredictionModel.get(await init())).toBe("@smol");
 		await writeSettings({ composer: { predictionModel: false } });
 		await expect(Settings.loadReadOnly({ cwd: agentDir, agentDir })).rejects.toThrow(/composer\.predictionModel/);
+		// A valid project value must not hide the malformed global one.
+		await expect(Settings.loadReadOnly({ cwd: projectDir, agentDir })).rejects.toThrow(/composer\.predictionModel/);
+	});
+
+	it("ignores a malformed project prediction model, which never takes effect", async () => {
+		await writeYaml(projectConfigPath(), { composer: { predictionModel: false } });
+		await writeSettings({ composer: { predictionModel: "@smol" } });
+		expect(cfgComposerPredictionModel.get(await init())).toBe("@smol");
+	});
+
+	it("reports a reloaded prediction model that a project value shadows", async () => {
+		await writeYaml(projectConfigPath(), { composer: { predictionModel: "other/large" } });
+		await writeSettings({ composer: { predictionModel: "@smol" } });
+		const settings = await init();
+		const session = settings.overlay({}, { derived: true });
+		const seen: unknown[] = [];
+		const stops = [settings, session].map(scope =>
+			cfgComposerPredictionModel.listen(scope, (next, previous) => void seen.push([previous, next])),
+		);
+		await writeSettings({ composer: { predictionModel: "@tiny" } });
+		await settings.reloadFromDisk();
+		await Promise.resolve();
+		expect(seen).toEqual([
+			["@smol", "@tiny"],
+			["@smol", "@tiny"],
+		]);
+		for (const stop of stops) stop();
+		await writeSettings({ composer: { predictionModel: "@slow" } });
+		await settings.reloadFromDisk();
+		await Promise.resolve();
+		expect(seen).toHaveLength(2);
 	});
 	/** Touches an unrelated key so the (migrated) tree is written back, then returns config.yml. */
 	const saveTouched = async (settings: Settings) => {

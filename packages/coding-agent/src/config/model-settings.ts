@@ -235,6 +235,7 @@ export const cfgModelPresets = register({
 export const cfgComposerPredictionModel = operatorValue(
 	register({
 		id: "composer.predictionModel",
+		operatorOnly: true,
 		type: "string",
 		default: undefined,
 		validate(value) {

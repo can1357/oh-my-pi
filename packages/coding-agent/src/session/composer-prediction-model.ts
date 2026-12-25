@@ -46,13 +46,20 @@ function configuredSelectors(
 	);
 }
 
+export interface ComposerPredictionTarget {
+	model: Model;
+	thinkingLevel?: ThinkingLevel;
+	/** Whether the operator configured `thinkingLevel` (a `:low` suffix), rather than the model's own default applying. */
+	explicitEffort: boolean;
+}
+
 /** Only operator-configured routes may receive prediction context. Project settings can narrow the pool. */
 export function* composerPredictionModels(
 	selector: string,
 	settings: Settings,
 	registry: ModelRegistry,
 	active: Model,
-): Generator<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+): Generator<ComposerPredictionTarget> {
 	const authority = settings.grantAuthority();
 	const requested = selector.trim();
 	const role = parseModelRoleAlias(requested, authority)?.role;
@@ -124,6 +131,8 @@ export function* composerPredictionModels(
 	const walked = new Set<string>();
 	let context: RetryFallbackResolutionContext | undefined;
 	let effort: ThinkingLevel | undefined;
+	// Fallback entries without a level of their own inherit the previous one, explicit or not.
+	let explicitEffort = false;
 	for (const [index, pattern] of pending.entries()) {
 		const { model, thinkingLevel } = resolveModelOverride([pattern], lookup, authority, { exactOnly: true });
 		const route = model ? formatModelStringWithRouting(model) : pattern;
@@ -138,11 +147,13 @@ export function* composerPredictionModels(
 						(!scope || findScopedModelIndex(scope, model) !== -1),
 				)
 			) {
-				effort =
-					thinkingLevel === undefined
-						? resolveThinkingLevelForModel(model, effort)
-						: concreteThinkingLevel(thinkingLevel);
-				yield { model, thinkingLevel: effort };
+				if (thinkingLevel === undefined) {
+					effort = resolveThinkingLevelForModel(model, effort);
+				} else {
+					effort = concreteThinkingLevel(thinkingLevel);
+					explicitEffort = effort !== undefined;
+				}
+				yield { model, thinkingLevel: effort, explicitEffort };
 			}
 		}
 		if (index === 0 && !policies.every(policy => policy.fallback)) return;

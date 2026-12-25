@@ -1077,8 +1077,8 @@ export class Settings {
 	 * A session preset only a project config defines resolves to nothing here, so only the session's own
 	 * role edits on it grant: its preset roles route but never grant.
 	 */
-	#operatorLayers(): RawSettings {
-		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} }, { operator: true });
+	#operatorLayers(layers: OwnLayers = this.#ownLayers()): RawSettings {
+		const own = this.#mergeOwnLayers({ ...layers, project: {} }, { operator: true });
 		if (!this.#parent) return own;
 		const inherited = this.#sessionModelPreset ? this.#parent.#presetlessView(true) : this.#parent.#operatorLayers();
 		return this.#deepMerge(inherited, own);
@@ -1266,6 +1266,20 @@ export class Settings {
 		this.#layerListeners.add(listener);
 		return () => {
 			this.#layerListeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` synchronously whenever {@link grantAuthority} may have changed: after every
+	 * rebuild of this instance's layers or a parent's. Returns the unsubscribe.
+	 */
+	onAuthorityChange(listener: () => void): () => void {
+		const stops: (() => void)[] = [];
+		for (let source: Settings | undefined = this; source; source = source.#parent) {
+			stops.push(source.onLayersChange(listener));
+		}
+		return () => {
+			for (const stop of stops) stop();
 		};
 	}
 
@@ -1955,7 +1969,7 @@ export class Settings {
 				}
 			}
 			const settled = this.#settlePins(layers);
-			if (!keepLastGood) this.#validateAll(this.#mergeOverParent(this.#mergeOwnLayers(layers)), this.#cwd);
+			if (!keepLastGood) this.#validateAll(layers);
 
 			const previous = this.#snapshot();
 			for (const refresh of adopted) refresh.commit();
@@ -2004,7 +2018,7 @@ export class Settings {
 		const committed = { ...layers };
 		this.#settlePins(committed);
 		try {
-			this.#validateAll(this.#mergeOverParent(this.#mergeOwnLayers(committed)), this.#cwd);
+			this.#validateAll(committed);
 			return true;
 		} catch (error) {
 			logger.warn("Settings: keeping last good config; on-disk change is invalid", {
@@ -2056,7 +2070,7 @@ export class Settings {
 			const project = read ? this.#resolveProjectRead(read, layers) : undefined;
 			const candidate: OwnLayers = { ...layers, project: project?.settings ?? this.#project };
 			const settledPins = this.#settlePins(candidate);
-			this.#validateAll(this.#mergeOverParent(this.#mergeOwnLayers(candidate)), normalized);
+			this.#validateAll(candidate, normalized);
 
 			const previous = this.#snapshot();
 			this.#cwd = normalized;
@@ -4884,14 +4898,18 @@ export class Settings {
 	}
 
 	/**
-	 * Checks every value configured in `merged` (path-scoped entries resolved for `cwd`) against its
-	 * definition: `validate` throws, unknown `items` warn. Defaults to the live layers.
+	 * Checks every value `layers` configure (path-scoped entries resolved for `cwd`) against its
+	 * definition: `validate` throws, unknown `items` warn. Defaults to the live layers. An `operatorOnly`
+	 * setting is checked as the operator configured it, whatever a project layer says.
 	 */
-	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
+	#validateAll(layers?: OwnLayers, cwd: string = this.#cwd): void {
+		const merged = layers ? this.#mergeOverParent(this.#mergeOwnLayers(layers)) : this.#mergedView();
+		let operator: RawSettings | undefined;
 		for (const setting of allSettings()) {
-			const raw = getByPath(merged, setting.segments);
+			const view = setting.definition.operatorOnly ? (operator ??= this.#operatorLayers(layers)) : merged;
+			const raw = getByPath(view, setting.segments);
 			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
-			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
+			setting.checkConfigured(this, configuredValue(view, setting, cwd));
 		}
 	}
 

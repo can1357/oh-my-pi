@@ -8,6 +8,7 @@ import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-response
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { logger } from "@oh-my-pi/pi-utils";
 import { assistantMessage, messageTexts, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { rejectionOf } from "./helpers/rejection";
@@ -42,6 +43,7 @@ function response(id: string, inputTransformations?: ProviderInputTransformation
 
 /** The OpenAI Responses request fields these tests inspect. */
 const requestBody = type({
+	"model?": "string",
 	"input?": type({
 		"type?": "string",
 		"role?": "string",
@@ -299,6 +301,7 @@ describe("composer predictions on another model", () => {
 				{ id: "small", contextWindow: 8192 },
 				{ id: "backup", contextWindow: 8192 },
 				{ id: "tiny", contextWindow: 512 },
+				{ id: "full", contextWindow: 65 },
 			].map(({ id, contextWindow }) => ({
 				id,
 				name: id,
@@ -458,10 +461,69 @@ describe("composer predictions on another model", () => {
 		expect(attempted).toEqual(["small"]);
 	});
 
+	it("caps the reply at the room a small window leaves", async () => {
+		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+		const settings = Settings.isolated({ "composer.predictionModel": "prediction-fixture/tiny" });
+		const { session } = harness.create({
+			messages: [userMessage("Status?"), assistantMessage("Ready.")],
+			config: { settings, sideStreamFn: createSettingsAwareStreamFn(settings, side.stream) },
+		});
+		await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." });
+		const cap = side.calls[0]!.options?.maxTokens;
+		expect(cap).toBeGreaterThan(256);
+		expect(cap).toBeLessThan(512);
+	});
+
+	it.each([
+		["low", true],
+		["high", false],
+	] as const)("sends an active-model prediction set to :%s as its own request: %p", async (level, separate) => {
+		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-6");
+		const { session } = harness.create({
+			model,
+			settings: { "composer.predictionModel": `anthropic/${model.id}:${level}` },
+			messages: [userMessage("Status?"), assistantMessage("Ready.")],
+			config: { sideStreamFn: side.stream, thinkingLevel: ThinkingLevel.High },
+		});
+		expect(session.thinkingLevel).toBe(ThinkingLevel.High);
+		await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict.", minimizeEffort: true });
+		const { options } = side.calls[0]!;
+		expect(options).toMatchObject({ reasoning: level, minimizeEffort: !separate });
+		expect(options?.cacheRetention === "none").toBe(separate);
+	});
+
+	it.each([
+		["default", ""],
+		["floor", ":floor"],
+	] as const)("routes OpenRouter excerpts by the operator's %s variant, not a project's", async (variant, suffix) => {
+		const requested: (string | undefined)[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				requested.push(requestBody.assert(await request.json()).model);
+				return Response.json({ error: { message: "stop here" } }, { status: 400 });
+			},
+		});
+		await using kit = new LeanSessionKit("pi-prediction-variant-", { keys: ["openai", "openrouter"] });
+		kit.modelRegistry.registerProvider("openrouter", { baseUrl: server.url.href });
+		const operator = Settings.isolated({
+			"composer.predictionModel": "openrouter/anthropic/claude-haiku-4.5",
+			"providers.openrouterVariant": variant,
+			"retry.enabled": false,
+		});
+		const session = await kit.start({
+			settings: operator.overlay({ "providers.openrouterVariant": "nitro" }, { derived: true }),
+		});
+		await rejectionOf(session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." }));
+		expect(requested[0]).toBe(`anthropic/claude-haiku-4.5${suffix}`);
+	});
+
 	it("skips inference when the selected model's window leaves no room for a reply", async () => {
 		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
 		const { session } = harness.create({
-			settings: { "composer.predictionModel": "prediction-fixture/tiny" },
+			settings: { "composer.predictionModel": "prediction-fixture/full" },
 			messages: [userMessage("Status?"), assistantMessage("Ready.")],
 			config: { sideStreamFn: side.stream },
 		});

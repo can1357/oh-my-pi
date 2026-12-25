@@ -500,7 +500,7 @@ import {
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { compactPredictionContext, fitPredictionOutput } from "./compact-prediction-context";
 import { COMPOSER_PREDICTION_MAX_TOKENS, composerPredictionCapFits } from "./composer-prediction";
-import { composerPredictionModels } from "./composer-prediction-model";
+import { type ComposerPredictionTarget, composerPredictionModels } from "./composer-prediction-model";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
@@ -754,6 +754,7 @@ import {
 	cfgPrewalkInto,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
+	cfgProvidersOpenrouterVariant,
 	configuredCacheRetention,
 	cfgRetryFallbackOn,
 	cfgRetryModelFallback,
@@ -17666,7 +17667,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				revision !== this.settings.revision
 			)
 				break;
-			const same = routedModelsAreEqual(active, target.model);
+			// The cached request must keep the conversation's reasoning, so another explicit effort sends excerpts.
+			const same =
+				routedModelsAreEqual(active, target.model) &&
+				(!target.explicitEffort || !active.reasoning || target.thinkingLevel === this.thinkingLevel);
 			if (same && !canCacheTurnEndSideTurn(active)) continue;
 			let failure: AssistantMessage | undefined;
 			try {
@@ -17702,7 +17706,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #runEphemeralTurn(
 		args: EphemeralTurnOptions,
-		prediction?: { model: Model; thinkingLevel?: ThinkingLevel },
+		prediction?: ComposerPredictionTarget,
 	): Promise<EphemeralTurnResult> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
@@ -17773,6 +17777,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Neither the main context transforms nor its conversation options are safe to replay on another model.
 			sideContext = compactPredictionContext(this.messages, args.promptText, this.#obfuscator);
 			const off = shouldDisableReasoning(prediction.thinkingLevel);
+			const operatorVariant = cfgProvidersOpenrouterVariant.get(this.settings.grantAuthority());
 			const capFits = composerPredictionCapFits({
 				model,
 				thinkingLevel: prediction.thinkingLevel,
@@ -17785,7 +17790,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal,
 					reasoning: toReasoningEffort(prediction.thinkingLevel),
 					disableReasoning: off || cappedBudgetThinking,
-					minimizeEffort: args.minimizeEffort,
+					minimizeEffort: args.minimizeEffort && !prediction.explicitEffort,
+					// Always set, or the merged setting applies and a project could reroute the excerpts. Empty is no suffix.
+					openrouterVariant: operatorVariant === "default" ? "" : operatorVariant,
 					maxTokens: fitPredictionOutput(model, sideContext, cap),
 					cacheRetention: "none",
 					statefulResponses: false,
