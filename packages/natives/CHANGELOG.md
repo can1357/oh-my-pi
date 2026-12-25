@@ -4,7 +4,7 @@
 
 ### Added
 
-- Android apps that embed the `omp-voice` Rust crate can run live calls through the phone’s microphone and speaker or a connected headset; this npm package still ships no Android addon
+- Android apps that embed the `omp-voice` Rust crate can run live calls through the phone’s microphone and speaker or a connected headset; this npm package still ships no Android addon ([#24319](https://github.com/can1357/oh-my-pi/pull/24319) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
 
 ### Fixed
 
