@@ -3117,8 +3117,8 @@ export class InputController {
 		let queued = 0;
 		this.ctx.returnAsides({
 			unrecorded: true,
-			behind: steered => {
-				queued = steered + this.#withdrawQueuedMessages({ forInterrupt: true, currentText });
+			behind: (steered, open) => {
+				queued = steered + this.#withdrawQueuedMessages({ forInterrupt: true, currentText, beforeRestore: open });
 			},
 		});
 		return queued;
@@ -3129,7 +3129,11 @@ export class InputController {
 	 * whether the run ends. `forInterrupt` records extension/agent messages in the transcript so a
 	 * post-abort drain cannot auto-resume on them. Returns the number of restored entries.
 	 */
-	#withdrawQueuedMessages(options?: { forInterrupt?: boolean; currentText?: string }): number {
+	#withdrawQueuedMessages(options?: {
+		forInterrupt?: boolean;
+		currentText?: string;
+		beforeRestore?: () => void;
+	}): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.forInterrupt });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
@@ -3148,6 +3152,7 @@ export class InputController {
 			...(yieldCompaction ? [yieldCompaction] : []),
 			...compactionQueued.filter(e => e.mode === "followUp"),
 		];
+		if (allQueued.length > 0) options?.beforeRestore?.();
 		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
 		return allQueued.length;
 	}
@@ -3230,10 +3235,13 @@ export class InputController {
 		const composer = this.ctx.composer;
 		const images = [...composer.pendingImages];
 		const links = [...composer.pendingImageLinks];
+		const audios = composer.pendingAudios.slice();
+		const audioLinks = composer.pendingAudioLinks.slice();
 		const restored: RichText[] = [];
 		for (const entry of entries) {
 			const rich = entry.richText ?? legacyTextToRichText(entry.text);
-			restored.push(shiftImageAtoms(rich, images.length, entry.images?.length ?? 0));
+			// A queued message comes back without its recordings: its chips must not name those of the draft.
+			restored.push(shiftAudioAtoms(shiftImageAtoms(rich, images.length, entry.images?.length ?? 0), audios.length));
 			if (entry.images) {
 				images.push(...entry.images);
 				links.push(...entry.images.map(() => undefined));
@@ -3256,7 +3264,7 @@ export class InputController {
 							: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
 						...(flattenRichText(draft).length ? ["\n\n", draft] : []),
 					];
-		composer.setRichText(combined, images, links);
+		composer.setRichText(combined, images, links, audios, audioLinks);
 		this.ctx.updatePendingMessagesDisplay();
 		return entries.length;
 	}

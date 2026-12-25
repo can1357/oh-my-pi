@@ -97,8 +97,11 @@ export type ReturnAsidesOptions =
 	| {
 			/** Also those on their way to the agent, when the stop that follows would drop them. */
 			readonly unrecorded: true;
-			/** Puts other input back in the composer, behind the asides; `queued` of them waited on the agent's queue. */
-			readonly behind?: (queued: number) => void;
+			/**
+			 * Puts other input back in the composer, behind the asides; `queued` of them waited on the agent's queue.
+			 * Calls `open` right before it changes the composer: asides that returned earlier step out of its way.
+			 */
+			readonly behind?: (queued: number, open: () => void) => void;
 	  };
 
 /** Optimistic mid-turn aside preview shown immediately on Enter while allowing a double-Enter direct steer. */
@@ -309,6 +312,8 @@ export class BtwController {
 	/** When each message was sent, relative to the others: together they return in that order. */
 	readonly #sendOrder = new WeakMap<BtwSpanMessage, number>();
 	#sendCount = 0;
+	readonly #bySendOrder = (a: BtwSpanMessage, b: BtwSpanMessage): number =>
+		this.#sendOrder.get(a)! - this.#sendOrder.get(b)!;
 	/**
 	 * The messages that last went back to the composer, the user's draft `behind` them, and what it `held` then. While
 	 * it still holds that, others that return take their place among them.
@@ -894,7 +899,7 @@ export class BtwController {
 	 * behind, a side turn still starting, and every send. The caller stops main's run next, unless that only waits for
 	 * background work. A request main refused keeps its retry. `behind`: see {@link ReturnAsidesOptions}.
 	 */
-	returnUnrecorded(behind?: (queued: number) => void): BtwSpanMessage[] {
+	returnUnrecorded(behind?: (queued: number, open: () => void) => void): BtwSpanMessage[] {
 		return this.#returnAll({ aborting: true, behind });
 	}
 
@@ -951,7 +956,7 @@ export class BtwController {
 		readonly aborting?: boolean;
 		readonly refused?: boolean;
 		readonly unrecordedRun?: boolean;
-		readonly behind?: (queued: number) => void;
+		readonly behind?: (queued: number, open: () => void) => void;
 	}): BtwSpanMessage[] {
 		const taken = [...this.#takeAsides(), ...this.#takeClosing()];
 		if (options.refused) {
@@ -964,8 +969,18 @@ export class BtwController {
 			if (send.queued) queued++;
 			taken.push(...send.take());
 		}
-		options.behind?.(queued);
-		return this.#restore(taken);
+		let earlier: readonly BtwSpanMessage[] = [];
+		options.behind?.(queued, () => {
+			const { composer } = this.ctx;
+			const last = this.#returned;
+			if (!last || !holdsDraft(composer, last.held)) return;
+			const { behind } = last;
+			composer.setRichText(behind.richText, behind.images, behind.links, behind.audios, behind.audioLinks);
+			earlier = last.messages;
+			this.#returned = undefined;
+		});
+		this.#restore([...earlier, ...taken]);
+		return taken.sort(this.#bySendOrder);
 	}
 
 	/** Whether main will not record `send` any more, so its message may return to the composer. */
@@ -1273,16 +1288,15 @@ export class BtwController {
 	#restore(messages: readonly BtwSpanMessage[]): BtwSpanMessage[] {
 		if (messages.length === 0) return [];
 		const { composer } = this.ctx;
-		const bySendOrder = (a: BtwSpanMessage, b: BtwSpanMessage) => this.#sendOrder.get(a)! - this.#sendOrder.get(b)!;
 		const last = this.#returned && holdsDraft(composer, this.#returned.held) ? this.#returned : undefined;
 		const behind = last?.behind ?? composerDraft(composer);
-		const all = [...(last?.messages ?? []), ...messages].sort(bySendOrder);
+		const all = [...(last?.messages ?? []), ...messages].sort(this.#bySendOrder);
 		if (last) composer.setRichText(behind.richText, behind.images, behind.links, behind.audios, behind.audioLinks);
 		// Each goes in front of the draft, so the first sent goes last.
 		for (const { draft, images } of all.toReversed())
 			restoreDetachedDraft(composer, draft.richText ?? draft.text, images, draft.imageLinks);
 		this.#returned = { messages: all, behind, held: composerDraft(composer) };
-		return messages.toSorted(bySendOrder);
+		return messages.toSorted(this.#bySendOrder);
 	}
 
 	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */

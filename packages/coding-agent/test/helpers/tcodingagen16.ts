@@ -262,7 +262,7 @@ export function createInputContext<C extends object = object, S extends object =
 		handleBtwFollowUpKey: vi.fn(() => true),
 		hasActiveOmfg: vi.fn(() => false),
 		returnAsides: vi.fn((options?: ReturnAsidesOptions) => {
-			if (options?.unrecorded) options.behind?.(0);
+			if (options?.unrecorded) options.behind?.(0, () => {});
 			return [];
 		}),
 		handleOmfgEscape: vi.fn(() => true),

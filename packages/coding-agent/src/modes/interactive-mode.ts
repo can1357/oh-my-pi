@@ -27,7 +27,13 @@ import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
+import {
+	legacyTextToRichText,
+	obfuscateRichText,
+	richTextToPlainCopy,
+	shiftAudioAtoms,
+	shiftImageAtoms,
+} from "../atoms";
 import {
 	$env,
 	errorMessage,
@@ -158,7 +164,7 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
-import { type HeldDraft, restoreDetachedDraft } from "../slash-commands/helpers/draft";
+import { composerDraft, type HeldDraft, restoreDetachedDraft } from "../slash-commands/helpers/draft";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
@@ -3740,10 +3746,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.rebuildChatFromMessages();
 			composer.setRichText(
 				later.length
-					? [restored.richText, "\n", shiftImageAtoms(later, restored.images.length)]
+					? [
+							// The prompt comes back without its recordings: its chips must not name those of the draft.
+							shiftAudioAtoms(restored.richText, composer.pendingAudios.length),
+							"\n",
+							shiftImageAtoms(later, restored.images.length),
+						]
 					: restored.richText,
 				images,
 				links,
+				composer.pendingAudios.slice(),
+				composer.pendingAudioLinks.slice(),
 			);
 		}
 		this.updateEditorBorderColor();
@@ -3797,6 +3810,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
+	droppedDraft: HeldDraft | undefined;
+
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
@@ -3812,6 +3827,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!this.#btwController.hasUserDraft()) {
 			const restored = recoveredPrompt(prompt);
 			restoreDetachedDraft(this.composer, restored.richText, restored.images, restored.links);
+			this.droppedDraft = composerDraft(this.composer);
 		}
 	}
 

@@ -1130,6 +1130,8 @@ export interface InteractiveModeContext {
 	returnAsides(options?: ReturnAsidesOptions): BtwSpanMessage[];
 	/** What the composer held when asides last went back to it, a new object each time. */
 	readonly returnedDraft: HeldDraft | undefined;
+	/** What the composer held when a prompt dropped before dispatch last went back to it, a new object each time. */
+	readonly droppedDraft: HeldDraft | undefined;
 	/** Settle side requests before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;

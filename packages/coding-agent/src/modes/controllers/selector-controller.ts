@@ -1821,6 +1821,8 @@ export class SelectorController {
 				links: draft.imageLinks,
 			})),
 		];
+		/** What the composer held once the stop had put a prompt that was never dispatched back in it. */
+		let dropped: HeldDraft | undefined;
 		let reopened = asides.length > 0 ? { asides, held: composerDraft(composer) } : undefined;
 		/** Replaces the draft with the prompt, `behind` it the asides; Retry sends the prompt alone. */
 		const restorePrompt = (
@@ -1843,13 +1845,16 @@ export class SelectorController {
 			if (stops) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
 				this.ctx.cancelGoalContinuation();
-				this.ctx.cancelPendingSubmission();
+				const unsent = composerDraft(composer);
+				if (this.ctx.cancelPendingSubmission() && !holdsDraft(composer, unsent)) dropped = composerDraft(composer);
 				this.ctx.yieldCompaction = undefined;
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
 				const before = this.ctx.returnedDraft;
+				const droppedBefore = this.ctx.droppedDraft;
 				await this.ctx.session.abortForRewind(() => this.ctx.returnAsides({ unrecorded: true }));
+				if (this.ctx.droppedDraft !== droppedBefore) dropped = this.ctx.droppedDraft;
 				// One sent while the run unwound took what the composer held with it, then returned.
 				const late = this.ctx.returnedDraft;
 				if (late && late !== before) {
@@ -1874,13 +1879,14 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					restorePrompt(
-						target.richText ?? legacyTextToRichText(target.text, { imageCount: target.images?.length ?? 0 }),
-						target.images ?? [],
-						target.imageLinks,
-						// The stop may have put this very prompt back in front of them.
-						asides,
-					);
+					// The stop may have put this very prompt back in front of the asides; edited since, it stays as it is.
+					if (!dropped || holdsDraft(composer, dropped))
+						restorePrompt(
+							target.richText ?? legacyTextToRichText(target.text, { imageCount: target.images?.length ?? 0 }),
+							target.images ?? [],
+							target.imageLinks,
+							dropped ? asides : left(reopened),
+						);
 				}
 				done();
 				return;

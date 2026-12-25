@@ -8,6 +8,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
@@ -1243,6 +1244,128 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined("Long task", "held note"));
 	});
 
+	it("with an edit made once the prompt dropped before its dispatch was back in front of them", async () => {
+		const { composer } = h.mode;
+		const pending = { text: "Long task", submittedAt: Date.now(), started: true, cancelled: false };
+		const setup = heldSetup();
+		const prompted = h.session.prompt(pending.text, { submittedAt: pending.submittedAt }).catch(() => {});
+		await setup.entered();
+		await ask("", ["first aside"]);
+		// The rewind goes on only after the edit.
+		const gate = Promise.withResolvers<void>();
+		const stop = h.session.abortForRewind.bind(h.session);
+		vi.spyOn(h.session, "abortForRewind").mockImplementationOnce(async beforeDrop => {
+			await stop(beforeDrop);
+			await gate.promise;
+		});
+		const edited = new SelectorController(h.mode).runTurnAction(
+			"edit",
+			{ role: "user", at: pending.submittedAt },
+			pending,
+		);
+		setup.answer(undefined);
+		await prompted;
+		await h.term.waitFor(() => composer.text().startsWith("Long task"));
+		await h.term.settle();
+		expect(composer.text()).toBe(joined("Long task", "first aside"));
+		composer.setText(joined("Longer task", "first aside"));
+		gate.resolve();
+		await edited;
+		await h.term.settle();
+		expect(composer.text()).toBe(joined("Longer task", "first aside"));
+	});
+
+	it("in the order they were sent, before another queued message, with an earlier one already back", async () => {
+		const { composer } = h.mode;
+		await working();
+		await ask("my draft", ["first aside"]);
+		h.mode.returnAsides();
+		const calls = sideCalls;
+		await h.mode.askBtwWhileWorking({ question: "second aside", draft: { text: "second aside" } });
+		await h.term.waitFor(() => sideCalls > calls);
+		await h.session.followUp("queued note");
+		new InputController(h.mode).restoreQueuedMessagesToEditor({ abort: true });
+		await idle();
+		expect(composer.text()).toBe(joined("first aside", "second aside", "queued note", "my draft"));
+	});
+
+	it.each(["as it was", "edited"])(
+		"beside a prompt cancelled before its dispatch, once, with the draft %s",
+		async how => {
+			const { composer } = h.mode;
+			const clip = { type: "audio" as const, data: "aGk=", mimeType: "audio/mpeg" };
+			await working();
+			await ask("", ["first aside"]);
+			const pending = h.mode.startPendingSubmission({ text: "Next task" });
+			composer.attachAudio(clip);
+			const gate = Promise.withResolvers<void>();
+			const stop = h.session.abortForRewind.bind(h.session);
+			const stopping = vi.spyOn(h.session, "abortForRewind").mockImplementationOnce(async beforeDrop => {
+				await gate.promise;
+				await stop(beforeDrop);
+			});
+			const edited = new SelectorController(h.mode).runTurnAction(
+				"edit",
+				{ role: "user", at: pending.submittedAt! },
+				pending,
+			);
+			await h.term.waitFor(() => stopping.mock.calls.length > 0);
+			expect(composer.pendingAudios.map(({ data }) => data)).toEqual([clip.data]);
+			if (how === "edited") composer.insertText("typed later");
+			gate.resolve();
+			await edited;
+			await h.term.settle();
+			expect(composer.text().split("Next task")).toHaveLength(2);
+			expect(composer.text().split("first aside")).toHaveLength(2);
+			if (how === "edited") {
+				expect(composer.text()).toContain("typed later");
+				expect(composer.pendingAudios.map(({ data }) => data)).toEqual([clip.data]);
+			}
+		},
+	);
+
+	it.each(["Esc", "edit", "edit before dispatch"])("with an edit made while the stop unwinds, on %s", async how => {
+		const { composer } = h.mode;
+		const pending = { text: "Long task", submittedAt: Date.now(), started: true, cancelled: false };
+		const setup = how === "edit before dispatch" ? heldSetup() : undefined;
+		let prompted: Promise<unknown> | undefined;
+		if (setup) {
+			prompted = h.session.prompt(pending.text, { submittedAt: pending.submittedAt }).catch(() => {});
+			await setup.entered();
+		} else await working();
+		await ask("", ["first aside"]);
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const abort = h.session.agent.abort.bind(h.session.agent);
+		if (!setup) {
+			await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+			vi.spyOn(h.session.agent, "abort").mockImplementationOnce((...args) => {
+				entered.resolve();
+				void gate.promise.then(() => abort(...args));
+			});
+		}
+		const stopping = vi.spyOn(h.session, "abort");
+		let edited: Promise<void> | undefined;
+		if (how === "Esc") h.term.press("escape");
+		else {
+			const user = h.session.messages.find(message => message.role === "user");
+			const act = new SelectorController(h.mode);
+			edited = user
+				? act.runTurnAction("edit", { role: "user", at: user.timestamp })
+				: act.runTurnAction("edit", { role: "user", at: pending.submittedAt }, pending);
+		}
+		await h.term.waitFor(() => stopping.mock.calls.length > 0);
+		if (!setup) await entered.promise;
+		expect(composer.text()).toBe("first aside");
+		composer.setText("first aside, edited");
+		gate.resolve();
+		setup?.answer(undefined);
+		await Promise.all([prompted, edited]);
+		await h.term.waitFor(() => composer.text().startsWith("Long task"));
+		await h.term.settle();
+		expect(composer.text()).toBe(`Long task${how === "Esc" ? "\n" : "\n\n"}first aside, edited`);
+	});
+
 	describe.each(["held", "starting", "queued", "in setup", "recorded"])("for a message that is %s", state => {
 		/** Brings "held note" into `state`; `release` ends what holds it there. */
 		async function reach(): Promise<{ release: () => void }> {
@@ -1316,7 +1439,11 @@ describe("undecided asides return to the prompt once", () => {
 					);
 				};
 				try {
+					const stopping = vi.spyOn(h.session, "abort");
 					const acting = act();
+					// Were its setup to go on before the session is being left, the turn would record it there.
+					if (state === "in setup" && !["/tree", "/rewind", "quit"].includes(how))
+						await h.term.waitFor(() => stopping.mock.calls.length > 0);
 					await h.term.settle();
 					// A picker holds the message where it is until the pick itself.
 					if (how !== "/tree" && how !== "/rewind") release();
@@ -1386,6 +1513,116 @@ describe("undecided asides return to the prompt once", () => {
 		expect(composer.text()).toContain("second aside");
 		expect(composer.pendingAudios.map(({ data }) => data)).toEqual(["bmV3"]);
 	});
+
+	/** Puts a pasted-text chip holding "original" behind the draft; `edit` changes its content, not its label. */
+	function pasteChip() {
+		const { composer } = h.mode;
+		composer.insertTextAttachment("original");
+		return {
+			label: composer.chips().at(-1)!.label,
+			edit: () =>
+				composer.replacePaste(
+					composer.chips().find(chip => chip.data.type === "paste")!,
+					"edited",
+				),
+		};
+	}
+
+	it.each(["/new", "quit"])("with a paste edited since an earlier one returned, on %s", async how => {
+		await working();
+		vi.spyOn(h.session, "promptCustomMessage").mockRejectedValue(new Error("refused"));
+		sideReply = Promise.resolve({ content: ["<inject>Do this too.</inject>"] });
+		await ask("", ["first aside"]);
+		await h.term.waitFor(() => h.term.screen().join("\n").includes("Retry steer"));
+		await ask("", ["second aside"]);
+		const paste = pasteChip();
+		// The refused request keeps its retry until the session is left.
+		await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(`second aside\n\n${paste.label} `);
+		paste.edit();
+		const draft = await leave(how);
+		if (how === "quit") expect(draft).toBe("first aside\n\nsecond aside\n\nedited ");
+		else expect(draft).toBe(`first aside\n\nsecond aside\n\n${paste.label} `);
+		expect(h.mode.composer.expandedText()).toBe("first aside\n\nsecond aside\n\nedited ");
+	});
+
+	it("with a paste edited after a cancelled summary returned them, when /tree is picked again", async () => {
+		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+		await working();
+		await ask("", ["first aside"]);
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		const paste = pasteChip();
+		await h.mode.showTreeSelector();
+		await h.term.waitFor(shows("Session Tree"));
+		sideReply = Promise.resolve({ content: ["Summary"], delayMs: 60_000 });
+		h.term.feed("\x1b[13;2u");
+		await h.term.waitFor(shows("Summarizing branch"));
+		await h.term.waitFor(() => sideReply === undefined);
+		paste.edit();
+		h.session.abortBranchSummary();
+		await h.term.waitFor(shows("Session Tree"));
+		// It reopens on the reply the stop cut off, one below the prompt.
+		h.term.press("up");
+		await h.term.settle();
+		h.term.press("enter");
+		await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
+		expect(h.mode.composer.expandedText()).toBe("Long task\n\nfirst aside\n\nedited ");
+	});
+
+	it("beside a recording that finished loading since an earlier one returned", async () => {
+		const { composer } = h.mode;
+		await working();
+		await ask("", ["first aside"]);
+		const load = composer.beginAudioAttachment();
+		h.mode.returnAsides();
+		const calls = sideCalls;
+		await h.mode.askBtwWhileWorking({ question: "second aside", draft: { text: "second aside" } });
+		await h.term.waitFor(() => sideCalls > calls);
+		load.land({ type: "audio", data: "bmV3", mimeType: "audio/mpeg" }, undefined, undefined, [0.5, 1]);
+		h.mode.returnAsides();
+		expect(composer.text()).toContain("second aside");
+		expect(composer.richText()).toContainEqual({ type: "audio", n: 1, waveform: [0.5, 1] });
+	});
+
+	it("in the order they were sent, when only the link of the draft's image was found in between", async () => {
+		const { composer } = h.mode;
+		const image = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
+		await working();
+		await ask("", ["first aside"]);
+		const link = Promise.withResolvers<(string | undefined)[]>();
+		composer.setImageLinkResolver(() => link.promise);
+		composer.attachImage(image);
+		h.mode.returnAsides();
+		link.resolve(["/tmp/found.png"]);
+		await h.term.waitFor(() => composer.pendingImageLinks[0] === "/tmp/found.png");
+		const calls = sideCalls;
+		await h.mode.askBtwWhileWorking({ question: "second aside", draft: { text: "second aside" } });
+		await h.term.waitFor(() => sideCalls > calls);
+		h.mode.returnAsides();
+		expect(composer.text().startsWith(joined("first aside", "second aside"))).toBe(true);
+		expect(composer.pendingImages.map(({ data }) => data)).toEqual([image.data]);
+	});
+
+	it.each(["stops the turn", "withdraws a turn without output"])(
+		"beside a recording in the draft and another queued message, when Esc %s",
+		async how => {
+			const clip = { type: "audio" as const, data: "aGk=", mimeType: "audio/mpeg" };
+			const { composer } = h.mode;
+			await working();
+			await ask("", ["first aside"]);
+			await h.session.followUp("queued note");
+			composer.attachAudio(clip, { link: "/tmp/clip.mp3" });
+			if (how === "stops the turn") new InputController(h.mode).restoreQueuedMessagesToEditor({ abort: true });
+			else await pressEsc();
+			await h.term.waitFor(() => composer.text().includes("first aside"));
+			await idle();
+			expect(composer.text()).toContain(joined("first aside", "queued note"));
+			expect(composer.pendingAudios.map(({ data }) => data)).toEqual([clip.data]);
+			expect(composer.pendingAudioLinks).toEqual(["/tmp/clip.mp3"]);
+			expect(composer.richText()).toContainEqual({ type: "audio", n: 1, link: "/tmp/clip.mp3" });
+		},
+	);
 
 	it("but not when Esc cancels only a compaction and a background job can still resume the run", async () => {
 		const job = Promise.withResolvers<string>();

@@ -36,16 +36,18 @@ export function composerDraft(composer: Composer): HeldDraft {
 	};
 }
 
-/** Whether `composer` still holds `draft`: nobody edited, sent or replaced it, and no attachment landed since. */
+/**
+ * Whether `composer` still holds `draft`: nobody edited, sent or replaced it, and no attachment landed since. An
+ * edited paste or a loaded recording keeps its chip's label, so the content counts. A link looked up for an image
+ * since is no change; any other link is part of its chip.
+ */
 export function holdsDraft(composer: Composer, draft: HeldDraft): boolean {
 	const same = <T>(held: readonly T[], now: readonly T[]) =>
 		held.length === now.length && held.every((item, i) => item === now[i]);
 	return (
-		draft.text === composer.text() &&
 		same(draft.images, composer.pendingImages) &&
-		same(draft.links, composer.pendingImageLinks) &&
 		same(draft.audios, composer.pendingAudios) &&
-		same(draft.audioLinks, composer.pendingAudioLinks)
+		Bun.deepEquals(draft.richText, composer.richText())
 	);
 }
 
