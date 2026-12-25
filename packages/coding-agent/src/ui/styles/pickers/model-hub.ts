@@ -144,9 +144,6 @@ function finishRow(theme: Theme, line: string, width: number, hovered: boolean):
 	return hovered ? theme.bg("selectedBg", padTo(out, width)) : out;
 }
 
-/** Cells of its model a fallback row keeps before its effort takes any. */
-const MIN_FALLBACK_MODEL_WIDTH = 8;
-
 /** The Roles view under the status row: role tabs, the rows window, the cycle line. */
 function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number): string[] {
 	const symbol = (key: string): string => theme.symbols.symbol(key);
@@ -224,14 +221,7 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 				const branch = theme.style("dim", `${"".padEnd(tagWidth + 3)}↳`);
 				const model = theme.style(selected ? "accent" : "muted", row.model);
 				const level = row.thinkingLevel === undefined ? "" : effort(row.thinkingLevel);
-				const lead = ` ${cursor} ${branch} `;
-				// The effort keeps its cells and a long model loses its end, until too little of the model would be left:
-				// then the row shows the model alone.
-				const beside = width - visibleWidth(level) - 2;
-				const modelRoom = beside - visibleWidth(lead);
-				const fits = modelRoom >= Math.min(MIN_FALLBACK_MODEL_WIDTH, visibleWidth(row.model));
-				const line = truncate(`${lead}${model}`, level && fits ? beside : width, theme.symbols.ellipsis);
-				lines.push(finishRow(theme, withRight(line, level), width, hovered));
+				lines.push(finishRow(theme, withRight(` ${cursor} ${branch} ${model}`, level), width, hovered));
 				continue;
 			}
 			case "role":

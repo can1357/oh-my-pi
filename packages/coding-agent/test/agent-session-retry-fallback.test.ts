@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -811,6 +812,49 @@ describe("AgentSession retry fallback", () => {
 
 		expect(sel(session.model!)).toBe("openai/gpt-5.5");
 		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
+	});
+
+	it("names the level the rest of the run uses when a usage fallback switches between its model calls", async () => {
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		let reserve = false;
+		stubAnthropicUsage(h.registry, () => usageHealthReport(reserve));
+		const levels: Array<string | undefined> = [];
+		const { tool } = clockTool(() => {
+			reserve = true;
+		});
+		const run: FallbackRun = h.fallback({
+			chains: ["openai/gpt-5.5"],
+			settings: RESERVE_AUTO,
+			agent: { state: { tools: [tool] } },
+			session: { toolRegistry: registryOf([tool]) },
+			respond: model => {
+				levels.push(run.session.thinkingLevel);
+				return { content: sel(model) === SONNET ? [waitCall(1)] : ["done"] };
+			},
+		});
+		run.session.setThinkingLevel("auto");
+
+		await turn(run.session);
+
+		expect(run.requested).toEqual([SONNET, "openai/gpt-5.5"]);
+		const [classified, switched] = levels;
+		expect(classified).toBe(Effort.Low);
+		expect(switched).not.toBe(Effort.Low);
+		expect(firstLine(run.events("retry_fallback_applied")[0])).toEndWith(`-> openai/gpt-5.5 · ${switched}`);
+	});
+
+	it("names the level a synthetic prompt runs at when a usage fallback switches before it", async () => {
+		const classifier = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		spyReserveForModel(h, bundled(SONNET).id);
+		const { session, events } = h.fallback({ chains: ["openai/gpt-5.5"], settings: RESERVE_AUTO });
+		session.setThinkingLevel("auto");
+
+		await session.prompt("Synthetic maintenance turn", { synthetic: true });
+		await session.waitForIdle();
+
+		expect(classifier).not.toHaveBeenCalled();
+		expect(session.thinkingLevel).toBeDefined();
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> openai/gpt-5.5 · ${session.thinkingLevel}`);
 	});
 
 	it.each([

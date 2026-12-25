@@ -931,8 +931,8 @@ describe("ModelHub", () => {
 		}
 
 		/** A fallback row as the Roles view paints it: `model · effort` (the effort's glyph dropped), or the bare model. */
-		function fallbackRow(hub: LayerTerminal, model = ""): string {
-			const line = rowWith(hub, `↳ ${model}`);
+		function fallbackRow(hub: LayerTerminal, model = "", width = 220): string {
+			const line = rowWith(hub, `↳ ${model}`, width);
 			const words = line
 				.slice(line.indexOf("↳") + 1)
 				.split("│")[0]!
@@ -1096,19 +1096,18 @@ describe("ModelHub", () => {
 			]);
 		});
 
-		test("a fallback row too long for the pane cuts the model, never its effort", () => {
-			const { hub } = rolesHub([MODEL_A, ...glm], { default: ["openrouter/z-ai/glm-4.7:high@fireworks"] });
-			expect(rowWith(hub, "↳", 80)).toMatch(/↳ openrouter\/z-ai\/glm\S*…\s+\S+ high\b/);
-		});
-
 		describe.each(["idle", "selected", "hovered"])("a narrow %s fallback row", state => {
 			test.each([
 				["test/model-a:high", "test/model-a"],
 				["openrouter/z-ai/glm-4.7:high@fireworks", routed],
 				["test/a:high", "test/a"],
-			])("keeps its arrow and model before the effort: %s", (entry, model) => {
-				const { hub } = rolesHub([MODEL_A, ...glm, makeModel("test", "a")], { default: [entry] });
+				["openai/gpt-5.5:high", "openai/gpt-5.5"],
+			])("shows as much of its model as without an effort: %s", (entry, model) => {
+				const models = [MODEL_A, ...glm, makeModel("test", "a"), GPT_55];
+				const { hub } = rolesHub(models, { default: [entry] });
+				const { hub: bare } = rolesHub(models, { default: [model] });
 				if (state === "selected") press(hub, DOWN);
+				let modelAlone = false;
 				// Below 48 columns the pane itself has no room for a readable model.
 				for (let width = 48; width <= 120; width++) {
 					if (state === "hovered") {
@@ -1122,13 +1121,15 @@ describe("ModelHub", () => {
 						.split("│")[0]!
 						.trim()
 						.split(/\s+/);
-					const start = shown.replace(/…$/, "");
-					expect(start.length).toBeGreaterThanOrEqual(4);
-					expect(model).toStartWith(start);
-					if (effort.length === 0) continue;
-					expect(effort.at(-1)).toBe("high");
-					expect(shown.length).toBeGreaterThanOrEqual(Math.min(8, model.length));
+					expect(shown.replace(/…$/, "").length).toBeGreaterThanOrEqual(4);
+					expect(shown).toBe(fallbackRow(bare, "", width));
+					if (effort.length > 0) {
+						expect(effort.at(-1)).toBe("high");
+						expect(shown).toBe(model);
+					} else if (shown === model) modelAlone = true;
 				}
+				// The widths include panes that hold the whole model but not the effort beside it.
+				expect(modelAlone).toBe(true);
 				expect(rowWith(hub, "↳", 120)).toMatch(new RegExp(`↳ ${RegExp.escape(model)}\\s+\\S+ high\\b`));
 			});
 		});

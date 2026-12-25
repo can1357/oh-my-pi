@@ -4113,9 +4113,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				adoptThinkingForModel(selectedModel);
 				if (usageFallbackReason) {
+					// `auto` picks its level per prompt, so the provisional one is not named.
 					const target = formatModelSelectorLabel(
 						formatModelStringWithRouting(selectedModel),
-						effectiveThinkingLevel,
+						autoThinking && effectiveThinkingLevel !== undefined ? AUTO_THINKING : effectiveThinkingLevel,
 					);
 					const reason = describeUsageFallback(
 						usageFallbackReason.health,

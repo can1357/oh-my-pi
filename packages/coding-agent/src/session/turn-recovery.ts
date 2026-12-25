@@ -1097,9 +1097,16 @@ export class TurnRecovery {
 		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
 	}
 
-	/** Applies model fallback policy from live usage health before a turn starts. */
-	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
+	/**
+	 * Applies model fallback policy from live usage health before a model call. `awaitsClassification`:
+	 * see {@link applyRetryFallbackCandidate}.
+	 */
+	maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer: UsageFallbackConfirmer | undefined,
+		awaitsClassification: boolean,
+	): Promise<boolean> {
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, awaitsClassification);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -2582,7 +2589,11 @@ export class TurnRecovery {
 		});
 	}
 
-	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+	async #maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer: UsageFallbackConfirmer | undefined,
+		awaitsClassification: boolean,
+	): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2676,6 +2687,7 @@ export class TurnRecovery {
 			usageResetAt: earliestUsageReset(health, Date.now()) ?? null,
 			apiKey: fallback.apiKey,
 			signal,
+			awaitsClassification,
 			cause: {
 				trigger: "usage-preflight",
 				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings), returns),
@@ -2686,9 +2698,9 @@ export class TurnRecovery {
 	/**
 	 * Switches off a model whose provider has no usable credential onto the first
 	 * keyed fallback candidate. Unpinned, so the primary is restored once its
-	 * credential returns.
+	 * credential returns. `awaitsClassification`: see {@link applyRetryFallbackCandidate}.
 	 */
-	async applyMissingCredentialFallback(signal: AbortSignal): Promise<boolean> {
+	async applyMissingCredentialFallback(signal: AbortSignal, awaitsClassification: boolean): Promise<boolean> {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2698,6 +2710,7 @@ export class TurnRecovery {
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, source, {
 			apiKey: fallback.apiKey,
 			signal,
+			awaitsClassification,
 			cause: { trigger: "missing-credential", reason: `no credential for ${currentModel.provider}` },
 		});
 	}
@@ -2805,6 +2818,8 @@ export class TurnRecovery {
 			usageResetAt?: number | null;
 			apiKey?: string;
 			signal?: AbortSignal;
+			/** A prompt is being set up whose `auto` level is still to be classified: the notice says `auto`. */
+			awaitsClassification?: boolean;
 			cause: RetryFallbackCause;
 		},
 	): Promise<boolean> {
@@ -2871,13 +2886,13 @@ export class TurnRecovery {
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
-		// Read back what the session applied: it clamps the level to the model and its ceiling. A usage or
-		// credential switch can come before `auto` is classified for the turn, so its notice says `auto`.
+		// Read back what the session applied: it clamps the level to the model and its ceiling.
 		const appliedLevel = this.#host.thinkingLevel();
-		const failedTurn = options.cause.trigger === "request-error" || options.cause.trigger === "agent-loop";
 		const toLabel = formatModelSelectorLabel(
 			candidateSelector,
-			appliedLevel === undefined || failedTurn ? appliedLevel : this.#host.configuredThinkingLevel(),
+			appliedLevel !== undefined && options.awaitsClassification
+				? this.#host.configuredThinkingLevel()
+				: appliedLevel,
 		);
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
