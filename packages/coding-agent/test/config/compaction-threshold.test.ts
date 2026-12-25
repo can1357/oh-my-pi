@@ -108,6 +108,41 @@ describe("compaction.modelThresholds", () => {
 		expect(() => modelThresholds.set(Settings.isolated(), { opus: 1000 })).toThrow('modelThresholds key "opus"');
 	});
 
+	it("applies a bare `*` to every model that no other key matches", () => {
+		const settings = Settings.isolated();
+		modelThresholds.set(settings, { "*": 625_000, "openrouter/*": 50_000, "deepseek/v4": 90_000 });
+		const match = (provider: string, id: string) =>
+			matchModelCompactionThreshold(modelThresholds.get(settings), { provider, id })?.key;
+		expect(match("anthropic", "opus")).toBe("*");
+		expect(match("openai", "gpt-5.6-terra")).toBe("*");
+		expect(match("openrouter", "anthropic/opus")).toBe("openrouter/*");
+		expect(match("deepseek", "v4")).toBe("deepseek/v4");
+		for (const key of ["foo*", "/x", "foo/", "**"]) {
+			expect(() => modelThresholds.set(settings, { [key]: 1000 })).toThrow(`modelThresholds key "${key}"`);
+		}
+	});
+
+	it("caps wide windows with a `*` base and leaves smaller ones on the configured percentage", () => {
+		const settings = Settings.isolated({
+			"compaction.thresholdPercent": 80,
+			"compaction.modelThresholds": { "*": 625_000 },
+		});
+		expect(resolveThresholdTokens(200_000, resolve(settings, deepseek))).toBe(160_000);
+		expect(resolveThresholdTokens(1_000_000, resolve(settings, deepseek))).toBe(500_000);
+	});
+
+	it("keeps the `*` entry when a model's own limit is saved and reset, and resets to the standard window", () => {
+		const settings = Settings.isolated({ extendedContext: false, "compaction.thresholdPercent": 80 });
+		modelThresholds.set(settings, { "*": 625_000 });
+		const model = terra(272_000);
+		setPoint(settings, model, "90k", { tiers });
+		expect(modelThresholds.get(settings)).toEqual({ "*": 625_000, "openai/gpt-5.6-terra": 90_000 });
+		const reset = setPoint(settings, model, "", { tiers });
+		expect(modelThresholds.get(settings)).toEqual({ "*": 625_000 });
+		// 80% of the 272K standard window: `*` must not plan on the extended one.
+		expect(reset).toMatchObject({ kind: "saved", trigger: { kind: "scaled", tokens: 217_600, scaledFrom: 272_000 } });
+	});
+
 	it("lets a per-agent override outrank model entries without hiding them from that agent's children", () => {
 		const root = Settings.isolated({ "compaction.modelThresholds": { "deepseek/*": 90000 } });
 		expect(resolve(root, deepseek)).toMatchObject({ baseWindowTokens: 90000 });

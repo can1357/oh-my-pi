@@ -1922,6 +1922,18 @@ describe("ModelRegistry", () => {
 			await registry.reapplyModelPolicies();
 			expect(windowOf("openai", "gpt-5.6-terra")).toBe(272_000);
 		});
+
+		test("a catch-all compaction point past the standard window opts no model into its extended window", async () => {
+			await Settings.init({ inMemory: true, overrides: { extendedContext: false } });
+			const registry = create();
+			for (const entry of [625_000, "f500000"]) {
+				cfgCompactionModelThresholds.set(settings, { "*": entry });
+				await registry.reapplyModelPolicies();
+				const model = registry.find("openai", "gpt-5.6-terra");
+				expect(model?.contextWindow).toBe(272_000);
+				expect(model && registry.fitContextWindow(model, settings).contextWindow).toBe(272_000);
+			}
+		});
 	});
 
 	describe("provider-wide request settings", () => {
