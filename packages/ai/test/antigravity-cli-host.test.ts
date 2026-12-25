@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -33,12 +34,13 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type {
-	ContentBlock,
-	PromptRequest,
-	PromptResponse,
-	SessionConfigOption,
-	Usage as AgyUsage,
+import {
+	type ContentBlock,
+	type PromptRequest,
+	type PromptResponse,
+	RequestError,
+	type SessionConfigOption,
+	type Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -538,6 +540,28 @@ it("prices a turn's reported usage at the model's list rates", () => {
 	expect(cost.output).toBeCloseTo(0.004455, 9);
 	expect(cost.cacheRead).toBeCloseTo(0.0015, 9);
 	expect(cost.total).toBeCloseTo(0.071508, 9);
+});
+
+it("reports a rejected agy sign-in as a retryable 401", async () => {
+	const state = await fixture({
+		startTransport: async input => {
+			const fake = new FakeAgy(input);
+			fake.connection.newSession = async () => {
+				throw RequestError.internalError(undefined, "Authentication required");
+			};
+			return fake;
+		},
+	});
+	const error = await state.host
+		.step(
+			model,
+			{ messages: [user("hello")] },
+			{ geminiDir: state.dir, credentialVersion: "v1" },
+			new StepWriter(model, new AssistantMessageEventStream()),
+		)
+		.catch((caught: unknown) => caught);
+	expect(AIError.status(error)).toBe(401);
+	expect(AIError.isAuthRetryableError(error)).toBe(true);
 });
 
 describe("AgyHost idle stop", () => {
@@ -1282,7 +1306,7 @@ describe("AgyHost on-disk conversations", () => {
 	});
 
 	/** Turn-end loop whose SQLite store carries all four tables `readConversationCheckpoint` hashes. */
-	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][]) {
+	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][], replyText?: (turn: number) => string) {
 		const createCheckpointedStore = (geminiDir: string, id: string): void => {
 			const file = conversationStorePath(geminiDir, id);
 			fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1326,7 +1350,11 @@ describe("AgyHost on-disk conversations", () => {
 					} finally {
 						db.close();
 					}
-					harness.emitText(options, params.sessionId, `reply ${prompts.length}`);
+					harness.emitText(
+						options,
+						params.sessionId,
+						replyText ? replyText(prompts.length) : `reply ${prompts.length}`,
+					);
 					return { stopReason: "end_turn" };
 				},
 				cancel: async () => undefined,
@@ -1430,8 +1458,13 @@ describe("AgyHost on-disk conversations", () => {
 				rotated.close();
 			}
 
-			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId.
-			const dirtyMessages: Message[] = [user("clean 1")];
+			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId,
+			// even when an earlier message was locally elided before reopening.
+			const dirtyMessages: Message[] = [
+				user("clean 1"),
+				assistantMessage([{ type: "toolCall", id: "t-dirty", name: "read", arguments: { path: "note" } }]),
+				toolResultMessage("t-dirty", "original dirty tool body", { toolName: "read" }),
+			];
 			const dirtyTurn = await run(dirtyFirst, harness, dirtyMessages, accountA, "a");
 			dirtyFirst.close();
 			const dirtyId = harness.sessions[1]!;
@@ -1441,16 +1474,75 @@ describe("AgyHost on-disk conversations", () => {
 			} finally {
 				db.close();
 			}
+			dirtyMessages[2] = toolResultMessage("t-dirty", "[Uneventful result elided]", {
+				toolName: "read",
+				prunedAt: 1,
+			});
 			dirtyMessages.push(dirtyTurn.output, user("clean 2"));
-			await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
-			expect(harness.loadSessions[3]).not.toBe(dirtyId);
-			expect(storedSteps(accountA, harness.loadSessions[3]!)).toEqual(["clean 1", "clean 2"]);
+			const dirtyAnswer = await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
+			expect(dirtyAnswer.output.stopReason).toBe("stop");
+			const dirtyForkId = harness.loadSessions[3]!;
+			expect(dirtyForkId).not.toBe(dirtyId);
+			const dirtySteps = storedSteps(accountA, dirtyForkId);
+			expect(dirtySteps).toHaveLength(2);
+			expect(dirtySteps[0]).toContain("original dirty tool body");
+			expect(dirtySteps[1]).toBe("clean 2");
 			expect(branched.output.stopReason).toBe("stop");
 		} finally {
 			first.close();
 			resumed.close();
 			dirtyFirst.close();
 			dirtyResumed.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores a checkpoint across local tool-result pruning after a fallback turn instead of a full replay", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			// A 30 KB tool result and eight 24 KB replies: too long to replay whole.
+			const toolBody = "x".repeat(30_000);
+			const messages: Message[] = [
+				user("read the file"),
+				assistantMessage([{ type: "toolCall", id: "t0", name: "read", arguments: { path: "big" } }]),
+				toolResultMessage("t0", toolBody, { toolName: "read" }),
+			];
+			for (let turn = 0; turn < 8; turn++) {
+				const step = await run(host, harness, messages, harness.geminiDir, "v1");
+				messages.push(step.output);
+				if (turn < 7) messages.push(user(`continue ${turn}`));
+			}
+			const originalConversation = harness.sessions[0]!;
+			expect(harness.sessions).toHaveLength(1);
+
+			messages[2] = toolResultMessage("t0", "[Uneventful result elided]", { toolName: "read", prunedAt: 1 });
+			messages.push(
+				assistantMessage([{ type: "text", text: "answer from a fallback model" }], { stopReason: "stop" }),
+				user("short follow-up"),
+			);
+
+			const answer = await run(host, harness, messages, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(originalConversation);
+			const steps = storedSteps(harness.geminiDir, forkId);
+			expect(steps).toHaveLength(9);
+			// The forked checkpoint still holds agy's original tool result; only the suffix was replayed.
+			expect(steps[0]).toContain(toolBody);
+			expect(steps[8]).toContain("answer from a fallback model");
+			expect(steps[8]).toContain("short follow-up");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+		} finally {
+			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
