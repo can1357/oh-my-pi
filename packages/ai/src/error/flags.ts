@@ -1268,7 +1268,13 @@ export function classifyMessage(message: {
 	errorMessage?: string;
 	errorClassificationMessage?: string;
 	errorStatus?: number;
+	errorRequiresCompaction?: boolean;
 }): number {
+	if (message.errorRequiresCompaction === true) {
+		const id = create(Flag.ContextOverflow);
+		message.errorId = id;
+		return id;
+	}
 	const existingId = message.errorId;
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);
 	const existingOverflowOnly =
@@ -1313,7 +1319,7 @@ export function attach<E extends object>(error: E, id: number): E {
 /** Overflow-classification evidence, including errors received before token usage is available. */
 export interface ContextOverflowMessage extends Pick<
 	AssistantMessage,
-	"errorId" | "errorStatus" | "stopReason" | "errorMessage"
+	"errorId" | "errorStatus" | "stopReason" | "errorMessage" | "errorRequiresCompaction"
 > {
 	readonly usage?: Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "contextTokens">;
 }
@@ -1335,6 +1341,7 @@ export function isUsageBackedContextOverflow(message: ContextOverflowMessage, co
 
 /** Classify overflow from error flags, available token usage, or provider error text. */
 export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
+	if (message.stopReason === "error" && message.errorRequiresCompaction === true) return true;
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
 	if (isUsageBackedContextOverflow(message, contextWindow)) return true;
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
@@ -1361,6 +1368,7 @@ export function isTextAmbiguousContextOverflow(
 	message: ContextOverflowMessage | undefined,
 	contextWindow?: number,
 ): boolean {
+	if (message?.errorRequiresCompaction === true) return false;
 	const overflowFlagged =
 		is(errorId, Flag.ContextOverflow) || (message !== undefined && isContextOverflow(message, contextWindow));
 	if (!overflowFlagged) return false;

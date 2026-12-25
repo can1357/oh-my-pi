@@ -2,13 +2,18 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../src/config/settings";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { buildSessionContextView } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
-import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import {
+	computeNonMessageBreakdown,
+	invalidateToolSchemaMetadata,
+	type SystemPromptSources,
+} from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { Skill } from "../../src/extensibility/skills";
 import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 
@@ -40,11 +45,13 @@ function sessionWith(
 		tools?: AgentTool[];
 		settings?: Settings;
 		model?: Model;
+		dialectResolver?: (model: Model) => Dialect | undefined;
 	} = {},
 ): AgentSession {
 	const tools = options.tools ?? [];
 	const session = new AgentSession({
 		agent: new Agent({
+			dialectResolver: options.dialectResolver,
 			initialState: {
 				model: options.model ?? model,
 				systemPrompt: options.prompt ?? ["opaque system"],
@@ -298,6 +305,62 @@ describe("context snapshot prompt sources", () => {
 });
 
 describe("context snapshot tool schemas", () => {
+	it("shows and charges the committed definitions until the model or tool head changes", () => {
+		const search = tool("search");
+		search.examples = [{ call: { value: "example query" } }];
+		const session = sessionWith({
+			tools: [search],
+			dialectResolver: model => (model.id === "in-band" ? "glm" : undefined),
+		});
+		const { agent } = session;
+		agent.intentTracing = true;
+		agent.commitWireTools();
+		search.description = "new description ".repeat(20);
+		const check = (spec = agent.normalizedTools()[0]!) => {
+			const tokens = agent.tokenizer.countTokens(
+				[spec.name, spec.description, JSON.stringify(spec.parameters)].filter(Boolean),
+			);
+			const data = buildSessionContextView(session);
+			const entry = category(data, "custom-tools").entries[0]!;
+			expect(entry.text).toContain(JSON.stringify(spec.parameters, null, 2));
+			if (spec.description) expect(entry.text).toContain(spec.description);
+			expect(entry.text.match(/example query/g) ?? []).toHaveLength(spec.description ? 1 : 0);
+			expect(entry.tokens).toBe(tokens);
+			expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(tokens);
+			expect(session.getContextUsage()?.tokens).toBe(tokens + agent.tokenizer.countTokens(session.systemPrompt));
+		};
+		check();
+		agent.setModel({ ...model, id: "other-reader" });
+		// An unavailable standby definition must not hide the active tool's injected intent field.
+		agent.setStandbyTools([
+			{
+				...tool("offline"),
+				get description(): string {
+					throw new Error("Standby description unavailable");
+				},
+			},
+		]);
+		check();
+		agent.setStandbyTools([]);
+		agent.intentTracing = false;
+		check();
+		search.description = "updated live";
+		invalidateToolSchemaMetadata(agent.state.tools);
+		check();
+		agent.setModel(model);
+		check();
+		agent.commitWireTools();
+		check();
+
+		agent.intentTracing = true;
+		agent.pruneToolDescriptions = true;
+		agent.commitWireTools();
+		check();
+		// The dialect keeps descriptions in its prompt even though normalizedTools() is empty.
+		agent.setModel({ ...model, id: "in-band" });
+		check(agent.commitWireTools()!.tools[0]!);
+	});
+
 	it("keeps a tool inspectable when its schema is cyclic", () => {
 		const broken = tool("cyclic");
 		const schema: Record<string, unknown> = {};

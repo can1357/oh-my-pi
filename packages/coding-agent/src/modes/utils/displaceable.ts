@@ -7,7 +7,8 @@
  * below an open wait card takes its place: the earlier card leaves the transcript and the new one
  * carries the run ({@link WaitRun}): the waits counted, the time the earlier card's clock showed and
  * the output its jobs reported. Consecutive waits so read as one call, re-armed. Errors and waits
- * that delivered news (a settled or cancelled job, new output) never stay open.
+ * that delivered news (a settled or cancelled job, new output) never stay open. Of parallel waits in
+ * one message only the last to return stays open; each earlier one seals in place as the next returns.
  *
  * Only the job output that woke a wait (an `async-notify` notice landing below a wait cut short)
  * joins its card instead of drawing a block of its own. A notice below an expired wait arrived after
