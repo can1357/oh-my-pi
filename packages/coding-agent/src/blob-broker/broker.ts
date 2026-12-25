@@ -24,7 +24,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isServeKind } from "./destinations";
-import { type ExposureConfig, probeExposureHealth, startExposure } from "./exposure";
+import {
+	type ActiveExposure,
+	BLOB_HEALTH_PATH,
+	type ExposureConfig,
+	probeExposureHealth,
+	startHealthyExposure,
+} from "./exposure";
 import type {
 	BlobBrokerDoctorCheck,
 	BlobBrokerProbeResponse,
@@ -35,6 +41,7 @@ import type {
 } from "./protocol";
 import type { BlobPublication, BlobUploadRequest, RemoteDeleteAction } from "./publication";
 import { BlobRegistry, type BlobRegistryEntry, EXT_BY_MIME, type LazyBlobFetcher } from "./store";
+import { openTailscaleRoute } from "./tailscale";
 import { type DestinationProcessContext, DestinationUnavailableError } from "./uploader-runtime";
 import { createConfiguredUploader, memoizeUploader } from "./uploaders";
 
@@ -90,7 +97,7 @@ export class LocalBlobBackend implements BlobBackend {
 	#config: BlobBrokerWorkerConfig;
 	#store: BlobRegistry;
 	#server: Bun.Server<undefined> | undefined;
-	#exposure: { baseUrl: string; pid?(): number | undefined; stop(): void } | undefined;
+	#exposure: ActiveExposure | undefined;
 	#startPromise: Promise<string | null> | undefined;
 	#upload: ((hash: string, request: BlobUploadRequest) => Promise<BlobPublication | null>) | undefined;
 	#fetch: typeof globalThis.fetch;
@@ -142,20 +149,6 @@ export class LocalBlobBackend implements BlobBackend {
 
 	async #start(): Promise<string | null> {
 		try {
-			this.#server = Bun.serve({
-				hostname: this.#config.bindHost,
-				port: 0,
-				idleTimeout: SERVER_IDLE_TIMEOUT_S,
-				fetch: request => {
-					if (new URL(request.url).pathname === "/.well-known/omp-blob-health") {
-						return new Response(null, { status: 204 });
-					}
-					return this.#store.serve(request);
-				},
-			});
-			this.#server.unref();
-			const port = this.#server.port;
-			if (port === undefined) throw new Error("blob server bound without a TCP port");
 			const kind = this.#config.kind;
 			if (!isServeKind(kind)) {
 				throw new DestinationUnavailableError(kind, "the destination does not expose the local blob server");
@@ -170,12 +163,37 @@ export class LocalBlobBackend implements BlobBackend {
 				credentials: this.#config.credentials,
 				...(this.#spawn ? { spawn: this.#spawn } : {}),
 			};
-			const exposure = await startExposure(exposureConfig, port);
-			try {
-				await probeExposureHealth(exposure.baseUrl);
-			} catch (error) {
+			let exposure: ActiveExposure;
+			let port: number;
+			if (kind === "tailscale") {
+				const route = await openTailscaleRoute(exposureConfig, {
+					idleTimeout: SERVER_IDLE_TIMEOUT_S,
+					fetch: this.#fetch,
+					indexPath: this.#config.persist?.indexPath,
+					serve: (request, pathname) => this.#store.serve(request, pathname),
+				});
+				exposure = route;
+				port = route.port;
+			} else {
+				const server = Bun.serve({
+					hostname: this.#config.bindHost,
+					port: 0,
+					idleTimeout: SERVER_IDLE_TIMEOUT_S,
+					fetch: request => {
+						const { pathname } = new URL(request.url);
+						if (pathname === BLOB_HEALTH_PATH) return new Response(null, { status: 204 });
+						return this.#store.serve(request, pathname);
+					},
+				});
+				this.#server = server;
+				server.unref();
+				if (server.port === undefined) throw new Error("blob server bound without a TCP port");
+				port = server.port;
+				exposure = await startHealthyExposure(exposureConfig, port, this.#fetch);
+			}
+			if (this.#dead) {
 				exposure.stop();
-				throw error;
+				return null;
 			}
 			this.#exposure = exposure;
 			void exposure.exited?.then(() => {
@@ -210,7 +228,7 @@ export class LocalBlobBackend implements BlobBackend {
 
 	/** Pid of the live exposure child, if the destination runs one. */
 	get exposurePid(): number | undefined {
-		return this.#exposure?.pid?.();
+		return this.#exposure?.pid();
 	}
 
 	/** Write the persisted URL index now instead of on its debounce. */

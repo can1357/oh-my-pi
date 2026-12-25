@@ -46,7 +46,7 @@ export interface ExposureConfig {
 /** Live exposure of one local port. */
 export interface ActiveExposure {
 	readonly kind: ExposureKind;
-	/** Public origin (no trailing slash) that reaches the local blob server. */
+	/** Public base URL (no trailing slash) that reaches the local blob server. */
 	readonly baseUrl: string;
 	/** Resolves when the tunnel child exits; `null` for processless kinds. */
 	readonly exited: Promise<void> | null;
@@ -55,8 +55,10 @@ export interface ActiveExposure {
 	stop(): void;
 }
 
+/** Path served by blob origins for the edge-to-origin health check. */
+export const BLOB_HEALTH_PATH = "/.well-known/omp-blob-health";
+
 const READY_TIMEOUT_MS = 30_000;
-const HEALTH_PATH = "/.well-known/omp-blob-health";
 const DEFAULT_HEALTH_ATTEMPTS = 5;
 const MAX_HEALTH_ATTEMPTS = 10;
 const DEFAULT_HEALTH_BACKOFF_MS = 250;
@@ -192,7 +194,7 @@ export async function probeExposureHealth(
 	const attempts = Math.max(1, boundedInteger(options.attempts, DEFAULT_HEALTH_ATTEMPTS, MAX_HEALTH_ATTEMPTS));
 	const backoffMs = boundedInteger(options.backoffMs, DEFAULT_HEALTH_BACKOFF_MS, MAX_HEALTH_BACKOFF_MS);
 	const timeoutMs = Math.max(1, boundedInteger(options.timeoutMs, DEFAULT_HEALTH_TIMEOUT_MS, MAX_HEALTH_TIMEOUT_MS));
-	const healthUrl = new URL(HEALTH_PATH, `${normalizeBaseUrl(baseUrl)}/`);
+	const healthUrl = new URL(BLOB_HEALTH_PATH, `${normalizeBaseUrl(baseUrl)}/`);
 	const destination = healthUrl.origin;
 	let finalStatus = "request failed";
 
@@ -220,6 +222,23 @@ export async function probeExposureHealth(
 	}
 
 	throw new Error(`Exposure health probe for ${destination} failed with status ${finalStatus}`);
+}
+
+/** Start an exposure and verify its public origin; release the listener if verification fails. */
+export async function startHealthyExposure(
+	config: ExposureConfig,
+	port: number,
+	fetchFn: typeof globalThis.fetch,
+): Promise<ActiveExposure> {
+	const exposure = await startExposure(config, port);
+	try {
+		await probeExposureHealth(exposure.baseUrl, fetchFn);
+		return exposure;
+	} catch (error) {
+		exposure.stop();
+		await exposure.exited;
+		throw error;
+	}
 }
 
 /**
