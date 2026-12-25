@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 use super::{
 	super::{
 		ax::{
-			AxBounds, AxHandle, AxProps, decimal_value, normalize_role_uia, plain_decimal,
+			AxBounds, AxHandle, AxProps, WalkBounds, decimal_value, normalize_role_uia, plain_decimal,
 			real_reached,
 		},
 		backend::AxBackend,
@@ -85,6 +85,59 @@ impl Win32Ax {
 
 	fn walker(&mut self) -> CoreResult<uiautomation::UITreeWalker> {
 		self.automation()?.get_raw_view_walker().map_err(ax_error)
+	}
+
+	/// Reads `element` in one request to its app and lists its children once.
+	/// The children are asked for one at a time, so no single request grows
+	/// with the app's list.
+	fn read_node(&mut self, element: &UIElement) -> CoreResult<(AxProps, Vec<UIElement>)> {
+		let automation = self.automation()?;
+		let request = automation.create_cache_request().map_err(ax_error)?;
+		for property in NODE_PROPERTIES {
+			request.add_property(property).map_err(ax_error)?;
+		}
+		let cached = element.build_updated_cache(&request).map_err(ax_error)?;
+		let control_type = cached.get_cached_control_type().map_err(ax_error)?;
+		let children = automation
+			.get_raw_view_walker()
+			.map_err(ax_error)?
+			.get_children(element)
+			.unwrap_or_default();
+		let native_role = control_type.to_string();
+		// UIA rectangles already use physical desktop pixels, the same
+		// native coordinate space as window metadata and capture geometry.
+		let bounds = cached
+			.get_cached_bounding_rectangle()
+			.ok()
+			.map(|rect| AxBounds {
+				x:      f64::from(rect.get_left()),
+				y:      f64::from(rect.get_top()),
+				width:  f64::from(rect.get_right()) - f64::from(rect.get_left()),
+				height: f64::from(rect.get_bottom()) - f64::from(rect.get_top()),
+			});
+		let props = AxProps {
+			#[cfg(test)]
+			read_as_fingerprint: None,
+			role: normalize_role_uia(&native_role),
+			native_role,
+			title: cached_text(&cached, UIProperty::Name),
+			value: cached_text(&cached, UIProperty::ValueValue)
+				.or_else(|| cached_text(&cached, UIProperty::LegacyIAccessibleValue)),
+			description: cached_text(&cached, UIProperty::HelpText),
+			url: None,
+			enabled: cached.is_cached_enabled().unwrap_or(false),
+			focused: cached.has_cached_keyboard_focus().unwrap_or(false),
+			bounds,
+			actions: actions(&cached, control_type),
+			child_count: u32::try_from(children.len()).unwrap_or(u32::MAX),
+			identity: None,
+			partial: false,
+			label_complete: false,
+			selected: None,
+			role_name: None,
+			unread_children: 0,
+		};
+		Ok((props, children))
 	}
 
 	/// Top-level window hosting `element`, found through the nearest ancestor
@@ -1437,25 +1490,53 @@ const fn coordinate_click_supported(control_type: ControlType) -> bool {
 	)
 }
 
-fn optional(value: Result<String, uiautomation::Error>) -> Option<String> {
-	value.ok().filter(|value| !value.is_empty())
+/// Everything [`AxProps`] reports of an element, fetched in one request:
+/// each property or pattern asked for alone is a round trip to the app.
+const NODE_PROPERTIES: [UIProperty; 14] = [
+	UIProperty::ControlType,
+	UIProperty::Name,
+	UIProperty::HelpText,
+	UIProperty::BoundingRectangle,
+	UIProperty::IsEnabled,
+	UIProperty::HasKeyboardFocus,
+	UIProperty::ValueValue,
+	UIProperty::LegacyIAccessibleValue,
+	UIProperty::LegacyIAccessibleDefaultAction,
+	UIProperty::IsInvokePatternAvailable,
+	UIProperty::IsTogglePatternAvailable,
+	UIProperty::IsSelectionItemPatternAvailable,
+	UIProperty::IsExpandCollapsePatternAvailable,
+	UIProperty::IsScrollItemPatternAvailable,
+];
+
+/// Text `cached` holds for `property`; `None` when it is empty or the app
+/// failed to answer it.
+fn cached_text(cached: &UIElement, property: UIProperty) -> Option<String> {
+	match cached.get_cached_property_value(property).ok()?.get_value() {
+		Ok(Value::STRING(text)) if !text.is_empty() => Some(text),
+		_ => None,
+	}
 }
 
-fn actions(element: &UIElement) -> Vec<String> {
-	let can_invoke = element.get_pattern::<UIInvokePattern>().is_ok();
-	let can_toggle = element.get_pattern::<UITogglePattern>().is_ok();
-	let can_select = element.get_pattern::<UISelectionItemPattern>().is_ok();
-	let can_expand = element.get_pattern::<UIExpandCollapsePattern>().is_ok();
-	let can_legacy_press = element
-		.get_pattern::<UILegacyIAccessiblePattern>()
-		.and_then(|pattern| pattern.get_default_action())
-		.is_ok_and(|action| !action.is_empty());
+fn cached_flag(cached: &UIElement, property: UIProperty) -> bool {
+	cached
+		.get_cached_property_value(property)
+		.and_then(|value| value.get_value())
+		.is_ok_and(|value| matches!(value, Value::BOOL(true)))
+}
+
+fn actions(cached: &UIElement, control_type: ControlType) -> Vec<String> {
+	let can_invoke = cached_flag(cached, UIProperty::IsInvokePatternAvailable);
+	let can_toggle = cached_flag(cached, UIProperty::IsTogglePatternAvailable);
+	let can_select = cached_flag(cached, UIProperty::IsSelectionItemPatternAvailable);
+	let can_expand = cached_flag(cached, UIProperty::IsExpandCollapsePatternAvailable);
+	let can_legacy_press = cached_text(cached, UIProperty::LegacyIAccessibleDefaultAction).is_some();
 	let mut actions = Vec::with_capacity(8);
 	if can_invoke
 		|| can_toggle
 		|| can_select
 		|| can_legacy_press
-		|| (can_expand && element.get_control_type().ok() == Some(ControlType::MenuItem))
+		|| (can_expand && control_type == ControlType::MenuItem)
 	{
 		actions.push("press".to_string());
 	}
@@ -1472,7 +1553,7 @@ fn actions(element: &UIElement) -> Vec<String> {
 	if can_select {
 		actions.push("select".to_string());
 	}
-	if element.get_pattern::<UIScrollItemPattern>().is_ok() {
+	if cached_flag(cached, UIProperty::IsScrollItemPatternAvailable) {
 		actions.push("scrollintoview".to_string());
 	}
 	actions
@@ -1490,12 +1571,6 @@ fn legacy_value(element: &UIElement) -> Option<String> {
 		.get_pattern::<UILegacyIAccessiblePattern>()
 		.and_then(|pattern| pattern.get_value())
 		.ok()
-}
-
-fn value(element: &UIElement) -> Option<String> {
-	pattern_value(element)
-		.filter(|value| !value.is_empty())
-		.or_else(|| legacy_value(element).filter(|value| !value.is_empty()))
 }
 
 fn truncate(value: impl ToString) -> String {
@@ -1549,42 +1624,17 @@ impl AxBackend for Win32Ax {
 	}
 
 	fn props(&mut self, handle: &AxHandle) -> CoreResult<AxProps> {
-		let element = Self::element(handle)?;
-		let control_type = element.get_control_type().map_err(ax_error)?;
-		let native_role = control_type.to_string();
-		let walker = self.walker()?;
-		let child_count = walker
-			.get_children(element)
-			.map_or(0, |children| children.len().min(u32::MAX as usize) as u32);
-		// UIA rectangles already use physical desktop pixels, the same
-		// native coordinate space as window metadata and capture geometry.
-		let bounds = element.get_bounding_rectangle().ok().map(|rect| AxBounds {
-			x:      f64::from(rect.get_left()),
-			y:      f64::from(rect.get_top()),
-			width:  f64::from(rect.get_right()) - f64::from(rect.get_left()),
-			height: f64::from(rect.get_bottom()) - f64::from(rect.get_top()),
-		});
-		Ok(AxProps {
-			#[cfg(test)]
-			read_as_fingerprint: None,
-			role: normalize_role_uia(&native_role),
-			native_role,
-			title: optional(element.get_name()),
-			value: value(element),
-			description: optional(element.get_help_text()),
-			url: None,
-			enabled: element.is_enabled().unwrap_or(false),
-			focused: element.has_keyboard_focus().unwrap_or(false),
-			bounds,
-			actions: actions(element),
-			child_count,
-			identity: None,
-			partial: false,
-			label_complete: false,
-			selected: None,
-			role_name: None,
-			unread_children: 0,
-		})
+		Ok(self.read_node(Self::element(handle)?)?.0)
+	}
+
+	fn walk_node(
+		&mut self,
+		handle: &AxHandle,
+		_bounds: WalkBounds,
+		_max_children: u32,
+	) -> CoreResult<(AxProps, Vec<AxHandle>)> {
+		let (props, children) = self.read_node(Self::element(handle)?)?;
+		Ok((props, children.into_iter().map(uia_handle).collect()))
 	}
 
 	fn children(&mut self, handle: &AxHandle) -> CoreResult<Vec<AxHandle>> {
@@ -1838,10 +1888,14 @@ mod tests {
 
 	use super::{
 		super::{
-			super::error::ErrorCode,
+			super::{
+				ax::{AxRegistry, RootState, WindowRoot, query},
+				error::ErrorCode,
+				types::AxQuery,
+			},
 			window::tests::{
-				ButtonThread, button, button_parent, click_messages, clicks, record, rect,
-				window as topmost,
+				ButtonThread, button, button_parent, click_messages, clicks, object_requests, record,
+				rect, window as topmost,
 			},
 		},
 		*,
@@ -1937,6 +1991,46 @@ mod tests {
 		let error = ax.perform(&handle, "press").unwrap_err();
 		assert!(matches!(error.code, ErrorCode::InputFailed), "{error:?}");
 		assert_eq!(fixture.run(|| (clicks(), click_messages())), (2, 2));
+		// SAFETY: the fixture thread owns the window.
+		fixture.run(move || unsafe { DestroyWindow(parent_id as HWND) });
+	}
+
+	#[test]
+	fn find_looks_a_control_up_once_and_reads_it_whole() {
+		let fixture = ButtonThread::new();
+		let (parent_id, button_id) = fixture.run(|| {
+			let parent = button_parent();
+			let button = button(parent, "BUTTON", BS_PUSHBUTTON as u32);
+			record(button);
+			(parent as usize, button as usize)
+		});
+		let mut ax = Win32Ax::new();
+		let element = ax
+			.automation()
+			.unwrap()
+			.element_from_handle(Handle::from(button_id as isize))
+			.unwrap();
+		let root = WindowRoot {
+			id:      button_id.to_string(),
+			app:     String::new(),
+			state:   RootState::Visible { focused: false },
+			element: uia_handle(element),
+		};
+		fixture.run(object_requests);
+
+		let found = query(&mut ax, &mut AxRegistry::default(), &root, &AxQuery::default()).unwrap();
+
+		let mut requests = fixture.run(object_requests);
+		let sent = requests.len();
+		requests.sort_unstable();
+		requests.dedup();
+		assert_ne!(sent, 0);
+		assert_eq!(requests.len(), sent, "an object was asked for twice");
+		let [node] = &found.nodes[..] else {
+			panic!("{found:?}")
+		};
+		assert_eq!((node.role.as_str(), node.title.as_deref()), ("button", Some("b")));
+		assert_eq!(node.actions.as_deref(), Some(&["press".to_string(), "invoke".to_string()][..]));
 		// SAFETY: the fixture thread owns the window.
 		fixture.run(move || unsafe { DestroyWindow(parent_id as HWND) });
 	}
