@@ -60,7 +60,7 @@ describe("absolute job output", () => {
 		});
 	});
 
-	it("prefers redirected output to an interior pipe, names both, and reads only the prefix not yet committed by this reader", async () => {
+	it("shows redirected output but only names an interior pipe, and reads only the prefix not yet committed by this reader", async () => {
 		const lines = ["\x1b[32mold\rnew\x1b[0m", "second", "third"];
 		const file: PipeStreamInfo = {
 			id: 2,
@@ -105,7 +105,9 @@ describe("absolute job output", () => {
 		});
 		first.session.commit(first.picks);
 		const childAgain = await collectElapsedTails(store, "child", [job], 200);
-		expect(childAgain.jobs[0]?.block).toContain('src="proc://run/streams/1"');
+		expect(childAgain.jobs[0]?.block).toBeUndefined();
+		expect(childAgain.picks).toEqual([]);
+		expect(childAgain.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/1 (+1 lines)");
 		childAgain.session.release();
 		const parent = await collectElapsedTails(store, "parent", [job], 200);
 		expect(parent.jobs[0]?.block).toBe(first.jobs[0]?.block);
