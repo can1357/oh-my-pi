@@ -4,12 +4,12 @@
 
 ### Changed
 
-- Reduced the CPU cost of rendering most Mermaid flowcharts.
+- Reduced the CPU cost of rendering most Mermaid flowcharts ([#24359](https://github.com/can1357/oh-my-pi/pull/24359) by [@loishi](https://github.com/loishi)).
 
 ### Fixed
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- Fixed top-down and bottom-to-top Mermaid flowcharts dropping an arrowhead of `<-->` edges that share a node with other edges, and drawing one on `---` edges.
+- Fixed top-down and bottom-to-top Mermaid flowcharts dropping an arrowhead of `<-->` edges that share a node with other edges, and drawing one on `---` edges ([#24359](https://github.com/can1357/oh-my-pi/pull/24359) by [@loishi](https://github.com/loishi)).
 
 ## [19.8.13] - 2026-12-24
 
