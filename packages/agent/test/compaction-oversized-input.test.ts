@@ -41,18 +41,22 @@ function conversationOf(windows: string[]): string {
 	return windows.map(text => text.split("<conversation>\n")[1].split("\n</conversation>")[0]).join("");
 }
 
-/** Rejects prompts longer than `capChars` as a provider overflow; accepted prompts get `answer()`. */
-function spyProviderCap(capChars: number, answer: () => string) {
+/** Limit by prompt characters or, with a reader, prompt plus reserved output tokens. */
+function spyProviderCap(limit: number, answer: (window: number) => string, reader?: Model) {
+	const tokenizer = reader && new Tokenizer(reader);
 	const accepted: string[] = [];
 	const rejected: number[] = [];
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
 		const prompt = promptOf(context);
-		if (prompt.length > capChars) {
-			rejected.push(prompt.length);
-			throw new Error(`400 prompt is too long: ${prompt.length} tokens > ${capChars} maximum`);
+		const size = tokenizer
+			? tokenizer.countTokens([...(context.systemPrompt ?? []), prompt], "strict") + (options?.maxTokens ?? 0)
+			: prompt.length;
+		if (size > limit) {
+			rejected.push(size);
+			throw new Error(`400 prompt is too long: ${size} tokens > ${limit} maximum`);
 		}
 		accepted.push(prompt);
-		return textReply(answer());
+		return textReply(answer(accepted.length));
 	});
 	return { accepted, rejected };
 }
@@ -116,6 +120,71 @@ describe("summarization input budget", () => {
 			["segment-2"],
 			["segment-3", "segment-4"],
 		]);
+	});
+
+	test.each([6_092, 7_000])("updates a %i-token summary in a single request on a 24k model", async size => {
+		// With the default output reservation the old planner had one token
+		// left for new text in the first case and a negative budget in the second.
+		const contextWindow = 24_000;
+		const reader = model(contextWindow);
+		const tokenizer = new Tokenizer(reader);
+		const previous = " y".repeat(size);
+		const update = `${" x".repeat(64)} END`;
+		const spy = spyComplete(textReply(previous));
+		await generateSummary([userMessage(update)], reader, 16_384, "key", undefined, undefined, previous);
+		expect(spy).toHaveBeenCalledTimes(1);
+		const [, context, options] = spy.mock.calls[0];
+		const prompt = promptOf(context);
+		expect(prompt).toContain(previous);
+		expect(conversationOf([prompt])).toContain(update);
+		const input = tokenizer.countTokens([...(context.systemPrompt ?? []), prompt], "strict");
+		expect(input + (options?.maxTokens ?? 0)).toBeLessThanOrEqual(contextWindow);
+	});
+
+	test.each([8_192, 400_000])("folds a previous summary above the server's 8k limit (catalog %i)", async window => {
+		const previous = `ORIGINAL${" item".repeat(10_000)} KEEP THIS`;
+		const update = "Now edit the file.";
+		const reader = model(window);
+		const { accepted } = spyProviderCap(8_192, () => "still needed", reader);
+		await compact(
+			makePreparation({ previousSummary: previous, messagesToSummarize: [userMessage(update)] }),
+			reader,
+			"key",
+		);
+		const windows = accepted.slice(0, -1);
+		const replayed = conversationOf(windows);
+		expect(replayed).toContain(previous);
+		expect(replayed.indexOf(update)).toBeGreaterThan(replayed.indexOf("KEEP THIS"));
+		expect(windows.at(-1)).toContain("<previous-summary>\nstill needed\n</previous-summary>");
+	});
+
+	test("carries an accepted summary larger than the input span learned from an overflow", async () => {
+		const reader = model(400_000);
+		const request = `BEGIN${" step".repeat(10_000)} END`;
+		const carried = " result".repeat(6_000);
+		const { accepted } = spyProviderCap(16_500, index => (index === 1 ? carried : "updated"), reader);
+		const summary = await generateSummary(
+			[userMessage(request)],
+			reader,
+			16_384,
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			{ summaryMaxTokens: 8192 },
+		);
+		expect(accepted[1]).toContain(carried);
+		expect(conversationOf(accepted)).toContain(request);
+		expect(summary).toBe("updated");
+	});
+
+	test("preserves blank lines at fragment boundaries and the end of a pasted file", async () => {
+		const request = `BEGIN\n${" line\n\n".repeat(18_000)}END\n`;
+		const spy = spyComplete();
+		await generateSummary([userMessage(request)], model(40_000), 16_384, "key");
+		const windows = promptsOf(spy);
+		expect(windows.length).toBeGreaterThan(1);
+		expect(conversationOf(windows).endsWith(request)).toBe(true);
 	});
 
 	test("folds a conversation larger than the summarizer window across calls", async () => {

@@ -1,11 +1,7 @@
-<conversation>
-{{conversation}}
-</conversation>
+{{ "<conversation>\n" ~ conversation ~ "\n</conversation>" }}
 
 {% if previousSummary %}
-<previous-summary>
-{{previousSummary}}
-</previous-summary>
+{{ "<previous-summary>\n" ~ previousSummary ~ "\n</previous-summary>" }}
 
 {% endif %}
 {% if continuation %}

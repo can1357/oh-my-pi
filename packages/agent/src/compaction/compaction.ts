@@ -936,16 +936,15 @@ const DEFAULT_SUMMARY_INPUT_WINDOW = 200_000;
 const MIN_SUMMARY_RETRY_TOKENS = 1_024;
 
 /**
- * Input available for the conversation and carried summary together, after
- * reserving output and discounting the window for prompt scaffolding and
- * differences between provider and local tokenizer counts.
+ * Shared budget for new text, the previous summary and output. Discount the
+ * window for prompt scaffolding and disagreement between tokenizers.
  */
-function summaryInputBudgetTokens(model: Model, maxTokens: number): number {
+function summaryWindowTokens(model: Model): number {
 	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
 	// 0.8, not "window minus reserves": provider tokenizers disagree with the
 	// local cl100k estimate by a few percent, and being wrong here is a hard
 	// 400 on the one call that is supposed to rescue an oversized session.
-	return Math.floor(window * 0.8) - maxTokens;
+	return Math.floor(window * 0.8);
 }
 
 /**
@@ -961,7 +960,11 @@ function summaryFragment(text: string, budgetTokens: number, tokenizer: Tokenize
 		if (budget.fits) return { text: part, budget, rest: text.slice(part.length) };
 		part = truncate(part, Math.floor((part.length * budgetTokens * 0.95) / budget.tokens), "");
 	}
-	throw AIError.attach(
+	throw noSummaryRoom();
+}
+
+function noSummaryRoom(): Error {
+	return AIError.attach(
 		new Error("No room for the next part of the conversation alongside its summary"),
 		AIError.create(AIError.Flag.ContextOverflow),
 	);
@@ -1026,21 +1029,42 @@ async function foldSummary(
 ): Promise<string> {
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
-	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	let llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
 	let carriedSummary = previousSummary;
 	let start = 0;
 	let rest = "";
-	let maxTokens = model.maxTokens && model.maxTokens > 0 ? Math.min(kind.maxTokens, model.maxTokens) : kind.maxTokens;
-	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
-	let inputBudget = catalogBudget;
+	const windowTokens = summaryWindowTokens(model);
+	// Even a full intermediate output must fit beside useful new input and
+	// a new output allowance in the next request.
+	const minSpan = Math.max(1, Math.min(MIN_SUMMARY_RETRY_TOKENS, Math.floor(windowTokens / 3)));
+	const maxCarry = windowTokens - 2 * minSpan;
+	if (maxCarry < 1) throw noSummaryRoom();
+	let outputLimit =
+		model.maxTokens && model.maxTokens > 0 ? Math.min(kind.maxTokens, model.maxTokens) : kind.maxTokens;
+	// A retry limits the new span. Charging the next summary against that
+	// reduced span as well can strand a valid summary larger than the span.
+	let inputLimit = windowTokens;
 	let messageTokens: number[] | undefined;
+
+	// A model switch or archive migration can bring in a summary too big
+	// for this reader. Replay it as the oldest entry, once, before any
+	// window succeeds. The new entry shifts all cached message sizes.
+	function replayPreviousSummary(tokens: number): boolean {
+		if (start !== 0 || !carriedSummary) return false;
+		const prior = createCompactionSummaryMessage(carriedSummary, tokens, new Date().toISOString());
+		llmMessages = [...defaultConvertToLlm([prior]), ...llmMessages];
+		messageTokens = undefined;
+		carriedSummary = undefined;
+		return true;
+	}
+
 	function nextWindow(budgetTokens: number) {
 		if (rest) return { ...summaryFragment(rest, budgetTokens, tokenizer), end: start };
 		// Most histories fit without a per-message sizing pass.
-		if (start === 0 && inputBudget === catalogBudget) {
+		if (start === 0 && inputLimit === windowTokens) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
 			if (budget.fits) return { text, budget, end: llmMessages.length, rest: "" };
@@ -1076,8 +1100,15 @@ async function foldSummary(
 		// this window, not the remaining windows against a hypothetical cap.
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
-		const budgetTokens = inputBudget - carriedTokens;
+		if (carriedTokens > maxCarry && replayPreviousSummary(carriedTokens)) continue;
+		// The output limit is a ceiling. Reserve new input before fitting it,
+		// or a short update can take one request per character.
+		const room = windowTokens - carriedTokens;
+		const output = Math.min(outputLimit, room - minSpan);
+		if (output < 1) throw noSummaryRoom();
+		const budgetTokens = Math.min(inputLimit, room - output);
 		const { text, budget, end, rest: nextRest } = nextWindow(budgetTokens);
+		const maxTokens = nextRest || end < llmMessages.length ? Math.min(output, maxCarry) : output;
 		try {
 			const promptText = prompt.render(compactionWindowPrompt, {
 				conversation: text,
@@ -1110,15 +1141,20 @@ async function foldSummary(
 			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
-			if (Math.max(sent, maxTokens) <= MIN_SUMMARY_RETRY_TOKENS) throw error;
-			if (sent > MIN_SUMMARY_RETRY_TOKENS) {
-				inputBudget = carriedTokens + Math.max(MIN_SUMMARY_RETRY_TOKENS, Math.floor(sent / 2));
+			if (Math.max(sent, maxTokens) <= MIN_SUMMARY_RETRY_TOKENS) {
+				// Even the smallest request can be too big if the server has a
+				// smaller window than advertised and the old summary fills it.
+				if (carriedTokens > minSpan && replayPreviousSummary(carriedTokens)) continue;
+				throw error;
 			}
+			if (sent > MIN_SUMMARY_RETRY_TOKENS) {
+				inputLimit = Math.max(MIN_SUMMARY_RETRY_TOKENS, Math.floor(sent / 2));
+			} else inputLimit = budgetTokens;
 			// The endpoint may count max_tokens against its context. Once the
 			// output allowance dominates, shrinking only the input cannot rescue
 			// a server whose entire window is smaller than that allowance.
 			if (maxTokens >= sent && maxTokens > MIN_SUMMARY_RETRY_TOKENS) {
-				maxTokens = Math.max(MIN_SUMMARY_RETRY_TOKENS, Math.floor(maxTokens / 2));
+				outputLimit = Math.max(MIN_SUMMARY_RETRY_TOKENS, Math.floor(maxTokens / 2));
 			}
 			continue;
 		}

@@ -349,7 +349,11 @@ Both come from the same request path, described next, so the `/compact` focus, a
 5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
-Oversized input is summarized in windows. Each request updates the previous summary. Windows normally end between messages. If one serialized message is too large, the next request continues where the last one stopped. A context overflow from the provider or remote endpoint halves the rejected window and retries the same input. When the requested output takes at least as much space as the input fragment, the retry also reduces the output allowance. Retries stop once neither budget can shrink below the 1,024-token retry floor. An empty or length-limited response cannot replace a full summary.
+Oversized input is summarized in windows. Each request updates the previous summary. Windows normally end between messages. If one serialized message is too large, the next request continues where the last one stopped, preserving whitespace at the split.
+
+Each request counts the previous summary against the model's window and reduces the output allowance when needed to leave room for new text. A context overflow from the provider or remote endpoint halves the rejected input span and retries at the same position. The smaller span limits only new text. When the requested output takes at least as much space as the input fragment, the retry also reduces the output allowance. Each allowance stops shrinking at 1,024 tokens or less.
+
+If the previous summary itself is too large for the model or the server still rejects it at the retry floor, compaction can replay it once as the oldest history entry and summarize it in parts. An empty or length-limited response cannot replace a full summary.
 
 Prompt selection:
 
