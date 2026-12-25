@@ -173,6 +173,11 @@ import {
 	resolveCopilotRequestIdentity,
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
+import {
+	type AnthropicArgumentNames,
+	renameAnthropicArguments,
+	renameAnthropicSchemaArguments,
+} from "./anthropic-argument-names";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
@@ -1867,6 +1872,7 @@ const streamAnthropicOnce = (
 						})
 					: undefined;
 			let replayResponse: AnthropicResponseReplay | undefined;
+			let argumentNames: ReadonlyMap<string, AnthropicArgumentNames> | undefined;
 			const wireRequestDump = (body: MessageCreateParamsStreaming): RawHttpRequestDump => ({
 				provider: model.provider,
 				api: output.api,
@@ -1931,6 +1937,7 @@ const streamAnthropicOnce = (
 				if (built.requestControls) output.requestControls = built.requestControls;
 				else delete output.requestControls;
 				replayResponse = built.replayResponse;
+				argumentNames = built.argumentNames;
 				// Counted by the encoder before `onPayload`: on the wire a demoted block is plain text.
 				demotedReasoningBlocks = built.demotedReasoningBlocks;
 				if (disableStrictTools) {
@@ -2062,7 +2069,10 @@ const streamAnthropicOnce = (
 							? block[kStreamingPartialJson]
 							: JSON.stringify(block.arguments ?? {});
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
-					block.arguments = parseToolCallArguments(finalJson);
+					block.arguments = renameAnthropicArguments(
+						parseToolCallArguments(finalJson),
+						argumentNames?.get(block.name)?.toTool,
+					);
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
 						reportAnthropicEnvelopeAnomaly(
 							`tool_use ${block.id} arguments are not valid JSON: ${block.arguments.__parseError}`,
@@ -2616,7 +2626,10 @@ const streamAnthropicOnce = (
 									block[kStreamingLastParseLen] ?? 0,
 								);
 								if (throttled) {
-									block.arguments = throttled.value;
+									block.arguments = renameAnthropicArguments(
+										throttled.value,
+										argumentNames?.get(block.name)?.toTool,
+									);
 									block[kStreamingLastParseLen] = throttled.parsedLen;
 								}
 								pushToolCallEvent({
@@ -4039,6 +4052,8 @@ type AnthropicBuiltParams = {
 	/** Other models' reasoning blocks the history replays as text, reported on a refusal. */
 	demotedReasoningBlocks: number;
 	replayResponse: AnthropicResponseReplay;
+	/** Per tool name, the stand-ins sent for argument names the API refuses. */
+	argumentNames: ReadonlyMap<string, AnthropicArgumentNames>;
 };
 
 type AnthropicParamBuildOptions = {
@@ -4238,6 +4253,7 @@ function buildParams(
 				model.compat.supportsMidConversationToolChanges === true,
 				!compactionRequest,
 			);
+	const argumentNames = new Map<string, AnthropicArgumentNames>();
 	const tools = suppressToolsForNone
 		? undefined
 		: toolPlan.tools
@@ -4249,6 +4265,7 @@ function buildParams(
 					model.compat.escapeBuiltinToolNames,
 					useUmansGatewayWebSearch,
 					model.compat.uncappedStrictSchemas ? ANTHROPIC_UNCAPPED_STRICT_LIMITS : ANTHROPIC_STRICT_LIMITS,
+					argumentNames,
 				)
 			: isOAuthToken
 				? []
@@ -4345,6 +4362,7 @@ function buildParams(
 		credentialId: options?.credentialId,
 		omitToolChanges: suppressToolsForNone,
 		compactionRequest,
+		argumentNames,
 	};
 	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
 		insertAnthropicControlMarkers(context.messages, [...toolPlan.inserts, ...effortPlan.inserts]),
@@ -4473,6 +4491,7 @@ function buildParams(
 		params,
 		requestControls,
 		demotedReasoningBlocks,
+		argumentNames,
 		replayResponse: message =>
 			convertAnthropicMessages([message], effectiveModel, isOAuthToken, conversion).find(
 				param => param.role === "assistant",
@@ -4620,6 +4639,8 @@ export type AnthropicConversionOptions = {
 	credentialId?: number;
 	/** On-demand compaction request: it ends inside the conversation, so it gets nothing live requests lack there. */
 	compactionRequest?: AnthropicCompactionRequest;
+	/** Replays earlier calls under the argument names the request's tool schemas declare. */
+	argumentNames?: ReadonlyMap<string, AnthropicArgumentNames>;
 };
 
 /** Serialize omp {@link Message}s to Anthropic wire messages. */
@@ -4842,7 +4863,9 @@ function encodeAnthropicMessages(
 						name: encodeAnthropicToolName(block.name, isOAuthToken, model.compat.escapeBuiltinToolNames),
 						// The model can emit lone-surrogate escapes in arguments, rejected on
 						// replay; identity-preserving, so well-formed input stays byte-identical.
-						input: toWellFormedDeep(block.arguments ?? {}),
+						input: toWellFormedDeep(
+							renameAnthropicArguments(block.arguments ?? {}, opts?.argumentNames?.get(block.name)?.toWire),
+						),
 					});
 				}
 			}
@@ -5393,6 +5416,8 @@ function convertTools(
 	escapeBuiltinToolNames: boolean,
 	useUmansGatewayWebSearch: boolean,
 	strictLimits: AnthropicStrictLimits,
+	/** Filled with the stand-ins of each tool that needed any. */
+	argumentNames: Map<string, AnthropicArgumentNames>,
 ): AnthropicWireTool[] {
 	const plans = tools.map(tool => {
 		const jsonSchema = toolWireSchema(tool);
@@ -5430,6 +5455,12 @@ function convertTools(
 			budget.optionalCount += toolBudget.optionalCount;
 			budget.unionCount += toolBudget.unionCount;
 		}
+	}
+	for (let index = 0; index < tools.length; index++) {
+		const renamed = renameAnthropicSchemaArguments(plans[index].inputSchema);
+		if (!renamed) continue;
+		plans[index].inputSchema = renamed.schema;
+		argumentNames.set(tools[index].name, renamed.names);
 	}
 	return tools.map((tool, index) => ({
 		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
