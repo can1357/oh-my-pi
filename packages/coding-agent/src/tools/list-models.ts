@@ -241,7 +241,7 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		// so reload those too before reading any setting.
 		await session.settings.reloadFromDisk({ includeParents: true });
 		throwIfAborted(signal);
-		if (registry.isBackgroundRefreshPending()) await registry.awaitBackgroundRefresh();
+		await registry.awaitBackgroundRefresh();
 		// Fresh, as spawn preflight discovers: an agent file edited mid-session takes effect on the next spawn.
 		const discovery = await discoverAgentsShared(session.cwd, session.effectiveExtensionRoots?.());
 		throwIfAborted(signal);

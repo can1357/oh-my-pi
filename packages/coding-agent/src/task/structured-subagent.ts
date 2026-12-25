@@ -474,7 +474,7 @@ function preflightPerCallModel(
 		const reason = unmatchedPerCallModelReason(perCallModel, available, modelRegistry.getAll(), settings);
 		throw new StructuredSubagentError(
 			"preflight",
-			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Stop and report an unavailable model instead of substituting another or dropping \`model\`. ${LIST_MODELS_POINTER}`,
+			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Do not drop \`model\`. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	if (modelKind(model) !== "chat") {

@@ -216,6 +216,7 @@ import {
 	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
+	perCallModelEnabled,
 	type TaskPendingJobs,
 	taskEffortCeiling,
 } from "./settings";
@@ -5708,6 +5709,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		(toolNames.includes("task") || toolNames.includes("bash"))
 	) {
 		toolNames = [...toolNames, "wait"];
+	}
+	// With per-call models on, the `task` description and its errors point at `list_models`.
+	if (
+		toolNames?.includes("task") &&
+		!options.restrictToolNames &&
+		!toolNames.includes("list_models") &&
+		(perCallModelEnabled(subagentSettings, "task") || perCallModelEnabled(subagentSettings, "eval"))
+	) {
+		toolNames = [...toolNames, "list_models"];
 	}
 	// Inbound steering works without messaging; outbound peer coordination requires write.
 	const ircEnabled =
