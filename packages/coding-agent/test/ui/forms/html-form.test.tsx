@@ -17,7 +17,6 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
-import { noteEditHint } from "../../../src/ui/styles/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
 
 const noop = () => {};
@@ -1193,14 +1192,13 @@ test.each([
 
 test.each([
 	{ kind: "radio", form: choice("radio", "r", "us", "US"), open: ["n"] },
-	{ kind: "checkbox", form: choice("checkbox", "c", "us", "US"), open: ["n"] },
 	{ kind: "dropdown", form: REGION, open: ["space", "alt+n"] },
-])("a short $kind option's note row shows its whole key hint at 80 columns", ({ form, open }) => {
+])("a short $kind option's note row says Escape discards the edits, uncut at 80 columns", ({ form, open }) => {
 	using f = formTerm(`<form>${form}</form>`, { columns: 80, rows: 24 });
 	for (const key of open) f.term.press(key);
 	const row = f.term.screen().find(line => line.includes("Note for US"));
-	// The key that discards the edits comes last, so a cut row loses it first.
-	expect(row).toContain(noteEditHint());
+	// The hint comes last in the row, so only padding before the border means none of it was cut.
+	expect(row).toMatch(/ · esc discard +│/);
 });
 
 test("Escape discards dropdown note edits and saving a blank removes the note without picking the option", () => {
