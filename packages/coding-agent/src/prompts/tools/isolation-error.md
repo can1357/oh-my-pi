@@ -21,4 +21,10 @@ Isolation workspace retained at {{retainedDir}} — recover the changes from it;
 {% if sidecarMissing %}
 Its mount metadata is missing, so unmount {{retainedDir}} manually before clearing.
 {% endif %}
+{% elif kind == "cleanup-pending" %}
+The run's deferred cleanup did not finish in time, so its changes were not captured.
+Isolation workspace retained at {{retainedDir}} — recover the changes from it; `omp worktree clear` reclaims it once this session has exited.
+{% if sidecarMissing %}
+Its mount metadata is missing, so unmount {{retainedDir}} manually before clearing.
+{% endif %}
 {% endif %}

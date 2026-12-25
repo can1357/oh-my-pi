@@ -92,7 +92,7 @@ import {
 	freeAgentIdForSpawn,
 	releaseLaunchAfter,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -773,6 +773,11 @@ export interface ExecutorOptions {
 	onCleanupDeferred?: (completion: Promise<void>) => void;
 	/** Releases resources retained for a kept-alive agent when its lifecycle ends. */
 	onRelease?: () => Promise<void>;
+	/**
+	 * Called with the run's agent right before it is handed to the lifecycle, which then runs `onRelease`.
+	 * The lifecycle can refuse it: ask `has(agent.id, agent)`, as the id alone may be another agent's.
+	 */
+	onAdopting?: (agent: AgentRef) => void;
 	/**
 	 * Takes over releasing the run's IRC wake hold (see `AgentSession.holdIrcWakes`),
 	 * for a caller that must finish with the agent's workspace before a held
@@ -3882,6 +3887,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		retryFailure: progress.retryFailure,
 		outputMeta,
 		handedOffJobs: done.handedOffJobs,
+		...(done.refused ? { refused: true as const } : {}),
 	};
 }
 
@@ -4607,6 +4613,7 @@ export async function finalizeSubagentLifecycle(args: {
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
 	onRelease?: () => Promise<void>;
+	onAdopting?: (agent: AgentRef) => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
@@ -4703,6 +4710,7 @@ export async function finalizeSubagentLifecycle(args: {
 		await releaseOwnedResources();
 		return;
 	}
+	args.onAdopting?.(ref);
 	AgentLifecycleManager.global().adopt(
 		args.id,
 		{
@@ -6661,6 +6669,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					reviveSession,
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
+					onAdopting: options.onAdopting,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);

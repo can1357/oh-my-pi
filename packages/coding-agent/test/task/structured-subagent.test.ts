@@ -32,6 +32,8 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
+import * as natives from "@oh-my-pi/pi-natives";
 import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
@@ -713,6 +715,7 @@ describe("structured subagent artifacts and results", () => {
 					sessionFile: transcript,
 					status: "parked",
 				});
+				options.onAdopting?.(ref);
 				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
 				return { ...result(), id: options.id };
 			});
@@ -726,6 +729,47 @@ describe("structured subagent artifacts and results", () => {
 			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
 			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it.each<[string, (Partial<SingleResult> & { handedOver?: boolean }) | Error]>([
+		["was refused the id", { error: "id in use", refused: true }],
+		["was cancelled before it checked the id", { error: "Cancelled before start", aborted: true }],
+		["threw", new Error("launch failed")],
+		["lost the id before its adoption", { exitCode: 0, handedOver: true }],
+	])("removes the temporary lease of a launch that %s while another agent holds it", async (_name, outcome) => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		try {
+			mockDiscovery();
+			let id = "";
+			let artifactsDir = "";
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				id = options.id;
+				artifactsDir = options.artifactsDir!;
+				const holder = AgentRegistry.global().register({
+					id: options.id,
+					displayName: "holder",
+					kind: "sub",
+					session: null,
+					status: "parked",
+				});
+				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0 }, holder);
+				if (outcome instanceof Error) throw outcome;
+				if (outcome.handedOver) options.onAdopting?.({ ...holder });
+				return { ...result(), id: options.id, exitCode: 1, ...outcome };
+			});
+
+			const settled = settle({ retainArtifacts: false });
+			if (outcome instanceof Error) await expect(settled).rejects.toThrow(outcome.message);
+			else await settled;
+
+			expect(AgentLifecycleManager.global().has(id)).toBe(true);
+			await expect(fs.stat(artifactsDir)).rejects.toThrow();
 			expect(artifactsDirsFromRegistry()).toEqual([]);
 		} finally {
 			await AgentLifecycleManager.global().dispose();
@@ -813,6 +857,38 @@ describe("structured subagent artifacts and results", () => {
 			"Isolated subagent execution could not be prepared: not a repository",
 		);
 		expect(artifactsDirsFromRegistry()).toEqual([]);
+	});
+
+	it("keeps a failed run's patch past the temporary artifact lease when its branch commit throws", async () => {
+		mockDiscovery();
+		const patch = "diff --git a/task.txt b/task.txt\n+work\n";
+		const slot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-structured-slot-"));
+		leased.push(slot);
+		const mergedDir = path.join(slot, "merged");
+		await fs.mkdir(mergedDir);
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" });
+		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
+			mergedDir,
+			backend: natives.IsoBackendKind.Rcopy,
+			fellBack: false,
+			fallbackReason: null,
+		});
+		vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue({
+			root: { repoRoot: "/tmp", headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
+			nested: [],
+		});
+		vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: patch, nestedPatches: [] });
+		vi.spyOn(worktreeModule, "commitToBranch").mockRejectedValue(new Error("commit exploded"));
+		captureDispatch({ exitCode: 1, error: "agent failed" });
+
+		const settled = await runStructuredSubagent(request(isolated()));
+
+		leased.push(settled.artifactsDir);
+
+		expect(settled.result.error).toContain("commit exploded");
+		const patchPath = settled.result.patchPath ?? "";
+		expect(await fs.readFile(patchPath, "utf8")).toBe(patch);
 	});
 
 	it("names the preserved branch when nested persistence fails after a branch commit", async () => {

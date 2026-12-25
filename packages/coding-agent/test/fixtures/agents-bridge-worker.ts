@@ -86,9 +86,16 @@ export interface AgentsProbe {
 	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
 	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
 	 */
-	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	adopt(
+		id: string,
+		options?: { holdRelease?: boolean; holdRevive?: boolean; onAdopting?: (agent: AgentRef) => void },
+	): Promise<void>;
+	/** Release `id` through the worker's lifecycle proxy; resolves once its release hook has run. */
+	release(id: string): Promise<boolean>;
 	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
 	held(): Promise<number>;
+	/** Release hooks of unheld adoptions that ran. */
+	hookRuns(): Promise<string[]>;
 	/** How many held release hooks and revives saw the `wait` main passed them abort. */
 	abortsSeen(): Promise<number>;
 	/** Whether the local session of `key` was disposed. */
@@ -129,6 +136,7 @@ let gateOpen = false;
 const teardownGate = Promise.withResolvers<void>();
 let heldTeardowns = 0;
 let abortsSeen = 0;
+const hookRuns: string[] = [];
 
 async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 	if (wait?.aborted) abortsSeen++;
@@ -293,6 +301,7 @@ const probe: AgentsProbe = {
 		const registry = AgentRegistry.global();
 		const ref = registry.get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
+		options?.onAdopting?.(ref);
 		AgentLifecycleManager.global().adopt(
 			id,
 			{
@@ -301,12 +310,14 @@ const probe: AgentsProbe = {
 					if (options?.holdRevive) await heldUntilReleased(wait);
 					return makeSession(id, false);
 				},
-				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
+				onRelease: options?.holdRelease ? heldUntilReleased : async () => void hookRuns.push(id),
 			},
 			ref,
 		);
 	},
+	release: id => AgentLifecycleManager.global().release(id),
 	held: async () => heldTeardowns,
+	hookRuns: async () => [...hookRuns],
 	abortsSeen: async () => abortsSeen,
 	holdDispose: async id => {
 		const manager = local(id).sessionManager;
