@@ -1289,6 +1289,26 @@ describe("ACP agent", () => {
 		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe(newPath);
 	});
 
+	it("accepts an approval after Plan was picked again during the review", async () => {
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<CreateElicitationResponse>();
+		const { harness, sessionId, session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => {
+				opened.resolve();
+				return answer.promise;
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		await opened.promise;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		answer.resolve({ action: "accept", content: { value: "Approve and execute" } });
+
+		const result = (await pending) as PlanResult;
+		expect(result.content[0]?.text).toMatch(/Plan approved/);
+		expect(session.planModeState).toBeUndefined();
+	});
+
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
 		const { harness, session, writePlan } = await openPlanSession(
 			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },

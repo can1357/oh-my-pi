@@ -2826,6 +2826,13 @@ export class AcpAgent implements Agent {
 		}
 		if (modeId === ACP_PLAN_MODE_ID) {
 			const previous = session.getPlanModeState();
+			// Mirror `InteractiveMode.#enterPlanMode`: register the plan-proposal
+			// handler that consumes `propose` submissions from plan mode. Without
+			// this, proposal dispatch falls through and plan mode has no approval
+			// path (issue #1869).
+			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+			// Picking Plan again keeps the state an open review compares against.
+			if (previous?.enabled) return;
 			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
 				enabled: true,
@@ -2833,12 +2840,6 @@ export class AcpAgent implements Agent {
 				workflow: previous?.workflow ?? "parallel",
 				reentry: previous !== undefined,
 			});
-			// Mirror `InteractiveMode.#enterPlanMode`: register the plan-proposal
-			// handler that consumes `propose` submissions from plan mode. Without
-			// this, proposal dispatch falls through and plan mode has no approval
-			// path (issue #1869).
-			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
-			if (previous?.enabled) return;
 			session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			await this.#syncPlanModel(record);
 		} else {
