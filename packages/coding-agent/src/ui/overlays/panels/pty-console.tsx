@@ -63,6 +63,10 @@ const SHEET_ROWS = 0.6;
 const SHEET_MIN_ROWS = 8;
 /** Rows the head, footer and frame take around the screen. */
 const FRAME_ROWS = 4;
+/** How long a held key may take to start its auto-repeat (keyboards wait up to a second). */
+const KEY_REPEAT_DELAY_MS = 1_000;
+/** The longest gap between two auto-repeats of a held key; pressing it anew by hand takes longer. */
+const KEY_REPEAT_GAP_MS = 250;
 const KILL_ACTION = "kill";
 const KILL_CONFIRM_ACTION = "kill-confirm";
 const KILL_CANCEL_ACTION = "kill-cancel";
@@ -124,8 +128,10 @@ export class PtyConsoleModel {
 	readonly killQuestion = signal<KillAnswer | undefined>(undefined);
 	/** Epoch ms until which the question ignores keys: they were typed for the program. */
 	#ignoreKeysUntil = 0;
-	/** The key that answered the question: its auto-repeat is not for the program. */
+	/** The key that answered the question, while it may be held: its auto-repeat is not for the program. */
 	#answeredBy: string | undefined;
+	/** Epoch ms until which a press of {@link #answeredBy} counts as its auto-repeat. */
+	#answerHeldUntil = 0;
 	readonly #replay: PtyReplay;
 	readonly #handlers: PtyConsoleHandlers;
 	#cols = 0;
@@ -225,12 +231,14 @@ export class PtyConsoleModel {
 		if (this.killQuestion() !== undefined) {
 			if (key.kind !== "release") {
 				this.#answerKey(key);
-				if (this.killQuestion() === undefined) this.#answeredBy = key.id;
+				if (this.killQuestion() === undefined) {
+					this.#answeredBy = key.id;
+					this.#answerHeldUntil = Date.now() + KEY_REPEAT_DELAY_MS;
+				}
 			}
 			return true;
 		}
-		if (key.kind === "repeat" && key.id === this.#answeredBy) return true;
-		this.#answeredBy = undefined;
+		if (this.#repeatsAnswer(key)) return true;
 		// Tern has the button instead, and keeps F12 for itself.
 		if (!nativeRendering() && matchesAnyKey(key, appConsoleKillKeys())) {
 			this.askKill();
@@ -260,6 +268,23 @@ export class PtyConsoleModel {
 		if (this.killQuestion() === undefined) return;
 		this.killQuestion.set(undefined);
 		if (answer === "kill") this.#handlers.onKill();
+	}
+
+	/** Whether `key` is the auto-repeat of the key that answered the question. */
+	#repeatsAnswer(key: KeyEvent): boolean {
+		if (key.id !== this.#answeredBy) {
+			// Pressing another key ends the auto-repeat; letting go of one does not.
+			if (key.kind !== "release") this.#answeredBy = undefined;
+			return false;
+		}
+		// Most terminals report neither repeats nor releases: there an auto-repeat is one more press.
+		const now = Date.now();
+		if (key.kind === "release" || (key.kind === "press" && now >= this.#answerHeldUntil)) {
+			this.#answeredBy = undefined;
+			return false;
+		}
+		this.#answerHeldUntil = Math.max(this.#answerHeldUntil, now + KEY_REPEAT_GAP_MS);
+		return true;
 	}
 
 	#holdKeys(): void {

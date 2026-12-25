@@ -228,7 +228,8 @@ describe("the console's Force kill question", () => {
 		const press = (...keys: string[]) => {
 			for (const key of keys) model.key(keyEvent(key));
 		};
-		return { model, input, kill, press, pause: () => void (now += 1_000) };
+		const pause = (ms = 1_000) => void (now += ms);
+		return { model, input, kill, press, pause };
 	}
 
 	it("ends the program once after yes", () => {
@@ -238,21 +239,50 @@ describe("the console's Force kill question", () => {
 		pause();
 		press("right", "enter", "enter");
 		expect(kill).toHaveBeenCalledTimes(1);
-		// Only the Enter after the answer went to the program.
+		expect(input).toEqual([]);
+		// An Enter pressed later is the program's again.
+		pause();
+		press("enter");
+		expect(kill).toHaveBeenCalledTimes(1);
 		expect(input).toEqual(["\r"]);
 		model.dispose();
 	});
 
-	it.each([["escape"], ["enter"]])("returns to the program with nothing sent when %s declines", answer => {
+	// Terminals without key event types report a held key's auto-repeat as presses.
+	it.each([
+		["escape", "press"],
+		["enter", "press"],
+		["enter", "repeat"],
+	] as const)("returns to the program with nothing sent when a held %s declines (%s events)", (answer, kind) => {
 		const { model, input, kill, press, pause } = openModel();
 		press("f12");
 		pause();
 		press(answer);
 		expect(kill).not.toHaveBeenCalled();
-		model.key({ ...keyEvent(answer), kind: "repeat" });
+		pause(600);
+		for (let held = 0; held < 60; held++) {
+			model.key(keyEvent(answer, { kind }));
+			pause(33);
+		}
+		expect(model.killQuestion()).toBeUndefined();
 		expect(input).toEqual([]);
-		press("i");
-		expect(input).toEqual(["i"]);
+		press("i", answer);
+		expect(input).toEqual(["i", answer === "enter" ? "\r" : "\x1b"]);
+		model.dispose();
+	});
+
+	it("sends the answering key to the program again as soon as its release is reported", () => {
+		const { model, input, press, pause } = openModel();
+		press("f12");
+		pause();
+		press("left", "enter");
+		// Letting go of another key does not end the hold.
+		model.key(keyEvent("left", { kind: "release" }));
+		press("enter");
+		expect(input).toEqual([]);
+		model.key(keyEvent("enter", { kind: "release" }));
+		press("enter");
+		expect(input).toEqual(["\r"]);
 		model.dispose();
 	});
 
