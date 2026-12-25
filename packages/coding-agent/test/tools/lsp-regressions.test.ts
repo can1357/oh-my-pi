@@ -1910,19 +1910,24 @@ describe("lsp regressions", () => {
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
-	it("reports failure when no server handles the file to diagnose", async () => {
-		useServers({ fake: FAKE_TS });
-
-		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", {
-			action: "diagnostics",
-			file: "notes.unhandled",
+	it("reports failure only when no server handles any file to diagnose", async () => {
+		await initTheme();
+		await Bun.write(path.join(cwd, "first.ts"), "export {};\n");
+		useServers({
+			lint: { ...FAKE_TS, createClient: () => ({ format: async (_file, text) => text, lint: async () => [] }) },
 		});
+		const lsp = new LspTool(makeLspSession(cwd));
 
-		expect(textResult(result)).toContain("No language server handles .unhandled files");
-		expect(result.isError).toBe(true);
+		const unhandled = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled" });
+		expect(textResult(unhandled)).toContain("No language server handles .unhandled files");
+		expect(unhandled.isError).toBe(true);
+
+		const mixed = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled;first.ts" });
+		expect(textResult(mixed)).toContain("first.ts: no issues");
+		expect(mixed.isError).not.toBe(true);
 	});
 
-	it("reports failure when every applicable diagnostics server fails (#8377)", async () => {
+	it("reports failure when every server fails to diagnose (#8377) or reload", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
 		await Bun.write(target, "export const target = 1;\n");
@@ -1936,6 +1941,10 @@ describe("lsp regressions", () => {
 		expect(result.isError).toBe(true);
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
+
+		const reload = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+		expect(textResult(reload)).toContain("Failed to reload broken");
+		expect(reload.isError).toBe(true);
 	});
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
@@ -3364,6 +3373,16 @@ describe("lsp regressions", () => {
 		const first = await runLsp({ action: "code_actions", file: filePath, line: 5 });
 		expect(first).toContain("Fix fix-5");
 		expect(first).not.toContain("stale-40");
+
+		const unmatched = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 5,
+			query: "Remove unused import",
+			apply: true,
+		});
+		expect(textResult(unmatched)).toContain('No code action matches "Remove unused import"');
+		expect(unmatched.isError).toBe(true);
 
 		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
 		expect(applied).toContain('Applied "Fix fix-5"');

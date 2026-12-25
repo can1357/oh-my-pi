@@ -1623,6 +1623,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// it. Clean diagnostics runs are NOT useless — they are verification
 			// evidence.
 			let useless = false;
+			// Cleared when a requested code action was not applied.
+			let success = true;
 
 			if (needsProjectIndex && !isRustAnalyzerServer) {
 				await waitForProjectLoaded(client, signal);
@@ -1872,6 +1874,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (result.length === 0) {
 						output = "No code actions available";
+						success = apply !== true;
 						break;
 					}
 
@@ -1900,6 +1903,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 									? "apply=true needs query (an action's title or index) to choose among"
 									: `No code action matches "${normalizedQuery}". Available actions:`;
 							output = `${reason}\n${actionLines.join("\n")}`;
+							success = false;
 							break;
 						}
 
@@ -1927,6 +1931,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 						if (!appliedAction) {
 							output = `Action "${selectedAction.title}" has no workspace edit or command to apply`;
+							success = false;
 							break;
 						}
 
@@ -2073,7 +2078,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 			return {
 				content: [{ type: "text", text: output }],
-				details: { serverName, action, success: true, request: params },
+				details: { serverName, action, success, request: params },
 				...(useless ? { useless: true } : {}),
 			};
 		} catch (err) {
