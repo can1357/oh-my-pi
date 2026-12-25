@@ -55,6 +55,14 @@ const SCROLL_TO_VISIBLE: &str = "AXScrollToVisible";
 /// How long a scrolled element's frame may take to settle inside its view.
 const SCROLL_SETTLE: Duration = Duration::from_millis(500);
 
+/// The same in a Chromium app, whose pages can scroll smoothly for over a
+/// second.
+const PAGE_SCROLL_SETTLE: Duration = Duration::from_millis(2_500);
+
+/// How long a frame there has to stay the same to be where a smooth scroll
+/// ended: the app reports a moving element's place about twice a second.
+const PAGE_REST: Duration = Duration::from_millis(600);
+
 /// How long a line ([`cut_to_a_line`]) has to grow once scrolled to before it
 /// may count as the element's own size.
 const LINE_SETTLE: Duration = Duration::from_millis(100);
@@ -205,7 +213,7 @@ pub(super) trait Scroll: Placement {
 }
 
 /// Brings a clipped `element` into its view for a pointer click: holds its
-/// identity, asks for one scroll, waits up to [`SCROLL_SETTLE`] for its frame
+/// identity, asks for one scroll, waits a bounded time for its frame
 /// to settle inside its view, then checks the identity again and chooses the
 /// click's point anew. `None` when the element needed no scroll. Only a frame
 /// that is still a line after [`LINE_SETTLE`] is asked for again, once, and
@@ -246,17 +254,30 @@ pub(super) fn scroll_into_view<S: Scroll>(
 	let unconfirmed =
 		|error: DesktopError| scrolled(&format!("the scroll was not confirmed ({})", error.message));
 	app.scroll(element, &action).map_err(unconfirmed)?;
+	let limit = if app.chromium() {
+		PAGE_SCROLL_SETTLE
+	} else {
+		SCROLL_SETTLE
+	};
 	let mut waited = Duration::ZERO;
+	let (mut last, mut since) = (Some(bounds), waited);
 	let settled = loop {
-		let shown = app.bounds(element).filter(|bounds| {
-			if cut_to_a_line(app, bounds) {
-				// Asked at every poll: the first answer may still be the old one.
-				drawn_as_a_line(app, element, bounds) && waited > LINE_SETTLE
+		let frame = app.bounds(element);
+		if frame != last {
+			(last, since) = (frame, waited);
+		}
+		let resting = !app.chromium() || since <= LINE_SETTLE || waited >= since + PAGE_REST;
+		let shown = frame.filter(|bounds| {
+			// A line is asked about at every poll: Chromium's first answer at a
+			// point comes from the frames it last sent.
+			let there = if cut_to_a_line(app, bounds) {
+				drawn_as_a_line(app, element, bounds, waited >= limit) && waited > LINE_SETTLE
 			} else {
 				!clipped(app, element, bounds.center())
-			}
+			};
+			there && resting
 		});
-		if shown.is_some() || waited >= SCROLL_SETTLE {
+		if shown.is_some() || waited >= limit {
 			break shown;
 		}
 		app.wait(SCROLL_POLL)?;
@@ -319,7 +340,7 @@ fn choose_point<P: Placement>(
 	let center = bounds.center();
 	if route == Route::Pointer
 		&& cut_to_a_line(app, &bounds)
-		&& !drawn_as_a_line(app, element, &bounds)
+		&& !drawn_as_a_line(app, element, &bounds, true)
 	{
 		return Ok(Place::Clipped);
 	}
@@ -530,27 +551,108 @@ fn cut_to_a_line<P: Placement>(app: &P, bounds: &AxBounds) -> bool {
 
 /// Whether a line that a scroll into view did not grow is the element's own
 /// frame, one its click reaches from there: the element or a part of it takes
-/// the click, or the control around it does, as a label takes one beside the
-/// input it holds. So does the dot pages make of the hidden input behind a
-/// drawn switch, whatever is drawn over it.
-fn drawn_as_a_line<P: Placement>(app: &P, element: &P::Element, bounds: &AxBounds) -> bool {
-	if bounds.width.min(bounds.height) > 0.0 && bounds.width.max(bounds.height) <= 2.0 {
-		return true;
-	}
+/// the click, or something around it does, as a label takes one beside the
+/// input it holds. The dot pages make of the hidden input behind a drawn
+/// switch counts whatever is drawn over it. A line on the edge of something
+/// around it can also be a control the page is still scrolling to, for which
+/// Chromium may answer the hit test from the frames it last sent, so unless it
+/// is a [`hidden_input`] it counts only once the scroll has `settled`.
+fn drawn_as_a_line<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	bounds: &AxBounds,
+	settled: bool,
+) -> bool {
 	let (x, y) = bounds.center();
-	let Some(hit) = app.hit(x, y) else {
+	let reached = is_dot(bounds)
+		|| app.hit(x, y).is_some_and(|hit| {
+			&hit == element
+				|| ancestors(app, &hit).any(|of| &of == element)
+				|| taken_around(app, element, &hit)
+		});
+	if !reached {
 		return false;
-	};
-	if &hit == element || ancestors(app, &hit).any(|ancestor| &ancestor == element) {
+	}
+	if settled {
 		return true;
 	}
-	// A view around the element takes every click its other parts do not.
-	let around = app
-		.parent(element)
-		.filter(|around| !matches!(app.role(around).as_deref(), Some("AXWebArea" | "AXScrollArea")));
-	around.is_some_and(|around| {
-		hit == around || (app.parent(&hit).as_ref() == Some(&around) && !takes_clicks(app, &hit))
-	})
+	let mut around = ancestors(app, element)
+		.take_while(|around| !is_top(app, around))
+		.filter_map(|around| app.bounds(&around))
+		.filter(|around| around.width > 0.0 && around.height > 0.0);
+	let Some(nearest) = around.next() else {
+		return true;
+	};
+	hidden_input(app, element, bounds, &nearest)
+		|| !line_on_edge(bounds, &nearest) && !around.any(|around| line_on_edge(bounds, &around))
+}
+
+/// Whether a click on `hit` goes to something around `element` within its
+/// page: `hit` is that, or lies in it, takes no click of its own and is no
+/// part of another control. A group between them that listens for clicks is
+/// passed: `CodeMirror`'s does around the text its hidden input is drawn over.
+fn taken_around<P: Placement>(app: &P, element: &P::Element, hit: &P::Element) -> bool {
+	let holds = |candidate: &P::Element| {
+		ancestors(app, element)
+			.take_while(|around| {
+				!is_top(app, around)
+					&& !matches!(app.role(around).as_deref(), Some("AXWebArea" | "AXScrollArea"))
+			})
+			.any(|around| &around == candidate)
+	};
+	if holds(hit) {
+		return true;
+	}
+	if takes_clicks(app, hit) {
+		return false;
+	}
+	for step in ancestors(app, hit) {
+		if holds(&step) {
+			return true;
+		}
+		if takes_clicks(app, &step) && app.role(&step).as_deref() != Some("AXGroup") {
+			return false;
+		}
+	}
+	false
+}
+
+fn is_dot(bounds: &AxBounds) -> bool {
+	bounds.width.min(bounds.height) > 0.0 && bounds.width.max(bounds.height) <= 2.0
+}
+
+/// Whether two edges are one, frames being rounded to whole points.
+fn same_edge(a: f64, b: f64) -> bool {
+	(a - b).abs() <= 1.0
+}
+
+/// Whether `line` lies along an edge of `around`, as what is left of an
+/// element clipped to it does.
+fn line_on_edge(line: &AxBounds, around: &AxBounds) -> bool {
+	let along = |thickness: f64, at: f64, start: f64, length: f64| {
+		thickness <= 1.0 && (same_edge(at, start) || same_edge(at + thickness, start + length))
+	};
+	along(line.height, line.y, around.y, around.height)
+		|| along(line.width, line.x, around.x, around.width)
+}
+
+/// Whether `line` is where a page puts the hidden input of a drawn check box
+/// or radio button, rather than one its panel clipped: a dot at the start of
+/// `nearest`, the element around it, or the upright line Chromium makes up for
+/// an input without a size, from its place to the far corner of `nearest`.
+fn hidden_input<P: Placement>(
+	app: &P,
+	element: &P::Element,
+	line: &AxBounds,
+	nearest: &AxBounds,
+) -> bool {
+	let right = same_edge(line.x + line.width, nearest.x + nearest.width);
+	let bottom = same_edge(line.y + line.height, nearest.y + nearest.height);
+	(if is_dot(line) {
+		!right && !bottom
+	} else {
+		right && bottom && line.height > 2.0
+	}) && matches!(app.role(element).as_deref(), Some("AXCheckBox" | "AXRadioButton"))
 }
 
 /// Four points inside the element besides its center, a quarter in from each
@@ -1119,17 +1221,38 @@ mod tests {
 		// The zero-size input behind a drawn switch, after the label's text.
 		let label = app.add(Some(page), "AXGroup", "", rect(100.0, 200.0, 60.0, 20.0));
 		let text = app.add(Some(label), "AXStaticText", "Wi-Fi", rect(100.0, 200.0, 61.0, 20.0));
-		let input = app.add(Some(label), "AXCheckBox", "Wi-Fi", rect(160.0, 210.0, 0.0, 3.0));
-		for control in [link, input] {
+		let input = app.add(Some(label), "AXCheckBox", "Wi-Fi", rect(160.0, 210.0, 0.0, 10.0));
+		// The same with a box around the input, as Element UI draws it.
+		let row = app.add(Some(page), "AXGroup", "", rect(200.0, 200.0, 100.0, 20.0));
+		let drawn = app.add(Some(row), "AXGroup", "", rect(200.0, 202.0, 14.0, 16.0));
+		let beside = app.add(Some(row), "AXStaticText", "Save", rect(214.0, 200.0, 86.0, 20.0));
+		let boxed = app.add(Some(drawn), "AXCheckBox", "Save", rect(214.0, 202.0, 0.0, 16.0));
+		for control in [link, input, boxed] {
 			app.nodes[control].actions = &["AXPress", "AXScrollToVisible"];
 		}
-		app.hittable.extend([page, words, text]);
+		app.hittable.extend([page, words, text, beside]);
 		assert_eq!(super::scroll_into_view(&mut app, &link).unwrap(), Some((140.0, 150.5)));
-		assert_eq!(super::scroll_into_view(&mut app, &input).unwrap(), Some((160.0, 211.5)));
+		assert_eq!(super::scroll_into_view(&mut app, &input).unwrap(), Some((160.0, 215.0)));
+		assert_eq!(super::scroll_into_view(&mut app, &boxed).unwrap(), Some((214.0, 210.0)));
 		// Where only the page takes the click, it would miss the input.
 		app.hittable.retain(|&node| node != text);
 		let error = super::scroll_into_view(&mut app, &input).unwrap_err();
 		assert!(error.message.contains("still outside its view"), "{}", error.message);
+	}
+
+	#[test]
+	fn a_control_its_panel_still_scrolls_to_is_clicked_where_it_lands() {
+		let (mut app, window, _) = App::window_with_button();
+		app.chromium = true;
+		let page = app.add(Some(window), "AXWebArea", "", rect(0.0, 0.0, 400.0, 300.0));
+		let panel = app.add(Some(page), "AXGroup", "", rect(100.0, 150.0, 200.0, 100.0));
+		let row = app.add(Some(panel), "AXButton", "Row", rect(100.0, 250.0, 200.0, 0.0));
+		app.nodes[row].actions = &["AXPress", "AXScrollToVisible"];
+		app.hittable.extend([page, panel]);
+		// A smooth scroll shows it after a second, where the panel took the
+		// click.
+		app.scroll_to = Some((row, rect(100.0, 230.0, 200.0, 20.0), 40, "Row"));
+		assert_eq!(super::scroll_into_view(&mut app, &row).unwrap(), Some((200.0, 240.0)));
 	}
 
 	#[test]
