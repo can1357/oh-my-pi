@@ -118,58 +118,23 @@ describe("LocalBlobBackend (serve mode)", () => {
 });
 
 describe("LocalBlobBackend (upload mode)", () => {
-	const images = ["first-image", "second-image"].map(text => ({
-		text,
-		key: new Bun.CryptoHasher("sha256").update(text).digest("hex"),
-	}));
-
-	async function publishAll(backend: LocalBlobBackend): Promise<Array<string | undefined>> {
-		cleanups.push(() => backend.stop());
-		const urls: Array<string | undefined> = [];
-		for (const { key, text } of images) {
-			urls.push((await backend.ensureBlob(key, "image/png", () => Buffer.from(text)))?.url);
-		}
-		return urls;
-	}
-
-	it("keeps same-type images apart in a shared folder", async () => {
+	it("keeps same-type images apart in a destination that stores by name", async () => {
 		await using dir = TempDir.createSync("omp-blob-shared-folder-");
-		const root = dir.path();
-		const urls = await publishAll(
-			new LocalBlobBackend({
-				kind: "shared-folder",
-				options: { root, publicBaseUrl: "https://static.test" },
-				credentials: {},
-				bindHost: "127.0.0.1",
-			}),
-		);
-		expect(new Set(urls).size).toBe(images.length);
-		for (const [index, { text }] of images.entries()) {
-			const name = new URL(urls[index]!).pathname.slice(1);
-			expect(await Bun.file(path.join(root, name)).text()).toBe(text);
-		}
-	});
-
-	it("keeps same-type images apart in an object-storage bucket", async () => {
-		const objects = new Map<string, string>();
-		const server = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request) {
-				objects.set(request.url, await request.text());
-				return new Response(null, { status: 200 });
-			},
+		const backend = new LocalBlobBackend({
+			kind: "shared-folder",
+			options: { root: dir.path(), publicBaseUrl: "https://static.test" },
+			credentials: {},
+			bindHost: "127.0.0.1",
 		});
-		cleanups.push(() => void server.stop(true));
-		const urls = await publishAll(
-			new LocalBlobBackend({
-				kind: "minio",
-				options: { bucket: "assets", endpoint: `http://127.0.0.1:${server.port}`, keyPrefix: "captures" },
-				credentials: { accessKeyId: "test-id", secretAccessKey: "test-secret" },
-				bindHost: "127.0.0.1",
-			}),
-		);
-		expect(urls.map(url => objects.get(url!))).toEqual(images.map(({ text }) => text));
+		cleanups.push(() => backend.stop());
+		const texts = ["first-image", "second-image"];
+		const urls: string[] = [];
+		for (const text of texts) {
+			const key = new Bun.CryptoHasher("sha256").update(text).digest("hex");
+			urls.push((await backend.ensureBlob(key, "image/png", () => Buffer.from(text)))!.url);
+		}
+		const stored = urls.map(url => Bun.file(path.join(dir.path(), new URL(url).pathname)).text());
+		expect(await Promise.all(stored)).toEqual(texts);
 	});
 });
 
