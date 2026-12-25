@@ -99,7 +99,6 @@ import compactionShortSummaryPrompt from "./prompts/compaction-short-summary.md"
 import compactionSummaryPrompt from "./prompts/compaction-summary.md" with { type: "text" };
 import compactionTurnPrefixPrompt from "./prompts/compaction-turn-prefix.md" with { type: "text" };
 import compactionUpdateSummaryPrompt from "./prompts/compaction-update-summary.md" with { type: "text" };
-import compactionWindowPrompt from "./prompts/compaction-window.md" with { type: "text" };
 import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "text" };
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
@@ -251,11 +250,12 @@ export const MAX_SUMMARY_TOKENS = DEFAULT_RESERVE_TOKENS;
  * fraction under {@link MAX_SUMMARY_TOKENS}; a positive configured
  * `summaryMaxTokens` replaces it, bounded by the summarizer's output limit.
  */
-function regularSummaryMaxTokens(reserveTokens: number, summaryMaxTokens: number | undefined): number {
-	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
-		return Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
-	}
-	return Math.floor(summaryMaxTokens);
+function regularSummaryMaxTokens(model: Model, reserveTokens: number, summaryMaxTokens: number | undefined): number {
+	const requested =
+		summaryMaxTokens !== undefined && Number.isFinite(summaryMaxTokens) && summaryMaxTokens > 0
+			? Math.floor(summaryMaxTokens)
+			: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
 }
 
 // reserveTokens is deliberately absent: an unset reserve is what marks it as
@@ -970,20 +970,6 @@ function noSummaryRoom(): Error {
 	);
 }
 
-/** One kind of local summary: what its requests ask for, their output budget, and how they are reported. */
-interface SummaryKind {
-	/** Prompt for the first window. */
-	prompt: string;
-	/** Prompt for a window that updates the summary carried into it. */
-	updatePrompt: string;
-	/** Output budget of each request. */
-	maxTokens: number;
-	/** Telemetry label of each request. */
-	oneshotKind: string;
-	/** Leads the error thrown for a failed request. */
-	errorPrefix: string;
-}
-
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -994,42 +980,9 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
-	return foldSummary(
-		{
-			prompt: options?.promptOverride || SUMMARIZATION_PROMPT,
-			updatePrompt: options?.promptOverride || UPDATE_SUMMARIZATION_PROMPT,
-			maxTokens: regularSummaryMaxTokens(reserveTokens, options?.summaryMaxTokens),
-			oneshotKind: "compaction_summary",
-			errorPrefix: "Summarization failed",
-		},
-		currentMessages,
-		model,
-		apiKey,
-		signal,
-		customInstructions,
-		previousSummary,
-		options,
-	);
-}
-
-/**
- * Summarize `messages` in windows that fit the summarizer's input budget: one
- * request when they all fit, else one per window, each updating the summary of
- * the windows before it.
- */
-async function foldSummary(
-	kind: SummaryKind,
-	messages: AgentMessage[],
-	model: Model,
-	apiKey: ApiKey,
-	signal: AbortSignal | undefined,
-	customInstructions: string | undefined,
-	previousSummary: string | undefined,
-	options: SummaryOptions | undefined,
-): Promise<string> {
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
-	let llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
@@ -1042,27 +995,30 @@ async function foldSummary(
 	const minSpan = Math.max(1, Math.min(MIN_SUMMARY_RETRY_TOKENS, Math.floor(windowTokens / 3)));
 	const maxCarry = windowTokens - 2 * minSpan;
 	if (maxCarry < 1) throw noSummaryRoom();
-	let outputLimit =
-		model.maxTokens && model.maxTokens > 0 ? Math.min(kind.maxTokens, model.maxTokens) : kind.maxTokens;
+	let outputLimit = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
 	// A retry limits the new span. Charging the next summary against that
 	// reduced span as well can strand a valid summary larger than the span.
 	let inputLimit = windowTokens;
 	let messageTokens: number[] | undefined;
 
-	// A model switch or archive migration can bring in a summary too big
-	// for this reader. Replay it as the oldest entry, once, before any
-	// window succeeds. The new entry shifts all cached message sizes.
+	// A smaller reader can take over even halfway through a message. Replay
+	// an oversized summary as history without advancing the original cursor.
+	// Once drained, the empty string rules out an endless replay on overflow.
+	let replay: string | undefined;
 	function replayPreviousSummary(tokens: number): boolean {
-		if (start !== 0 || !carriedSummary) return false;
+		if (replay !== undefined || !carriedSummary) return false;
 		const prior = createCompactionSummaryMessage(carriedSummary, tokens, new Date().toISOString());
-		llmMessages = [...defaultConvertToLlm([prior]), ...llmMessages];
-		messageTokens = undefined;
+		replay = serializeConversationForSummary(defaultConvertToLlm([prior]), dialect, dropThinking);
+		// The rejected request also held the entire summary. With it removed,
+		// start by trying half of that text instead of many minimum-size calls.
+		inputLimit = Math.max(inputLimit, Math.floor(tokens / 2));
 		carriedSummary = undefined;
 		return true;
 	}
 
 	function nextWindow(budgetTokens: number) {
-		if (rest) return { ...summaryFragment(rest, budgetTokens, tokenizer), end: start };
+		const pending = replay || rest;
+		if (pending) return { ...summaryFragment(pending, budgetTokens, tokenizer), end: start };
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputLimit === windowTokens) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
@@ -1108,25 +1064,19 @@ async function foldSummary(
 		if (output < 1) throw noSummaryRoom();
 		const budgetTokens = Math.min(inputLimit, room - output);
 		const { text, budget, end, rest: nextRest } = nextWindow(budgetTokens);
-		const maxTokens = nextRest || end < llmMessages.length ? Math.min(output, maxCarry) : output;
+		const maxTokens = nextRest || end < llmMessages.length || (replay && rest) ? Math.min(output, maxCarry) : output;
 		try {
-			const promptText = prompt.render(compactionWindowPrompt, {
-				conversation: text,
-				previousSummary: escapedSummary,
-				continuation: !!rest,
-				extraContext: formatAdditionalContext(options?.extraContext),
-				instructions: escapedSummary ? kind.updatePrompt : kind.prompt,
-				customInstructions,
-			});
 			carriedSummary = await summarizeConversationWindow(
-				{ ...kind, maxTokens },
-				promptText,
+				text,
+				escapedSummary,
 				model,
+				maxTokens,
 				apiKey,
 				signal,
+				customInstructions,
 				options,
 			);
-			if (!carriedSummary.trim()) throw new Error(`${kind.errorPrefix}: empty summary`);
+			if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		} catch (error) {
 			if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) throw error;
 			// The catalog window can overstate what the provider actually accepts:
@@ -1160,9 +1110,12 @@ async function foldSummary(
 		}
 		// Commit both cursors only after success. An overflow retries the same
 		// input with a smaller budget, including in the middle of a message.
-		start = end;
-		rest = nextRest;
-	} while (rest || start < llmMessages.length);
+		if (replay) replay = nextRest;
+		else {
+			start = end;
+			rest = nextRest;
+		}
+	} while (replay || rest || start < llmMessages.length);
 	return carriedSummary ?? "";
 }
 
@@ -1233,25 +1186,44 @@ function completeSummaryPrompt(
 
 /** One summarization call over a single conversation window. */
 async function summarizeConversationWindow(
-	kind: SummaryKind,
-	promptText: string,
+	conversationText: string,
+	escapedPreviousSummary: string | undefined,
 	model: Model,
+	maxTokens: number,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): Promise<string> {
+	// Use update prompt if we have a previous summary, otherwise initial prompt
+	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (options?.promptOverride) {
+		basePrompt = options.promptOverride;
+	}
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+
+	// Build the prompt with conversation wrapped in tags
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (escapedPreviousSummary) {
+		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
+	}
+	promptText += formatAdditionalContext(options?.extraContext);
+	promptText += basePrompt;
+
 	if (options?.remoteEndpoint) {
-		return requestRemoteSummary(options.remoteEndpoint, promptText, model, kind.maxTokens, apiKey, signal, options);
+		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
 
 	const response = await completeSummaryPrompt(
 		promptText,
 		model,
-		kind.maxTokens,
+		maxTokens,
 		apiKey,
 		signal,
 		options,
-		kind.oneshotKind,
+		"compaction_summary",
 	);
 
 	// Providers report cancellation as a resolved message with partial output.
@@ -1260,10 +1232,10 @@ async function summarizeConversationWindow(
 		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
 	}
 	if (response.stopReason === "error") {
-		throw createSummarizationError(kind.errorPrefix, response);
+		throw createSummarizationError("Summarization failed", response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError(kind.errorPrefix));
+		throw new Error(incompleteOutputError("Summarization failed"));
 	}
 
 	return joinTextContent(response.content);
@@ -1457,12 +1429,12 @@ async function generateShortSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 
-	const promptText = prompt.render(compactionWindowPrompt, {
-		conversation: conversationText,
-		previousSummary: historySummary && escapeSummaryBoundaryTags(historySummary),
-		extraContext: formatAdditionalContext(options?.extraContext),
-		instructions: SHORT_SUMMARY_PROMPT,
-	});
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (historySummary) {
+		promptText += `<previous-summary>\n${escapeSummaryBoundaryTags(historySummary)}\n</previous-summary>\n\n`;
+	}
+	promptText += formatAdditionalContext(options?.extraContext);
+	promptText += SHORT_SUMMARY_PROMPT;
 
 	let outcome: ShortSummaryOutcome;
 	try {
@@ -1855,9 +1827,6 @@ function prepareCompactionUnlabeled(
 // ============================================================================
 
 const TURN_PREFIX_SUMMARIZATION_PROMPT = prompt.render(compactionTurnPrefixPrompt);
-
-const UPDATE_TURN_PREFIX_SUMMARIZATION_PROMPT = prompt.render(compactionTurnPrefixPrompt, { update: true });
-
 function isCodexResponsesModel(model: Model): model is Model<"openai-codex-responses"> {
 	return model.api === "openai-codex-responses";
 }
@@ -2023,12 +1992,7 @@ export async function compact(
 		settings,
 	} = preparation;
 
-	// A separate summarizer can have a much smaller window than the session.
-	// Keep the configured cap, with the same small-window recovery as preparation.
-	const reserveTokens = Math.min(
-		settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
-		resolveBudgetReserveTokens(model.contextWindow || DEFAULT_SUMMARY_INPUT_WINDOW, settings),
-	);
+	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 
 	// Spread `options` rather than copying fields by hand so newly added transport/cursor
 	// options (e.g. `isolateCompactionTransport`, `thinkingLevel`, `oneshotRetry`) can never
@@ -2744,15 +2708,7 @@ export async function compact(
 						summaryOptions,
 					)
 				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(
-				turnPrefixMessages,
-				model,
-				reserveTokens,
-				apiKey,
-				summarySignal,
-				customInstructions,
-				summaryOptions,
-			),
+			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
 		] as const;
 		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
 			splitAbort.abort(error);
@@ -2833,33 +2789,41 @@ export async function compact(
 }
 
 /**
- * Generate a summary for a turn prefix (when splitting a turn). A
- * `promptOverride` replaces only the history prompt: this one tells the
- * summarizer that the rest of the turn is kept.
+ * Generate a summary for a turn prefix (when splitting a turn).
  */
 async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	model: Model,
 	reserveTokens: number,
 	apiKey: ApiKey,
-	signal: AbortSignal,
-	customInstructions: string | undefined,
-	options: SummaryOptions,
+	signal?: AbortSignal,
+	options?: SummaryOptions,
 ): Promise<string> {
-	return foldSummary(
-		{
-			prompt: TURN_PREFIX_SUMMARIZATION_PROMPT,
-			updatePrompt: UPDATE_TURN_PREFIX_SUMMARIZATION_PROMPT,
-			maxTokens: Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS), // Smaller budget for turn prefix
-			oneshotKind: "compaction_turn_prefix",
-			errorPrefix: "Turn prefix summarization failed",
-		},
-		messages,
+	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
+
+	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	const conversationText = serializeConversationForSummary(
+		llmMessages,
+		preferredDialect(model.id),
+		resolveCatalogPolicy(model).classifierCotExtraction === true,
+	);
+	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	const response = await completeSummaryPrompt(
+		promptText,
 		model,
+		maxTokens,
 		apiKey,
 		signal,
-		customInstructions,
-		undefined,
 		options,
+		"compaction_turn_prefix",
 	);
+
+	if (response.stopReason === "error") {
+		throw createSummarizationError("Turn prefix summarization failed", response);
+	}
+	if (response.stopReason === "length") {
+		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
+	}
+
+	return joinTextContent(response.content);
 }

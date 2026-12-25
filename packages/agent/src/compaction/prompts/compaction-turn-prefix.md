@@ -1,10 +1,6 @@
 Turn prefix too large; recent-work suffix retained.
 
-{% if update %}
-MUST update prefix summary in <previous-summary> tags with the next part of the turn above. Preserve its original request and all information still needed; add new progress, decisions, context:
-{% else %}
 MUST summarize prefix for retained suffix:
-{% endif %}
 
 ## Original Request
 

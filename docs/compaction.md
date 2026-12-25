@@ -336,8 +336,6 @@ Final stored summary is merged as:
 <turn prefix summary>
 ```
 
-Both come from the same request path, described next, so the `/compact` focus, a configured `compaction.remoteEndpoint`, and the folding of oversized input apply to each.
-
 ### Summary generation
 
 `compact(...)` builds summaries from serialized conversation text:
@@ -349,17 +347,17 @@ Both come from the same request path, described next, so the `/compact` focus, a
 5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
-Oversized input is summarized in windows. Each request updates the previous summary. Windows normally end between messages. If one serialized message is too large, the next request continues where the last one stopped, preserving whitespace at the split.
+History summaries use windows that normally end between messages. If a single history message is too large, the next window resumes at the exact cut, including any whitespace. Each request makes room for the preceding summary, new text and the output allowance.
 
-Each request counts the previous summary against the model's window and reduces the output allowance when needed to leave room for new text. A context overflow from the provider or remote endpoint halves the rejected input span and retries at the same position. The smaller span limits only new text. When the requested output takes at least as much space as the input fragment, the retry also reduces the output allowance. Each allowance stops shrinking at 1,024 tokens or less.
+When a provider or configured endpoint rejects a history request for exceeding its context, compaction retries the same text with a smaller input or output budget. If a previous summary still cannot fit, it can be summarized in parts once before resuming the unfinished message. An empty or length-limited response cannot replace the history summary.
 
-If the previous summary itself is too large for the model or the server still rejects it at the retry floor, compaction can replay it once as the oldest history entry and summarize it in parts. An empty or length-limited response cannot replace a full summary.
+The prefix of a split turn goes to the local summarizer in one request. An overflow reaches the caller so automatic compaction can try its next configured method.
 
 Prompt selection:
 
 - first compaction: `compaction-summary.md`
 - iterative compaction with prior summary: `compaction-update-summary.md`
-- split-turn second pass: `compaction-turn-prefix.md` (with `update` set for a window that carries the summary of the ones before it)
+- split-turn second pass: `compaction-turn-prefix.md`
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
 

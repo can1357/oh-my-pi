@@ -92,28 +92,32 @@ describe("compaction summary output budget", () => {
 		}
 	});
 
-	test("delivers the requested focus when the split turn is all there is to summarize", async () => {
-		const spy = spyComplete();
-		const focus = "Keep the auth decisions.";
-		await compact(makePreparation({ ...SPLIT_TURN, messagesToSummarize: [] }), sonnet(), "test-key", focus);
-		const [turnPrefix] = spy.mock.calls.map(call => JSON.stringify(call[1].messages));
-		expect(turnPrefix).toContain(TURN_PREFIX_TEXT);
-		expect(turnPrefix).toContain(focus);
-	});
-
-	test("sends a split turn's prefix to the configured remote endpoint", async () => {
-		const local = spyComplete();
-		const { fetch, requests } = captureFetch({ summary: "summary" });
-		const remoteEndpoint = "https://compaction.example.test/summarize";
-		await compact(
-			makePreparation(SPLIT_TURN, { remoteEnabled: true, remoteEndpoint }),
+	test("a failed remote display request leaves the complete local turn prefix intact", async () => {
+		const local = spyComplete(textReply("local prefix summary"));
+		const remote: string[] = [];
+		const result = await compact(
+			makePreparation(
+				{ ...SPLIT_TURN, messagesToSummarize: [] },
+				{
+					remoteEnabled: true,
+					remoteEndpoint: "https://compaction.example.test/summarize",
+				},
+			),
 			sonnet(),
 			"test-key",
 			undefined,
 			undefined,
-			{ fetch },
+			{
+				fetch: async (_url, init) => {
+					remote.push(String(init?.body));
+					return Response.json({ error: "unavailable" }, { status: 503 });
+				},
+			},
 		);
-		expect(local).not.toHaveBeenCalled();
-		expect(requests.filter(request => String(request.body.prompt).includes(TURN_PREFIX_TEXT))).toHaveLength(1);
+		expect(local).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(local.mock.calls[0][1].messages)).toContain(TURN_PREFIX_TEXT);
+		expect(remote).toHaveLength(1);
+		expect(remote[0]).not.toContain(TURN_PREFIX_TEXT);
+		expect(result.summary).toContain("local prefix summary");
 	});
 });

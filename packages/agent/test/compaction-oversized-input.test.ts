@@ -42,12 +42,17 @@ function conversationOf(windows: string[]): string {
 }
 
 /** Limit by prompt characters or, with a reader, prompt plus reserved output tokens. */
-function spyProviderCap(limit: number, answer: (window: number) => string, reader?: Model) {
+function spyProviderCap(
+	cap: number | ((accepted: number) => number),
+	answer: (window: number) => string,
+	reader?: Model,
+) {
 	const tokenizer = reader && new Tokenizer(reader);
 	const accepted: string[] = [];
 	const rejected: number[] = [];
 	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
 		const prompt = promptOf(context);
+		const limit = typeof cap === "number" ? cap : cap(accepted.length);
 		const size = tokenizer
 			? tokenizer.countTokens([...(context.systemPrompt ?? []), prompt], "strict") + (options?.maxTokens ?? 0)
 			: prompt.length;
@@ -178,6 +183,34 @@ describe("summarization input budget", () => {
 		expect(summary).toBe("updated");
 	});
 
+	test("a smaller replica can read a large intermediate summary and resume the unfinished message", async () => {
+		const reader = model(40_000);
+		const request = `BEGIN${" work".repeat(26_000)} END`;
+		const carried = " result".repeat(7_000);
+		const { accepted, rejected } = spyProviderCap(
+			count => (count === 0 ? 40_000 : 8_192),
+			index => (index === 1 ? carried : "updated"),
+			reader,
+		);
+		const summary = await generateSummary(
+			[userMessage(request)],
+			reader,
+			16_384,
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			{
+				summaryMaxTokens: 8_192,
+			},
+		);
+		expect(rejected.length).toBeGreaterThan(0);
+		const spans = accepted.map(prompt => conversationOf([prompt]));
+		expect(spans.join("")).toContain(carried);
+		expect(spans.filter(span => !span.includes(" result")).join("")).toContain(request);
+		expect(summary).toBe("updated");
+	});
+
 	test("preserves blank lines at fragment boundaries and the end of a pasted file", async () => {
 		const request = `BEGIN\n${" line\n\n".repeat(18_000)}END\n`;
 		const spy = spyComplete();
@@ -219,50 +252,50 @@ describe("summarization input budget", () => {
 		expect(accepted.at(-1)).toContain("turn 59");
 	});
 
-	test("folds a split turn's prefix larger than the summarizer window", async () => {
-		// The prefix alone outgrows the window: no earlier history is there to fold instead.
-		let call = 0;
-		const { accepted, rejected } = spyProviderCap(200_000, () => `summary ${++call}`);
-		const result = await compact(
-			makePreparation({ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: turns(30) }),
+	test("a split-turn overflow reaches the fallback after one complete prefix request", async () => {
+		const first = "BEGIN PREFIX";
+		const last = "END PREFIX";
+		const prefix = [userMessage(first + " work".repeat(45_000) + last)];
+		const spy = vi
+			.spyOn(ai, "completeSimple")
+			.mockRejectedValue(new Error("400 prompt is too long: 45000 tokens > 40000 maximum"));
+		const run = compact(
+			makePreparation({ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: prefix }),
 			model(40_000),
 			"test-key",
 		);
-
-		expect(rejected).toEqual([]);
-		// The display summary of the kept messages is requested last.
-		const windows = accepted.slice(0, -1);
-		expect(windows.flatMap(prompt => prompt.match(/turn \d+/g))).toEqual(
-			Array.from({ length: 30 }, (_, i) => `turn ${i}`),
-		);
-		expect(windows[0]).not.toContain("<previous-summary>");
-		expect(windows[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
-		expect(result.summary).toContain(`**Turn Context (split turn):**\n\nsummary ${windows.length}`);
+		await expect(run).rejects.toThrow("prompt is too long");
+		const prompts = promptsOf(spy);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain(first);
+		expect(prompts[0]).toContain(last);
 	});
 
-	test("keeps the end of a single user request when the cut leaves only the assistant response", async () => {
+	test("keeps the end of an oversized user request when the next turn is retained", async () => {
 		const request = `BEGIN${" work".repeat(26_000)}\nDo not publish the changes.`;
-		const entries: SessionEntry[] = [userMessage(request), textReply("Done")].map((message, i) => ({
-			type: "message",
-			id: `m${i}`,
-			parentId: i === 0 ? null : "m0",
-			timestamp: new Date(i).toISOString(),
-			message,
-		}));
+		const entries: SessionEntry[] = [userMessage(request), textReply("Done"), userMessage(" next".repeat(700))].map(
+			(message, i) => ({
+				type: "message",
+				id: `m${i}`,
+				parentId: i === 0 ? null : `m${i - 1}`,
+				timestamp: new Date(i).toISOString(),
+				message,
+			}),
+		);
 		const reader = model(40_000);
 		const preparation = prepareCompaction(
 			entries,
 			{ ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false, keepRecentTokens: 512 },
 			reader,
 		);
-		if (!preparation?.isSplitTurn) throw new Error("Expected a cut inside the first turn");
+		if (!preparation || preparation.isSplitTurn) throw new Error("Expected a cut between turns");
 		const spy = spyComplete();
 		await compact(preparation, reader, "test-key");
 		const windows = promptsOf(spy).slice(0, -1);
 		expect(conversationOf(windows)).toContain(request);
 	});
 
-	test("replans a rejected remote prefix without losing or repeating any part of a message", async () => {
+	test("replans a rejected history window without losing or repeating any part of a message", async () => {
 		const request = `BEGIN${"🌲".repeat(9_000)}\n保留目录\n${"🐝".repeat(9_000)} END`;
 		const reader = model(400_000);
 		const tokenizer = new Tokenizer(reader);
@@ -270,8 +303,12 @@ describe("summarization input budget", () => {
 		const rejected: number[] = [];
 		const result = await compact(
 			makePreparation(
-				{ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: [userMessage(request)] },
-				{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
+				{ messagesToSummarize: [userMessage(request)] },
+				{
+					remoteEnabled: true,
+					remoteEndpoint: "https://compact.example.test/v1/chat/completions",
+					summaryMaxTokens: 8192,
+				},
 			),
 			reader,
 			"key",
@@ -342,11 +379,7 @@ describe("summarization input budget", () => {
 		const tokenizer = new Tokenizer(reader);
 		const spy = spyComplete();
 		const input = " step".repeat(8_000);
-		await compact(
-			makePreparation({ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: [userMessage(input)] }),
-			reader,
-			"key",
-		);
+		await compact(makePreparation({ messagesToSummarize: [userMessage(input)] }), reader, "key");
 		const windows = promptsOf(spy).slice(0, -1);
 		expect(conversationOf(windows)).toContain(input);
 		for (const [, context, options] of spy.mock.calls) {

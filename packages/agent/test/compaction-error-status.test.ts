@@ -145,12 +145,12 @@ describe("compaction error-status propagation", () => {
 });
 
 describe("incomplete summaries", () => {
-	test("a remote length stop rejects the split prefix even if the endpoint returned text", async () => {
+	test("a remote length stop rejects the history summary even if the endpoint returned text", async () => {
 		const { fetch, requests } = captureFetch({
 			choices: [{ finish_reason: "length", message: { content: "The remaining work is to" } }],
 		});
 		const preparation = makePreparation(
-			{ ...SPLIT_TURN, messagesToSummarize: [] },
+			{},
 			{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
 		);
 		const run = compact(preparation, sonnet(), "key", undefined, undefined, { fetch });
