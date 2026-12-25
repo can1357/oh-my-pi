@@ -133,10 +133,10 @@ export class PtyConsoleModel {
 	/** The last key pressed and not reported released, and when (epoch ms). */
 	#pressed: string | undefined;
 	#pressedAt = 0;
-	/** The key that answered the question, while it may be held: its auto-repeat is not for the program. */
-	#answeredBy: string | undefined;
-	/** Whether {@link #answeredBy} came once more since: by hand, or as the start of its auto-repeat. */
-	#answerCameAgain = false;
+	/** The key that last opened or closed the question, while it may be held: its auto-repeat is for neither the question nor the program. */
+	#toggledBy: string | undefined;
+	/** Whether {@link #toggledBy} came once more since: by hand, or as the start of its auto-repeat. */
+	#toggleCameAgain = false;
 	readonly #replay: PtyReplay;
 	readonly #handlers: PtyConsoleHandlers;
 	#cols = 0;
@@ -235,20 +235,21 @@ export class PtyConsoleModel {
 		if (this.state() !== "running") return false;
 		const gap = this.#pressGap(key);
 		const held = key.kind === "repeat" || gap < KEY_REPEAT_GAP_MS;
+		// Tern has the button instead, and keeps F12 for itself.
+		const asks = !nativeRendering() && matchesAnyKey(key, appConsoleKillKeys());
 		if (this.killQuestion() !== undefined) {
 			if (key.kind !== "release") {
-				this.#answerKey(key, held);
-				if (this.killQuestion() === undefined) {
-					this.#answeredBy = key.id;
-					this.#answerCameAgain = false;
-				}
+				this.#answerKey(key, held, asks && this.#repeatsToggle(key, gap, asks));
+				if (this.killQuestion() === undefined) this.#toggled(key);
 			}
 			return true;
 		}
-		if (this.#repeatsAnswer(key, gap)) return true;
-		// Tern has the button instead, and keeps F12 for itself.
-		if (!nativeRendering() && matchesAnyKey(key, appConsoleKillKeys())) {
-			if (!held) this.askKill();
+		if (this.#repeatsToggle(key, gap, asks)) return true;
+		if (asks) {
+			if (!held) {
+				this.askKill();
+				this.#toggled(key);
+			}
 			return true;
 		}
 		const bytes = ptyKeyBytes(key, this.#replay.applicationCursorKeys());
@@ -291,28 +292,35 @@ export class PtyConsoleModel {
 		return gap;
 	}
 
+	/** `key` opened or closed the question, and may still be held. */
+	#toggled(key: KeyEvent): void {
+		this.#toggledBy = key.id;
+		this.#toggleCameAgain = false;
+	}
+
 	/**
-	 * Whether `key` is the auto-repeat of the key that answered the question. Most terminals report neither
-	 * repeats nor releases: there the first repeat looks like a second press by hand. Escape and Enter pass
-	 * then, since losing one meant for the program is worse than one too many; any other key may end the
-	 * program (`Ctrl+C`), so its first press is dropped. Only presses in quick succession after it are repeats.
+	 * Whether `key` is the auto-repeat of the key that opened or closed the question. Most terminals report
+	 * neither repeats nor releases: there the first repeat looks like a second press by hand. Escape and Enter
+	 * pass then, since losing one meant for the program is worse than one too many. Any other key may end the
+	 * program (`Ctrl+C`), and a Force kill key (`asks`) is never the program's but would answer or reopen the
+	 * question, so their first press is dropped. Only presses in quick succession after it are repeats.
 	 */
-	#repeatsAnswer(key: KeyEvent, gap: number): boolean {
-		if (key.id !== this.#answeredBy) {
+	#repeatsToggle(key: KeyEvent, gap: number, asks: boolean): boolean {
+		if (key.id !== this.#toggledBy) {
 			// Pressing another key ends the auto-repeat; letting go of one does not.
-			if (key.kind !== "release") this.#answeredBy = undefined;
+			if (key.kind !== "release") this.#toggledBy = undefined;
 			return false;
 		}
 		if (key.kind === "repeat") return true;
-		const safe = key.id === "escape" || key.id === "enter";
+		const safe = !asks && (key.id === "escape" || key.id === "enter");
 		if (key.kind === "press") {
-			if (!this.#answerCameAgain && gap < KEY_REPEAT_DELAY_MS) {
-				this.#answerCameAgain = true;
+			if (!this.#toggleCameAgain && gap < KEY_REPEAT_DELAY_MS) {
+				this.#toggleCameAgain = true;
 				return !safe;
 			}
-			if (this.#answerCameAgain && gap < (safe ? KEY_REPEAT_GAP_MS : UNSAFE_KEY_REPEAT_GAP_MS)) return true;
+			if (this.#toggleCameAgain && gap < (safe ? KEY_REPEAT_GAP_MS : UNSAFE_KEY_REPEAT_GAP_MS)) return true;
 		}
-		this.#answeredBy = undefined;
+		this.#toggledBy = undefined;
 		return false;
 	}
 
@@ -320,9 +328,12 @@ export class PtyConsoleModel {
 		this.#ignoreKeysUntil = Date.now() + APPROVE_ARM_MS;
 	}
 
-	/** `held`: the key is an auto-repeat, so it was not pressed for this question. */
-	#answerKey(key: KeyEvent, held: boolean): void {
-		if (matchesSelectCancel(key)) {
+	/**
+	 * `held`: the key is an auto-repeat, so it was not pressed for this question.
+	 * `opener`: it is the auto-repeat of the Force kill key that opened it, which answers nothing.
+	 */
+	#answerKey(key: KeyEvent, held: boolean, opener: boolean): void {
+		if (!opener && matchesSelectCancel(key)) {
 			if (!held) this.answerKill("keep");
 			return;
 		}
@@ -331,6 +342,7 @@ export class PtyConsoleModel {
 			this.#holdKeys();
 			return;
 		}
+		if (opener) return;
 		switch (selectKeyId(key)) {
 			case "left":
 			case "up":

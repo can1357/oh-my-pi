@@ -344,26 +344,58 @@ describe("the console's Force kill question", () => {
 			model.dispose();
 		});
 
-		it("does not answer a new question with a held Esc that is also the Force kill key", () => {
-			setKeybindings(KeybindingsManager.inMemory({ "app.console.kill": "esc" }));
-			try {
-				const { model, input, kill, press, pause } = openModel();
-				model.askKill();
-				pause();
-				press("escape");
-				expect(model.killQuestion()).toBeUndefined();
-				pause(600);
+		describe.each(["escape", "ctrl+c", "enter"] as const)("with Force kill on %s, which also answers", key => {
+			beforeEach(() => {
+				setKeybindings(KeybindingsManager.inMemory({ "app.console.kill": key }));
+			});
+
+			afterEach(() => {
+				setKeybindings(KeybindingsManager.inMemory());
+			});
+
+			/** Hold `key`, already pressed once, through its repeat delay and 60 repeats. */
+			function hold(
+				console: { model: PtyConsoleModel; press(id: string): void; pause(ms: number): void },
+				question: "keep" | undefined,
+			) {
+				console.pause(600);
 				for (let held = 0; held < 60; held++) {
-					press("escape");
-					expect(model.killQuestion()).toBe("keep");
-					pause(33);
+					console.press(key);
+					expect(console.model.killQuestion()).toBe(question);
+					console.pause(33);
 				}
+			}
+
+			it("keeps the question open while the key that opened it is held", () => {
+				const console = openModel();
+				const { model, input, kill, press, pause } = console;
+				press(key);
+				hold(console, "keep");
+				// Pressed again after letting go, it answers.
+				pause(700);
+				press(key);
+				expect(model.killQuestion()).toBeUndefined();
 				expect(kill).not.toHaveBeenCalled();
 				expect(input).toEqual([]);
 				model.dispose();
-			} finally {
-				setKeybindings(KeybindingsManager.inMemory());
-			}
+			});
+
+			it("keeps the question closed while the key that declined it is held", () => {
+				const console = openModel();
+				const { model, input, kill, press, pause } = console;
+				model.askKill();
+				pause();
+				press(key);
+				expect(model.killQuestion()).toBeUndefined();
+				hold(console, undefined);
+				// Pressed again after letting go, it asks again.
+				pause(700);
+				press(key);
+				expect(model.killQuestion()).toBe("keep");
+				expect(kill).not.toHaveBeenCalled();
+				expect(input).toEqual([]);
+				model.dispose();
+			});
 		});
 	});
 
