@@ -99,9 +99,10 @@ export async function preparePrompt(context: Context, resume: boolean) {
 		blocks.push(...turnParts(messages[i]!, messages.length - start > 1));
 	}
 	if (blocks.length === pending) throw new Error("The agy prompt is empty.");
-	const { text, replay, dir } = await materializePrompt(blocks, replayEnd);
+	const { text, replay, dir, images } = await materializePrompt(blocks, replayEnd);
 	return {
 		attachmentDir: dir,
+		images,
 		content: replay ? prompt.render(replayTemplate, { replay, message: text }).trimEnd() : text,
 		async dispose() {
 			if (dir) await fs.rm(dir, { recursive: true, force: true });

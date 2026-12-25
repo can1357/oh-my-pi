@@ -157,7 +157,15 @@ for await (const chunk of Bun.stdin.stream()) {
 		const params = message.params ?? {};
 		await record({ type: "rpc", method, params });
 		if (method === "initialize") {
-			send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+			send({
+				id: message.id,
+				result: {
+					protocolVersion: 1,
+					agentCapabilities: {
+						promptCapabilities: { image: !(await Bun.file(path.join(os.homedir(), "no-images")).exists()) },
+					},
+				},
+			});
 			continue;
 		}
 		if (method === "session/new") {
@@ -223,26 +231,51 @@ for await (const chunk of Bun.stdin.stream()) {
 					"logs",
 					"transcript.jsonl",
 				);
-				const row = {
-					type_name: "research",
-					role: "HubProbe",
-					initial_prompt: "Report a finding",
-					conversation_id,
-					log_uri: `file://${log}`,
-				};
+				const args = { TypeName: "research", Role: "HubProbe", Prompt: "Report a finding" };
+				const parentLog = log.replace(conversation_id, sessionId);
+				await Bun.write(
+					parentLog,
+					[
+						{ type: "USER_INPUT", step_index: 0 },
+						{
+							type: "PLANNER_RESPONSE",
+							source: "MODEL",
+							step_index: 1,
+							tool_calls: [
+								{
+									name: "invoke_subagent",
+									args: Object.fromEntries(Object.entries(args).map(([k, v]) => [k, JSON.stringify(v)])),
+								},
+							],
+						},
+						{
+							type: "GENERIC",
+							source: "MODEL",
+							step_index: 2,
+							status: "DONE",
+							content: `Created the following subagent:\n${JSON.stringify({ conversationId: conversation_id })}`,
+						},
+					]
+						.map(r => JSON.stringify(r))
+						.join("\n") + "\n",
+				);
 				tool("invoke_subagent", "pending");
 				const update = {
 					sessionUpdate: "tool_call_update",
 					toolCallId: "invoke_subagent",
 					status: "completed",
-					rawInput: { subagents: [row] },
+					rawInput: args,
 				};
 				send({ method: "session/update", params: { sessionId, update } });
 				send({ method: "session/update", params: { sessionId, update } });
 				await Bun.write(
 					log,
 					[
-						{ source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "hidden" },
+						{
+							source: "SYSTEM",
+							type: "SYSTEM_MESSAGE",
+							content: `[Message] timestamp=now sender=${sessionId} priority=HIGH content=hidden`,
+						},
 						{
 							type: "PLANNER_RESPONSE",
 							status: "DONE",
@@ -261,6 +294,14 @@ for await (const chunk of Bun.stdin.stream()) {
 						.join("\n") + "\n",
 				);
 				finishText(message.id, "HUB_PARENT_RESULT");
+				return;
+			}
+			if (input === "echo after finish" || input === "new after finish") {
+				text("yes");
+				text("yes");
+				tool("finish", "pending");
+				tool("finish", "completed");
+				finishText(message.id, input === "echo after finish" ? "\n\nyes" : "\n\nno");
 				return;
 			}
 			if (input === "hold") {

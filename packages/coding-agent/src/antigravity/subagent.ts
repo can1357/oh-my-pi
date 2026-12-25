@@ -38,6 +38,85 @@ export function nativeSubagents(input: unknown): NativeSubagentSpec[] {
 	return specs;
 }
 
+function transcriptPath(home: string, id: string) {
+	return path.join(home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript.jsonl");
+}
+
+// agy serializes planner arguments separately as JSON strings in its transcript.
+function argument(value: unknown): string {
+	if (typeof value !== "string") return "";
+	if (!value.startsWith('"')) return value;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return typeof parsed === "string" ? parsed : "";
+	} catch {
+		return "";
+	}
+}
+
+// Newer ACP builds send only the invocation arguments. The matching GENERIC step
+// in the parent's transcript contains the child id, in planner tool-call order.
+export async function loggedSubagents(
+	home: string,
+	parent: string,
+	seen: ReadonlySet<string>,
+): Promise<NativeSubagentSpec[]> {
+	if (!idPattern.test(parent)) return [];
+	const file = Bun.file(transcriptPath(home, parent));
+	if (!(await file.exists())) return [];
+	const size = file.size;
+	const start = Math.max(0, size - 8 * 1024 * 1024);
+	const lines = (await file.slice(start, size).text()).split("\n");
+	const found: NativeSubagentSpec[] = [];
+	let calls: unknown[] = [];
+	let firstStep = 0;
+	for (let i = start ? 1 : 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (!line) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!isRecord(row)) continue;
+		if (row.type === "USER_INPUT") {
+			found.length = 0;
+			calls = [];
+			continue;
+		}
+		if (row.source !== "MODEL" || typeof row.step_index !== "number") continue;
+		if (row.type === "PLANNER_RESPONSE") {
+			calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+			firstStep = row.step_index + 1;
+			continue;
+		}
+		if (row.type !== "GENERIC" || row.status !== "DONE" || typeof row.content !== "string") continue;
+		const call = calls[row.step_index - firstStep];
+		if (!isRecord(call) || call.name !== "invoke_subagent" || !isRecord(call.args)) continue;
+		const id = row.content.match(
+			/(?:^|\n)Created the following subagent:\s*\{\s*"conversationId":\s*"([a-f\d-]+)"/i,
+		)?.[1];
+		if (!id || !idPattern.test(id) || id === parent || seen.has(id)) continue;
+		const typeName = argument(call.args.TypeName);
+		if (!typeName) continue;
+		found.push({
+			conversationId: id,
+			typeName,
+			role: argument(call.args.Role) || typeName,
+			prompt: argument(call.args.Prompt),
+		});
+	}
+	const linked: NativeSubagentSpec[] = [];
+	for (const spec of found) {
+		const child = Bun.file(transcriptPath(home, spec.conversationId));
+		if (!(await child.exists())) continue;
+		const first = (await child.slice(0, 4096).text()).split("\n", 1)[0];
+		if (first.includes(` sender=${parent} `)) linked.push(spec);
+	}
+	return linked;
+}
+
 interface TranscriptState {
 	calls: { id: string; name: string }[];
 	sent: string;
@@ -80,7 +159,7 @@ function appendStep(
 			content.push({ type: "toolCall", id, name, arguments: args });
 			agent.setActivity(`tool ${name}`);
 			const message = args.Message ?? args.message;
-			if (name === "send_message" && typeof message === "string") state.sent = message;
+			if (name === "send_message") state.sent = argument(message);
 		}
 	const tools = content.some(block => block.type === "toolCall");
 	const input = numberField(row.input_tokens),
@@ -151,16 +230,7 @@ async function mirror(agent: ExtensionAgentRunContext, file: string, model: stri
 
 export function startNativeSubagentMirror(owner: SubagentOwner, spec: NativeSubagentSpec, accountHome: string) {
 	if (!owner.startAgent || !idPattern.test(spec.conversationId)) return;
-	const file = path.join(
-		accountHome,
-		".gemini",
-		"antigravity-cli",
-		"brain",
-		spec.conversationId,
-		".system_generated",
-		"logs",
-		"transcript.jsonl",
-	);
+	const file = transcriptPath(accountHome, spec.conversationId);
 	const name = spec.role.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 48) || spec.typeName;
 	const registration = owner.startAgent(
 		{ name, agent: spec.typeName, description: spec.role, task: spec.prompt, model: owner.model },

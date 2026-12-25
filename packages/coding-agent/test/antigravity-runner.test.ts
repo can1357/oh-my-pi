@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 interface AcpEvent {
 	type: string;
 	method?: string;
-	params: { configId?: string; value?: string };
+	params: { configId?: string; value?: string; prompt?: unknown[] };
 }
 
 interface Scenario {
@@ -13,6 +13,8 @@ interface Scenario {
 	efforts?: string[];
 	previous?: string;
 	image?: boolean;
+	vision?: boolean;
+	noImageCapability?: boolean;
 	retain?: boolean;
 	stateKeys?: string[];
 	replacePrevious?: string;
@@ -24,12 +26,14 @@ interface Scenario {
 
 async function run(options: Scenario) {
 	await using tmp = await TempDir.create("antigravity-acp-runner-");
+	if (options.noImageCapability) await Bun.write(tmp.join("no-images"), "1");
 	if (options.missingId) await Bun.write(tmp.join("missing-id"), "1");
 	const child = Bun.spawn(
 		[
 			process.execPath,
 			"-e",
 			`import { runAcp } from "./src/antigravity/native";
+import {preparePrompt} from "./src/antigravity/stream";
 const options = await Bun.stdin.json();
 const home = process.env.HOME;
 const sessions = new Map();
@@ -38,12 +42,13 @@ let previous = options.previous;
 for (let index = 0; index < options.prompts.length; index++) {
 	const controller = new AbortController();
 	const deltas = [], sessionIds = [], tools = [];
-	try {
-		const result = await runAcp({
+	const input=options.vision?await preparePrompt({messages:[{role:"user",timestamp:0,content:[{type:"text",text:options.prompts[index]},{type:"image",mimeType:"image/png",data:btoa("test-image")},{type:"text",text:"end"}]}]},false):undefined;
+ try {
+  const result = await runAcp({
 			account: { home, id: "probe", email: "probe@example.com" },
 			cwd: home, model: "test-model", effort: options.efforts?.[index] ?? "high",
 			previous, stateKey: options.stateKeys?.[index] ?? "runner", sessions: options.retain ? sessions : undefined,
-			signal: controller.signal, prompt: options.prompts[index],
+			signal: controller.signal, prompt: options.prompts[index]==="redacted"?"redacted":input?.content??options.prompts[index],images:input?.images,attachmentDir:input?.attachmentDir,
 			onSession(id) { sessionIds.push(id); },
 			onImageTool: options.image ? state => tools.push(state) : undefined,
 			onText(delta) { deltas.push(delta); if (options.cancelOnText) controller.abort(new Error("cancelled by reader")); },
@@ -54,7 +59,7 @@ for (let index = 0; index < options.prompts.length; index++) {
 	} catch (error) {
 		turns.push({ error: error.message, deltas, sessionIds, tools });
 		break;
-	}
+	}finally{await input?.dispose();}
 }
 console.log(JSON.stringify({ turns, retained: sessions.size }));
 for (const host of sessions.values()) host.close();`,
@@ -92,6 +97,26 @@ for (const host of sessions.values()) host.close();`,
 	const parsed = JSON.parse(stdout) as { turns: any[]; retained: number };
 	return { turns: parsed.turns, retained: parsed.retained, events };
 }
+
+test("vision sends bytes in place and honors removed markers and hosts without image support", async () => {
+	const { events } = await run({ prompts: ["input", "redacted"], vision: true, retain: true });
+	const calls = events.filter(e => e.method === "session/prompt");
+	expect(calls[0]?.params.prompt).toEqual([
+		{ type: "text", text: "input\n\n" },
+		{ type: "image", mimeType: "image/png", data: btoa("test-image") },
+		{ type: "text", text: "\n\nend" },
+	]);
+	expect(calls[1]?.params.prompt).toEqual([{ type: "text", text: "redacted" }]);
+	const legacy = await run({ prompts: ["input"], vision: true, noImageCapability: true });
+	expect(legacy.events.find(e => e.method === "session/prompt")?.params.prompt).toEqual([
+		{ type: "text", text: expect.stringContaining("image-1.png") },
+	]);
+});
+
+test("discard the terminal finish echo, not repeated stream chunks or a distinct final answer", async () => {
+	const response = await run({ prompts: ["echo after finish", "new after finish"], retain: true });
+	expect(response.turns.map(t => t.deltas.join(""))).toEqual(["yesyes", "yesyes\n\nno"]);
+});
 
 test("persistent ACP reuses one host and applies new effort on a warm turn", async () => {
 	const outcome = await run({ prompts: ["first", "second"], efforts: ["high", "low"], retain: true });

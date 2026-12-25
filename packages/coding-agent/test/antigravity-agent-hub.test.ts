@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { subagentProfiles } from "../src/antigravity/profiles";
-import { nativeSubagents } from "../src/antigravity/subagent";
+import { loggedSubagents, nativeSubagents } from "../src/antigravity/subagent";
 import { loadBundledAgents } from "../src/task/agents";
 import { getTestModel } from "./helpers/model-fixtures";
 
@@ -38,6 +38,57 @@ test("bundled roles and newly created project agents keep their prompts and cons
 	expect(updated.get("local-check")).toContain("tools: [run_command, view_file]");
 	expect(updated.get("limited")).toContain("tools: []");
 	expect(updated.has("../unsafe")).toBe(false);
+});
+
+test("parent logs bind parallel tool results to their calls, not stale or unrelated conversations", async () => {
+	await using tmp = await TempDir.create("agy-parent-");
+	const parent = crypto.randomUUID(),
+		a = crypto.randomUUID(),
+		b = crypto.randomUUID(),
+		foreign = crypto.randomUUID();
+	const log = (id: string) =>
+		tmp.join(".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript.jsonl");
+	const call = (name: string) => ({
+		name: "invoke_subagent",
+		args: { TypeName: JSON.stringify(name), Prompt: JSON.stringify("report"), Role: JSON.stringify("child " + name) },
+	});
+	const result = (step_index: number, id: string) => ({
+		type: "GENERIC",
+		source: "MODEL",
+		step_index,
+		status: "DONE",
+		content: `Created At: now\nCreated the following subagent:\n{\n "conversationId":  "${id}"\n}`,
+	});
+	const planner = {
+		source: "MODEL",
+		type: "PLANNER_RESPONSE",
+		step_index: 3,
+		tool_calls: [call("scout"), { name: "view_file" }, call("task"), call("foreign")],
+	};
+	const rows = [
+		planner,
+		result(4, b),
+		{ type: "USER_INPUT" },
+		planner,
+		result(4, a),
+		result(5, b),
+		result(6, b),
+		result(7, foreign),
+	];
+	await Bun.write(log(parent), rows.map(r => JSON.stringify(r)).join("\n") + '\n{"step');
+	for (const id of [a, b, foreign])
+		await Bun.write(
+			log(id),
+			JSON.stringify({
+				type: "SYSTEM_MESSAGE",
+				content: `[Message] timestamp=now sender=${id === foreign ? b : parent} priority=HIGH content=report`,
+			}),
+		);
+	expect(await loggedSubagents(tmp.path(), parent, new Set())).toEqual([
+		{ conversationId: a, typeName: "scout", prompt: "report", role: "child scout" },
+		{ conversationId: b, typeName: "task", prompt: "report", role: "child task" },
+	]);
+	expect(await loggedSubagents(tmp.path(), parent, new Set([a, b]))).toEqual([]);
 });
 
 test("native child logs resolve by conversation only, never an arbitrary path", () => {

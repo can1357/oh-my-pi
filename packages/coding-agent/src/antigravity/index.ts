@@ -204,6 +204,7 @@ async function send(request: ChatRequest, prefix: string, responseId?: string) {
 					signal,
 					prompt: content,
 					attachmentDir: input.attachmentDir,
+					images: input.images,
 					previous,
 					stateKey: prefix,
 					sessions: options.providerSessionState,

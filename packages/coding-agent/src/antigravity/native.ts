@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 
 import * as path from "node:path";
-import type { ProviderSessionState } from "@oh-my-pi/pi-ai";
-import { acquireFileLock, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import type { ImageContent, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { acquireFileLock, isEnoent, isRecord, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import {
 	ClientSideConnection,
 	ndJsonStream,
@@ -23,7 +23,7 @@ import researchAgent from "./research-agent.md" with { type: "text" };
 import { numberField } from "./parse";
 import type { NativeSubagentSpec, SubagentOwner } from "./owners";
 import { subagentProfiles } from "./profiles";
-import { nativeSubagents } from "./subagent";
+import { loggedSubagents, nativeSubagents } from "./subagent";
 import { childProcessOptions, killChildProcess } from "./process";
 
 export interface NativeResult {
@@ -49,6 +49,7 @@ interface PrintRun {
 	signal?: AbortSignal;
 	prompt: string;
 	attachmentDir?: string;
+	images?: { label: string; image: ImageContent }[];
 	previous?: string;
 	stateKey?: string;
 	sessions?: Map<string, ProviderSessionState>;
@@ -59,12 +60,33 @@ interface PrintRun {
 	onSubagent?(spec: NativeSubagentSpec, accountHome: string): void;
 }
 
+// The host can edit or remove attachment markers in onPayload. Send bytes only for surviving markers.
+function promptBlocks(turn: PrintRun, acceptsImages: boolean): ContentBlock[] {
+	const blocks: ContentBlock[] = [];
+	let cursor = 0;
+	if (acceptsImages && turn.images) {
+		for (const { label, image } of turn.images) {
+			const at = turn.prompt.indexOf(label, cursor);
+			if (at < 0) continue;
+			if (at > cursor) blocks.push({ type: "text", text: turn.prompt.slice(cursor, at) });
+			blocks.push({ type: "image", mimeType: image.mimeType, data: image.data });
+			cursor = at + label.length;
+		}
+	}
+	if (cursor < turn.prompt.length || !blocks.length) blocks.push({ type: "text", text: turn.prompt.slice(cursor) });
+	return blocks;
+}
+
 interface ActiveTurn {
+	finished?: boolean;
+	lastChunk?: string;
 	turn: PrintRun;
 	hasText: boolean;
 	notice: string;
 	contextTokens: number;
 	failure?: Error;
+	children?: Set<string>;
+	reading?: Promise<void>;
 }
 
 const IDLE_STOP_MS = 10 * 60_000;
@@ -133,6 +155,7 @@ class AcpHost implements ProviderSessionState {
 	#ready = false;
 	#closed = false;
 	#loading = false;
+	#acceptsImages = false;
 	#idle?: ReturnType<typeof setTimeout>;
 	#toolNames = new Map<string, string>();
 
@@ -209,6 +232,22 @@ class AcpHost implements ProviderSessionState {
 		);
 	}
 
+	#publish(active: ActiveTurn, specs: NativeSubagentSpec[]) {
+		for (const spec of specs) {
+			if (this.#subagentsSeen.has(spec.conversationId)) continue;
+			this.#subagentsSeen.add(spec.conversationId);
+			active.turn.onSubagent?.(spec, this.#account.home);
+		}
+	}
+	async #readChildren(active: ActiveTurn) {
+		try {
+			const specs = await loggedSubagents(this.#account.home, this.#sessionId, this.#subagentsSeen);
+			if (this.#active === active) this.#publish(active, specs);
+		} catch (error) {
+			logger.warn("Could not read Antigravity subagent records", { error: String(error) });
+		}
+	}
+
 	#update({ sessionId, update }: SessionNotification) {
 		const active = this.#active;
 		if (!active || this.#loading || this.#closed || sessionId !== this.#sessionId) return;
@@ -217,6 +256,14 @@ class AcpHost implements ProviderSessionState {
 			if (active.notice || text.startsWith("⚠")) active.notice += text;
 			else {
 				if (/\S/.test(text)) active.hasText = true;
+				// Some ACP models repeat the last answer as a new paragraph after finish.
+				if (
+					active.finished &&
+					text.startsWith("\n\n") &&
+					(text === active.lastChunk || text.slice(2) === active.lastChunk)
+				)
+					return;
+				active.lastChunk = text;
 				active.turn.onText(text);
 			}
 			return;
@@ -231,12 +278,22 @@ class AcpHost implements ProviderSessionState {
 		}
 		if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
 		const name = this.#nativeName(update);
-		if (update.sessionUpdate === "tool_call") this.#toolNames.set(update.toolCallId, name);
+		if (update.sessionUpdate === "tool_call") {
+			this.#toolNames.set(update.toolCallId, name);
+			active.finished = false;
+		}
+		if (name === "finish" && update.status === "completed") active.finished = true;
 		if (active.turn.onSubagent && update.status !== "failed") {
-			for (const spec of nativeSubagents(update.rawInput)) {
-				if (this.#subagentsSeen.has(spec.conversationId)) continue;
-				this.#subagentsSeen.add(spec.conversationId);
-				active.turn.onSubagent(spec, this.#account.home);
+			const direct = nativeSubagents(update.rawInput);
+			this.#publish(active, direct);
+			if (name === "invoke_subagent" && update.status === "completed" && !direct.length) {
+				active.children ??= new Set();
+				if (!active.children.has(update.toolCallId)) {
+					active.children.add(update.toolCallId);
+					active.reading ??= this.#readChildren(active).finally(() => {
+						active.reading = undefined;
+					});
+				}
 			}
 		}
 		if (name !== "generate_image" || !active.turn.onImageTool) return;
@@ -312,6 +369,8 @@ class AcpHost implements ProviderSessionState {
 				clientInfo: await officialClientInfo(this.#account.home),
 			});
 			if (init.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version: ${init.protocolVersion}`);
+			const caps = init.agentCapabilities?.promptCapabilities;
+			this.#acceptsImages = isRecord(caps) && caps.image === true;
 			const workspace = { cwd: this.#cwd, mcpServers: [] };
 			if (turn.previous) {
 				this.#sessionId = turn.previous;
@@ -355,8 +414,13 @@ class AcpHost implements ProviderSessionState {
 			turn.signal?.throwIfAborted();
 			await this.#configure(turn);
 			initialized();
-			const prompt: ContentBlock[] = [{ type: "text", text: turn.prompt }];
+			const prompt = promptBlocks(turn, this.#acceptsImages);
+			const seen = this.#subagentsSeen.size;
 			const response = await this.#connection!.prompt({ sessionId: this.#sessionId, prompt });
+			if (active.children) {
+				await active.reading;
+				if (this.#subagentsSeen.size - seen < active.children.size) await this.#readChildren(active);
+			}
 			turn.signal?.throwIfAborted();
 			if (active.failure) throw active.failure;
 			if (response.stopReason === "cancelled") throw new Error("Antigravity cancelled the request.");

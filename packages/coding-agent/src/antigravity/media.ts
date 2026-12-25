@@ -66,6 +66,7 @@ export async function materializePrompt(parts: PromptPart[], replayEnd: number) 
 	const texts: string[] = [];
 	let replay = "";
 	let dir: string | undefined;
+	let images: { label: string; image: ImageContent }[] | undefined;
 	try {
 		for (const [index, part] of parts.entries()) {
 			if (index === replayEnd && replayEnd > 0) {
@@ -81,18 +82,18 @@ export async function materializePrompt(parts: PromptPart[], replayEnd: number) 
 			const preview = !target && part.type === "video" ? part.preview : undefined;
 			if (!target && !preview && index >= replayEnd)
 				throw new Error("Attach an available local video in a supported format or provide a preview.");
-			texts.push(
-				prompt
-					.render(attachmentTemplate, {
-						preview: Boolean(preview),
-						type: part.type,
-						rate: part.type === "audio" && part.format?.sampleRate,
-						path: preview ? await stageImage(dir, index, preview) : target,
-					})
-					.trimEnd(),
-			);
+			const label = prompt
+				.render(attachmentTemplate, {
+					preview: Boolean(preview),
+					type: part.type,
+					rate: part.type === "audio" && part.format?.sampleRate,
+					path: preview ? await stageImage(dir, index, preview) : target,
+				})
+				.trimEnd();
+			texts.push(label);
+			if (part.type === "image") (images ??= []).push({ label, image: part });
 		}
-		return { text: texts.join("\n\n"), replay, dir };
+		return { text: texts.join("\n\n"), replay, dir, images };
 	} catch (error) {
 		if (dir) await fs.rm(dir, { recursive: true, force: true });
 		throw error;
