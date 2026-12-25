@@ -14,8 +14,8 @@
  * {@link AUTO_LADDER} from whole text toward one-line summaries until the
  * rendering fits; when the tersest rung still overflows, blocks drop from the
  * middle of the conversation outward, agent work before user prompts, and
- * each dropped run leaves a marker counting what it held. A block too large to
- * show even alone is left out before any that fits.
+ * each dropped run leaves a marker counting what it held. A block no choice of
+ * drops could show is left out before any that fits.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
@@ -649,8 +649,8 @@ function indent(text: string): string {
 /**
  * The lines of `blocks` within `room` characters, with how many records were
  * dropped: blocks nearest the middle go first, prompts after agent work, and
- * each dropped run becomes one marker of at most `markerChars`. A block too
- * large for `room` alone is left out before any of them.
+ * each dropped run becomes one marker of at most `markerChars`. A block no
+ * choice of drops could show is left out before any of them.
  */
 function dropToFit(blocks: readonly Block[], room: number, markerChars: number): { lines: string[]; omitted: number } {
 	const count = blocks.length;
@@ -660,13 +660,18 @@ function dropToFit(blocks: readonly Block[], room: number, markerChars: number):
 	let omitted = 0;
 	if (size > room) {
 		const middle = (count - 1) / 2;
-		const distance = (index: number) => {
-			// A block too large to show even alone, between markers for the rest, goes before any that fits.
-			const gapsBeside = Number(index > 0) + Number(index < count - 1);
-			if (blocks[index].text.length + 1 + gapsBeside * markerChars > room) return -1;
-			return Math.abs(index - middle) / count + (blocks[index].prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
-		};
-		const order = Array.from(blocks.keys()).sort((a, b) => distance(a) - distance(b));
+		let before = 0;
+		const distance = blocks.map((block, index) => {
+			const chars = block.text.length + 1;
+			const after = size - before - chars;
+			// The least room that shows this block: each side of it whole or as one marker, whichever is shorter.
+			const least = chars + Math.min(before, markerChars) + Math.min(after, markerChars);
+			before += chars;
+			// No choice of drops shows it, so it must not cost the blocks that fit their place.
+			if (least > room) return -1;
+			return Math.abs(index - middle) / count + (block.prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
+		});
+		const order = Array.from(blocks.keys()).sort((a, b) => distance[a] - distance[b]);
 		let gaps = 0;
 		for (const index of order) {
 			if (size + gaps * markerChars <= room) break;
