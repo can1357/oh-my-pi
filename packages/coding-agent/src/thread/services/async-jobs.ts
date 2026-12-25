@@ -255,7 +255,12 @@ function recordSettledWire(manager: AsyncJobManager, wire: AsyncJobWire): void {
 }
 
 function trackRunningJob(manager: AsyncJobManager, job: AsyncJob): void {
-	if (job.status !== "running" || trackedJobs.has(job)) return;
+	if (
+		trackedJobs.has(job) ||
+		(job.status !== "running" && !(job.status === "cancelled" && job.endTime === undefined))
+	) {
+		return;
+	}
 	trackedJobs.add(job);
 	let pending = pendingJobs.get(manager);
 	if (!pending) {

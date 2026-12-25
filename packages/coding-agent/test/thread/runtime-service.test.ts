@@ -416,6 +416,44 @@ describe("runtime thread services: async jobs", () => {
 		expect(await mainSide.promise).toBe(ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 	});
 
+	it("waits for a cancelled shell child read after cancel() to settle with its final output", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		const gate = Promise.withResolvers<string>();
+		const id = manager.register("bash", "child", () => gate.promise, {
+			ownerId: "Worker",
+			origin: "shellChild",
+		});
+
+		expect(manager.cancel(id)).toBe(true);
+		const awaited = probe("awaitJob", manager, id);
+		await probe("noop");
+		gate.resolve("final line");
+
+		expect(await awaited).toMatchObject({
+			status: "cancelled",
+			resultText: "final line",
+		});
+
+		// With immediate eviction, a cancelled job first read before settlement must still hydrate its final row.
+		const evicting = newManager({ retentionMs: 0 });
+		const evictedGate = Promise.withResolvers<string>();
+		const evictedId = evicting.register("bash", "child", () => evictedGate.promise, {
+			id: "evicted-child",
+			ownerId: "Worker",
+			origin: "shellChild",
+		});
+		expect(evicting.cancel(evictedId)).toBe(true);
+		await probe("holdJob", evicting, evictedId);
+		evictedGate.resolve("evicted final");
+		await evicting.getJob(evictedId)?.promise;
+		expect(evicting.getJob(evictedId)).toBeUndefined();
+		expect(await probe("awaitHeldJob", evictedId)).toEqual({
+			status: "cancelled",
+			resultText: "evicted final",
+		});
+	});
+
 	it("mirrors a worker job's process and widget inputs on main, ending with the body's last output", async () => {
 		const manager = newManager();
 		const probe = await startWorker();

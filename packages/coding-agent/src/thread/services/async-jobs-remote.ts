@@ -234,7 +234,6 @@ export class RemoteAsyncJob implements AsyncJob {
 
 	/** Settles when main's run promise settles, hydrating the terminal row snapshot; never rejects. */
 	get promise(): Promise<void> {
-		if (this.#status !== "running") return Promise.resolve();
 		return this.#manager.whenSettledWire(this.id, this.generation).then(wire => {
 			if (wire && wire.id === this.id && wire.generation === this.generation) this.#applySettled(wire);
 		});
