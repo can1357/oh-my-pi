@@ -180,17 +180,16 @@ function termTail(entries: readonly TranscriptEntryLike[]): readonly TranscriptE
 }
 
 /** Word patterns of a filter query, matched against lowercased text: whole Latin words, substrings otherwise. */
-function filterPatterns(query: string): { word: string; pattern: RegExp }[] {
+function filterPatterns(query: string): RegExp[] {
 	return query
 		.toLowerCase()
 		.split(/\s+/)
 		.filter(Boolean)
 		.map(word => {
 			const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-			const pattern = /^[\p{Script=Latin}\p{N}_]+$/u.test(word)
+			return /^[\p{Script=Latin}\p{N}_]+$/u.test(word)
 				? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "u")
 				: new RegExp(escaped, "u");
-			return { word, pattern };
 		});
 }
 
@@ -211,7 +210,10 @@ interface TurnLane {
 	readonly page?: Accessor<PageItems>;
 	/** Whether turn `index` shows anything (reactive); one that does not is stepped over. */
 	shows(index: number): boolean;
-	/** Lowercased text of turn `index`, as the filter searches it. */
+	/**
+	 * Lowercased text of turn `index`, as the filter searches it. Read once and kept while the selector is
+	 * open, so a keystroke searches memory; the stowed messages themselves stay stowed.
+	 */
 	text(index: number): string;
 	/** Whether turn `index` spans entry `entryId`. */
 	holds(index: number, entryId: string): boolean;
@@ -227,13 +229,7 @@ function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane 
 			const target = targets[index];
 			return target !== undefined && views.blocks(target.entryId, target.messages).some(showsAnything);
 		},
-		text: index => {
-			if (texts[index] !== undefined) return texts[index];
-			const { messages } = targets[index]!;
-			const text = messages.map(textOf).join("\n").toLowerCase();
-			if (!messages.some(message => isCold(message, "content"))) texts[index] = text;
-			return text;
-		},
+		text: index => (texts[index] ??= targets[index]!.messages.map(textOf).join("\n").toLowerCase()),
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
 	};
 }
@@ -359,17 +355,13 @@ function pageLane(replica: TranscriptReplica): TurnLane {
 			const item = page().items[index];
 			if (!item) return "";
 			if (texts[item.turn] !== undefined) return texts[item.turn];
-			const { entries } = replica.turns[item.turn]!;
-			if (!entries.some(entry => entry.type === "message" && isCold(entry.message, "content"))) {
-				return (texts[item.turn] = turnSearchText(entries));
-			}
-			// Only the opening message contributes both whole-turn text and inner blocks.
-			// Share its transient read for this query without caching a stowed turn.
+			let { entries } = replica.turns[item.turn]!;
+			// Only the opening message contributes both whole-turn text and inner blocks: share its transient read.
 			const first = entries[0];
-			if (first?.type !== "message" || !isCold(first.message, "content")) return turnSearchText(entries);
-			const snapshot = entries.slice();
-			snapshot[0] = { ...first, message: selectorMessages()(first.message) };
-			return turnSearchText(snapshot);
+			if (first?.type === "message" && isCold(first.message, "content")) {
+				entries = [{ ...first, message: selectorMessages()(first.message) }, ...entries.slice(1)];
+			}
+			return (texts[item.turn] = turnSearchText(entries));
 		},
 		holds: (index, entryId) => {
 			const item = page().items[index];
@@ -534,34 +526,13 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		return found;
 	});
 	const query = computed(() => filter()?.text ?? "");
-	// Keep one failed query word per turn, not its payload. A missing substring rules out any
-	// extension; a boundary miss only rules out that word ("file" can grow into "files" or "file.txt").
-	const misses = new Map<string, { word: string; partial: boolean }>();
 	/** The turns of the current path the filter shows; every one that shows anything without a query. */
 	const matches = computed((): readonly number[] => {
 		const lane = main();
 		const patterns = filterPatterns(query());
-		if (!patterns.length) misses.clear();
 		const shown: number[] = [];
-		// A reply's page items share one match. Keep the answer, not a search copy of every tool result.
-		let searched: string | undefined;
-		let matched = true;
 		for (let index = 0; index < lane.turns.length; index++) {
-			if (!lane.shows(index)) continue;
-			const turnId = lane.turns[index]!.turnId;
-			if (patterns.length && searched !== turnId) {
-				const miss = misses.get(turnId);
-				if (miss && patterns.some(({ word }) => (miss.partial ? word === miss.word : word.includes(miss.word)))) {
-					matched = false;
-				} else {
-					const text = lane.text(index);
-					const failed = patterns.find(({ pattern }) => !pattern.test(text));
-					matched = !failed;
-					if (failed) misses.set(turnId, { word: failed.word, partial: text.includes(failed.word) });
-				}
-				searched = turnId;
-			}
-			if (matched) shown.push(index);
+			if (lane.shows(index) && patterns.every(pattern => pattern.test(lane.text(index)))) shown.push(index);
 		}
 		return shown;
 	});

@@ -11,7 +11,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/rewind-selector";
-import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
@@ -251,7 +251,7 @@ describe("RewindSelector", () => {
 		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
 	});
 
-	it("skips unrelated stowed turns while a filter grows and restores candidates on backspace", () => {
+	it("reads each stowed turn once however the filter changes, and leaves it stowed", () => {
 		const entries = [
 			entry("u1", null, userMessage("profile.txt ".repeat(220))),
 			entry("u2", "u1", userMessage("unrelated ".repeat(220))),
@@ -282,7 +282,8 @@ describe("RewindSelector", () => {
 		expect(screen()).toContain("no matches");
 		press("\x7f", ENTER);
 		expect(selected).toEqual(["u1"]);
-		expect(reads[1]).toBe(1);
+		expect(reads).toEqual([1, 1]);
+		for (const { message } of entries) expect(isCold(message, "content")).toBe(true);
 	});
 
 	it("reuses search text for a resident turn as the filter changes", () => {
