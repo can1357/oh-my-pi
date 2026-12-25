@@ -58,6 +58,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
+import type { AcpSessionHandle } from "./acp-mode";
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import {
@@ -420,6 +421,8 @@ type ManagedSessionRecord = {
 	session: AgentSession;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
 	mcpManager: MCPManager | undefined;
+	/** The launch disabled MCP (`--no-mcp`); client- and disk-provided servers stay disconnected. */
+	mcpDisabled: boolean;
 	// Ordered queue of MCP tool refreshes for this record. Rebuilt per
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
 	// refresh can never land after a newer configuration's tools.
@@ -491,11 +494,6 @@ type MCPSourceMap = {
 	[name: string]: MCPSource;
 };
 
-type AcpSessionHandle = {
-	session: AgentSession;
-	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
-};
-
 type CreateAcpSession = (
 	cwd: string,
 	options?: { interactivePrompts?: boolean },
@@ -504,8 +502,15 @@ type CreateAcpSession = (
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
 	session: AgentSession;
 	setToolUIContext: AcpSessionHandle["setToolUIContext"] | undefined;
+	mcpDisabled: boolean;
 } {
-	return "session" in created ? created : { session: created, setToolUIContext: undefined };
+	return "session" in created
+		? {
+				session: created.session,
+				setToolUIContext: created.setToolUIContext,
+				mcpDisabled: created.mcpDisabled === true,
+			}
+		: { session: created, setToolUIContext: undefined, mcpDisabled: false };
 }
 
 type AcpSpeechOption = {
@@ -1976,7 +1981,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, mcpDisabled } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -1987,7 +1992,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, session.sessionId, mcpDisabled);
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -2042,7 +2047,7 @@ export class AcpAgent implements Agent {
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, mcpDisabled } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2061,7 +2066,13 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		return await this.#registerPreparedSession(
+			session,
+			params.mcpServers ?? [],
+			setToolUIContext,
+			session.sessionId,
+			mcpDisabled,
+		);
 	}
 
 	async #openStoredSession(
@@ -2070,7 +2081,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, mcpDisabled } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2085,7 +2096,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId, mcpDisabled);
 	}
 
 	async #registerPreparedSession(
@@ -2093,8 +2104,9 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
 		protocolSessionId = session.sessionId,
+		mcpDisabled = false,
 	): Promise<ManagedSessionRecord> {
-		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
+		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId, mcpDisabled);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		record.displayTerminals = AcpDisplayTerminals.create(this.#clientCapabilities, update => {
@@ -2144,12 +2156,14 @@ export class AcpAgent implements Agent {
 		session: AgentSession,
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined = undefined,
 		protocolSessionId = session.sessionId,
+		mcpDisabled = false,
 	): ManagedSessionRecord {
 		return {
 			protocolSessionId,
 			session,
 			setToolUIContext,
 			mcpManager: undefined,
+			mcpDisabled,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
 			prePlanModel: undefined,
@@ -3673,6 +3687,11 @@ export class AcpAgent implements Agent {
 		// stale tool set after this reconfiguration installs the new one.
 		await record.mcpRefreshChain;
 		record.mcpRefreshChain = undefined;
+		if (record.mcpDisabled) {
+			record.session.setHostMcpManager(undefined);
+			await record.session.refreshMCPTools([]);
+			return;
+		}
 		const configs: MCPConfigMap = {};
 		const sources: MCPSourceMap = {};
 		// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
