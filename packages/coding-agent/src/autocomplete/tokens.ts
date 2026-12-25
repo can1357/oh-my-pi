@@ -69,6 +69,17 @@ function extractQuotedPrefix(text: string): string | null {
 	return text.slice(quoteStart);
 }
 
+export function buildCompletionValue(
+	path: string,
+	options: { isDirectory: boolean; isAtPrefix: boolean; isQuotedPrefix: boolean },
+): string {
+	const prefix = options.isAtPrefix ? "@" : "";
+	// Punctuation before an inner @ can split an unquoted mention. Bare path completions aren't mentions.
+	const quoteMention = options.isAtPrefix && path.includes("@") && !path.includes('"');
+	if (!options.isQuotedPrefix && !path.includes(" ") && !quoteMention) return `${prefix}${path}`;
+	return options.isDirectory ? `${prefix}"${path}` : `${prefix}"${path}"`;
+}
+
 /** Extract the live whitespace-delimited or double-quoted `@` file token ending at the cursor. */
 export function extractAtFilePrefix(text: string): string | null {
 	const quotedPrefix = extractQuotedPrefix(text);
