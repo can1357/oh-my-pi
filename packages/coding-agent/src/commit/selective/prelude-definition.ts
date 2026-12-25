@@ -1,4 +1,6 @@
+import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sessionShellEnv } from "../../exec/bash-executor";
 import { ToolError } from "../../tools/tool-errors";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../../eval/preludes";
@@ -22,7 +24,14 @@ const MAX_DRAFTS = 8;
 /** File text, in characters, a session's kept drafts may hold together; past it older ones expire, never the newest. */
 const MAX_DRAFT_CHARS = 32 * 1024 * 1024;
 
-const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "repo?": "string > 0", "+": "reject" })
+const paramsSchema = type({
+	action: "'draft'",
+	"agents?": "string | string[]",
+	"repo?": "string > 0",
+	/** The eval process's directory. Overlapping cells share it, so a `chdir` there may be another cell's. */
+	"processCwd?": "string > 0",
+	"+": "reject",
+})
 	.or({ action: "'show'", draft: "string > 0", "path?": "string > 0", "+": "reject" })
 	.or({
 		action: "'take' | 'drop'",
@@ -93,6 +102,12 @@ function describeCall(parameters: unknown): string | undefined {
 	}
 }
 
+/** Real path of the root of the git repository holding `dir`; `undefined` outside one. */
+async function repositoryRoot(dir: string): Promise<string | undefined> {
+	const root = vcs.git(dir)?.info().repoRoot;
+	return root === undefined ? undefined : await fs.realpath(root);
+}
+
 /**
  * Create the `commit` eval prelude: draft the session agent tree's changes from its change
  * journal, adjust the selection, and commit it without touching other agents' work.
@@ -128,7 +143,24 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 		// What the calling cell wrote so far is the agent's work too: journal it before the draft reads the journal.
 		if (params.action === "draft" || params.action === "commit") await syncFileChanges?.();
 		if (params.action === "draft") {
-			const cwd = params.repo === undefined ? session.cwd : resolveToCwd(params.repo, session.cwd);
+			const { repo, processCwd } = params;
+			const cwd = repo === undefined ? session.cwd : resolveToCwd(repo, session.cwd);
+			// The process reports real paths; a session directory reached through a symlink has not moved.
+			if (processCwd !== undefined && processCwd !== (await fs.realpath(session.cwd).catch(() => session.cwd))) {
+				const processTarget = repo === undefined ? processCwd : resolveToCwd(repo, processCwd);
+				const [root, processRoot] = await Promise.all([
+					repositoryRoot(cwd),
+					// Git discovery walks up from a missing path to a repository `repo` never named.
+					fs.exists(processTarget).then(exists => (exists ? repositoryRoot(processTarget) : undefined)),
+				]);
+				if (processRoot !== undefined && processRoot !== root) {
+					throw new ToolError(
+						`${repo === undefined ? "No repo given" : `repo ${JSON.stringify(repo)} is relative`}, and the session directory and eval's current directory lead to different places: ` +
+							`${root ?? `${cwd} (not inside a git repository)`} from ${session.cwd}, ${processRoot} from ${processCwd}. ` +
+							"Pass the one you mean to commit.draft as an absolute `repo` path.",
+					);
+				}
+			}
 			const draft = await draftFor(context(signal, cwd), params.agents);
 			remember(draft, params.agents);
 			return { text: draft.summary(), details: describe(draft) };
