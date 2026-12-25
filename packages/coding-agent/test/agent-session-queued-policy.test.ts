@@ -441,6 +441,41 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).toContain("recall overflow");
 	});
 
+	it("tells handlers whether a delivery was a direct prompt or a queued batch", async () => {
+		const { events } = setup();
+		await session.prompt("direct task");
+		await session.steer("queued steer");
+		await session.waitForIdle();
+		await session.followUp("queued follow-up");
+		await session.waitForIdle();
+		expect(events.map(event => [event.prompt, event.reason === "prompt" && event.origin])).toEqual([
+			["direct task", "direct"],
+			["queued steer", "queued"],
+			["queued follow-up", "queued"],
+		]);
+	});
+
+	it("reports a steer dequeued mid-run as queued after a direct opening prompt", async () => {
+		const held = gate();
+		const { events } = setup([
+			async () => {
+				await held.pause();
+				return { content: ["first response"] };
+			},
+			{ content: ["queued response"] },
+		]);
+		const prompt = session.prompt("running");
+		await held.started.promise;
+		await session.steer("live steer");
+		held.release.resolve();
+		await prompt;
+		await session.waitForIdle();
+		expect(events.map(event => [event.prompt, event.reason === "prompt" && event.origin])).toEqual([
+			["running", "direct"],
+			["live steer", "queued"],
+		]);
+	});
+
 	it("prepares idle steer and follow-up from saved policy, never for synthetic continuations", async () => {
 		const { requests, manager, events, delivered } = setup();
 		await session.steer("first queued task");
