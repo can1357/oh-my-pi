@@ -37,6 +37,7 @@ import {
 	formatCompactQuota,
 	type WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
+import { normalizeModelPatternList } from "../../../config/model-resolver";
 import { getThinkingLevelMetadata, parseThinkingLevel } from "../../../thinking/levels";
 import { fuzzyRank } from "../../../utils/fuzzy";
 import { sanitizeDisplayWarning, sanitizeDisplayWarnings } from "../../../utils/render-utils";
@@ -125,11 +126,19 @@ type Screen =
 	| { readonly k: "review-interval"; readonly index: number; readonly line: LineState }
 	| { readonly k: "sync-backlog"; readonly index: number; readonly cursor: number }
 	| { readonly k: "tools"; readonly index: number; readonly selected: readonly string[]; readonly cursor: number }
-	| { readonly k: "instructions"; readonly index: number; readonly text: string; readonly cursor: number };
+	| { readonly k: "instructions"; readonly index: number; readonly text: string; readonly cursor: number }
+	/** Closing with unsaved changes: save or discard them, or go back to `from`. While `saving` it ignores input. */
+	| {
+			readonly k: "unsaved";
+			readonly index: number;
+			readonly cursor: number;
+			readonly from: Screen;
+			readonly saving?: boolean;
+	  };
 
 type ListScreen = Extract<
 	Screen,
-	{ cursor: number; k: "list" | "detail" | "thinking" | "review-mode" | "sync-backlog" | "tools" }
+	{ cursor: number; k: "list" | "detail" | "thinking" | "review-mode" | "sync-backlog" | "tools" | "unsaved" }
 >;
 
 /** A list screen's option: its value, the terminal label and description. */
@@ -146,7 +155,8 @@ function isListScreen(screen: Screen): screen is ListScreen {
 		screen.k === "thinking" ||
 		screen.k === "review-mode" ||
 		screen.k === "sync-backlog" ||
-		screen.k === "tools"
+		screen.k === "tools" ||
+		screen.k === "unsaved"
 	);
 }
 
@@ -215,6 +225,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	/** Bumped on every in-place edit of the doc. */
 	const revision = signal(0);
 	const dirty = signal(false);
+	/** Counts the edits that marked the doc dirty. */
+	let edits = 0;
+	/** The last save still running or waiting its turn, and the `edits` it was asked to write. */
+	let pendingSave: { doc: WatchdogConfigDoc; edits: number; done: Promise<void> } | undefined;
 	const reports = signal<UsageReport[] | null>(null);
 	const screen = signal<Screen>({ k: "list", cursor: 0 });
 	/** Bumped whenever the preview's scroll resets. */
@@ -229,7 +243,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		batch(() => {
 			change(untrack(doc));
 			revision.update(n => n + 1);
-			if (markDirty) dirty.set(true);
+			if (markDirty) {
+				edits++;
+				dirty.set(true);
+			}
 		});
 	};
 	const setScreen = (next: Screen): void => {
@@ -349,6 +366,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return toolItems(current.selected);
 			case "thinking":
 				return thinkingItems(current.efforts);
+			case "unsaved":
+				return [
+					{ value: "save", label: "Save & apply", description: `Write the ${scope()} WATCHDOG.yml, then close.` },
+					{ value: "discard", label: "Discard changes", description: "Close without saving." },
+				];
 		}
 	};
 
@@ -432,6 +454,31 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		setScreen({ k: "thinking", index, selector, efforts, cursor });
 	};
 
+	const commitModel = (index: number, model: string): void => {
+		const advisor = untrack(doc).advisors[index];
+		if (advisor && advisor.model !== model)
+			edit(() => {
+				advisor.model = model;
+			});
+		showDetail(index);
+	};
+
+	/**
+	 * Whether the advisor names the model `selector` itself, by full or bare id and at any level (`:auto`, `:off`)
+	 * or upstream pin. A role alias, fallback list or partial name only resolves to it for now, so a pick replaces it.
+	 */
+	const isConfiguredModel = (index: number, selector: string): boolean => {
+		const advisor = untrack(advisors)[index];
+		if (untrack(() => modelChoice(advisor)?.selected) !== selector) return false;
+		const patterns = normalizeModelPatternList(advisor?.model);
+		if (patterns.length !== 1) return false;
+		const configured = patterns[0]!.toLowerCase();
+		const full = selector.toLowerCase();
+		return [full, full.slice(full.indexOf("/") + 1)].some(
+			name => configured === name || configured.startsWith(`${name}:`) || configured.startsWith(`${name}@`),
+		);
+	};
+
 	const pickModel = (index: number, selector: string): void => {
 		const entry = untrack(models).find(candidate => candidate.selector === selector);
 		if (!entry) return;
@@ -440,16 +487,46 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			showThinkingPicker(index, selector, efforts);
 			return;
 		}
-		edit(current => {
-			current.advisors[index]!.model = selector;
-		});
-		showDetail(index);
+		if (isConfiguredModel(index, selector)) showDetail(index);
+		else commitModel(index, selector);
 	};
 
 	const showInstructionsEditor = (index: number): void => {
 		const current = untrack(doc);
 		const text = (index < 0 ? current.instructions : current.advisors[index]?.instructions) ?? "";
 		setScreen({ k: "instructions", index, text, cursor: text.length });
+	};
+
+	/**
+	 * Write the open file and reload the live advisors; edits made meanwhile stay unsaved. Saves run one at a
+	 * time: asking again joins the pending save when nothing changed since, else runs after it.
+	 */
+	const saveDoc = (): Promise<void> => {
+		const current = untrack(doc);
+		const target = untrack(scope);
+		const previous = pendingSave;
+		if (previous?.doc === current && previous.edits === edits) return previous.done;
+		const save = { doc: current, edits, done: Promise.resolve() };
+		const write = async (): Promise<void> => {
+			try {
+				// A failed save was reported to its own caller.
+				if (previous) await previous.done.catch(() => {});
+				const saving = edits;
+				await cb.save(target, isSyntheticDefault(current) ? { ...current, advisors: [] } : current);
+				// The rewritten file holds only normalized entries: the load-time warnings no longer apply.
+				batch(() => {
+					edit(() => {
+						current.warnings = undefined;
+					}, false);
+					if (edits === saving) dirty.set(false);
+				});
+			} finally {
+				if (pendingSave === save) pendingSave = undefined;
+			}
+		};
+		pendingSave = save;
+		save.done = write();
+		return save.done;
 	};
 
 	const listSelect = async (value: string): Promise<void> => {
@@ -482,20 +559,14 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return;
 			}
 			case "save": {
-				const current = untrack(doc);
-				await cb.save(untrack(scope), isSyntheticDefault(current) ? { ...current, advisors: [] } : current);
-				// The rewritten file holds only normalized entries: the load-time warnings no longer apply.
-				batch(() => {
-					edit(saved => {
-						saved.warnings = undefined;
-					}, false);
-					dirty.set(false);
-				});
-				showList();
+				await saveDoc();
+				// An editor or prompt open when the save ends stays up with what it holds.
+				const shown = untrack(screen).k;
+				if (shown === "list" || shown === "detail") showList();
 				return;
 			}
 			case "close":
-				cb.close();
+				requestClose();
 				return;
 		}
 		const match = /^advisor:(\d+)$/.exec(value);
@@ -563,10 +634,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const commitToolsAndReturn = (index: number, selected: readonly string[]): void => {
-		edit(current => {
-			const advisor = current.advisors[index];
-			if (advisor) advisor.tools = commitTools(selected, deps.availableToolNames, deps.defaultToolNames);
-		});
+		const advisor = untrack(doc).advisors[index];
+		const next = new Set(selected);
+		const saved = new Set(advisor?.tools ?? deps.defaultToolNames);
+		if (advisor && (next.size !== saved.size || !selected.every(name => saved.has(name))))
+			edit(() => {
+				advisor.tools = commitTools(selected, deps.availableToolNames, deps.defaultToolNames);
+			});
 		showDetail(index);
 	};
 
@@ -580,24 +654,22 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				detailSelect(current.index, item.value);
 				return;
 			case "thinking":
-				edit(doc => {
-					const advisor = doc.advisors[current.index];
-					if (advisor) advisor.model = item.value ? `${current.selector}:${item.value}` : current.selector;
-				});
-				showDetail(current.index);
+				commitModel(current.index, item.value ? `${current.selector}:${item.value}` : current.selector);
 				return;
 			case "review-mode":
-				edit(doc => {
-					const advisor = doc.advisors[current.index];
-					if (advisor) advisor.reviewMode = item.value === "turn" ? undefined : "agent-end";
-				});
+				if (item.value !== (untrack(doc).advisors[current.index]?.reviewMode ?? "turn"))
+					edit(doc => {
+						const advisor = doc.advisors[current.index];
+						if (advisor) advisor.reviewMode = item.value === "turn" ? undefined : "agent-end";
+					});
 				showDetail(current.index);
 				return;
 			case "sync-backlog":
-				edit(doc => {
-					const advisor = doc.advisors[current.index];
-					if (advisor) advisor.syncBacklog = ADVISOR_SYNC_BACKLOG_MODES.find(mode => mode === item.value);
-				});
+				if (item.value !== (untrack(doc).advisors[current.index]?.syncBacklog ?? SYNC_BACKLOG_INHERIT))
+					edit(doc => {
+						const advisor = doc.advisors[current.index];
+						if (advisor) advisor.syncBacklog = ADVISOR_SYNC_BACKLOG_MODES.find(mode => mode === item.value);
+					});
 				showDetail(current.index);
 				return;
 			case "tools": {
@@ -611,6 +683,22 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				screen.set({ ...current, selected });
 				return;
 			}
+			case "unsaved":
+				if (current.saving) return;
+				if (item.value === "discard") {
+					cb.close();
+					return;
+				}
+				// The page stays out of reach until the save settles: closing would drop an edit made meanwhile.
+				screen.set({ ...current, saving: true });
+				void saveDoc().then(
+					() => cb.close(),
+					err => {
+						setScreen(current.from);
+						fail(err);
+					},
+				);
+				return;
 		}
 	};
 
@@ -618,7 +706,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const cancelList = (current: ListScreen): void => {
 		switch (current.k) {
 			case "list":
-				cb.close();
+				requestClose();
 				return;
 			case "thinking":
 				showModelPicker(current.index);
@@ -629,9 +717,57 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "detail":
 				showList();
 				return;
+			case "unsaved":
+				if (!current.saving) setScreen(current.from);
+				return;
 			default:
 				showDetail(current.index);
 		}
+	};
+
+	/** Submit what the open editor holds; false when it does not validate. A highlighted option is not a pick. */
+	const submitOpenEditor = (open: Screen): boolean => {
+		switch (open.k) {
+			case "instructions":
+				submitInstructions(open);
+				return true;
+			case "name":
+				submitName(open);
+				return true;
+			case "thinking": {
+				// The model is already picked, at its default level until one is. Picking the configured model again
+				// changes nothing: its level (`:auto`, `:off`) may have no row.
+				if (!isConfiguredModel(open.index, open.selector)) commitModel(open.index, open.selector);
+				return true;
+			}
+			case "tools":
+				commitToolsAndReturn(open.index, open.selected);
+				return true;
+			case "review-interval":
+				submitInterval(open);
+				return untrack(screen) !== open;
+			default:
+				return true;
+		}
+	};
+
+	/** Close the editor once a pending save ends, asking first when that would drop changes. */
+	const requestClose = (): void => {
+		const open = untrack(screen);
+		// Tern can close the window over an open editor.
+		if (open.k === "unsaved" || !submitOpenEditor(open)) return;
+		const prompt: Screen = { k: "unsaved", index: untrack(pageIndex), cursor: 0, from: untrack(screen) };
+		const closeOrAsk = (): void => {
+			if (untrack(dirty)) setScreen(prompt);
+			else cb.close();
+		};
+		if (!pendingSave) {
+			closeOrAsk();
+			return;
+		}
+		setScreen({ ...prompt, saving: true });
+		// A failure is reported by whoever asked for the save.
+		void pendingSave.done.then(closeOrAsk, () => setScreen(prompt));
 	};
 
 	/** Move a list screen's cursor; the roster's move resets the preview scroll. */
@@ -644,13 +780,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 
 	const submitInstructions = (current: Extract<Screen, { k: "instructions" }>): void => {
 		const text = current.text.trim() ? current.text : undefined;
-		edit(doc => {
-			if (current.index < 0) doc.instructions = text;
-			else {
-				const advisor = doc.advisors[current.index];
-				if (advisor) advisor.instructions = text;
-			}
-		});
+		const target = current.index < 0 ? untrack(doc) : untrack(doc).advisors[current.index];
+		if (target && target.instructions !== text)
+			edit(() => {
+				target.instructions = text;
+			});
 		if (current.index < 0) showList();
 		else showDetail(current.index);
 	};
@@ -666,21 +800,21 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			cb.notify("Review interval must be a positive integer.");
 			return;
 		}
-		edit(doc => {
-			const advisor = doc.advisors[current.index];
-			if (advisor) advisor.reviewInterval = interval === 1 ? undefined : interval;
-		});
+		const advisor = untrack(doc).advisors[current.index];
+		if (advisor && interval !== (advisor.reviewInterval ?? 1))
+			edit(() => {
+				advisor.reviewInterval = interval === 1 ? undefined : interval;
+			});
 		showDetail(current.index);
 	};
 
 	const submitName = (current: Extract<Screen, { k: "name" }>): void => {
 		const name = current.line.text.trim();
-		if (name) {
-			edit(doc => {
-				const advisor = doc.advisors[current.index];
-				if (advisor) advisor.name = name;
+		const advisor = untrack(doc).advisors[current.index];
+		if (advisor && name && name !== advisor.name.trim())
+			edit(() => {
+				advisor.name = name;
 			});
-		}
 		showDetail(current.index);
 	};
 
@@ -861,6 +995,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	};
 
 	const onEvent = (event: UiEvent): void => {
+		const shown = untrack(screen);
+		if (shown.k === "unsaved" && shown.saving) return;
 		// The review-interval card's buttons, on its Enter and Esc paths.
 		if (event.type === "action" && (event.act === "field-save" || event.act === "field-cancel")) {
 			const current = untrack(screen);
@@ -884,7 +1020,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				}
 				if (event.act === "close") {
 					if (event.value !== undefined) onKey(ESCAPE);
-					else cb.close();
+					else requestClose();
 					return;
 				}
 				if (event.act === "save" || event.act === "add" || event.act === "scope") {
@@ -903,38 +1039,41 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					if (value !== (advisor.enabled !== false)) detailSelect(index, "toggleEnabled");
 					return;
 				}
-				let changed = false;
 				if (event.item === "tools" && Array.isArray(value)) {
-					const tools = commitTools(value.map(String), deps.availableToolNames, deps.defaultToolNames);
-					edit(() => {
-						advisor.tools = tools;
-					});
-					changed = true;
-				} else if (event.item === "name" && typeof value === "string" && value.trim()) {
-					edit(() => {
-						advisor.name = value.trim();
-					});
+					commitToolsAndReturn(index, value.map(String));
+					return;
+				}
+				let changed = false;
+				if (event.item === "name" && typeof value === "string" && value.trim()) {
+					if (value.trim() !== advisor.name.trim())
+						edit(() => {
+							advisor.name = value.trim();
+						});
 					changed = true;
 				} else if (event.item === "reviewMode" && (typeof value === "string" || value === null)) {
 					// `turn` is the default, stored as an omitted field; `null` resets to it.
 					const mode = value === null ? "turn" : ADVISOR_REVIEW_MODES.find(m => m === value);
 					if (!mode) return;
-					edit(() => {
-						advisor.reviewMode = mode === "turn" ? undefined : mode;
-					});
+					if (value === null ? advisor.reviewMode !== undefined : mode !== (advisor.reviewMode ?? "turn"))
+						edit(() => {
+							advisor.reviewMode = mode === "turn" ? undefined : mode;
+						});
 					changed = true;
 				} else if (event.item === "reviewInterval" && (typeof value === "number" || value === null)) {
 					const interval = value ?? 1;
 					if (!Number.isSafeInteger(interval) || interval < 1) return;
-					edit(() => {
-						advisor.reviewInterval = interval === 1 ? undefined : interval;
-					});
+					if (value === null ? advisor.reviewInterval !== undefined : interval !== (advisor.reviewInterval ?? 1))
+						edit(() => {
+							advisor.reviewInterval = interval === 1 ? undefined : interval;
+						});
 					changed = true;
 				} else if (event.item === "syncBacklog" && (typeof value === "string" || value === null)) {
 					// The inherit sentinel and `null` match no mode: the override clears.
-					edit(() => {
-						advisor.syncBacklog = ADVISOR_SYNC_BACKLOG_MODES.find(mode => mode === value);
-					});
+					const mode = ADVISOR_SYNC_BACKLOG_MODES.find(candidate => candidate === value);
+					if (mode !== advisor.syncBacklog)
+						edit(() => {
+							advisor.syncBacklog = mode;
+						});
 					changed = true;
 				}
 				if (changed) showDetail(index);
@@ -1204,7 +1343,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					: value === "save"
 						? "Write this scope's WATCHDOG.yml and reload the live advisors without a restart."
 						: value === "close"
-							? "Close the editor. Unsaved changes are discarded."
+							? "Close the editor. Asks first when there are unsaved changes."
 							: "";
 		lines.push({ text: help, style: "muted", wrap: true });
 		return lines;
@@ -1311,6 +1450,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return `${ok} / click choose catch-up policy · ${esc} back`;
 			case "tools":
 				return `${ok} / click toggle · select Done or ${esc} to apply (empty = no tools; read/grep/glob = default)`;
+			case "unsaved":
+				return current.saving ? "Saving…" : `Unsaved changes · ${ok} / click choose · ${esc} keep editing`;
 			case "instructions":
 				return "";
 		}
@@ -1430,6 +1571,21 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						pickerAction("confirm", "Toggle", confirmKbd()),
 						pickerAction("apply", "Apply", cancelKbd(), { primary: true, end: true }),
 					],
+				};
+				break;
+			case "unsaved":
+				sheet = {
+					title: "Unsaved changes",
+					subtitle: current.saving
+						? "Saving the changes…"
+						: `Save the changes to the ${scope()} WATCHDOG.yml before closing?`,
+					icon: "advisor",
+					noun: "choices",
+					current: [],
+					items: items.map(item => ({ id: item.value, label: item.label, detail: item.description })),
+					actions: current.saving
+						? []
+						: [pickerAction("confirm", "Select", confirmKbd(), { primary: true }), closeAction("Keep editing")],
 				};
 				break;
 			default:
