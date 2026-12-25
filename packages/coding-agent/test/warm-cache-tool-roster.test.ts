@@ -15,7 +15,6 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgSecuritySettings, securityKey } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -173,7 +172,11 @@ function newSession(options: SessionOptions = {}): TestSession {
 			: undefined,
 		rebuildSystemPrompt: async toolNames => {
 			await options.beforeRender?.(settings);
-			const security = securityKey(cfgSecuritySettings.get(settings));
+			// The record as saved in session files (`securityKey`), spelled out so a format change shows here.
+			const security = JSON.stringify({
+				security: cfgSecurityEnabled.get(settings),
+				secrets: cfgSecretsEnabled.get(settings),
+			});
 			return { systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)], security };
 		},
 	});
