@@ -235,6 +235,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"omfg",
 	"handoff",
 	"cleanse",
+	"steer",
 ]);
 
 function looksLikePastedShellPrompt(code: string): boolean {
@@ -1964,9 +1965,10 @@ export class InputController {
 				}
 			}
 
-			// Handle bash command (! for normal, !! for excluded from context)
-			const pastedSigil = opensWithPaste(richText);
-			if (text.startsWith("!") && !pastedSigil) {
+			// Handle bash command (! for normal, !! for excluded from context).
+			// A `/steer` body is a message for the agent, whatever it opens with: no local execution.
+			const literalSigil = submittedMode === "steer" || opensWithPaste(richText);
+			if (text.startsWith("!") && !literalSigil) {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
@@ -1987,7 +1989,7 @@ export class InputController {
 
 			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
 			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
-			const pythonCommand = pastedSigil ? undefined : parsePythonCommandInput(text);
+			const pythonCommand = literalSigil ? undefined : parsePythonCommandInput(text);
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
@@ -2042,7 +2044,7 @@ export class InputController {
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
 				// answers without interrupting and steers the agent only with what it must act on. It is held
 				// briefly first: a second Enter steers it, as does a message no side turn took.
-				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
+				if (doubleEnter && submittedMode !== "loop" && submittedMode !== "steer" && canBeAside()) {
 					const sessionId = this.ctx.sessionManager.getSessionId();
 					const spanMessage: BtwSpanMessage = {
 						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
