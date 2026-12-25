@@ -28,8 +28,6 @@ import {
 	type ExecServerMessage,
 	ExecServerMessageSchema,
 	ReadArgsSchema,
-	ReadResultSchema,
-	ReadSuccessSchema,
 	ShellArgsSchema,
 	ToolCallSchema,
 	WriteArgsSchema,
@@ -256,160 +254,45 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		expect(run.toolCalls().map(call => call.name)).toEqual(calls);
 	});
 
-	/** Dispatch one edit-owned read through `read` and return Cursor's decoded read result. */
-	async function dispatchEditRead(
-		read: NonNullable<CursorExecHandlers["read"]>,
-		target = TARGET,
-		range: { offset?: number; limit?: number } = {},
-	) {
-		const run = harness({ read });
-		run.start();
-		await run.dispatch(execRead({ path: target, toolCallId: EDIT_ID, ...range }));
-		const frame = Buffer.from(run.written[0]);
-		const answer = fromBinary(AgentClientMessageSchema, frame.subarray(5, 5 + frame.readUInt32BE(1)));
-		if (answer.message.case !== "execClientMessage" || answer.message.value.message.case !== "readResult") {
-			throw new Error("expected read result");
-		}
-		return answer.message.value.message.value.result;
-	}
-
-	/** Materialize `fullText` through a local read (capped, or folded by Spotlight) and return Cursor's read result. */
-	async function materializeRead(
-		fullText: string,
-		options: {
-			spotlight?: Record<string, unknown>;
-			truncated?: boolean;
-			range?: { offset?: number; limit?: number };
-		} = {},
-	) {
+	/** Materialize `fullText` through a capped local read and return Cursor's decoded read result. */
+	async function materializeCappedRead(fullText: string) {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-edit-full-"));
 		try {
 			const target = path.join(dir, "big.txt");
 			await Bun.write(target, fullText);
-			return await dispatchEditRead(
-				async () => ({
-					...toolResult(
-						EDIT_ID,
-						"read",
-						options.spotlight ? "↺ :1-50\n… [51-120]" : fullText.split("\n").slice(0, 300).join("\n"),
-					),
+			const run = harness({
+				read: async () => ({
+					...toolResult(EDIT_ID, "read", fullText.split("\n").slice(0, 300).join("\n")),
 					details: {
 						fileSize: Buffer.byteLength(fullText),
-						truncation: { truncated: options.truncated ?? !options.spotlight },
+						truncation: { truncated: true },
 						meta: { source: { type: "path", value: target } },
-						...(options.spotlight ? { spotlight: options.spotlight } : {}),
 					},
 				}),
-				target,
-				options.range,
-			);
+			});
+			run.start();
+			await run.dispatch(execRead({ path: target, toolCallId: EDIT_ID }));
+			const frame = Buffer.from(run.written[0]);
+			const answer = fromBinary(AgentClientMessageSchema, frame.subarray(5, 5 + frame.readUInt32BE(1)));
+			if (answer.message.case !== "execClientMessage" || answer.message.value.message.case !== "readResult") {
+				throw new Error("expected read result");
+			}
+			return answer.message.value.message.value.result;
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	}
 
-	/** A read Spotlight cut and saved the original of: what the model got is shorter than the plain page. */
-	const FOLDED = { steps: ["window"], inChars: 4500, outChars: 900, plainChars: 4500, savedTokens: 250, original: {} };
-
 	it("provides the full file to StrReplace when the local raw read is capped", async () => {
 		const fullText = Array.from({ length: 1000 }, (_, index) => `line ${index + 1}`).join("\n") + "\n";
-		const result = await materializeRead(fullText);
+		const result = await materializeCappedRead(fullText);
 		if (result.case !== "success" || result.value.output.case !== "content") throw new Error("expected text content");
 		expect(result.value.truncated).toBe(false);
 		expect(result.value.output.value).toBe(fullText);
 	});
 
-	it("refuses a Spotlight-folded edit read instead of reopening unmasked file contents from disk", async () => {
-		const diskOnlyLine = "private line the read tool masked before Spotlight";
-		const fullText = [diskOnlyLine, ...Array.from({ length: 120 }, (_, index) => `source line ${index + 1}`)].join(
-			"\n",
-		);
-		const result = await materializeRead(fullText, { spotlight: FOLDED, truncated: true });
-		if (result.case !== "error") throw new Error(`expected Spotlight refusal, got ${result.case}`);
-		expect(result.value.error).toContain("Spotlight");
-		expect(result.value.error).not.toContain(diskOnlyLine);
-	});
-
-	it("refuses a Spotlight-folded ranged edit read instead of returning fold markers as file lines", async () => {
-		const fullText = Array.from({ length: 120 }, (_, index) => `source line ${index + 1}`).join("\n");
-		const result = await materializeRead(fullText, { spotlight: FOLDED, range: { offset: 2, limit: 10 } });
-		if (result.case !== "error") throw new Error(`expected Spotlight refusal, got ${result.case}`);
-		expect(result.value.error).toContain("Spotlight");
-	});
-
-	it("refuses a Spotlight raw-truncated edit read that has no saved original", async () => {
-		const fullText = Array.from({ length: 200 }, (_, index) => `${index}`.padEnd(99, "x")).join("\n");
-		const result = await materializeRead(fullText, {
-			spotlight: {
-				steps: ["raw-truncated"],
-				inChars: 19_999,
-				outChars: 12_100,
-				plainChars: 19_999,
-				savedTokens: 1_900,
-			},
-			truncated: false,
-		});
-		if (result.case !== "error") throw new Error(`expected Spotlight refusal, got ${result.case}`);
-		expect(result.value.error).toContain("Spotlight");
-	});
-
-	it("keeps a handler's explicit read reply over a folded, truncated transcript naming the file on disk", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-edit-reply-"));
-		try {
-			const target = path.join(dir, "masked.txt");
-			await Bun.write(target, "api_key = test-token\n");
-			const execResult = create(ReadResultSchema, {
-				result: {
-					case: "success",
-					value: create(ReadSuccessSchema, {
-						path: target,
-						output: { case: "content", value: "api_key = ****\n" },
-					}),
-				},
-			});
-			const result = await dispatchEditRead(
-				async () => ({
-					result: execResult,
-					toolResult: {
-						...toolResult(EDIT_ID, "read", "↺ :1-50"),
-						details: {
-							spotlight: FOLDED,
-							truncation: { truncated: true },
-							meta: { source: { type: "path", value: target } },
-						},
-					},
-				}),
-				target,
-			);
-			if (result.case !== "success" || result.value.output.case !== "content") {
-				throw new Error("expected text content");
-			}
-			expect(result.value.output.value).toBe("api_key = ****\n");
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
-
-	it("passes through edit reads Spotlight recorded without changing their text", async () => {
-		const plain = { inChars: 14, outChars: 14, plainChars: 14 };
-		for (const spotlight of [
-			{ ...plain, steps: ["none"], savedTokens: 0 },
-			{ ...plain, steps: ["window", "plain-cap"], cappedChars: 9, savedTokens: 0 },
-			{ ...FOLDED, holdout: true },
-		]) {
-			const result = await dispatchEditRead(async () => ({
-				...toolResult(EDIT_ID, "read", "short raw text"),
-				details: { spotlight },
-			}));
-			if (result.case !== "success" || result.value.output.case !== "content") {
-				throw new Error(`expected text content for ${JSON.stringify(spotlight)}`);
-			}
-			expect(result.value.output.value).toBe("short raw text");
-		}
-	});
-
 	it("fails StrReplace materialization instead of loading a file past the size cap", async () => {
-		const result = await materializeRead(`${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
+		const result = await materializeCappedRead(`${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
 		if (result.case !== "error") throw new Error(`expected read error, got ${result.case}`);
 		expect(result.value.error).toContain("line-range read");
 	});

@@ -12,7 +12,6 @@
  * (`spotlight.experiment.scoreFree`) is shaped without Spotlight by the no-score rules (`scoreFree: true`). Every
  * trace sizes the plain result (`plainChars`, `plainTokens`); savings count against it.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
@@ -74,18 +73,6 @@ export function shapingExperiment(
 ): SpotlightExperiment | undefined {
 	if (!(session.spotlight instanceof SpotlightExperiment)) return undefined;
 	return session.isToolActive?.("read") === false ? undefined : session.spotlight;
-}
-
-const spotlightShapingSkipped = new AsyncLocalStorage<boolean>();
-
-/** Run `fn` without Spotlight output shaping or seen-state updates (an internal read consumed verbatim). */
-export function withSpotlightShapingSkipped<T>(fn: () => T): T {
-	return spotlightShapingSkipped.run(true, fn);
-}
-
-/** Whether the active call chain opted out of Spotlight output shaping. */
-export function isSpotlightShapingSkipped(): boolean {
-	return spotlightShapingSkipped.getStore() === true;
 }
 
 /** A result's text after shaping, and the trace its details keep (`details.spotlight`). */

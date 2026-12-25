@@ -9,7 +9,6 @@ import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
-import { type ExtensionRunner, ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -929,56 +928,33 @@ describe("spotlight raw reads and path lists", () => {
 		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
 	});
 
-	it("keeps Cursor edit materialization reads verbatim and out of Spotlight state, with or without a tool context", async () => {
+	it("keeps Cursor's edit reads verbatim and out of Spotlight state", async () => {
 		const { shaped } = await sessions();
-		const experiment = shaped.session.spotlight as SpotlightExperiment;
 		const target = `${path.join(shaped.session.cwd, "edit.ts")}:raw`;
-		for (const getToolContext of [() => ({ settings: shaped.session.settings }) as AgentToolContext, undefined]) {
-			const handlers = new CursorExecHandlers({
-				cwd: shaped.session.cwd,
-				tools: new Map([["read", new ReadTool(shaped.session) as AgentTool]]),
-				getToolContext,
-			});
-			const result = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-1", path: target }), {
-				editMaterialization: true,
-			});
-			expect(resultText(result)).toBe(LONG_RAW);
-			expect(spotlightDetails(result.details)).toBeUndefined();
-		}
-		expect(experiment.shapeState.calls).toBe(0);
-		expect(entries(shaped.manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
+		const handlers = new CursorExecHandlers({
+			cwd: shaped.session.cwd,
+			tools: new Map([["read", new ReadTool(shaped.session) as AgentTool]]),
+			getToolContext: () => ({ settings: shaped.session.settings }) as AgentToolContext,
+		});
+		const result = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-1", path: target }), {
+			editMaterialization: true,
+		});
+		expect(resultText(result)).toBe(LONG_RAW);
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect((shaped.session.spotlight as SpotlightExperiment).shapeState.calls).toBe(0);
+
+		// Handing back part of a file would have Cursor write that part over the whole.
+		const huge = path.join(shaped.session.cwd, "huge.txt");
+		await Bun.write(huge, `${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
+		const refused = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-2", path: `${huge}:raw` }), {
+			editMaterialization: true,
+		});
+		expect(refused.isError).toBe(true);
+		expect(resultText(refused)).toContain("line-range read");
 
 		// The same read as the model's own call is still shaped: the bypass covers only the edit's read.
 		const ownRead = await new ReadTool(shaped.session).execute("own-1", { path: target });
 		expect(spotlightDetails(ownRead.details)).toBeDefined();
-	});
-
-	it("still applies the session's read ban to a Cursor edit read that has no tool context", async () => {
-		const { shaped } = await sessions();
-		const target = `${path.join(shaped.session.cwd, "edit.ts")}:raw`;
-		const editRead = (approval: Record<string, string>) => {
-			const runner = {
-				sessionSettings: Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": approval }),
-				cwd: shaped.session.cwd,
-				consumeToolCallEmitted: () => false,
-				hasHandlers: () => false,
-				runScoped: <T>(fn: () => T) => fn(),
-			} as unknown as ExtensionRunner;
-			const read = new ExtensionToolWrapper(new ReadTool(shaped.session) as AgentTool, runner) as AgentTool;
-			return new CursorExecHandlers({ cwd: shaped.session.cwd, tools: new Map([["read", read]]) }).read(
-				create(ReadArgsSchema, { toolCallId: "edit-ban", path: target }),
-				{ editMaterialization: true },
-			);
-		};
-
-		const denied = await editRead({ read: "deny" });
-		expect(denied.isError).toBe(true);
-		expect(resultText(denied)).toContain("blocked by user policy");
-		expect(resultText(denied)).not.toContain("editRow1");
-
-		const allowed = await editRead({});
-		expect(resultText(allowed)).toBe(LONG_RAW);
-		expect(spotlightDetails(allowed.details)).toBeUndefined();
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {
