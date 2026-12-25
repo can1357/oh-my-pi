@@ -1,19 +1,104 @@
 name: Sync fork with parent
 
 on:
-   schedule:
-      - cron: "17 */6 * * *"
-   workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
 
 permissions:
-   contents: write
+  contents: write
+
+concurrency:
+  group: sync-fork
+  cancel-in-progress: false
 
 jobs:
-   sync:
-      name: Sync main from upstream
-      runs-on: ubuntu-latest
-      steps:
-         - name: Sync main from upstream
-           env:
-              GH_TOKEN: ${{ github.token }}
-           run: gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main
+  sync:
+    name: Sync main from upstream
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Fetch and merge upstream/main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/can1357/oh-my-pi.git
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main."
+            exit 0
+          fi
+
+          if ! git merge --no-edit upstream/main; then
+            mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+            echo "Detected merge conflicts in: ${conflicts[*]}"
+
+            for file in "${conflicts[@]}"; do
+              case "$file" in
+                MODULE.bazel.lock)
+                  git checkout --theirs MODULE.bazel.lock
+                  git add MODULE.bazel.lock
+                  ;;
+                packages/natives/CHANGELOG.md)
+                  python3 - << 'PY'
+          import re, subprocess
+          from pathlib import Path
+
+          fork_text = subprocess.check_output(
+              ["git", "show", "HEAD:packages/natives/CHANGELOG.md"], text=True
+          )
+          up_text = subprocess.check_output(
+              ["git", "show", "MERGE_HEAD:packages/natives/CHANGELOG.md"], text=True
+          )
+
+          bullet_match = re.search(r"^- .*#23577.*$", fork_text, flags=re.MULTILINE)
+          if bullet_match and bullet_match.group(0) not in up_text:
+              bullet = bullet_match.group(0)
+              unrel = re.search(r"^## \[Unreleased\][ \t]*$", up_text, flags=re.MULTILINE)
+              if unrel:
+                  rest_after_unrel = up_text[unrel.end():]
+                  next_rel = re.search(r"^## \[", rest_after_unrel, flags=re.MULTILINE)
+                  sec_end = unrel.end() + next_rel.start() if next_rel else len(up_text)
+                  section = up_text[unrel.end():sec_end]
+                  added = re.search(r"^### Added[ \t]*$", section, flags=re.MULTILINE)
+                  if added:
+                      ins_pos = unrel.end() + added.end()
+                      tail = up_text[ins_pos:].lstrip("\n")
+                      resolved = f"{up_text[:ins_pos]}\n\n{bullet}\n{tail}"
+                  else:
+                      tail = rest_after_unrel.lstrip("\n")
+                      resolved = f"{up_text[:unrel.end()]}\n\n### Added\n\n{bullet}\n\n{tail}"
+              else:
+                  resolved = up_text
+          else:
+              resolved = up_text
+
+          Path("packages/natives/CHANGELOG.md").write_text(resolved, encoding="utf-8")
+          PY
+                  git add packages/natives/CHANGELOG.md
+                  ;;
+              esac
+            done
+
+            remaining=$(git diff --name-only --diff-filter=U)
+            if [ -n "$remaining" ]; then
+              echo "::error::Unresolved non-automated conflicts remain:"
+              echo "$remaining"
+              exit 1
+            fi
+
+            git commit --no-edit
+          fi
+
+          if ! git push origin main; then
+            echo "::error::Push failed. If upstream modified .github/workflows/*, add a SYNC_PAT repository secret with repo + workflow scopes or merge once locally."
+            exit 1
+          fi
