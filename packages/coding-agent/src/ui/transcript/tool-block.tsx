@@ -849,6 +849,8 @@ export interface ToolNodeProps {
 	readonly role?: string;
 	readonly target?: TspText;
 	readonly targetKind?: TspToolProps["targetKind"];
+	/** The file the call changed, on a row whose `target` is a summary. */
+	readonly path?: string;
 	readonly lang?: string;
 	readonly command?: string;
 	readonly href?: string;
@@ -993,7 +995,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		collapsible,
 		...(input.id !== undefined ? { propKey: input.id } : {}),
 		role: `omp.tool.${input.name}`,
-		// A concise row heads with its summary alone: the command, links and facts stay in the card.
+		// A concise row heads with its summary and what it changed: the command, links and facts stay in the card.
 		...(compactSpec?.label !== undefined
 			? { target: compactSpec.label, targetKind: "text" as const }
 			: concise
@@ -1003,7 +1005,14 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 						targetKind: head?.targetKind,
 					}),
 		...(concise
-			? {}
+			? {
+					// The summary took the target's place, so the changed file needs naming apart from it.
+					path:
+						head?.stats && head.targetKind === "path" && typeof head.target === "string"
+							? head.target
+							: undefined,
+					meta: head?.stats ? [head.stats] : undefined,
+				}
 			: {
 					lang: head?.lang,
 					command: head?.command,
@@ -1091,9 +1100,10 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	const body = structural((): JSXNode => {
 		const presentation = facts.presentation();
 		if (typeof presentation === "object") return compactBody(presentation);
-		// A concise row carries no body: unfolding it presents the full card, which builds its own.
-		if (presentation === "concise") return undefined;
 		const view = call.view();
+		// A concise row carries a body only when it changed files, for Tern's review of the turn; it stays
+		// folded, and unfolding a row presents the full card, which builds its own.
+		if (presentation === "concise") return view?.head?.stats ? view.body : undefined;
 		// Result images show under the body unless the view draws them itself.
 		const drawsImages = flattenNodes(view?.body).some(node => {
 			if (!isUiNode(node)) return false;
@@ -1166,6 +1176,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			role={prop("role")}
 			target={prop("target")}
 			targetKind={prop("targetKind")}
+			path={prop("path")}
 			lang={prop("lang")}
 			command={prop("command")}
 			href={prop("href")}

@@ -32,7 +32,9 @@ import {
 	displayPath,
 	type FileDiagnostics,
 	fileHref,
+	lineCount,
 	pendingLinkPath,
+	statsMeta,
 } from "./file-common";
 import { registerToolPresenter } from "./registry";
 
@@ -534,7 +536,7 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const progress = resultText(result);
 		const figure = args ? writeFigure(args, result, state) : undefined;
 		return {
-			head,
+			head: partial ? head : { ...head, stats: statsMeta(lineCount(content), 0) },
 			body: [
 				partial && progress ? <text spans={[{ s: "muted", t: progress }]} truncate="end" /> : undefined,
 				<Figure figure={figure} />,

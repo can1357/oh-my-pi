@@ -1277,6 +1277,8 @@ export interface TspToolProps {
 	target?: TspText;
 	/** How to draw `target`: a shell command (highlighted), a path (dim dir, strong name), a pattern/query (quoted accent-ink). */
 	targetKind?: "command" | "path" | "pattern" | "query" | "text";
+	/** The file the call changed, when `target` does not name it: Tern's review of a turn lists it. */
+	path?: string;
 	/** Language for `command` highlighting (`bash`, `python`, `js`). */
 	lang?: string;
 	/** The raw command line the head's Copy command button copies; a `command` target sets it implicitly. */

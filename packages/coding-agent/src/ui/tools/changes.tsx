@@ -18,7 +18,7 @@ import {
 } from "../../session/transcript/file-change-calls";
 import { diffStats } from "../../tools/details/edit";
 import type { ToolActivity, ToolPresenter, ToolView, ToolViewState } from "./contract";
-import { displayPath, FileSection, fileHref, statsMeta } from "./file-common";
+import { displayPath, FileSection, fileHref, lineCount, statsMeta } from "./file-common";
 import { registerToolPresenter } from "./registry";
 import { FileChip } from "./search-common";
 import { toolCommandView } from "./tool-command";
@@ -59,11 +59,6 @@ const TITLES: Readonly<Record<ChangeKind, string>> = {
 
 /** Nested cards of an unfolded card: settled, each unfolded with it. */
 const NESTED: ToolViewState = { expanded: true, isPartial: false, argsComplete: true, executionStarted: true };
-
-/** Lines of a written file: a final newline ends the last line rather than starting one. */
-function lineCount(text: string): number {
-	return text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0;
-}
 
 function changedFile(dispatch: FileChangeDispatch, dir: string | undefined): ChangedFile {
 	const label = (file: string): string => sanitizeText(dir ? path.relative(dir, file) : displayPath(file));
@@ -160,7 +155,7 @@ function changesView(args: FileChangesArgs, state: ToolViewState): ToolView {
 		</row>
 	);
 	return {
-		head: { title: facts.title, target, targetKind: "text", ...(meta ? { meta: [meta] } : {}) },
+		head: { title: facts.title, target, targetKind: "text", ...(meta ? { meta: [meta], stats: meta } : {}) },
 		body,
 		// Folded, the chips stay whole: they are the card's summary, not a clamped body.
 		preview: "children",

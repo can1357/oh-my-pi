@@ -363,10 +363,10 @@ interface HeadFacts {
 function editHead(facts: HeadFacts): ToolHead {
 	const files = facts.files && facts.files.length > 1 ? facts.files : undefined;
 	const multi = files !== undefined;
-	const meta = [
-		statsMeta(facts.added, facts.removed),
-		!multi && facts.rename ? `→ ${shownPath(facts.rename)}` : undefined,
-	].filter((part): part is string => part !== undefined);
+	const stats = statsMeta(facts.added, facts.removed);
+	const meta = [stats, !multi && facts.rename ? `→ ${shownPath(facts.rename)}` : undefined].filter(
+		(part): part is string => part !== undefined,
+	);
 	const badge = facts.diagnostics && diagnosticsBadge(facts.diagnostics);
 	return {
 		title: multi ? "Edit" : facts.moved ? "Move" : operationTitle(facts.op),
@@ -378,6 +378,7 @@ function editHead(facts: HeadFacts): ToolHead {
 		targetKind: multi ? "text" : "path",
 		href: multi ? undefined : facts.href,
 		meta: meta.length > 0 ? meta : undefined,
+		stats,
 		badges: badge ? [badge] : undefined,
 	};
 }

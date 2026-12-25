@@ -180,6 +180,11 @@ export function countLines(text: string): number {
 	return text ? text.split("\n").length : 0;
 }
 
+/** Lines of a written file: a final newline ends the last line rather than starting one. */
+export function lineCount(text: string): number {
+	return text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0;
+}
+
 /**
  * The LSP diagnostics section: severity icon, `line:col` (with the file when
  * the messages span several files) and message per row, most severe first,
