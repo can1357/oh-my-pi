@@ -457,7 +457,6 @@ import {
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
 	cfgGenerateImageEnabled,
-	cfgSecurityEnabled,
 	cfgSpeechgenEnabled,
 	cfgToolsAbortOnFabricatedResult,
 	cfgToolsIntentTracing,
@@ -4968,7 +4967,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const systemPromptReplay: SystemPromptReplay | undefined =
 			options.systemPromptReplay ??
 			(options.systemPrompt !== undefined && typeof options.systemPrompt !== "function"
-				? { security: securityKey(settings) }
+				? { security: securityKey(cfgSecuritySettings.get(settings)) }
 				: undefined);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
@@ -5063,7 +5062,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
-					replay: systemPromptReplay,
+					security: systemPromptReplay?.security,
 				};
 			}
 
@@ -5202,6 +5201,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
 					: { mode: "full" },
 			);
+			// Read once, after the last await before the render: the head records what its prompt was rendered under.
+			const securitySettings = cfgSecuritySettings.get(settings);
+			const security = securityKey(securitySettings);
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
@@ -5238,13 +5240,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
 				ovnfs: ovnfsCommand(settings),
-				secretsEnabled: isSecretsPasteEnabled(cfgSecretsEnabled.get(settings)),
+				secretsEnabled: isSecretsPasteEnabled(securitySettings.secrets),
 				// Shaping needs `read` to bring cut lines back; without it nothing is shaped (`shapingExperiment`).
 				resultShaping: spotlightExperiment && toolNames.includes("read") ? SHAPE_RULE : undefined,
 				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
 				includeWorkspaceTree,
 				memoryBackend: memoryBackend?.id,
-				securityEnabled: cfgSecurityEnabled.get(settings),
+				securityEnabled: securitySettings.security,
 				settingsApproval: toolSession.settingsApproval === true,
 				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
@@ -5266,7 +5268,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
-				return defaultPrompt;
+				return { ...defaultPrompt, security };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -5278,7 +5280,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
-				replay: systemPromptReplay,
+				security: systemPromptReplay ? systemPromptReplay.security : security,
 			};
 		};
 
@@ -5456,8 +5458,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const systemPromptSecurity = systemPromptReplay ? systemPromptReplay.security : securityKey(settings);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			security: systemPromptSecurity,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,

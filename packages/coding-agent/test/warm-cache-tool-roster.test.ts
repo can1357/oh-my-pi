@@ -15,6 +15,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgSecuritySettings, securityKey } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -67,6 +68,8 @@ interface SessionOptions {
 	sessionManager?: SessionManager;
 	/** Runs after a request captured its prompt, before its reply starts. */
 	beforeRequest?: () => Promise<void>;
+	/** Runs when a prompt render starts, before it reads the security settings. */
+	beforeRender?: (settings: Settings) => Promise<void>;
 	/** Prompt-cache key inherited from the session a fork was taken from. */
 	forkPromptCacheKey?: string;
 	/** Replies report prompt-cache usage, so the model's cache is warm after them. Default true. */
@@ -144,10 +147,11 @@ function newSession(options: SessionOptions = {}): TestSession {
 			return mocks.get(requestModel.id)!.stream(requestModel, context, streamOptions);
 		},
 	});
+	const settings = Settings.isolated({ "compaction.enabled": false, ...options.settings });
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
+		settings,
 		agentKind: options.agentKind,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
@@ -167,9 +171,11 @@ function newSession(options: SessionOptions = {}): TestSession {
 					emit: async () => undefined,
 				} as unknown as ExtensionRunner)
 			: undefined,
-		rebuildSystemPrompt: async toolNames => ({
-			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
-		}),
+		rebuildSystemPrompt: async toolNames => {
+			await options.beforeRender?.(settings);
+			const security = securityKey(cfgSecuritySettings.get(settings));
+			return { systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)], security };
+		},
 	});
 	return {
 		session,
@@ -388,6 +394,26 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(live.systemPrompts[0]).toEqual(["tools:read"]);
 
 			const resumed = fixture({ sessionManager, settings: { [setting]: value } });
+			resumed.changePromptInputs(";guidance");
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;guidance"]);
+		});
+
+		it("folds a warm head when a security setting changed between that render's start and its settings read", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({
+				sessionManager,
+				beforeRender: async settings => {
+					await Promise.resolve();
+					cfgSecretsEnabled.override(settings, "off");
+				},
+			});
+			await roster(live, READ);
+			await live.session.prompt("first");
+
+			const resumed = fixture({ sessionManager });
 			resumed.changePromptInputs(";guidance");
 			await roster(resumed, READ);
 			await resumed.session.prompt("second");

@@ -668,8 +668,8 @@ export interface BuildSystemPromptResult {
 	toolCommandCatalogNames?: readonly string[];
 	/** Tool catalog block 0 renders; undefined when omitted. */
 	toolCatalog?: RenderedToolCatalog;
-	/** Set when `systemPrompt` copies an earlier render instead of reading the current settings. */
-	replay?: SystemPromptReplay;
+	/** Security settings `systemPrompt` was rendered under (`securityKey`); absent when unknown. */
+	security?: string;
 }
 
 /** The render a copied system prompt comes from. */

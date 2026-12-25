@@ -24,7 +24,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
-import { combine } from "../config/registry";
+import { combine, type SettingValueOf } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -276,7 +276,7 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
-	/** {@link securityKey} from before `baseSystemPrompt` was rendered; absent when unknown. */
+	/** {@link securityKey} of the settings `baseSystemPrompt` was rendered under; absent when unknown. */
 	systemPromptSecurity?: string;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
@@ -427,9 +427,9 @@ export const cfgSecuritySettings = combine({
 	secrets: cfgSecretsEnabled,
 });
 
-/** The current security settings as a head records them. Read it before a render, so it is never newer than the prompt. */
-export function securityKey(settings: Settings): string {
-	return JSON.stringify(cfgSecuritySettings.get(settings));
+/** Security settings as a head records them: pass the values its prompt was rendered from, not a later read. */
+export function securityKey(settings: SettingValueOf<typeof cfgSecuritySettings>): string {
+	return JSON.stringify(settings);
 }
 
 const parameterHashes = new WeakMap<object, string>();
@@ -575,7 +575,6 @@ interface RenderedHead {
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
-	readonly security: string | undefined;
 }
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
@@ -2127,7 +2126,6 @@ export class SessionTools {
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
-		const security = securityKey(this.#host.settings);
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
 		);
@@ -2136,7 +2134,6 @@ export class SessionTools {
 			candidate,
 			signature,
 			activeToolNames,
-			security: built.replay ? built.replay.security : security,
 		};
 	}
 
@@ -2173,7 +2170,7 @@ export class SessionTools {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
-			this.#systemPromptSecurity = rendered.security;
+			this.#systemPromptSecurity = built.security;
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
@@ -2285,7 +2282,9 @@ export class SessionTools {
 	 * rendered under other security settings: they changed while the session was closed.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
-		const sameSecurity = persisted.security === undefined || persisted.security === securityKey(this.#host.settings);
+		const sameSecurity =
+			persisted.security === undefined ||
+			persisted.security === securityKey(cfgSecuritySettings.get(this.#host.settings));
 		return persisted.version === VERSION && sameSecurity ? this.#restartSeq : this.#restartSeq - 1;
 	}
 

@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { offBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/off-backend";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -185,4 +186,27 @@ it("folds a resumed agent whose cold revive replayed its prompt after a security
 	await revived.dispose();
 
 	expect(await resumedRequestHasRule(kit, requests, file)).toBe(false);
+}, 30_000);
+
+it("folds a resumed session whose security setting changed before its first prompt read it", async () => {
+	await using kit = new LeanSessionKit("pi-security-head-", { keys: ["anthropic"] });
+	const { requests } = recordRequests();
+	const settings = Settings.isolated(BASE_SETTINGS);
+	// The renderer awaits the memory backend before it reads the security settings.
+	vi.spyOn(offBackend, "buildDeveloperInstructions").mockImplementationOnce(async () => {
+		cfgSecretsEnabled.set(settings, "off");
+		return undefined;
+	});
+	const live = await kit.start({
+		model,
+		settings,
+		sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("live")),
+	});
+	await live.prompt("Start.");
+	expect(requests).toEqual([false]);
+	const file = live.sessionManager.getSessionFile();
+	if (!file) throw new Error("The session has no file");
+	await live.dispose();
+
+	expect(await resumedRequestHasRule(kit, requests, file, "auto")).toBe(true);
 }, 30_000);
