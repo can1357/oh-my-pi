@@ -349,6 +349,8 @@ export interface MCPManagerApi {
 	unmountServer(name: string): Promise<void>;
 	/** Manual reconnect (`/mcp reconnect` semantics: restart upstream, reload tools); rejects when it fails. */
 	restartServer(name: string): Promise<MCPServerSummary>;
+	/** Whether a discovery is running: until it settles, {@link listServers} may miss servers it is about to connect. */
+	isDiscovering(): boolean;
 	/** Every configured, connected, and mounted server, sorted by name. */
 	listServers(): MCPServerSummary[];
 	/** One server's detail, undefined when unknown. */
@@ -540,6 +542,8 @@ export class MCPManager implements MCPManagerApi {
 	#browserFilterMutationTail: Promise<void> = Promise.resolve();
 	/** Settles when the latest {@link MCPManager.discoverAndConnect} call does; reconciles wait on it. */
 	#discoveryInFlight: Promise<unknown> = Promise.resolve();
+	/** Number of {@link MCPManager.discoverAndConnect} calls not settled yet. */
+	#runningDiscoveries = 0;
 	/** Monotonic epoch incremented on disconnectAll to invalidate stale reconnections. */
 	#epoch = 0;
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
@@ -908,9 +912,16 @@ export class MCPManager implements MCPManagerApi {
 	 * Returns tools and any connection errors.
 	 */
 	discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
-		const discovery = this.#discoverAndConnect(options);
+		this.#runningDiscoveries++;
+		const discovery = this.#discoverAndConnect(options).finally(() => {
+			this.#runningDiscoveries--;
+		});
 		this.#discoveryInFlight = discovery.catch(() => undefined);
 		return discovery;
+	}
+
+	isDiscovering(): boolean {
+		return this.#runningDiscoveries > 0;
 	}
 
 	async #discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {

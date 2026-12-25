@@ -484,6 +484,11 @@ export interface ToolSession {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** MCP manager visible to subagents without relying on the process-global singleton. */
 	mcpManager?: MCPManagerApi;
+	/**
+	 * Manager this session's MCP tools follow while {@link mcpManager} is unset (a `/tan` clone): read only
+	 * to tell whether a server is still connecting, never for resources, server control, or spawns.
+	 */
+	mcpToolSource?: Pick<MCPManagerApi, "getTools" | "isDiscovering" | "listServers">;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
 	mcpToolScope?: MCPToolScope;
 	/** MCP servers this session is limited to (agent `mcp:`); absent = every server, empty = none. */

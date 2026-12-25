@@ -1,11 +1,13 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { type MCPLoadResult, MCPManager, type MCPServerSummary } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgBrowserEnabled, cfgBrowserRelay } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -204,6 +206,222 @@ describe("AgentSession eval preludes", () => {
 			"is refused",
 		];
 		expect(others.filter(other => guide!.includes(other))).toHaveLength(1);
+	});
+
+	it.each([
+		["removed", true, { added: [], removed: ["archive"] }],
+		["added", false, { added: ["archive"], removed: [] }],
+	])("announces a prelude %s while the session was closed", async (_, before, details) => {
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const settings = (archive: boolean) =>
+			Settings.isolated({ "browser.enabled": false, ...QUIET, "archive.enabled": archive });
+		const live = await start(settings(before), { sessionManager });
+		await live.session.prompt("first");
+		const resumed = await start(settings(!before), { sessionManager });
+		await resumed.session.prompt("second");
+		await resumed.session.prompt("third");
+
+		expect(resumed.mock.calls[0]!.context.tools).toEqual(live.mock.calls[0]!.context.tools);
+		expect(preludeNotices(resumed.session)).toMatchObject([{ details }]);
+	});
+
+	describe("resumed while an MCP server is still connecting", () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		/** Enough tools for the default `mcp.namespaceThreshold` to make the server an eval global. */
+		const serverTools = (server: string): MCPLoadResult["tools"] =>
+			Array.from({ length: 13 }, (_, index) => ({
+				name: `mcp__${server}_op${index}`,
+				label: `${server}/op${index}`,
+				description: `Operation ${index}.`,
+				parameters: type({ q: "string" }),
+				mcpServerName: server,
+				mcpToolName: `op${index}`,
+				execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+			}));
+
+		/** Configured servers by status; discovery returns the connected ones' tools without waiting for the rest. */
+		function fakeServers(status: Record<string, MCPServerSummary["status"]>) {
+			const servers = { status };
+			const connected = () => Object.keys(servers.status).filter(name => servers.status[name] === "connected");
+			const tools = () => connected().flatMap(serverTools);
+			vi.spyOn(MCPManager.prototype, "getTools").mockImplementation(tools);
+			vi.spyOn(MCPManager.prototype, "listServers").mockImplementation(() =>
+				Object.entries(servers.status).map(([name, status]) => ({
+					name,
+					origin: "config",
+					transport: "http",
+					status,
+					tools: status === "connected" ? serverTools(name).map(tool => tool.name) : [],
+				})),
+			);
+			vi.spyOn(MCPManager.prototype, "waitForStartup").mockResolvedValue({ connected: [], pending: [], failed: [] });
+			const discover = vi.spyOn(MCPManager.prototype, "discoverAndConnect").mockImplementation(async () => ({
+				tools: tools(),
+				errors: new Map(),
+				connectedServers: connected(),
+				exaApiKeys: [],
+			}));
+			return Object.assign(servers, { discover, tools });
+		}
+
+		/** Runs a session with these servers and the archive prelude; returns how to resume it. */
+		async function closedSession(
+			status: Record<string, MCPServerSummary["status"]> = {
+				fetch: "connected",
+				github: "connected",
+				linear: "connected",
+			},
+		) {
+			const servers = fakeServers(status);
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			const open = (archive: boolean) =>
+				start(Settings.isolated({ "browser.enabled": false, ...QUIET, "archive.enabled": archive }), {
+					sessionManager,
+					enableMCP: true,
+					hasUI: true,
+				});
+			const { session } = await open(true);
+			await session.prompt("first");
+			expect(preludeNotices(session)).toEqual([]);
+			return { servers, open, session };
+		}
+
+		it("announces what was retired at once, and nothing about a server that connects later", async () => {
+			const { servers, open, session: closed } = await closedSession();
+			// `fetch` is a runtime global, so that server's namespace is renamed.
+			expect(preludeNames(closed)).toEqual(["archive", "fetch_mcp", "github", "linear"]);
+			servers.status = { fetch: "connecting", github: "connecting" };
+			const { session } = await open(false);
+			await session.prompt("second");
+			const retired = [{ details: { added: [], removed: ["archive", "linear"] } }];
+			expect(preludeNotices(session)).toMatchObject(retired);
+
+			// Connected, but its tools have not reached the session yet.
+			servers.status = { fetch: "connected", github: "connected" };
+			await session.prompt("third");
+			expect(preludeNotices(session)).toMatchObject(retired);
+
+			await session.refreshMCPTools(servers.tools());
+			expect(preludeNames(session)).toEqual(["fetch_mcp", "github"]);
+			await session.prompt("fourth");
+			expect(preludeNotices(session)).toMatchObject(retired);
+		});
+
+		it("announces the server's namespace as removed once its connect failed", async () => {
+			const { servers, open } = await closedSession();
+			servers.status = { fetch: "connected", github: "connecting", linear: "connected" };
+			const { session } = await open(true);
+			await session.prompt("second");
+			expect(preludeNotices(session)).toEqual([]);
+
+			servers.status = { fetch: "connected", github: "disconnected", linear: "connected" };
+			await session.prompt("third");
+			await session.prompt("fourth");
+			expect(preludeNotices(session)).toMatchObject([{ details: { added: [], removed: ["github"] } }]);
+		});
+
+		it("announces the removal at the next step once a reconnecting server fails mid-run", async () => {
+			const { servers, session } = await closedSession();
+			const model = session.model!;
+			/** Whether each request told the model that `github` is gone. */
+			const toldGone: boolean[] = [];
+			const mock = createMockModel({
+				provider: model.provider,
+				id: model.id,
+				handler: async context => {
+					toldGone.push(/No longer available[^\n]*github/.test(JSON.stringify(context.messages)));
+					if (toldGone.length === 1) {
+						// `/mcp reload` returned with the server still connecting.
+						servers.status = { ...servers.status, github: "connecting" };
+						await session.refreshMCPTools(servers.tools());
+					}
+					// A failed connect changes no tools, so nothing refreshes the session.
+					if (toldGone.length === 2) servers.status = { ...servers.status, github: "disconnected" };
+					return {
+						content: toldGone.length < 4 ? [{ type: "toolCall", name: "missing_tool", arguments: {} }] : ["ok"],
+						usage: { input: 1, cacheRead: 100 },
+					};
+				},
+			});
+			session.agent.streamFn = mock.stream;
+			await session.prompt("second");
+			expect(toldGone).toEqual([false, false, true, true]);
+			expect(preludeNotices(session)).toMatchObject([{ details: { added: [], removed: ["github"] } }]);
+		});
+
+		it.each([
+			["connects", "connected", ["archive", "fetch_mcp", "fetch_mcp2"], []],
+			["fails", "disconnected", ["archive", "fetch_mcp"], [{ details: { added: [], removed: ["fetch_mcp2"] } }]],
+		] as const)(
+			"keeps a namespace whose name depends on a pending server until that server %s",
+			async (_, outcome, names, notices) => {
+				const {
+					servers,
+					open,
+					session: closed,
+				} = await closedSession({ fetch: "connected", fetch_mcp: "connected" });
+				// The `fetch_mcp` server owns that name, so the namespace of `fetch` is numbered.
+				expect(preludeNames(closed)).toEqual(["archive", "fetch_mcp2", "fetch_mcp"]);
+				servers.status = { fetch: "connected", fetch_mcp: "connecting" };
+				const { session } = await open(true);
+				await session.prompt("second");
+				expect(preludeNames(session)).toEqual(["archive", "fetch_mcp"]);
+				expect(preludeNotices(session)).toEqual([]);
+
+				servers.status = { fetch: "connected", fetch_mcp: outcome };
+				await session.prompt("third");
+				await session.refreshMCPTools(servers.tools());
+				await session.prompt("fourth");
+				expect(preludeNames(session).sort()).toEqual([...names]);
+				expect(preludeNotices(session)).toMatchObject([...notices]);
+			},
+		);
+
+		it.each([
+			["connects", "connected", []],
+			["fails", "disconnected", [{ details: { added: [], removed: ["github"] } }]],
+		] as const)("keeps a namespace only an earlier notice named until its server %s", async (_, outcome, notices) => {
+			const { servers, open, session: closed } = await closedSession({ fetch: "connected", github: "connecting" });
+			servers.status = { fetch: "connected", github: "connected" };
+			await closed.refreshMCPTools(servers.tools());
+			await closed.prompt("second");
+			const announced = { details: { added: ["github"], removed: [] } };
+			expect(preludeNotices(closed)).toMatchObject([announced]);
+
+			servers.status = { fetch: "connected", github: "connecting" };
+			const { session } = await open(true);
+			await session.prompt("third");
+			expect(preludeNotices(session)).toMatchObject([announced]);
+
+			servers.status = { fetch: "connected", github: outcome };
+			await session.refreshMCPTools(servers.tools());
+			await session.prompt("fourth");
+			await session.prompt("fifth");
+			expect(preludeNotices(session)).toMatchObject([announced, ...notices]);
+		});
+
+		it("waits for discovery to name the servers before announcing a namespace as removed", async () => {
+			const { servers, open } = await closedSession();
+			servers.status = {};
+			const discovery = Promise.withResolvers<MCPLoadResult>();
+			servers.discover.mockImplementation(() => discovery.promise);
+			const { session } = await open(false);
+			const settled = session.startPendingMCPDiscovery();
+			// Runs out the turn's bounded wait for discovery.
+			await session.prompt("second");
+			expect(preludeNotices(session)).toMatchObject([{ details: { added: [], removed: ["archive"] } }]);
+
+			discovery.resolve({ tools: [], errors: new Map(), connectedServers: [], exaApiKeys: [] });
+			await settled;
+			await session.prompt("third");
+			expect(preludeNotices(session)).toMatchObject([
+				{ details: { added: [], removed: ["archive"] } },
+				{ details: { added: [], removed: ["fetch_mcp", "github", "linear"] } },
+			]);
+		});
 	});
 
 	it("exposes enabled host preludes to user-initiated Python cells", async () => {

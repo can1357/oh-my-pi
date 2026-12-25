@@ -67,6 +67,7 @@ const host: SessionToolsHost = {
 	notifyCommandMetadataChanged: () => {},
 	localProtocolOptions: () => ({}),
 	evalPreludes: () => [],
+	evalPreludePending: () => false,
 	sessionAgents: () => [],
 	waitForUser: dialog => dialog(),
 };

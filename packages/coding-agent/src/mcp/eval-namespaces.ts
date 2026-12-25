@@ -39,6 +39,7 @@ import namespaceJavascript from "./eval-namespace.js" with { type: "text" };
 import namespacePython from "./eval-namespace.py" with { type: "text" };
 import type { MCPManagerApi } from "./manager";
 import { buildMCPServerTrees, type MCPTreeMember, mcpToolRoute, PYTHON_KEYWORDS } from "./namespaces";
+import { sanitizeMCPToolNamePart } from "./tool-names";
 
 /** Eval bridge op a namespace method calls with an {@link MCPNamespaceCall}. */
 export const EVAL_MCP_BRIDGE_NAME = "__mcp__";
@@ -79,6 +80,42 @@ const RESERVED_NAMESPACES = new Set([
 	// namespace keeps its name across toggles.
 	..."archive browser commit computer dsm ratchet".split(" "),
 ]);
+
+/** Name a namespace takes, numbered until unique, when its sanitized server name `base` cannot be a global. */
+function fallbackNamespace(base: string): string {
+	return /^\d/.test(base) ? `mcp_${base}` : `${base}_mcp`;
+}
+
+/** Whether eval global `name` can only be an MCP namespace, never a built-in prelude. */
+export function isMCPNamespaceName(name: string): boolean {
+	return !RESERVED_NAMESPACES.has(name);
+}
+
+/** Names of the namespaces of the sorted `bases`, by base. Adding a base never drops a name from the result. */
+function assignNamespaceNames(bases: readonly string[], taken: ReadonlySet<string>): Map<string, string> {
+	const free = new Set(bases.filter(base => !/^\d/.test(base) && !RESERVED_NAMESPACES.has(base) && !taken.has(base)));
+	const assigned = new Set([...free, ...taken]);
+	const names = new Map<string, string>();
+	for (const base of bases) {
+		let name = base;
+		if (!free.has(base)) {
+			const stem = fallbackNamespace(base);
+			name = stem;
+			for (let suffix = 2; assigned.has(name) || RESERVED_NAMESPACES.has(name); suffix++) name = `${stem}${suffix}`;
+			assigned.add(name);
+		}
+		names.set(base, name);
+	}
+	return names;
+}
+
+/** Whether {@link groupMCPNamespaces} gives a namespace the name `name` when all of `servers` present as one. */
+export function namesMCPNamespace(name: string, servers: Iterable<string>): boolean {
+	const bases = new Set<string>();
+	for (const server of servers) bases.add(sanitizeMCPToolNamePart(server, "server", true));
+	// Other preludes' globals are all reserved, so none has to be passed as taken.
+	return [...assignNamespaceNames([...bases].sort(), new Set()).values()].includes(name);
+}
 
 /** Whether a registry entry presents as an eval namespace method under `mcp.evalNamespaces`. */
 export function isEvalNamespaceTool(tool: object | undefined): boolean {
@@ -126,19 +163,8 @@ export function groupMCPNamespaces(
 	tools: readonly AgentTool[],
 	options: { taken: ReadonlySet<string>; groupAbove: number },
 ): MCPNamespace[] {
-	const { taken } = options;
 	const trees = new Map(buildMCPServerTrees(tools, { groupAbove: options.groupAbove }).map(tree => [tree.base, tree]));
-	const bases = [...trees.keys()].sort();
-	const free = new Set(bases.filter(base => !/^\d/.test(base) && !RESERVED_NAMESPACES.has(base) && !taken.has(base)));
-	const assigned = new Set([...free, ...taken]);
-	return bases.map(base => {
-		let name = base;
-		if (!free.has(base)) {
-			const stem = /^\d/.test(base) ? `mcp_${base}` : `${base}_mcp`;
-			name = stem;
-			for (let suffix = 2; assigned.has(name) || RESERVED_NAMESPACES.has(name); suffix++) name = `${stem}${suffix}`;
-			assigned.add(name);
-		}
+	return [...assignNamespaceNames([...trees.keys()].sort(), options.taken)].map(([base, name]) => {
 		const tree = trees.get(base)!;
 		return {
 			name,

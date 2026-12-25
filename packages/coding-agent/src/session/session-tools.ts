@@ -190,6 +190,8 @@ export interface SessionToolsHost {
 	localProtocolOptions(): LocalProtocolOptions;
 	/** Live enabled eval preludes; candidates for the next base rebuild's advertised snapshot. */
 	evalPreludes(): readonly EvalPreludeDefinition[];
+	/** Whether `name`, not live now, may become an MCP namespace once every server still connecting has mounted. */
+	evalPreludePending(name: string): boolean;
 	/** Live user-tagged model agents; candidates for the next base rebuild's advertised snapshot. */
 	sessionAgents(): readonly AgentDefinition[];
 	/** Runs a wait for the user's answer, such as an ACP client's permission request. */
@@ -533,6 +535,8 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
+	/** See {@link PersistedHeadData.evalPreludes}. */
+	readonly evalPreludes: readonly string[] | undefined;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -569,6 +573,8 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** Names of the eval preludes the head advertises. Absent in older entries. */
+	readonly evalPreludes?: readonly string[];
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +597,9 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const evalPreludes = Array.isArray(data.evalPreludes)
+		? data.evalPreludes.filter((name): name is string => typeof name === "string")
+		: undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -599,6 +608,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			evalPreludes,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -620,6 +630,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		evalPreludes,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -640,6 +651,8 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.evalPreludes}. */
+	readonly evalPreludes?: readonly string[];
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -738,7 +751,7 @@ export class SessionTools {
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#headSignature: string | undefined;
-	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
+	/** A tool-surface apply committed, or a prelude removal was withheld, since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
 	/** Full enabled set, including tools demoted from the model-visible surface. */
 	#enabledToolNames = new Set<string>();
@@ -2160,8 +2173,8 @@ export class SessionTools {
 		);
 	}
 
-	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+	#foldOf(head: CommittedHead): PersistedHead {
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, evalPreludes } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2169,18 +2182,20 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			evalPreludes,
 		};
 	}
 
 	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
-	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
+	 * wire. `restored` is a head the branch persisted earlier: its fold sequence, declared schemas and
+	 * advertised eval preludes.
 	 */
 	#recordCommittedHead(
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		restored?: Pick<PersistedHead, "parameterHashes" | "evalPreludes"> & { foldedAtSeq: number },
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2199,6 +2214,7 @@ export class SessionTools {
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
+			evalPreludes: restored ? restored.evalPreludes : this.#promptSurface.evalPreludes.map(({ name }) => name),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2222,7 +2238,11 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
+			{
+				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+				parameterHashes: restored.parameterHashes,
+				evalPreludes: restored.evalPreludes,
+			},
 		);
 		this.#headDrift = true;
 	}
@@ -2313,16 +2333,7 @@ export class SessionTools {
 	/** The current model's committed head, as persisted. */
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
-		return {
-			modelKey,
-			systemPrompt,
-			wire,
-			promptHash,
-			toolsHash,
-			parameterHashes: Object.fromEntries(parameterHashes),
-		};
+		return head && this.#foldOf(head);
 	}
 
 	/**
@@ -2549,14 +2560,22 @@ export class SessionTools {
 	 * system prompt, so toggling `/computer` mid-session keeps the provider
 	 * cache prefix intact.
 	 *
-	 * Known preludes are the committed base snapshot, then every prelude notice
+	 * Known preludes are those the committed head advertises, then every prelude notice
 	 * still in context, applied in order. Deriving this from the transcript
 	 * rather than tracked state stays truthful across base rebuilds (which absorb
-	 * the live set), compaction (which drops old notices), and resume.
+	 * the live set), compaction (which drops old notices), and resume. An MCP namespace
+	 * that a server still connecting can bring back is not reported as removed until
+	 * the connect settles; every step boundary checks again until then, since a failed
+	 * connect applies no tools.
 	 */
 	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
-		const known = new Map(this.#promptSurface.evalPreludes.map(definition => [definition.name, base]));
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		// A restored head about to fold lists the live preludes itself.
+		const advertised = this.#headDrift && this.#headFoldAllowed(false) ? undefined : head?.evalPreludes;
+		const known = new Map(
+			(advertised ?? this.#promptSurface.evalPreludes.map(({ name }) => name)).map(name => [name, base]),
+		);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== EVAL_PRELUDE_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2571,7 +2590,12 @@ export class SessionTools {
 				!known.has(definition.name) ||
 				(Boolean(definition.guidance) && !known.get(definition.name)?.includes(definition.guidance!.trim())),
 		);
-		const removed = [...known.keys()].filter(name => !liveNames.has(name));
+		const removed: string[] = [];
+		for (const name of known.keys()) {
+			if (liveNames.has(name)) continue;
+			if (this.#host.evalPreludePending(name)) this.#stepNoticesDue = true;
+			else removed.push(name);
+		}
 		if (added.length === 0 && removed.length === 0) return undefined;
 		// Topic docs are served through `read`; sessions without it get them inline,
 		// matching the eval description's `inlineTopics` fallback.
@@ -2645,7 +2669,8 @@ export class SessionTools {
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
 	 * the next user prompt. Same message types as the user-prompt path, so nothing is
-	 * announced twice. Empty when no tool-surface apply ran since the last call.
+	 * announced twice. Empty when no tool-surface apply ran since the last call and no
+	 * prelude removal is withheld.
 	 */
 	takeStepNotices(): CustomMessage[] {
 		if (!this.#stepNoticesDue) return [];
