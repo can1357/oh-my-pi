@@ -787,9 +787,10 @@ export interface ResetRecoveryResult {
 	cancelled?: boolean;
 }
 
-/** A redemption pass made before a request rather than after a failed one. */
-export interface ResetPreflight {
-	signal: AbortSignal;
+/** Hooks of one redemption pass. */
+export interface ResetPassHooks {
+	/** Set for a pass made before a request: aborting it closes the prompt and drops a spend not yet sent. */
+	signal: AbortSignal | undefined;
 	/** Called when a consent prompt opens. */
 	onAsk: () => void;
 }

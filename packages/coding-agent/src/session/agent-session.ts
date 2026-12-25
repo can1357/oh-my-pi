@@ -483,7 +483,7 @@ import {
 	type CodexResetAction,
 	type CodexResetPlan,
 	type CodexResetTrigger,
-	type ResetPreflight,
+	type ResetPassHooks,
 	type ResetRecoveryResult,
 	ATTEMPT_COOLDOWN_MS,
 	resetAccountLockKey,
@@ -19651,7 +19651,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		provider: "openai-codex" | "anthropic",
 		actions: (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
-		preflight?: ResetPreflight,
+		hooks?: ResetPassHooks,
 	): Promise<readonly (CodexResetAction | ClaudeResetAction)[]> {
 		if (actions.length === 0) return [];
 		const providerLabel = provider === "anthropic" ? "Claude" : "Codex";
@@ -19701,14 +19701,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? `Spend a saved ${providerLabel} rate-limit reset?\n${lines[0]}`
 				: `Spend ${actions.length} saved ${providerLabel} rate-limit resets?\n${lines.join("\n")}`;
 		try {
-			preflight?.onAsk();
+			hooks?.onAsk();
 			const options = [
 				{ label: "Not now", description: "Do not redeem; ask again next time." },
 				{ label: "Redeem once", description: "Redeem now without changing settings." },
 				{ label: "Always redeem", description: `Redeem now and set ${keyList} to yes.` },
 				{ label: "Never redeem", description: `Do not redeem, and set ${keyList} to no.` },
 			];
-			const choice = await runner.getUIContext().select(question, options, { signal: preflight?.signal });
+			const choice = await runner.getUIContext().select(question, options, { signal: hooks?.signal });
 			if (choice === "Always redeem" || choice === "Never redeem") {
 				for (const key of keys) {
 					if (key.get(this.settings) === "unset")
@@ -19728,15 +19728,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		trigger: CodexResetTrigger,
 		actions: (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
-		preflight?: ResetPreflight,
+		hooks?: ResetPassHooks,
 	): Promise<{ restoredCredentialIds: number[]; poolLimited: boolean }> {
 		const modes = resetWindowModes(provider, this.settings);
 		const approved = actions.filter(action => resetWindowMode(modes, action.window) === "yes");
-		const spent = await this.#executeResetActions(provider, trigger, approved, coordinator, preflight);
+		const spent = await this.#executeResetActions(provider, trigger, approved, coordinator, hooks?.signal);
 		const unset = actions.filter(action => resetWindowMode(modes, action.window) === "unset");
-		const confirmed = await this.#confirmAutoRedeem(provider, unset, coordinator, preflight);
+		const confirmed = await this.#confirmAutoRedeem(provider, unset, coordinator, hooks);
 		if (confirmed.length === 0) return spent;
-		const consented = await this.#executeResetActions(provider, trigger, confirmed, coordinator, preflight);
+		const consented = await this.#executeResetActions(provider, trigger, confirmed, coordinator, hooks?.signal);
 		return {
 			restoredCredentialIds: [...spent.restoredCredentialIds, ...consented.restoredCredentialIds],
 			poolLimited: spent.poolLimited || consented.poolLimited,
@@ -19855,7 +19855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		trigger: CodexResetTrigger,
 		actions: readonly (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
-		preflight?: ResetPreflight,
+		preflight?: AbortSignal,
 	): Promise<{ restoredCredentialIds: number[]; poolLimited: boolean }> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const providerLabel = provider === "anthropic" ? "Claude" : "Codex";
@@ -19864,7 +19864,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// planning: a restore the session's account pool no longer allows, or whose
 		// preflight was aborted, is dropped. Checked with no await before the redeem call.
 		const outsidePool = (action: CodexResetAction | ClaudeResetAction): boolean =>
-			preflight?.signal.aborted === true ||
+			preflight?.aborted === true ||
 			(action.reason === "blocked-account" &&
 				!authStorage.sessions.permits(provider, this.sessionId, action.target.credentialId));
 		const restored: number[] = [];
@@ -19939,7 +19939,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logResetSpend({
 					...attempt,
 					code: leftPool
-						? preflight?.signal.aborted
+						? preflight?.aborted
 							? "cancelled"
 							: "left_pool"
 						: fencedBy !== undefined
@@ -20116,13 +20116,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return { restored: false, retryAfterMs, poolLimited };
 			}
-			const executed = await this.#redeemConsentedResets(
-				provider,
-				"blocked",
-				actions,
-				coordinator,
-				preflight && { signal: preflight, onAsk: asked.resolve },
-			);
+			const executed = await this.#redeemConsentedResets(provider, "blocked", actions, coordinator, {
+				signal: preflight,
+				onAsk: asked.resolve,
+			});
 			return {
 				restored: executed.restoredCredentialIds.length > 0,
 				restoredCredentialIds: executed.restoredCredentialIds,

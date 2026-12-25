@@ -51,6 +51,8 @@ interface FakeAccount {
 	acceptsAnytime: boolean;
 	/** The saved-reset list fails to load. */
 	listingFails: boolean;
+	/** Codex keeps answering past the plan limit, billed to paid credits. */
+	paidCredits: boolean;
 	redeemed: number;
 }
 
@@ -70,6 +72,7 @@ class FakeService {
 			refuses: false,
 			acceptsAnytime: false,
 			listingFails: false,
+			paidCredits: false,
 			redeemed: 0,
 			...state,
 		};
@@ -170,6 +173,7 @@ class FakeService {
 				secondary_window: window(account.weekly, 7 * 24 * 3600, account.weeklyResetsInMs),
 			},
 			rate_limit_reset_credits: { available_count: account.resets },
+			...(account.paidCredits ? { credits: { has_credits: true, balance: "50" } } : {}),
 		};
 	}
 
@@ -276,7 +280,9 @@ describe("usage-aware fallback with a saved reset", () => {
 		const mock = createMockModel();
 		return ((model, context, options) => {
 			calls.push(selector(model));
-			const usedUp = model.provider === provider && [...service.accounts.values()].every(a => a.weekly >= 100);
+			const usedUp =
+				model.provider === provider &&
+				[...service.accounts.values()].every(account => account.weekly >= 100 && !account.paidCredits);
 			mock.push(usedUp ? { throw: USAGE_LIMIT_ERROR } : { content: ["done"], stopReason: "stop" });
 			return mock.stream(model, context, options);
 		}) as NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
@@ -297,6 +303,7 @@ describe("usage-aware fallback with a saved reset", () => {
 		cleanups.push(() => sessionManager.close());
 		const coordinator = setup.coordinator ?? createCodexAutoRedeemCoordinator();
 		const asked = Promise.withResolvers<void>();
+		const answered = Promise.withResolvers<string | undefined>();
 		coordinator.resetLockPath = `${tempDir.path()}/agent.db`;
 		let extensionRunner: ExtensionRunner | undefined;
 		const consentQuestions: string[] = [];
@@ -307,7 +314,8 @@ describe("usage-aware fallback with a saved reset", () => {
 				consentQuestions.push(question);
 				asked.resolve();
 				if (setup.consent !== "pending") return Promise.resolve(setup.consent);
-				return new Promise(resolve => dialog?.signal?.addEventListener("abort", () => resolve(undefined)));
+				dialog?.signal?.addEventListener("abort", () => answered.resolve(undefined));
+				return answered.promise;
 			});
 		}
 		const session = new AgentSession({
@@ -348,6 +356,8 @@ describe("usage-aware fallback with a saved reset", () => {
 			coordinator,
 			/** Settles once the reset consent prompt opens. */
 			asked: asked.promise,
+			/** Answers a `pending` consent prompt. */
+			answer: answered.resolve,
 			/** The key the session's next request to the primary would use. */
 			key: () => registry.getApiKey(primary, session.sessionId),
 			primary: selector(primary),
@@ -538,16 +548,19 @@ describe("usage-aware fallback with a saved reset", () => {
 			expect(account.redeemed).toBe(0);
 		});
 
-		it("does not make a session nobody can answer wait for another session's question", async () => {
+		it.each([
+			["before a request", true],
+			["after a failed one", false],
+		])("does not make a session nobody can answer wait for a question asked %s", async (_when, fallback) => {
 			const account = service.add("one", { weekly: 100 });
 			const settings = resetSettings(provider, "unset");
-			const first = await start(provider, { consent: "pending", settings });
+			const first = await start(provider, { consent: "pending", settings, fallback });
 			const second = await start(provider, { settings, coordinator: first.coordinator });
 			const running = first.run();
 			await first.asked;
 			await second.run();
 			expect(second.calls).toEqual([second.backup]);
-			await first.session.abort();
+			first.answer("Not now");
 			await running;
 			expect(account.redeemed).toBe(0);
 		});
@@ -645,6 +658,24 @@ describe("usage-aware fallback with a saved reset", () => {
 				expect(started.model).toBe(started.backup);
 			});
 		});
+	});
+
+	it("asks before spending paid Codex credits, though a reset is saved", async () => {
+		const account = service.add("one", { weekly: 100, paidCredits: true });
+		const s = await start("openai-codex", { switchAnswer: true });
+		await s.run();
+		expect(s.switchQuestions).toHaveLength(1);
+		expect(s.calls).toEqual([s.backup]);
+		expect(account.redeemed).toBe(0);
+	});
+
+	it("asks when one low Codex account has a reset but another would spend paid credits", async () => {
+		service.add("credits", { weekly: 100, resets: 0, paidCredits: true });
+		service.add("low", { weekly: 98 });
+		const s = await start("openai-codex", { switchAnswer: true });
+		await s.run();
+		expect(s.switchQuestions).toHaveLength(1);
+		expect(s.calls).toEqual([s.backup]);
 	});
 
 	it("does not count a Fable-only Claude reset toward a low weekly limit", async () => {

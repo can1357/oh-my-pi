@@ -175,6 +175,16 @@ export async function savedResetOutlook(options: SavedResetOutlookOptions): Prom
 	const modes = resetWindowModes(provider, settings);
 	if (!resetWindowsEnabled(modes)) return "no";
 	if (health.state === "reserve" && !Object.values(modes).includes("yes")) return "no";
+	// An account past its quota yet still serving runs on paid credits. Nothing spends its reset
+	// while they last, so the reserve has to protect them, whichever account gets the request.
+	const onPaidCredits = health.accounts.some(
+		account =>
+			account.state === "reserve" &&
+			account.remainingFraction !== undefined &&
+			account.remainingFraction <= 0 &&
+			authStorage.sessions.permits(provider, sessionId, account.credentialId),
+	);
+	if (onPaidCredits) return "no";
 
 	const reports = await promptUsageReports(options);
 	const nowMs = Date.now();
