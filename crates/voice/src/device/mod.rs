@@ -26,11 +26,11 @@
 //! to the OS so the engine keeps a single mono `f32` contract at the
 //! requested logical sample rate.
 //!
-//! An app that embeds this crate on Android needs Android 9 (API 28) or later,
-//! even if it never opens a device: a binary that contains the device code
-//! imports `AAudio` functions older versions lack, and does not load there. The
-//! app must hold `RECORD_AUDIO` before a call opens the microphone; the backend
-//! never asks for the permission.
+//! The supported minimum on Android is Android 9 (API 28). A binary that
+//! imports the backend's API 28 `AAudio` functions does not load on older
+//! versions, even if it never opens a stream. An app must hold `RECORD_AUDIO`
+//! before a call opens the microphone; the backend never asks for the
+//! permission.
 //!
 //! # Backend contract
 //! - [`PlaybackDevice::start`] opens the speaker and invokes `fill` with a mono
