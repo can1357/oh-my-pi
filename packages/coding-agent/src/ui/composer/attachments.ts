@@ -9,6 +9,12 @@ export interface DraftImage {
 	readonly mimeType: string;
 }
 
+/** A draft's recordings, named by its audio atoms, each with its source link. */
+export interface DraftAudio {
+	readonly audios?: readonly (AudioContent | undefined)[];
+	readonly audioLinks?: readonly (string | undefined)[];
+}
+
 /** A draft image's blob id, riding on the image so its bytes are hashed and registered once. */
 const kBlob = Symbol("composer.imageBlob");
 

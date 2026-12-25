@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import type { ImageContent, Message, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Message, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type CustomMessage,
@@ -168,6 +168,15 @@ export function textContent(content: string | ReadonlyArray<{ type: string; text
 		boundary = separator;
 	}
 	return text;
+}
+
+/** Well-formed audio blocks in order. */
+export function audioContent(content: string | ReadonlyArray<{ readonly type: string }>): AudioContent[] {
+	if (typeof content === "string") return [];
+	return content.filter((block): block is AudioContent => {
+		const audio = block as Partial<AudioContent>;
+		return audio.type === "audio" && typeof audio.data === "string" && typeof audio.mimeType === "string";
+	});
 }
 
 /** Well-formed image blocks in order: a `[Image #N]` marker in the text names the Nth. */

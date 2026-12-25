@@ -630,7 +630,7 @@ import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
-import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
+import { carryDraftFiles, userTurnForRewind } from "./user-turn-rewind";
 import { TextToolCallConsent } from "./text-tool-call-consent";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
@@ -941,6 +941,7 @@ export interface NavigateTreeResult {
 	editorRichText?: RichText;
 	/** Image attachments indexed by image and video atoms in the draft. */
 	editorImages?: ImageContent[];
+	editorAudios?: AudioContent[];
 	cancelled: boolean;
 	aborted?: boolean;
 	summaryEntry?: BranchSummaryEntry;
@@ -13391,11 +13392,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const timestamp = Date.now();
 			for (const item of released) {
 				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
-				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
+				const bound = this.#atomRefs.bindSubmission(authorized, item.images, item.audios);
 				const rich = bound.richText;
 				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
 				const notice = this.#takeQueuedSessionAgentNotice(text, "followUp");
-				const attachments = this.#createAttachmentSourceNotices(item.images, timestamp, bound.imageRefs);
+				const attachments = this.#createAttachmentSourceNotices(
+					item.images,
+					timestamp,
+					bound.imageRefs,
+					item.audios,
+					bound.audioRefs,
+				);
 				this.#pushQueuedUserMessage(
 					"followUp",
 					notice ? [notice, ...attachments] : attachments,
@@ -13415,6 +13422,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
+			const audios = typeof draft === "string" ? undefined : draft.audios;
 			const expanded = this.#expandKeepingAtoms(
 				text,
 				text,
@@ -13428,8 +13436,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
 				modelText: input.model,
 				richText: input.richText,
-				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],
+				content: [{ type: "text", text: input.display }, ...(normalized ?? []), ...(audios ?? [])],
 				images,
+				audios,
 				attachments: [],
 			};
 		});
@@ -13449,7 +13458,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "audios" | "richText" | "synthetic"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -13459,6 +13468,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
 			...(options?.images?.length && { images: options.images }),
+			...(options?.audios?.length && { audios: options.audios }),
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
@@ -18575,6 +18585,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async branch(entryId: string): Promise<{
 		selectedText: string;
 		selectedImages: ImageContent[];
+		selectedAudios?: AudioContent[];
 		cancelled: boolean;
 	}> {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
@@ -18592,14 +18603,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			copyArtifacts: true,
 			trigger: "rewind",
 		});
-		if (completed && draft.images.length) {
-			await carryDraftImageFiles(
+		if (completed) {
+			await carryDraftFiles(
 				draft.images,
+				draft.audios,
 				{ getSessionId: () => sourceId, getArtifactsDir: () => sourceDir },
 				this.sessionManager,
 			);
 		}
-		return { selectedText: draft.text, selectedImages: draft.images, cancelled: !completed };
+		return {
+			selectedText: draft.text,
+			selectedImages: draft.images,
+			...(draft.audios.length > 0 && { selectedAudios: draft.audios }),
+			cancelled: !completed,
+		};
 	}
 
 	/**
@@ -19147,6 +19164,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let editorText: string | undefined;
 		let editorRichText: RichText | undefined;
 		let editorImages: ImageContent[] | undefined;
+		let editorAudios: AudioContent[] | undefined;
 		// Set when the second-pass `ask` re-answer branch below actually commits a
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
@@ -19159,6 +19177,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			editorText = draft.text;
 			editorRichText = draft.richText;
 			if (draft.images.length > 0) editorImages = draft.images;
+			if (draft.audios.length > 0) editorAudios = draft.audios;
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
@@ -19276,6 +19295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				editorText,
 				editorRichText,
 				editorImages,
+				editorAudios,
 				cancelled: false,
 				summaryEntry,
 				sessionContext: rawContext,
@@ -19286,6 +19306,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			editorText,
 			editorRichText,
 			editorImages,
+			editorAudios,
 			cancelled: false,
 			summaryEntry,
 			sessionContext: stateContext,

@@ -110,6 +110,7 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	audios?: AudioContent[];
 };
 
 /**
@@ -135,6 +136,7 @@ export type SubmittedUserInput = {
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
 	audios?: AudioContent[];
+	audioLinks?: (string | undefined)[];
 	customType?: string;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
@@ -877,7 +879,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -919,6 +921,7 @@ export interface InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";

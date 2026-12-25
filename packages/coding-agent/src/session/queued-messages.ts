@@ -1,5 +1,6 @@
+import { audioContent } from "./transcript/transcript-entry";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
@@ -25,6 +26,12 @@ function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
 		}
 	}
 	return images.length > 0 ? images : undefined;
+}
+
+function queuedAudioContent(message: AgentMessage): AudioContent[] | undefined {
+	if (!("content" in message) || typeof message.content === "string") return undefined;
+	const audios = audioContent(message.content);
+	return audios.length > 0 ? audios : undefined;
 }
 
 /** Whether a queued message should render in the queue UI. */
@@ -174,14 +181,11 @@ export function queueChipRichText(message: AgentMessage): readonly RichTextPart[
 			);
 		}
 	}
-	const images = queuedImageContent(message);
-	if (!images) return [];
-	const richText: RichTextPart[] = [];
-	for (let i = 0; i < images.length; i++) {
-		if (i > 0) richText.push(" ");
-		richText.push({ type: "image", n: i + 1 });
-	}
-	return richText;
+	const chips: RichTextPart[] = [
+		...(queuedImageContent(message) ?? []).map((_, i) => ({ type: "image" as const, n: i + 1 })),
+		...(queuedAudioContent(message) ?? []).map((_, i) => ({ type: "audio" as const, n: i + 1 })),
+	];
+	return chips.flatMap((chip, i) => (i > 0 ? [" ", chip] : [chip]));
 }
 
 /** Human-readable text shown for a queued-message chip. */
@@ -196,5 +200,5 @@ export function queueChipText(message: AgentMessage): string {
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
-	return { text, richText, images: queuedImageContent(message) };
+	return { text, richText, images: queuedImageContent(message), audios: queuedAudioContent(message) };
 }

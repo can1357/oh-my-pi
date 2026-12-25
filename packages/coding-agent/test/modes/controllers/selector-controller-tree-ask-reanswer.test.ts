@@ -42,7 +42,15 @@ async function pick(message: object, entryId: string, navigateTreeResult: object
 	});
 	const order: string[] = [];
 	const ctx = {
-		composer: { text: () => "", richText: () => [], pendingImages: [], pendingImageLinks: [], setText: vi.fn() },
+		composer: {
+			text: () => "",
+			richText: () => [],
+			pendingImages: [],
+			pendingAudios: [],
+			pendingAudioLinks: [],
+			pendingImageLinks: [],
+			setText: vi.fn(),
+		},
 		showEditorAreaDialog: vi.fn((factory: () => unknown) => {
 			createRoot(factory);
 			return { node: {}, closed: false, close: vi.fn() };

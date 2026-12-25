@@ -108,6 +108,7 @@ import type { MentionPopupTerm, PopupTerm } from "../styles/composer/popup";
 import { CompletionPopup, plainLine } from "./completion-popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
 import {
+	type DraftAudio,
 	type AttachmentLoad,
 	type AudioAttachmentLoad,
 	collapsesPaste,
@@ -675,19 +676,26 @@ export class Composer {
 		this.setRichText(text);
 	}
 
-	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one. */
+	/** Replace the draft. Supplying image slots starts a new draft, holding only the images and audio given here. */
 	setRichText(
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
 		links?: readonly (string | undefined)[],
+		audio?: DraftAudio,
 	): void {
 		this.#recalledState = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
 			if (images) this.#resetDraft();
-			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
-			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
+			const content = images
+				? this.#appendAudioSlots(
+						this.#appendImageSlots(rich, images, links),
+						audio?.audios ?? [],
+						audio?.audioLinks,
+					)
+				: rich;
+			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages, this.pendingAudios);
 			this.#commitEdit(document, document.text.length, images ? "history" : "edit");
 			if (images) this.relinkImages();
 		});
@@ -1293,7 +1301,7 @@ export class Composer {
 	}
 
 	/** Read a legacy text-only draft from a dialog or older session. */
-	setDraft(text: string, images: readonly DraftImage[] = []): void {
+	setDraft(text: string, images: readonly DraftImage[] = [], audio?: DraftAudio): void {
 		this.setRichText(
 			legacyTextToRichText(text, {
 				imageCount: images.length,
@@ -1301,6 +1309,8 @@ export class Composer {
 				skillPath: this.#typedRichText?.resolveSkill,
 			}),
 			images,
+			undefined,
+			audio,
 		);
 		this.#atomizeTyped(true);
 	}

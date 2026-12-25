@@ -1,4 +1,4 @@
-import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, refuseAttachments, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -129,7 +129,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 
 async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
 	const parsed = parseCompactionCommand(command);
-	if (!("error" in parsed) && parsed.mode === "handoff" && refuseImages(command, runtime)) return;
+	if (!("error" in parsed) && parsed.mode === "handoff" && refuseAttachments(command, runtime)) return;
 	clearSubmittedText(runtime);
 	if ("error" in parsed) {
 		runtime.ctx.showWarning(parsed.error);
@@ -145,6 +145,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			runtime.input?.richText ?? command.text,
 			runtime.input?.images,
 			runtime.input?.imageLinks,
+			runtime.input,
 		);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
 		return;
@@ -205,7 +206,7 @@ function textOnlyHandler(
 	run: (ctx: InteractiveModeContext, text: string) => Promise<void>,
 ): SlashCommandSpec["handleTui"] {
 	return async (command, runtime) => {
-		if (refuseImages(command, runtime)) return;
+		if (refuseAttachments(command, runtime)) return;
 		const text = commandText(command);
 		clearSubmittedText(runtime);
 		await run(runtime.ctx, text);
