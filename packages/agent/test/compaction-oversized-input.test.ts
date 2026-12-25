@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompactionFrom,
+	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	findReadableCompactionIndex,
 	generateSummary,
@@ -13,7 +14,7 @@ import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import { makePreparation, sonnet, spyComplete, textReply, userMessage } from "./helpers/tagent2";
 
 const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
 
@@ -34,6 +35,11 @@ function promptOf(context: Context): string {
 }
 
 const promptsOf = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map(call => promptOf(call[1] as Context));
+
+/** Join only the input spans, excluding the carried summaries and instructions. */
+function conversationOf(windows: string[]): string {
+	return windows.map(text => text.split("<conversation>\n")[1].split("\n</conversation>")[0]).join("");
+}
 
 /** Rejects prompts longer than `capChars` as a provider overflow; accepted prompts get `answer()`. */
 function spyProviderCap(capChars: number, answer: () => string) {
@@ -144,9 +150,144 @@ describe("summarization input budget", () => {
 		expect(accepted.at(-1)).toContain("turn 59");
 	});
 
+	test("folds a split turn's prefix larger than the summarizer window", async () => {
+		// The prefix alone outgrows the window: no earlier history is there to fold instead.
+		let call = 0;
+		const { accepted, rejected } = spyProviderCap(200_000, () => `summary ${++call}`);
+		const result = await compact(
+			makePreparation({ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: turns(30) }),
+			model(40_000),
+			"test-key",
+		);
+
+		expect(rejected).toEqual([]);
+		// The display summary of the kept messages is requested last.
+		const windows = accepted.slice(0, -1);
+		expect(windows.flatMap(prompt => prompt.match(/turn \d+/g))).toEqual(
+			Array.from({ length: 30 }, (_, i) => `turn ${i}`),
+		);
+		expect(windows[0]).not.toContain("<previous-summary>");
+		expect(windows[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
+		expect(result.summary).toContain(`**Turn Context (split turn):**\n\nsummary ${windows.length}`);
+	});
+
+	test("keeps the end of a single user request when the cut leaves only the assistant response", async () => {
+		const request = `BEGIN${" work".repeat(26_000)}\nDo not publish the changes.`;
+		const entries: SessionEntry[] = [userMessage(request), textReply("Done")].map((message, i) => ({
+			type: "message",
+			id: `m${i}`,
+			parentId: i === 0 ? null : "m0",
+			timestamp: new Date(i).toISOString(),
+			message,
+		}));
+		const reader = model(40_000);
+		const preparation = prepareCompaction(
+			entries,
+			{ ...DEFAULT_COMPACTION_SETTINGS, remoteEnabled: false, keepRecentTokens: 512 },
+			reader,
+		);
+		if (!preparation?.isSplitTurn) throw new Error("Expected a cut inside the first turn");
+		const spy = spyComplete();
+		await compact(preparation, reader, "test-key");
+		const windows = promptsOf(spy).slice(0, -1);
+		expect(conversationOf(windows)).toContain(request);
+	});
+
+	test("replans a rejected remote prefix without losing or repeating any part of a message", async () => {
+		const request = `BEGIN${"🌲".repeat(9_000)}\n保留目录\n${"🐝".repeat(9_000)} END`;
+		const reader = model(400_000);
+		const tokenizer = new Tokenizer(reader);
+		const accepted: string[] = [];
+		const rejected: number[] = [];
+		const result = await compact(
+			makePreparation(
+				{ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: [userMessage(request)] },
+				{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
+			),
+			reader,
+			"key",
+			"Keep the decision",
+			undefined,
+			{
+				fetch: async (_url, init) => {
+					const body: { messages: { content: string }[]; max_tokens: number } = JSON.parse(String(init?.body));
+					const text = body.messages[1].content;
+					// The remote endpoint serves smaller contexts than the catalog,
+					// and routes the continuation to an even smaller replica.
+					const tokens = tokenizer.countTokens(
+						body.messages.map(message => message.content),
+						"strict",
+					);
+					if (tokens + body.max_tokens > (accepted.length ? 8_192 : 16_384)) {
+						rejected.push(accepted.length);
+						return Response.json({ error: { code: "context_length_exceeded" } }, { status: 400 });
+					}
+					if (body.max_tokens > 512) accepted.push(text);
+					return Response.json({ choices: [{ message: { content: `window ${accepted.length}` } }] });
+				},
+			},
+		);
+		expect(rejected).toContain(0);
+		expect(rejected).toContain(1);
+		expect(conversationOf(accepted)).toContain(request);
+		for (const [i, window] of accepted.entries()) {
+			expect(window.isWellFormed()).toBe(true);
+			expect(window).toContain("Keep the decision");
+			if (i > 0) expect(window).toContain(`<previous-summary>\nwindow ${i}\n</previous-summary>`);
+		}
+		expect(result.summary).toContain(`window ${accepted.length}`);
+	});
+
+	test("a blank continuation cannot erase the summary of earlier windows", async () => {
+		const spy = spyComplete(textReply("  \n")).mockResolvedValueOnce(textReply("first window"));
+		await expect(generateSummary(turns(12), model(40_000), 16_384, "key")).rejects.toThrow("empty summary");
+		expect(spy).toHaveBeenCalledTimes(2);
+	});
+
+	test("stops retrying a context overflow when no feasible request remains", async () => {
+		const outputs: number[] = [];
+		const run = generateSummary(
+			[userMessage("a short question")],
+			model(400_000),
+			16_384,
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			{
+				completeImpl: async (_model, _context, options) => {
+					const budget = options?.maxTokens ?? 0;
+					if (budget >= (outputs.at(-1) ?? Infinity)) throw new Error("retried without reducing the request");
+					outputs.push(budget);
+					throw new Error("400 prompt is too long: 2000 tokens > 1000 maximum");
+				},
+			},
+		);
+		await expect(run).rejects.toThrow("prompt is too long");
+		expect(outputs.at(-1)).toBeLessThan(outputs[0]);
+	});
+
+	test("leaves input room when the default reserve is larger than the summarizer's window", async () => {
+		const contextWindow = 8192;
+		const reader = model(contextWindow);
+		const tokenizer = new Tokenizer(reader);
+		const spy = spyComplete();
+		const input = " step".repeat(8_000);
+		await compact(
+			makePreparation({ isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: [userMessage(input)] }),
+			reader,
+			"key",
+		);
+		const windows = promptsOf(spy).slice(0, -1);
+		expect(conversationOf(windows)).toContain(input);
+		for (const [, context, options] of spy.mock.calls) {
+			const tokens = tokenizer.countTokens([...(context.systemPrompt ?? []), promptOf(context)], "strict");
+			expect(tokens + (options?.maxTokens ?? 0)).toBeLessThanOrEqual(contextWindow);
+		}
+	});
+
 	test("keeps the window floor inside a small model's context", async () => {
-		// An absolute 16,384-token floor plus reserves would exceed a 40k window outright; the floor
-		// scales with the window, so a small-context model still folds.
+		// A 16k input floor would keep every retry above this endpoint's limit.
 		const { accepted } = spyProviderCap(26_000, () => "summary");
 		expect(await generateSummary(turns(12), model(40_000), 16_384, "test-key")).toBe("summary");
 		expect(accepted.length).toBeGreaterThan(1);

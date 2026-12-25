@@ -7,7 +7,15 @@ import {
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { captureFetch, makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import {
+	captureFetch,
+	makePreparation,
+	SPLIT_TURN,
+	sonnet,
+	spyComplete,
+	textReply,
+	TURN_PREFIX_TEXT,
+} from "./helpers/tagent2";
 
 const messages: AgentMessage[] = [{ role: "user", content: "start work", timestamp: 1 }, textReply("started")];
 
@@ -82,5 +90,30 @@ describe("compaction summary output budget", () => {
 		for (const call of spy.mock.calls) {
 			expect(JSON.stringify(call[1].messages)).toContain(extraContext);
 		}
+	});
+
+	test("delivers the requested focus when the split turn is all there is to summarize", async () => {
+		const spy = spyComplete();
+		const focus = "Keep the auth decisions.";
+		await compact(makePreparation({ ...SPLIT_TURN, messagesToSummarize: [] }), sonnet(), "test-key", focus);
+		const [turnPrefix] = spy.mock.calls.map(call => JSON.stringify(call[1].messages));
+		expect(turnPrefix).toContain(TURN_PREFIX_TEXT);
+		expect(turnPrefix).toContain(focus);
+	});
+
+	test("sends a split turn's prefix to the configured remote endpoint", async () => {
+		const local = spyComplete();
+		const { fetch, requests } = captureFetch({ summary: "summary" });
+		const remoteEndpoint = "https://compaction.example.test/summarize";
+		await compact(
+			makePreparation(SPLIT_TURN, { remoteEnabled: true, remoteEndpoint }),
+			sonnet(),
+			"test-key",
+			undefined,
+			undefined,
+			{ fetch },
+		);
+		expect(local).not.toHaveBeenCalled();
+		expect(requests.filter(request => String(request.body.prompt).includes(TURN_PREFIX_TEXT))).toHaveLength(1);
 	});
 });

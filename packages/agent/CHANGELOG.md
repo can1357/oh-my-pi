@@ -6,6 +6,10 @@
 
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- `/compact` now summarizes long turns in parts, including the ends of oversized messages. Each part follows the requested focus, plan-approval guidance and `compaction.remoteEndpoint`.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

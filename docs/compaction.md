@@ -336,6 +336,8 @@ Final stored summary is merged as:
 <turn prefix summary>
 ```
 
+Both come from the same request path, described next, so the `/compact` focus, a configured `compaction.remoteEndpoint`, and the folding of oversized input apply to each.
+
 ### Summary generation
 
 `compact(...)` builds summaries from serialized conversation text:
@@ -347,13 +349,13 @@ Final stored summary is merged as:
 5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
-Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
+Oversized input is summarized in windows. Each request updates the previous summary. Windows normally end between messages. If one serialized message is too large, the next request continues where the last one stopped. A context overflow from the provider or remote endpoint halves the rejected window and retries the same input. When the requested output takes at least as much space as the input fragment, the retry also reduces the output allowance. Retries stop once neither budget can shrink below the 1,024-token retry floor. An empty or length-limited response cannot replace a full summary.
 
 Prompt selection:
 
 - first compaction: `compaction-summary.md`
 - iterative compaction with prior summary: `compaction-update-summary.md`
-- split-turn second pass: `compaction-turn-prefix.md`
+- split-turn second pass: `compaction-turn-prefix.md` (with `update` set for a window that carries the summary of the ones before it)
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
 
