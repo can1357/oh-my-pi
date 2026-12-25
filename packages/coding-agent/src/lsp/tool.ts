@@ -426,6 +426,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		// Diagnostics, hovers and renames see the files as the batch's earlier calls left them.
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
+		const result = await this.#run(params, signal);
+		if (result.details?.success === false) result.isError = true;
+		return result;
+	}
+
+	async #run(params: LspParams, signal?: AbortSignal): Promise<AgentToolResult<LspToolDetails>> {
 		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
 		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
 			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
@@ -584,6 +590,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			const allServerNames = new Set<string>();
 			let totalServerAttempts = 0;
 			let totalServerFailures = 0;
+			let targetsWithoutServer = 0;
 			if (truncatedGlobTargets) {
 				results.push(
 					`${statusSymbol("warning")} Pattern matched more than ${MAX_GLOB_DIAGNOSTIC_TARGETS} files; showing first ${MAX_GLOB_DIAGNOSTIC_TARGETS}. Narrow the glob or use workspace diagnostics.`,
@@ -601,6 +608,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const resolved = resolveToCwd(target, this.session.cwd);
 				const servers = getServersForFile(config, resolved);
 				if (servers.length === 0) {
+					targetsWithoutServer++;
 					results.push(`${statusSymbol("error")} ${target}: ${describeMissingServers(config, resolved)}`);
 					continue;
 				}
@@ -768,9 +776,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 
 			const allServersFailed = totalServerAttempts > 0 && totalServerFailures === totalServerAttempts;
+			// No attempts alone is not a failure: the deadline can expire before the first target.
+			const nothingToCheckWith = targetsWithoutServer === targets.length;
 			return {
 				content: [{ type: "text", text: results.join("\n") }],
-				details: { action, serverName: Array.from(allServerNames).join(", "), success: !allServersFailed },
+				details: {
+					action,
+					serverName: Array.from(allServerNames).join(", "),
+					success: !allServersFailed && !nothingToCheckWith,
+				},
 			};
 		}
 
@@ -1221,7 +1235,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				details: {
 					action,
 					serverName: Array.from(respondingServers).join(", "),
-					success: true,
+					success: respondingServers.size > 0,
 					request: params,
 				},
 			};
@@ -1482,6 +1496,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				};
 			}
 			const outputs: string[] = [];
+			let reloaded = false;
 			if (stopped.length > 0) {
 				outputs.push(`Stopped ${stopped.length} server(s) with superseded configuration: ${stopped.join(", ")}`);
 			}
@@ -1496,6 +1511,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						signal,
 					);
 					outputs.push(await reloadServer(workspaceClient, workspaceServerName, signal));
+					reloaded = true;
 				} catch (err) {
 					if (err instanceof ToolAbortError || signal?.aborted) {
 						throw err;
@@ -1506,7 +1522,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 			return {
 				content: [{ type: "text", text: outputs.join("\n") }],
-				details: { action, serverName: servers.map(([name]) => name).join(", "), success: true, request: params },
+				details: {
+					action,
+					serverName: servers.map(([name]) => name).join(", "),
+					success: reloaded,
+					request: params,
+				},
 			};
 		}
 

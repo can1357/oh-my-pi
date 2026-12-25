@@ -1334,6 +1334,15 @@ describe("lsp regressions", () => {
 		const references = await runLsp({ action: "references", file: filePath, line, symbol: "freezeCoupon" });
 		expect(references).toContain("Found 1 reference(s)");
 		expect(references).toContain("Example.java:5");
+
+		const missing = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "references",
+			file: filePath,
+			line,
+			symbol: "absent",
+		});
+		expect(textResult(missing)).toContain('Symbol "absent" not found');
+		expect(missing.isError).toBe(true);
 	});
 
 	it("filters and deduplicates workspace symbols by query", () => {
@@ -1901,6 +1910,18 @@ describe("lsp regressions", () => {
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
+	it("reports failure when no server handles the file to diagnose", async () => {
+		useServers({ fake: FAKE_TS });
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "diagnostics",
+			file: "notes.unhandled",
+		});
+
+		expect(textResult(result)).toContain("No language server handles .unhandled files");
+		expect(result.isError).toBe(true);
+	});
+
 	it("reports failure when every applicable diagnostics server fails (#8377)", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
@@ -1912,6 +1933,7 @@ describe("lsp regressions", () => {
 
 		// A total server failure must not masquerade as a clean file.
 		expect(result.details?.success).toBe(false);
+		expect(result.isError).toBe(true);
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
 	});
@@ -1962,6 +1984,7 @@ describe("lsp regressions", () => {
 		);
 
 		expect(result.details).toMatchObject({ success: true, serverName: "healthy" });
+		expect(result.isError).not.toBe(true);
 		const output = textResult(result);
 		expect(output).toContain("TargetSymbol");
 		expect(output).toContain("Server failures:");

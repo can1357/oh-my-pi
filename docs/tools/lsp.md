@@ -361,6 +361,8 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 ## Errors
 
+- Every result with `details.success: false` is marked `isError`, so `lsp` run as a shell command exits 1 with the message on stderr.
+- `diagnostics` fails when none of its targets has a server or every server it tried failed. Workspace `reload` and `capabilities` fail when no server responds.
 - Missing or invalid inputs are usually returned as text with `details.success: false`, not thrown:
    - missing `file`/`query`/`new_name`
    - invalid JSON in `payload`
