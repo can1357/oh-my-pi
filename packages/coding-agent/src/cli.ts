@@ -52,6 +52,7 @@ import {
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
 	JUDGMENT_CACHE_WORKER_ARG,
+	JUDGMENT_CACHE_STORE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
@@ -65,6 +66,7 @@ import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as JudgmentSharedCache from "./judgment/shared-cache";
 import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureHibernationWake } from "./utils/hibernation-wake";
@@ -183,6 +185,7 @@ async function runSmokeTest(): Promise<void> {
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
 	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
+	const { smokeTestJudgmentCacheStoreWorker }: typeof JudgmentSharedCache = require("./judgment/shared-cache");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
@@ -191,6 +194,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
 		await smokeTestJudgmentCacheWorker();
+		await smokeTestJudgmentCacheStoreWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -337,6 +341,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./judgment/cache-worker");
+		return true;
+	}
+	if (arg === JUDGMENT_CACHE_STORE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		require("./judgment/cache-store-worker");
 		return true;
 	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {

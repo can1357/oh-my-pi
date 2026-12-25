@@ -63,6 +63,7 @@ import { requestTextPrediction, textPredictionBackend } from "../../predict/clie
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
+import { flushSharedJudgmentCache } from "../../judgment";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
@@ -1790,6 +1791,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		void session
 			.dispose()
 			.finally(() => disposeLocalMcpHost())
+			.finally(() => flushSharedJudgmentCache())
 			.finally(() => process.exit(1));
 	});
 	outputWriter.write(
@@ -2285,9 +2287,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Releasing the session's leases starts private unit shutdown, but
 			// process.exit() cannot await the host's registered exit callback.
 			await disposeLocalMcpHost();
+			await flushSharedJudgmentCache();
 		} catch (error) {
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
 			await disposeLocalMcpHost();
+			await flushSharedJudgmentCache();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();

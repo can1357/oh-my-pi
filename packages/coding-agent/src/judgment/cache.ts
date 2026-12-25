@@ -37,19 +37,15 @@ import {
 	checkpointWal,
 	getDbBusyTimeoutMs,
 	getJudgmentCacheDbPath,
-	isBunTestRuntime,
 	isSqliteBusyError,
 	logger,
 	openSqliteDatabaseSync,
-	postmortem,
 	stableStringifyJson,
 } from "@oh-my-pi/pi-utils";
 
-import { pingJudgmentDaemon } from "../daemon/modules/judgment";
 import { initializeJudgmentCache } from "./cache-schema";
 
 const NO_LOCK_WAIT = "PRAGMA busy_timeout = 0";
-let maintenancePinged = false;
 
 /** Cached answers for one request, plus the state identity {@link JudgmentCache.record} reuses. */
 export interface CachedAnswers {
@@ -61,6 +57,9 @@ export interface CachedAnswers {
 	answers: Record<string, Answer>;
 }
 
+/** The parts of a {@link JudgmentResult} {@link JudgmentCache.record} stores. */
+export type BilledAnswers = Pick<JudgmentResult, "provider" | "model" | "usage" | "answers">;
+
 type QuestionKey = [name: string, type: string, instruction: string, criteria: string];
 
 function questionKey(name: string, question: Question): QuestionKey {
@@ -71,6 +70,12 @@ function questionKey(name: string, question: Question): QuestionKey {
 		question.instructions,
 		stableStringifyJson(question.type === "box" ? null : (question.criteria ?? null)),
 	];
+}
+
+/** Whether `a` and `b`, both asked under the id `name`, share their cached answer. */
+export function sameQuestion(name: string, a: Question, b: Question): boolean {
+	const key = questionKey(name, b);
+	return questionKey(name, a).every((part, index) => part === key[index]);
 }
 
 /** Resolve dimension IDs inside the current transaction: maintenance can remove an unused question. */
@@ -117,7 +122,7 @@ function cacheStateIdentity(request: JudgmentRequest): string {
 }
 
 /** `request`'s state identity text and its `sha256`, the `judgment_state.hash` its answers are cached under. */
-function stateKey(request: JudgmentRequest): Pick<CachedAnswers, "state" | "stateId"> {
+export function stateKey(request: JudgmentRequest): Pick<CachedAnswers, "state" | "stateId"> {
 	const state = cacheStateIdentity(request);
 	return { state, stateId: new Bun.CryptoHasher("sha256").update(state).digest("hex") };
 }
@@ -133,30 +138,6 @@ export function judgmentStateId(request: JudgmentRequest): string {
 
 function unixSeconds(): number {
 	return Math.floor(Date.now() / 1000);
-}
-
-let shared: JudgmentCache | null | undefined;
-
-/**
- * Process-wide cache at {@link getJudgmentCacheDbPath}, opened on first use
- * and closed at exit. `undefined` when the database cannot be opened (the
- * failure is logged once and judgments proceed uncached) and under the test
- * runner, where mocked answers must never persist into or be served from the
- * user's cache; tests inject {@link JudgmentCache.open} explicitly.
- */
-export function sharedJudgmentCache(): JudgmentCache | undefined {
-	if (isBunTestRuntime()) return undefined;
-	if (shared === undefined) {
-		try {
-			const cache = JudgmentCache.open();
-			postmortem.register("judgment-cache", () => cache.close(), { exitOnly: true });
-			shared = cache;
-		} catch (error) {
-			logger.warn("judgment cache unavailable; judgments run uncached", { error: String(error) });
-			shared = null;
-		}
-	}
-	return shared ?? undefined;
 }
 
 /** SQLite store of native judgment answers and the billed requests that produced them. */
@@ -221,20 +202,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 */
 	static open(dbPath: string = getJudgmentCacheDbPath()): JudgmentCache {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-		return openSqliteDatabaseSync(
-			dbPath,
-			db => {
-				const cache = new JudgmentCache(db);
-				if (!maintenancePinged && !isBunTestRuntime()) {
-					maintenancePinged = true;
-					pingJudgmentDaemon(path.resolve(dbPath)).catch(error =>
-						logger.debug("judgment cache: maintenance ping failed", { error: String(error) }),
-					);
-				}
-				return cache;
-			},
-			{ recoverCorruption: true },
-		);
+		return openSqliteDatabaseSync(dbPath, db => new JudgmentCache(db), { recoverCorruption: true });
 	}
 
 	/**
@@ -244,15 +212,20 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 */
 	lookup(model: string, request: JudgmentRequest): CachedAnswers {
 		const { state, stateId } = stateKey(request);
+		return { stateId, state, answers: this.find(stateId, model, request.questions) };
+	}
+
+	/** {@link lookup} for a state already identified by its `stateId`. */
+	find(stateId: string, model: string, questions: Questions): Record<string, Answer> {
 		const answers: Record<string, Answer> = idMap();
 		try {
-			this.#readAnswers(stateId, model, request.questions, answers);
+			this.#readAnswers(stateId, model, questions, answers);
 		} catch (error) {
 			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
 			else logger.warn("judgment cache lookup failed", { error: String(error) });
-			return { stateId, state, answers: idMap() };
+			return idMap();
 		}
-		return { stateId, state, answers };
+		return answers;
 	}
 
 	/**
@@ -260,7 +233,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 * answered, and a usage row linking them to the price paid. Best-effort:
 	 * failures are logged and never surface to the judgment.
 	 */
-	record(model: string, cached: CachedAnswers, questions: Questions, result: JudgmentResult): void {
+	record(
+		model: string,
+		cached: Pick<CachedAnswers, "state" | "stateId">,
+		questions: Questions,
+		result: BilledAnswers,
+	): void {
 		const now = unixSeconds();
 		try {
 			this.#db.run(this.#writeBusyTimeout);

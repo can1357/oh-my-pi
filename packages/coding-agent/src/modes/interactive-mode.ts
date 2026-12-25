@@ -401,7 +401,7 @@ import {
 	usageItems,
 } from "./settings";
 import { pickTableChart } from "../auto-graph/planner";
-import { hasNativeJudge } from "../judgment";
+import { flushSharedJudgmentCache, hasNativeJudge } from "../judgment";
 import { setTableCharts } from "../session/transcript/table-chart";
 import {
 	cfgArchiveEnabled,
@@ -6959,6 +6959,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (process.platform !== "win32") {
+			// The exec ends the cache's worker thread: finish the writes queued since the cleanup above.
+			await flushSharedJudgmentCache();
 			try {
 				const env: Record<string, string> = {};
 				for (const key in process.env) {
