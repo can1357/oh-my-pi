@@ -1677,7 +1677,10 @@ export class TernTab implements InProcessRunTab {
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
 						: committedUrl === undefined
-							? "no new page arrived"
+							? // A route change inside the page commits nothing but moves the address.
+								opts.startUrl !== BLANK_URL && this.#url !== opts.startUrl
+								? `no new page arrived; the tab's address is now ${this.#url}`
+								: "no new page arrived"
 							: waitUntil === "domcontentloaded"
 								? `the page is at ${committedUrl}`
 								: `the page is at ${committedUrl} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`,

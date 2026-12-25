@@ -1333,7 +1333,7 @@ async function acquireWebKitTab(
 					throw new WebKitUnavailableError(`its engine has no TLS support: ${message}`);
 				if (!(error instanceof TernPageUnfinishedError)) throw error;
 				// A redirect may have added a signed query the caller never saw: name the page as a successful open does.
-				unfinished = `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived but never finished loading.`;
+				unfinished = `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived, but the wait for "${opts.waitUntil ?? "load"}" did not finish.`;
 			}
 		}
 		const info = await ternTab.readyInfo();
