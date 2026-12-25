@@ -1613,9 +1613,12 @@ export class UiHelpers {
 	/**
 	 * Where the message the dequeue key takes back next sits in the band, in the order of
 	 * `InputController.handleDequeue`; undefined when only steering the agent already took is listed.
-	 * A follow-up on its way into the next request still counts: the snapshot does not mark those.
+	 * A follow-up of a main-thread session on its way into the next request still counts: its
+	 * snapshot does not mark those.
 	 */
 	#nextDequeued(queued: QueueSnapshot): { steering?: number; followUp?: number } | undefined {
+		// Only a focused worker-homed session says so itself, and nothing else is listed with its queue.
+		if (queued.restorable) return queued.restorable;
 		const steering = queued.steering.length;
 		const followUp = queued.followUp.length;
 		if (steering > queued.liveSteered) return { steering: steering - 1 };

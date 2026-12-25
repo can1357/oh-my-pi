@@ -10,12 +10,14 @@ import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { flattenRichText } from "@oh-my-pi/pi-wire";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
 import { SessionStatusLine } from "../../src/modes/interactive/status-line";
 import type { InteractiveModeContext } from "../../src/modes/types";
+import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSessionEvent } from "../../src/session/agent-session-events";
@@ -32,6 +34,7 @@ import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { cfgTasksTodoClearDelay } from "../../src/tools/settings";
 import { TODO_HUD_STATE_CUSTOM_TYPE } from "../../src/tools/todo";
 import { Composer } from "../../src/ui/composer/composer";
+import { QueueModel } from "../../src/ui/dock/queue";
 import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -405,6 +408,97 @@ describe("focused view of a worker-homed agent session", () => {
 });
 
 describe("queued messages of a focused worker-homed session", () => {
+	/** The queued-message band with `remote` focused, refreshed on `queue_update` as the TUI does. */
+	function bandFor(remote: RemoteAgentSession) {
+		const queue = new QueueModel();
+		const composer = new Composer();
+		const ctx = {
+			composer,
+			viewSession: remote,
+			focusedAgentId: remote.agentId,
+			compactionQueuedMessages: [],
+			locallySubmittedUserSignatures: new Set<string>(),
+			skillCommands: new Map(),
+			keybindings: { keysFor: () => ["alt+up"] },
+			hud: { queue },
+			updatePendingMessagesDisplay: () => helpers.updatePendingMessagesDisplay(),
+			handleDequeue: () => input.handleDequeue(),
+			showStatus() {},
+		} as unknown as InteractiveModeContext;
+		const helpers = new UiHelpers(ctx);
+		const input = new InputController(ctx);
+		cleanups.push(
+			remote.subscribe(event => {
+				if (event.type === "queue_update") helpers.updatePendingMessagesDisplay();
+			}),
+		);
+		helpers.updatePendingMessagesDisplay();
+		return {
+			composer,
+			clickEdit: () => queue.onEdit?.(),
+			/** Text of every listed message, the one holding Edit in brackets. */
+			listed: () =>
+				queue.groups.peek().flatMap(group =>
+					group.messages.map((message, index) => {
+						const text = flattenRichText(message).join("");
+						return index === group.editIndex ? `[${text}]` : text;
+					}),
+				),
+		};
+	}
+
+	/** W1 with a follow-up and a steer queued, the worker still preparing the steer it claimed. */
+	async function steerInPreparation() {
+		const { probe, remote, running, applyViewPatch } = await followUpBehindHeldTurn("later");
+		await probe.holdPreparation("W1");
+		await remote.prompt("now", { streamingBehavior: "steer" });
+		await waitFor(() => remote.getQueuedMessages().steering.includes("now"));
+		const band = bandFor(remote);
+		expect(band.listed()).toEqual(["[now]", "later"]);
+
+		const claimed = Promise.withResolvers<void>();
+		const claimQueued = remote.claimQueued.bind(remote);
+		const onClaim = vi.spyOn(remote, "claimQueued").mockImplementation(ids => {
+			const vetoed = claimQueued(ids);
+			claimed.resolve();
+			return vetoed;
+		});
+		cleanups.push(() => onClaim.mockRestore());
+		await probe.release();
+		await claimed.promise;
+		return { probe, remote, running, applyViewPatch, band };
+	}
+
+	it("moves Edit off a steer the worker is preparing for delivery to the message a click takes back", async () => {
+		const { probe, running, band } = await steerInPreparation();
+		expect(band.listed()).toEqual(["now", "[later]"]);
+
+		band.clickEdit();
+		expect(band.composer.text()).toBe("later");
+		expect(band.listed()).toEqual(["now"]);
+
+		await probe.releasePreparation();
+		await running;
+		expect((await probe.report("W1")).userTexts).toEqual(["[hold] working", "now"]);
+	});
+
+	it("puts Edit back on a claimed steer that returns to the queue undelivered", async () => {
+		const { probe, running, applyViewPatch, band } = await steerInPreparation();
+		expect(band.listed()).toEqual(["now", "[later]"]);
+
+		// The worker publishes a message it put back under a fresh id; the listed texts stay the same.
+		applyViewPatch({
+			restorableQueue: {
+				steering: [{ id: "put-back", message: { text: "now" }, claimed: false }],
+				followUp: [{ id: "later", message: { text: "later" }, claimed: false }],
+			},
+		});
+		expect(band.listed()).toEqual(["[now]", "later"]);
+
+		await probe.releasePreparation();
+		await running;
+	});
+
 	/** W1 running a held turn with `text` queued behind it as a follow-up, as the watched mirror shows it. */
 	async function followUpBehindHeldTurn(text: string) {
 		const probe = await startWorker();

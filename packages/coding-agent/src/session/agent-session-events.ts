@@ -126,7 +126,8 @@ export type AgentSessionEvent =
 	// Mirrors `AgentSession.getQueuedMessages()`: input the agent already took
 	// leads its list until the transcript records it; `liveSteered` counts the
 	// leading `steering` entries among it, which `remove_queued_message` cannot
-	// reach.
+	// reach. The mirror of a worker-homed session also emits it, lists unchanged,
+	// when a different message became the next one to take back.
 	| { type: "queue_update"; steering: string[]; followUp: string[]; liveSteered: number };
 
 /**

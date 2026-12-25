@@ -798,7 +798,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	getQueuedMessages(): QueueSnapshot {
-		return this.#view.queuedMessages;
+		const next = this.#nextRestorable();
+		return { ...this.#view.queuedMessages, restorable: next ? { [next.from]: next.chip } : {} };
 	}
 
 	/**
@@ -809,42 +810,21 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * delivered too.
 	 */
 	popLastQueuedMessage(): DequeuedMessage | undefined {
+		const next = this.#nextRestorable();
+		if (!next) return undefined;
+		const { from, index, chip } = next;
 		const queue = this.#view.restorableQueue;
 		const chips = this.#view.queuedMessages;
-		const steering = this.#lastRestorable(queue.steering);
-		const followUp = steering < 0 ? this.#lastRestorable(queue.followUp) : -1;
-		let popped: SessionQueuedEntry;
-		let from: DequeuedMessage["queue"];
-		if (steering >= 0) {
-			popped = queue.steering[steering];
-			from = "steering";
-			// Chips list live-steered messages ahead of the queue: restorable entries align with their tail.
-			const chip = chips.steering.length - (queue.steering.length - steering);
-			this.#view = {
-				...this.#view,
-				restorableQueue: { steering: withoutIndex(queue.steering, steering), followUp: queue.followUp },
-				queuedMessages: {
-					...chips,
-					steering: withoutIndex(chips.steering, chip),
-					richText: chips.richText && { ...chips.richText, steering: withoutIndex(chips.richText.steering, chip) },
-				},
-			};
-		} else if (followUp >= 0) {
-			popped = queue.followUp[followUp];
-			from = "followUp";
-			const chip = chips.followUp.length - (queue.followUp.length - followUp);
-			this.#view = {
-				...this.#view,
-				restorableQueue: { steering: queue.steering, followUp: withoutIndex(queue.followUp, followUp) },
-				queuedMessages: {
-					...chips,
-					followUp: withoutIndex(chips.followUp, chip),
-					richText: chips.richText && { ...chips.richText, followUp: withoutIndex(chips.richText.followUp, chip) },
-				},
-			};
-		} else {
-			return undefined;
-		}
+		const popped = queue[from][index];
+		this.#view = {
+			...this.#view,
+			restorableQueue: { ...queue, [from]: withoutIndex(queue[from], index) },
+			queuedMessages: {
+				...chips,
+				[from]: withoutIndex(chips[from], chip),
+				richText: chips.richText && { ...chips.richText, [from]: withoutIndex(chips.richText[from], chip) },
+			},
+		};
 		this.#withdraw(popped.id);
 		return { ...popped.message, queue: from };
 	}
@@ -855,11 +835,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * either way none of them is restorable any more.
 	 */
 	claimQueued(ids: readonly string[]): string[] {
+		const next = this.#nextRestorable();
 		const restored: string[] = [];
 		for (const id of ids) {
 			if (this.#withdrawnQueued.has(id)) restored.push(id);
 			this.#settle(id);
 		}
+		this.#announceNextRestorable(next);
 		return restored;
 	}
 
@@ -1052,10 +1034,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	applyViewPatch(patch: Partial<SessionViewState>): void {
 		if (this.#closed !== undefined) return;
 		const prevSpeculation = this.#view.compactionSpeculation;
+		const nextRestorable = this.#nextRestorable();
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
 		this.#syncViewDerived(patch);
+		// Changed lists come with the home's own `queue_update`.
+		if (patch.restorableQueue && !patch.queuedMessages) this.#announceNextRestorable(nextRestorable);
 		if (this.#view.compactionSpeculation !== prevSpeculation) {
 			this.#emitSpeculationChange();
 		}
@@ -1275,6 +1260,27 @@ export class RemoteAgentSession implements AgentViewSession {
 		return new RpcClosedError(
 			`Agent session ${this.agentId ?? this.instanceKey} on worker ${this.home} is gone: ${this.#closed ?? "worker link closed"}`,
 		);
+	}
+
+	/** The message {@link popLastQueuedMessage} takes back next: its queue, and its index there and among the chips. */
+	#nextRestorable(): { from: DequeuedMessage["queue"]; index: number; chip: number } | undefined {
+		const queue = this.#view.restorableQueue;
+		const from = this.#lastRestorable(queue.steering) >= 0 ? "steering" : "followUp";
+		const index = this.#lastRestorable(queue[from]);
+		if (index < 0) return undefined;
+		// Chips list messages the agent already took ahead of the queue: restorable entries align with their tail.
+		return { from, index, chip: this.#view.queuedMessages[from].length - (queue[from].length - index) };
+	}
+
+	/**
+	 * Tell queue displays when the message to take back is no longer `previous`: a claim, or a claimed
+	 * message put back, leaves the home's lists as they were, so it emits no `queue_update`.
+	 */
+	#announceNextRestorable(previous: { from: DequeuedMessage["queue"]; chip: number } | undefined): void {
+		const next = this.#nextRestorable();
+		if (next?.from === previous?.from && next?.chip === previous?.chip) return;
+		const { steering, followUp, liveSteered } = this.#view.queuedMessages;
+		this.#dispatch({ type: "queue_update", steering: [...steering], followUp: [...followUp], liveSteered });
 	}
 
 	/** Index of the newest entry of `entries` neither claimed for delivery nor already restored; -1 when none. */

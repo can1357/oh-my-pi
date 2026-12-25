@@ -785,6 +785,11 @@ export interface QueueSnapshot {
 	followUp: readonly string[];
 	liveSteered: number;
 	richText?: { steering: readonly RichText[]; followUp: readonly RichText[] };
+	/**
+	 * Index of the one message `popLastQueuedMessage` takes back next, empty when none can be. Set only
+	 * by the mirror of a worker-homed session, which cannot take back input its home already claimed.
+	 */
+	restorable?: { readonly steering?: number; readonly followUp?: number };
 }
 
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
