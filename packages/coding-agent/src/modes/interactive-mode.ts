@@ -1263,6 +1263,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!handle) return;
 		handle
 			.abort({ reason: USER_INTERRUPT_LABEL })
+			.then(() => this.clearIdleAgentRow())
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
@@ -3656,11 +3657,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!this.focusedAgentId) this.ensureWorkingRow();
 	}
 
-	/** Take main's submission row down; a viewed subagent's row stays, as its turn goes on. */
+	/** Take main's submission row down; a viewed subagent's row stays while that agent works: its `agent_end` clears it. */
 	#clearSubmissionRow(): void {
-		if (this.focusedAgentId) return;
+		if (this.focusedAgentId && (this.viewSession.isStreaming || this.viewSession.runStartedAt !== undefined)) return;
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
+	}
+
+	clearIdleAgentRow(): void {
+		if (this.focusedAgentId) this.#clearSubmissionRow();
 	}
 
 	startPendingSubmission(

@@ -1205,6 +1205,7 @@ export class InputController {
 		}
 		this.ctx.viewSession
 			.abort({ reason: USER_INTERRUPT_LABEL })
+			.then(() => this.ctx.clearIdleAgentRow())
 			.catch((error: unknown) => this.ctx.showError(error instanceof Error ? error.message : String(error)));
 	}
 

@@ -687,6 +687,73 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
 	});
 
+	/**
+	 * Views an idle subagent, sends it "do the task" while a peer message is still held for it, and returns once
+	 * the prompt's setup waits for the credential: the held message put the working row up, but no run is open yet.
+	 */
+	async function sendIntoSetup() {
+		const mode = await open();
+		const mock = createMockModel({ responses: [] });
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const waiting = Promise.withResolvers<void>();
+		const credential = Promise.withResolvers<string | undefined>();
+		spyOn(modelRegistry, "getApiKey").mockImplementation(() => {
+			waiting.resolve();
+			return credential.promise;
+		});
+		const agent = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock.model, systemPrompt: [], tools: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+		});
+		sessions.push(agent);
+		pending.push(() => credential.resolve(undefined));
+		sub("TrayNext", { session: agent, status: "running" });
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, "started", "Write the norm test"));
+		await traySynced();
+		await mode.focusAgentSession("TrayNext");
+		await agent.deliverIrcMessage({ id: "m1", from: "Peer", to: "TrayNext", body: "status?", ts: Date.now() });
+		mode.composer.onSubmit?.("do the task", ["do the task"]);
+		await waiting.promise;
+		await mode.eventController.runSerialized(async () => {});
+		expect(dockNode("omp.working.stop")).toBeDefined();
+		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
+		return { mode, agent, credential, mock };
+	}
+
+	it("takes a viewed subagent's row and Stop down when its prompt fails before the run starts", async () => {
+		const { mode, credential } = await sendIntoSetup();
+
+		credential.resolve(undefined);
+		await mode.waitForSubmissionDispatches();
+		expect(mode.composer.text()).toBe("do the task");
+		expect(dockNode("omp.working")).toBeUndefined();
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+	});
+
+	it.each([
+		["the view's Stop", (mode: InteractiveMode) => hostAction(mode.composer.node, "interrupt")],
+		["the tray's Stop turn", () => trayAction("tray.stop", "TrayNext")],
+	] as const)(
+		"takes a viewed subagent's row down once %s ends a prompt before its run starts",
+		async (_name, stop) => {
+			const { mode, agent } = await sendIntoSetup();
+			const aborted = spyOn(agent, "abort");
+
+			stop(mode);
+			await aborted.mock.results[0]?.value;
+			// The prompt's setup still waits for the credential, but the agent is idle.
+			expect(agent.isStreaming).toBe(false);
+			expect(dockNode("omp.working")).toBeUndefined();
+			expect(dockNode("omp.composer.stop")).toBeUndefined();
+		},
+	);
+
 	it("offers no Stop on a maintenance row that names no key: nothing would stop it", async () => {
 		const mode = await open();
 		mode.showWorking("maintenance", { label: "Creating worktree…", startedAt: Date.now() });
