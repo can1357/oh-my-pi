@@ -1,5 +1,12 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import {
+	decodeGitDiffPath,
+	encodeGitDiffPath,
+	parseGitDiffSectionPaths,
+	readGitDiffEscape,
+	readQuotedGitToken,
+} from "../utils/git-diff-paths";
 import { github } from "../utils/github";
 import { appendRepoFlag, ghApiHostArgs, parseRepoRef } from "./gh-common";
 import type { ViewLookupResult } from "./gh-view";
@@ -93,61 +100,11 @@ export function skipDiffHeaderSpaces(text: string, index: number): number {
 	return i;
 }
 
-export function parseDiffQuotedEscape(text: string, slashIndex: number): ParsedDiffHeaderToken {
-	const next = text.charAt(slashIndex + 1);
-	if (next === "") return { value: "\\", nextIndex: slashIndex + 1 };
-
-	if (next >= "0" && next <= "7") {
-		let end = slashIndex + 1;
-		while (end < text.length && end < slashIndex + 4) {
-			const digit = text.charAt(end);
-			if (digit < "0" || digit > "7") break;
-			end += 1;
-		}
-		return {
-			value: String.fromCharCode(Number.parseInt(text.slice(slashIndex + 1, end), 8)),
-			nextIndex: end,
-		};
-	}
-
-	switch (next) {
-		case "a":
-			return { value: "\x07", nextIndex: slashIndex + 2 };
-		case "b":
-			return { value: "\b", nextIndex: slashIndex + 2 };
-		case "f":
-			return { value: "\f", nextIndex: slashIndex + 2 };
-		case "n":
-			return { value: "\n", nextIndex: slashIndex + 2 };
-		case "r":
-			return { value: "\r", nextIndex: slashIndex + 2 };
-		case "t":
-			return { value: "\t", nextIndex: slashIndex + 2 };
-		case "v":
-			return { value: "\v", nextIndex: slashIndex + 2 };
-		case "\\":
-		case '"':
-			return { value: next, nextIndex: slashIndex + 2 };
-		default:
-			return { value: next, nextIndex: slashIndex + 2 };
-	}
-}
+export const parseDiffQuotedEscape = readGitDiffEscape;
 
 export function parseDiffQuotedToken(text: string, startIndex: number): ParsedDiffHeaderToken | undefined {
-	if (text.charAt(startIndex) !== '"') return undefined;
-	let value = "";
-	for (let i = startIndex + 1; i < text.length; i += 1) {
-		const ch = text.charAt(i);
-		if (ch === '"') return { value, nextIndex: i + 1 };
-		if (ch !== "\\") {
-			value += ch;
-			continue;
-		}
-		const escaped = parseDiffQuotedEscape(text, i);
-		value += escaped.value;
-		i = escaped.nextIndex - 1;
-	}
-	return undefined;
+	const quoted = readQuotedGitToken(text, startIndex);
+	return quoted && { value: decodeGitDiffPath(quoted.token), nextIndex: quoted.next };
 }
 
 export function parseDiffHeaderToken(text: string, startIndex: number): ParsedDiffHeaderToken | undefined {
@@ -165,26 +122,7 @@ export function stripPrDiffPathPrefix(value: string, prefix: "a/" | "b/"): strin
 }
 
 export function parsePrDiffHeaderPaths(header: string): { oldPath?: string; newPath?: string } {
-	const trail = header.slice("diff --git ".length);
-	if (trail.startsWith('"')) {
-		const oldToken = parseDiffQuotedToken(trail, 0);
-		if (!oldToken) return {};
-		const newToken = parseDiffHeaderToken(trail, oldToken.nextIndex);
-		if (!newToken) return {};
-		return {
-			oldPath: stripPrDiffPathPrefix(oldToken.value, "a/"),
-			newPath: stripPrDiffPathPrefix(newToken.value, "b/"),
-		};
-	}
-
-	const bIdx = trail.indexOf(" b/");
-	if (trail.startsWith("a/") && bIdx > 0) {
-		return {
-			oldPath: trail.slice(2, bIdx),
-			newPath: trail.slice(bIdx + 3),
-		};
-	}
-	return {};
+	return parseGitDiffSectionPaths(header, { normalizeCrlf: true });
 }
 
 export function isPrDiffFileHeaderLine(line: string): boolean {
@@ -199,11 +137,8 @@ export function isPrDiffFileHeaderLine(line: string): boolean {
 }
 
 export function parsePrDiffSection(section: string, startOffset: number, endOffset: number): PrDiffFile {
-	const lines = section.split("\n");
-	const header = lines[0] ?? "";
-	const headerPaths = parsePrDiffHeaderPaths(header);
-	let oldPath = headerPaths.oldPath;
-	let newPath = headerPaths.newPath;
+	const lines = section.split(/\r?\n/);
+	const { oldPath, newPath } = parseGitDiffSectionPaths(lines, { normalizeCrlf: true });
 
 	let changeType: PrDiffFile["changeType"] = "modified";
 	let isBinary = false;
@@ -213,21 +148,16 @@ export function parsePrDiffSection(section: string, startOffset: number, endOffs
 	let inHunk = false;
 	for (let li = 1; li < lines.length; li += 1) {
 		const line = lines[li] ?? "";
-		if (line.startsWith("new file mode")) {
+		if (line.startsWith("new file mode") || (!inHunk && line === "--- /dev/null")) {
 			changeType = "added";
 			continue;
 		}
-		if (line.startsWith("deleted file mode")) {
+		if (line.startsWith("deleted file mode") || (!inHunk && line === "+++ /dev/null")) {
 			changeType = "deleted";
 			continue;
 		}
 		if (line.startsWith("rename from ")) {
 			changeType = "renamed";
-			oldPath = line.slice("rename from ".length);
-			continue;
-		}
-		if (line.startsWith("rename to ")) {
-			newPath = line.slice("rename to ".length);
 			continue;
 		}
 		if (line.startsWith("Binary files ") && line.endsWith(" differ")) {
@@ -301,34 +231,8 @@ export function isPrDiffTooLargeError(err: unknown): boolean {
 }
 
 export function formatSyntheticDiffPath(prefix: "a/" | "b/", path: string): string {
-	const prefixedPath = `${prefix}${path}`;
-	if (!/[\u0000-\u001F\s"\\]/.test(prefixedPath)) return prefixedPath;
-
-	let escaped = "";
-	for (const char of prefixedPath) {
-		switch (char) {
-			case "\\":
-				escaped += "\\\\";
-				break;
-			case '"':
-				escaped += '\\"';
-				break;
-			case "\n":
-				escaped += "\\n";
-				break;
-			case "\r":
-				escaped += "\\r";
-				break;
-			case "\t":
-				escaped += "\\t";
-				break;
-			default: {
-				const code = char.charCodeAt(0);
-				escaped += code < 32 ? `\\${code.toString(8).padStart(3, "0")}` : char;
-			}
-		}
-	}
-	return `"${escaped}"`;
+	const encoded = encodeGitDiffPath(`${prefix}${path}`);
+	return !encoded.startsWith('"') && /\s/.test(encoded) ? `"${encoded}"` : encoded;
 }
 
 /**
@@ -352,7 +256,7 @@ export function buildSyntheticDiffSection(file: GhPrFileApi): string | undefined
 	} else if (status === "removed") {
 		lines.push("deleted file mode 100644");
 	} else if (status === "renamed" || file.previous_filename) {
-		lines.push(`rename from ${oldPath}`, `rename to ${newPath}`);
+		lines.push(`rename from ${encodeGitDiffPath(oldPath)}`, `rename to ${encodeGitDiffPath(newPath)}`);
 	}
 	if (typeof file.patch === "string" && file.patch.length > 0) {
 		lines.push(status === "added" ? "--- /dev/null" : `--- ${oldDiffPath}`);
