@@ -3962,8 +3962,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetPlanReference: () => {
 				this.#planReferenceSent = false;
 			},
-			syncTodoPhasesFromBranch: () => {
+			syncTodoPhasesFromBranch: resetReminder => {
 				this.#todo.syncFromBranch();
+				if (resetReminder) this.#todo.resetReminderMemory();
 				this.#syncBranchRegistries();
 			},
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
@@ -5717,12 +5718,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		// Only the user's own prompt, steer or follow-up lifts the computer-use stop their Escape set;
 		// synthetic continues and agent-sent messages (subagent budget steers) never do.
-		if (
+		const userTurnDelivered =
 			event.type === "message_start" &&
 			isUserAuthoredMessage(event.message) &&
-			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
-		) {
+			!("attribution" in event.message && event.message.attribution === "agent") &&
+			!(event.message.role === "user" && event.message.synthetic === true);
+		if (userTurnDelivered) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+			// A delivered user turn re-arms the unchanged todo completion reminder, including
+			// a queued steer/follow-up that reached the model; an entry removed before
+			// delivery emits no message_start and leaves the reminder cycle untouched.
+			this.#todo.resetCycle();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -13516,7 +13522,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
-		if (attribution === "user") this.#todo.resetCycle();
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
@@ -14079,7 +14084,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		this.#allowQueuedMessageDrainRetry();
-		if (normalizedAppMessage.attribution === "user") this.#todo.resetCycle();
 		// Keyword notices and their user message must enter the queue in one synchronous phase.
 		if (deliverAs === "followUp") {
 			for (const notice of prependMessages) this.agent.followUp(notice);
@@ -16908,6 +16912,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.replaceMessagesFromSessionContext(activeMessages ?? sessionContext.messages);
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
+		this.#todo.resetReminderMemory();
 		this.#syncBranchRegistries();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 		this.#checkpointState = undefined;
@@ -18581,6 +18586,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			// The switch is now committed, so forget the outgoing transcript's reminder identity.
+			this.#todo.resetReminderMemory();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
@@ -18876,6 +18883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
 			this.#todo.syncFromBranch();
+			this.#todo.resetReminderMemory();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
 			this.#freshProviderSessionId = undefined;
@@ -19015,6 +19023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
 			this.#todo.syncFromBranch();
+			this.#todo.resetReminderMemory();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
 			this.#freshProviderSessionId = undefined;
@@ -19404,6 +19413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
+		this.#todo.resetReminderMemory();
 		this.#syncBranchRegistries();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 

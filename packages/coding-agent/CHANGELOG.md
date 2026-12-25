@@ -61,6 +61,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- Agent-initiated prompts no longer repeat the todo reminder for unchanged open tasks. New user input still re-arms it ([#23732](https://github.com/can1357/oh-my-pi/pull/23732) by [@mattmireles](https://github.com/mattmireles))
 
 ## [19.8.14] - 2026-12-24
 
@@ -211,7 +212,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Agent-initiated prompts no longer repeat the todo reminder for unchanged open tasks. New user input still re-arms it ([#23732](https://github.com/can1357/oh-my-pi/pull/23732) by [@mattmireles](https://github.com/mattmireles))
 
 ## [19.8.10] - 2026-12-22
 
