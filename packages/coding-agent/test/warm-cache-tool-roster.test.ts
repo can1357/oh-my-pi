@@ -89,9 +89,11 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
 	const read = createTool("read", options.readParameters);
 	const bash = createTool("bash");
+	const grep = createTool("grep");
 	const toolRegistry = new Map<string, AgentTool>([
 		[read.name, read],
 		[bash.name, bash],
+		[grep.name, grep],
 	]);
 	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
 	// Replies name the model they were sent to, so they count as its cache observations.
@@ -349,6 +351,21 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(resumed.wireTools[0]).toEqual(READ);
 			// No byte change, no fold: the inherited cache key still routes to the cached prefix.
 			expect(resumed.promptCacheKeys[0]).toBe("parent-cache-key");
+		});
+
+		it("compares no schema hashes a different omp version persisted", async () => {
+			const transcript = await upgradedTranscript();
+			for (const entry of transcript.sessionManager.getEntries()) {
+				const data = entry.type === "custom" && entry.customType === "committed-head" ? entry.data : undefined;
+				if (data && typeof data === "object") Object.assign(data, { parameterHashes: { read: "older format" } });
+			}
+			const resumed = await resume(transcript.sessionManager);
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+			await resumed.session.prompt("third");
+
+			expect(resumed.wireTools).toEqual([READ, READ]);
+			expect(notices(resumed)).toHaveLength(0);
 		});
 
 		it("holds the head after a resumed request when /tree returns to the restored reply", async () => {
@@ -821,6 +838,24 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(harness.wireTools.at(-1)).toEqual(BOTH);
 			expect(notices(harness)).toMatchObject([
 				{ details: { removed: ["bash"] } },
+				{ details: { added: [], removed: [], changed: [], restored: ["bash"] } },
+			]);
+		});
+
+		it("takes back a told removal when the tool returns after another tool was added", async () => {
+			const harness = await firstTurn({ model: CARRYING_MODEL });
+			for (const tools of [BOTH, READ, ["read", "grep"]]) {
+				await roster(harness, tools);
+				await harness.session.prompt("changed");
+			}
+			await harness.session.prompt("still removed");
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
+
+			await roster(harness, ["read", "grep", "bash"]);
+			await harness.session.prompt("returned");
+			await harness.session.prompt("still there");
+
+			expect(notices(harness).slice(1)).toMatchObject([
 				{ details: { added: [], removed: [], changed: [], restored: ["bash"] } },
 			]);
 		});

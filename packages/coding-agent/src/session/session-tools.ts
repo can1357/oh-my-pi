@@ -430,31 +430,11 @@ function parameterHash(tool: AgentTool): string {
 	let hash = parameterHashes.get(parameters);
 	if (hash === undefined) {
 		try {
-			hash = Bun.hash(JSON.stringify(toolWireSchema(tool))).toString(36);
-		} catch {
-			hash = "";
-		}
-		parameterHashes.set(parameters, hash);
-	}
-	return hash;
-}
-
-const schemaSignatures = new WeakMap<object, string>();
-
-/**
- * Hash of a tool's live parameter schema, memoized per schema object. Unlike {@link parameterHash}, whose values are
- * persisted, it ignores key order: a server that lists the same schema in another order changed nothing.
- */
-function schemaSignature(tool: AgentTool): string {
-	const parameters = tool.parameters as object;
-	let hash = schemaSignatures.get(parameters);
-	if (hash === undefined) {
-		try {
 			hash = Bun.hash(stableStringifyJson(toolWireSchema(tool))).toString(36);
 		} catch {
 			hash = "";
 		}
-		schemaSignatures.set(parameters, hash);
+		parameterHashes.set(parameters, hash);
 	}
 	return hash;
 }
@@ -561,8 +541,6 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
-	/** {@link schemaSignature} of the same schemas; not persisted, so missing for what an earlier run declared. */
-	readonly schemaSignatures: ReadonlyMap<string, string>;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -2155,18 +2133,12 @@ export class SessionTools {
 				...previous,
 				wire,
 				activeToolNames: [...this.getActiveToolNames(), ...kept],
-				...this.#declaredSchemas(previous),
+				parameterHashes: this.#declaredParameterHashes(previous),
 				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			// The carry declares the roster. A told removal of a tool the head names still holds, or is taken back by
-			// the next notice when the tool returned; a declared tool's changed parameters, once told, still hold.
-			const { removed, changed } = this.#rosterAdvertised;
-			this.#rosterAdvertised = {
-				added: [],
-				removed: removed.filter(name => head.activeToolNames.includes(name)),
-				changed,
-			};
+			// The carry declares the roster. A told removal, or a declared tool's changed parameters, still hold.
+			this.#rosterAdvertised = { ...this.#rosterAdvertised, added: [] };
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -2226,42 +2198,18 @@ export class SessionTools {
 	 * Schema hashes of each live tool; names `kept` declares keep the hashes they were declared with, also while
 	 * withdrawn: a carried removal leaves the tool declared, so it returns with that schema.
 	 */
-	#declaredSchemas(kept?: CommittedHead): Pick<CommittedHead, "parameterHashes" | "schemaSignatures"> {
-		const parameterHashes = new Map(kept?.parameterHashes);
-		const schemaSignatures = new Map(kept?.schemaSignatures);
+	#declaredParameterHashes(kept?: CommittedHead): Map<string, string> {
+		const hashes = new Map(kept?.parameterHashes);
 		for (const tool of this.#host.agent.state.tools) {
-			if (parameterHashes.has(tool.name)) continue;
-			parameterHashes.set(tool.name, parameterHash(tool));
-			schemaSignatures.set(tool.name, schemaSignature(tool));
+			if (!hashes.has(tool.name)) hashes.set(tool.name, parameterHash(tool));
 		}
-		return { parameterHashes, schemaSignatures };
+		return hashes;
 	}
 
 	/** Whether `tool`'s live parameters differ, in more than key order, from those `head` declares under its name. */
 	#parametersChanged(head: CommittedHead, tool: AgentTool): boolean {
-		const declaredHash = head.parameterHashes.get(tool.name);
-		if (declaredHash === undefined || declaredHash === parameterHash(tool)) return false;
-		const signature = head.schemaSignatures.get(tool.name);
-		if (signature !== undefined) return signature !== schemaSignature(tool);
-		// An earlier run declared it and only its order-sensitive hash was saved: compare the specs instead. Pruned
-		// specs lack only descriptions, which reject no call; a pruned and a full one cannot be compared.
-		const pinned = head.wire;
-		if (!pinned) return true;
-		const named = (spec: { name: string }): boolean => spec.name === tool.name;
-		try {
-			const live = this.#host.agent.liveWireTools();
-			const declaredSpec = pinned.tools.find(named) ?? pinned.standby.find(named);
-			const liveSpec = live?.tools.find(named);
-			return (
-				!declaredSpec ||
-				!liveSpec ||
-				live?.pruned !== pinned.pruned ||
-				stableStringifyJson(declaredSpec.parameters) !== stableStringifyJson(liveSpec.parameters)
-			);
-		} catch {
-			// An unserializable schema cannot be compared.
-			return true;
-		}
+		const declared = head.parameterHashes.get(tool.name);
+		return declared !== undefined && declared !== parameterHash(tool);
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
@@ -2300,9 +2248,9 @@ export class SessionTools {
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
 			activeToolNames: [...activeToolNames],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
-			...(restored?.parameterHashes
-				? { parameterHashes: new Map(Object.entries(restored.parameterHashes)), schemaSignatures: new Map() }
-				: this.#declaredSchemas()),
+			parameterHashes: restored?.parameterHashes
+				? new Map(Object.entries(restored.parameterHashes))
+				: this.#declaredParameterHashes(),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2618,13 +2566,20 @@ export class SessionTools {
 			...head.activeToolNames.filter(name => !liveSet.has(name)),
 			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
 		];
+		// Likewise a told removal the head no longer names, until the tool returns.
+		const toldRemoved = [
+			...new Set([
+				...advertised.removed.filter(name => removed.includes(name) || !(declared.has(name) || liveSet.has(name))),
+				...removed,
+			]),
+		];
 		// A changed tool a carry withdrew keeps its notice in mind, so its return as declared supersedes it. Names
 		// already told keep their order: a withdrawal or a return alone is no new difference.
 		const told = advertised.changed.filter(name => changedSet.has(name) || !declared.has(name));
 		for (const name of changed) if (!told.includes(name)) told.push(name);
 		if (
 			samePromptBlocks(added, advertised.added) &&
-			samePromptBlocks(removed, advertised.removed) &&
+			samePromptBlocks(toldRemoved, advertised.removed) &&
 			samePromptBlocks(told, advertised.changed)
 		) {
 			return undefined;
@@ -2633,7 +2588,7 @@ export class SessionTools {
 			(name, index, names) =>
 				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
 		);
-		this.#rosterAdvertised = { added, removed, changed: told };
+		this.#rosterAdvertised = { added, removed: toldRemoved, changed: told };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
 			return undefined;
 		}
@@ -3567,7 +3522,7 @@ export class SessionTools {
 		// the rebuild fires and the new tool list reaches the API.
 		const nameSegment = toolNames.join("\u0001");
 		const describeTool = (tool: AgentTool): string =>
-			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}|${schemaSignature(tool)}`;
+			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}|${parameterHash(tool)}`;
 		const descriptionSegment = tools.map(describeTool).join("\u0002");
 		// MCP inputs come from the surface in scope, so a trigger can hold the committed ones.
 		const surface = this.#promptSurfaceScope.getStore() ?? this.#promptSurface;
