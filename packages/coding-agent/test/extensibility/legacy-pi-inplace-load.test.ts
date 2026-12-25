@@ -565,6 +565,32 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(observed.text).toContain("hooked");
 	});
 
+	// Regression (roboomp P1 on #22929): without `toolContext` the shim must not forward the
+	// extension's own `ui`/`hasUI` to the built-in bash runner; `pty: true` then falls back.
+	it("falls back from pty when the legacy bash handler has no toolContext", async () => {
+		const dir = await writePackage({
+			"index.ts": src(
+				'import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";',
+				"const tool = createBashToolDefinition(process.cwd());",
+				"const withToolContext = await tool.execute('id-a', { command: 'true', pty: true }, undefined, undefined, { toolContext: { hasUI: false, supportsEditor: false } });",
+				"const withoutToolContext = await tool.execute('id-b', { command: 'true', pty: true }, undefined, undefined, { hasUI: true, ui: {} });",
+				"const formOnlyToolContext = await tool.execute('id-c', { command: 'true', pty: true }, undefined, undefined, { toolContext: { hasUI: true, ui: { supportsEditor: false, custom: async () => undefined } } });",
+				"const text = r => r.content.find(block => block.type === 'text')?.text ?? '';",
+				"export const observed = { withToolContext: text(withToolContext), withoutToolContext: text(withoutToolContext), formOnlyToolContext: text(formOnlyToolContext) };",
+				"export default function (pi) { pi.registerTool(tool); }",
+			),
+		});
+		const { observed } = await loadLegacy<{
+			observed: { withToolContext: string; withoutToolContext: string; formOnlyToolContext: string };
+		}>(dir);
+		expect(observed.withToolContext).toContain("[pty unavailable; ran without]");
+		expect(observed.withoutToolContext).toContain("[pty unavailable; ran without]");
+		// ACP form-only regression (chatgpt-codex-connector P2 on #22929): a toolContext
+		// whose `custom()` returns undefined must not select the PTY overlay; the
+		// command runs without a PTY instead of never spawning.
+		expect(observed.formOnlyToolContext).toContain("[pty unavailable; ran without]");
+	});
+
 	it("preserves relative paths from legacy find operations", async () => {
 		const dir = await writePackage({
 			"index.ts": src(
