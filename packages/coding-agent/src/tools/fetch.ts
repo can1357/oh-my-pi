@@ -1,4 +1,9 @@
-import { formatReadUrlHeader, repairCollapsedScheme, tryExtractEmbeddedUrlSelector } from "./details/fetch";
+import {
+	formatReadUrlHeader,
+	isFailedReadUrlMethod,
+	repairCollapsedScheme,
+	tryExtractEmbeddedUrlSelector,
+} from "./details/fetch";
 import type { ReadUrlToolDetails } from "./details/fetch";
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
@@ -732,11 +737,6 @@ export async function materializeReadUrlToFile(
 	const contentPath = path.join(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
 	await Bun.write(contentPath, content);
 	return { path: contentPath, details };
-}
-
-/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
-export function isFailedReadUrlMethod(method: string): boolean {
-	return method === "failed" || method === "blocked";
 }
 
 /** Render a fetched URL entry as a whole-document read result. */

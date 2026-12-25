@@ -14,6 +14,11 @@ export interface ReadUrlToolDetails {
 	meta?: OutputMeta;
 }
 
+/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
+export function isFailedReadUrlMethod(method: string): boolean {
+	return method === "failed" || method === "blocked";
+}
+
 /** The prefix of a wrapped URL read, omitted from the card's content preview. */
 export function formatReadUrlHeader(
 	{ finalUrl, contentType, method }: Pick<ReadUrlToolDetails, "finalUrl" | "contentType" | "method">,

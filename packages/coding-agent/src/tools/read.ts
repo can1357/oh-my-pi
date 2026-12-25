@@ -94,11 +94,11 @@ import {
 	type FetchedMedia,
 	type FetchMediaKinds,
 	fetchReadUrl,
-	isFailedReadUrlMethod,
 	parseReadUrlTarget,
 	type ReadUrlEntry,
 	readUrlEntryResult,
 } from "./fetch";
+import { isFailedReadUrlMethod } from "./details/fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
