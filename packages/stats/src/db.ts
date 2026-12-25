@@ -1040,6 +1040,16 @@ export function getFileOffsets(sessionFiles: string[]): Map<string, FileOffset> 
 	return offsets;
 }
 
+/** Read the stored modification times of transcripts last ingested as written at `sinceMs` or later. */
+export function getRecentFileMtimes(sinceMs: number): Map<string, number> {
+	const rows = db
+		?.query<Pick<FileOffsetRow, "session_file" | "last_modified">, [number]>(
+			"SELECT session_file, last_modified FROM file_offsets WHERE last_modified >= ?",
+		)
+		.all(sinceMs);
+	return new Map(rows?.map(row => [row.session_file, row.last_modified]));
+}
+
 /**
  * Update the stored offset for a session file.
  */

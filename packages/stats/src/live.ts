@@ -5,6 +5,8 @@
  * The dashboard never waits for ingest. {@link StatsLive.start} kicks a full
  * sync in the background and watches the sessions directory; changed
  * transcripts are re-synced (only those files) shortly after they are written.
+ * macOS reports no watch event for appends through a descriptor the writer keeps
+ * open, as a running session's, so recently written transcripts are polled too.
  * Every batch that changes stored rows bumps {@link LiveStatus.version}
  * (throttled), so open pages refetch and fill in while parsing is still
  * running; syncs that change nothing leave the version alone.
@@ -14,7 +16,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
 import { syncAllSessions } from "./aggregator";
-import { getDataVersion, initDb } from "./db";
+import { getDataVersion, getRecentFileMtimes, initDb } from "./db";
 import { isExcludedTranscriptPath } from "./parser";
 import { getRollupStatus, refreshRollups } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
@@ -23,6 +25,10 @@ import type { LiveStatus, LiveSyncStatus } from "./shared-types";
 const WATCH_DEBOUNCE_MS = 800;
 /** Sync pending writes at most this long after the first, even while agents keep writing (the debounce never settles). */
 const WATCH_MAX_WAIT_MS = 5000;
+/** How often recently written transcripts are checked for writes the watcher did not report. */
+const POLL_INTERVAL_MS = 1000;
+/** Transcripts written this recently are polled; older ones wait for the watcher or the full resync. */
+const POLL_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Spacing from the end of one full resync to the start of the next, catching anything the watcher missed. */
 const FULL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 /** Minimum spacing of `version` bumps; each bump makes open pages refetch. */
@@ -40,6 +46,15 @@ const PROGRESS_THROTTLE_MS = 150;
 /** Receives each distinct status and its JSON serialization (shared by every listener). */
 type Listener = (status: LiveStatus, frame: string) => void;
 
+/** `file`'s modification time, or undefined when it is gone or cannot be read. */
+function fileMtimeMs(file: string): number | undefined {
+	try {
+		return fs.statSync(file).mtimeMs;
+	} catch {
+		return undefined;
+	}
+}
+
 /** One per process; owned by the dashboard server (see `startServer`). */
 export class StatsLive {
 	#version = 1;
@@ -53,6 +68,7 @@ export class StatsLive {
 
 	#started = false;
 	#watcher: fs.FSWatcher | null = null;
+	#pollTimer: NodeJS.Timeout | null = null;
 	#fullSyncTimer: NodeJS.Timeout | null = null;
 	#debounceTimer: NodeJS.Timeout | null = null;
 	#maxWaitTimer: NodeJS.Timeout | null = null;
@@ -61,6 +77,10 @@ export class StatsLive {
 	#retryTimer: NodeJS.Timeout | null = null;
 	#lastVersionAt = 0;
 
+	/** Transcripts the watcher saw written, waiting for the debounce. */
+	#watched = new Set<string>();
+	/** Polled transcripts and the mtime each was last handed to a sync at; 0 when that sync failed. */
+	#polled = new Map<string, number>();
 	/** Queued work: specific files, or `"all"` for a full sync. */
 	#queued: Set<string> | "all" | null = null;
 	#syncing = false;
@@ -77,11 +97,13 @@ export class StatsLive {
 		return () => this.#listeners.delete(listener);
 	}
 
-	/** Begin background ingest: an immediate full sync, the transcript watcher, and periodic resyncs. Idempotent. */
+	/** Begin background ingest: an immediate full sync, the transcript watcher and poll, and periodic resyncs. Idempotent. */
 	start(): void {
 		if (this.#started) return;
 		this.#started = true;
 		this.#watch();
+		this.#pollTimer = setInterval(() => this.#poll(), POLL_INTERVAL_MS);
+		this.#pollTimer.unref?.();
 		// Each full sync schedules the next when it ends (see #runSync).
 		this.requestSync();
 	}
@@ -90,6 +112,8 @@ export class StatsLive {
 		this.#started = false;
 		this.#watcher?.close();
 		this.#watcher = null;
+		clearInterval(this.#pollTimer ?? undefined);
+		this.#pollTimer = null;
 		for (const timer of [
 			this.#fullSyncTimer,
 			this.#debounceTimer,
@@ -102,6 +126,8 @@ export class StatsLive {
 		}
 		this.#fullSyncTimer = this.#debounceTimer = this.#maxWaitTimer = null;
 		this.#versionTimer = this.#progressTimer = this.#retryTimer = null;
+		this.#watched.clear();
+		this.#polled.clear();
 		this.#queued = null;
 	}
 
@@ -164,6 +190,10 @@ export class StatsLive {
 					}
 				},
 			});
+			if (visible) {
+				for (const [file, mtimeMs] of getRecentFileMtimes(Date.now() - POLL_WINDOW_MS))
+					this.#polled.set(file, mtimeMs);
+			}
 			this.#sync = {
 				...this.#sync,
 				phase: "idle",
@@ -174,6 +204,8 @@ export class StatsLive {
 		} catch (error) {
 			logger.warn("Stats live sync failed", { error: String(error) });
 			this.#sync = { ...this.#sync, phase: "error", error: error instanceof Error ? error.message : String(error) };
+			// Another failure can replace the retry below, so the poll offers these transcripts again.
+			for (const file of files ?? this.#polled.keys()) this.#polled.set(file, 0);
 			// Usually lock contention with another omp process writing the same
 			// database; committed batches are kept, so a retry resumes where it stopped.
 			if (this.#started) {
@@ -266,15 +298,35 @@ export class StatsLive {
 		this.#emit();
 	}
 
+	/** Sync the polled transcripts written since they were last synced, and stop polling gone and idle ones. */
+	#poll(): void {
+		// A poll's sync queued behind a failing full sync would replace its retry. Nothing is lost by waiting: what
+		// changed is still found on a later poll.
+		if (this.#syncing || this.#retryTimer) return;
+		const horizon = Date.now() - POLL_WINDOW_MS;
+		const changed: string[] = [];
+		for (const [file, syncedAt] of this.#polled) {
+			// The watcher saw this write, so its debounce decides when to sync.
+			if (this.#watched.has(file)) continue;
+			const mtimeMs = fileMtimeMs(file);
+			if (mtimeMs === undefined || (mtimeMs === syncedAt && mtimeMs < horizon)) this.#polled.delete(file);
+			else if (mtimeMs !== syncedAt) {
+				this.#polled.set(file, mtimeMs);
+				changed.push(file);
+			}
+		}
+		if (changed.length > 0) this.requestSync(changed);
+	}
+
 	#watch(): void {
 		const root = getSessionsDir();
-		const pending = new Set<string>();
 		const flush = () => {
 			clearTimeout(this.#debounceTimer ?? undefined);
 			clearTimeout(this.#maxWaitTimer ?? undefined);
 			this.#debounceTimer = this.#maxWaitTimer = null;
-			const files = [...pending];
-			pending.clear();
+			const files = [...this.#watched];
+			this.#watched.clear();
+			for (const file of files) this.#polled.set(file, fileMtimeMs(file) ?? 0);
 			this.requestSync(files);
 		};
 		try {
@@ -282,7 +334,7 @@ export class StatsLive {
 				// Same exclusions as a full scan: `local/` artifacts and `node_modules`
 				// are not transcript homes, and neither is a compress scratch copy.
 				if (!filename?.endsWith(".jsonl") || isExcludedTranscriptPath(filename)) return;
-				pending.add(path.join(root, filename));
+				this.#watched.add(path.join(root, filename));
 				clearTimeout(this.#debounceTimer ?? undefined);
 				this.#debounceTimer = setTimeout(flush, WATCH_DEBOUNCE_MS);
 				this.#maxWaitTimer ??= setTimeout(flush, WATCH_MAX_WAIT_MS);

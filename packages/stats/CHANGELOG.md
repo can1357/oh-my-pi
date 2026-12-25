@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the `omp stats` dashboard missing new requests from running sessions on macOS until the 5-minute resync; they now show within about a second
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
