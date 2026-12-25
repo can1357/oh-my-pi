@@ -112,3 +112,10 @@ it.each([
 ] as const)("%s closes unterminated thinking on flush", (dialect, open) => {
 	expect(scan(dialect, `${open}partial`)).toMatchObject({ thinking: "partial", starts: 1, ends: 1 });
 });
+
+it("anthropic clears buffered tail of a truncated invoke on flush", () => {
+	const scanner = getDialectDefinition("anthropic").createScanner({ parseThinking: true });
+	scanner.feed('<invoke name="read"><param');
+	expect(scanner.flush()).toEqual([]);
+	expect(scanner.flush()).toEqual([]);
+});

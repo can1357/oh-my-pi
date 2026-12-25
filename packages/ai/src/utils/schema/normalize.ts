@@ -11,6 +11,7 @@ import * as AIError from "../../error";
 import { dereferenceJsonSchema } from "./dereference";
 import { upgradeJsonSchemaTo202012 } from "./draft";
 import { areJsonValuesEqual, mergePropertySchemas } from "./equality";
+import { matchesJsonSchemaType } from "./json-schema-validator";
 import {
 	ALL_TYPE_SPECIFIC_SCHEMA_KEYS,
 	COMBINATOR_KEYS,
@@ -1452,32 +1453,11 @@ function primitiveJsonTypeOf(value: unknown): StrictPrimitiveType | undefined {
 			return undefined;
 	}
 }
-function jsonSchemaTypeAcceptsValue(type: string, value: unknown): boolean {
-	switch (type) {
-		case "null":
-			return value === null;
-		case "string":
-			return typeof value === "string";
-		case "number":
-			return typeof value === "number";
-		case "integer":
-			return typeof value === "number" && Number.isInteger(value);
-		case "boolean":
-			return typeof value === "boolean";
-		case "array":
-			return Array.isArray(value);
-		case "object":
-			return isJsonObject(value);
-		default:
-			return true;
-	}
-}
-
 function narrowEnumToType(schema: Record<string, unknown>, type: string): boolean {
 	const enumValues = schema.enum;
 	if (!Array.isArray(enumValues)) return true;
 
-	const narrowed = enumValues.filter(value => jsonSchemaTypeAcceptsValue(type, value));
+	const narrowed = enumValues.filter(value => matchesJsonSchemaType(value, type, true));
 	if (narrowed.length === 0) return false;
 	if (narrowed.length !== enumValues.length) schema.enum = narrowed;
 	return true;

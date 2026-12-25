@@ -74,6 +74,10 @@
 - Fixed turns failing instead of retrying after transient WebSocket closes (1001, 1006, 1012, or 1013) or truncated auth gateway tunnel responses ([#23817](https://github.com/can1357/oh-my-pi/pull/23817) by [@joshrzemien](https://github.com/joshrzemien)).
 - Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Fixed `AnthropicInbandScanner` leaking the buffered tail of a truncated `<invoke>` block on `flush()`, and consolidated JSON Schema `"number"` type checks to reject non-finite values (`NaN`/`Infinity`) ([#22102](https://github.com/can1357/oh-my-pi/pull/22102) by [@diegocabello](https://github.com/diegocabello))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
