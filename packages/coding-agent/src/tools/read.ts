@@ -192,6 +192,7 @@ import {
 import { splitAddressableFileLines } from "./hashline-format";
 import { formatSingleLine } from "./details/read";
 import {
+	isSpotlightShapingSkipped,
 	nativeShapingOff,
 	type ShapePart,
 	shapesOutput,
@@ -2476,7 +2477,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const programmatic = toolContext?.programmatic === true;
 		const list = innerDetails?.[kReadList];
 		let result = inner;
-		if (!programmatic) {
+		// An internal read consumed verbatim (Cursor's edit read) is not shaped either.
+		if (!programmatic && !isSpotlightShapingSkipped()) {
 			result = list
 				? await this.#shapeList(toolCallId, effectiveParams, inner, list, signal)
 				: await shapeToolResult(

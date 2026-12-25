@@ -45,6 +45,7 @@ import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./curso
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
+import { withSpotlightShapingSkipped } from "./spotlight";
 import {
 	approvalRestrictions,
 	resolveApproval,
@@ -750,7 +751,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
 		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
-		return await executeTool(options, "read", toolCallId, { path: composed });
+		const run = () => executeTool(options, "read", toolCallId, { path: composed });
+		// StrReplace writes these bytes back: Spotlight must neither fold them nor record a read the model never saw.
+		return frame?.editMaterialization ? await withSpotlightShapingSkipped(run) : await run();
 	}
 
 	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0]) {

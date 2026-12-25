@@ -5,7 +5,11 @@ import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { type ExtensionRunner, ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -877,6 +881,11 @@ describe("spotlight raw reads and path lists", () => {
 	const WIDE = Array.from({ length: 50 }, (_, i) => `const row${i} = "${String(i).repeat(600)}";`).join("\n");
 	/** Short lines: a range of them stays under the size a bounded range is shown whole up to. */
 	const NARROW = Array.from({ length: 50 }, (_, i) => `const row${i} = ${i};`).join("\n");
+	/** Multi-line source past `READ_WHOLE` (3,000 chars) that one read page still holds. */
+	const LONG_RAW = Array.from(
+		{ length: 120 },
+		(_, i) => `const editRow${i} = "abcdefghijklmnopqrstuvwxyz0123456789";`,
+	).join("\n");
 
 	async function sessions() {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
@@ -885,6 +894,7 @@ describe("spotlight raw reads and path lists", () => {
 			await Bun.write(path.join(session.cwd, "raw.py"), SOURCE);
 			await Bun.write(path.join(session.cwd, "wide.ts"), WIDE);
 			await Bun.write(path.join(session.cwd, "narrow.ts"), NARROW);
+			await Bun.write(path.join(session.cwd, "edit.ts"), LONG_RAW);
 			await Bun.write(path.join(session.cwd, "b.txt"), "b\n");
 		}
 		return { shaped, plain };
@@ -917,6 +927,58 @@ describe("spotlight raw reads and path lists", () => {
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
 		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 1, 1, 1]);
 		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
+	});
+
+	it("keeps Cursor edit materialization reads verbatim and out of Spotlight state, with or without a tool context", async () => {
+		const { shaped } = await sessions();
+		const experiment = shaped.session.spotlight as SpotlightExperiment;
+		const target = `${path.join(shaped.session.cwd, "edit.ts")}:raw`;
+		for (const getToolContext of [() => ({ settings: shaped.session.settings }) as AgentToolContext, undefined]) {
+			const handlers = new CursorExecHandlers({
+				cwd: shaped.session.cwd,
+				tools: new Map([["read", new ReadTool(shaped.session) as AgentTool]]),
+				getToolContext,
+			});
+			const result = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-1", path: target }), {
+				editMaterialization: true,
+			});
+			expect(resultText(result)).toBe(LONG_RAW);
+			expect(spotlightDetails(result.details)).toBeUndefined();
+		}
+		expect(experiment.shapeState.calls).toBe(0);
+		expect(entries(shaped.manager, SPOTLIGHT_ENTRY.shape)).toEqual([]);
+
+		// The same read as the model's own call is still shaped: the bypass covers only the edit's read.
+		const ownRead = await new ReadTool(shaped.session).execute("own-1", { path: target });
+		expect(spotlightDetails(ownRead.details)).toBeDefined();
+	});
+
+	it("still applies the session's read ban to a Cursor edit read that has no tool context", async () => {
+		const { shaped } = await sessions();
+		const target = `${path.join(shaped.session.cwd, "edit.ts")}:raw`;
+		const editRead = (approval: Record<string, string>) => {
+			const runner = {
+				sessionSettings: Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": approval }),
+				cwd: shaped.session.cwd,
+				consumeToolCallEmitted: () => false,
+				hasHandlers: () => false,
+				runScoped: <T>(fn: () => T) => fn(),
+			} as unknown as ExtensionRunner;
+			const read = new ExtensionToolWrapper(new ReadTool(shaped.session) as AgentTool, runner) as AgentTool;
+			return new CursorExecHandlers({ cwd: shaped.session.cwd, tools: new Map([["read", read]]) }).read(
+				create(ReadArgsSchema, { toolCallId: "edit-ban", path: target }),
+				{ editMaterialization: true },
+			);
+		};
+
+		const denied = await editRead({ read: "deny" });
+		expect(denied.isError).toBe(true);
+		expect(resultText(denied)).toContain("blocked by user policy");
+		expect(resultText(denied)).not.toContain("editRow1");
+
+		const allowed = await editRead({});
+		expect(resultText(allowed)).toBe(LONG_RAW);
+		expect(spotlightDetails(allowed.details)).toBeUndefined();
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {
