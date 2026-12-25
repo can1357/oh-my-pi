@@ -267,9 +267,15 @@ describe("AgentSession eval preludes", () => {
 			return Object.assign(servers, { discover, tools });
 		}
 
-		/** Runs a session whose saved head advertises all three servers; returns how to resume it. */
-		async function closedSession() {
-			const servers = fakeServers({ fetch: "connected", github: "connected", linear: "connected" });
+		/** Runs a session with these servers and the archive prelude; returns how to resume it. */
+		async function closedSession(
+			status: Record<string, MCPServerSummary["status"]> = {
+				fetch: "connected",
+				github: "connected",
+				linear: "connected",
+			},
+		) {
+			const servers = fakeServers(status);
 			const sessionManager = SessionManager.inMemory(kit.dir.path());
 			const open = (archive: boolean) =>
 				start(Settings.isolated({ "browser.enabled": false, ...QUIET, "archive.enabled": archive }), {
@@ -279,14 +285,14 @@ describe("AgentSession eval preludes", () => {
 				});
 			const { session } = await open(true);
 			await session.prompt("first");
-			// `fetch` is a runtime global, so that server's namespace is renamed.
-			expect(preludeNames(session)).toEqual(["archive", "fetch_mcp", "github", "linear"]);
 			expect(preludeNotices(session)).toEqual([]);
-			return { servers, open };
+			return { servers, open, session };
 		}
 
 		it("announces what was retired at once, and nothing about a server that connects later", async () => {
-			const { servers, open } = await closedSession();
+			const { servers, open, session: closed } = await closedSession();
+			// `fetch` is a runtime global, so that server's namespace is renamed.
+			expect(preludeNames(closed)).toEqual(["archive", "fetch_mcp", "github", "linear"]);
 			servers.status = { fetch: "connecting", github: "connecting" };
 			const { session } = await open(false);
 			await session.prompt("second");
@@ -315,6 +321,57 @@ describe("AgentSession eval preludes", () => {
 			await session.prompt("third");
 			await session.prompt("fourth");
 			expect(preludeNotices(session)).toMatchObject([{ details: { added: [], removed: ["github"] } }]);
+		});
+
+		it.each([
+			["connects", "connected", ["archive", "fetch_mcp", "fetch_mcp2"], []],
+			["fails", "disconnected", ["archive", "fetch_mcp"], [{ details: { added: [], removed: ["fetch_mcp2"] } }]],
+		] as const)(
+			"keeps a namespace whose name depends on a pending server until that server %s",
+			async (_, outcome, names, notices) => {
+				const {
+					servers,
+					open,
+					session: closed,
+				} = await closedSession({ fetch: "connected", fetch_mcp: "connected" });
+				// The `fetch_mcp` server owns that name, so the namespace of `fetch` is numbered.
+				expect(preludeNames(closed)).toEqual(["archive", "fetch_mcp2", "fetch_mcp"]);
+				servers.status = { fetch: "connected", fetch_mcp: "connecting" };
+				const { session } = await open(true);
+				await session.prompt("second");
+				expect(preludeNames(session)).toEqual(["archive", "fetch_mcp"]);
+				expect(preludeNotices(session)).toEqual([]);
+
+				servers.status = { fetch: "connected", fetch_mcp: outcome };
+				await session.prompt("third");
+				await session.refreshMCPTools(servers.tools());
+				await session.prompt("fourth");
+				expect(preludeNames(session).sort()).toEqual([...names]);
+				expect(preludeNotices(session)).toMatchObject([...notices]);
+			},
+		);
+
+		it.each([
+			["connects", "connected", []],
+			["fails", "disconnected", [{ details: { added: [], removed: ["github"] } }]],
+		] as const)("keeps a namespace only an earlier notice named until its server %s", async (_, outcome, notices) => {
+			const { servers, open, session: closed } = await closedSession({ fetch: "connected", github: "connecting" });
+			servers.status = { fetch: "connected", github: "connected" };
+			await closed.refreshMCPTools(servers.tools());
+			await closed.prompt("second");
+			const announced = { details: { added: ["github"], removed: [] } };
+			expect(preludeNotices(closed)).toMatchObject([announced]);
+
+			servers.status = { fetch: "connected", github: "connecting" };
+			const { session } = await open(true);
+			await session.prompt("third");
+			expect(preludeNotices(session)).toMatchObject([announced]);
+
+			servers.status = { fetch: "connected", github: outcome };
+			await session.refreshMCPTools(servers.tools());
+			await session.prompt("fourth");
+			await session.prompt("fifth");
+			expect(preludeNotices(session)).toMatchObject([announced, ...notices]);
 		});
 
 		it("waits for discovery to name the servers before announcing a namespace as removed", async () => {

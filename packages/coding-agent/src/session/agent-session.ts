@@ -242,7 +242,8 @@ import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
-import { canNameMCPNamespace, isMCPNamespaceName, type MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
+import { isMCPNamespaceName, type MCPEvalNamespaceCatalog, namesMCPNamespace } from "../mcp/eval-namespaces";
+import { mcpToolRoute } from "../mcp/namespaces";
 import {
 	type BuiltSkillPromptMessage,
 	isSkillListed,
@@ -10103,14 +10104,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const toolSession = this.#evalToolSession;
 		const manager = toolSession?.mcpManager;
 		if (!manager) return false;
-		const servers = manager.listServers().filter(server => canNameMCPNamespace(name, server.name));
-		if (servers.length === 0) return false;
-		if (servers.some(server => server.status === "connecting")) return true;
+		// A mounting server can also rename another server's namespace, so ask what the whole roster is named
+		// once every pending server has mounted.
+		const servers = new Set<string>();
+		for (const server of manager.listServers()) if (server.status === "connecting") servers.add(server.name);
 		// Connected, but the refresh that registers its tools here has not run yet.
-		const serverNames = new Set(servers.map(server => server.name));
-		return manager
-			.getTools(toolSession.mcpToolScope)
-			.some(tool => serverNames.has(tool.mcpServerName ?? "") && !this.getToolByName(tool.name));
+		for (const tool of manager.getTools(toolSession.mcpToolScope)) {
+			if (tool.mcpServerName && !this.getToolByName(tool.name)) servers.add(tool.mcpServerName);
+		}
+		if (servers.size === 0) return false;
+		for (const toolName of this.getEvalBoundToolNames()) {
+			const route = mcpToolRoute(this.getToolByName(toolName));
+			if (route) servers.add(route.server);
+		}
+		return namesMCPNamespace(name, servers);
 	}
 
 	/** Names the tools of MCP servers still in their startup connect: their mounts are not announced as changes. */
