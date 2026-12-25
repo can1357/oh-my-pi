@@ -122,12 +122,11 @@ fn resolve_by<'a>(
 	input: &str,
 	is_helper: impl Fn(&Application) -> bool,
 ) -> CoreResult<Option<&'a Application>> {
-	let exact: Vec<&Application> = apps
+	let mut exact = apps
 		.iter()
-		.filter(|app| app.id == input || app.path == input)
-		.collect();
-	if !exact.is_empty() {
-		return unique(&exact, input);
+		.filter(|app| app.id == input || app.path == input);
+	if let Some(first) = exact.next() {
+		return unique(first, exact, input).map(Some);
 	}
 	let folded = input.to_lowercase();
 	let mut named: Vec<&Application> = apps
@@ -143,19 +142,19 @@ fn resolve_by<'a>(
 			.filter(|app| unmarked_lowercase(&app.name) == unmarked)
 			.collect();
 	}
-	if named.len() > 1 {
-		// Bundle flags are read only once a name ties, and only for its matches.
-		let regular: Vec<&Application> = named
-			.iter()
-			.copied()
-			.filter(|app| !is_helper(app))
-			.collect();
-		// The error names two apps the caller could mean, never a helper.
-		if !regular.is_empty() {
-			return unique(&regular, input);
-		}
+	let Some((&first, rest)) = named.split_first() else {
+		return Ok(None);
+	};
+	if rest.is_empty() {
+		return Ok(Some(first));
 	}
-	unique(&named, input)
+	// Bundle flags are read only once a name ties, and only for its matches.
+	let mut regular = named.iter().copied().filter(|app| !is_helper(app));
+	match regular.next() {
+		// The error names two apps the caller could mean, never a helper.
+		Some(one) => unique(one, regular, input).map(Some),
+		None => unique(first, rest.iter().copied(), input).map(Some),
+	}
 }
 
 /// `name` without the invisible direction marks and byte order mark some
@@ -193,29 +192,54 @@ const fn is_helper(_: &Application) -> bool {
 	false
 }
 
-/// The one app `matches` leaves for `input`. Installed copies of one app share
-/// its ID, and the only one running is the one in use: an updater can run the
-/// app from a folder of its own while the installed copy stays idle. A copy
-/// that is not an `.app` cannot be launched, so it is never chosen.
-fn unique<'a>(matches: &[&'a Application], input: &str) -> CoreResult<Option<&'a Application>> {
-	let (first, second) = match matches {
-		[] => return Ok(None),
-		[only] => return Ok(Some(only)),
-		[first, second, ..] => (first, second),
+/// The app `input` names among `first` and the other matches, `rest`.
+fn unique<'a>(
+	first: &'a Application,
+	mut rest: impl Iterator<Item = &'a Application>,
+	input: &str,
+) -> CoreResult<&'a Application> {
+	let Some(second) = rest.next() else {
+		return Ok(first);
 	};
-	if matches.iter().all(|app| app.id == first.id) {
-		let mut running = matches.iter().filter(|app| app.running);
-		if let (Some(only), None) = (running.next(), running.next())
-			&& is_app_bundle(Path::new(&only.path))
-		{
-			return Ok(Some(only));
+	running_copy(first, second, rest).ok_or_else(|| {
+		DesktopError::invalid_target(format!(
+			"application {input:?} is ambiguous; use an exact native path (matches include {:?} and \
+			 {:?})",
+			first.path, second.path,
+		))
+	})
+}
+
+/// The only running match when all of them are copies of one app, which share
+/// its ID: an updater can run the app from a folder of its own while the
+/// installed copy stays idle. A copy that is not an `.app` cannot be launched,
+/// so it is never chosen.
+#[cfg(target_os = "macos")]
+fn running_copy<'a>(
+	first: &'a Application,
+	second: &'a Application,
+	rest: impl Iterator<Item = &'a Application>,
+) -> Option<&'a Application> {
+	if first.id != second.id {
+		return None;
+	}
+	let mut running = None;
+	for app in [first, second].into_iter().chain(rest) {
+		if app.id != first.id || (app.running && running.replace(app).is_some()) {
+			return None;
 		}
 	}
-	Err(DesktopError::invalid_target(format!(
-		"application {input:?} is ambiguous; use an exact native path (matches include {:?} and \
-		 {:?})",
-		first.path, second.path,
-	)))
+	running.filter(|app| is_app_bundle(Path::new(&app.path)))
+}
+
+/// Other platforms list each ID once.
+#[cfg(not(target_os = "macos"))]
+fn running_copy<'a>(
+	_: &'a Application,
+	_: &'a Application,
+	_: impl Iterator<Item = &'a Application>,
+) -> Option<&'a Application> {
+	None
 }
 
 /// `app`, read from an explicit path, with the running state of the listed
@@ -441,21 +465,26 @@ mod tests {
 		assert_eq!(resolve(&apps, "/B.app").unwrap().unwrap().path, "/B.app");
 	}
 
+	#[cfg(target_os = "macos")]
 	#[test]
 	fn the_only_running_copy_of_an_app_is_the_one_named() {
+		// Which bundle is a helper is decided here, not by what is installed.
+		let resolve = |apps: &[Application], input: &str| {
+			resolve_by(apps, input, |_| false).map(|app| app.unwrap().path.clone())
+		};
 		let running = |app: Application| Application { running: true, ..app };
-		let installed = app("chat", "Chat", "/Applications/Chat.app");
+		let installed = app("chat", "Chat", "/Installed/Chat.app");
 		let updated = running(app("chat", "Chat", "/Support/Chat.app"));
 		let apps = [installed.clone(), updated.clone()];
 		for input in ["Chat", "chat"] {
-			assert_eq!(resolve(&apps, input).unwrap().unwrap().path, "/Support/Chat.app");
+			assert_eq!(resolve(&apps, input).unwrap(), "/Support/Chat.app");
 		}
 		// A copy `open` could not launch, both copies running, or another app of
-		// that name still need a path.
+		// that name, even listed last, still need a path.
 		let engine = running(app("chat", "Chat", "/Support/Chat.AppBundle/Chat"));
 		assert!(resolve(&[installed.clone(), engine], "chat").is_err());
-		assert!(resolve(&[running(installed), updated.clone()], "Chat").is_err());
-		assert!(resolve(&[app("other", "Chat", "/Other.app"), updated], "Chat").is_err());
+		assert!(resolve(&[running(installed.clone()), updated.clone()], "Chat").is_err());
+		assert!(resolve(&[installed, updated, app("other", "Chat", "/Other.app")], "Chat").is_err());
 	}
 
 	#[test]
