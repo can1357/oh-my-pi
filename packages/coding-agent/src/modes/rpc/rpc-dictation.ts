@@ -18,9 +18,10 @@ interface Capture {
 	volatileWords: readonly SttWord[];
 	/** Length of the audio captured so far, in ms. */
 	audioMs: number;
-	/** `performance.now()` at the first audio sample; Infinity until audio arrives. */
+	/** Estimated `performance.now()` at the first audio sample; Infinity until audio arrives. */
 	audioStart: number;
 	lastPreview: string;
+	lastPreviewWords: SttWord[] | undefined;
 	/** Throttles this capture's `dictation_levels`, so no level crosses into another capture. */
 	levels: RpcLevelsThrottle<number>;
 	error?: string;
@@ -30,12 +31,17 @@ interface Capture {
 	stopPromise?: Promise<{ text: string }>;
 }
 
-/** The timing fields for a frame of `capture` sent now with `text`: none unless its words are exactly those of `text`. */
-function timing(capture: Capture, text: string): RpcDictationTiming {
-	if (capture.audioStart === Infinity) return {};
+/** The timed words of `capture`: undefined unless they are exactly the words of `text`. */
+function timedWords(capture: Capture, text: string): SttWord[] | undefined {
+	if (capture.audioStart === Infinity) return undefined;
 	const words = [...capture.committedWords, ...capture.volatileWords];
-	if (words.length === 0 || words.map(word => word.text).join(" ") !== text) return {};
-	return { words, elapsed: Math.round(performance.now() - capture.audioStart) };
+	if (words.length === 0 || words.map(word => word.text).join(" ") !== text) return undefined;
+	return words;
+}
+
+/** The timing fields for a frame of `capture` created now with `words`. */
+function timing(capture: Capture, words: SttWord[] | undefined): RpcDictationTiming {
+	return words ? { words, elapsed: Math.round(performance.now() - capture.audioStart) } : {};
 }
 
 /** Owns one draft-only native microphone capture for an RPC session. */
@@ -87,6 +93,7 @@ export class RpcDictationBridge {
 			audioMs: 0,
 			audioStart: Infinity,
 			lastPreview: "",
+			lastPreviewWords: undefined,
 			levels: new RpcLevelsThrottle(this.#levelsIntervalMs, level =>
 				this.#output({ type: "dictation_levels", captureId: id, level }),
 			),
@@ -98,9 +105,12 @@ export class RpcDictationBridge {
 		const preview = () => {
 			if (capture.ended) return;
 			const text = capture.committed + capture.volatile;
-			if (text === capture.lastPreview) return;
+			const words = timedWords(capture, text);
+			// A commit can correct the times of a preview without changing its text.
+			if (text === capture.lastPreview && Bun.deepEquals(words, capture.lastPreviewWords)) return;
 			capture.lastPreview = text;
-			this.#output({ type: "dictation_transcript", captureId: id, text, ...timing(capture, text) });
+			capture.lastPreviewWords = words;
+			this.#output({ type: "dictation_transcript", captureId: id, text, ...timing(capture, words) });
 		};
 		const target: SttTarget = {
 			setVolatileText: (text, words = []) => {
@@ -224,7 +234,7 @@ export class RpcDictationBridge {
 			type: "dictation_end",
 			captureId: capture.id,
 			text,
-			...timing(capture, text),
+			...timing(capture, timedWords(capture, text)),
 			...(capture.error ? { error: capture.error } : {}),
 		};
 		this.#output(frame);

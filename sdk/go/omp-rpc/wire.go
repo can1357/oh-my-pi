@@ -6053,7 +6053,7 @@ type DictationTranscriptEvent struct {
 	Text      string `json:"text"`
 	// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
 	Words []DictationWord `json:"words,omitempty"`
-	// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	// Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`.
 	Elapsed *float64 `json:"elapsed,omitempty"`
 }
 
@@ -6115,7 +6115,7 @@ type DictationEndEvent struct {
 	Text      string `json:"text"`
 	// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
 	Words []DictationWord `json:"words,omitempty"`
-	// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	// Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`.
 	Elapsed *float64 `json:"elapsed,omitempty"`
 	Error   *string  `json:"error,omitempty"`
 }

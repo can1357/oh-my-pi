@@ -5615,7 +5615,7 @@
 				},
 				"elapsed": {
 					"type": "number",
-					"description": "Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`."
+					"description": "Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`."
 				}
 			},
 			"required": [
@@ -5666,7 +5666,7 @@
 				},
 				"elapsed": {
 					"type": "number",
-					"description": "Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`."
+					"description": "Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`."
 				},
 				"error": {
 					"type": "string"

@@ -1418,7 +1418,7 @@ export interface DictationTranscriptEvent {
 	text: string;
 	/** Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown. */
 	words?: DictationWord[];
-	/** Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`. */
+	/** Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`. */
 	elapsed?: number;
 }
 
@@ -1436,7 +1436,7 @@ export interface DictationEndEvent {
 	text: string;
 	/** Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown. */
 	words?: DictationWord[];
-	/** Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`. */
+	/** Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`. */
 	elapsed?: number;
 	error?: string;
 }

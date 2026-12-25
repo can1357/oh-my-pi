@@ -505,17 +505,17 @@ function quietestCut(audio: Float32Array, from: number, limit: number): number {
 /** A decoded utterance and the source language it was decoded as (detected when none was configured). */
 interface DecodedSegment {
 	text: string;
-	/** The words of `text`, timed from the capture's first sample; absent when the model does not time them. */
+	/** The words of `text`, timed from the capture's first sample; absent when not requested or the model does not time them. */
 	words?: SttWord[];
 	language: string | undefined;
 }
 
-/** Decodes `audio`, whose first sample is sample `start` of its capture. */
+/** Decodes `audio`. Its words are timed only when `start`, the index of its first sample in the capture, is given. */
 async function decodeSegment(
 	model: LoadedModel,
 	audio: Float32Array,
-	start: number,
 	language: string | undefined,
+	start?: number,
 ): Promise<DecodedSegment> {
 	if (model.engine === "sherpa") {
 		if (model.mode === "online") {
@@ -529,7 +529,7 @@ async function decodeSegment(
 		// Graphs with an input limit decode longer audio in consecutive windows, cut at pauses, so no tail is dropped.
 		const window = model.maxInputSamples ?? audio.length;
 		const texts: string[] = [];
-		let words: SttWord[] | undefined = [];
+		let words: SttWord[] | undefined = start === undefined ? undefined : [];
 		for (let from = 0; from < audio.length;) {
 			const to = audio.length - from <= window ? audio.length : quietestCut(audio, from, from + window);
 			const stream = model.recognizer.createStream();
@@ -538,8 +538,12 @@ async function decodeSegment(
 			const text = (result.text ?? "").trim();
 			if (text.length > 0) {
 				texts.push(text);
-				const timed = wordTimes(text, (start + from) / SAMPLES_PER_MS, result);
-				words = words && timed ? [...words, ...timed] : undefined;
+				// One untimed window leaves the whole text untimed, so later ones are not timed either.
+				if (words && start !== undefined) {
+					const timed = wordTimes(text, (start + from) / SAMPLES_PER_MS, result);
+					if (timed) words.push(...timed);
+					else words = undefined;
+				}
 			}
 			from = to;
 		}
@@ -566,7 +570,7 @@ async function transcribeAudio(
 	language: string | undefined,
 ): Promise<string> {
 	const model = await loadModel(modelKey, transport, requestId);
-	const { text } = await runOnModel(() => decodeSegment(model, audio, 0, language));
+	const { text } = await runOnModel(() => decodeSegment(model, audio, language));
 	return text;
 }
 
@@ -772,7 +776,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				// A fresh segment supersedes any queued preview for the prior one.
 				session.pendingPartial = null;
 				const { text, words, language } = await runOnModel(() =>
-					decodeSegment(model, audio, from, session.language),
+					decodeSegment(model, audio, session.language, from),
 				);
 				if (session.cancelled) return;
 				if (text.length > 0) {
@@ -790,7 +794,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				const startedAt = performance.now();
 				// Until a segment pins the language, each preview detects it within its own
 				// decode (no extra pass); a fragment never pins it.
-				const { text, words } = await runOnModel(() => decodeSegment(model, audio, from, session.language));
+				const { text, words } = await runOnModel(() => decodeSegment(model, audio, session.language, from));
 				if (session.cancelled) return;
 				endpointer.notePartialDecode(performance.now() - startedAt);
 				if (!endpointer.partialsEnabled) session.pendingPartial = null;

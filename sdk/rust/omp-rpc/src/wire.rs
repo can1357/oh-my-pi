@@ -4844,7 +4844,7 @@ pub struct DictationTranscriptEvent {
 	/// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub words: Option<Vec<DictationWord>>,
-	/// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	/// Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub elapsed: Option<f64>,
 }
@@ -4866,7 +4866,7 @@ pub struct DictationEndEvent {
 	/// Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub words: Option<Vec<DictationWord>>,
-	/// Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.
+	/// Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub elapsed: Option<f64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

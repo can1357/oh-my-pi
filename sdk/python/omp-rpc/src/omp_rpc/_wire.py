@@ -1652,7 +1652,7 @@ class DictationTranscriptEvent:
     words: tuple[DictationWord, ...] | None = None
     """Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown."""
     elapsed: float | None = None
-    """Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`."""
+    """Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1672,7 +1672,7 @@ class DictationEndEvent:
     words: tuple[DictationWord, ...] | None = None
     """Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown."""
     elapsed: float | None = None
-    """Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`."""
+    """Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`."""
     error: str | None = None
 
 

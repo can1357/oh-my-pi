@@ -6,10 +6,16 @@ import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
-import { decodeMessage, encodeMessage, FrameDecoder } from "@oh-my-pi/pi-coding-agent/daemon/modules/speech-frames";
-import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import {
+	decodeMessage,
+	encodeMessage,
+	FrameDecoder,
+	SPEECH_MODULE_KIND,
+} from "@oh-my-pi/pi-coding-agent/daemon/modules/speech-frames";
+import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcDictationBridge, type RpcDictationController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
+import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import type { RpcDictationFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { STTController, type SttCallbacks, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
@@ -99,23 +105,55 @@ function sttHarness(
 function fakeSpeechWorker(receive: (message: SttWorkerInbound) => void): (reply: SttWorkerOutbound) => void {
 	let deliver!: (data: Uint8Array) => void;
 	const decoder = new FrameDecoder();
-	const tunnel = {
-		send: (data: Uint8Array) => {
+	const tunnel: DaemonTunnel = {
+		unit: {
+			id: "speech",
+			kind: SPEECH_MODULE_KIND,
+			scope: GLOBAL_SCOPE,
+			key: "stt",
+			label: "stt worker",
+			generation: "1",
+			state: "running",
+			pids: [],
+			createdAt: 0,
+			startedAt: 0,
+			restartCount: 0,
+			outputBytes: 0,
+			leases: 1,
+			policy: { hold: "leases", idleMs: 0, onIdle: "flush-stop", restart: "no", survive: "none" },
+			supervised: true,
+		},
+		send: data => {
+			if (typeof data === "string") throw new Error("speech frames are binary");
 			decoder.push(data, frame => receive(decodeMessage(frame)));
 			return true;
 		},
-		start: (onData: typeof deliver) => {
+		drained: async () => {},
+		start: onData => {
 			deliver = onData;
 		},
+		close: () => {},
+		ref: () => {},
 		unref: () => {},
+	};
+	const unused = async (): Promise<never> => {
+		throw new Error("unused by the speech fixture");
+	};
+	const noSubscription = () => () => {};
+	const daemon: DaemonClient = {
+		welcome: { v: 1, daemon: { pid: process.pid, build: "test", startedAt: 0 }, caps: { [SPEECH_MODULE_KIND]: 1 } },
+		request: unused,
+		open: async () => ({ unit: tunnel.unit, lease: "speech-lease", created: true }),
+		release: async () => {},
+		call: unused,
+		attach: async () => tunnel,
+		onCompletion: noSubscription,
+		onNotify: noSubscription,
+		onUnit: noSubscription,
+		onReconnect: noSubscription,
 		close: () => {},
 	};
-	const daemon = {
-		open: async () => ({ unit: { id: "speech" } }),
-		attach: async () => tunnel,
-		onReconnect: () => () => {},
-	};
-	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(daemon as unknown as DaemonClient);
+	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(daemon);
 	return reply => deliver(encodeMessage(reply));
 }
 
@@ -373,6 +411,62 @@ describe("RpcDictationBridge", () => {
 			"captureId",
 			"text",
 		]);
+	});
+
+	test("publishes corrected word times when a commit keeps the preview's text, but not a newer `elapsed` alone", async () => {
+		let now = 1000;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const { bridge, frames, controller } = harness(new FakeController());
+		await bridge.start("c");
+		controller.callbacks.onAudio?.(100);
+		const preview = [
+			{ text: "hello", from: 3740 },
+			{ text: "world", from: 4300 },
+		];
+		const final = [
+			{ text: "hello", from: 3000 },
+			{ text: "world", from: 3560 },
+		];
+		controller.target.setVolatileText("hello world", preview);
+		now += 50;
+		controller.target.setVolatileText("hello world", structuredClone(preview));
+		now += 50;
+		controller.target.commitVolatileText("hello world", final);
+		expect(frames.filter(frame => frame.type === "dictation_transcript")).toEqual([
+			{ ...transcript("c", "hello world"), words: preview, elapsed: 100 },
+			{ ...transcript("c", "hello world"), words: final, elapsed: 200 },
+		]);
+		await bridge.stop();
+	});
+
+	test("a v1 frame too large with its word times keeps its text and drops them; v2 delivers them", async () => {
+		const { bridge, frames, controller } = harness(new FakeController());
+		await bridge.start("long");
+		controller.callbacks.onAudio?.(100);
+		const words = Array.from({ length: 40_000 }, (_, i) => ({ text: "word", from: i * 500 }));
+		const text = words.map(word => word.text).join(" ");
+		controller.target.commitVolatileText(text, words);
+		controller.callbacks.showWarning("microphone disconnected");
+		await bridge.stop().catch(() => {});
+		const sent = frames.filter(frame => frame.type === "dictation_transcript" || frame.type === "dictation_end");
+		expect(sent.map(frame => frame.words?.length)).toEqual([40_000, 40_000]);
+
+		const v1 = new RpcFrameEncoder();
+		expect(sent.map(frame => JSON.parse(v1.encode(frame)))).toEqual([
+			transcript("long", text),
+			end("long", text, "microphone disconnected"),
+		]);
+		const v2 = new RpcFrameEncoder();
+		v2.setProtocolVersion(2);
+		const decoder = new RpcFrameDecoder();
+		const received = sent.flatMap(frame =>
+			v2
+				.encode(frame)
+				.trimEnd()
+				.split("\n")
+				.flatMap(line => decoder.push(JSON.parse(line)) ?? []),
+		);
+		expect(received).toEqual(sent);
 	});
 
 	test("cancels the real STT preflight before it can open the microphone", async () => {

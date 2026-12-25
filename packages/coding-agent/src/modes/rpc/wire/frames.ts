@@ -14,7 +14,7 @@ const DICTATION_TIMING = {
 	),
 	"elapsed?": doc(
 		"number",
-		"Ms from the capture's first audio sample to this frame, so a word began `elapsed - from` ms ago. Sent with `words`.",
+		"Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`.",
 	),
 };
 
