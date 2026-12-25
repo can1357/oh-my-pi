@@ -751,7 +751,7 @@ export class SessionTools {
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#headSignature: string | undefined;
-	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
+	/** A tool-surface apply committed, or a prelude removal was withheld, since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
 	/** Full enabled set, including tools demoted from the model-visible surface. */
 	#enabledToolNames = new Set<string>();
@@ -2565,7 +2565,8 @@ export class SessionTools {
 	 * rather than tracked state stays truthful across base rebuilds (which absorb
 	 * the live set), compaction (which drops old notices), and resume. An MCP namespace
 	 * that a server still connecting can bring back is not reported as removed until
-	 * the connect settles.
+	 * the connect settles; every step boundary checks again until then, since a failed
+	 * connect applies no tools.
 	 */
 	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
@@ -2589,7 +2590,12 @@ export class SessionTools {
 				!known.has(definition.name) ||
 				(Boolean(definition.guidance) && !known.get(definition.name)?.includes(definition.guidance!.trim())),
 		);
-		const removed = [...known.keys()].filter(name => !liveNames.has(name) && !this.#host.evalPreludePending(name));
+		const removed: string[] = [];
+		for (const name of known.keys()) {
+			if (liveNames.has(name)) continue;
+			if (this.#host.evalPreludePending(name)) this.#stepNoticesDue = true;
+			else removed.push(name);
+		}
 		if (added.length === 0 && removed.length === 0) return undefined;
 		// Topic docs are served through `read`; sessions without it get them inline,
 		// matching the eval description's `inlineTopics` fallback.
@@ -2663,7 +2669,8 @@ export class SessionTools {
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
 	 * the next user prompt. Same message types as the user-prompt path, so nothing is
-	 * announced twice. Empty when no tool-surface apply ran since the last call.
+	 * announced twice. Empty when no tool-surface apply ran since the last call and no
+	 * prelude removal is withheld.
 	 */
 	takeStepNotices(): CustomMessage[] {
 		if (!this.#stepNoticesDue) return [];

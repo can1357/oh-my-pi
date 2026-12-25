@@ -323,6 +323,35 @@ describe("AgentSession eval preludes", () => {
 			expect(preludeNotices(session)).toMatchObject([{ details: { added: [], removed: ["github"] } }]);
 		});
 
+		it("announces the removal at the next step once a reconnecting server fails mid-run", async () => {
+			const { servers, session } = await closedSession();
+			const model = session.model!;
+			/** Whether each request told the model that `github` is gone. */
+			const toldGone: boolean[] = [];
+			const mock = createMockModel({
+				provider: model.provider,
+				id: model.id,
+				handler: async context => {
+					toldGone.push(/No longer available[^\n]*github/.test(JSON.stringify(context.messages)));
+					if (toldGone.length === 1) {
+						// `/mcp reload` returned with the server still connecting.
+						servers.status = { ...servers.status, github: "connecting" };
+						await session.refreshMCPTools(servers.tools());
+					}
+					// A failed connect changes no tools, so nothing refreshes the session.
+					if (toldGone.length === 2) servers.status = { ...servers.status, github: "disconnected" };
+					return {
+						content: toldGone.length < 4 ? [{ type: "toolCall", name: "missing_tool", arguments: {} }] : ["ok"],
+						usage: { input: 1, cacheRead: 100 },
+					};
+				},
+			});
+			session.agent.streamFn = mock.stream;
+			await session.prompt("second");
+			expect(toldGone).toEqual([false, false, true, true]);
+			expect(preludeNotices(session)).toMatchObject([{ details: { added: [], removed: ["github"] } }]);
+		});
+
 		it.each([
 			["connects", "connected", ["archive", "fetch_mcp", "fetch_mcp2"], []],
 			["fails", "disconnected", ["archive", "fetch_mcp"], [{ details: { added: [], removed: ["fetch_mcp2"] } }]],
