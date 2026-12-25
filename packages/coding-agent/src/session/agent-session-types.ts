@@ -595,6 +595,12 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called synchronously, just before {@link onPromptAdmitted}, when this prompt starts its own turn, with the
+	 * message the transcript will record. Its setup may still drop it. Not called when the prompt is queued
+	 * ({@link onPromptQueued}).
+	 */
+	onPromptStarted?: (message: AgentMessage) => void;
+	/**
 	 * Called synchronously, just before {@link onPromptAdmitted}, when this prompt reaches the agent: it starts
 	 * its own turn or is pushed onto a steer/follow-up/aside queue. Unlike {@link onPromptAdmitted}, never called
 	 * for a prompt that an extension, custom or subagent command handles locally.

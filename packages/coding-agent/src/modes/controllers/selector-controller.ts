@@ -1809,8 +1809,8 @@ export class SelectorController {
 			return untouched ? returned.asides : composer.text().trim() ? [composerDraft(composer)] : [];
 		};
 		const earlier = left(options.returned);
-		// The stop below would return them too, but into a draft that is then replaced.
-		const stopped = stops ? this.ctx.returnAsides() : [];
+		// The stop below would return them too, but into a draft that is then replaced, and drops those main has queued.
+		const stopped = stops ? this.ctx.returnAsides({ unrecorded: true }) : [];
 		const asides: readonly ComposerDraft[] = [
 			...earlier,
 			...stopped.map(({ draft, images }) => ({
@@ -2067,7 +2067,7 @@ export class SelectorController {
 	async #forkAt(entryId: string): Promise<void> {
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) {
-			this.ctx.returnAsides();
+			this.ctx.returnAsides({ unrecorded: true });
 			await this.ctx.session.abort();
 		}
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;

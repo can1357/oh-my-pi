@@ -1585,7 +1585,7 @@ export class CommandController {
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
 		if (this.ctx.session.isStreaming) {
-			this.ctx.returnAsides();
+			this.ctx.returnAsides({ unrecorded: true });
 			await this.ctx.session.abort();
 		}
 		this.ctx.clearWorking();

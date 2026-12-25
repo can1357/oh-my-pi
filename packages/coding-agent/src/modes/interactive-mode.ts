@@ -2057,6 +2057,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
 		// Neither a stop nor a turn that ends in its setup is sure to close the run, whose `agent_end` returns asides.
 		this.session.setTurnStopped?.(() => this.returnAsides());
+		this.session.setConversationLeaving?.(() => this.#btwController.conversationLeaving());
 		this.#observerRegistry = new SessionObserverRegistry();
 		this.session.attachSubagentObservers(this.#observerRegistry);
 		const observers = this.#observerRegistry;
@@ -2653,7 +2654,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Fork and branch adopt a new session file without retitling.
 			this.session.registerSessionChangeCallback(() => {
 				// An aside sent while the switch was under way still belongs to the session just left.
-				this.#btwController.leaveSession();
+				this.#btwController.sessionChanged();
 				reportTernSession();
 				void this.#syncSessionPinned();
 			}),
@@ -7046,6 +7047,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#recorder = undefined;
 			await this.collabController.shutdown("host exited");
 			await this.#liveCommandController.stop();
+			// Ahead of the flush, so the side turn it stops is saved as stopped.
+			this.#btwController.leaveSession({ quit: true });
 			await this.#disposeSideRequests();
 			this.#focusController.dispose();
 
@@ -7777,6 +7780,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async prepareSessionSwitch(): Promise<void> {
 		this.#clearJudgmentBatchProgress();
+		this.#btwController.returnClosing();
 		await this.#disposeSideRequests();
 		this.clearPinnedError();
 		this.#hidePlanReview();
@@ -8324,8 +8328,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleFoldKey();
 	}
 
-	returnAsides(): BtwSpanMessage[] {
-		return this.#btwController.returnAsides();
+	returnAsides(options?: { readonly unrecorded?: boolean }): BtwSpanMessage[] {
+		return options?.unrecorded ? this.#btwController.returnUnrecorded() : this.#btwController.returnAsides();
 	}
 
 	foldAnsweredAside(): void {

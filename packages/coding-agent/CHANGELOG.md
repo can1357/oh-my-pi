@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed messages sent with Steering Target `aside` getting lost or doubled when you stop a turn, switch sessions or quit; those not decided yet return to the prompt. ([#24046](https://github.com/can1357/oh-my-pi/pull/24046) by [@Xytronix](https://github.com/Xytronix))
+- Fixed messages sent with Steering Target `aside` getting lost or doubled when you stop a turn, switch sessions or quit; those not decided yet return to the prompt, and so do those still waiting for the agent when you switch sessions or quit. ([#24046](https://github.com/can1357/oh-my-pi/pull/24046) by [@Xytronix](https://github.com/Xytronix))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))

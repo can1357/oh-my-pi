@@ -2186,7 +2186,7 @@ describe("BtwController while working", () => {
 		expect(await controller.askWhileWorking(said("rename the module"))).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
 		(ctx as unknown as { setTestSessionId(id: string): void }).setTestSessionId("session-2");
-		await controller.dispose();
+		controller.sessionChanged();
 
 		expect(heldCard(ctx)).toBe("");
 		expect(composer.text()).toBe("rename the module");
@@ -2304,6 +2304,7 @@ describe("BtwController inject", () => {
 		text: string,
 		options?: {
 			expandPromptTemplates?: boolean;
+			onPromptStarted?: (message: Message) => void;
 			onPromptAdmitted?: () => void;
 			takeBack?: (reason?: string) => void;
 		},
@@ -2531,9 +2532,10 @@ describe("BtwController inject", () => {
 		expect(session.prompt).toHaveBeenCalledTimes(1);
 		expect(first.canBranch()).toBe(true);
 
-		// `/new` or a session switch disposes the controller while the extensions still load.
+		// `/new` or a session switch leaves the session while the extensions still load.
 		const second = await injecting();
 		await second.dispose();
+		second.leaveSession();
 		// The cancelled send no longer blocks branching in the session loaded next.
 		await second.start(question);
 		await drain();
@@ -2574,8 +2576,10 @@ describe("BtwController inject", () => {
 	it("keeps the mark when the send fails after reaching the transcript, so it is never sent twice", async () => {
 		const messages: { role: string }[] = [];
 		const prompt = vi.fn<InjectPrompt>(async (_text, options) => {
+			const message = { role: "user" as const, content: "", timestamp: 0 };
+			options?.onPromptStarted?.(message);
 			options?.onPromptAdmitted?.();
-			messages.push({ role: "user" });
+			messages.push(message);
 			throw new Error("Provider crashed mid-turn");
 		});
 		const { ctx, controller } = await steer({ prompt, extra: { messages } });

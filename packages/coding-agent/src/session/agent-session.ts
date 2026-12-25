@@ -1600,6 +1600,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnStopped: (() => void) | undefined;
 	/** See {@link turnUnstarted}. */
 	#turnUnstarted = false;
+	/** See {@link setConversationLeaving}. */
+	#conversationLeaving: (() => Promise<void>) | undefined;
+	/** Prompts whose own turn is still in its setup, with the {@link #promptGeneration} it runs under. */
+	readonly #promptsInSetup = new Map<AgentMessage, number>();
 	#titleGenerationAbortController = new AbortController();
 	#toolChoiceQueue = new ToolChoiceQueue();
 
@@ -9319,6 +9323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
 		// calls, and error state. agent.reset() keeps the model and system prompt.
+		void this.#conversationLeaving?.();
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
@@ -11917,7 +11922,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			"streamingBehavior" | "toolChoice" | "onPromptStarted" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -11931,7 +11936,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			"streamingBehavior" | "toolChoice" | "onPromptStarted" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -11989,7 +11994,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+					"streamingBehavior" | "toolChoice" | "onPromptStarted" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
@@ -12385,7 +12390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptStarted" | "onPromptAdmitted"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -12407,7 +12412,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		this.#promptsInSetup.set(message, generation);
 		try {
+			options?.onPromptStarted?.(message);
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
@@ -12717,6 +12724,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#promptPreludes.set(prelude, true);
 				}
 			}
+			this.#promptsInSetup.delete(message);
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
@@ -12740,6 +12748,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
+			this.#promptsInSetup.delete(message);
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -14600,6 +14609,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
+	/**
+	 * Take back a prompt its sender follows ({@link PromptOptions.onPromptStarted}, {@link PromptOptions.onPromptQueued}):
+	 * drops its own turn while that is in its setup, or takes the message off its queue as {@link withdrawQueuedMessage}
+	 * does. `aborting`: the caller aborts the run next, so a message the run took for its next request comes back too.
+	 * False when none of these holds it.
+	 */
+	withdrawPrompt(message: AgentMessage, options?: { readonly aborting?: boolean }): boolean {
+		const generation = this.#promptsInSetup.get(message);
+		if (generation !== undefined) {
+			// An abort already dropped an earlier generation's setup; a newer prompt's must go on.
+			if (generation === this.#promptGeneration) {
+				this.#promptGeneration++;
+				this.#promptSetupAbortController?.abort();
+			}
+			return true;
+		}
+		if (this.withdrawQueuedMessage(message)) return true;
+		if (!options?.aborting || !this.agent.peekUndeliveredQueuedMessages().includes(message)) return false;
+		// The agent gives them up only together: the others go back on their queues, as the abort would put them.
+		const { steering, followUp } = this.agent.withdrawUndeliveredQueuedMessages();
+		this.agent.replaceQueues(
+			[...steering, ...this.agent.peekSteeringQueue()],
+			[...followUp, ...this.agent.peekFollowUpQueue()],
+		);
+		return this.withdrawQueuedMessage(message);
+	}
+
 	/** Hold `messages`, just taken out of the agent queues, until {@link #releaseHeldQueuedMessages}. */
 	#holdQueuedMessages(messages: readonly AgentMessage[]): void {
 		for (const message of messages) this.#heldQueuedMessages.add(message);
@@ -15379,6 +15415,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnStopped = handler;
 	}
 
+	/** Install the host hook called when the session leaves its conversation (another session, a cleared context) and
+	 *  no extension can cancel that any more: before the run is stopped, and again before queued messages are dropped.
+	 *  It must take back what it needs before its first await and never reject; only {@link newSession}, which can
+	 *  delete the session's files, waits for it. */
+	setConversationLeaving(handler: (() => Promise<void>) | undefined): void {
+		this.#conversationLeaving = handler;
+	}
+
 	/** A turn began its setup, and no model loop has started since. */
 	get turnUnstarted(): boolean {
 		return this.#turnUnstarted;
@@ -15692,6 +15736,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		void this.#conversationLeaving?.();
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
@@ -15707,6 +15752,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
+				await this.#conversationLeaving?.();
+				// Again for what was sent during the wait.
+				void this.#conversationLeaving?.();
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
 				this.#prunedTerminalFailure = undefined;
@@ -18122,6 +18170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		void this.#conversationLeaving?.();
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
@@ -18130,6 +18179,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#flushExcludedRows();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
+		// Ahead of the queue snapshot: a rolled-back switch must not queue again what went back to the user.
+		void this.#conversationLeaving?.();
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -18858,6 +18909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingExcludedRows = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#releaseQueuedTtsrReservations();
+		void this.#conversationLeaving?.();
 		this.agent.replaceQueues([], []);
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;

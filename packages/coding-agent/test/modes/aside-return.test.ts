@@ -1,5 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -14,15 +16,18 @@ import {
 	cfgCompactionEnabled,
 	cfgCompactionKeepRecentTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import {
 	BTW_INJECT_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as ternPane from "@oh-my-pi/pi-coding-agent/tools/browser/tern/kind";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { legacyTextToRichText } from "../../src/atoms";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
+import { startFakeDaemon } from "../tools/tern-fake-daemon";
 
 /** `steeringTarget: aside` in a real interactive session: main's turn and every side turn stay open until told. */
 describe("undecided asides return to the prompt once", () => {
@@ -174,6 +179,36 @@ describe("undecided asides return to the prompt once", () => {
 			baseDir: h.dir,
 			source: "test",
 		});
+	}
+
+	/** Whether `message` is a request a side turn sent to main. */
+	const isRequest = (message: AgentMessage): boolean =>
+		message.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE;
+
+	/** Leaves the session (`resume` to the one in `file`) or quits; the draft it leaves. */
+	async function leave(how: string, file?: string): Promise<string> {
+		if (how === "quit") {
+			const save = vi.spyOn(h.session.sessionManager, "saveDraft");
+			await teardown!(postmortem.Reason.SIGTERM);
+			expect(save).toHaveBeenCalledTimes(1);
+			return save.mock.calls[0]![0];
+		}
+		const left = h.session.sessionManager.getSessionId();
+		if (how === "resume") await h.mode.handleResumeSession(file!);
+		else await h.mode.handleNewCommand();
+		await h.term.settle();
+		expect(h.session.sessionManager.getSessionId()).not.toBe(left);
+		return h.mode.composer.text();
+	}
+
+	/** Puts omp in a pane of a Tern that opens forks. */
+	async function startFakeTern() {
+		const daemon = await startFakeDaemon(() => ({ ok: {} }), {
+			welcome: { ops: ["browser", "fork"] },
+			fork: () => ({ ok: { block: 9 } }),
+		});
+		vi.spyOn(ternPane, "resolveTernPane").mockReturnValue({ socketPath: daemon.socketPath, pane: 5 });
+		return { forks: daemon.forks, [Symbol.asyncDispose]: () => daemon.close() };
 	}
 
 	async function idle(): Promise<void> {
@@ -389,8 +424,8 @@ describe("undecided asides return to the prompt once", () => {
 		});
 	});
 
-	it("but not one whose refused request was retried", async () => {
-		await working();
+	it("but not one whose refused request was retried and taken", async () => {
+		const { finish } = await working();
 		const send = vi.spyOn(h.session, "promptCustomMessage").mockRejectedValueOnce(new Error("refused"));
 		sideReply = Promise.resolve({ content: ["<inject>Do this too.</inject>"] });
 		await ask("my draft", ["do this too"]);
@@ -398,10 +433,207 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.handleBtwInjectKey()).toBe(true);
 		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
 		expect(send).toHaveBeenCalledTimes(2);
+		finish();
+		await h.term.waitFor(() => h.session.messages.some(isRequest));
 		await h.mode.handleNewCommand();
 		await h.term.settle();
-		expect(h.mode.composer.text()).not.toContain("do this too");
+		expect(h.mode.composer.text()).toBe("my draft");
 	});
+
+	it.each(["/new", "resume", "quit"])("on %s, for a request still on the agent's queue", async how => {
+		const manager = h.session.sessionManager;
+		await manager.ensureOnDisk();
+		const first = manager.getSessionFile()!;
+		if (how === "resume") await h.mode.handleNewCommand();
+		await working();
+		sideReply = Promise.resolve({ content: ["<inject>Do this too.</inject>"] });
+		await ask("my draft", ["do this too"]);
+		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
+		expect(await leave(how, first)).toBe(joined("do this too", "my draft"));
+	});
+
+	it("once when the queue is taken back to the prompt before /new", async () => {
+		const { finish } = await working();
+		await ask("", ["first aside", "second aside"]);
+		const setup = heldSetup();
+		finish();
+		await setup.entered();
+		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
+		const { steering } = h.session.clearQueue();
+		expect(steering.map(({ text }) => text)).toEqual(["second aside"]);
+		h.mode.composer.setText("second aside");
+		await h.term.settle();
+		await h.mode.handleNewCommand();
+		setup.answer(undefined);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside"));
+	});
+
+	it.each(["/new", "resume", "quit"])(
+		"on %s, when the finished run handed them over and the first one's turn is being prepared",
+		async how => {
+			const manager = h.session.sessionManager;
+			await manager.ensureOnDisk();
+			const first = manager.getSessionFile()!;
+			if (how === "resume") await h.mode.handleNewCommand();
+			const { finish } = await working();
+			await ask("my draft", ["first aside", "second aside", "third aside"]);
+			const setup = heldSetup();
+			finish();
+			await setup.entered();
+			await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 2);
+			const returned = joined("first aside", "second aside", "third aside", "my draft");
+			expect(await leave(how, first)).toBe(returned);
+			// The setup goes on after the session is gone: it neither sends the message nor returns it again.
+			setup.answer("test-key");
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(returned);
+			expect(JSON.stringify(h.session.messages)).not.toContain("aside");
+		},
+	);
+
+	it("behind the prompt on edit, when the finished run handed them over and the first one's turn is being prepared", async () => {
+		const { finish } = await working();
+		await ask("");
+		const setup = heldSetup();
+		finish();
+		await setup.entered();
+		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
+		const user = h.session.messages.find(message => message.role === "user")!;
+		const edited = new SelectorController(h.mode).runTurnAction("edit", { role: "user", at: user.timestamp });
+		setup.answer("test-key");
+		await edited;
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+		expect(h.session.agent.peekSteeringQueue()).toEqual([]);
+	});
+
+	it.each(["/new", "quit"])("on %s, for a request whose own turn is being prepared", async how => {
+		const job = Promise.withResolvers<string>();
+		jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+		const { finish } = await working();
+		const answer = Promise.withResolvers<MockResponse>();
+		sideReply = answer.promise;
+		await ask("my draft", ["do this too"]);
+		finish();
+		await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
+		const setup = heldSetup();
+		answer.resolve({ content: ["<inject>Do this too.</inject>"] });
+		await setup.entered();
+		const failed = vi.spyOn(h.mode, "showError");
+		const returned = joined("do this too", "my draft");
+		// The key arrives only once the session is gone.
+		expect(await leave(how)).toBe(returned);
+		setup.answer("test-key");
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(returned);
+		expect(h.session.messages.some(isRequest)).toBe(false);
+		expect(failed).not.toHaveBeenCalled();
+		job.resolve("done");
+	});
+
+	it("on /new, for a side turn still starting while the run goes on", async () => {
+		await working();
+		const disk = Promise.withResolvers<void>();
+		const start = vi.spyOn(h.session.sessionManager, "ensureOnDisk").mockImplementationOnce(() => disk.promise);
+		void h.mode.askBtwWhileWorking({ question: "first aside", draft: { text: "first aside" } });
+		await h.term.waitFor(() => start.mock.calls.length > 0);
+		void h.mode.askBtwWhileWorking({ question: "second aside", draft: { text: "second aside" } });
+		h.mode.composer.setText("my draft");
+		const leaving = leave("/new");
+		disk.resolve();
+		expect(await leaving).toBe(joined("first aside", "second aside", "my draft"));
+	});
+
+	it("but not one sent in the new session while the old one's side turn is still being saved", async () => {
+		const manager = h.session.sessionManager;
+		await manager.ensureOnDisk();
+		const first = manager.getSessionFile()!;
+		await h.mode.handleNewCommand();
+		await working();
+		await ask("");
+		const saved = Promise.withResolvers<void>();
+		const upsert = BtwHistoryStore.prototype.upsert;
+		vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(async function (
+			this: BtwHistoryStore,
+			record,
+		) {
+			await saved.promise;
+			await upsert.call(this, record);
+		});
+		expect(await leave("resume", first)).toBe(joined("first aside", "second aside"));
+		h.mode.composer.setText("");
+		await working();
+		void h.mode.askBtwWhileWorking({ question: "third aside", draft: { text: "third aside" } });
+		saved.resolve();
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("");
+	});
+
+	it("on /delete, without writing the stopped side turn into the deleted session's files", async () => {
+		const manager = h.session.sessionManager;
+		await manager.ensureOnDisk();
+		const artifacts = manager.getArtifactsDir()!;
+		await working();
+		await ask("my draft");
+		await h.mode.handleDeleteCommand();
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside", "my draft"));
+		expect(await fs.exists(artifacts)).toBe(false);
+	});
+
+	it("behind the prompt an extension command branches from", async () => {
+		await working();
+		await ask("");
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		const manager = h.session.sessionManager;
+		const prompt = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user")!;
+		const left = manager.getSessionId();
+		const context = h.session.extensionRunner!.createCommandContext();
+		expect(await context.branch(prompt.id)).toEqual({ cancelled: false });
+		await h.term.settle();
+		expect(manager.getSessionId()).not.toBe(left);
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+	});
+
+	it.each(["/fork opens a Tern pane", "an extension cancels /new", "an extension cancels a resume"])(
+		"but stay with the run when %s",
+		async how => {
+			const manager = h.session.sessionManager;
+			await manager.ensureOnDisk();
+			const first = manager.getSessionFile()!;
+			if (how === "an extension cancels a resume") await h.mode.handleNewCommand();
+			const { finish } = await working();
+			await ask("my draft");
+			const left = manager.getSessionId();
+			const status = vi.spyOn(h.mode, "showStatus");
+			if (how === "/fork opens a Tern pane") {
+				await using tern = await startFakeTern();
+				await h.mode.handleForkCommand();
+				expect(tern.forks).toHaveLength(1);
+			} else {
+				const cancel = await loadExtensionFromFactory(
+					pi => pi.on("session_before_switch", () => ({ cancel: true })),
+					h.dir,
+					h.eventBus,
+					new ExtensionRuntime(),
+				);
+				extensions.push(cancel);
+				if (how === "an extension cancels /new") await h.mode.handleNewCommand();
+				else await h.mode.handleResumeSession(first);
+			}
+			await h.term.settle();
+			expect(manager.getSessionId()).toBe(left);
+			expect(h.mode.composer.text()).toBe("my draft");
+			expect(status.mock.calls.filter(([text]) => text.includes("The agent stopped"))).toEqual([]);
+			const sent = vi.spyOn(h.session, "prompt");
+			finish();
+			await h.term.waitFor(() => sent.mock.calls.length === 2);
+			await h.term.settle();
+			expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+			expect(h.mode.composer.text()).toBe("my draft");
+		},
+	);
 
 	it("once when a job started by the hook resumes the run after Esc", async () => {
 		const hook = await heldHook("session_stop");
@@ -676,11 +908,7 @@ describe("undecided asides return to the prompt once", () => {
 		await ask("", ["also add tests"]);
 		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
 		await pressEsc();
-		const taken = () =>
-			h.session.messages.some(
-				message => message.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE,
-			);
-		await h.term.waitFor(taken);
+		await h.term.waitFor(() => h.session.messages.some(isRequest));
 		await h.term.settle();
 		expect(h.mode.composer.text()).toBe("");
 		const screen = h.term.screen().join("\n");
@@ -994,20 +1222,6 @@ describe("undecided asides return to the prompt once", () => {
 		h.term.press("enter");
 		await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
 		expect(h.mode.composer.text()).toBe(joined("Long task", kept));
-	});
-
-	it("behind the prompt an extension command branches from", async () => {
-		await working();
-		await ask("");
-		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
-		const manager = h.session.sessionManager;
-		const prompt = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user")!;
-		const left = manager.getSessionId();
-		const context = h.session.extensionRunner!.createCommandContext();
-		expect(await context.branch(prompt.id)).toEqual({ cancelled: false });
-		await h.term.settle();
-		expect(manager.getSessionId()).not.toBe(left);
-		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
 	});
 
 	it.each([
