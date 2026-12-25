@@ -40,6 +40,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
+import { PromptDroppedError } from "../../session/agent-session";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -2398,7 +2399,7 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText }),
+					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2406,7 +2407,14 @@ export class InputController {
 				);
 			}
 		} catch (error) {
-			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			if (error instanceof PromptDroppedError) {
+				// Stopped before its run started: the unsent message comes back, as main's does. That is no failure
+				// to report, and a cost-cap refusal has already shown its own notice.
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+				this.ctx.clearIdleAgentRow();
+			} else {
+				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			}
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}

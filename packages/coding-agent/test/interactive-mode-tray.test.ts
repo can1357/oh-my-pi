@@ -754,6 +754,20 @@ describe("InteractiveMode tray", () => {
 		},
 	);
 
+	it("hands a message stopped before the viewed subagent's run starts back to the editor, ahead of a newer draft", async () => {
+		const { mode, credential, mock } = await sendIntoSetup();
+		const failed = spyOn(mode, "showError");
+		mode.composer.setText("half a thought");
+
+		hostAction(mode.composer.node, "interrupt");
+		credential.resolve("test-key");
+		await mode.waitForSubmissionDispatches();
+		expect(mode.composer.text()).toBe("do the task\n\nhalf a thought");
+		expect(mode.focusedAgentId).toBe("TrayNext");
+		expect(failed).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(0);
+	});
+
 	it("offers no Stop on a maintenance row that names no key: nothing would stop it", async () => {
 		const mode = await open();
 		mode.showWorking("maintenance", { label: "Creating worktree…", startedAt: Date.now() });
