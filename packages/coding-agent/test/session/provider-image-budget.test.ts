@@ -358,6 +358,39 @@ describe("provider context image budgets", () => {
 			expect(bytes.messages[0].content).toEqual([text("first"), image("b"), text(omitted())]);
 		});
 
+		it("keeps the sent prefix on a text-only turn after a result lost images in several batches", () => {
+			const model = { ...ANTHROPIC_MODEL, imageCountBudget: 5 };
+			const evicted = new Set<string>();
+			const turns: Message[] = [];
+			const send = (images: number) => {
+				const turn = turns.length;
+				turns.push(user([text(`turn ${turn}`), ...seq(images, i => image(`${turn}:${i}`))], turn));
+				return clampProviderContextImages(ctx([...turns]), model, undefined, evicted).messages;
+			};
+			send(3);
+			send(3);
+			const before = send(2);
+			expect(before[0].content).toEqual([text("turn 0"), text(omitted(3))]);
+			expect(send(0).slice(0, before.length)).toEqual(before);
+		});
+
+		it("resends the same bytes after both clamps dropped images of one message", () => {
+			const model = { ...ANTHROPIC_MODEL, imageCountBudget: 5 };
+			const evicted = new Set<string>();
+			const large = (name: string) => image(name + "A".repeat(29_000_000));
+			const context = ctx([
+				user([text("first"), ...["a", "b", "c", "d"].map(large)], 0),
+				user([large("e")], 1),
+				user([large("f")], 2),
+			]);
+			const send = () =>
+				clampProviderContextImageBytes(clampProviderContextImages(context, model, 0, evicted), model, 0, evicted)
+					.messages;
+			const first = send();
+			expect(first[0].content).toEqual([text("first"), large("c"), large("d"), text(omitted(2))]);
+			expect(send()).toEqual(first);
+		});
+
 		it("keeps a byte-evicted image evicted when the context shrinks", () => {
 			const memory = new ImageEvictionMemory();
 			const fourteenMegabytes = "A".repeat(14_000_000);

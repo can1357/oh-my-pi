@@ -12,7 +12,11 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
-import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
+import {
+	formatProviderImageOmission,
+	parseProviderImageOmission,
+	PROVIDER_IMAGE_OMISSION_TEXT,
+} from "@oh-my-pi/pi-ai/images/shared";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -287,6 +291,14 @@ function clampContent(
 		clamped?.push(part);
 	}
 	if (!clamped) return undefined;
+	// One note per message, whichever pass dropped the images: the next request drops them all in one pass, and must
+	// send the same bytes.
+	const last = clamped.at(-1);
+	const noted = last?.type === "text" ? parseProviderImageOmission(last.text) : undefined;
+	if (noted !== undefined) {
+		clamped.pop();
+		dropped += noted;
+	}
 	// An image-only message would otherwise go out empty; converters skip
 	// zero-block messages, silently losing the turn (e.g. an oversized pasted image).
 	if (clamped.length === 0) return [IMAGE_OMISSION];
