@@ -241,6 +241,7 @@ describe("browser.open on omp's WebKit host", () => {
 
 	it("keeps the tab of a page that arrived but never finished loading", async () => {
 		const failure = await openSlowPage("never-loads");
+		expect(failure).toContain("https://slow.invalid/page arrived");
 		expect(failure).toContain('reach it with browser.tab("wk-slow")');
 		expect(failure).not.toContain("marker");
 		expect(supervisor.getTab("wk-slow")?.state).toBe("alive");

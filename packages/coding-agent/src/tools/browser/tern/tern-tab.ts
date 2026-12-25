@@ -1598,7 +1598,8 @@ export class TernTab implements InProcessRunTab {
 		let idleSince: number | undefined;
 		let settledByState = false;
 		let sawBlank = false;
-		let arrived = false;
+		// Not `#url`: a page that then heads for an address that never answers has already changed that.
+		let committedUrl: string | undefined;
 		await this.#poll(
 			label,
 			timeoutMs,
@@ -1618,8 +1619,9 @@ export class TernTab implements InProcessRunTab {
 				if (blocked) {
 					throw new ToolError(`${label} was blocked by allowed_domains: ${stringOr(blocked.url, "")}`);
 				}
-				const committed = events.some(event => event.type === "committed");
-				arrived ||= committed;
+				const commit = events.findLast(event => event.type === "committed");
+				const committed = commit !== undefined;
+				if (commit) committedUrl = stringOr(commit.url, this.#url);
 				const changed = committed || events.some(event => event.type === "url");
 				let loaded = events.some(event => event.type === "loaded");
 				if (!loaded && iteration % 4 === 0) {
@@ -1674,13 +1676,13 @@ export class TernTab implements InProcessRunTab {
 				timeoutNote: () =>
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
-						: !arrived
+						: committedUrl === undefined
 							? "no new page arrived"
 							: waitUntil === "domcontentloaded"
-								? `the page is at ${this.#url}`
-								: `the page is at ${this.#url} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`,
+								? `the page is at ${committedUrl}`
+								: `the page is at ${committedUrl} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`,
 				timeoutError: message =>
-					arrived ? new TernPageUnfinishedError(message, this.#url) : new ToolError(message),
+					committedUrl === undefined ? new ToolError(message) : new TernPageUnfinishedError(message, committedUrl),
 			},
 		);
 		const mainResponses = this.#network
