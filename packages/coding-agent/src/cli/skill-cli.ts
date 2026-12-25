@@ -19,7 +19,8 @@ import {
 } from "@oh-my-pi/pi-wire/skillshare";
 import { parseSkillSpec, type SkillSpec, SkillshareClient, SkillshareError } from "../skillshare/client";
 import { installSkills, searchSkills, showSkillInfo, uninstallSkills, updateSkills } from "../skillshare/installer";
-import { bumpVersion, type PackResult, packSkill, SEMVER_RE } from "../skillshare/pack";
+import { bumpVersion, type PackResult, packSkill } from "../skillshare/pack";
+import { SEMVER_RE } from "../utils/semver";
 import { StencilCredential } from "../stencil/credential";
 import { handleSkillList } from "./skill-list";
 

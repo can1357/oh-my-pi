@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed the secret prompt opening when you paste a labelled digest (`sha256:<hex>`), a session `blob:` reference, a lockfile integrity hash, or a version string with build metadata ([#21993](https://github.com/can1357/oh-my-pi/pull/21993) by [@yyydddkkk](https://github.com/yyydddkkk))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
