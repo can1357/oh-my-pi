@@ -3351,7 +3351,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						getEditStore(this.session).recordSeenLinesFromBody(
 							absolutePath,
 							summaryHashContext.tag,
-							renderedSummary.text,
+							renderedSummary.seenText,
 						);
 					}
 					details = {

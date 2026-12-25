@@ -137,7 +137,7 @@ export function formatMergedBraceLine(
 	if (shouldAddLineNumbers) {
 		return { model: `${startLine}-${endLine}|${merged}`, display: merged };
 	}
-	return { model: merged, display: merged };
+	return { model: `${startLine}-${endLine}:${merged}`, display: merged };
 }
 
 /** Format a structural summary using the supplied file-display preferences. */
@@ -147,6 +147,8 @@ export function formatReadSummary(
 ): {
 	text: string;
 	displayText: string;
+	/** Rows whose lines the read displayed; elided gap rows are excluded so their hidden lines stay unseen. */
+	seenText: string;
 	elidedRanges: ElidedRange[];
 	elidedLines: number;
 } {
@@ -207,11 +209,12 @@ export function formatReadSummary(
 
 	const modelParts: string[] = [];
 	const displayParts: string[] = [];
+	const seenParts: string[] = [];
 	const elidedRanges: ElidedRange[] = [];
 	let elidedLines = 0;
 	for (const unit of units) {
 		if (unit.kind === "elided") {
-			modelParts.push("…");
+			modelParts.push(`${unit.startLine}-${unit.endLine}:…`);
 			displayParts.push("…");
 			elidedRanges.push({ start: unit.startLine, end: unit.endLine });
 			elidedLines += unit.endLine - unit.startLine + 1;
@@ -227,6 +230,7 @@ export function formatReadSummary(
 				shouldAddLineNumbers,
 			);
 			modelParts.push(formatted.model);
+			seenParts.push(formatted.model);
 			displayParts.push(formatted.display);
 			// Suggest the full brace range so re-reading shows both braces
 			// plus the elided body in one shot.
@@ -235,9 +239,17 @@ export function formatReadSummary(
 			elidedLines += Math.max(0, unit.endLine - unit.startLine - 1);
 			continue;
 		}
-		modelParts.push(formatSingleLine(unit.line, unit.text, shouldAddHashLines, shouldAddLineNumbers));
+		const modelLine = formatSingleLine(unit.line, unit.text, shouldAddHashLines, shouldAddLineNumbers);
+		modelParts.push(modelLine);
+		seenParts.push(modelLine);
 		displayParts.push(unit.text);
 	}
 
-	return { text: modelParts.join("\n"), displayText: displayParts.join("\n"), elidedRanges, elidedLines };
+	return {
+		text: modelParts.join("\n"),
+		displayText: displayParts.join("\n"),
+		seenText: seenParts.join("\n"),
+		elidedRanges,
+		elidedLines,
+	};
 }
