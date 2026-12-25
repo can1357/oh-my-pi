@@ -815,15 +815,17 @@ mod tests {
 	}
 
 	/// Bottom-to-top text that runs over an arrowhead, at the end or the start
-	/// of an edge, stays as written, but an ASCII arrowhead shows through it and
-	/// points up.
+	/// of an edge, stays as written, even if it looks like the arrowhead. An
+	/// ASCII arrowhead shows through it and points up.
 	#[test]
 	fn text_over_an_arrowhead() {
-		for chart in [
-			"subgraph pool [ove<br>two<br>three]\nB\nend\nA --> B",
-			"A <-->|ove<br>two<br>two<br>two<br>two| B\nB --> A\nC --> B",
-		] {
-			for (use_ascii, row) in [(false, "ove"), (true, "o^e")] {
+		for (use_ascii, text, row) in
+			[(false, "ove", "ove"), (false, "o▼e", "o▼e"), (true, "ove", "o^e"), (true, "もふ", "も^")]
+		{
+			for chart in [
+				format!("subgraph pool [{text}<br>two<br>three]\nB\nend\nA --> B"),
+				format!("A <-->|{text}<br>two<br>two<br>two<br>two| B\nB --> A\nC --> B"),
+			] {
 				let options = RenderOptions {
 					use_ascii,
 					color_mode: Some(ColorMode::None),
@@ -835,14 +837,61 @@ mod tests {
 		}
 	}
 
+	/// A title with more lines than its frame has rows loses the last ones, in
+	/// bottom-to-top charts too.
+	#[test]
+	fn tall_title_keeps_its_first_line() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		for direction in ["TD", "BT"] {
+			let title = format!("もふ{}", "<br>x".repeat(20));
+			let source = format!("flowchart {direction}\nsubgraph pool [{title}]\nA\nend");
+			let art = render(&source, &options).unwrap();
+			assert!(art.lines().nth(1).is_some_and(|row| row.contains("もふ")), "{art}");
+		}
+	}
+
+	/// The frame of a subgraph takes the border color, and where an edge crosses
+	/// it the line color.
+	#[test]
+	fn subgraph_frame_has_the_border_color() {
+		let options = RenderOptions { color_mode: Some(ColorMode::Html), ..RenderOptions::default() };
+		let art = render("flowchart TD\nsubgraph pool\nA\nend\nA --> B", &options).unwrap();
+		let border = options.theme.role_color(ansi::CharRole::Border);
+		assert!(art.starts_with(&format!("<span style=\"color:{border}\">┌")), "{art}");
+		let line = options.theme.role_color(ansi::CharRole::Line);
+		assert!(art.contains(&format!("{line}\">┼")), "{art}");
+	}
+
+	/// Text that joins a line into another junction is part of the drawing, and
+	/// turns with it in a bottom-to-top chart.
+	#[test]
+	fn text_joins_a_line() {
+		for (padding, chart, row) in [
+			(5, "subgraph pool [─────────<br>b<br>c<br>d]\nsubgraph S\nA\nend\nend", "┴───────┴"),
+			(5, "A -->|a<br>b<br>c<br>d<br>───| B", "┌──────┴──────┐"),
+			(0, "A{{──}}\nsubgraph pool\nB{ab}\nend\nC --> A", "┼┬─│"),
+		] {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x: padding,
+				padding_y: padding,
+				box_border_padding: padding.min(1),
+				..RenderOptions::default()
+			};
+			let art = render(&format!("flowchart BT\n{chart}"), &options).unwrap();
+			assert!(art.contains(row), "{art}");
+		}
+	}
+
 	/// Punctuation in a node label takes the text color, not the border's, and
-	/// colors follow the text when a chart is flipped.
+	/// colors follow the text when a chart is flipped, even one that a label
+	/// made taller.
 	#[test]
 	fn node_label_has_one_color() {
 		let options = RenderOptions { color_mode: Some(ColorMode::Html), ..RenderOptions::default() };
 		let label = format!("{}\">v1.2-rc:3</span>", options.theme.role_color(ansi::CharRole::Text));
-		for direction in ["TD", "BT"] {
-			let source = format!("flowchart {direction}\nA[v1.2-rc:3<br>もふ]");
+		for (direction, edge) in [("TD", ""), ("BT", ""), ("BT", "A -->|<br>もふ| A")] {
+			let source = format!("flowchart {direction}\nA[v1.2-rc:3<br>もふ]\n{edge}");
 			let art = render(&source, &options).unwrap();
 			assert!(art.contains(&label), "{art}");
 		}

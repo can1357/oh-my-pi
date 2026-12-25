@@ -1108,35 +1108,6 @@ fn subgraph_depth(graph: &AsciiGraph, mut sg: SubgraphId) -> usize {
 	depth
 }
 
-fn fill_roles_from_canvas(
-	roles: &mut RoleCanvas,
-	canvas: &Canvas,
-	offset: DrawingCoord,
-	role: CharRole,
-) {
-	for x in 0..canvas.width() {
-		for y in 0..canvas.height() {
-			if canvas.get(x, y).is_some_and(|cell| !cell.is_space()) {
-				let rx = x + offset.x;
-				let ry = y + offset.y;
-				if rx >= 0 && ry >= 0 {
-					roles.set_role(rx, ry, role);
-				}
-			}
-		}
-	}
-}
-
-fn fill_roles_from_layers(roles: &mut RoleCanvas, layers: &[Layer], role: CharRole) {
-	for layer in layers {
-		for (x, y, cell) in layer.cells() {
-			if !cell.is_space() {
-				roles.set_role(x, y, role);
-			}
-		}
-	}
-}
-
 const fn is_border_char(c: char) -> bool {
 	matches!(
 		c,
@@ -1172,7 +1143,14 @@ const fn is_border_char(c: char) -> bool {
 	)
 }
 
-fn fill_roles_for_node_box(roles: &mut RoleCanvas, canvas: &Canvas, offset: DrawingCoord) {
+/// Set the roles of a node's `canvas`, merged into `base` at `offset`. A glyph
+/// that was lost, or joined a frame, leaves the role there.
+fn fill_roles_for_node_box(
+	roles: &mut RoleCanvas,
+	base: &Canvas,
+	canvas: &Canvas,
+	offset: DrawingCoord,
+) {
 	let max_x = canvas.width() - 1;
 	let max_y = canvas.height() - 1;
 	for x in 0..canvas.width() {
@@ -1185,7 +1163,7 @@ fn fill_roles_for_node_box(roles: &mut RoleCanvas, canvas: &Canvas, offset: Draw
 			}
 			let rx = x + offset.x;
 			let ry = y + offset.y;
-			if rx < 0 || ry < 0 {
+			if base.get(rx, ry) != Some(cell) {
 				continue;
 			}
 			let outer = x == 0 || x == max_x || y == 0 || y == max_y;
@@ -1333,16 +1311,20 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			continue;
 		};
 		let offset = DrawingCoord::new(bounds.min_x, bounds.min_y);
-		graph.canvas.merge(offset, use_ascii, &[&canvas]);
-		fill_roles_from_canvas(&mut graph.role_canvas, &canvas, offset, CharRole::Border);
+		graph.canvas.merge(
+			offset,
+			use_ascii,
+			&[&canvas],
+			Some((&mut graph.role_canvas, CharRole::Border)),
+		);
 	}
 
 	for node in &mut graph.nodes {
 		if !node.drawn
 			&& let (Some(drawing), Some(coord)) = (&node.drawing, node.drawing_coord)
 		{
-			graph.canvas.merge(coord, use_ascii, &[drawing]);
-			fill_roles_for_node_box(&mut graph.role_canvas, drawing, coord);
+			graph.canvas.merge(coord, use_ascii, &[drawing], None);
+			fill_roles_for_node_box(&mut graph.role_canvas, &graph.canvas, drawing, coord);
 			node.drawn = true;
 		}
 	}
@@ -1412,8 +1394,9 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 		(&arrow_starts, CharRole::Arrow),
 		(&labels, CharRole::Text),
 	] {
-		graph.canvas.overlay_layers(use_ascii, layers);
-		fill_roles_from_layers(&mut graph.role_canvas, layers, role);
+		graph
+			.canvas
+			.overlay_layers(use_ascii, layers, Some((&mut graph.role_canvas, role)));
 	}
 
 	for sg in 0..graph.subgraphs.len() {
@@ -1421,19 +1404,12 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			continue;
 		}
 		let (label, offset) = draw_subgraph_label(graph, sg);
-		graph.canvas.merge(offset, use_ascii, &[&label]);
-		fill_roles_from_canvas(&mut graph.role_canvas, &label, offset, CharRole::Text);
-	}
-
-	// Text does not replace an ASCII `v` arrowhead, which counts as a letter.
-	for (x, y, cell) in arrow_ends
-		.iter()
-		.chain(&arrow_starts)
-		.flat_map(Layer::cells)
-	{
-		if graph.canvas.get(x, y) == Some(cell) {
-			graph.role_canvas.set_role(x, y, CharRole::Arrow);
-		}
+		graph.canvas.merge(
+			offset,
+			use_ascii,
+			&[&label],
+			Some((&mut graph.role_canvas, CharRole::Text)),
+		);
 	}
 }
 
@@ -1500,7 +1476,7 @@ mod tests {
 	}
 
 	#[test]
-	fn line_styles_draw_exact_horizontal_vertical_and_bend_rows_with_roles() {
+	fn line_styles_draw_exact_horizontal_vertical_and_bend_rows() {
 		for (style, unicode_h, unicode_v, ascii_h, ascii_v) in [
 			(EdgeStyle::Solid, '─', '│', '-', '|'),
 			(EdgeStyle::Dotted, '┄', '┆', '.', ':'),
@@ -1552,10 +1528,6 @@ mod tests {
 					format!("    {vertical} "),
 					format!("    {vertical} "),
 				]);
-				let mut roles = RoleCanvas::new(1, 1);
-				fill_roles_from_canvas(&mut roles, &bend, DrawingCoord::new(0, 0), CharRole::Line);
-				assert_eq!(roles.get(1, 1), Some(&Some(CharRole::Line)));
-				assert_eq!(roles.get(4, 3), Some(&Some(CharRole::Line)));
 			}
 		}
 	}
