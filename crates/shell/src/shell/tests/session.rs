@@ -2728,6 +2728,107 @@ async fn read_output_stops_when_cancelled_before_pipe_eof() {
 		.expect("reader task should not panic");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_session_sink_reports_loss_without_breaking_the_writer() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(1);
+	drop(out);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options =
+		ShellRunOptions { command: "printf '%1048576s' x".to_owned(), ..Default::default() };
+	let result = time::timeout(
+		Duration::from_secs(10),
+		shell.run_streams(options, streams, CancelToken::default()),
+	)
+	.await
+	.expect("session wedged")
+	.expect("session run");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(result.incomplete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_timeout_preserves_a_disconnected_streams_delivery_failure() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(1);
+	drop(out);
+	let (stderr, err) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let options = ShellRunOptions {
+		command: "printf lost; printf ready >&2; sleep 30".to_owned(),
+		..Default::default()
+	};
+	let result = shell
+		.run_streams(options, streams, CancelToken::new(Some(1000)))
+		.await
+		.expect("session run");
+	assert_eq!(&err.try_recv().expect("command started")[..], b"ready");
+	assert!(result.timed_out);
+	assert!(result.incomplete);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_cancel_preserves_a_disconnected_streams_delivery_failure() {
+	let (stdout, out) = flume::bounded(1);
+	drop(out);
+	let (stderr, err) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let options = ShellExecuteOptions {
+		command: "printf lost; printf ready >&2; sleep 30".to_owned(),
+		..Default::default()
+	};
+	let mut token = CancelToken::default();
+	let abort = token.emplace_abort_token();
+	let cancel = async move {
+		err.recv_async().await.expect("command started");
+		abort.abort(AbortReason::Signal);
+	};
+	let (result, ()) = tokio::join!(execute_shell_streams(options, streams, token), cancel);
+	let result = result.expect("one-shot run");
+	assert!(result.cancelled);
+	assert!(result.incomplete);
+}
+
+/// A sink that never reads cannot hold the session after the writer exits
+/// or make a truncated response appear complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_reports_undelivered_bytes_when_a_sink_stops_reading() {
+	let shell = Shell::new(None);
+	let (stdout, _out) = flume::bounded(0);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options = ShellRunOptions { command: "printf data".to_owned(), ..Default::default() };
+	let result = time::timeout(
+		Duration::from_secs(10),
+		shell.run_streams(options, streams, CancelToken::default()),
+	)
+	.await
+	.expect("session wedged")
+	.expect("session run");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(result.incomplete);
+}
+
+/// A consumer can wait for a diagnostic before accepting any stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_stderr_progresses_while_stdout_is_backpressured() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(0);
+	let (stderr, err) = flume::bounded(0);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let options =
+		ShellRunOptions { command: "printf A; printf B >&2".to_owned(), ..Default::default() };
+	let consume = async {
+		assert_eq!(err.recv_async().await.expect("diagnostic").as_ref(), b"B");
+		assert_eq!(out.recv_async().await.expect("payload").as_ref(), b"A");
+	};
+	let (result, ()) = time::timeout(Duration::from_secs(5), async {
+		tokio::join!(shell.run_streams(options, streams, CancelToken::default()), consume)
+	})
+	.await
+	.expect("the streams blocked each other");
+	assert_eq!(result.expect("session run").exit_code, Some(0));
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_shell_streams_separates_stdout_and_stderr() {

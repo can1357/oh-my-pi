@@ -265,6 +265,9 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
+	/// A separate stream reader was stopped before it finished delivering data.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub incomplete:  bool,
 	pub jobs:        Vec<UnitInfo>,
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
@@ -448,6 +451,34 @@ impl Shell {
 		&self,
 		options: ShellRunOptions,
 		on_chunk: Option<Sender<String>>,
+		cancel_token: CancelToken,
+	) -> Result<ShellRunResult> {
+		self
+			.run_with_output(options, SessionOutput::Merged(on_chunk), cancel_token)
+			.await
+	}
+
+	/// Execute on this session with separate raw byte streams. Redirections
+	/// still apply. As in [`execute_shell_streams`], no text minimizer is
+	/// applied.
+	pub async fn run_streams(
+		&self,
+		options: ShellRunOptions,
+		streams: StreamSinks,
+		cancel_token: CancelToken,
+	) -> Result<ShellRunResult> {
+		if self.process {
+			return Err(Error::msg("Cannot capture streams in process stdio mode"));
+		}
+		self
+			.run_with_output(options, SessionOutput::Separate(streams), cancel_token)
+			.await
+	}
+
+	async fn run_with_output(
+		&self,
+		options: ShellRunOptions,
+		output: SessionOutput,
 		mut cancel_token: CancelToken,
 	) -> Result<ShellRunResult> {
 		let taps = options.pipe_taps.clone();
@@ -473,7 +504,7 @@ impl Shell {
 			self.process,
 			self.mounts.clone(),
 			run_config,
-			on_chunk,
+			output,
 			&mut cancel_token,
 		)
 		.await;
@@ -612,6 +643,11 @@ pub struct StreamSinks {
 	pub stderr: Option<Sender<Bytes>>,
 }
 
+enum SessionOutput {
+	Merged(Option<Sender<String>>),
+	Separate(StreamSinks),
+}
+
 /// One-shot execution that delivers stdout/stderr as raw byte chunks.
 ///
 /// Bytes are delivered on separate channels with no UTF-8 decoding and no
@@ -674,6 +710,7 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 
 /// What a run reports when it ends normally.
 struct CommandResult {
+	incomplete:  bool,
 	jobs:        Vec<UnitInfo>,
 	status:      i32,
 	exited:      bool,
@@ -694,6 +731,7 @@ impl CommandResult {
 		minimized: Option<MinimizerResult>,
 	) -> Self {
 		Self {
+			incomplete: false,
 			jobs: std::mem::take(&mut session.jobs),
 			status,
 			exited,
@@ -706,6 +744,7 @@ impl CommandResult {
 
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
+			incomplete:  self.incomplete,
 			jobs:        self.jobs,
 			exit_code:   Some(self.status),
 			cancelled:   false,
@@ -720,8 +759,9 @@ impl CommandResult {
 }
 
 /// The result of a run cancelled by `reason`.
-const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
+const fn cancelled_result(reason: AbortReason, output_incomplete: bool) -> ShellRunResult {
 	ShellRunResult {
+		incomplete:  output_incomplete,
 		jobs:        Vec::new(),
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
@@ -743,11 +783,12 @@ async fn run_shell_session(
 	process: bool,
 	mounts: Mounts,
 	run_config: ShellRunConfig,
-	on_chunk: Option<Sender<String>>,
+	output: SessionOutput,
 	ct: &mut CancelToken,
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
 	let run = abort_state.next_run();
+	let separate = matches!(output, SessionOutput::Separate(_));
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
@@ -769,7 +810,14 @@ async fn run_shell_session(
 			if process {
 				run_process_command(core, &run_config, tokio_cancel).await
 			} else {
-				run_shell_command(core, &run_config, on_chunk, tokio_cancel).await
+				match output {
+					SessionOutput::Merged(on_chunk) => {
+						run_shell_command(core, &run_config, on_chunk, tokio_cancel).await
+					},
+					SessionOutput::Separate(streams) => {
+						run_shell_command_streams(core, &run_config, streams, tokio_cancel).await
+					},
+				}
 			}
 		}
 	});
@@ -803,7 +851,12 @@ async fn run_shell_session(
 				*guard = None;
 				*active.lock() = None;
 			}
-			return Ok(cancelled_result(reason));
+			// Only a completed reader can vouch for delivery after cancellation.
+			let incomplete = match graceful {
+				Ok(Ok(Ok(result))) => result.incomplete,
+				_ => separate,
+			};
+			return Ok(cancelled_result(reason, incomplete));
 		}
 	};
 	let res =
@@ -845,7 +898,7 @@ async fn run_shell_oneshot(
 				task.abort();
 				let _ = task.await;
 			}
-			return Ok(cancelled_result(reason));
+			return Ok(cancelled_result(reason, false));
 		},
 	};
 
@@ -878,7 +931,11 @@ async fn run_shell_oneshot_streams(
 				task.abort();
 				let _ = task.await;
 			}
-			return Ok(cancelled_result(reason));
+			let incomplete = match graceful {
+				Ok(Ok(Ok(result))) => result.incomplete,
+				_ => true,
+			};
+			return Ok(cancelled_result(reason, incomplete));
 		},
 	};
 
@@ -2065,6 +2122,7 @@ async fn run_shell_command_streams(
 	const READER_SHUTDOWN_TIMEOUT: Duration = CANCEL_READER_GRACE;
 
 	let cancelled = cancel_token.is_cancelled();
+	let mut incomplete = false;
 	let mut stdout_finished = false;
 	let mut stderr_finished = false;
 	let mut idle_timer = Box::pin(time::sleep(POST_EXIT_IDLE));
@@ -2076,11 +2134,11 @@ async fn run_shell_command_streams(
 		}
 		tokio::select! {
 			res = &mut stdout_handle, if !stdout_finished => {
-				let _ = res;
+				incomplete |= !matches!(res, Ok(true));
 				stdout_finished = true;
 			}
 			res = &mut stderr_handle, if !stderr_finished => {
-				let _ = res;
+				incomplete |= !matches!(res, Ok(true));
 				stderr_finished = true;
 			}
 			msg = activity_rx.recv_async() => {
@@ -2089,8 +2147,14 @@ async fn run_shell_command_streams(
 				}
 				idle_timer.as_mut().reset(time::Instant::now() + POST_EXIT_IDLE);
 			}
-			() = &mut idle_timer, if !cancelled => break,
-			() = &mut max_timer, if !cancelled => break,
+			() = &mut idle_timer, if !cancelled => {
+				incomplete = true;
+				break;
+			}
+			() = &mut max_timer, if !cancelled => {
+				incomplete = true;
+				break;
+			}
 		}
 	}
 
@@ -2100,46 +2164,49 @@ async fn run_shell_command_streams(
 	// One deadline for both readers, so the two waits together stay under
 	// `CANCEL_RUN_GRACE`.
 	let deadline = time::Instant::now() + READER_SHUTDOWN_TIMEOUT;
-	if !stdout_finished
-		&& time::timeout_at(deadline, &mut stdout_handle)
-			.await
-			.is_err()
+	for (finished, mut handle) in
+		[(stdout_finished, stdout_handle), (stderr_finished, stderr_handle)]
 	{
-		stdout_handle.abort();
-		let _ = stdout_handle.await;
-	}
-	if !stderr_finished
-		&& time::timeout_at(deadline, &mut stderr_handle)
-			.await
-			.is_err()
-	{
-		stderr_handle.abort();
-		let _ = stderr_handle.await;
+		if finished {
+			continue;
+		}
+		if let Ok(joined) = time::timeout_at(deadline, &mut handle).await {
+			incomplete |= !matches!(joined, Ok(true));
+		} else {
+			incomplete = true;
+			handle.abort();
+			let _ = handle.await;
+		}
 	}
 	cancel_bridge.abort();
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-	Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
+	let mut result =
+		CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None);
+	result.incomplete = incomplete;
+	Ok(result)
 }
 
+/// Returns whether every read was delivered to its configured receiver.
 async fn read_output_bytes(
 	reader: fs::File,
-	sink: Option<Sender<Bytes>>,
+	mut sink: Option<Sender<Bytes>>,
 	cancel_token: CancellationToken,
 	activity: Sender<()>,
-) {
+) -> bool {
 	const BUF: usize = 65536;
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
-		return;
+		return false;
 	};
 	#[cfg(not(unix))]
 	let mut reader = tokio::fs::File::from_std(reader);
 
 	#[cfg(unix)]
 	let mut drain = None;
+	let mut complete = true;
 	loop {
 		let mut buf = vec![0u8; BUF];
 		#[cfg(unix)]
@@ -2157,20 +2224,23 @@ async fn read_output_bytes(
 				Ok(0) => break,
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(_) => break,
+				Err(_) => return false,
 			}
 		};
 		let _ = activity.try_send(());
 		buf.truncate(n);
 		// Awaited, as in `emit_chunk`: a full bounded sink parks this task, which
 		// the post-exit wait can abort, not the runtime thread under it.
-		if let Some(sink) = sink.as_ref()
-			&& sink.send_async(Bytes::from(buf)).await.is_err()
+		if let Some(tx) = sink.as_ref()
+			&& tx.send_async(Bytes::from(buf)).await.is_err()
 		{
-			// Receiver dropped — stop forwarding and let the pipe close.
-			break;
+			// Keep draining so a disconnected consumer cannot change the writer's
+			// exit status.
+			sink = None;
+			complete = false;
 		}
 	}
+	complete
 }
 
 fn ensure_trailing_newline_for_heredoc(command: &mut String) {
