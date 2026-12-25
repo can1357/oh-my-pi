@@ -4,9 +4,9 @@
  * exists. Tab widens the results to every project without changing the query;
  * each result then names its folder ahead of the passage.
  *
- * Enter resumes; Home and End jump to the first and last result; Backspace (on
- * an empty query) asks to delete; F2 renames in a form that takes the sheet's
- * place; Alt+K / Alt+Shift+K pin and unpin.
+ * Enter resumes; Home and End jump to the first and last result; Delete asks to
+ * delete, as does Backspace on an empty query in a terminal; F2 renames in a form
+ * that takes the sheet's place; Alt+K / Alt+Shift+K pin and unpin.
  */
 import {
 	batch,
@@ -49,6 +49,7 @@ import { findNode } from "../../node-tree";
 import { ActionButton, applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
+import { canonicalKeyId, type KeyId } from "../../../config/keybindings/key-id";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
 	appInterruptKeys,
@@ -222,7 +223,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const message = signal<{ kind: "loading" | "error"; text: string } | undefined>(undefined);
 	const errorOpen = signal(false);
 	const confirmDelete = signal<SessionSelectorEntry | undefined>(undefined);
-	/** The delete question's highlighted answer in the terminal (`Yes` first). */
+	/** The delete question's highlighted answer in the terminal. */
 	const deleteAnswer = signal<"yes" | "no">("yes");
 	const rename = signal<{ session: SessionSelectorEntry; line: LineState } | undefined>(undefined);
 	const search = signal<LineState>({ text: "", cursor: 0 });
@@ -481,11 +482,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const session = picked ?? selected();
 		if (session) props.onSelect(session);
 	};
-	const requestDelete = (): void => {
+	const requestDelete = (answer: "yes" | "no" = "yes"): void => {
 		const session = selected();
 		if (!session || !props.onDelete) return;
 		batch(() => {
-			deleteAnswer.set("yes");
+			deleteAnswer.set(answer);
 			confirmDelete.set(session);
 		});
 	};
@@ -665,18 +666,22 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				else confirmDelete.set(undefined);
 			} else {
 				const id = selectKeyId(key, keybindings);
-				if (id === "up" || id === "down") deleteAnswer.set(deleteAnswer() === "yes" ? "no" : "yes");
+				// Yes is drawn above No; like the list, the arrows stop at the ends.
+				if (id === "up") deleteAnswer.set("yes");
+				else if (id === "down") deleteAnswer.set("no");
 			}
 			return true;
 		}
-		// A delete key that also deletes backward in the query (Backspace, Ctrl+W, Ctrl+U by
-		// default) edits a typed query; it deletes the session once the query is empty.
-		if (
-			keybindings.matches(key, "app.session.delete") &&
-			(search().text.length === 0 || !SEARCH_BACKWARD_DELETE.some(action => keybindings.matches(key, action)))
-		) {
-			requestDelete();
-			return true;
+		// A delete key that also deletes backward in the query (Backspace, Ctrl+W, Ctrl+U by default)
+		// edits it. On an empty query a terminal still asks, since some send Backspace for macOS
+		// Fn+Backspace, but on No: one Backspace too many, then Enter, must not delete a session.
+		// Tern draws a Delete button, and Enter there always confirms the question.
+		if (keybindings.matches(key, "app.session.delete")) {
+			const editsQuery = SEARCH_BACKWARD_DELETE.some(action => keybindings.matches(key, action));
+			if (!editsQuery || (search().text.length === 0 && !nativeRendering())) {
+				requestDelete(editsQuery ? "no" : "yes");
+				return true;
+			}
 		}
 		if (keybindings.matches(key, "app.session.pin")) {
 			void setPinned(true);
@@ -1137,10 +1142,20 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	/** The family toggle's name for the family rooted at `root`. */
 	const familyLabel = (root: string): string =>
 		graphMode() ? (familyShown(root) ? "Hide graph" : "Show graph") : familyShown(root) ? "Fold forks" : "Show forks";
+	/** The delete keys Tern shows: there a key that edits the query never deletes a session. */
+	const nativeDeleteKeys = (): KeyId[] => {
+		const keybindings = getKeybindings();
+		return keybindings
+			.keysFor("app.session.delete")
+			.filter(key => !SEARCH_BACKWARD_DELETE.some(action => keybindings.matchesId(canonicalKeyId(key), action)));
+	};
 	const actions = (): TspPickerAction[] => {
 		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
-		const [deleteKey] = getKeybindings().keysFor("app.session.delete");
-		if (props.onDelete && deleteKey) out.push(pickerAction("delete", "Delete", kbdOf(deleteKey)));
+		// Unbinding the action disables it; bound only to keys that edit the query, the button stays, without a keycap.
+		if (props.onDelete && getKeybindings().keysFor("app.session.delete").length > 0) {
+			const [deleteKey] = nativeDeleteKeys();
+			out.push(pickerAction("delete", "Delete", deleteKey && kbdOf(deleteKey)));
+		}
 		if (props.onRename) out.push(pickerAction("rename", "Rename", "f2"));
 		const session = selected();
 		if (props.onSetPinned && session) {
@@ -1310,6 +1325,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				<text spans={[{ t: label, s: "muted" }]} />
 			</row>
 		);
+		const deleteKeys = nativeDeleteKeys();
 		return (
 			<card
 				head={props.title ?? (props.scopeLabel ? `Resume Session (${props.scopeLabel})` : "Resume Session")}
@@ -1346,7 +1362,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					</col>
 				</card>
 				<row key="hints" gap="md" role="omp.overlay.hints" wrap={true}>
-					{hint(getKeybindings().keysFor("app.session.delete").map(kbdOf), "delete")}
+					{deleteKeys.length > 0 && hint(deleteKeys.map(kbdOf), "delete")}
 					{hint([["f2"]], "rename")}
 					{hint([actionKbd("app.session.pin", "alt+k")], "pin")}
 					{hint([confirmKbd()], "select")}

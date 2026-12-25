@@ -45,7 +45,7 @@ Type to search by title, session ID, folder path, or matching passages—includi
 | `Home` / `End` | Jump to the first or last result. |
 | `F2` | Rename the highlighted session. |
 | `Alt+K` / `Alt+Shift+K` | Pin or unpin the highlighted session. |
-| `Delete`, or `Backspace` on an empty search | Delete the highlighted session after confirmation. |
+| `Delete`, or `Backspace` on an empty search | Delete the highlighted session after confirmation. `Backspace` starts on No, and does not delete in Tern. |
 | `Escape` | Clear the search query first, then close the picker. |
 
 When you resume a session from another existing directory, omp switches its working directory to match. If that recorded directory no longer exists, interactive startup offers to re-root the session into your current directory.
@@ -73,7 +73,7 @@ Pins follow a session when you move it to another folder.
 
 | Action | What happens |
 | --- | --- |
-| `Delete` / `Backspace` in `/resume` | Deletes the highlighted session and its artifacts after confirmation. |
+| `Delete` / `Backspace` in `/resume` | Deletes the highlighted session and its artifacts after confirmation. `Backspace` does not delete in Tern. |
 | `/session delete` | Deletes the current session and returns to the session picker. |
 | `/delete` | Deletes the current session and immediately starts a new one. |
 | `/new` | Keeps the current session on disk and starts a new one. |
