@@ -64,7 +64,6 @@ function extractReadmePath(data: GlProjectApi, projectPath: string): string {
 	if (!data.readme_url) return "README.md";
 	try {
 		const url = new URL(data.readme_url);
-		if (url.protocol !== "https:" && url.protocol !== "http:") return "README.md";
 		// A self-managed GitLab can serve projects under a prefix such as /gitlab.
 		const project = data.web_url
 			? new URL(data.web_url).pathname.replace(/\/$/, "")
