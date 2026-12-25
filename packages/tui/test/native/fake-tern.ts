@@ -147,7 +147,12 @@ export class ModelDocument {
 				const node = this.nodes.get(op[1]);
 				if (!node) return "no node";
 				const text = (node.p.text as string | undefined) ?? "";
-				node.p.text = text.slice(0, op[2]) + op[4] + text.slice(op[2] + op[3]);
+				const [, , at, del, inserted] = op;
+				if (at + del > text.length) return `splice range ${at}+${del} is outside the text`;
+				// Offset `end` splits a pair when the code point starting one unit before it takes two units.
+				if ([at, at + del].some(end => (text.codePointAt(end - 1) ?? 0) > 0xffff))
+					return `splice range ${at}+${del} splits a surrogate pair`;
+				node.p.text = text.slice(0, at) + inserted + text.slice(at + del);
 				return undefined;
 			}
 			case "move": {
