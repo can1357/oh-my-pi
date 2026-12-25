@@ -43,22 +43,27 @@ async function start(
 	return { session, mock, settings };
 }
 
+/** Gives `ast_grep` other parameters, as an MCP server that changed its tool's schema does. */
+function reshapeAstGrep(session: AgentSession): void {
+	Object.defineProperty(session.getToolByName("ast_grep")!, "parameters", { value: type({ query: "string" }) });
+}
+
 describe("a Cursor session resumed with a warm cache", () => {
 	/** Sends a turn with `ast_grep` mounted, then resumes its transcript under `overrides` and sends another. */
-	async function resume(kit: LeanSessionKit, overrides?: Record<string, unknown>) {
+	async function resume(kit: LeanSessionKit, overrides?: Record<string, unknown>, reshape = false) {
 		const sessionManager = SessionManager.inMemory(kit.dir.path());
 		const live = await start(kit, sessionManager);
-		const mounted = live.session.getMountedToolCommandNames();
-		expect(mounted).toContain("ast_grep");
+		expect(live.session.getMountedToolCommandNames()).toContain("ast_grep");
 		await live.session.prompt("first");
 		const sent = live.mock.calls[0]!.context.tools;
 		expect(sent?.map(tool => tool.name)).toContain("ast_grep");
 
 		const resumed = await start(kit, sessionManager, overrides);
+		if (reshape) reshapeAstGrep(resumed.session);
 		await resumed.session.prompt("second");
 		// The held head still declares every command, whatever the live roster is.
 		expect(resumed.mock.calls[0]!.context.tools).toEqual(sent);
-		return { ...resumed, mounted };
+		return resumed;
 	}
 
 	it("calls no mounted command removed", async () => {
@@ -79,12 +84,11 @@ describe("a Cursor session resumed with a warm cache", () => {
 		expect(rosterNotices(session).at(-1)).toMatchObject({ added: [], removed: [], restored: ["ast_grep"] });
 	});
 
-	it("does not call a declared command pending when it resumes as a top-level tool", async () => {
+	it("says so when a mounted command's parameters changed before the resume", async () => {
 		await using kit = new LeanSessionKit("pi-cursor-head-", { keys: ["cursor"] });
-		const { session, mounted } = await resume(kit, { "tools.commands": false });
-		expect(session.getActiveToolNames()).toContain("ast_grep");
-		const added = rosterNotices(session).flatMap(notice => notice.added);
-		expect(added.filter(name => mounted.includes(name))).toEqual([]);
+		const { session } = await resume(kit, undefined, true);
+		expect(session.getMountedToolCommandNames()).toContain("ast_grep");
+		expect(rosterNotices(session)).toMatchObject([{ added: [], removed: [], changed: ["ast_grep"] }]);
 	});
 });
 
@@ -167,7 +171,10 @@ describe.each([
 		expect(removed.filter(name => mounted.includes(name))).toEqual([]);
 	});
 
-	it("are not called available as declared when their parameters changed before they mounted", async () => {
+	it.each([
+		["after", true],
+		["before", false],
+	])("are called changed when they mount with other parameters %s a notice said so", async (_when, announced) => {
 		await using kit = new LeanSessionKit("pi-mounted-head-", { keys: [model.provider] });
 		const { session, settings } = await start(
 			kit,
@@ -176,16 +183,20 @@ describe.each([
 			model,
 		);
 		await session.prompt("first");
-		const astGrep = session.agent.state.tools.find(tool => tool.name === "ast_grep")!;
-		Object.defineProperty(astGrep, "parameters", { value: type({ query: "string" }) });
-		await session.proposeHeadRefresh();
-		await session.prompt("second");
-		expect(rosterNotices(session)).toMatchObject([{ added: [], removed: [], changed: ["ast_grep"] }]);
+		reshapeAstGrep(session);
+		if (announced) {
+			await session.proposeHeadRefresh();
+			await session.prompt("second");
+			expect(rosterNotices(session)).toMatchObject([{ added: [], removed: [], changed: ["ast_grep"] }]);
+		}
 
 		cfgToolsCommands.override(settings, true);
 		await session.reconcileBuiltinTools();
 		expect(session.getMountedToolCommandNames()).toContain("ast_grep");
 		await session.prompt("third");
-		expect(rosterNotices(session).flatMap(notice => notice.restored ?? [])).toEqual([]);
+		const notice = rosterNotices(session).at(-1);
+		expect(notice).toMatchObject({ added: [], changed: ["ast_grep"] });
+		expect(notice?.removed).not.toContain("ast_grep");
+		expect(notice?.restored).toBeUndefined();
 	});
 });
