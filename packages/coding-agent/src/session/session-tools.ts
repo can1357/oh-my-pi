@@ -2129,12 +2129,7 @@ export class SessionTools {
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
 		);
-		return {
-			built,
-			candidate,
-			signature,
-			activeToolNames,
-		};
+		return { built, candidate, signature, activeToolNames };
 	}
 
 	/**
@@ -2222,7 +2217,7 @@ export class SessionTools {
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: Pick<PersistedHead, "parameterHashes"> & { foldedAtSeq: number },
+		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2266,10 +2261,7 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{
-				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
-				parameterHashes: restored.parameterHashes,
-			},
+			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
 		);
 		this.#headDrift = true;
 	}

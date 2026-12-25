@@ -17,8 +17,8 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { dispatchTan } from "../helpers/dispatch-tan";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
+import { runTanJob } from "../helpers/Ucodingagen10";
 
 /** The Hide Secrets rule the system prompt renders (`system-prompt.md`). */
 const SECRETS_RULE = "Secrets: pass `$$SEC<N>$$`";
@@ -96,6 +96,8 @@ async function startParent(kit: LeanSessionKit) {
 	await parent.prompt("Start.");
 	expect(requests).toEqual([true]);
 
+	// Naming the clone asks a small model, which would take a scripted reply.
+	vi.spyOn(parent, "generateTitle").mockResolvedValue(null);
 	const clones: AgentSession[] = [];
 	const realCreate = sdk.createAgentSession;
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
@@ -107,8 +109,7 @@ async function startParent(kit: LeanSessionKit) {
 
 	/** Runs `/tan` to its end and returns the clone's session file. */
 	async function runTan(): Promise<string> {
-		const runJob = await dispatchTan(parent);
-		await runJob();
+		await runTanJob(parent, "Check the deploy host");
 		const file = clones.at(-1)?.sessionManager.getSessionFile();
 		if (!file) throw new Error("The clone has no session file");
 		return file;

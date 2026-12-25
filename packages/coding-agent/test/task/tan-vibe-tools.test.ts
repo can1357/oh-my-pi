@@ -8,6 +8,8 @@ import { afterEach, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -16,7 +18,6 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { dispatchTan } from "../helpers/dispatch-tan";
 
 const model = getBundledModel("muse-code", "muse-spark-1.3-contributor");
 
@@ -84,7 +85,34 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 			clone = created.session;
 			return created;
 		});
-		const runJob = await dispatchTan(parent);
+		const manager = parent.asyncJobManager;
+		if (!manager) throw new Error("Missing async job manager");
+		let runJob: (() => Promise<unknown>) | undefined;
+		vi.spyOn(manager, "register").mockImplementation((_type, _label, run) => {
+			runJob = () =>
+				run({
+					jobId: "tan-test",
+					signal: new AbortController().signal,
+					reportProgress: async () => {},
+					markRunning: () => {},
+				});
+			return "tan-test";
+		});
+		const context = {
+			session: parent,
+			sessionManager: parent.sessionManager,
+			showHookConfirm: async () => true,
+			rebuildChatFromMessages: () => {},
+			settings,
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+			showWarning: () => {},
+			dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
+			showStatus: () => {},
+		} as unknown as InteractiveModeContext;
+		await new TanCommandController(context).start("Check the deploy host");
+		if (!runJob) throw new Error("Tan did not register its job");
 		const requestsBeforeClone = requestTools.length;
 		await runJob();
 

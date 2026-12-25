@@ -137,22 +137,8 @@ async function removeCloneSession(cloneFile: string): Promise<void> {
 	]);
 }
 
-/** What a `/tan` dispatch needs of the interactive mode. */
-export type TanContext = Pick<
-	InteractiveModeContext,
-	| "session"
-	| "sessionManager"
-	| "settings"
-	| "mcpManager"
-	| "eventBus"
-	| "subagentEventBus"
-	| "dispatchTangent"
-	| "showStatus"
-	| "showError"
->;
-
 export class TanCommandController {
-	constructor(private readonly ctx: TanContext) {}
+	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
 	async start(work: string, images?: ImageContent[]): Promise<boolean> {
