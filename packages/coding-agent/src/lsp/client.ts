@@ -110,7 +110,7 @@ interface PendingClient {
 	abandoned(): boolean;
 }
 const clientLocks = new Map<string, PendingClient>();
-/** Bumped by {@link shutdownAll}: a caller that joined a start before it must not start the server again. */
+/** Bumped by {@link shutdownAll}: a caller that was already waiting must not start a server after it. */
 let shutdownEpoch = 0;
 const invalidatedClientKeys = new Set<string>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
@@ -1830,8 +1830,10 @@ export async function getOrCreateClient(
 	// Do not start a fresh identity until superseded processes are confirmed stopped.
 	const reloadBarrier = clientReloadBarriers.get(path.resolve(cwd));
 	if (reloadBarrier) {
+		const epoch = shutdownEpoch;
+		const deadline = startupDeadline(initTimeoutMs);
 		try {
-			await untilAborted(signal, reloadBarrier);
+			await untilStartupDeadline(reloadBarrier, initTimeoutMs, signal);
 		} catch (error) {
 			throwIfAborted(signal);
 			throw error;
@@ -1842,11 +1844,19 @@ export async function getOrCreateClient(
 			maybeStartIdleChecker(clientAfterReload);
 			return clientAfterReload;
 		}
+		const remainingMs = remainingStartupMs(deadline);
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload) return joinPendingClient(lockAfterReload, config, cwd, initTimeoutMs, signal);
+		if (lockAfterReload) return joinPendingClient(lockAfterReload, config, cwd, remainingMs, signal);
 		if (invalidatedClientKeys.has(key)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
+		if (epoch !== shutdownEpoch) {
+			throw new Error(`LSP servers were shut down before ${config.command} started`);
+		}
+		if (initTimeoutMs !== undefined && remainingMs !== undefined && remainingMs <= 0) {
+			throw new LspRequestTimeoutError("initialize", initTimeoutMs);
+		}
+		initTimeoutMs = remainingMs;
 	}
 
 	// Fail fast on a recent deterministic init failure instead of re-spawning
@@ -2042,6 +2052,24 @@ export async function getOrCreateClient(
 	return clientPromise;
 }
 
+function startupDeadline(initTimeoutMs: number | undefined): number | undefined {
+	return initTimeoutMs === undefined ? undefined : performance.now() + initTimeoutMs;
+}
+
+function remainingStartupMs(deadline: number | undefined): number | undefined {
+	return deadline === undefined ? undefined : Math.ceil(deadline - performance.now());
+}
+
+/** Wait for `promise` for as long as the caller's own `signal` and `initTimeoutMs` allow. */
+function untilStartupDeadline<T>(promise: Promise<T>, initTimeoutMs?: number, signal?: AbortSignal): Promise<T> {
+	return untilAborted(
+		signal,
+		initTimeoutMs === undefined
+			? promise
+			: withTimeout(promise, initTimeoutMs, new LspRequestTimeoutError("initialize", initTimeoutMs)),
+	);
+}
+
 /**
  * Wait for the client another caller is starting, for as long as this caller's own `signal` and
  * `initTimeoutMs` allow. When the other caller gives up, which ends its start, this one starts the
@@ -2055,17 +2083,12 @@ async function joinPendingClient(
 	signal?: AbortSignal,
 ): Promise<LspClient> {
 	const epoch = shutdownEpoch;
-	const deadline = initTimeoutMs === undefined ? undefined : performance.now() + initTimeoutMs;
+	const deadline = startupDeadline(initTimeoutMs);
 	try {
-		return await untilAborted(
-			signal,
-			initTimeoutMs === undefined
-				? pending.promise
-				: withTimeout(pending.promise, initTimeoutMs, new LspRequestTimeoutError("initialize", initTimeoutMs)),
-		);
+		return await untilStartupDeadline(pending.promise, initTimeoutMs, signal);
 	} catch (error) {
 		throwIfAborted(signal);
-		const remainingMs = deadline === undefined ? undefined : deadline - performance.now();
+		const remainingMs = remainingStartupMs(deadline);
 		if (!pending.abandoned() || epoch !== shutdownEpoch || (remainingMs !== undefined && remainingMs <= 0)) {
 			throw error;
 		}

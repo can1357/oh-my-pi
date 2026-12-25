@@ -1088,6 +1088,50 @@ describe("lsp regressions", () => {
 		expect(lspClient.getActiveClients()).toEqual([]);
 	});
 
+	/** A joined caller whose starter gave up, now waiting for a reload that is still stopping another server. */
+	async function joinedCallerBehindReload(budgetMs?: number) {
+		const stale = fakeServer({}, message => message.method === "shutdown");
+		await startClient({ args: ["stale"] });
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, budgetMs));
+		const reload = lspClient.shutdownStaleClients(cwd, [FAKE_TS]).catch(() => []);
+		const staleShutdown = await stale.waitFor("shutdown");
+		const replacement = fakeServer();
+		first.abort(new ToolAbortError());
+		await firstOutcome;
+		await flush();
+		const finishReload = async () => {
+			stale.reply(staleShutdown, null);
+			await reload;
+		};
+		return { joined, replacement, finishReload };
+	}
+
+	it("does not start the server for a caller still waiting on a reload when everything shut down", async () => {
+		const { joined, replacement, finishReload } = await joinedCallerBehindReload();
+
+		const shutdown = lspClient.shutdownAll();
+		await finishReload();
+		await shutdown;
+
+		expect(String(await joined)).toContain("shut down before fake-lsp started");
+		expect(replacement.spawnCount).toBe(0);
+		expect(lspClient.getActiveClients()).toEqual([]);
+	});
+
+	it("counts the wait for a reload against a joined caller's startup time", async () => {
+		const { joined, replacement, finishReload } = await joinedCallerBehindReload(100);
+
+		expect(await piUtils.withTimeout(joined, 1_000, "the joined caller outlived its budget")).toBeInstanceOf(
+			lspClient.LspRequestTimeoutError,
+		);
+		await finishReload();
+		expect(replacement.spawnCount).toBe(0);
+	});
+
 	it("holds a joined caller to its own startup time without ending the start", async () => {
 		const initialize = Promise.withResolvers<void>();
 		const server = fakeServer({}, async message => {
