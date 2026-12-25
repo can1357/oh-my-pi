@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgBrowserEnabled, cfgBrowserRelay } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -204,6 +205,23 @@ describe("AgentSession eval preludes", () => {
 			"is refused",
 		];
 		expect(others.filter(other => guide!.includes(other))).toHaveLength(1);
+	});
+
+	it.each([
+		["removed", true, { added: [], removed: ["archive"] }],
+		["added", false, { added: ["archive"], removed: [] }],
+	])("announces a prelude %s while the session was closed", async (_, before, details) => {
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const settings = (archive: boolean) =>
+			Settings.isolated({ "browser.enabled": false, ...QUIET, "archive.enabled": archive });
+		const live = await start(settings(before), { sessionManager });
+		await live.session.prompt("first");
+		const resumed = await start(settings(!before), { sessionManager });
+		await resumed.session.prompt("second");
+		await resumed.session.prompt("third");
+
+		expect(resumed.mock.calls[0]!.context.tools).toEqual(live.mock.calls[0]!.context.tools);
+		expect(preludeNotices(resumed.session)).toMatchObject([{ details }]);
 	});
 
 	it("exposes enabled host preludes to user-initiated Python cells", async () => {
