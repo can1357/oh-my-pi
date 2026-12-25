@@ -1,5 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, it } from "bun:test";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { nativeShell } from "../../../helpers/native-shell";
+import { ExtensionDashboard } from "../../../../src/ui/overlays/panels/extensions-dashboard";
+import { applyFileLinkSetting } from "../../../../src/utils/file-links";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { ExtensionDashboardRuntime } from "../../../../src/extensibility/inventory/extension-dashboard";
 import type {
@@ -270,9 +275,9 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 	};
 }
 
-async function searchDashboard() {
+async function searchDashboard(all = extensions()) {
 	const ids = ["skill:alpha", "skill:beta", "rule:dirty", "slash-command:deploy"];
-	const inventory = extensions().filter(ext => ids.includes(ext.id));
+	const inventory = all.filter(ext => ids.includes(ext.id));
 	const env = corpusEnvironment("dark");
 	const model = await ExtensionDashboardModel.create({
 		runtime: runtime(() => inventory),
@@ -292,6 +297,24 @@ async function searchDashboard() {
 				.join("\n"),
 	};
 }
+
+it("opens the displayed skill path literally, including URI delimiters and percent escapes", async () => {
+	const filePath = path.resolve("/tmp/C#/intro%20text/what now?/SKILL.md");
+	const { model, press } = await searchDashboard([{ ...extensions()[0]!, path: filePath }]);
+	try {
+		await using ui = await nativeShell();
+		applyFileLinkSetting({});
+		press("alpha");
+		ui.shell.overlays.show(() => <ExtensionDashboard model={model} />);
+		const items = ui.node("kv", "facts").p.items as { v: string | { t: string; href?: string }[] }[];
+		const spans = items.flatMap(item => (typeof item.v === "string" ? [] : item.v));
+		const link = spans.find(span => span.t === filePath);
+		expect(fileURLToPath(link!.href!)).toBe(filePath);
+	} finally {
+		applyFileLinkSetting();
+		model.dispose();
+	}
+});
 
 it.each(["before", "after"])("restores ALL when search is cleared %s the toggle reload", async timing => {
 	const { model, press, listText } = await searchDashboard();
