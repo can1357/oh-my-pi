@@ -10,10 +10,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import {
-	computeSessionContextBreakdown,
-	getRpcContextBreakdown,
-} from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
+import { computeSessionContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
+import { getRpcContextBreakdown } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ContextCategoryId } from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.generated";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";

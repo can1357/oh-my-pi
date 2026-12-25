@@ -7,7 +7,6 @@ import {
 	type ContextBreakdown,
 	type ContextSavingsEstimate,
 } from "./context-usage";
-import type { ContextBreakdown as RpcContextBreakdown } from "../modes/rpc/wire/rpc-wire.generated";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import { cfgImagesEvictionStep } from "../modes/settings";
@@ -83,17 +82,4 @@ export function computeSessionContextBreakdown(
 /** The breakdown with its snapcompact savings estimate, as `/context` shows it. */
 export async function computeSessionContextBreakdownWithSavings(session: AgentSession): Promise<ContextBreakdown> {
 	return computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
-}
-
-/** Use the session's accounting directly: message count alone cannot identify a branch. */
-export function getRpcContextBreakdown(session: AgentSession): RpcContextBreakdown {
-	const breakdown = computeSessionContextBreakdown(session);
-	return {
-		contextWindow: breakdown.contextWindow,
-		categories: breakdown.categories,
-		usedTokens: breakdown.usedTokens,
-		autoCompactBufferTokens: breakdown.autoCompactBufferTokens,
-		freeTokens: breakdown.freeTokens,
-		...(breakdown.thresholdTokens === undefined ? {} : { thresholdTokens: breakdown.thresholdTokens }),
-	};
 }

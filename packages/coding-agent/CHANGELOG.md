@@ -25,6 +25,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- RPC `get_state` reports the six `/context` token categories, compaction buffer, free tokens and threshold in `contextBreakdown` ([#23734](https://github.com/can1357/oh-my-pi/pull/23734) by [@mattmireles](https://github.com/mattmireles))
 
 ### Changed
 
@@ -188,9 +189,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-### Added
-
-- RPC `get_state` reports the six `/context` token categories, compaction buffer, free tokens and threshold in `contextBreakdown` ([#23734](https://github.com/can1357/oh-my-pi/pull/23734) by [@mattmireles](https://github.com/mattmireles))
 
 ## [19.8.10] - 2026-12-22
 
