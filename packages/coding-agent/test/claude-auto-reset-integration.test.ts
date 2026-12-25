@@ -125,6 +125,7 @@ interface SessionOptions {
 	quota?: { restored: boolean };
 	autoRedeem?: "unset" | "yes" | "no";
 	salvageHorizonHours?: number;
+	askAgainMinutes?: number;
 	keepCredits?: number;
 	/** Answers the auto-redeem consent prompt; without it the session has no prompt UI. */
 	consent?: () => Promise<string | undefined>;
@@ -215,6 +216,7 @@ describe("Claude saved-reset trigger integration", () => {
 			"claudeResets.autoRedeem": options.autoRedeem ?? "yes",
 			"claudeResets.salvageHorizonHours": options.salvageHorizonHours ?? 12,
 			"claudeResets.keepCredits": options.keepCredits ?? 0,
+			...(options.askAgainMinutes === undefined ? {} : { "claudeResets.askAgainMinutes": options.askAgainMinutes }),
 		});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const sessionManager = SessionManager.inMemory();
@@ -784,6 +786,63 @@ describe("Claude saved-reset trigger integration", () => {
 				weekly: "unset",
 				fable: "unset",
 			});
+		});
+
+		it.each<{ answer?: string; askAgainMinutes?: number; expected: number[] }>([
+			{ answer: "Not now", askAgainMinutes: undefined, expected: [0, 61, 121, 176] },
+			{ answer: undefined, askAgainMinutes: undefined, expected: [0, 61, 121, 176] },
+			{ answer: "Not now", askAgainMinutes: 120, expected: [0, 121, 176] },
+			{ answer: "Not now", askAgainMinutes: 0, expected: [0, 5, 59, 61, 119, 121, 126, 174, 176] },
+		])(
+			"asks again about a declined expiring reset only after the wait, and once in its last 5 minutes (%j)",
+			async ({ answer, askAgainMinutes, expected }) => {
+				const start = Date.now();
+				let now = start;
+				vi.spyOn(Date, "now").mockImplementation(() => now);
+				const status = claudeStatus(false, 3 * HOUR);
+				const report = withInventory(claudeReport(0.5), status);
+				status.report = report;
+				const asked: number[] = [];
+				const { coordinator, targets, sweep } = heartbeat(status, {
+					report,
+					autoRedeem: "unset",
+					askAgainMinutes,
+					consent: async () => {
+						asked.push((now - start) / 60_000);
+						return answer;
+					},
+				});
+
+				for (const minute of [0, 5, 59, 61, 119, 121, 126, 174, 176, 178]) {
+					now = start + minute * 60_000;
+					report.fetchedAt = now;
+					coordinator.lastSweepAt = 0;
+					await sweep();
+				}
+
+				expect(asked).toEqual(expected);
+				expect(targets).toEqual([]);
+			},
+		);
+
+		it("still asks about a blocked account whose expiring reset was declined", async () => {
+			const status = claudeStatus(true);
+			const report = withInventory(claudeReport(1), status);
+			status.report = report;
+			const answers = ["Not now", "Redeem once"];
+			const { session, targets, run, sweep } = heartbeat(status, {
+				report,
+				blocked: true,
+				autoRedeem: "unset",
+				consent: async () => answers.shift(),
+			});
+			mockSchedulerWaitWithClock();
+
+			await sweep();
+			expect(targets).toEqual([]);
+			await run("trigger a Claude usage limit");
+			expect(targets).toEqual([TARGET]);
+			expectEnded(session, "stop");
 		});
 
 		it("still asks before spending an imminent reset when a prompt UI is available", async () => {

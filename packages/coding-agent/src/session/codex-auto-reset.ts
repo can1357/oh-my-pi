@@ -676,6 +676,20 @@ export function salvageAttemptKey(accountKey: string, creditExpiresAtMs: number)
 }
 
 /**
+ * Whether to ask again about an expiring reset declined at `declinedAtMs`: every
+ * `askAgainMs`, then once in its last {@link IMMINENT_RESET_EXPIRY_MS}.
+ */
+export function mayAskAgain(
+	nowMs: number,
+	declinedAtMs: number,
+	creditExpiresAtMs: number,
+	askAgainMs: number,
+): boolean {
+	const lastChanceAtMs = creditExpiresAtMs - IMMINENT_RESET_EXPIRY_MS;
+	return nowMs >= lastChanceAtMs ? declinedAtMs < lastChanceAtMs : nowMs - declinedAtMs >= askAgainMs;
+}
+
+/**
  * Overlay LIVE per-account credit state (from the dedicated
  * `rate-limit-reset-credits` route) onto usage reports before a blocked pass.
  *
@@ -805,6 +819,9 @@ export interface ResetRecoveryResult {
  *   await a fire-and-forget sweep instead of polling).
  * - `notifiedKeys`: headless "run /usage reset" notices already emitted, so a
  *   5-minute sweep cadence can't spam the transcript.
+ * - `declinedAtByKey`: when the user last declined each expiring-reset prompt (see
+ *   {@link mayAskAgain}). Kept apart from `deferredUntilByKey`, which also holds
+ *   back blocked restores and spends the user has since allowed.
  */
 export interface CodexAutoRedeemCoordinator {
 	attemptedKeys: Set<string>;
@@ -818,6 +835,7 @@ export interface CodexAutoRedeemCoordinator {
 	/** Settlement of the most recently scheduled sweep (never rejects). */
 	sweepPromise: Promise<void> | undefined;
 	notifiedKeys: Set<string>;
+	declinedAtByKey: Map<string, number>;
 }
 
 /** Fresh, empty coordinator: backs the process-wide default; inject one per test for isolation. */
@@ -831,6 +849,7 @@ export function createCodexAutoRedeemCoordinator(): CodexAutoRedeemCoordinator {
 		lastSweepAt: 0,
 		sweepPromise: undefined,
 		notifiedKeys: new Set(),
+		declinedAtByKey: new Map(),
 	};
 }
 

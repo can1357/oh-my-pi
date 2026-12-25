@@ -13,6 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { createCodexAutoRedeemCoordinator } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgCodexResetsAskAgainMinutes } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, CreateElicitationRequest } from "@oh-my-pi/pi-utils/acp";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -79,6 +80,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		authStorage.keys.setRuntime("openai-codex", "test-key");
 		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL });
 		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [codexReport()]);
+		const expiresAt = new Date(Date.now() + creditExpiresInMs).toISOString();
 		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [
 			{
 				provider: "openai-codex",
@@ -91,7 +93,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 					{
 						id: "credit-1",
 						status: "available",
-						expiresAt: new Date(Date.now() + creditExpiresInMs).toISOString(),
+						expiresAt,
 					},
 				],
 			},
@@ -143,7 +145,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, targets, notices };
+		return { session, coordinator, targets, notices };
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
@@ -194,6 +196,26 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		expect(elicitations).toEqual([]);
 		expect(targets).toEqual([]);
 		expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
+	});
+
+	it("asks again about a declined expiring reset only after codexResets.askAgainMinutes", async () => {
+		const start = Date.now();
+		let now = start;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const { session, coordinator, targets } = buildSession(6 * HOUR, true);
+		cfgCodexResetsAskAgainMinutes.set(session.settings, 30);
+		const elicitations = await attachAcpClient(session, true);
+		const askedAt: number[] = [];
+		for (const minute of [0, 5, 29, 31, 59, 62]) {
+			now = start + minute * MINUTE;
+			coordinator.lastSweepAt = 0;
+			const before = elicitations.length;
+			await session.fetchUsageReports();
+			await coordinator.sweepPromise;
+			if (elicitations.length > before) askedAt.push(minute);
+		}
+		expect(askedAt).toEqual([0, 31, 62]);
+		expect(targets).toEqual([]);
 	});
 
 	it("still asks an ACP client with form elicitation about a reset about to expire", async () => {

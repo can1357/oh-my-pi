@@ -1775,6 +1775,19 @@ export const cfgCodexResetsExpirySalvage = register({
 	},
 });
 
+export const cfgCodexResetsAskAgainMinutes = register({
+	id: "codexResets.askAgainMinutes",
+	type: "number",
+	default: 60,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Codex Reset Ask Again",
+		description:
+			"After you answer Not now about an expiring Codex reset, wait this many minutes before asking again. 0 asks on every usage refresh. It may ask once more in the reset's last 5 minutes, and hitting a limit still asks.",
+	},
+});
+
 /** Codex saved-reset auto-redeem policy (`codexResets.*`). */
 export const cfgCodexResets = combine({
 	autoRedeem5h: cfgCodexResetsAutoRedeem5h,
@@ -1843,6 +1856,19 @@ export const cfgClaudeResetsSalvageHorizonHours = register({
 		label: "Claude Reset Salvage Horizon",
 		description:
 			"With auto-redeem enabled, use a server-selected Cedar reset within this many hours of expiry when its covered windows have meaningful usage. 0 disables early salvage; eligible Cedar or Juniper resets expiring within 5 minutes are still attempted regardless of usage or reserve. Provider limit requirements still apply.",
+	},
+});
+
+export const cfgClaudeResetsAskAgainMinutes = register({
+	id: "claudeResets.askAgainMinutes",
+	type: "number",
+	default: 60,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Claude Reset Ask Again",
+		description:
+			"After you answer Not now about an expiring Claude reset, wait this many minutes before asking again. 0 asks on every usage refresh. It may ask once more in the reset's last 5 minutes, and hitting a limit still asks.",
 	},
 });
 
