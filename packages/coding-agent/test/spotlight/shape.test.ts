@@ -1309,6 +1309,24 @@ describe("spotlight shaping", () => {
 		expect(hidden.every(l => l.endsWith(" PASSED"))).toBe(true);
 	});
 
+	it("keeps tsc errors and Bun's counts when a compound run buries them in passing output", async () => {
+		const progress = Array.from({ length: 25 }, (_, i) => `(pass) checks package ${i}`);
+		const log = [
+			...progress,
+			"src/api.ts(4,3): error TS2304: Cannot find name 'fetchUser'.",
+			...progress,
+			" 47 pass",
+			" 1 skip",
+			" 2 fail",
+			"Ran 50 tests across 7 files.",
+			...progress,
+			"[exit code 0]",
+		].join("\n");
+		const { text } = await shape(bash("bunx tsc --noEmit; bun test; bun test packages/extra", log));
+		expect(text).toContain("src/api.ts(4,3): error TS2304");
+		expect(text).toContain(" 47 pass\n 1 skip\n 2 fail\nRan 50 tests");
+	});
+
 	it("compacts a JSON dump to a table and cuts it, hidden rows readable from the saved view", async () => {
 		const records = Array.from({ length: 400 }, (_, i) => ({
 			id: i,

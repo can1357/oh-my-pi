@@ -17,9 +17,9 @@ const AFTER = 6;
 const TAIL = 8;
 
 const FAIL_LINE =
-	/\b(FAIL(?:ED|URE|S)?|ERRORS?|Error|Errno|Exception|Traceback|assert(?:ion)?|Expected|Received|expected|received|panicked|Timeout|timed out)\b|[×✗✕●]|^E\s|^>\s|^\s+at\s|\.(?:py|ts|tsx|js):\d+/;
+	/\b(FAIL(?:ED|URE|S)?|ERRORS?|Error|Errno|Exception|Traceback|assert(?:ion)?|Expected|Received|expected|received|panicked|Timeout|timed out)\b|[×✗✕●]|^E\s|^>\s|^\s+at\s|\.(?:py|ts|tsx|js):\d+|\berror TS\d+:/;
 const SUMMARY_LINE =
-	/\b\d+\s+(?:passed|failed|skipped|errors?|xfailed|warnings?|tests?)\b|Test Files|^\s*Tests\s+\d|Duration|^=+.*=+$|exit code/i;
+	/\b\d+\s+(?:passed|failed|skipped|errors?|xfailed|warnings?|tests?)\b|^\s*\d+ (?:pass|fail|skip|todo)$|Test Files|^\s*Tests\s+\d|Duration|^=+.*=+$|exit code/i;
 const KEEP_LINE = /^(?:diff --git|@@|\+\+\+|---)|:\d+:\d+:|^\[exit code/;
 
 /** Which lines of a test log stay; undefined when the log is too short or shaping would hide too little. */
