@@ -67,17 +67,43 @@ impl FdFlags {
 	}
 }
 
+/// A host reading an engine object ahead of the shell ([`FdRef::read_ahead`]).
+///
+/// Externals that share the object read an OS pipe the host fills from it, so
+/// the object's next bytes may lie in there, unread.
+pub trait ReadAhead: Send + Sync {
+	/// The shell's own read of the object: what the host took out and no
+	/// external has read yet, then what the object still holds
+	/// ([`FdRef::poll_held`]).
+	fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+
+	/// The shell's own seek of the object ([`FdRef::seek_held`]), from where
+	/// its next read would start. The externals read on from the new offset.
+	fn seek(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64>;
+
+	/// Stop, giving back what no external has read
+	/// ([`FdRef::end_read_ahead`]).
+	fn end(&self);
+}
+
 enum FdState {
 	Open(Box<dyn File>),
 	/// Allocated only for an observed final-capture handle. Neither the
 	/// ordinary fd object nor its thin public handle carries an inline tag.
 	Tagged(Box<TaggedOutput>),
+	/// An object while a host reads it ahead of the shell.
+	Ahead(Box<Ahead>),
 	/// An engine memory object (pipe end, document, capture): it keeps its
 	/// type so externalize can image it and restore rebuild it.
 	Mem(MemFile),
 	/// The object could not survive a restore: reads hit EOF, writes `EBADF`.
 	Lost,
 	Closed,
+}
+
+struct Ahead {
+	object: FdState,
+	host:   Arc<dyn ReadAhead>,
 }
 
 /// Where an fd object came from; decides how it is rebuilt by `restore`.
@@ -106,10 +132,19 @@ fn bad_fd() -> io::Error {
 }
 
 impl FdState {
+	/// The object itself, whether or not a host reads it ahead.
+	fn object(&self) -> &Self {
+		match self {
+			Self::Ahead(a) => &a.object,
+			object => object,
+		}
+	}
+
 	fn file(&mut self) -> Option<&mut dyn File> {
 		match self {
 			Self::Open(f) => Some(f.as_mut()),
 			Self::Tagged(f) => Some(f.as_mut()),
+			Self::Ahead(a) => a.object.file(),
 			Self::Mem(m) => Some(m as &mut dyn File),
 			Self::Lost | Self::Closed => None,
 		}
@@ -119,8 +154,23 @@ impl FdState {
 		match self {
 			Self::Open(f) => Some(f.as_ref()),
 			Self::Tagged(f) => Some(f.as_ref()),
+			Self::Ahead(a) => a.object.file_ref(),
 			Self::Mem(m) => Some(m as &dyn File),
 			Self::Lost | Self::Closed => None,
+		}
+	}
+
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		match self.file() {
+			Some(f) => f.poll_read(cx, buf),
+			None => Poll::Ready(Ok(0)),
+		}
+	}
+
+	fn seek(&mut self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
+		match self.file() {
+			Some(f) => f.seek(pos),
+			None => Err(bad_fd()),
 		}
 	}
 }
@@ -153,9 +203,9 @@ impl FdRef {
 
 	/// `f` applied to the memory object this fd holds, if it holds one.
 	pub(crate) fn with_mem<R>(&self, f: impl FnOnce(&MemFile) -> R) -> Option<R> {
-		match &*self.0.state.lock() {
+		match self.0.state.lock().object() {
 			FdState::Mem(m) => Some(f(m)),
-			FdState::Open(_) | FdState::Tagged(_) | FdState::Lost | FdState::Closed => None,
+			_ => None,
 		}
 	}
 
@@ -211,49 +261,86 @@ impl FdRef {
 
 	/// Reposition (`read` gives back what it over-read on seekable files).
 	pub fn seek(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
-		match self.0.state.lock().file() {
-			Some(f) => f.seek(pos),
-			None => Err(bad_fd()),
+		let host = match &mut *self.0.state.lock() {
+			FdState::Ahead(a) => Arc::clone(&a.host),
+			object => return object.seek(pos),
+		};
+		// Unlocked: the host locks its own state before this object.
+		host.seek(pos)
+	}
+
+	/// [`Self::seek`] of the object itself, whose offset is past what a host
+	/// read ahead ([`Self::read_ahead`]).
+	pub fn seek_held(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
+		self.0.state.lock().seek(pos)
+	}
+
+	/// Whether a host reads this object ahead of the shell
+	/// ([`Self::read_ahead`]).
+	pub fn is_read_ahead(&self) -> bool {
+		matches!(&*self.0.state.lock(), FdState::Ahead(_))
+	}
+
+	/// Let `host` read this object ahead of the shell, for externals that
+	/// share it: until [`Self::end_read_ahead`], [`Self::poll_read`] and
+	/// [`Self::seek`] ask `host`, which uses the object itself through
+	/// [`Self::poll_held`] and [`Self::seek_held`]. A read-ahead already in
+	/// place ends first.
+	pub fn read_ahead(&self, host: Arc<dyn ReadAhead>) {
+		loop {
+			let old = {
+				let mut state = self.0.state.lock();
+				if let FdState::Ahead(a) = &*state {
+					Arc::clone(&a.host)
+				} else {
+					let object = std::mem::replace(&mut *state, FdState::Closed);
+					*state = FdState::Ahead(Box::new(Ahead { object, host }));
+					return;
+				}
+			};
+			old.end();
 		}
 	}
 
-	/// Put `bytes` back in front of this object's unread data: a host read
-	/// them out for an external that exited without consuming them
-	/// (`crate::sys`'s shared input feeds), so the next reader (another
-	/// external, a builtin) sees them as with one kernel pipe. A memory
-	/// pipe's read end pushes them ahead of what it buffers (beyond its
-	/// capacity if need be) and wakes its waiters; another seekable object
-	/// seeks back by their length.
+	/// The host stops reading this object ahead. `unread`, what it took and
+	/// no external read, goes back in front of the object's unread data in
+	/// one step with that, so the next reader (another external, a builtin)
+	/// sees it as with one kernel pipe. A memory pipe's read end pushes the
+	/// bytes ahead of what it buffers (beyond its capacity if need be) and
+	/// wakes its waiters; another seekable object seeks back by their length.
 	///
 	/// # Errors
 	///
 	/// `Unsupported` (or the object's seek error) for any other object, and
 	/// `EBADF` for a closed or lost one: the bytes are lost.
-	pub fn unread(&self, bytes: &[u8]) -> io::Result<()> {
-		if bytes.is_empty() {
+	pub fn end_read_ahead(&self, unread: &[u8]) -> io::Result<()> {
+		let mut state = self.0.state.lock();
+		if let FdState::Ahead(a) = &mut *state {
+			let object = std::mem::replace(&mut a.object, FdState::Closed);
+			*state = object;
+		}
+		if unread.is_empty() {
 			return Ok(());
 		}
-		let mut state = self.0.state.lock();
 		if let FdState::Mem(MemFile::PipeRead(r)) = &*state {
-			r.unread(bytes);
+			r.unread(unread);
 			return Ok(());
 		}
 		let back =
-			i64::try_from(bytes.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-		match state.file() {
-			Some(f) => f.seek(crate::bash::fs::SeekFrom::Current(-back)).map(drop),
-			None => Err(bad_fd()),
-		}
+			i64::try_from(unread.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+		state
+			.seek(crate::bash::fs::SeekFrom::Current(-back))
+			.map(drop)
 	}
 
 	/// A new handle to a duplicate of the underlying object (a pipe end
 	/// keeps the pipe open while any duplicate lives).
 	pub fn dup(&self) -> io::Result<Self> {
-		match &*self.0.state.lock() {
+		match self.0.state.lock().object() {
 			FdState::Open(f) => Ok(Self::open(f.dup()?, self.0.origin)),
 			FdState::Tagged(f) => Ok(f.base.dup()?.with_tag(f.tag)),
 			FdState::Mem(m) => Ok(Self::mem(m.dup_end())),
-			FdState::Lost | FdState::Closed => Err(bad_fd()),
+			FdState::Ahead(_) | FdState::Lost | FdState::Closed => Err(bad_fd()),
 		}
 	}
 
@@ -265,10 +352,18 @@ impl FdRef {
 
 	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds).
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-		match self.0.state.lock().file() {
-			Some(f) => f.poll_read(cx, buf),
-			None => Poll::Ready(Ok(0)),
-		}
+		let host = match &mut *self.0.state.lock() {
+			FdState::Ahead(a) => Arc::clone(&a.host),
+			object => return object.poll_read(cx, buf),
+		};
+		// Unlocked: the host locks its own state before this object.
+		host.poll_read(cx, buf)
+	}
+
+	/// [`Self::poll_read`] of what the object itself holds, past what a host
+	/// read ahead ([`Self::read_ahead`]).
+	pub fn poll_held(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.0.state.lock().poll_read(cx, buf)
 	}
 
 	/// Write a prefix of `buf`; closed and lost fds fail with "Bad file
@@ -409,13 +504,13 @@ impl FdRef {
 	/// Whether the object is a command substitution's capture, whose bytes
 	/// the engine takes as shell text.
 	pub fn is_capture(&self) -> bool {
-		matches!(&*self.0.state.lock(), FdState::Mem(MemFile::Capture(_)))
+		matches!(self.0.state.lock().object(), FdState::Mem(MemFile::Capture(_)))
 	}
 
 	/// The length of the here-document or here-string the object is; `None`
 	/// for any other object.
 	pub fn document_len(&self) -> Option<usize> {
-		match &*self.0.state.lock() {
+		match self.0.state.lock().object() {
 			FdState::Mem(MemFile::Buf(doc)) => Some(doc.byte_len()),
 			_ => None,
 		}
@@ -423,7 +518,10 @@ impl FdRef {
 
 	/// Whether the object is usable (not closed, not lost).
 	pub fn is_open(&self) -> bool {
-		matches!(&*self.0.state.lock(), FdState::Open(_) | FdState::Tagged(_) | FdState::Mem(_))
+		matches!(
+			self.0.state.lock().object(),
+			FdState::Open(_) | FdState::Tagged(_) | FdState::Mem(_)
+		)
 	}
 }
 
