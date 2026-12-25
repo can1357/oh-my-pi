@@ -37,6 +37,7 @@ import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { withEnv } from "../helpers/Ucodingagen4";
 import { rejectionOf } from "../helpers/rejection";
 
 /** Read-tier URL filesystem rooted at `cwd`, as the `find` tool builds one per call. */
@@ -883,15 +884,17 @@ describe("jfind cascade", () => {
 		const judge = new FakeJudge(() => 0.9);
 		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
 		try {
-			await new FindTool({
-				cwd,
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				settings,
-				modelRegistry: new ModelRegistry(auth),
-				spotlight: experiment,
-			}).execute("search", { query: "parse a token", grep_keywords: [] });
+			await withEnv({ STENCIL_API_KEY: "jfind-ranker-test-token" }, () =>
+				new FindTool({
+					cwd,
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					settings,
+					modelRegistry: new ModelRegistry(auth),
+					spotlight: experiment,
+				}).execute("search", { query: "parse a token", grep_keywords: [] }),
+			);
 
 			expect(manager.getEntries()).toContainEqual(
 				expect.objectContaining({
@@ -908,10 +911,64 @@ describe("jfind cascade", () => {
 		}
 	});
 
+	it("skips Spotlight filename ranking when session access is unavailable", async () => {
+		const cwd = await tree({ "token.ts": "export const token = 1;\n" });
+		const settings = await spotlightFindSettings(cwd);
+		const manager = SessionManager.inMemory(cwd);
+		const experiment = startSpotlightExperiment(settings, manager)!;
+		const auth = createInMemoryAuthStorage();
+		const rank = vi
+			.spyOn(experiment.client, "rank")
+			.mockRejectedValue(new SpotlightError("spotlight HTTP 403: waitlisted", 403, "waitlisted"));
+		const judge = new FakeJudge(() => 0.9);
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		try {
+			const result = await withEnv(
+				{ STENCIL_API_KEY: undefined, TERN_PANE: undefined, TERN_PANE_SOCKET: undefined },
+				() =>
+					new FindTool({
+						cwd,
+						hasUI: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						settings,
+						modelRegistry: new ModelRegistry(auth),
+						spotlight: experiment,
+					}).execute("search", { query: "parse a token", grep_keywords: [] }),
+			);
+
+			expect(rank).not.toHaveBeenCalled();
+			expect(countWave(judge, "tree")).toBe(1);
+			expect(result.details?.stats.failures).toEqual([]);
+			expect(firstText(result)).not.toContain("failures:");
+		} finally {
+			experiment.client.close();
+			auth.close();
+			await manager.close();
+		}
+	});
+
 	it("omits the Spotlight ranker from omp find when only Spotlight filename ranking is disabled", async () => {
-		const spotlight = standaloneFindSpotlight(await spotlightFindSettings(await tree({}), false));
-		spotlight?.client.close();
-		expect(spotlight).toBeUndefined();
+		await withEnv({ STENCIL_API_KEY: "jfind-standalone-test-token" }, async () => {
+			const spotlight = standaloneFindSpotlight(await spotlightFindSettings(await tree({}), false));
+			spotlight?.client.close();
+			expect(spotlight).toBeUndefined();
+		});
+	});
+
+	it("omits the Spotlight ranker from omp find when session access is unavailable", async () => {
+		const settings = await spotlightFindSettings(await tree({}));
+		const auth = createInMemoryAuthStorage();
+		try {
+			const spotlight = await withEnv(
+				{ STENCIL_API_KEY: undefined, TERN_PANE: undefined, TERN_PANE_SOCKET: undefined },
+				() => standaloneFindSpotlight(settings, auth),
+			);
+			spotlight?.client.close();
+			expect(spotlight).toBeUndefined();
+		} finally {
+			auth.close();
+		}
 	});
 
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {

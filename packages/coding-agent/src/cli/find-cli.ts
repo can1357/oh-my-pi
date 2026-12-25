@@ -115,13 +115,13 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 	// scope has none of its own, so it keeps the caller's.
 	const baseCwd = root.type === "directory" && !isUrlPath(root.path) ? root.path : cwd;
 	log("resolving judge");
-	const { judge, settings, leadJudge, close } = await openStandaloneJudge(baseCwd, "find");
+	const { judge, settings, leadJudge, authStorage, close } = await openStandaloneJudge(baseCwd, "find");
 	if (cmd.noJudge) cfgNoJudge.override(settings, true);
 	if (cmd.noSpotlight) cfgNoSpotlight.override(settings, true);
 	if (cmd.offline) cfgOffline.override(settings, true);
 	const verifyModel = cfgFindVerifyModel.get(settings)?.trim();
 	const verifyJudge = verifyModel ? leadJudge(verifyModel) : undefined;
-	const spotlight = standaloneFindSpotlight(settings);
+	const spotlight = standaloneFindSpotlight(settings, authStorage);
 	try {
 		const started = performance.now();
 		let raw: CascadeResult;
