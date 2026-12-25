@@ -74,8 +74,9 @@ export function buildCompletionValue(
 	options: { isDirectory: boolean; isAtPrefix: boolean; isQuotedPrefix: boolean },
 ): string {
 	const prefix = options.isAtPrefix ? "@" : "";
-	// Punctuation before an inner @ can split an unquoted mention. Bare path completions aren't mentions.
-	const quoteMention = options.isAtPrefix && path.includes("@") && !path.includes('"');
+	// Punctuation before an inner @ can split an unquoted mention. Bare path completions aren't mentions,
+	// and a folder's quote stays open, so quoting `@types/` would make it read as `types/`.
+	const quoteMention = options.isAtPrefix && !options.isDirectory && path.includes("@") && !path.includes('"');
 	if (!options.isQuotedPrefix && !path.includes(" ") && !quoteMention) return `${prefix}${path}`;
 	return options.isDirectory ? `${prefix}"${path}` : `${prefix}"${path}"`;
 }

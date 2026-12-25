@@ -309,6 +309,16 @@ describe("composer completion sources", () => {
 		expect(extractFileMentions(composer.text())).toEqual([name]);
 	});
 
+	test("picking a folder whose name starts with @ keeps the @ when sent", async () => {
+		using dir = TempDir.createSync("omp-composer-files-");
+		await fs.mkdir(path.join(dir.path(), "@types"));
+		const composer = new Composer({ autocomplete: new PromptActionAutocompleteProvider([], dir.path(), []) });
+		type(composer, "read @@typ");
+		await offered(composer, "@@types/");
+		type(composer, "\t");
+		expect(extractFileMentions(composer.text())).toEqual(["@types/"]);
+	});
+
 	test("keeps /prewalk restart model roles out of file completion without changing ordinary @ prompts", async () => {
 		using dir = TempDir.createSync("omp-prewalk-completion-");
 		await fs.mkdir(path.join(dir.path(), ".claude/plans"), { recursive: true });
