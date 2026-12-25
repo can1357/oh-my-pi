@@ -3,11 +3,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createRoot, type UiNode } from "@oh-my-pi/pi-tui";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
+import { getKeybindings, KeybindingsManager, setKeybindings } from "../../src/config/keybindings/keybindings";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { BtwPanel, BtwPanelState } from "../../src/ui/overlays/panels/btw-panel";
 import * as clipboard from "../../src/utils/clipboard";
+import { nodeText } from "../helpers/btw-ui";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { createInputContext } from "../helpers/tcodingagen16";
+import { keyEvent } from "../helpers/input-harness";
 import { key, sendKey } from "../ui/composer/harness";
 
 afterEach(() => vi.restoreAllMocks());
@@ -35,6 +38,40 @@ describe("/btw answer panel keys", () => {
 		expect(ran).toEqual([]);
 		send("\x1bj", "\x1bq", "\x1bc");
 		expect(ran).toEqual(["branch", "follow-up", "copy"]);
+	});
+
+	it("follow the keymap: a remapped key acts and is hinted, an unbound action does neither", () => {
+		const loaded = getKeybindings();
+		setKeybindings(
+			KeybindingsManager.inMemory({ "app.btw.branch": "f7", "app.btw.copy": [], "app.btw.inject": "f8" }),
+		);
+		try {
+			const ran: string[] = [];
+			const state = new BtwPanelState();
+			state.setAnswer("The answer.");
+			state.markComplete();
+			const panel = createRoot(() => (
+				<BtwPanel
+					question="Why?"
+					state={state}
+					canFollowUp={() => true}
+					canInject={() => true}
+					onBranch={() => ran.push("branch")}
+					onFollowUp={() => ran.push("follow-up")}
+					onCopy={() => ran.push("copy")}
+					onInject={() => ran.push("inject")}
+				/>
+			)) as UiNode;
+			const text = nodeText(panel);
+			expect(text).toMatch(/F7\s+to branch/);
+			expect(text).toMatch(/F8\s+to steer/);
+			expect(text).toMatch(/Q\s+to follow up/);
+			expect(text).not.toContain("to copy");
+			for (const id of ["alt+j", "alt+c", "alt+i", "f7", "alt+q", "f8"]) panel.handlers.onKey?.(keyEvent(id));
+			expect(ran).toEqual(["branch", "follow-up", "inject"]);
+		} finally {
+			setKeybindings(loaded);
+		}
 	});
 });
 

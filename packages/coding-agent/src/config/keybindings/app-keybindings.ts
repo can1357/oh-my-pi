@@ -27,6 +27,9 @@ interface AppKeybindings {
 	"app.message.followUp": true;
 	"app.retry": true;
 	"app.message.dequeue": true;
+	"app.btw.branch": true;
+	"app.btw.followUp": true;
+	"app.btw.copy": true;
 	"app.btw.inject": true;
 	"app.btw.fold": true;
 	"app.clipboard.pasteImage": true;
@@ -188,6 +191,20 @@ export const KEYBINDINGS = {
 		// for character composition, leaving Alt+Up unreachable there.
 		defaultKeys: ["alt+up", "shift+up"],
 		description: "Dequeue message",
+	},
+	// Not Alt+B or Alt+F, with or without Shift: terminals without the kitty protocol send those
+	// bytes for Option+←/→.
+	"app.btw.branch": {
+		defaultKeys: "alt+j",
+		description: "Branch the shown /btw answer into the main chat",
+	},
+	"app.btw.followUp": {
+		defaultKeys: "alt+q",
+		description: "Ask a follow-up to the shown /btw answer",
+	},
+	"app.btw.copy": {
+		defaultKeys: "alt+c",
+		description: "Copy the shown /btw answer",
 	},
 	"app.btw.inject": {
 		defaultKeys: "alt+i",

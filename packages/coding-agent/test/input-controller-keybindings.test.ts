@@ -379,6 +379,59 @@ describe("InputController keybinding setup", () => {
 			expect(t.editor.text()).toBe("");
 		}
 	});
+	describe("remapped /btw answer actions", () => {
+		const ACTIONS = [
+			["app.btw.branch", "alt+j", "handlesBtwBranchKey", "handleBtwBranchKey"],
+			["app.btw.followUp", "alt+q", "canFollowUpBtw", "handleBtwFollowUpKey"],
+			["app.btw.copy", "alt+c", "canCopyBtw", "handleBtwCopyKey"],
+		] as const;
+		const shortcutRunner = (chord: string, handler: () => void) => ({
+			getShortcuts: () => new Map([[chord, { extensionPath: "ext", handler }]]),
+			isExtensionActive: () => true,
+			createCommandContext: () => ({}),
+			runScoped: (run: () => void) => run(),
+			emitError: vi.fn(),
+		});
+
+		it.each(ACTIONS)("%s runs on its new key only, and on none when unbound", (action, old, ready, run) => {
+			const t = wired();
+			t.fn[ready].mockReturnValue(true);
+			t.setKeys({ [action]: "f7" });
+			expect(t.press(old)).toBe("unhandled");
+			expect(t.fn[run]).not.toHaveBeenCalled();
+			expect(t.press("f7")).toBe("composer");
+			expect(t.fn[run]).toHaveBeenCalledTimes(1);
+			t.setKeys({ [action]: [] });
+			expect([t.press(old), t.press("f7")]).toEqual(["unhandled", "unhandled"]);
+			expect(t.fn[run]).toHaveBeenCalledTimes(1);
+		});
+
+		it.each([...ACTIONS, ["app.btw.inject", "alt+i", undefined, "handleBtwInjectKey"] as const])(
+			"%s yields its default key to a user's binding of an action listed before it, not to an extension's",
+			(_action, chord, ready, run) => {
+				const extension = vi.fn();
+				const t = wired({ session: { extensionRunner: shortcutRunner(chord, extension) } });
+				if (ready) t.fn[ready].mockReturnValue(true);
+				expect(t.press(chord)).toBe("composer");
+				expect(t.fn[run]).toHaveBeenCalledTimes(1);
+				expect(extension).not.toHaveBeenCalled();
+
+				t.setKeys({ "app.plan.toggle": chord });
+				expect(t.press(chord)).toBe("composer");
+				expect(t.fn.handlePlanModeCommand).toHaveBeenCalledTimes(1);
+				expect(t.fn[run]).toHaveBeenCalledTimes(1);
+			},
+		);
+
+		it.each(ACTIONS)("%s leaves its key to an extension while no answer shows", (_action, chord, _ready, run) => {
+			const extension = vi.fn();
+			const t = wired({ session: { extensionRunner: shortcutRunner(chord, extension) } });
+			expect(t.press(chord)).toBe("composer");
+			expect(extension).toHaveBeenCalledTimes(1);
+			expect(t.fn[run]).not.toHaveBeenCalled();
+		});
+	});
+
 	it("routes extension shortcuts by their canonical key id", () => {
 		const handler = vi.fn();
 		const extensionRunner = {

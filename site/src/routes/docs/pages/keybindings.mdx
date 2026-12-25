@@ -161,6 +161,9 @@ In the session tree (`/tree`), `Alt+Up` and `Alt+Down` jump between turns, and `
 | `Alt+A`, `Ctrl+S` | Open the Agent Hub, the view of your subagents. | `app.agents.hub`, `app.session.observe` |
 | `Left` `Left` | With an empty prompt, also opens the Agent Hub. | *fixed* |
 | `Alt+G` | Pick one of the session's `local://` scratch files and open it in your editor. | `app.local.open` |
+| `Alt+J` | With an empty prompt, branch the shown `/btw` answer into the main chat. | `app.btw.branch` |
+| `Alt+Q` | With an empty prompt, ask a follow-up to the shown `/btw` answer. | `app.btw.followUp` |
+| `Alt+C` | With an empty prompt and no text selected, copy the shown `/btw` answer. | `app.btw.copy` |
 | `Alt+I` | Send the suggested follow-up from a `/btw` answer to the main session. Needs the `btw.inject` setting. | `app.btw.inject` |
 | `Alt+S` | Minimize the latest mid-turn aside or, in Tern, `/btw` note to one line, or expand it again. | `app.btw.fold` |
 

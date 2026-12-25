@@ -335,7 +335,7 @@ than a byte-for-byte native provider transcript.
   panel is restored rather than leaving it hidden in the background.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
-- `Alt+C` copies the completed inline answer while the main editor is empty and focused;
+- `app.btw.copy` (`Alt+C` by default) copies the completed inline answer while the main editor is empty and focused;
   selected transcript text is copied instead when there is any. In history, `c` copies
   the selected topic's latest nonempty answer.
 - With `btw.inject` on (`/settings` → Interaction → "/btw Steering Inject"), a side
@@ -365,7 +365,7 @@ than a byte-for-byte native provider transcript.
   turn's block shows pending, sent turns keep their marks, and blocks from earlier turns or
   runs read as plain text. Side answers about a focused subagent, and collab guests, get
   neither the instruction nor the block.
-- After an inline BTW answer completes, `Alt+Q` opens that topic's follow-up input
+- After an inline BTW answer completes, `app.btw.followUp` (`Alt+Q` by default) opens that topic's follow-up input
   directly, without requiring `/btw` first. The main editor must be empty and focused.
 - In history, `f` or `Enter` opens a native follow-up input for the selected topic.
   Inside the input, `Enter` sends a nonempty question and `Esc` cancels the draft
@@ -462,7 +462,7 @@ record reopens as `Interrupted` and is never automatically resubmitted.
 History remains attached to the session artifacts and follows operations that
 copy or remove those artifacts; it does not move the conversation leaf.
 
-The inline `Alt+J` action promotes a completed single-turn answer to a chat
+The inline `app.btw.branch` action (`Alt+J` by default) promotes a completed single-turn answer to a chat
 branch only when the original session/leaf is unchanged and the main session is
 idle. Focused-subagent answers cannot be promoted to a main-session branch.
 Multi-turn side conversations remain in BTW history; promoting only their
