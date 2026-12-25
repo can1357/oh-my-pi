@@ -1,23 +1,37 @@
 /**
- * Hindsight stops refreshing a mental model automatically once a refresh finally fails, and only an
- * explicit refresh resumes it. Without a warning the session keeps using the outdated model unnoticed.
+ * Once a refresh finally fails, Hindsight keeps the old mental model until an explicit refresh succeeds:
+ * automatic refreshes stop. Without a warning the session keeps using the outdated model unnoticed.
  */
 
 import { describe, expect, it, vi } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { HindsightApi, MentalModelSummary } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import {
+	HindsightApi,
+	type MentalModelListResponse,
+	type MentalModelSummary,
+} from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import {
 	MENTAL_MODEL_FIRST_TURN_DEADLINE_MS,
 	summarizeMentalModel,
 } from "@oh-my-pi/pi-coding-agent/hindsight/mental-models";
 import { HINDSIGHT_NOTICE_SOURCE, HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { useSessionHarness } from "./helpers/agent-session-9";
+import { hindsightConfig } from "./helpers/Ucodingagen27";
 
-interface Notice {
-	level: string;
-	message: string;
-	source?: string;
+type Notice = Extract<AgentSessionEvent, { type: "notice" }>;
+type ModelList = () => MentalModelSummary[] | Promise<MentalModelSummary[]>;
+
+class ListingHindsightApi extends HindsightApi {
+	constructor(readonly items: ModelList) {
+		super({ baseUrl: "http://localhost" });
+	}
+
+	override async listMentalModels(): Promise<MentalModelListResponse> {
+		return { items: await this.items() };
+	}
 }
+
+const harness = useSessionHarness();
 
 const EARLIER = "2026-12-22T10:00:00.000000+00:00";
 const LATER = "2026-12-22T11:00:00.000000+00:00";
@@ -26,24 +40,19 @@ function model(id: string, extra: Partial<MentalModelSummary> = {}): MentalModel
 	return { id, bank_id: "b", name: id, content: "guidance", last_refreshed_at: EARLIER, ...extra };
 }
 
-function makeSession(items: () => MentalModelSummary[] | Promise<MentalModelSummary[]>, recallTags?: string[]) {
+function makeSession(items: ModelList, recallTags?: string[]) {
 	const notices: Notice[] = [];
+	const { session } = harness.create();
+	session.subscribe(event => {
+		if (event.type === "notice") notices.push(event);
+	});
 	const state = new HindsightSessionState({
 		sessionId: "s",
-		client: { listMentalModels: async () => ({ items: await items() }) } as unknown as HindsightApi,
+		client: new ListingHindsightApi(items),
 		bankId: "b",
 		recallTags,
-		config: {
-			...loadHindsightConfig(Settings.isolated()),
-			autoRecall: false,
-			mentalModelsEnabled: true,
-			mentalModelAutoSeed: false,
-		},
-		session: {
-			emitNotice: (level: string, message: string, source?: string) => notices.push({ level, message, source }),
-			proposeHeadRefresh: async () => {},
-			sessionManager: { getEntries: () => [] },
-		} as never,
+		config: hindsightConfig({ autoRetain: false, mentalModelsEnabled: true, mentalModelAutoSeed: false }),
+		session,
 		banksSet: new Set(["b"]),
 	});
 	const turn = async () => {
@@ -64,6 +73,7 @@ describe("paused Hindsight mental models", () => {
 		const [notice, ...rest] = await turn();
 		expect(rest).toEqual([]);
 		expect(notice).toMatchObject({ level: "warning", source: HINDSIGHT_NOTICE_SOURCE });
+		expect(notice.message).toContain('Mental model "conventions"');
 		expect(notice.message).toContain("/memory mm refresh conventions");
 
 		await state.reloadMentalModels();
@@ -89,7 +99,7 @@ describe("paused Hindsight mental models", () => {
 
 		const notices = await turn();
 		expect(notices).toHaveLength(1);
-		expect(notices[0].message).toContain("stale, never-built");
+		expect(notices[0].message).toContain('"stale", "never-built"');
 		for (const id of ["healthy", "recovered", "foreign"]) expect(notices[0].message).not.toContain(id);
 	});
 
@@ -130,6 +140,94 @@ describe("paused Hindsight mental models", () => {
 		expect(await turn()).toHaveLength(warnings);
 	});
 
+	it("drops an older list once a newer load has started, even if the newer one is still pending", async () => {
+		vi.useFakeTimers();
+		try {
+			const startup = Promise.withResolvers<MentalModelSummary[]>();
+			const afterNew = Promise.withResolvers<MentalModelSummary[]>();
+			const responses = [startup.promise, afterNew.promise];
+			const { state, turn } = makeSession(() => responses.shift()!);
+			const load = state.runMentalModelLoad({ bankId: "b" });
+			vi.advanceTimersByTime(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS);
+			await load;
+
+			// The model was refreshed by hand, then `/new` asked for a fresh list that also misses the deadline.
+			state.beginMentalModelsTranscriptReload();
+			vi.advanceTimersByTime(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS);
+			await state.mentalModelsLoadPromise;
+
+			startup.resolve([model("m", { last_refresh_failed_at: LATER })]);
+			for (let i = 0; i < 10; i++) await Promise.resolve();
+			expect(await turn()).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("drops a list that was not shown yet once a newer load starts", async () => {
+		vi.useFakeTimers();
+		try {
+			const afterNew = Promise.withResolvers<MentalModelSummary[]>();
+			const responses = [Promise.resolve([model("m", { last_refresh_failed_at: LATER })]), afterNew.promise];
+			const { state, turn } = makeSession(() => responses.shift()!);
+			await state.runMentalModelLoad({ bankId: "b" });
+
+			state.beginMentalModelsTranscriptReload();
+			vi.advanceTimersByTime(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS);
+			await state.mentalModelsLoadPromise;
+			expect(await turn()).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not suggest a command for an id the command would cut at a space", async () => {
+		const { state, turn } = makeSession(() => [model("team notes", { last_refresh_failed_at: LATER })]);
+		await state.runMentalModelLoad({ bankId: "b" });
+
+		const [notice] = await turn();
+		expect(notice.message).toContain('"team notes"');
+		expect(notice.message).not.toContain("/memory mm refresh team");
+		expect(notice.message).toContain("Hindsight UI or API");
+	});
+
+	it("suggests no command when none of the ids work in it", async () => {
+		const { state, turn } = makeSession(() =>
+			["my model", "team notes"].map(id => model(id, { last_refresh_failed_at: LATER })),
+		);
+		await state.runMentalModelLoad({ bankId: "b" });
+
+		const [notice] = await turn();
+		expect(notice.message).not.toContain("/memory mm refresh");
+		expect(notice.message).toContain("Hindsight UI or API");
+	});
+
+	it("says which ids need the UI when only some of them work in the command", async () => {
+		const { state, turn } = makeSession(() =>
+			["conventions", "team notes"].map(id => model(id, { last_refresh_failed_at: LATER })),
+		);
+		await state.runMentalModelLoad({ bankId: "b" });
+
+		const [notice] = await turn();
+		expect(notice.message).toContain("/memory mm refresh <id>");
+		expect(notice.message).toContain("Hindsight UI or API");
+	});
+
+	it("does not claim automatic refreshes for a model that has none", async () => {
+		const manual = model("manual", {
+			last_refresh_failed_at: LATER,
+			trigger: { refresh_after_consolidation: false },
+		});
+		const { state, turn } = makeSession(() => [manual]);
+		await state.runMentalModelLoad({ bankId: "b" });
+
+		const [notice] = await turn();
+		expect(notice.message).toContain("last refresh failed");
+		expect(notice.message).not.toContain("automatic");
+		expect(summarizeMentalModel(manual)).toContain("last refresh failed");
+		expect(summarizeMentalModel(manual)).not.toContain("automatic");
+	});
+
 	it("points to the full list when the ids do not fit the notice", async () => {
 		const ids = Array.from({ length: 20 }, (_, i) => `project-conventions-${i}`);
 		const { state, turn } = makeSession(() => ids.map(id => model(id, { last_refresh_failed_at: LATER })));
@@ -141,8 +239,8 @@ describe("paused Hindsight mental models", () => {
 		expect(notice.message).toContain("/memory mm list");
 	});
 
-	it("marks a paused model in the inventory", () => {
-		expect(summarizeMentalModel(model("a", { last_refresh_failed_at: LATER }))).toContain("automatic refresh paused");
-		expect(summarizeMentalModel(model("a"))).not.toContain("paused");
+	it("marks a model whose last refresh failed in the inventory", () => {
+		expect(summarizeMentalModel(model("a", { last_refresh_failed_at: LATER }))).toContain("last refresh failed");
+		expect(summarizeMentalModel(model("a"))).not.toContain("failed");
 	});
 });

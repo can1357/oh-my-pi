@@ -200,14 +200,14 @@ export const MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT = 16_000;
 
 /**
  * Outcome of loading a rendered mental-model block with fetch failure kept distinct from empty content.
- * `paused` lists the visible models Hindsight no longer refreshes by itself, whether or not they have content.
+ * `failed` lists the visible models whose last refresh failed, whether or not they have content.
  */
 export type MentalModelsBlockLoadResult =
-	| { ok: true; block: string | undefined; paused: MentalModelSummary[] }
+	| { ok: true; block: string | undefined; failed: MentalModelSummary[] }
 	| { ok: false };
 
-/** Whether the last refresh failed after the last success, which stops Hindsight's automatic refreshes of the model. */
-function isMentalModelRefreshPaused(model: MentalModelSummary): boolean {
+/** Whether the last refresh failed after the last success. Hindsight then skips automatic refreshes, if the model has any. */
+function hasMentalModelRefreshFailed(model: MentalModelSummary): boolean {
 	if (!model.last_refresh_failed_at) return false;
 	return !model.last_refreshed_at || Date.parse(model.last_refresh_failed_at) > Date.parse(model.last_refreshed_at);
 }
@@ -232,13 +232,13 @@ export async function tryLoadMentalModelsBlock(
 	}
 
 	const visible = (response.items ?? []).filter(m => modelVisibleForTags(m, visibleTags));
-	const paused = visible.filter(isMentalModelRefreshPaused);
+	const failed = visible.filter(hasMentalModelRefreshFailed);
 	const models = visible.filter(m => typeof m.content === "string" && m.content.trim().length > 0);
-	if (models.length === 0) return { ok: true, block: undefined, paused };
+	if (models.length === 0) return { ok: true, block: undefined, failed };
 
 	models.sort((a, b) => a.name.localeCompare(b.name));
 	const block = renderMentalModelsBlock(models, budgetChars);
-	return { ok: true, block: block || undefined, paused };
+	return { ok: true, block: block || undefined, failed };
 }
 
 /**
@@ -379,10 +379,8 @@ function truncateTo(text: string, maxChars: number): string {
 export function summarizeMentalModel(model: MentalModelSummary): string {
 	const tags = model.tags && model.tags.length > 0 ? ` [${model.tags.join(", ")}]` : "";
 	const refreshed = model.last_refreshed_at ? ` (refreshed ${model.last_refreshed_at})` : " (never refreshed)";
-	const paused = isMentalModelRefreshPaused(model)
-		? ` (automatic refresh paused: failed ${model.last_refresh_failed_at})`
-		: "";
-	return `- ${model.id}: ${model.name}${tags}${refreshed}${paused}`;
+	const failed = hasMentalModelRefreshFailed(model) ? ` (last refresh failed ${model.last_refresh_failed_at})` : "";
+	return `- ${model.id}: ${model.name}${tags}${refreshed}${failed}`;
 }
 
 /**
