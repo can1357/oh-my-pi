@@ -159,4 +159,15 @@ describe("Public Web aggregate provider", () => {
 		expect(String(error)).toContain("duckduckgo:");
 		expect(String(error)).toContain("google:");
 	});
+
+	it("lets a one-shot process exit once every engine has answered", async () => {
+		const script = `
+			import { searchPublicWeb } from "@oh-my-pi/pi-coding-agent/web/search/providers/public";
+			await searchPublicWeb({ query: "q", fetch: async () => new Response("") }, { softMs: 60_000, hardMs: 60_000 });
+			console.log("answered");
+		`;
+		const child = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, timeout: 10_000 });
+		expect(await child.stdout.text()).toBe("answered\n");
+		expect(await child.exited).toBe(0);
+	}, 15_000);
 });

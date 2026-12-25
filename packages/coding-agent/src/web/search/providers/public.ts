@@ -1,3 +1,4 @@
+import { scheduler } from "node:timers/promises";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { SearchProviderId, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../types";
@@ -147,9 +148,11 @@ export async function searchPublicWeb(
 		}),
 	);
 
-	await Promise.race([all, Bun.sleep(softMs)]);
+	// Aborting the stragglers also ends these waits: a timer left running would hold a one-shot `omp q` open.
+	const deadline = (ms: number) => scheduler.wait(ms, { signal: straggler.signal }).catch(() => {});
+	await Promise.race([all, deadline(softMs)]);
 	if (!responses.some(response => response !== undefined) && failures.length < engineIds.length) {
-		await Promise.race([all, firstSuccess.promise, Bun.sleep(Math.max(0, hardMs - softMs))]);
+		await Promise.race([all, firstSuccess.promise, deadline(Math.max(0, hardMs - softMs))]);
 	}
 	straggler.abort();
 
