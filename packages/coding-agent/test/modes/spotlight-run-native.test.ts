@@ -237,13 +237,18 @@ describe("Spotlight results of a work run", () => {
 		}
 	});
 
-	it("closes the chooser when another agent comes into view", async () => {
+	it("closes the chooser when another agent comes into view, even after a repeated click", async () => {
 		const { mode, dir } = harness;
 		call("bash", "c1", { command: "one" }, await shaped(100, "main one\nrest"));
 		call("bash", "c2", { command: "two" }, await shaped(50, "main two\nrest"));
 		await using ui = await nativeShell(mode.shell);
 		clickTotal(ui);
 		await shows(ui, "picker");
+		// The second click finds the composer's place taken once its lookups are done.
+		const asked = vi.spyOn(mode, "editorAreaDialogOpen");
+		clickTotal(ui);
+		await until(() => asked.mock.calls.length > 0);
+		expect(overlays(ui)).toEqual(["picker"]);
 		viewAnother(SessionManager.create(dir, `${dir}/agent`));
 		mode.clearTransientSessionUi({ viewOnly: true });
 		await until(() => overlays(ui).length === 0);

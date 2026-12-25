@@ -7381,7 +7381,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: SpotlightGroupItem, summary?: string): void {
 		if (this.#spotlightSheetHandle) return;
 		const inView = this.#spotlightView();
-		this.#spotlightPicker = this.#selectorController.showSpotlightPicker(
+		const picker = this.#selectorController.showSpotlightPicker(
 			items,
 			selected,
 			item => {
@@ -7392,6 +7392,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			summary,
 		);
+		// None opens over another dialog, which may be the chooser already up: a view change still has to close that one.
+		if (picker) this.#spotlightPicker = picker;
 	}
 
 	/** Open the shaped results of a whole work run: the only one with an original left, or a choice among several. */
