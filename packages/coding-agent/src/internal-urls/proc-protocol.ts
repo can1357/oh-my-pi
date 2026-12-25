@@ -15,6 +15,7 @@ import {
 	runningTaskProgressSuffix,
 	settledJobIds,
 	snapshotJobs,
+	stillRunning,
 } from "../async/job-control";
 import { collapseCommand } from "../cli/ps-model";
 import type { UnitSnapshot } from "../daemon/daemon-types";
@@ -105,9 +106,13 @@ function runningJobOfAgent(jobs: readonly AsyncJob[], agentId: string): AsyncJob
 	return jobs.find(job => job.status === "running" && job.agentId === agentId && job.id !== agentId);
 }
 
-/** A job's status as listed: a running job still waiting for its execution slot (a spawn behind `task.maxConcurrency`) is `queued`. */
+/**
+ * A job's status as listed: a running job still waiting for its execution slot (a spawn behind `task.maxConcurrency`)
+ * is `queued`, and a killed shell job is `running` until its processes end.
+ */
 function jobState(job: AsyncJob): string {
-	return job.status === "running" && job.queued ? "queued" : job.status;
+	if (job.status === "running" && job.queued) return "queued";
+	return stillRunning(job) ? "running" : job.status;
 }
 
 function textResource(
@@ -533,6 +538,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			const result = await executeCancel(session, session.asyncJobManager, ownerId, [job?.id ?? id], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				signal: context?.signal,
 			});
 			return { content: result.content, details: { proc: result.details } };
 		}

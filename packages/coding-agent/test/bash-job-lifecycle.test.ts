@@ -265,6 +265,28 @@ it.skipIf(process.platform === "win32")(
 	10_000,
 );
 
+it("reports a killed `&` job once, as ended, in the kill's own result", async () => {
+	const delivered: string[] = [];
+	manager.registerDeliverySink("Main", async jobId => {
+		delivered.push(jobId);
+	});
+	const owner: ToolSession = {
+		...session(),
+		getAgentId: () => "Main",
+		settings: Settings.isolated({ "launch.enabled": false }),
+	};
+	const started = await new BashTool(owner).execute("child", { command: "sleep 30 &" });
+	const id = started.details?.backgroundJobs?.[0]?.id;
+	if (!id) throw new Error("expected a published shell child");
+	const killed = await new WriteTool(owner).execute("kill", { path: `proc://${id}/kill`, content: "" });
+	expect(killed.details?.proc).toMatchObject({
+		jobs: [{ id, status: "cancelled" }],
+		cancelled: [{ id, status: "cancelled" }],
+	});
+	await manager.drainDeliveries();
+	expect(delivered).toEqual([]);
+});
+
 it("spills a settled shell child with more than 20 lines to a local artifact", async () => {
 	const artifactPath = dir.join("artifacts", "7.log");
 	const tool = new BashTool({

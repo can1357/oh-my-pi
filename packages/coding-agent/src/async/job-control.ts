@@ -5,6 +5,7 @@
  */
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { raceJobSettlement } from "./auto-background";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
 import {
@@ -43,6 +44,17 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 		out.push(job);
 	}
 	return out;
+}
+
+/**
+ * Whether `job` still runs, counting a shell child whose cancellation has not finished.
+ * Native cancellation requests TERM first; the unit's actual exit and final output arrive later.
+ */
+export function stillRunning(job: Pick<AsyncJob, "status" | "origin" | "endTime">): boolean {
+	return (
+		job.status === "running" ||
+		(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined)
+	);
 }
 
 /** Whether `job` is a settled wave member whose push its wave still holds at `now` (see {@link AsyncJob.deliveryGroup}). */
@@ -253,9 +265,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 				retry = retrySnapshot(progressRecord?.retryState, now);
 			}
 		}
-		const running =
-			latest.status === "running" ||
-			(current?.origin === "shellChild" && latest.status === "cancelled" && latest.endTime === undefined);
+		const running = current ? stillRunning(current) : latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
 		const step = shellStep(current?.process?.trace?.());
 		return {
@@ -353,11 +363,7 @@ export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | und
 	return new Set(
 		manager
 			.getAllJobs({ ownerId })
-			.filter(
-				job =>
-					job.status !== "running" &&
-					!(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined),
-			)
+			.filter(job => !stillRunning(job))
 			.map(job => job.id),
 	);
 }
@@ -495,7 +501,8 @@ export function buildJobResult(
 	const lines: string[] = [];
 
 	if (cancelOutcomes.length > 0) {
-		lines.push(`## Cancelled (${cancelOutcomes.length})\n`);
+		const cancelled = cancelOutcomes.filter(outcome => outcome.status === "cancelled").length;
+		lines.push(`## Cancelled (${cancelled})\n`);
 		for (const o of cancelOutcomes) lines.push(`- ${o.message}`);
 		lines.push("");
 	}
@@ -620,13 +627,23 @@ export function buildJobResult(
 	};
 }
 
-/** `cancel`: kill the named jobs; returns immediately with outcomes + snapshots. */
+/**
+ * How long a kill waits for shell children to end. Native cancellation sends TERM at once and KILL
+ * a second later, so a child that has not ended by now outlived both.
+ */
+const KILL_SETTLE_MS = 2_000;
+
+/**
+ * `cancel`: kill the named jobs and report how each ended. A shell child ends only once its processes
+ * do, so the call returns then; one that outlives the kill is reported as still running and its end is
+ * delivered later. An abort of `signal` throws, leaving what had already ended to its ordinary delivery.
+ */
 export async function executeCancel(
 	session: ToolSession,
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 	ids: string[],
-	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string> } = {},
+	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string>; signal?: AbortSignal } = {},
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	// Same rule as `wait`: a job that settled after this call began is one this
 	// call is handing over, not a lost completion push (#16052). The caller may
@@ -634,58 +651,82 @@ export async function executeCancel(
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
 	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
-	const cancelOutcomes: CancelOutcome[] = [];
-	for (const id of ids) {
-		const existing = manager.getJob(id);
-		if (!existing || existing.ownerId !== ownerId) {
-			// No job by this id (or it belongs to another agent): a budget-aborted
-			// keep-alive subagent lives on as a jobless registration long after its
-			// job row is reaped, so let cancel reach the agent registration too.
-			cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL));
-			continue;
+	// Watched until the report is built: a job that ends meanwhile is in the report, not also pushed.
+	const watchedIds = visibleJobs(manager, ids, ownerId)
+		.filter(stillRunning)
+		.map(job => job.id);
+	manager.watchJobs(watchedIds);
+	try {
+		const cancelOutcomes: CancelOutcome[] = [];
+		for (const id of ids) cancelOutcomes.push(await cancelJob(session, manager, ownerId, id));
+		const stopping = visibleJobs(manager, ids, ownerId).filter(stillRunning);
+		if (stopping.length > 0) {
+			await raceJobSettlement(Promise.allSettled(stopping.map(job => job.promise)), KILL_SETTLE_MS, options.signal);
+			options.signal?.throwIfAborted();
 		}
-		if (existing.status !== "running") {
-			// The job row settled but may still be inside the retention window.
-			// The agent registration behind it (job id == agent id for task
-			// spawns) can outlive the row as an idle/parked zombie — try the
-			// registration kill before reporting the row as already done.
-			const regOutcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
-			cancelOutcomes.push(
-				regOutcome.status === "cancelled"
-					? regOutcome
-					: {
-							id,
-							status: "already_completed",
-							message: `Background job ${id} is already ${existing.status}.`,
-						},
-			);
-			continue;
-		}
-		// Cancelling a task job alone only aborts its current turn: the agent stays
-		// live and idle, and the next message queued for it starts it again. Kill
-		// the agent too, as an explicit kill, before its run observes the abort.
-		const runAgent = agentRunOf(existing);
-		const agentKill = runAgent
-			? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL)
-			: undefined;
-		const cancelled = manager.cancel(id, { ownerId });
-		cancelOutcomes.push(
-			cancelled
-				? {
-						id,
-						status: "cancelled",
-						message:
-							agentKill?.status === "cancelled"
-								? `Cancelled background job ${id}. ${agentKill.message}`
-								: `Cancelled background job ${id}.`,
-					}
-				: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
+		const jobs = visibleJobs(manager, ids, ownerId);
+		const survivors = new Set(jobs.filter(stillRunning).map(job => job.id));
+		return buildJobResult(
+			session,
+			manager,
+			"cancel",
+			jobs,
+			cancelOutcomes.map(outcome =>
+				survivors.has(outcome.id)
+					? {
+							id: outcome.id,
+							status: "still_running",
+							message: `Background job ${outcome.id} was told to stop but is still running.`,
+						}
+					: outcome,
+			),
+			[],
+			{ startedAtMs: callStartedAt, settledAtEntry },
 		);
+	} finally {
+		manager.unwatchJobs(watchedIds);
 	}
-	return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
-		startedAtMs: callStartedAt,
-		settledAtEntry,
-	});
+}
+
+/** Ask one job, or the agent registration behind `id`, to stop. */
+async function cancelJob(
+	session: ToolSession,
+	manager: AsyncJobManagerApi,
+	ownerId: string | undefined,
+	id: string,
+): Promise<CancelOutcome> {
+	const existing = manager.getJob(id);
+	if (!existing || existing.ownerId !== ownerId) {
+		// No job by this id (or it belongs to another agent): a budget-aborted
+		// keep-alive subagent lives on as a jobless registration long after its
+		// job row is reaped, so let cancel reach the agent registration too.
+		return cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
+	}
+	if (existing.status !== "running") {
+		// The job row settled but may still be inside the retention window.
+		// The agent registration behind it (job id == agent id for task
+		// spawns) can outlive the row as an idle/parked zombie — try the
+		// registration kill before reporting the row as already done.
+		const regOutcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
+		return regOutcome.status === "cancelled"
+			? regOutcome
+			: { id, status: "already_completed", message: `Background job ${id} is already ${existing.status}.` };
+	}
+	// Cancelling a task job alone only aborts its current turn: the agent stays
+	// live and idle, and the next message queued for it starts it again. Kill
+	// the agent too, as an explicit kill, before its run observes the abort.
+	const runAgent = agentRunOf(existing);
+	const agentKill = runAgent ? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL) : undefined;
+	const agentKilled = agentKill?.status === "cancelled";
+	// Killing the agent can end its run, and so settle the job, before this cancel reaches it.
+	if (manager.cancel(id, { ownerId }) || agentKilled) {
+		return {
+			id,
+			status: "cancelled",
+			message: `Cancelled background job ${id}.${agentKilled ? ` ${agentKill.message}` : ""}`,
+		};
+	}
+	return { id, status: "already_completed", message: `Background job ${id} is already completed.` };
 }
 
 /**

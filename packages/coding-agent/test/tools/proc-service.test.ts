@@ -7,6 +7,7 @@ import { AsyncJobManager } from "../../src/async/job-manager";
 import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
 import { AgentRegistry } from "../../src/registry/agent-registry";
+import type { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import * as daemonClient from "../../src/daemon/client";
 import type { DaemonClient, DaemonOp, UnitRef } from "../../src/daemon/protocol";
@@ -209,7 +210,7 @@ describe("proc:// background jobs", () => {
 			expect(manager.getJob(id)?.status).toBe("running");
 			const cancelled = await protocol.write(parseProc(`${id}/kill`), "ignored payload", { session });
 			expect(cancelled.content[0]?.type === "text" ? cancelled.content[0].text : "").toContain(
-				`Cancelled background job ${id}`,
+				`## Cancelled (1)\n\n- Cancelled background job ${id}`,
 			);
 			expect(cancelled.details?.proc).toMatchObject({ op: "cancel", cancelled: [{ id, status: "cancelled" }] });
 			expect(manager.getJob(id)?.status).toBe("cancelled");
@@ -221,7 +222,76 @@ describe("proc:// background jobs", () => {
 			const settled = await protocol.resolve(parseProc(settledId), { session });
 			expect(settled.content).toContain("DONE");
 			expect(manager.isJobResultConsumed(settledId)).toBeFalse();
+			const lateKill = await protocol.write(parseProc(`${settledId}/kill`), "", { session });
+			expect(lateKill.content[0]?.type === "text" ? lateKill.content[0].text : "").toContain(
+				`## Cancelled (0)\n\n- Background job ${settledId} is already completed`,
+			);
 		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("reports a killed agent as cancelled, once, when its run ends before the kill returns", async () => {
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", async jobId => {
+			delivered.push(jobId);
+		});
+		const run = Promise.withResolvers<string>();
+		const registry = new AgentRegistry();
+		const agent = {
+			abort: async () => run.reject(new Error("aborted")),
+			dispose: async () => {
+				await manager.getJob("Worker")?.promise;
+			},
+		} as unknown as AgentSession;
+		registry.register({ id: "Worker", displayName: "Worker", kind: "sub", parentId: "Main", session: agent });
+		const id = manager.register("task", "Worker", () => run.promise, {
+			id: "Worker",
+			agentId: "Worker",
+			ownerId: "Main",
+		});
+		const session = toolSession(undefined, manager, { launch: false });
+		session.agentRegistry = registry;
+		try {
+			const killed = await new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
+			expect(killed.details?.proc).toMatchObject({ cancelled: [{ id, status: "cancelled" }] });
+			await manager.drainDeliveries();
+			expect(delivered).toEqual([]);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("reports a shell job that outlives its kill as running, then delivers its end", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", async (_jobId, text) => {
+			delivered.push(text);
+		});
+		const exit = Promise.withResolvers<string>();
+		const id = manager.register("bash", "stuck", () => exit.promise, { origin: "shellChild", ownerId: "Main" });
+		const session = toolSession(undefined, manager, { launch: false });
+		try {
+			const killing = new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
+			let returned = false;
+			void killing.finally(() => {
+				returned = true;
+			});
+			while (!returned && vi.getTimerCount() === 0) await Promise.resolve();
+			vi.advanceTimersByTime(10_000);
+			const killed = await killing;
+			expect(killed.details?.proc).toMatchObject({
+				jobs: [{ id, status: "running" }],
+				cancelled: [{ id, status: "still_running" }],
+			});
+			exit.resolve("exit 0");
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries();
+			expect(delivered).toEqual(["exit 0"]);
+		} finally {
+			vi.useRealTimers();
 			await manager.dispose();
 		}
 	});

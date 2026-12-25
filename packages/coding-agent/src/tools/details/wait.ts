@@ -96,7 +96,7 @@ export interface JobSnapshot {
 }
 
 /** Outcome of cancelling one background job. */
-export type CancelStatus = "cancelled" | "not_found" | "already_completed";
+export type CancelStatus = "cancelled" | "not_found" | "already_completed" | "still_running";
 
 /** Cancellation outcome and its model-facing explanation. */
 export interface CancelOutcome {

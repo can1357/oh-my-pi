@@ -284,7 +284,7 @@ Choose the setting by the desired outcome:
   - PTY mode opens a TUI overlay titled `Console` and forwards input to the PTY.
   - Background children have individual IDs. `wait` returns needed results; a quick unattended success stays available without starting a turn.
 - Background work / cancellation
-  - A timer-promoted command keeps its original deadline. `write proc://<child-id>/kill` targets just that child’s tree, including `nohup` processes, without stopping its siblings.
+  - A timer-promoted command keeps its original deadline. `write proc://<child-id>/kill` targets just that child’s tree, including `nohup` processes, without stopping its siblings. For an `&` child it returns once that tree has ended, with the child's last output; a child that outlives the kill is listed under `Still Running`, and its end is delivered later.
   - Cancellation aborts the native run; PTY overlay dismissal also kills the PTY.
   - Interactive unregistered jobs survive turns, not session end. The interactive host reminds the owner about unreported leftovers and terminates owned, unregistered processes at session end, `nohup` included. Named services use their own lease/persistence policy. Non-interactive hosts do not issue leftover reminders or kill children on disconnect. An external process may continue; a builtin still running inside the embedded engine ends when omp exits. A child does not hold a non-interactive final answer unless the run waits (`-p --wait-async`), in which case a child with a finite timeout does: otherwise `wait` before answering if its result matters.
 
