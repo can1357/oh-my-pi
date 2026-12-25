@@ -37,6 +37,7 @@
 
 ### Fixed
 
+- `turndown` no longer leaves whitespace-only lines at the start of its output ([#24310](https://github.com/can1357/oh-my-pi/pull/24310) by [@brainage04](https://github.com/brainage04)).
 - Fixed login retries that occurred too early when a provider reported a rate-limit wait time in multiple units, such as minutes and seconds or days and hours ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
