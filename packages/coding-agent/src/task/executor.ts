@@ -49,7 +49,11 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
+	describeExactModelIdentity,
+	type ExactModelIdentity,
+	exactModelIdentityOf,
 	formatModelStringWithRouting,
+	modelHasExactIdentity,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -5337,8 +5341,23 @@ interface DispatchModelGuardInputs {
 	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
 	allowedProvider: string | null | undefined;
 	perCallModelGrants: PerCallModelGrants | undefined;
+	/** The exact model a per-call child was resolved to, upstream pin included; every dispatch must use it. */
+	perCallModelIdentity: ExactModelIdentity | undefined;
 	modelRegistry: ModelRegistry;
 	effortCeiling: ThinkingLevelCeiling | undefined;
+}
+
+/**
+ * Refuses a per-call worker's dispatch on any model but its requested `identity`: same provider, literal id,
+ * and upstream pin. Approval alone admits the parent's and every role's model, so an in-session switch must not reroute.
+ */
+export function assertPerCallDispatchIdentity(model: Model, identity: ExactModelIdentity | undefined): void {
+	if (!identity || !modelHasExactIdentity(model, identity)) {
+		const requested = identity ? describeExactModelIdentity(identity) : "(unrecorded)";
+		throw new PerCallModelError(
+			`Per-call model ${requested} cannot run as ${describeExactModelIdentity(exactModelIdentityOf(model))}: a per-call subagent runs on its requested model only. ${LIST_MODELS_POINTER}`,
+		);
+	}
 }
 
 /**
@@ -5366,12 +5385,13 @@ function offlineHidesPerCallModel(
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
  */
 function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
-	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
+	const { allowedProvider, perCallModelGrants, perCallModelIdentity, modelRegistry, effortCeiling } = inputs;
 	return model => {
 		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 		}
 		if (perCallModelGrants) {
+			assertPerCallDispatchIdentity(model, perCallModelIdentity);
 			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
 			assertModelFitsTaskEffortCeiling(model, effortCeiling);
 		}
@@ -6225,6 +6245,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								assertDispatchModel: createDispatchModelGuard({
 									allowedProvider,
 									perCallModelGrants,
+									perCallModelIdentity: perCallModelGrants && model ? exactModelIdentityOf(model) : undefined,
 									modelRegistry,
 									effortCeiling: taskCeiling,
 								}),
@@ -6483,11 +6504,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
-				...(perCallModelGrants
+				// The model the dispatch guard holds the worker to, not one an in-session switch moved it to.
+				...(perCallModelGrants && model
 					? {
 							perCallModel: true,
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.
-							perCallModelIdentity: formatModelStringWithRouting(session.model!),
+							perCallModelIdentity: formatModelStringWithRouting(model),
+							// The display identity conflates a literal `org/model@host` id with `org/model` pinned to `host`.
+							perCallModelExact: exactModelIdentityOf(model),
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
