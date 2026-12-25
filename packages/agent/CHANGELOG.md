@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- `/compact` preserves long messages across parts and can carry a large summary over to a smaller model. Each part follows the requested focus, plan-approval guidance and `compaction.remoteEndpoint`.
+- `/compact` preserves long messages across parts and can carry a large summary over to a smaller model. Each part follows the requested focus, plan-approval guidance and `compaction.remoteEndpoint` ([#24314](https://github.com/can1357/oh-my-pi/pull/24314) by [@ArcueidMP](https://github.com/ArcueidMP)).
 
 ## [19.8.13] - 2026-12-24
 
