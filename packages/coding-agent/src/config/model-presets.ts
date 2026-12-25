@@ -166,6 +166,19 @@ export function editSessionModelRole(
 	session.setModelPreset({ ...current, roles: { ...current?.roles, [role]: value ?? null } });
 }
 
+/**
+ * A `--config` / `PI_CONFIG_FILES` overlay outranks the global, project, and
+ * session-preset layers the model hub writes. Non-default roles do not switch
+ * the live model, and `setModelRole` only updates a runtime slot that already
+ * exists, so the hub would report success while the effective role stayed the
+ * overlay value. Lift the pick when the overlay still owns the role. `default`
+ * is unchanged: the hub switches that role through `session.setModel`.
+ */
+export function liftHubRoleOverOverlay(settings: Settings, role: string, value: string): void {
+	if (role === "default" || settings.getModelRoleProvenance(role) !== "overlay") return;
+	settings.overrideModelRoles({ [role]: value });
+}
+
 /** Saved preset names, sorted; names a `--config`/runtime `null` tombstone hides are left out. */
 export function getModelPresetNames(settings: Settings): string[] {
 	return Object.keys(cfgModelPresets.get(settings))
