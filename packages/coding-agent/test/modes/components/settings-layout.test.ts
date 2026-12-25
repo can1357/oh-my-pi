@@ -69,6 +69,29 @@ describe("settings layout", () => {
 		for (const def of defs) expect(def.condition?.()).toBe(true);
 	});
 
+	it.each([false, true])("shows only applicable Tasks settings with isolation=%s", enabled => {
+		const host = createSettingsHost();
+		host.set("task.isolation.enabled", enabled);
+		const term = mountSettingsWindow({ context: { settings: host } }, { columns: 180, rows: 100 });
+		for (let i = 0; i < SETTING_TABS.indexOf("tasks"); i++) term.press("right");
+		const screen = settingsScreen(term);
+		for (const label of ["Apply Isolated Changes", "Isolation Merge Strategy", "Isolation Commit Style"]) {
+			expect(screen.includes(label)).toBe(enabled);
+		}
+		for (const label of [
+			"Allow Isolated Subagents",
+			"Isolation Backend",
+			"Clone Checkout into Worktrees",
+			"Clean Source Checkout on /wt",
+			"Worktree on Start",
+			"Worktree on Exit",
+			"ovnfs Binary",
+			"Worktree Base Directory",
+		]) {
+			expect(screen).toContain(label);
+		}
+	});
+
 	it("offers every composer shape in the composer.shape menu", () => {
 		const term = mountSettingsWindow();
 		term.type("composer shape");

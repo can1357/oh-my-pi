@@ -372,6 +372,10 @@
 - `learn` ignores blank optional `skill` values on lesson-only calls instead of failing or requesting write approval ([#22888](https://github.com/can1357/oh-my-pi/issues/22888)).
 - Replies to `/skill:<name>` now stream below the skill card ([#22861](https://github.com/can1357/oh-my-pi/issues/22861)).
 
+### Fixed
+
+- Settings → Tasks hides the apply, merge, and commit options when isolated subagents are disabled ([#22635](https://github.com/can1357/oh-my-pi/issues/22635), [#22751](https://github.com/can1357/oh-my-pi/pull/22751) by [@holny](https://github.com/holny)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
