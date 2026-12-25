@@ -3,7 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -77,6 +77,10 @@ interface SessionOptions {
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
 	settings?: Record<string, unknown>;
+	/** Registered besides `read` and `bash`. */
+	extraTools?: AgentTool[];
+	/** Replies sent before the plain ones. */
+	replies?: MockResponse[];
 }
 
 const FIRST_MODEL = createModel();
@@ -92,6 +96,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const toolRegistry = new Map<string, AgentTool>([
 		[read.name, read],
 		[bash.name, bash],
+		...(options.extraTools ?? []).map((tool): [string, AgentTool] => [tool.name, tool]),
 	]);
 	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
 	// Replies name the model they were sent to, so they count as its cache observations.
@@ -101,7 +106,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			createMockModel({
 				id: candidate.id,
 				provider: candidate.provider,
-				responses: Array.from({ length: 4 }, () => ({ content: ["ok"], usage })),
+				responses: [...(options.replies ?? []), ...Array.from({ length: 4 }, () => ({ content: ["ok"], usage }))],
 			}),
 		]),
 	);
@@ -976,6 +981,54 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.prompt("back on the first");
 
 		expect(harness.session.sentFormEpochFor(FIRST_MODEL)).toBe(before);
+	});
+
+	it("moves the sent-form epoch when a fold returns to the persisted head after a rewind cut the sent one", async () => {
+		const tools = ["read", "checkpoint", "rewind"];
+		const callTool = (name: string): MockResponse => ({
+			content: [{ type: "toolCall", id: `call_${name}`, name, arguments: { value: "x" } }],
+			stopReason: "toolUse",
+		});
+		const checkpoint = createTool("checkpoint");
+		const sessionManager = SessionManager.inMemory();
+		const harness = fixture({
+			sessionManager,
+			settings: { "context.applyToolChangesImmediately": true },
+			extraTools: [
+				{
+					...checkpoint,
+					execute: async (...args) => {
+						await roster(harness, [...tools, "bash"]);
+						return checkpoint.execute(...args);
+					},
+				},
+				createTool("rewind"),
+			],
+			replies: [callTool("checkpoint"), callTool("rewind")],
+		});
+		const { session } = harness;
+		const headEntries = () =>
+			sessionManager.getBranch().filter(entry => entry.type === "custom" && entry.customType === "committed-head")
+				.length;
+		await roster(harness, tools);
+		// The run stops after the rewind, before the next request records the live head again.
+		const removeGate = session.agent.addBeforeModelCall(() =>
+			harness.wireTools.length === 2 ? { stop: true, reason: "test gate" } : undefined,
+		);
+		await session.prompt("explore");
+		removeGate();
+		expect(session.getLastCompletedRewind()).toBeDefined();
+		expect(harness.wireTools).toEqual([tools, ["read", "bash", "checkpoint", "rewind"]]);
+		expect(headEntries()).toBe(1);
+		const before = session.sentFormEpochFor(FIRST_MODEL);
+
+		await roster(harness, tools);
+		expect(session.sentFormEpochFor(FIRST_MODEL)).toBe(before + 1);
+
+		await session.prompt("next");
+		expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
+		expect(harness.wireTools[2]).toEqual(tools);
+		expect(headEntries()).toBe(1);
 	});
 
 	it("keeps a warm model's head when a model-dependent tool change lands before the switch back reconciles", async () => {

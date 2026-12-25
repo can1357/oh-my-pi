@@ -8076,26 +8076,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
 		const persisted = this.#persistedHeadFor(this.model);
-		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire. A fold
-		// a call in flight captured is still to be written, so the head replacing it is recorded after it.
-		if (
-			!this.#inFlightFold &&
-			persisted?.modelKey === fold.modelKey &&
-			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash &&
-			persisted.security === fold.security
-		) {
-			this.#unpersistedHead = undefined;
-			return;
-		}
-		// An unsent head folds again before the next call: the prefix moves only when the bytes differ
-		// from the head this fold replaces, not when it records other security settings.
+		// The prefix moves only when the bytes differ from the head this fold replaces, not when it records
+		// other security settings. A pending head may have been sent (a rewind cut its entry), so it is
+		// compared even when the fold returns to the persisted head.
 		const replaced = this.#unpersistedHead?.modelKey === fold.modelKey ? this.#unpersistedHead : persisted;
 		const sameBytes =
 			replaced?.modelKey === fold.modelKey &&
 			replaced.promptHash === fold.promptHash &&
 			replaced.toolsHash === fold.toolsHash;
-		this.#unpersistedHead = fold;
+		// A fold that reproduced the branch's persisted head changes nothing on disk. A fold a call in
+		// flight captured is still to be written, so the head replacing it is recorded after it.
+		const recorded =
+			!this.#inFlightFold &&
+			persisted?.modelKey === fold.modelKey &&
+			persisted.promptHash === fold.promptHash &&
+			persisted.toolsHash === fold.toolsHash &&
+			persisted.security === fold.security;
+		this.#unpersistedHead = recorded ? undefined : fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
 		if (fold.cause !== "tool-change" && !sameBytes) {
