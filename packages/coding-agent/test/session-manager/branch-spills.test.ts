@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { planProgressiveShake, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core/compaction";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import type { SpotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
-import { parseSpillUrl, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
+import { parseSpillUrl, spillUrl, spillUrlIds, TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./helpers";
 
 /** Which text a kept result's `local://N.log` names lead to once its session was branched, forked or resumed. */
@@ -71,6 +74,23 @@ describe("spill names of kept shaped results", () => {
 		return { entry, names: [url, log] };
 	}
 
+	/** Shake every result out of the model's context, as a compaction does; returns the recovery names it reads now. */
+	async function shake(manager: SessionManager): Promise<string[]> {
+		const artifactId = await manager.saveArtifact("shaken");
+		const plan = planProgressiveShake(manager.getBranch(), new Tokenizer(), RESCUE_SHAKE_CONFIG, { artifactId });
+		await manager.appendShakeDelta(shakePlanDelta(plan.items));
+		return recoveryNames(manager);
+	}
+
+	/** The spills that the results name in the text the model reads. */
+	const recoveryNames = (manager: SessionManager): string[] =>
+		manager.getModelBranch().flatMap(entry => {
+			if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
+			return entry.message.content.flatMap(block =>
+				block.type === "text" ? spillUrlIds(block.text).map(id => spillUrl(id)) : [],
+			);
+		});
+
 	async function started(): Promise<SessionManager> {
 		const manager = track(SessionManager.create(dir.path(), dir.path()));
 		manager.appendMessage({ role: "user", content: "start", timestamp: 1 });
@@ -128,6 +148,21 @@ describe("spill names of kept shaped results", () => {
 			if (resumed) manager = await reopen(manager);
 			const added = await record(manager, "new");
 			expect(await texts(manager, [...kept.names, ...added.names])).toEqual([null, null, "new", "new cut"]);
+		},
+	);
+
+	it.each([{ resumed: false }, { resumed: true }])(
+		"leads nowhere when a shake put the name into a kept result's text (resumed first: $resumed)",
+		async ({ resumed }) => {
+			let manager = await started();
+			await record(manager, "kept line of output\n".repeat(50));
+			const names = await shake(manager);
+			expect(await texts(manager, names)).toEqual(["shaken"]);
+			manager.createBranchedSession(manager.getLeafId()!, { trigger: "btw" });
+			if (resumed) manager = await reopen(manager);
+			const added = await record(manager, "new");
+			expect(recoveryNames(manager)).toEqual(names);
+			expect(await texts(manager, [...names, ...added.names])).toEqual([null, "new", "new cut"]);
 		},
 	);
 

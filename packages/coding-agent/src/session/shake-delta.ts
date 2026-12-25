@@ -234,6 +234,14 @@ function isEdit(value: unknown): value is ShakeEdit {
 	}
 }
 
+/** The texts a recorded pass shows the model in place of what it removed, from the edits replay accepts. */
+export function shakeReplacements(delta: unknown): string[] {
+	const texts: string[] = [];
+	if (!isRecord(delta) || !Array.isArray(delta.ops)) return texts;
+	for (const op of delta.ops) if (isEdit(op) && "replacement" in op) texts.push(op.replacement);
+	return texts;
+}
+
 function validAnchor(value: unknown): value is NonNullable<ShakeDelta["anchor"]> {
 	if (!isRecord(value) || typeof value.entryId !== "string" || !nonnegative(value.tokensRemoved)) return false;
 	const snapshot = value.contextSnapshot;

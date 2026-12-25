@@ -71,7 +71,7 @@ import {
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
-import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
+import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta, shakeReplacements } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
@@ -312,17 +312,24 @@ const SPILL_ID_LIMIT = 2 ** 52;
 
 /**
  * The first spill id past those the shaped results in `entries` name, in their trace or in the text the model reads
- * (a cut's markers point into a saved copy that need not be the original). A branch may keep such a name without its
+ * (a cut's markers point into a saved copy that need not be the original). A shake leaves the result's entry alone and
+ * records the text that replaces it in a later one, so that counts too. A branch may keep such a name without its
  * spill: a new one saved under it would pass for the text the old result hides.
  */
 function firstUnnamedSpillId(entries: readonly SessionEntry[]): number {
 	let first = 0;
 	for (const entry of entries) {
-		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
-		const spotlight = spotlightDetails(entry.message.details);
-		if (!spotlight) continue;
-		const texts = [spotlight.original?.url, spotlight.original?.shapedUrl];
-		for (const block of entry.message.content) if (block.type === "text") texts.push(block.text);
+		let texts: (string | undefined)[];
+		if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) {
+			texts = shakeReplacements(entry.data);
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
+			const spotlight = spotlightDetails(entry.message.details);
+			if (!spotlight) continue;
+			texts = [spotlight.original?.url, spotlight.original?.shapedUrl];
+			for (const block of entry.message.content) if (block.type === "text") texts.push(block.text);
+		} else {
+			continue;
+		}
 		for (const text of texts) {
 			if (text === undefined) continue;
 			for (const id of spillUrlIds(text)) if (id >= first && id < SPILL_ID_LIMIT) first = id + 1;
