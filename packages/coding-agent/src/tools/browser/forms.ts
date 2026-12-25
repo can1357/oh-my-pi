@@ -2,6 +2,7 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { Protocol } from "devtools-protocol";
 import type { ElementHandle, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
+import type { FormattedField } from "./field-format";
 
 /** One control `tab.form()` lists; radios sharing a name are one field with their choices in `options`. */
 export interface FormField {
@@ -357,10 +358,11 @@ const READ_SUBMITTED_STATE = `function (control) {${FORM_STATE_HELPERS}
 
 /**
  * Set the host's `value` from what the control shows: an ISO `yyyy-mm-dd` date for a date picker (a tag naming a date,
- * a `dateAdapter` such as duet's, or an ISO value already there), the shown text otherwise; dispatch input and change
- * on the host, then wait up to `waitMs` for the submitted values to differ from `beforeKey` as the component re-renders.
+ * a `dateAdapter` such as duet's, or an ISO value already there), otherwise the shown text, or `requested` when the page
+ * formatted that; dispatch input and change on the host, then wait up to `waitMs` for the submitted values to differ
+ * from `beforeKey` as the component re-renders.
  */
-const SET_HOST_VALUE = `async function (control, beforeKey, waitMs) {${FORM_STATE_HELPERS}
+const SET_HOST_VALUE = `async function (control, beforeKey, waitMs, requested) {${FORM_STATE_HELPERS}
 	const doc = document;
 	const host = hostOf(control);
 	const shown = ("value" in control ? asText(control.value) : control.textContent || "").trim();
@@ -405,7 +407,7 @@ const SET_HOST_VALUE = `async function (control, beforeKey, waitMs) {${FORM_STAT
 		(host.dateAdapter && typeof host.dateAdapter.parse === "function") ||
 		ISO.test(current) ||
 		hiddenIn(host).some(input => ISO.test(input.value));
-	const next = dated ? toIso(shown) : shown;
+	const next = dated ? toIso(shown) : requested ?? shown;
 	if (next === undefined) return { set: null, state: snapshot(control, host) };
 	host.value = next;
 	host.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
@@ -445,13 +447,15 @@ const entriesKey = (state: SubmittedState): string => JSON.stringify(state.entri
  * changed, set the host's `value` the way its own picker would ({@link SET_HOST_VALUE}); when that does not change
  * them either, return a warning naming what stayed behind. Undefined when the submitted values followed, or when
  * nothing ties the control to one. The page may have navigated or replaced the control in answer to the input, which
- * leaves nothing to check.
+ * leaves nothing to check. `formatted` is the value when the page formatted it in the control: the host gets it as asked
+ * for, without the separators, unless only its case changed.
  */
 export async function checkSubmittedValues(
 	handle: ElementHandle,
 	before: SubmittedState,
 	label: string,
 	signal?: AbortSignal,
+	formatted?: FormattedField,
 ): Promise<string | undefined> {
 	const after = await readSubmittedState(handle, label, signal).catch(() => undefined);
 	if (!after || after.visible === before.visible || after.watched.length === 0) return undefined;
@@ -460,10 +464,18 @@ export async function checkSubmittedValues(
 	let attempt = "";
 	if (after.hasValue) {
 		try {
+			const requested =
+				formatted?.shown.toLowerCase() === formatted?.requested.toLowerCase() ? undefined : formatted?.requested;
 			const native = await callOnElement<{
 				set: string | null;
 				state: SubmittedState;
-			}>(handle, SET_HOST_VALUE, [{ value: beforeKey }, { value: HOST_RENDER_WAIT_MS }], label, signal);
+			}>(
+				handle,
+				SET_HOST_VALUE,
+				[{ value: beforeKey }, { value: HOST_RENDER_WAIT_MS }, { value: requested }],
+				label,
+				signal,
+			);
 			if (entriesKey(native.state) !== beforeKey) return undefined;
 			attempt =
 				native.set === null

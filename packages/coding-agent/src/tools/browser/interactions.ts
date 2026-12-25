@@ -16,6 +16,7 @@ import type {
 } from "puppeteer-core";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
 import { splitKeyCombo, ternKey } from "./tern/keys";
+import { type FormattedField, isFormattedValue } from "./field-format";
 import { devtoolsFrameId } from "./frames";
 import { untilAbortedOrReleased } from "./op-timeouts";
 import { CANCELLED_RELEASE_POINT, OVERLAY_HOST_TAG } from "./relay/protocol";
@@ -886,8 +887,13 @@ function isNumberText(text: string): boolean {
 	return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim());
 }
 
+/** Shows the caller `text` at once; `field` is the value a page formatted, for the host to add ({@link FormattedField}). */
+export type FieldNotice = (text: string, field?: FormattedField) => void;
+
+type FieldValueState = { state: "matched" | "replaced" } | { state: "mismatch"; shown: string };
+
 // A passive CDP read: Puppeteer's evaluate requests user activation, which a page may have spent in its input handler.
-const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: string, numeric: boolean) {
+const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: string, numeric: boolean): FieldValueState {
 	const field = this as {
 		isConnected: boolean;
 		localName: string;
@@ -903,7 +909,7 @@ const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: strin
 		!field.isConnected ||
 		(kind === "textarea" ? field.localName !== kind : field.localName !== "input" || field.type !== kind)
 	) {
-		return "replaced";
+		return { state: "replaced" };
 	}
 	if (kind === "email") {
 		// Email's value getter applies the browser's whitespace and comma-list rules.
@@ -915,18 +921,21 @@ const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: strin
 	}
 	const actual = field.value;
 	return actual === expected || (numeric && actual !== "" && Number(actual) === Number(expected))
-		? "matched"
-		: "mismatch";
+		? { state: "matched" }
+		: { state: "mismatch", shown: kind === "password" ? "" : actual };
 }.toString();
 
-/** Verify the live control after its event handlers have run. Do not include field contents in errors. */
+/**
+ * Verify the live control after its event handlers have run. Resolves to what the field shows when the page formatted
+ * the value. Do not include field contents in errors.
+ */
 async function confirmFieldValue(
 	handle: ElementHandle,
 	kind: string,
 	expected: string,
 	label: string,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<FormattedField | undefined> {
 	const numeric = kind === "number" && isNumberText(expected);
 	const { result, exceptionDetails } = await untilAborted(signal, () =>
 		handle.frame.client.send("Runtime.callFunctionOn", {
@@ -936,10 +945,15 @@ async function confirmFieldValue(
 			returnByValue: true,
 		}),
 	);
-	if (result.value === "matched" && !exceptionDetails) return;
-	if (result.value === "mismatch") throw new ToolError(`${label}: the field did not retain the requested value`);
+	const outcome = exceptionDetails ? undefined : (result.value as FieldValueState | undefined);
+	if (outcome?.state === "matched") return undefined;
+	if (outcome?.state === "mismatch") {
+		const field = { requested: expected, shown: outcome.shown };
+		if (isFormattedValue(kind, field)) return field;
+		throw new ToolError(`${label}: the field did not retain the requested value`);
+	}
 	throw new ToolError(
-		`${label}: could not verify the value${result.value === "replaced" ? "; the input changed or was removed" : ""}`,
+		`${label}: could not verify the value${outcome?.state === "replaced" ? "; the input changed or was removed" : ""}`,
 	);
 }
 
@@ -1143,12 +1157,14 @@ export async function typeIntoElement(
 	label: string,
 	signal?: AbortSignal,
 	options?: Readonly<KeyboardTypeOptions>,
+	notice?: FieldNotice,
 ): Promise<string | undefined> {
 	const { selection, customHost } = await focusTextEntryTarget(handle, "type into", label, signal);
 	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
 	await typeKeys(handle.frame.page(), text, signal, options);
-	await confirmTypedText(handle, text, selection, label, signal);
-	return before && (await checkSubmittedValues(handle, before, label, signal));
+	const formatted = await confirmTypedText(handle, text, selection, label, signal);
+	if (formatted) notice?.(`${label}: the page formatted the value`, formatted);
+	return before && (await checkSubmittedValues(handle, before, label, signal, formatted));
 }
 
 /** Check a typed field holds `text` where its selection was, when that position is known. */
@@ -1158,9 +1174,9 @@ async function confirmTypedText(
 	selection: TextFieldSelection | undefined,
 	label: string,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<FormattedField | undefined> {
 	// Enter can submit a form. Other control characters are not necessarily text edits, either.
-	if (!text || !selection || /\p{Cc}/u.test(text)) return;
+	if (!text || !selection || /\p{Cc}/u.test(text)) return undefined;
 	const { kind, value, start, end, badInput } = selection;
 	// Email, URL and number controls do not expose a selection. Only an initially empty
 	// field gives a known insertion point; typing an unfinished number can leave its value empty.
@@ -1170,9 +1186,9 @@ async function confirmTypedText(
 			: !value && !badInput && (kind !== "number" || isNumberText(text))
 				? text
 				: undefined;
-	if (expected === undefined) return;
+	if (expected === undefined) return undefined;
 	try {
-		await confirmFieldValue(handle, kind, expected, label, signal);
+		return await confirmFieldValue(handle, kind, expected, label, signal);
 	} catch (error) {
 		if (signal?.aborted) {
 			throw new TypingInterruptedError("the text was already sent and may have reached the field", {
@@ -1236,20 +1252,22 @@ export async function fillViaHandle(
 	value: string,
 	label: string,
 	signal?: AbortSignal,
+	notice?: FieldNotice,
 ): Promise<string | undefined> {
 	const { customHost } = await focusTextEntryTarget(handle, "fill", label, signal);
 	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
-	await fillFocusedTarget(handle, value, label, signal);
-	return before && (await checkSubmittedValues(handle, before, label, signal));
+	const formatted = await fillFocusedTarget(handle, value, label, signal);
+	if (formatted) notice?.(`${label}: the page formatted the value`, formatted);
+	return before && (await checkSubmittedValues(handle, before, label, signal, formatted));
 }
 
-/** The fill after {@link focusTextEntryTarget}: see {@link fillViaHandle}. */
+/** The fill after {@link focusTextEntryTarget}: see {@link fillViaHandle}. Resolves like {@link confirmFieldValue}. */
 async function fillFocusedTarget(
 	handle: ElementHandle,
 	value: string,
 	label: string,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<FormattedField | undefined> {
 	const prepared = await untilAborted(signal, () =>
 		handle.evaluate(
 			(el, wanted, pickerTypes, textTypes, namespace) => {
@@ -1419,7 +1437,7 @@ async function fillFocusedTarget(
 				);
 			}
 			await confirmFieldValue(handle, prepared.kind, prepared.expected, label, signal);
-			return;
+			return undefined;
 		case "unfocused":
 			throw new ToolError("Cannot fill an element that does not keep focus");
 		case "field":
@@ -1432,7 +1450,7 @@ async function fillFocusedTarget(
 			// activation.
 			if (!value) {
 				if (prepared.kind) await confirmFieldValue(handle, prepared.kind, "", label, signal);
-				return;
+				return undefined;
 			}
 			throwIfAborted(signal);
 			try {
@@ -1459,7 +1477,7 @@ async function fillFocusedTarget(
 					);
 				}
 				if (prepared.kind) {
-					await confirmFieldValue(handle, prepared.kind, filledText(prepared.kind, value), label, signal);
+					return await confirmFieldValue(handle, prepared.kind, filledText(prepared.kind, value), label, signal);
 				}
 			} catch (error) {
 				if (signal?.aborted) {
@@ -1469,9 +1487,9 @@ async function fillFocusedTarget(
 				}
 				throw error;
 			}
-			return;
+			return undefined;
 		case "editable":
-			if (!value && !prepared.deletable) return;
+			if (!value && !prepared.deletable) return undefined;
 			throwIfAborted(signal);
 			try {
 				// One `Input.insertText` replaces the selection the way a paste does; the editor's own
@@ -1489,7 +1507,7 @@ async function fillFocusedTarget(
 				}
 				throw error;
 			}
-			return;
+			return undefined;
 	}
 }
 

@@ -215,4 +215,23 @@ return { plain, filled, travel, typed, back, handleFilled };`);
 		// The warning also prints at once, so code that ignores the result still shows it.
 		expect(printed).toContain(String(value.typed));
 	}, 60_000);
+
+	test("sets a custom amount field's value to the number asked for, not the text its input formatted", async () => {
+		const { value } = await runOnFormPage<string>(`
+await tab.evaluate(() => {
+	customElements.define("fake-amount", class extends HTMLElement {
+		connectedCallback() {
+			this.innerHTML = '<input class="shown"><input type="hidden" name="amount">';
+			const shown = this.firstChild;
+			shown.addEventListener("input", () => { shown.value = Number(shown.value).toLocaleString("en-US"); });
+		}
+		get value() { return this.lastChild.value; }
+		set value(next) { this.lastChild.value = next; }
+	});
+	document.querySelector("#trip").append(document.createElement("fake-amount"));
+});
+await tab.fill("fake-amount .shown", "1234567");
+return await tab.evaluate(() => new FormData(document.querySelector("#trip")).get("amount"));`);
+		expect(value).toBe("1234567");
+	}, 60_000);
 });
