@@ -504,12 +504,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					await released;
 					released = connection.release();
 				}
+				connection.suspended = true;
 				await driver.stop();
 				try {
 					return await run();
 				} finally {
 					if (!stopped) {
 						await driver.start();
+						connection.suspended = false;
 						open();
 					}
 				}

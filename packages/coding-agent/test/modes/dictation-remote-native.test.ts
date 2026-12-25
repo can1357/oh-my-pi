@@ -111,3 +111,38 @@ it("stops recording at the viewer before another program gets the terminal", asy
 	expect(childRuns).toBe(true);
 	expect(warned).toHaveBeenCalledWith("Dictation stopped because omp released the terminal");
 });
+
+it("fails a start whose model finished loading while another program has the terminal", async () => {
+	const cached = Promise.withResolvers<boolean>();
+	const checking = vi.spyOn(downloader, "isSttModelCached").mockReturnValue(cached.promise);
+	vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+	vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({
+		pushAudio: vi.fn(),
+		stop: async () => "",
+		cancel: vi.fn(),
+	});
+	const { mode } = harness;
+	const warned = vi.spyOn(mode, "showWarning");
+	cfgSttEnabled.set(settings, true);
+	await using ui = await nativeShell(mode.shell, { features: ["mic-stream"] });
+	ui.send({
+		ev: "audio-endpoints",
+		endpoints: [{ id: "7", label: "user@phone", mic: true }],
+		active: "7",
+		remote: true,
+	});
+	ui.click("row", "dictation");
+	await vi.waitFor(() => expect(checking).toHaveBeenCalled());
+	await mode.suspend(async () => {
+		cached.resolve(true);
+		await vi.waitFor(() =>
+			expect(warned).toHaveBeenCalledWith("Dictation stopped because omp released the terminal"),
+		);
+	});
+	const opened = () => ui.tern.sent("q").filter(m => (m as { q: string }).q === "mic-open");
+	expect(opened()).toEqual([]);
+
+	// Back from the other program, dictation works again.
+	ui.click("row", "dictation");
+	await vi.waitFor(() => expect(opened()).toHaveLength(1));
+});

@@ -27,9 +27,13 @@ export interface CaptureHandle {
 }
 
 export type CaptureFactory = (onAudio: MicrophoneAudio, signal: AbortSignal) => Promise<CaptureHandle>;
-type Link = Pick<TspConnection, "confirmation" | "hasFeature" | "sendJson" | "onEvent" | "onReply" | "onRelease"> & {
+type Link = Pick<
+	TspConnection,
+	"confirmation" | "hasFeature" | "sendJson" | "onEvent" | "onReply" | "onRelease" | "suspended"
+> & {
 	audioEndpoints(): TspAudioEndpoints | undefined;
 };
+const RELEASED = "Dictation stopped because omp released the terminal";
 
 /** Pin the origin before model preflight. Never retry a failed remote recording in another room. */
 export function dictationCapture(current: () => Link | undefined = nativeTspConnection): CaptureFactory {
@@ -65,6 +69,8 @@ export function dictationCapture(current: () => Link | undefined = nativeTspConn
 				),
 			);
 		}
+		// The model can finish loading while an external editor has the terminal.
+		if (link.suspended) return Promise.reject(new Error(RELEASED));
 		return openStream(link, endpoint, onAudio, signal);
 	};
 }
@@ -133,7 +139,7 @@ function openStream(
 		const off = link.onReply(reply => {
 			if (reply.r === "mic-close" && reply.stream === stream) silent.resolve();
 		});
-		const lost = new Error("Dictation stopped because omp released the terminal");
+		const lost = new Error(RELEASED);
 		// After key-up the last packets are already on their way: keep them, within the shorter limit.
 		if (phase === "closing") clearTimeout(timer);
 		else finish(lost, true);

@@ -154,6 +154,8 @@ export class TspConnection {
 	 * that starts after it arrived still sees it; undefined before any.
 	 */
 	readonly audioEndpoints: Signal<TspAudioEndpoints | undefined>;
+	/** Another program has the terminal (a suspend): the driver drops what is sent, so a query gets no reply. */
+	suspended = false;
 	readonly #features: Signal<ReadonlySet<string>>;
 	readonly #reader = new TspChunkReader();
 	readonly #listeners = new Set<EventListener>();

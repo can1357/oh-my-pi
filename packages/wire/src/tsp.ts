@@ -1781,7 +1781,8 @@ export type TspEvent =
 	/**
 	 * The remote viewers showing the pane that can host live audio (local windows share the host's
 	 * devices and are not listed); `active` is the remote viewer whose user last typed into the pane.
-	 * Sent after the `hello` handshake and on every change.
+	 * `remote` is true when the last typist was remote, even if that viewer has no audio endpoint.
+	 * Without `active` and `remote` the user is local. Sent after the `hello` handshake and on every change.
 	 */
 	| { ev: "audio-endpoints"; endpoints: readonly TspAudioEndpoint[]; active?: string; remote?: boolean }
 	/** The owner viewer's microphone and speaker RMS levels in [0, 1], at most 20 Hz. */
