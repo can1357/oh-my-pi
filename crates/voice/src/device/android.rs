@@ -16,7 +16,7 @@ use std::{
 
 use super::{
 	AudioDevice, CaptureSink, DeviceConfig, DeviceKind, PlaybackFill, playback_drain_periods,
-	recover::{Progress, Retry, keep_open},
+	recover::{Progress, Retry, keep_open, queue_wait},
 };
 use crate::VoiceResult;
 
@@ -95,18 +95,6 @@ pub fn list_devices(kind: DeviceKind) -> VoiceResult<Vec<AudioDevice>> {
 		name:       name.to_owned(),
 		is_default: true,
 	}])
-}
-
-/// How long to wait before one more period fits the queue the engine's drain
-/// accounting assumes (`None`: it fits now). Never more than a period, so the
-/// worker keeps checking on the stream.
-fn queue_wait(queued: i64, config: DeviceConfig) -> Option<Duration> {
-	let period = config.period_samples() as i64;
-	let excess = queued - period * i64::from(playback_drain_periods(config) - 1);
-	(excess > 0).then(|| {
-		Duration::from_secs_f64(excess.min(period) as f64 / f64::from(config.sample_rate))
-			.max(Duration::from_millis(1))
-	})
 }
 
 enum Callback {
@@ -192,7 +180,7 @@ impl Stream {
 			match callback {
 				Callback::Playback(fill) => {
 					if unplayed == buffer.len() {
-						match queue_wait(written - read, config) {
+						match queue_wait(written - read, playback_drain_periods(config), config) {
 							None => fill(buffer),
 							// Android starts playing, also after its audio server
 							// restarted, once its buffer is full. That can take
@@ -322,16 +310,6 @@ mod tests {
 	use super::*;
 
 	const CONFIG: DeviceConfig = DeviceConfig { sample_rate: 48_000, period_ms: 10 };
-
-	/// The emulator rounds the requested 1440-frame buffer up to 2180 frames,
-	/// more than the engine's drain accounting allows for.
-	#[test]
-	fn playback_queue_stays_within_the_drain_bound() {
-		assert_eq!(queue_wait(960, CONFIG), None, "a third period fits");
-		assert_eq!(queue_wait(1200, CONFIG), Some(Duration::from_millis(5)));
-		assert_eq!(queue_wait(2180, CONFIG), Some(Duration::from_millis(10)));
-		assert_eq!(queue_wait(961, CONFIG), Some(Duration::from_millis(1)), "never spins");
-	}
 
 	/// More periods than the queue holds, so the system must be playing them.
 	#[test]

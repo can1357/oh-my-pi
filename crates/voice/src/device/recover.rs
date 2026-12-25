@@ -1,5 +1,5 @@
-//! Loss detection and reopening for the Android backend, free of `AAudio`
-//! calls so its tests run on every host.
+//! Loss detection, reopening and the playback queue bound for the Android
+//! backend, free of `AAudio` calls so its tests run on every host.
 
 use std::{
 	sync::atomic::{AtomicBool, Ordering},
@@ -7,6 +7,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
+use super::DeviceConfig;
 use crate::VoiceResult;
 
 /// `AAUDIO_STREAM_STATE_DISCONNECTED`; such a stream never recovers.
@@ -91,6 +92,19 @@ pub fn keep_open<S>(
 		losses += 1;
 		opened = open();
 	}
+}
+
+/// How long to wait before one more period fits the queue the engine's drain
+/// accounting assumes (`None`: it fits now). Never more than a period, so the
+/// worker keeps checking on the stream. `periods` is the most that queue may
+/// hold, as `playback_drain_periods` reports it.
+pub fn queue_wait(queued: i64, periods: u32, config: DeviceConfig) -> Option<Duration> {
+	let period = config.period_samples() as i64;
+	let excess = queued - period * i64::from(periods - 1);
+	(excess > 0).then(|| {
+		Duration::from_secs_f64(excess.min(period) as f64 / f64::from(config.sample_rate))
+			.max(Duration::from_millis(1))
+	})
 }
 
 #[cfg(test)]
@@ -203,5 +217,19 @@ mod tests {
 		assert_eq!(progress.check(STARTED, 4, now + STALL_TIMEOUT / 2), Ok(()));
 		assert!(progress.check(STARTED, 4, now + STALL_TIMEOUT).is_err());
 		assert!(progress.check(STATE_DISCONNECTED, 5, now).is_err());
+	}
+
+	/// The emulator rounds the requested 1440-frame buffer up to 2180 frames,
+	/// more than the engine's drain accounting allows for.
+	#[test]
+	fn playback_queue_stays_within_the_drain_bound() {
+		const CONFIG: DeviceConfig = DeviceConfig { sample_rate: 48_000, period_ms: 10 };
+		// `AAudio`'s bound. Asking the host for its own would let a Linux
+		// machine's `PulseAudio` settings change the result.
+		const PERIODS: u32 = 3;
+		assert_eq!(queue_wait(960, PERIODS, CONFIG), None, "a third period fits");
+		assert_eq!(queue_wait(1200, PERIODS, CONFIG), Some(Duration::from_millis(5)));
+		assert_eq!(queue_wait(2180, PERIODS, CONFIG), Some(Duration::from_millis(10)));
+		assert_eq!(queue_wait(961, PERIODS, CONFIG), Some(Duration::from_millis(1)), "never spins");
 	}
 }
