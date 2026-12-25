@@ -53,4 +53,17 @@ describe("IrcBus receivers", () => {
 			error: 'Agent "Remote" has no live session.',
 		});
 	});
+
+	it("pairs a reply sent before the receiver returns with the successfully delivered question", async () => {
+		const registry = new AgentRegistry();
+		const bus = new IrcBus(registry);
+		for (const id of ["A", "B"]) registry.register({ id, displayName: id, kind: "sub", session: null });
+		bus.attachReceiver("A", () => {});
+		bus.attachReceiver("B", async () => {
+			await bus.send({ from: "B", to: "A", body: "main" });
+		});
+		await bus.send({ from: "A", to: "B", body: "which branch?" });
+		expect(bus.unansweredSends("A", 0)).toEqual([]);
+		expect(bus.unansweredSends("B", 0)).toMatchObject([{ to: "A", answerSeq: expect.any(Number) }]);
+	});
 });

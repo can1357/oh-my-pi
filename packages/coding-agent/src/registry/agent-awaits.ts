@@ -13,6 +13,13 @@
  */
 export const USER_AWAIT_ID = "@user";
 
+/** One current wait, as reported by `proc://`. Multiple rows for one waiter must all end. */
+export interface AgentWait {
+	waiter: string;
+	awaited: readonly string[];
+	since: number;
+}
+
 interface AwaitHold {
 	/** The block ends once any one of these finishes (or, for a {@link message} hold, messages the waiter). */
 	awaited: readonly string[];
@@ -48,6 +55,8 @@ export interface AwaitWaiter {
 export interface AgentAwaitsApi {
 	/** Record `waiter` blocked until the first of `awaited` finishes (or messages it); returns the release function. */
 	hold(waiter: string, awaited: readonly string[], options: AwaitHoldOptions): () => void;
+	/** Snapshot all direct waits in a single read, including from a worker. */
+	active(): AgentWait[];
 	/**
 	 * Whether `agent` cannot act on a message `target` sent it at `sentAt` until `target` finishes;
 	 * with `target` {@link USER_AWAIT_ID}, whether it cannot act on a message sent at `sentAt` until the user answers.
@@ -71,6 +80,14 @@ export interface AgentAwaitsApi {
 export class AgentAwaits implements AgentAwaitsApi {
 	readonly #holds = new Map<string, Set<AwaitHold>>();
 	readonly #listeners = new Set<() => void>();
+
+	active(): AgentWait[] {
+		const rows: AgentWait[] = [];
+		for (const [waiter, holds] of this.#holds) {
+			for (const { awaited, since } of holds) rows.push({ waiter, awaited, since });
+		}
+		return rows;
+	}
 
 	/**
 	 * Record `waiter` blocked until the first of `awaited` finishes, until the

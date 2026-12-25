@@ -119,7 +119,7 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 			),
 			...agents.map(
 				agent =>
-					`${badge(theme, "agent", agent.live ? "accent" : "warning")} ${theme.fg("toolOutput", safeText(agent.id))} ${theme.fg("dim", formatDuration(agent.ageMs))}`,
+					`${badge(theme, "agent", agent.live ? "accent" : "warning")} ${theme.fg("toolOutput", safeText(agent.id))} ${theme.fg("dim", agent.waiting ? safeText(agent.waiting) : formatDuration(agent.ageMs))}`,
 			),
 		];
 		const shown = expanded ? items : items.slice(0, COLLAPSED_ITEMS);

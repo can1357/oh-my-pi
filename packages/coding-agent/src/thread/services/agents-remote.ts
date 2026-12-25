@@ -57,6 +57,7 @@ class ForwardedListeners<A extends unknown[]> {
 export class RemoteAgentAwaits
 	extends remoteClass<AgentRegistryProtocol>()({
 		hold: ["callSync", "awaitsHold"],
+		active: ["callSync", "awaitsActive"],
 		blocksOn: ["callSync", "awaitsBlocksOn"],
 		blockedVia: ["callSync", "awaitsBlockedVia"],
 		waitersOn: ["callSync", "awaitsWaitersOn"],

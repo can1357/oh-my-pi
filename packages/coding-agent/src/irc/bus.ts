@@ -53,6 +53,11 @@ interface SendMark {
 	seq: number;
 	/** The message's opening text (see {@link excerptOf}), for notices that quote an ask or a promise. */
 	excerpt: string;
+	/** A registry name can be reused by a different agent, even within one millisecond. */
+	senderGeneration?: number;
+	recipientGeneration?: number;
+	/** It answered what the recipient had asked the sender; see {@link UnansweredSend.answerSeq}. */
+	answer?: boolean;
 }
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
@@ -78,6 +83,11 @@ export interface UnansweredSend {
 	ask: string;
 	/** Opening text of the agent's latest progress note since, when `promised`. */
 	promise?: string;
+	/**
+	 * Send sequence of a message that answered what the agent asked, so it may ask nothing back. Unset once `promised`. A message
+	 * that follows up on such an answer asks again: whoever asked first still waits for what it asked for.
+	 */
+	answerSeq?: number;
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
@@ -204,19 +214,10 @@ export class IrcBus implements IrcBusApi {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
-		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
+		const mark = this.#mark(message);
 		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
-			if (message.progress) {
-				this.#record(this.#lastProgress, message.from, message.to, mark);
-			} else {
-				this.#record(this.#lastSent, message.from, message.to, mark);
-				if (!message.broadcast) {
-					this.#record(this.#lastReply, message.from, message.to, mark);
-					if (!message.wakeRelay) this.#record(this.#lastDirect, message.from, message.to, mark);
-				}
-			}
-		}
+		if (receipt.outcome === "revived") mark.recipientGeneration = this.#registry.get(message.to)?.generation;
+		if (receipt.outcome !== "failed") this.#recordSend(message, mark);
 		return receipt;
 	}
 
@@ -240,27 +241,59 @@ export class IrcBus implements IrcBusApi {
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
-		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
+		const mark = this.#mark(message);
 		this.#enqueue(message);
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
-		if (message.progress) {
-			this.#record(this.#lastProgress, message.from, message.to, mark);
-		} else {
-			this.#record(this.#lastSent, message.from, message.to, mark);
-			this.#record(this.#lastReply, message.from, message.to, mark);
-			this.#record(this.#lastDirect, message.from, message.to, mark);
-		}
+		this.#recordSend(message, mark);
 		return message;
 	}
 
-	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
+	#mark({ from, to, ts, body }: IrcMessage): SendMark {
+		return {
+			ts,
+			seq: ++this.#sendSeq,
+			excerpt: excerptOf(body),
+			senderGeneration: this.#registry.get(from)?.generation,
+			recipientGeneration: this.#registry.get(to)?.generation,
+		};
+	}
+
+	#recordSend({ from, to, progress, broadcast, wakeRelay }: IrcMessage, mark: SendMark): void {
+		if (progress) {
+			this.#record(this.#lastProgress, from, to, mark);
+			return;
+		}
+		this.#record(this.#lastSent, from, to, mark);
+		if (broadcast) return;
+		if (!wakeRelay && this.#record(this.#lastDirect, from, to, mark)) {
+			// A receiver may reply before delivery returns. Pair the two successful
+			// messages in send order, even when the question settles last.
+			const reverse = this.#lastDirect.get(to)?.get(from);
+			if (reverse) {
+				if (reverse.seq < mark.seq) this.#pairAnswer(to, from, reverse, mark);
+				else this.#pairAnswer(from, to, mark, reverse);
+			}
+		}
+		this.#record(this.#lastReply, from, to, mark);
+	}
+
+	#pairAnswer(from: string, to: string, earlier: SendMark, later: SendMark): void {
+		const since = this.#registry.get(from)?.session?.runStartedAt ?? 0;
+		if (earlier.ts < since) return;
+		const question = this.#unanswered(from, to, earlier, later.seq);
+		if (question && question.answerSeq === undefined) later.answer = true;
+	}
+
+	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): boolean {
 		let sent = table.get(from);
 		if (!sent) {
 			sent = new Map();
 			table.set(from, sent);
 		}
 		// Deliveries can settle out of order; keep the latest send.
-		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
+		if ((sent.get(to)?.seq ?? 0) >= mark.seq) return false;
+		sent.set(to, mark);
+		return true;
 	}
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
@@ -295,15 +328,29 @@ export class IrcBus implements IrcBusApi {
 		const unanswered: UnansweredSend[] = [];
 		for (const [to, sent] of sends) {
 			if (sent.ts < sinceTs) continue;
-			const after = (table: Map<string, Map<string, SendMark>>) => (table.get(to)?.get(from)?.seq ?? 0) > sent.seq;
-			const promised = after(this.#lastProgress);
-			if (after(this.#lastReply) || (!promised && after(this.#lastJobReply))) continue;
-			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
-			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
-			if (promise !== undefined) row.promise = promise;
-			unanswered.push(row);
+			const row = this.#unanswered(from, to, sent);
+			if (row) unanswered.push(row);
 		}
 		return unanswered;
+	}
+
+	/** Was this direct message still open just before `before`? A parked launch may not have a ref yet. */
+	#unanswered(from: string, to: string, sent: SendMark, before = Infinity): UnansweredSend | undefined {
+		const sender = this.#registry.get(from);
+		const recipient = this.#registry.get(to);
+		if (sender && sent.senderGeneration !== undefined && sent.senderGeneration !== sender.generation) return;
+		if (recipient && sent.recipientGeneration !== undefined && sent.recipientGeneration !== recipient.generation)
+			return;
+		const after = (table: Map<string, Map<string, SendMark>>) => {
+			const seq = table.get(to)?.get(from)?.seq ?? 0;
+			return seq > sent.seq && seq < before;
+		};
+		const promised = after(this.#lastProgress);
+		if (after(this.#lastReply) || (!promised && after(this.#lastJobReply))) return;
+		const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
+		if (promised) row.promise = this.#lastProgress.get(to)?.get(from)?.excerpt;
+		else if (sent.answer) row.answerSeq = sent.seq;
+		return row;
 	}
 
 	/**

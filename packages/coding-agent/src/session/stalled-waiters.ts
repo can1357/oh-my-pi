@@ -46,7 +46,10 @@ export function stalledWaiters(
 	for (const { waiter, since, via } of blocked) {
 		if (via.length > 0) continue;
 		const ref = registry.get(waiter);
-		const ask = bus.unansweredSends(waiter, ref?.session?.runStartedAt ?? 0).find(send => send.to === agentId);
+		const ask = bus
+			.unansweredSends(waiter, ref?.session?.runStartedAt ?? 0)
+			// A subagent that answered its parent waits for the parent's next message, not for a reply.
+			.find(send => send.to === agentId && !(send.answerSeq !== undefined && ref?.parentId === agentId));
 		if (ask) {
 			if (!ask.promised) continue;
 			direct.set(waiter, {

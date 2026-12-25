@@ -256,6 +256,16 @@ async function idleText(waiting: Promise<WaitResult>) {
 
 const OWES_NONE = "no agent you messaged this run owes a reply";
 
+/** Both positions matter: a leading wait has no earlierSettled promise. */
+function batch(index: 0 | 1, earlier?: Promise<void>): AgentToolContext {
+	const names = index === 0 ? ["wait", "read"] : ["bash", "wait"];
+	const toolCalls = names.map(name => ({ id: name[0], name }));
+	const context: Pick<AgentToolContext, "toolCall"> = {
+		toolCall: { batchId: "batch", index, total: toolCalls.length, toolCalls, earlierSettled: () => earlier },
+	};
+	return context as AgentToolContext;
+}
+
 describe("wait", () => {
 	beforeEach(() => {
 		AgentRegistry.resetGlobalForTests();
@@ -1168,6 +1178,51 @@ describe("wait", () => {
 	});
 
 	describe("a reply wait", () => {
+		test("a leading wait leaves the read in its batch free to run while the parent is busy", async () => {
+			registerParentAndChild({ subagent: true });
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			const waiting = tool.execute("w", {}, undefined, undefined, batch(0));
+			const pending = await stillPending(waiting);
+			if (pending) await answer();
+			const result = await waiting;
+			expect(pending).toBe(false);
+			expect(result.details).toMatchObject({ op: "wait", jobs: [] });
+		});
+
+		test("a foreground result reaches the model before a reply wait, without spending the question", async () => {
+			const { child } = registerParentAndChild();
+			await ask();
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			const earlier = Promise.withResolvers<void>();
+			const waiting = tool.execute("w", {}, undefined, undefined, batch(1, earlier.promise));
+			expect(await stillPending(waiting)).toBe(true);
+			earlier.resolve();
+			const pending = await stillPending(waiting);
+			if (pending) await answer();
+			await waiting;
+			expect(pending).toBe(false);
+			expect(await blocksUntilAnswer(tool.execute("again", {}), child)).toMatchObject([{ body: "heliotrope" }]);
+		});
+
+		test("a preceding call that leaves a background job still delivers its result through the batched wait", async () => {
+			const manager = quietManager();
+			const earlier = Promise.withResolvers<void>();
+			const waiting = new WaitTool(session(manager)).execute(
+				"w",
+				{},
+				undefined,
+				undefined,
+				batch(1, earlier.promise),
+			);
+			const job = runningJob(manager);
+			earlier.resolve();
+			expect(await stillPending(waiting)).toBe(true);
+			job.resolve("built");
+			expect((await waiting).details?.jobs).toMatchObject([
+				{ id: job.id, status: "completed", resultText: "built" },
+			]);
+		});
+
 		interface Parties {
 			registry: AgentRegistryApi;
 			main: LiveSession;
@@ -1282,6 +1337,15 @@ describe("wait", () => {
 				expected: [progressNote, answered],
 			},
 			{
+				name: "an agent that promised a reply to the caller's answer keeps the wait blocking for it",
+				setup: async () => {
+					await answer("which codeword?");
+					await send("Child", "Main", "which of the two?");
+					await answer("on it", { progress: true });
+				},
+				expected: [{ body: "which codeword?" }, progressNote, answered],
+			},
+			{
 				name: "a broadcast from an agent not asked leaves the wait blocking",
 				setup: ({ registry }) => {
 					registry.register({ id: "Peer", displayName: "Peer", kind: "sub", parentId: "Main", session: null });
@@ -1351,8 +1415,115 @@ describe("wait", () => {
 			await answer("heliotrope", { wakeRelay });
 			expect(await received(waiting, child)).toMatchObject([{ from: "Main", body: "heliotrope", wakeRelay }]);
 			expect(await idleText(childWait())).toContain(OWES_NONE);
-			// A wake relay asks for no reply back.
-			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(wakeRelay ? 0 : 1);
+			// A wake relay asks for no reply back; an answer may.
+			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject(
+				wakeRelay ? [] : [{ to: "Child", answerSeq: expect.any(Number) }],
+			);
+		});
+
+		test("after answering an agent, the first wait says that no reply is owed and the next blocks for one", async () => {
+			const { child } = registerParentAndChild();
+			const tool = new WaitTool(session(new AsyncJobManager({}), "Child"));
+			await answer("which codeword?");
+			await send("Child", "Main", "which of the two?");
+			const told = await tool.execute("child-wait", {});
+			// News to act on, not an idle poll.
+			expect(told.useless).toBeUndefined();
+			expect(report(told)).toContain("`Main`");
+			expect(report(told)).toContain("owe you no reply");
+			// The answer asked back, so the caller insists.
+			const waiting = tool.execute("child-wait", {});
+			expect(await blocksUntilAnswer(waiting, child, "the first")).toMatchObject([
+				{ body: "which codeword?" },
+				{ body: "the first" },
+			]);
+		});
+
+		test("whoever asked first blocks for the outcome once it answered a question back", async () => {
+			const { main } = registerParentAndChild();
+			await answer("rename the codeword");
+			await send("Child", "Main", "to what?");
+			await answer("heliotrope");
+			const waiting = waitAs("Main");
+			expect(await stillPending(waiting)).toBe(true);
+			await send("Child", "Main", "renamed");
+			expect(await received(waiting, main)).toMatchObject([{ body: "to what?" }, { body: "renamed" }]);
+		});
+
+		test("a wait for an agent asked blocks although the caller only answered another one", async () => {
+			const { registry, child } = registerParentAndChild();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: new LiveSession().session });
+			await send("Peer", "Child", "which branch?");
+			await send("Child", "Peer", "main");
+			await ask();
+			expect(await blocksUntilAnswer(childWait(), child)).toMatchObject([{ from: "Peer" }, answered]);
+		});
+
+		test("an answer to another peer cannot hide a question left unanswered at turn end", async () => {
+			const { registry, main } = registerParentAndChild();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: new LiveSession().session });
+			await send("Peer", "Child", "which branch?");
+			await send("Child", "Peer", "main, which file?");
+			await ask();
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			const first = tool.execute("first", {});
+			expect(await stillPending(first)).toBe(true);
+			main.endTurn();
+			const text = await idleText(first);
+			expect(text).toContain("`Main` finished its turn without replying");
+			expect(text).toContain("`Peer`");
+			const again = tool.execute("again", {});
+			expect(await stillPending(again)).toBe(true);
+			await send("Peer", "Child", "auth.ts");
+			expect((await again).details?.interrupted).toBe(true);
+		});
+
+		test("a peer finishing without a reply does not silently turn a question into a wait for the parent", async () => {
+			const { registry } = registerParentAndChild({ subagent: true });
+			const peer = new LiveSession();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer.session });
+			await send("Child", "Peer", "which interface?");
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(true);
+			peer.endTurn();
+			const stuck = await stillPending(waiting);
+			if (stuck) await answer();
+			expect(report(await waiting)).toContain("`Peer` finished its turn without replying");
+		});
+
+		test("a replacement agent does not inherit the previous generation's question", async () => {
+			const { registry, child } = registerParentAndChild();
+			await answer("old question");
+			registry.register({ id: "Main", displayName: "Main", kind: "main", session: new LiveSession().session });
+			await ask();
+			expect(await blocksUntilAnswer(childWait(), child)).toMatchObject([{ body: "old question" }, answered]);
+		});
+
+		test("a new answer to the same peer in the same millisecond gets its own first wait", async () => {
+			registerParentAndChild();
+			vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			await answer("which branch?");
+			await send("Child", "Main", "main");
+			await tool.execute("first", {});
+			await answer("which file?");
+			await send("Child", "Main", "auth.ts");
+			const next = tool.execute("next", {});
+			if (await stillPending(next)) await answer();
+			expect(report(await next)).toContain("owe you no reply");
+		});
+
+		test("a subagent that answered its parent blocks for the parent's next message, though the wait it answered is still ending", async () => {
+			const { registry, child } = registerParentAndChild({ subagent: true });
+			await answer("which codeword? Then hold.");
+			registry.awaits.hold("Main", ["Child"], { interruptible: true });
+			// The hold began before the answer that ends it.
+			await Bun.sleep(2);
+			await send("Child", "Main", "heliotrope");
+			expect(await blocksUntilAnswer(childWait(), child, "go")).toMatchObject([
+				{ body: "which codeword? Then hold." },
+				{ body: "go" },
+			]);
 		});
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {
@@ -1595,14 +1766,29 @@ describe("wait", () => {
 					for (const run of runs) run.resolve("done");
 					return parentWait;
 				};
-				return { manager, finish };
+				return { manager, finish, parentWait };
 			}
+
+			test("a job wait wakes when its last independent child becomes blocked on the caller", async () => {
+				const { manager, finish, parentWait } = parentWaitsOn(["First", "Last"]);
+				const { awaits } = AgentRegistry.global();
+				const first = awaits.hold("First", ["Main"], { interruptible: false });
+				expect(await stillPending(parentWait)).toBe(true);
+				const last = awaits.hold("Last", ["First"], { interruptible: false });
+				try {
+					const result = await withTimeout(parentWait, 1000, "parent missed the new cycle");
+					expect(report(result)).toContain("`First` is waiting on you");
+					expect(manager.isDeliverySuppressed("First")).toBe(false);
+				} finally {
+					first();
+					last();
+					await finish();
+				}
+			});
 
 			test("the last subagent to wait is told at once, while the first waits as long as the other can finish", async () => {
 				const { manager, finish } = parentWaitsOn(["First", "Last"]);
-				// Last's answer still counts as a message First may reply to.
-				await send("First", "Last", "which interface?");
-				await send("Last", "First", "the one in auth.ts");
+				await send("Last", "First", "which interface?");
 				const firstWait = waitAs("First", manager);
 				expect(await stillPending(firstWait)).toBe(true);
 				const text = await idleText(waitAs("Last", manager));

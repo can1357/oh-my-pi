@@ -9,6 +9,9 @@
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - A subagent waiting for an answer no longer sits blocked for minutes after the agent it asked ended its turn without one: it is told at once, even while background work keeps that agent's run open.
+- An agent that calls `wait` after answering another agent's question is told that no reply is owed instead of sitting blocked until that agent finishes, and a parent about to stop is again reminded of a subagent that answered it and waits for its next message ([#24146](https://github.com/can1357/oh-my-pi/issues/24146)).
+- A `wait` for a message no longer holds up other calls in its batch. Parents now hear when all their jobs become blocked on them, and `proc://` shows who each agent is waiting for and for how long ([#24146](https://github.com/can1357/oh-my-pi/issues/24146)).
+
 ### Added
 
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))

@@ -106,6 +106,25 @@ async function mainSession(id: string, turn?: Promise<void>, asyncJobManager?: A
 }
 
 describe("wait on a worker", () => {
+	it("shows a peer's wait in the worker's proc listing even without an owned job", async () => {
+		const { probe, crashed } = await startWorker({ agents: true });
+		const registry = AgentRegistry.global();
+		const turn = Promise.withResolvers<void>();
+		const session = await mainSession("Peer", turn.promise);
+		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session, status: "running" });
+		const prompting = session.prompt("status?");
+		const release = registry.awaits.hold("Peer", ["Worker"], { interruptible: true, message: true });
+		try {
+			await waitFor(() => session.isStreaming);
+			const listing = await Promise.race([probe("proc"), crashed]);
+			expect(listing).toMatch(/Peer .*waiting on Worker for /);
+		} finally {
+			release();
+			turn.resolve();
+			await prompting;
+		}
+	});
+
 	it(
 		"keeps the worker and finishes the wait when main answers a progress tick's job read late",
 		async () => {

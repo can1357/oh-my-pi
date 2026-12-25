@@ -146,6 +146,17 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(runEvents).toEqual(["pause:true", "end"]);
 	});
 
+	it("names a child that answered Main's question and waits for its next message", async () => {
+		registerRunningChild();
+		bus.park({ from: "Main", to: "Child", body: "Which file did you pick? Then hold for my go." });
+		bus.park({ from: "Child", to: "Main", body: "auth.ts" });
+		childAwaitsMain();
+		await promptUntilIdle("Hold the child, then stop");
+
+		expect(modelCalls).toBe(2);
+		expect(stallNotices()).toEqual([expect.stringContaining("waiting for your next message")]);
+	});
+
 	it("names children that wait on each other in a ring and on Main once no other child can wake it", async () => {
 		const ring = ["A", "B", "C"];
 		for (const [i, id] of ring.entries()) {
@@ -220,6 +231,10 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	}
 
 	it("tells a child at once that Main's turn ended without the answer it waits for, though the run stays open", async () => {
+		// Main owes the output of this run to another waker, not to Child.
+		const relay = Promise.withResolvers<void>();
+		session.trackIrcReply(relay.promise, ["Peer"]);
+		cleanup.push(relay.resolve);
 		const turn = Promise.withResolvers<void>();
 		duringTurn = () => turn.promise;
 		const { ended } = await childWaitsForAnswer();
@@ -236,7 +251,7 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	it("keeps a child waiting for the output relayed to it once the paused run of an agent it woke ends", async () => {
 		// The task executor owes whoever woke a subagent the output of the run that message started.
 		const relay = Promise.withResolvers<void>();
-		session.trackIrcReply(relay.promise);
+		session.trackIrcReply(relay.promise, ["Child"]);
 		const turn = Promise.withResolvers<void>();
 		duringTurn = () => turn.promise;
 		const { ended, idle, received } = await childWaitsForAnswer();
@@ -244,6 +259,10 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		turn.resolve();
 		await idle;
 		expect(runStates).toEqual(["running", "paused"]);
+		// An unrelated wait changes the graph before the task executor relays the output.
+		const release = registry.awaits.hold("Other", ["Peer"], { interruptible: true });
+		release();
+		await Bun.sleep(0);
 		await bus.send({ from: "Main", to: "Child", body: "auth.ts", wakeRelay: true });
 		relay.resolve();
 		expect((await ended).details).toMatchObject({ interrupted: true });

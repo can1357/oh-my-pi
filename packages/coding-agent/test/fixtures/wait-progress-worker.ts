@@ -1,6 +1,8 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../../src/config/settings";
+import { parseInternalUrl } from "../../src/internal-urls/parse";
+import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
@@ -45,6 +47,7 @@ const probe: WaitProbe = async (op, ...args) => {
 			} as unknown as ToolSession;
 			return resultText(await new WaitTool(session).execute("wait", {}, undefined, () => firstUpdate.resolve()));
 		}
+		case "proc":
 		case "replyWait": {
 			// A reply wait of `Worker` on the agents it asked, reading the registry and bus on main.
 			const session = {
@@ -53,6 +56,8 @@ const probe: WaitProbe = async (op, ...args) => {
 				agentRegistry: AgentRegistry.global(),
 				getAgentId: () => "Worker",
 			} as unknown as ToolSession;
+			if (op === "proc")
+				return (await new ProcProtocolHandler().resolve(parseInternalUrl("proc://"), { session })).content;
 			return resultText(await new WaitTool(session).execute("reply-wait", {}));
 		}
 		case "awaitFirstUpdate":

@@ -17310,19 +17310,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.waitForReplies();
 	}
 
-	/** Whether a message from `from` still waits here for a turn of its own (a reply can still come). */
+	/** Whether a message from `from` still awaits a turn or its automatic reply. */
 	hasQueuedIrcFrom(from: string): boolean {
 		return this.#irc.hasQueuedFrom(from);
 	}
 
-	/** Senders with an IRC message still queued here for a turn of its own. */
+	/** Senders still awaiting a turn or its automatic reply. */
 	queuedIrcSenders(): string[] {
 		return this.#irc.queuedSenders();
 	}
 
 	/** Registers an in-flight IRC wake-turn relay. */
-	trackIrcReply(pending: Promise<void>): void {
-		this.#irc.trackReply(pending);
+	trackIrcReply(pending: Promise<void>, senders: readonly string[] = []): void {
+		this.#irc.trackReply(pending, senders);
 	}
 
 	/**

@@ -165,7 +165,7 @@ export interface AgentSessionHandle {
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview;
 	/** Session-local general-purpose agents pinned to user-tagged models. */
 	getSessionAgents(): AgentDefinition[];
-	/** Whether a message from `from` still waits for a turn of its own. */
+	/** Whether a message from `from` still awaits a turn or its automatic reply. */
 	hasQueuedIrcFrom(from: string): boolean;
 	/** Whether a queued IRC message, injected as a user turn at the next step boundary, ends a `wait`. */
 	hasIrcInterrupts(): boolean;

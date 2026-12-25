@@ -247,7 +247,7 @@ export interface SessionMirrorState {
 	runStartedAt: number | undefined;
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
-	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
+	/** Senders still awaiting a turn or its automatic reply (backs `hasQueuedIrcFrom`). */
 	ircQueuedFrom: string[];
 	isPaused: boolean;
 	streamMessage: AgentMessage | null;

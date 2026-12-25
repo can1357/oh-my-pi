@@ -30,7 +30,9 @@ import {
 	stopService,
 } from "../launch/services";
 import { AGENT_KILL_LABEL } from "../session/messages";
-import type { ProcReadDetails } from "../tools/details/proc-render";
+import type { ProcReadDetails, ProcRow } from "../tools/details/proc-render";
+import type { AgentActivitySnapshot, JobSnapshot } from "../tools/details/wait";
+import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import procPromptDoc from "../prompts/internal-urls/proc.md" with { type: "text" };
 import procReferenceDoc from "../prompts/internal-urls/proc-reference.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -108,6 +110,23 @@ function runningJobOfAgent(jobs: readonly AsyncJob[], agentId: string): AsyncJob
 /** A job's status as listed: a running job still waiting for its execution slot (a spawn behind `task.maxConcurrency`) is `queued`. */
 function jobState(job: AsyncJob): string {
 	return job.status === "running" && job.queued ? "queued" : job.status;
+}
+
+/** Read the graph once, keyed by agent id rather than a potentially suffixed job id. */
+function procWaits(session: ToolSession) {
+	const waits = new Map<string, string>();
+	const now = Date.now();
+	for (const { waiter, awaited, since } of session.agentRegistry?.awaits.active() ?? []) {
+		const ids = awaited.map(id => (id === USER_AWAIT_ID ? "the user" : id)).join(" or ");
+		const wait = `waiting on ${ids} for ${formatDuration(Math.max(0, now - since))}`;
+		const prior = waits.get(waiter);
+		waits.set(waiter, prior ? `${prior} and ${wait}` : wait);
+	}
+	return <T extends JobSnapshot | AgentActivitySnapshot>(row: T): ProcRow<T> => {
+		const id = "status" in row ? row.status === "running" && row.agentUrlId : row.live && row.id;
+		const waiting = id && waits.get(id);
+		return waiting ? { ...row, waiting } : row;
+	};
 }
 
 function textResource(
@@ -381,7 +400,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			: { services: [], error: undefined };
 		if (!id) {
 			const now = Date.now();
-			const snapshots = snapshotJobs(session, jobs);
+			const withWait = procWaits(session);
+			const snapshots = snapshotJobs(session, jobs).map(withWait);
+			const agents = runningAgentsOutsideJobs(session).map(withWait);
 			const rows = [
 				...jobs.map((job, index) => {
 					const duration =
@@ -390,18 +411,19 @@ export class ProcProtocolHandler implements ProtocolHandler {
 							: `in ${formatDuration(job.endTime - job.startTime)}`;
 					const progress = runningTaskProgressSuffix(snapshots[index], { duration: false });
 					const intent = job.intent ? `${job.intent} — ` : "";
-					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
+					const waiting = snapshots[index].waiting;
+					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${waiting ? `${waiting} — ` : ""}${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
 				}),
-				...runningAgentsOutsideJobs(session).map(
+				...agents.map(
 					agent =>
-						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
+						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.waiting ?? agent.activity ?? "agent"}${agentStaleNote(agent)}`,
 				),
 				...services.map(service => serviceStatus(service)),
 				...(servicesError ? [`Services unavailable (daemon): ${servicesError}`] : []),
 			];
 			return textResource(url, rows.join("\n") || "No background jobs or services.", undefined, true, {
 				jobs: snapshots,
-				agents: runningAgentsOutsideJobs(session),
+				agents,
 				daemons: services,
 			});
 		}
@@ -421,9 +443,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			);
 		}
 		if (job) {
-			const snapshot = snapshotJobs(session, [job])[0];
+			const snapshot = procWaits(session)(snapshotJobs(session, [job])[0]);
 			const lines = [
-				`${job.id} [${job.type}] — ${jobState(job)} — ${job.intent ? `${job.intent} — ` : ""}${job.label}${runningTaskProgressSuffix(snapshot, { duration: true })}`,
+				`${job.id} [${job.type}] — ${jobState(job)} — ${snapshot.waiting ? `${snapshot.waiting} — ` : ""}${job.intent ? `${job.intent} — ` : ""}${job.label}${runningTaskProgressSuffix(snapshot, { duration: true })}`,
 			];
 			if (job.resultText) lines.push(job.resultText);
 			if (job.errorText) lines.push(`Error: ${job.errorText}`);
@@ -443,15 +465,17 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				log: lines.slice(1).join("\n"),
 			});
 		}
-		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
-		if (agent)
+		const running = runningAgentsOutsideJobs(session).find(item => item.id === id);
+		if (running) {
+			const agent = procWaits(session)(running);
 			return textResource(
 				url,
-				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
+				`${agent.id} [task] — running — ${agent.waiting ?? agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
 				undefined,
 				false,
 				{ agents: [agent] },
 			);
+		}
 		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
 		if (evicted) return textResource(url, describeEvictedJob(evicted));
 		if (servicesError)
