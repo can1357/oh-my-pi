@@ -10,7 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { formatReadUrlHeader, isFailedReadUrlMethod } from "../../tools/details/fetch";
+import { formatReadUrlHeader, isFailedReadUrlMethod, LITERAL_URL_NOTE_PREFIX } from "../../tools/details/fetch";
 import { parseLineRanges } from "../../tools/line-ranges";
 import { formatFullOutputReference, type OutputMeta } from "../../tools/output-meta-format";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
@@ -164,7 +164,7 @@ function ErrorText(props: { readonly message: string }): JSXNode {
 /** Only whole-page reads carry the fetch header; ranges can start anywhere in the document. */
 function contentBody(text: string, details: ReadUrlDetails): string {
 	const { notes } = details;
-	const header = notes[0]?.startsWith("Read the literal URL ")
+	const header = notes[0]?.startsWith(LITERAL_URL_NOTE_PREFIX)
 		? `[${notes[0]}]\n${formatReadUrlHeader(details, notes.slice(1))}`
 		: formatReadUrlHeader(details, notes);
 	// Successful nonempty raw reads are verbatim, even if the document resembles a wrapped page.

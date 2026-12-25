@@ -19,6 +19,9 @@ export function isFailedReadUrlMethod(method: string): boolean {
 	return method === "failed" || method === "blocked";
 }
 
+/** Starts the note, listed first, of a read whose `:selector` turned out to be part of the URL. */
+export const LITERAL_URL_NOTE_PREFIX = "Read the literal URL";
+
 /** The prefix of a wrapped URL read, omitted from the card's content preview. */
 export function formatReadUrlHeader(
 	{ finalUrl, contentType, method }: Pick<ReadUrlToolDetails, "finalUrl" | "contentType" | "method">,

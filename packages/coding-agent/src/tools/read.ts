@@ -98,7 +98,7 @@ import {
 	type ReadUrlEntry,
 	readUrlEntryResult,
 } from "./fetch";
-import { isFailedReadUrlMethod } from "./details/fetch";
+import { isFailedReadUrlMethod, LITERAL_URL_NOTE_PREFIX } from "./details/fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
@@ -2600,7 +2600,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const literal = async (reason: string) => {
 					const literalEntry = await fetchReadUrl(this.session, { path: readPath, raw: false }, signal);
 					if (isFailedReadUrlMethod(literalEntry.details.method)) throw new ToolError("literal URL fetch failed");
-					const note = `Read the literal URL ${readPath} (selector included) because ${parsedUrlTarget.path} ${reason}`;
+					const note = `${LITERAL_URL_NOTE_PREFIX} ${readPath} (selector included) because ${parsedUrlTarget.path} ${reason}`;
 					return readUrlEntryResult(this.session, {
 						...literalEntry,
 						details: { ...literalEntry.details, notes: [note, ...literalEntry.details.notes] },
