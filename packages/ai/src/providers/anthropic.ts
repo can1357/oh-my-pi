@@ -5012,8 +5012,11 @@ function encodeAnthropicMessages(
 		while (next >= 0 && next < params.length && controlParams.has(params[next])) next += step;
 		return next;
 	};
-	if (developerParams.length > 0 && model.compat.supportsMidConversationSystem) {
+	if (developerParams.length > 0) {
 		for (const developer of developerParams.toReversed()) {
+			// Tool-change blocks only exist on `system`: an endpoint that takes them takes that role too.
+			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
+			if (!hasToolChanges && !model.compat.supportsMidConversationSystem) continue;
 			const idx = developer.index;
 			const followsUser = params[skipControls(idx, -1)]?.role === "user";
 			const nextIndex = skipControls(idx, 1);
@@ -5029,7 +5032,6 @@ function encodeAnthropicMessages(
 
 			const turnScoped = developer.payload?.clearAt === "next_user_message" && model.compat.supportsTurnScopedSystem;
 			const hasEffort = developer.payload?.effort !== undefined && model.compat.supportsPerMessageEffort;
-			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
 			const effortConfig = hasEffort ? { output_config: { effort: developer.payload?.effort } } : {};
 			if (turnScoped && (hasEffort || hasToolChanges)) {
 				const blocks =

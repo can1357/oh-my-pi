@@ -244,13 +244,17 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		},
 	);
 
-	describe("an Anthropic Messages client's own tool changes on an endpoint not known to take them", () => {
+	describe("an Anthropic Messages client's own tool changes through a custom endpoint", () => {
 		const schema = { type: "object", properties: {} };
 		const change = (type: "tool_addition" | "tool_removal", name: string) => ({
 			type,
 			tool: { type: "tool_reference", name },
 		});
-		const request = async (system: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+		const request = async (
+			system: Record<string, unknown>,
+			extra: Record<string, unknown> = {},
+			spec: Partial<ModelSpec<"anthropic-messages">> = {},
+		) => {
 			const { context, options } = parseRequest({
 				model: "claude-opus-5-6",
 				max_tokens: 1024,
@@ -268,7 +272,7 @@ describe("Anthropic preserved-thinking request shaping", () => {
 				...extra,
 			});
 			const toolChoice = options.toolChoice === "auto" ? "auto" : undefined;
-			const model = makeAnthropicModel("claude-opus-5-6", { baseUrl: "https://proxy.example" });
+			const model = makeAnthropicModel("claude-opus-5-6", { baseUrl: "https://proxy.example", ...spec });
 			let payload: CapturedPayload = {};
 			await withEnv({ ANTHROPIC_BASE_URL: undefined }, async () => {
 				payload = await capturePayload(model, { isOAuth: false, toolChoice }, context);
@@ -308,6 +312,21 @@ describe("Anthropic preserved-thinking request shaping", () => {
 
 			expect(payload.tools ?? []).toEqual([]);
 			expect(payload.tool_choice).toBeUndefined();
+		});
+
+		it.each<[string, Array<Record<string, unknown>>]>([
+			["alone", swap],
+			["beside text", [{ type: "text", text: "Be brief." }, ...swap]],
+		])("go out in a system message for a custom provider id configured to take them: %s", async (_, content) => {
+			const payload = await request(
+				{ content },
+				{},
+				{ provider: "corp-proxy", compat: { supportsMidConversationToolChanges: true } },
+			);
+
+			expect(payload.messages?.map(message => message.role)).toEqual(["user", "assistant", "user", "system"]);
+			expect(payload.messages?.at(-1)?.content).toMatchObject(content);
+			expect(payload.tools?.map(tool => tool.defer_loading === true)).toEqual([false, true, true]);
 		});
 	});
 
