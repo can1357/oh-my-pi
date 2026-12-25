@@ -80,6 +80,12 @@ export interface ChatCompletionContentPartInputAudioInputAudio {
 	format: "wav" | "mp3";
 }
 
+/** Inline video as the hosts that take it over Chat Completions expect it; not part of OpenAI's own API. */
+export interface ChatCompletionContentPartVideoUrl {
+	video_url: { url: string };
+	type: "video_url";
+}
+
 export interface ChatCompletionContentPartFile {
 	file: ChatCompletionContentPartFileFile;
 	type: "file";
@@ -102,6 +108,7 @@ export type ChatCompletionContentPart =
 	| ChatCompletionContentPartText
 	| ChatCompletionContentPartImage
 	| ChatCompletionContentPartInputAudio
+	| ChatCompletionContentPartVideoUrl
 	| ChatCompletionContentPartFile;
 
 export interface ChatCompletionMessageFunctionToolCall {
