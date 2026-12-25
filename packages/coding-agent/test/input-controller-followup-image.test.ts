@@ -114,6 +114,12 @@ describe("InputController.handleFollowUp image forwarding", () => {
 		expect(blank.session.prompt).not.toHaveBeenCalled();
 		expect(blank.editor.text()).toBe(" \n ");
 
+		const blankBlock = followUp(true, "", []);
+		blankBlock.editor.insertTextAttachment("\n".repeat(12));
+		await blankBlock.run();
+		expect(blankBlock.session.prompt).not.toHaveBeenCalled();
+		expect(blankBlock.editor.chipRanges()).toHaveLength(1);
+
 		const block = followUp(true, "", []);
 		block.editor.insertTextAttachment("line one\nline two");
 		await block.run();

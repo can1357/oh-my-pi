@@ -2919,8 +2919,7 @@ export class InputController {
 			void this.handleFollowUp(key);
 		});
 		if (waits) return;
-		// Every attachment has a chip in the text, so blank text is no message.
-		if (composer.text().trim() === "") return;
+		if (!composer.hasMessage()) return;
 		if (key !== undefined) composer.queueKeyRest.start(key);
 		const captured = this.#captureDraft(composer.expandedText().trim(), composer.richText());
 		let { text, richText, images, imageLinks } = captured;

@@ -324,6 +324,18 @@ export function richTextToLlmText(rich: RichText, context: RichTextLlmContext = 
 	return obfuscator?.obfuscates() ? obfuscator.obfuscate(text) : text;
 }
 
+/**
+ * Whether `rich` sends only whitespace: no text, and no chip but unwrapped pastes that are blank themselves.
+ * Unlike an empty {@link richTextToLlmText}, a secret counts as content also where its placeholder is unknown.
+ */
+export function isBlankRichText(rich: RichText): boolean {
+	return flattenRichText(rich).every(part => {
+		if (typeof part === "string") return part.trim() === "";
+		if (part.type === "md") return part.data.trim() === "";
+		return part.type === "paste" && !part.wrapped && isBlankRichText(part.content);
+	});
+}
+
 /** Session-bound lookup turning model-emitted `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` tokens back into atoms. */
 export interface ProviderWireResolver {
 	resolveAtom(kind: Exclude<WireReferenceKind, "SEC">, n: number): RichTextAtom | undefined;

@@ -87,9 +87,9 @@ Tool cards are the audit trail between your prompt and the final answer.
 
 When your approval policy requires confirmation, omp pauses before the action and displays the command, path, or diff preview.
 
-- Press `Ctrl+Enter` or `Ctrl+Q` to approve, or use the on-screen picker choices to approve or reject.
+- With an empty composer, press `Ctrl+Enter` or `Ctrl+Q` to approve, or use the on-screen picker choices to approve or reject.
 - Press `Escape` to cancel without approving.
-- The composer stays usable while an approval prompt is pending.
+- The composer stays usable while an approval prompt is pending. With a message in it, `Ctrl+Enter` or `Ctrl+Q` queues the message and the call keeps waiting.
 
 The default **Yolo** mode runs ordinary reads, edits, and shell commands without asking. See [Tool approvals](/docs/approvals) to switch to **Always ask** or **Ask and remember**.
 

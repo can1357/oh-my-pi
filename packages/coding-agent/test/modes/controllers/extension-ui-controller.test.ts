@@ -881,6 +881,12 @@ describe("ExtensionUiController tool approval", () => {
 				"line one\nline two",
 			],
 			["an image alone", composer => composer.attachImage(image), "<IMG"],
+			[
+				// Its text is filled in only when the session sends it.
+				"a protected secret alone",
+				composer => composer.insertRichText([{ type: "secret", id: "paste-1", ephemeral: true, n: 1 }]),
+				"",
+			],
 		])("queues %s from before the prompt and leaves the call waiting", async (_name, draft, sent) => {
 			const { h, pending, queued } = queueing(draft);
 			h.press(key);
@@ -1199,6 +1205,19 @@ describe("ExtensionUiController tool approval", () => {
 			h.press(key);
 			expect(await pending).toBe("once");
 			expect(queued).not.toHaveBeenCalled();
+		});
+
+		it("treats a collapsed paste of only line breaks as an empty composer", async () => {
+			const { h, pending, queued } = queueing();
+			h.term.paste("\n".repeat(12));
+			expect(h.composer.chipRanges()).toHaveLength(1);
+			expect(h.screen()).toContain(" approve");
+			expect(h.screen()).not.toContain(" queue");
+			h.press(key);
+			await flushMicrotasks();
+			expect(queued).not.toHaveBeenCalled();
+			expect(h.approvalSlot()).toBe(false);
+			expect(await pending).toBe("once");
 		});
 
 		it("does not approve on Enter or deny on Ctrl+C with only whitespace in the composer", async () => {

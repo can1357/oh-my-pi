@@ -78,6 +78,7 @@ import {
 	compactAudioAtoms,
 	compactImageAtoms,
 	formatAtomChip,
+	isBlankRichText,
 	legacyTextToRichText,
 	richTextToLlmText,
 	richTextToPlainCopy,
@@ -1289,6 +1290,14 @@ export class Composer {
 		const key = atom.image ?? atom.audio;
 		const progress = key && this.#loads.get(key);
 		return progress ? (progress() ?? null) : undefined;
+	}
+
+	/**
+	 * Whether the draft holds a message to queue (reactive): not only whitespace, typed or in a collapsed paste.
+	 * Every attachment has a chip; an image slot without one is a removed image kept for undo.
+	 */
+	hasMessage(): boolean {
+		return !isBlankRichText(this.richText());
 	}
 
 	/** Transient routing/provider projection; never use for UI display or prompt history. */
