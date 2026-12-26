@@ -124,6 +124,7 @@ const INLINE_MEDIA_APIS: Partial<Record<Api, true>> = {
 	"google-vertex": true,
 	"google-interactions": true,
 	"openai-completions": true,
+	openrouter: true,
 };
 
 /** Whether the transport carrying `model` sends inline audio. */
