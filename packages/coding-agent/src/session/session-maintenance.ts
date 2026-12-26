@@ -608,7 +608,7 @@ export interface SessionMaintenanceHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
-		/** The current turn is over: the continuation is for a queued message. */
+		/** For a queued message, not to go on with a failed turn. */
 		startsTurn?: boolean;
 		onSkip?: (
 			reason:

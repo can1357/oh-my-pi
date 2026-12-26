@@ -140,7 +140,7 @@ describe("Fork from here", () => {
 	let jobs: AsyncJobManager;
 	let job: PromiseWithResolvers<string>;
 	/** The extension's answer to the next `session_stop`, once. */
-	let stopHook: (() => Promise<{ decision: "block"; reason: string }>) | undefined;
+	let stopHook: (() => Promise<{ decision: "block"; reason: string } | undefined>) | undefined;
 	let runtime: ExtensionRuntime;
 	let extension: Extension;
 	const h = useModeHarness({
@@ -524,6 +524,106 @@ describe("Fork from here", () => {
 		await fork;
 		await turn;
 		expect(s.forked()).toBe(true);
+	});
+
+	/** Starts "second prompt" while the last turn, one that a background message started, is still in its maintenance. */
+	async function runDuringMaintenance() {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(h.session.goalRuntime, "onAgentEnd").mockImplementationOnce(() => {
+			reached.resolve();
+			return gate.promise;
+		});
+		h.session.yieldQueue.register<string>("test-result", {
+			build: ([content]) => ({ role: "custom", customType: "test-result", content, display: false, timestamp: 1 }),
+		});
+		h.session.yieldQueue.enqueue("test-result", "done");
+		await reached.promise;
+		await until(() => !h.session.isStreaming, "the background turn kept the session", 2000);
+		return { ...(await run("second prompt")), finishMaintenance: gate.resolve };
+	}
+
+	it("keeps a running turn's question when an earlier turn's maintenance finishes late", async () => {
+		replies = [{ content: ["one"] }, { content: ["seen"] }];
+		const s = await start();
+		const { turn, finishMaintenance } = await runDuringMaintenance();
+		const hooked = Promise.withResolvers<void>();
+		stopHook = async () => {
+			hooked.resolve();
+			return undefined;
+		};
+
+		const fork = s.fork();
+		await questionOpens();
+		finishMaintenance();
+		await hooked.promise;
+		await h.term.settle();
+		expect(asked(h.term.screen())).toBe(true);
+		h.term.press("enter");
+		await fork;
+		await turn;
+
+		expect(s.forked()).toBe(true);
+	});
+
+	it("keeps a running turn's question when an interrupted prompt unwinds late", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		const setup = Promise.withResolvers<string>();
+		vi.spyOn(h.modelRegistry, "getApiKey").mockReturnValueOnce(setup.promise);
+		const interrupted = h.session.prompt("interrupted prompt");
+		await until(() => h.session.isStreaming, "the prompt never started", 2000);
+		await h.session.abort();
+		// The second prompt starts while another abort finishes, which then takes its bracket out of the count.
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(h.session.goalRuntime, "onTaskAborted").mockImplementationOnce(() => {
+			reached.resolve();
+			return gate.promise;
+		});
+		const aborting = h.session.abort();
+		await reached.promise;
+		const { turn } = await run("second prompt");
+		gate.resolve();
+		await aborting;
+
+		const fork = s.fork();
+		await questionOpens();
+		setup.resolve("test-key");
+		await interrupted;
+		await h.term.settle();
+		expect(asked(h.term.screen())).toBe(true);
+		h.term.press("enter");
+		await fork;
+		await turn;
+
+		expect(s.forked()).toBe(true);
+	});
+
+	it("leaves the next turn alone when a project move holds the Yes until the asked turn ended", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		await run("second prompt");
+		await h.session.followUp("queued prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		h.session.holdProjectMoveInput();
+		try {
+			h.term.press("enter");
+			await questionCloses();
+			reply.resolve({ content: ["two"] });
+			await modelReached(calls);
+		} finally {
+			h.session.releaseProjectMoveInput();
+		}
+		await fork;
+
+		expect(s.forked()).toBe(false);
+		expect(h.session.isStreaming).toBe(true);
+		expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
 	});
 
 	it("takes the question down when the turn ends but its run waits for a background job", async () => {

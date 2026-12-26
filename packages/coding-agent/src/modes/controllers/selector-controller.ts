@@ -2029,12 +2029,12 @@ export class SelectorController {
 				{ signal: turnEnd },
 				{ kind: "user" },
 			);
-			if (turnEnd.aborted) {
-				this.ctx.showStatus("The turn ended before you answered. Choose Fork from here again to fork");
+			const stopped = confirmed && this.ctx.session === session && (await session.abortTurn(turnEnd));
+			if (!stopped) {
+				if (turnEnd.aborted)
+					this.ctx.showStatus("The turn ended before you answered. Choose Fork from here again to fork");
 				return;
 			}
-			if (!confirmed || this.ctx.session !== session) return;
-			await session.abort();
 		}
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
