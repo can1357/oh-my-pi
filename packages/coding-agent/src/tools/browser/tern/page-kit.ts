@@ -177,7 +177,7 @@ export interface TernKitApi {
 	 * the frame element or an ancestor is scaled, rotated or skewed (points inside cannot be mapped).
 	 */
 	frameOrigin(index: number): { x: number; y: number } | null;
-	/** Whether body text (or `root`'s text) contains — or with `exact`, equals — `text` after trimming. */
+	/** Whether body text (or `root`'s text) contains (ignoring case) — or with `exact`, equals — `text` after trimming. */
 	hasText(text: string, root: TernSelector | null, exact: boolean): boolean;
 	/** Viewport and scroll metrics. */
 	geometry(): TernGeometry;
@@ -1127,7 +1127,10 @@ const kit = {
 			content = document.body ? document.body.innerText || "" : "";
 		}
 		const candidate = String(content).trim();
-		return exact ? candidate === text : candidate.includes(text);
+		if (exact) return candidate === text;
+		// Match with /iu so Unicode case equivalents (e.g. Σ/σ/ς and Μ/µ) fold alike.
+		const escaped = text.replace(/[.*+?^$()[\]{}|\\]/g, "\\$&");
+		return new RegExp(escaped, "iu").test(candidate);
 	},
 	geometry: () => ({
 		innerWidth,
