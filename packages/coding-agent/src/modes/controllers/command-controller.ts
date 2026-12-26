@@ -1582,9 +1582,13 @@ export class CommandController {
 		const tern = resolveTernPane(this.#forkTerminalDependencies.environment());
 		if (tern && (await this.#forkIntoTern(tern, "pane")) === undefined) return;
 
+		await this.forkInPlace();
+	}
+
+	async forkInPlace(options?: { requireIdle: true }): Promise<boolean> {
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
-		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		if (!options?.requireIdle && this.ctx.session.isStreaming) await this.ctx.session.abort();
 		this.ctx.clearWorking();
 
 		// After a `/fork`, the current session ID is changed to the forked one,
@@ -1593,10 +1597,10 @@ export class CommandController {
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
-		const success = await this.ctx.session.fork();
+		const success = options ? await this.ctx.session.fork(undefined, options) : await this.ctx.session.fork();
 		if (!success) {
 			this.ctx.showError("Fork failed (session not persisted or cancelled)");
-			return;
+			return false;
 		}
 
 		this.ctx.statusLine.refresh();
@@ -1610,6 +1614,7 @@ export class CommandController {
 		);
 		const modelPresetWarning = unsavedModelPresetWarning(this.ctx.settings);
 		if (modelPresetWarning) this.ctx.showWarning(modelPresetWarning);
+		return true;
 	}
 
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {

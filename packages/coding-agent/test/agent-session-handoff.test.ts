@@ -1,3 +1,4 @@
+import { tuiSlash } from "./helpers/codingagen-29";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -239,6 +240,51 @@ describe("AgentSession handoff", () => {
 		await session?.dispose();
 		await tempDir.remove().catch(() => {});
 		vi.restoreAllMocks();
+	});
+
+	it.each([
+		["success", HANDOFF_TEXT],
+		["failure", "not a handoff"],
+	])("keeps the parent resumable after forked handoff %s (#23923)", async (outcome, text) => {
+		await session.flushToDisk();
+		const parent = session.sessionId;
+		const sourceFile = session.sessionFile!;
+		const original = await Bun.file(sourceFile).text();
+		const spy = mockHandoff(text);
+		const finished = Promise.withResolvers<string>();
+		const h = tuiSlash({
+			session,
+			viewSession: session,
+			sessionManager,
+			forkForHandoff: () => session.fork(undefined, { requireIdle: true }),
+			handleCompactCommand: async (focus: string | undefined, mode: "handoff") => {
+				try {
+					await session.compact(focus, { mode });
+					finished.resolve("ok");
+					return "ok";
+				} catch (error) {
+					finished.resolve(String(error));
+					return "failed";
+				}
+			},
+		});
+		expect(await h.run("/handoff --fork keep tests")).toBe(true);
+		const result = await finished.promise;
+		await drainMaintenance();
+		await session.flushToDisk();
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(session.sessionId).not.toBe(parent);
+		expect(sessionManager.getHeader()?.parentSession).toBe(parent);
+		expect(await Bun.file(sourceFile).text()).toBe(original);
+		if (outcome === "success") {
+			expect(result).toBe("ok");
+			expect(lastCompaction().summary).toContain(HANDOFF_TEXT);
+			expect(await Bun.file(session.sessionFile!).text()).toContain("compaction");
+		} else {
+			expect(result).toContain("invalid document");
+			expect(hasCompaction()).toBe(false);
+			expect(sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(2);
+		}
 	});
 
 	it.each([

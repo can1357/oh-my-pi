@@ -61,7 +61,7 @@ Choose the lightest command that fits what is wrong:
 | --- | --- | --- |
 | You want more room or want to steer what survives | `/compact [focus]` | Compacts older context using `compaction.methodOrder` (falling back to `soft`), inserts a divider, and waits for your next prompt. |
 | You want one specific method for this pass | `/compact <soft\|remote\|snapcompact\|handoff> [focus]` | Runs that method once without changing saved settings (`snapcompact` does not accept focus text). |
-| You are moving to a new phase and want a structured brief | `/handoff [focus]` | Alias for `/compact handoff`: generates a structured continuation brief in the background and compacts the **current session in place**. |
+| You are moving to a new phase and want a structured brief | `/handoff [focus]` or `/handoff --fork [focus]` | Generate a continuation brief in the background. Use `--fork` in the TUI to keep the original session resumable. |
 | Bulky command logs, images, or reasoning are crowding the window | `/shake [elide\|images\|thinking]` | Strips the selected heavy content in place without summarizing the conversation. |
 | You want a clean slate inside the same session | `/clear` | Drops live conversation context in place while keeping the session ID and file. |
 
@@ -83,7 +83,7 @@ Use `/handoff` at natural phase boundaries—such as moving from investigation t
 /handoff Preserve the failing test output, hypotheses ruled out, and the next two files to update.
 ```
 
-> **Note:** Despite the name, `/handoff` compacts the **current session in place**. Your session ID, title, and branch stay the same, and it does not open a new session or save a Markdown file by default (`compaction.handoffSaveToDisk: true` saves Markdown artifacts for *automatic* handoffs only). To start a separate session, use `/fork` or `/new` on [Sessions](/docs/sessions).
+> **Note:** By default, `/handoff` compacts the **current session in place**. Your session ID, title, and branch stay the same, and it does not open a new session or save a Markdown file by default (`compaction.handoffSaveToDisk: true` saves Markdown artifacts for *automatic* handoffs only). In an idle, saved TUI session, `/handoff --fork` forks first and summarizes the child. If generation fails, the uncompressed child stays active. Use the displayed `/resume` command to return to the original. For a separate session without a summary, see [Sessions](/docs/sessions).
 
 Because `/handoff` prepares its summary in the background, it does not abruptly tear down a running turn. Press `Escape` while it generates to cancel without modifying context.
 
