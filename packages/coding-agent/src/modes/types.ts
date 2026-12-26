@@ -1068,6 +1068,8 @@ export interface InteractiveModeContext {
 	handleResetContextCommand(): Promise<void>;
 	handleDeleteCommand(): Promise<void>;
 	handleForkCommand(placement?: "pane" | "window"): Promise<void>;
+	/** Fork in this terminal without aborting an active turn or opening another pane. */
+	forkForHandoff(): Promise<boolean>;
 	handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void>;
 	handlePythonCommand(code: string, excludeFromContext?: boolean): Promise<void>;
 	handleMCPCommand(text: string): Promise<void>;

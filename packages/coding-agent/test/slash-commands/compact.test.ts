@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -186,6 +187,7 @@ describe("manual handoff fork (#23923)", () => {
 			sessionId: "original",
 			sessionFile: "original.jsonl",
 			model: sonnet(),
+			agent: { tokenizer: new Tokenizer(sonnet()) },
 			settings: Settings.isolated({ "compaction.keepRecentTokens": keepRecentTokens }),
 			sessionManager: manager,
 			isBusyForSnapshot: false,
@@ -199,7 +201,7 @@ describe("manual handoff fork (#23923)", () => {
 			session,
 			viewSession: session,
 			sessionManager: manager,
-			statusLine: { refresh: vi.fn() },
+			forkForHandoff: () => session.fork(undefined, { requireIdle: true }),
 			handleCompactCommand: vi.fn(async () => "ok" as const),
 		});
 	}
@@ -211,9 +213,20 @@ describe("manual handoff fork (#23923)", () => {
 			await h.run(input);
 			expect(h.session.fork).toHaveBeenCalledWith(undefined, { requireIdle: true });
 			expect(h.handleCompactCommand).toHaveBeenCalledWith("keep tests", "handoff");
-			expect(h.showStatus.mock.calls[0][0]).toContain("/resume original");
 		},
 	);
+
+	it("releases dispatch before the child summary finishes", async () => {
+		const h = setup();
+		const pending = Promise.withResolvers<"ok">();
+		h.handleCompactCommand.mockImplementationOnce(() => pending.promise);
+		try {
+			expect(await h.run("/handoff --fork")).toBe(true);
+			expect(h.handleCompactCommand).toHaveBeenCalledWith(undefined, "handoff");
+		} finally {
+			pending.resolve("ok");
+		}
+	});
 
 	it("does not fork for ordinary focus text", async () => {
 		const h = setup();

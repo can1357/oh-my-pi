@@ -89,17 +89,14 @@ async function handoffInFork(ctx: InteractiveModeContext, instructions?: string)
 	const entries = session.sessionManager.getModelBranch();
 	if (
 		entries.filter(entry => entry.type === "message").length < 2 ||
-		!prepareCompaction(entries, settings, session.model)
+		!prepareCompaction(entries, settings, session.model, session.agent.tokenizer)
 	) {
 		ctx.showWarning("Nothing to hand off yet. No fork created.");
 		return;
 	}
 	const parent = session.sessionId;
 	try {
-		if (!(await session.fork(undefined, { requireIdle: true }))) {
-			ctx.showWarning("Fork cancelled or unavailable. Handoff skipped.");
-			return;
-		}
+		if (!(await ctx.forkForHandoff())) return;
 	} catch (error) {
 		ctx.showError(`Handoff skipped: ${errorMessage(error)}`);
 		return;
@@ -115,9 +112,8 @@ async function handoffInFork(ctx: InteractiveModeContext, instructions?: string)
 		ctx.showWarning(`Session changed during the fork. Handoff skipped. Original: /resume ${parent}`);
 		return;
 	}
-	ctx.statusLine.refresh();
-	ctx.showStatus(`Session forked. Return to the original with /resume ${parent}`);
-	await ctx.handleCompactCommand(instructions, "handoff");
+	// As with plain /handoff, keep the submission slot free during generation.
+	void ctx.handleCompactCommand(instructions, "handoff");
 }
 
 async function localHandoffNotice(
@@ -764,6 +760,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		icon: "handoff",
 		description: "Compact with a handoff summary, or export a model-free continuation brief with --local",
 		inlineHint: "[--local | --fork [focus] | focus instructions]",
+		acpInputHint: "[--local | focus instructions]",
 		allowArgs: true,
 		handle: handleCompact,
 		handleTui: handleCompactTui,

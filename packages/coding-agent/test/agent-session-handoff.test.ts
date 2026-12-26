@@ -242,48 +242,49 @@ describe("AgentSession handoff", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("hands off in a resumable fork and leaves the parent file unchanged (#23923)", async () => {
+	it.each([
+		["success", HANDOFF_TEXT],
+		["failure", "not a handoff"],
+	])("keeps the parent resumable after forked handoff %s (#23923)", async (outcome, text) => {
 		await session.flushToDisk();
 		const parent = session.sessionId;
 		const sourceFile = session.sessionFile!;
 		const original = await Bun.file(sourceFile).text();
-		const spy = mockHandoff();
+		const spy = mockHandoff(text);
+		const finished = Promise.withResolvers<string>();
 		const h = tuiSlash({
 			session,
 			viewSession: session,
 			sessionManager,
-			statusLine: { refresh: vi.fn() },
-			handleCompactCommand: async (focus: string | undefined, mode: "handoff") => session.compact(focus, { mode }),
+			forkForHandoff: () => session.fork(undefined, { requireIdle: true }),
+			handleCompactCommand: async (focus: string | undefined, mode: "handoff") => {
+				try {
+					await session.compact(focus, { mode });
+					finished.resolve("ok");
+					return "ok";
+				} catch (error) {
+					finished.resolve(String(error));
+					return "failed";
+				}
+			},
 		});
 		expect(await h.run("/handoff --fork keep tests")).toBe(true);
+		const result = await finished.promise;
 		await drainMaintenance();
 		await session.flushToDisk();
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(session.sessionId).not.toBe(parent);
 		expect(sessionManager.getHeader()?.parentSession).toBe(parent);
-		expect(lastCompaction().summary).toContain(HANDOFF_TEXT);
 		expect(await Bun.file(sourceFile).text()).toBe(original);
-		expect(await Bun.file(session.sessionFile!).text()).toContain("compaction");
-	});
-
-	it("keeps the fork usable and the parent unchanged when a handoff fails (#23923)", async () => {
-		await session.flushToDisk();
-		const parentFile = session.sessionFile!;
-		const original = await Bun.file(parentFile).text();
-		mockHandoff("not a handoff");
-		const h = tuiSlash({
-			session,
-			viewSession: session,
-			sessionManager,
-			statusLine: { refresh: vi.fn() },
-			handleCompactCommand: async (focus: string | undefined, mode: "handoff") => session.compact(focus, { mode }),
-		});
-		await expect(h.run("/handoff --fork")).rejects.toThrow("invalid document");
-		await session.flushToDisk();
-		expect(session.sessionFile).not.toBe(parentFile);
-		expect(hasCompaction()).toBe(false);
-		expect(sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(2);
-		expect(await Bun.file(parentFile).text()).toBe(original);
+		if (outcome === "success") {
+			expect(result).toBe("ok");
+			expect(lastCompaction().summary).toContain(HANDOFF_TEXT);
+			expect(await Bun.file(session.sessionFile!).text()).toContain("compaction");
+		} else {
+			expect(result).toContain("invalid document");
+			expect(hasCompaction()).toBe(false);
+			expect(sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(2);
+		}
 	});
 
 	it.each([

@@ -7836,6 +7836,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#commandController.handleForkCommand(placement);
 	}
 
+	async forkForHandoff(): Promise<boolean> {
+		if (this.#vibeSessionTransitionBlocked()) return false;
+		const session = this.session;
+		const parent = session.sessionId;
+		await this.#disposeSideRequests();
+		if (
+			this.session !== session ||
+			this.viewSession !== session ||
+			session.sessionId !== parent ||
+			session.isBusyForSnapshot ||
+			session.isSessionTransitioning
+		) {
+			this.showWarning("Session changed before the fork. Handoff skipped.");
+			return false;
+		}
+		return this.#commandController.forkInPlace({ requireIdle: true });
+	}
+
 	async handleMoveCommand(targetPath?: string): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
 		await this.#commandController.handleMoveCommand(targetPath);

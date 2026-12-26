@@ -9,6 +9,22 @@ import { useModeHarness } from "./helpers/tcodingagen19";
 describe("InteractiveMode fork placement bridge", () => {
 	const h = useModeHarness({ session: () => ({ settings: Settings.isolated({ "compaction.enabled": false }) }) });
 
+	it("finishes side-request teardown before an idle handoff fork", async () => {
+		const disposing = Promise.withResolvers<void>();
+		const btw = vi.spyOn(BtwController.prototype, "dispose").mockReturnValueOnce(disposing.promise);
+		const other = [OmfgController, CleanseCommandController].map(controller =>
+			vi.spyOn(controller.prototype, "dispose"),
+		);
+		const fork = vi.spyOn(CommandController.prototype, "forkInPlace").mockResolvedValue(true);
+		const result = h.mode.forkForHandoff();
+		expect(btw).toHaveBeenCalledTimes(1);
+		expect(fork).not.toHaveBeenCalled();
+		disposing.resolve();
+		expect(await result).toBe(true);
+		for (const dispose of other) expect(dispose).toHaveBeenCalledTimes(1);
+		expect(fork).toHaveBeenCalledWith({ requireIdle: true });
+	});
+
 	it.each([
 		["an in-place fork tears down", undefined, 1],
 		["a pane fork keeps", "pane", 0],
