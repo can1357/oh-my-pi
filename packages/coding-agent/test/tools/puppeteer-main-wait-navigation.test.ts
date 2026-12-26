@@ -1,10 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import {
-	closeLaunchedBrowser,
-	launchHeadlessBrowser,
-	removeUserDataDir,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { closeLaunchedBrowser, launchHeadlessBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import type { Browser, Page } from "puppeteer-core";
 import {
@@ -34,7 +30,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 	});
 	afterAll(async () => {
 		await closeLaunchedBrowser({ browser, userDataDir });
-		if (userDataDir) await removeUserDataDir(userDataDir);
 	});
 
 	it("keeps internal ARIA bindings out of the page without breaking selectors", async () => {

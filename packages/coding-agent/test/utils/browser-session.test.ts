@@ -5,7 +5,10 @@ import * as path from "node:path";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as launchModule from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { captureBrowserSession } from "@oh-my-pi/pi-coding-agent/utils/browser-session";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Browser, LaunchOptions, PuppeteerNode } from "puppeteer-core";
+
+const SIGN_IN_OWNER = path.resolve(import.meta.dir, "../fixtures/sign-in-browser-owner.ts");
 
 const request = {
 	url: "https://www.perplexity.ai/auth/signin",
@@ -175,5 +178,25 @@ describe("browser session capture", () => {
 		timeout.abort();
 		await expect(result).rejects.toThrow(/timed out/i);
 		await expectClosedAndRemoved(fixture);
+	});
+
+	it.skipIf(process.platform === "win32")("leaves no browser state when omp exits during the login", async () => {
+		await using root = await TempDir.create("@omp-sign-in-exit-");
+		// Tells the process that launched it once it is started on the profile, then never answers until that one exits.
+		const browser = root.join("browser");
+		await Bun.write(
+			browser,
+			'#!/bin/sh\ncase "$*" in *omp-sso-profile-*) kill -USR2 $PPID ;; esac\nexec cat <&3 >/dev/null\n',
+		);
+		await fs.chmod(browser, 0o755);
+		const tmp = root.join("tmp");
+		await fs.mkdir(tmp);
+		const owner = Bun.spawn([process.execPath, SIGN_IN_OWNER], {
+			env: { ...process.env, TMPDIR: tmp, PUPPETEER_EXECUTABLE_PATH: browser },
+			stdout: "inherit",
+			stderr: "inherit",
+		});
+		expect(await owner.exited).toBe(0);
+		expect((await fs.readdir(tmp)).filter(name => name.startsWith("omp-sso-profile-"))).toEqual([]);
 	});
 });
