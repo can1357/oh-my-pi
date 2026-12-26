@@ -337,6 +337,32 @@ describe("ExtensionContext.startAgent", () => {
 		expect(lifecycleStatuses(id)).toEqual(["started", "failed"]);
 	});
 
+	it("delivers an agent and a job of one delivery group together once both settle", async () => {
+		await start();
+		const delivered: string[] = [];
+		const enqueue = session!.yieldQueue.enqueueWithReceipt.bind(session!.yieldQueue);
+		vi.spyOn(session!.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind !== "async-result") return enqueue(kind, entry);
+			delivered.push((entry as AsyncResultEntry).jobId);
+			return Promise.resolve();
+		});
+		const agent = gated();
+		const { jobId: agentJobId } = await ctx.startAgent!({ name: "Shard1", deliveryGroup: "shards" }, agent.run);
+		const shard = Promise.withResolvers<string>();
+		const shardJobId = ctx.startAsyncJob!("shard 2", () => shard.promise, { deliveryGroup: "shards" });
+		const manager = session!.asyncJobManager!;
+
+		agent.open("SHARD 1 DONE");
+		await manager.getJob(agentJobId)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 200 });
+		expect(delivered).toEqual([]);
+
+		shard.resolve("SHARD 2 DONE");
+		await manager.getJob(shardJobId)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual([agentJobId, shardJobId]);
+	});
+
 	it("aborts the run and kills the agent when its job is cancelled", async () => {
 		await start();
 		const aborted = Promise.withResolvers<boolean>();

@@ -96,6 +96,14 @@ export function extensionJobRunContext(
 }
 
 /**
+ * The job manager's delivery group for an extension's `deliveryGroup`: prefixed, so an extension's group never
+ * joins a `task` wave of the same owner.
+ */
+export function extensionDeliveryGroup(group: string | undefined): string | undefined {
+	return group ? `extension:${group}` : undefined;
+}
+
+/**
  * Register `run` as a job of `type` owned by `host.ownerId`; returns its id at once. Throws at the running-job cap
  * or once the manager is disposed.
  */
@@ -103,7 +111,7 @@ export function startExtensionJob(
 	host: ExtensionJobHost,
 	label: string,
 	run: (job: ExtensionAsyncJobRunContext) => Promise<string>,
-	options?: { intent?: string },
+	options?: { intent?: string; deliveryGroup?: string },
 ): string {
 	const cap = extensionJobResultCap(host);
 	const body: AsyncJobRun = ({ jobId, signal, reportProgress }) =>
@@ -111,5 +119,6 @@ export function startExtensionJob(
 	return host.manager.register("extension", extensionJobText(label), body, {
 		ownerId: host.ownerId,
 		intent: options?.intent ? extensionJobText(options.intent) : undefined,
+		deliveryGroup: extensionDeliveryGroup(options?.deliveryGroup),
 	});
 }

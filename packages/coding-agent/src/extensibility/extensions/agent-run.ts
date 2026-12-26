@@ -35,6 +35,7 @@ import { enforceInlineByteCap } from "../../tools/streaming-output";
 import {
 	capExtensionJobError,
 	type ExtensionJobHost,
+	extensionDeliveryGroup,
 	extensionJobResultCap,
 	extensionJobText,
 	isShutdownAbort,
@@ -500,7 +501,12 @@ export async function startExtensionAgent(
 		if (wasIdle) registry.setStatus(id, "running", ref);
 		try {
 			// A held `<id>` job id gets a `-N` suffix, which `agentRunOf` maps back to this agent.
-			turnJobId = manager.register("task", description ?? id, body, { id, ownerId, agentId: id });
+			turnJobId = manager.register("task", description ?? id, body, {
+				id,
+				ownerId,
+				agentId: id,
+				deliveryGroup: extensionDeliveryGroup(spec.deliveryGroup),
+			});
 		} catch (error) {
 			if (wasIdle) {
 				phase = "idle";
