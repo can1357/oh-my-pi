@@ -537,7 +537,7 @@ impl Libei {
 						"no resumed libei keyboard on the pointer's seat can hold the gesture's keys",
 					)
 				})?;
-			for code in plan_keys(&mut self.devices[keyboard_index], extra_keys)? {
+			for code in plan_keys(self.devices[keyboard_index].layout.as_mut(), extra_keys)? {
 				if !key_codes.contains(&code) {
 					key_codes.push(code);
 				}
@@ -716,7 +716,7 @@ impl Libei {
 			.ok_or_else(|| {
 				DesktopError::permission_denied("no resumed libei keyboard is available")
 			})?;
-		let codes = plan_keys(device, keys)?;
+		let codes = plan_keys(device.layout.as_mut(), keys)?;
 		let interface = device
 			.device
 			.interface::<ei::Keyboard>()
@@ -908,12 +908,25 @@ fn text_runs(text: &str) -> CoreResult<Vec<String>> {
 	Ok(runs)
 }
 
-fn plan_keys(device: &mut EiDevice, keys: &[KeyName]) -> CoreResult<Vec<u32>> {
+fn plan_keys(mut layout: Option<&mut KeyboardLayout>, keys: &[KeyName]) -> CoreResult<Vec<u32>> {
+	let shortcut = keys
+		.iter()
+		.any(|key| matches!(key, KeyName::Ctrl | KeyName::Alt | KeyName::Meta));
 	let mut codes = Vec::with_capacity(keys.len());
 	for &key in keys {
 		control::check()?;
 		let stroke = match key {
-			KeyName::Char(character) => char_stroke(device.layout.as_mut(), character)?,
+			KeyName::Char(character) => {
+				char_stroke(layout.as_deref_mut(), character).or_else(|missing| {
+					layout
+						.as_deref()
+						.filter(|_| shortcut)
+						.and_then(|layout| {
+							layout.latin_shortcut_key(character, keys.contains(&KeyName::Shift))
+						})
+						.ok_or(missing)
+				})?
+			},
 			_ => KeyStroke { keycode: evdev_keycode(key)?, modifiers: Vec::new() },
 		};
 		for code in stroke
@@ -1117,6 +1130,21 @@ fn evdev_char(character: char) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The keymap also types these with an unshifted keypad or extra key, which
+	/// apps do not match as the character's shortcut.
+	#[test]
+	fn us_shortcuts_hold_shift_for_shifted_characters() {
+		let mut layout = KeyboardLayout::compile(include_str!("testdata/us-fr.xkb"))
+			.expect("US/French fixture must compile");
+		for (character, keycode) in [('*', 9), ('(', 10), (')', 11), ('<', 51)] {
+			assert_eq!(
+				plan_keys(Some(&mut layout), &[KeyName::Ctrl, KeyName::Char(character)]).unwrap(),
+				[29, 42, keycode],
+				"{character}"
+			);
+		}
+	}
 
 	#[test]
 	fn drag_motions_and_release_are_spaced_for_event_consumers() {
