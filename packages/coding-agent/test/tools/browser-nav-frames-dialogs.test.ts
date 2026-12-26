@@ -14,12 +14,30 @@ import { chromiumHost } from "../helpers/Ucodingagen3";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const busy = Promise.withResolvers<void>();
+const busyUntil = Promise.withResolvers<void>();
 const server = Bun.serve({
 	port: 0,
 	// `/never-ends` must outlive the run budget instead of Bun's 10s idle cut.
 	idleTimeout: 0,
-	fetch(request) {
+	async fetch(request) {
 		const { pathname } = new URL(request.url);
+		if (pathname === "/is-busy") {
+			await busy.promise;
+			return new Response("yes");
+		}
+		if (pathname === "/busy-until") {
+			busy.resolve();
+			await busyUntil.promise;
+			return new Response("done");
+		}
+		if (pathname === "/busy") {
+			// A synchronous request holds the page's only thread, as a long script would.
+			return new Response(
+				`<p>Busy page</p><script>addEventListener("load", () => setTimeout(() => { const wait = new XMLHttpRequest(); wait.open("GET", "/busy-until", false); wait.send(); }, 0));</script>`,
+				{ headers: { "content-type": "text/html" } },
+			);
+		}
 		if (pathname === "/never-ends") {
 			// A frame document whose body never closes, like an ad or chat widget that keeps streaming.
 			return new Response(
@@ -191,6 +209,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 				10,
 			),
 		).toEqual([url("stuck-frame"), "interactive"]);
+	}, 30_000);
+
+	test("answers a finished call and keeps the tab while the page is busy", async () => {
+		const tab = await open("busy", "one");
+		// The run ends once the page's request holds its thread.
+		const run = `await tab.goto(${JSON.stringify(url("busy"))}); return await (await fetch(${JSON.stringify(url("is-busy"))})).text();`;
+		try {
+			expect(await tab.run<string>(run, 3)).toBe("yes");
+		} finally {
+			busyUntil.resolve();
+		}
+		expect(await tab.call("text")).toBe("Busy page");
 	}, 30_000);
 
 	test("passes Playwright-style and array waitUntil values to Puppeteer for validation", async () => {

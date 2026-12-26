@@ -2034,6 +2034,18 @@ export function describeInflight(inflight: Map<number, InflightOp>): string {
 const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
+/** How long a finished run's result waits for the title and size of a page kept busy by its own script. */
+const READY_INFO_WAIT_MS = 500;
+/** What a result keeps of its caller's time to travel back in. */
+const REPLY_MARGIN_MS = 100;
+
+/** A read of the title and size of `page`, filled in as it answers. */
+interface PageInfoRead {
+	page: Page;
+	title?: string;
+	viewport?: ReadyInfo["viewport"];
+	done: Promise<void>;
+}
 
 export class WorkerCore {
 	#transport: Transport;
@@ -2042,6 +2054,7 @@ export class WorkerCore {
 	#targetId?: string;
 	/** Last viewport read from the page; reported while a dialog or failure blocks a fresh read. */
 	#lastViewport?: ReadyInfo["viewport"];
+	#pageInfo?: PageInfoRead;
 	#elementCache = new Map<number, ElementHandle>();
 	#observedElements = new Map<number, ObservedElement>();
 	#elementCounter = 0;
@@ -2604,19 +2617,61 @@ export class WorkerCore {
 		}
 	}
 
-	async #currentReadyInfo(): Promise<ReadyInfo> {
+	/** The page's title and size, read once at a time: a page too busy to answer is not asked again. */
+	#readPageInfo(page: Page): PageInfoRead {
+		if (this.#pageInfo?.page === page) return this.#pageInfo;
+		const read: PageInfoRead = { page, done: Promise.resolve() };
+		read.done = Promise.all([
+			page.title().then(
+				title => {
+					read.title = title;
+				},
+				() => undefined,
+			),
+			this.#viewport().then(
+				viewport => {
+					read.viewport = viewport;
+				},
+				() => undefined,
+			),
+		]).then(() => {
+			if (this.#pageInfo === read) this.#pageInfo = undefined;
+		});
+		this.#pageInfo = read;
+		return read;
+	}
+
+	/**
+	 * The tab's address, title and size. With `replyBy`, a page that does not answer is reported without its title, by
+	 * then at the latest. One that is leaving answers for the next document, so it has all of that time.
+	 */
+	async #currentReadyInfo(replyBy?: number): Promise<ReadyInfo> {
 		const page = this.#requirePage();
 		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
-		const dialogPending = this.#dialogs?.state().open ?? false;
+		let read: PageInfoRead | undefined;
+		if (!this.#dialogs?.state().open) {
+			read = this.#readPageInfo(page);
+			if (replyBy === undefined) await read.done;
+			else {
+				const answered = read.done.then(() => true);
+				const waitMs = (): number => Math.max(0, Math.min(READY_INFO_WAIT_MS, replyBy - Date.now()));
+				while (!(await withTimeout(answered, waitMs(), "The page did not answer").catch(() => false))) {
+					if (waitMs() === 0 || !this.#leavesDocument()) break;
+				}
+			}
+		}
 		return {
 			url: redactUrlCredentials(page.url()),
-			title: dialogPending ? undefined : await page.title().catch(() => undefined),
-			viewport: dialogPending
-				? (page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT)
-				: await this.#viewport().catch(() => this.#lastViewport ?? DEFAULT_VIEWPORT),
+			title: read?.title,
+			viewport: read?.viewport ?? page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT,
 			targetId,
 		};
+	}
+
+	/** Whether the main frame is on its way to another document, which has not committed. */
+	#leavesDocument(): boolean {
+		return this.#mainFrameNavigationRequested || this.#network?.hasPendingMainFrameNavigation() === true;
 	}
 
 	async #viewport(signal?: AbortSignal): Promise<ReadyInfo["viewport"]> {
@@ -2636,9 +2691,9 @@ export class WorkerCore {
 			);
 	}
 
-	async #postReadyInfo(): Promise<void> {
+	async #postReadyInfo(replyBy: number): Promise<void> {
 		try {
-			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
+			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo(replyBy) });
 		} catch (error) {
 			this.#log("debug", "Failed to refresh tab info", {
 				error: error instanceof Error ? error.message : String(error),
@@ -2676,6 +2731,7 @@ export class WorkerCore {
 			});
 			return;
 		}
+		const replyBy = (msg.replyBy ?? Date.now() + msg.timeoutMs) - REPLY_MARGIN_MS;
 		const timeoutSignal = AbortSignal.timeout(msg.timeoutMs);
 		const ac = new AbortController();
 		const runAc = new AbortController();
@@ -2834,7 +2890,8 @@ export class WorkerCore {
 			}
 			this.#pageDialogs?.stop();
 			// A dialog the run's last action opened is reported with its result; a run cut off does not wait to look.
-			if (!ac.signal.aborted && !timeoutSignal.aborted) await this.#pageDialogs?.look(FINAL_PAGE_DIALOG_LOOK_MS);
+			if (!ac.signal.aborted && !timeoutSignal.aborted)
+				await this.#pageDialogs?.look(Math.max(0, Math.min(FINAL_PAGE_DIALOG_LOOK_MS, replyBy - Date.now())));
 			this.#dialogListeners.clear();
 			failure = this.#foldFloatingRejections(active, failure);
 			if (this.#active?.id === msg.id) {
@@ -2886,7 +2943,7 @@ export class WorkerCore {
 		}
 		if (completed) {
 			for (const notice of nativeNotices) output.push({ type: "text", text: notice });
-			await this.#postReadyInfo();
+			await this.#postReadyInfo(replyBy);
 			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
 			this.#sendResult({
