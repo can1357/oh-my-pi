@@ -35,7 +35,7 @@ describe("OpenRecallClient", () => {
 		});
 		// Replace fetch with a tiny in-memory server for this client.
 		const originalFetch = globalThis.fetch;
-		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			const url = new URL(String(input));
 			const path = decodeURIComponent(url.pathname.replace(/^\/api\/memory\//, ""));
 			if (init?.method === "PUT" && path === NS) {
@@ -51,7 +51,7 @@ describe("OpenRecallClient", () => {
 				return new Response(JSON.stringify({ ok: true }), { status: 200 });
 			}
 			return new Response(JSON.stringify({ ok: true }), { status: 200 });
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		try {
 			const id = await client.save({ content: "remember the deploy freeze", context: "ops" });
 			expect(Object.keys(entries)).toEqual([id]);
@@ -75,7 +75,7 @@ describe("OpenRecallClient", () => {
 		};
 		const originalFetch = globalThis.fetch;
 		globalThis.fetch = (async () =>
-			new Response(JSON.stringify({ content: { entries } }), { status: 200 })) as typeof fetch;
+			new Response(JSON.stringify({ content: { entries } }), { status: 200 })) as unknown as typeof fetch;
 		try {
 			const client = new OpenRecallClient({ url: "http://openrecall.test", namespace: NS, passphrase: PASS });
 			const hits = await client.recall("");
@@ -93,7 +93,7 @@ describe("OpenRecallClient", () => {
 		};
 		const originalFetch = globalThis.fetch;
 		globalThis.fetch = (async () =>
-			new Response(JSON.stringify({ content: { entries } }), { status: 200 })) as typeof fetch;
+			new Response(JSON.stringify({ content: { entries } }), { status: 200 })) as unknown as typeof fetch;
 		try {
 			const client = new OpenRecallClient({ url: "http://openrecall.test", namespace: NS, passphrase: "wrong" });
 			expect(await client.recall("")).toEqual([]);

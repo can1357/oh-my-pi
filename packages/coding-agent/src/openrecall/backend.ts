@@ -110,14 +110,15 @@ export const openRecallBackend: MemoryBackend = {
 		const client = await createOpenRecallClient(active.settings);
 		const config = resolveOpenRecallConfig(active.settings);
 		const raw = await client.getEntriesRaw();
-		const hits = await client.recall("", Math.max(raw.length, 1));
-		const undecryptable = Math.max(0, Object.keys(raw).length - hits.length);
+		const total = Object.keys(raw).length;
+		const hits = await client.recall("", Math.max(total, 1));
+		const undecryptable = Math.max(0, total - hits.length);
 		return [
 			"# OpenRecall Memory Stats",
 			"",
 			`- Server: ${config.url}`,
 			`- Namespace: ${config.namespace}`,
-			`- Entries: ${Object.keys(raw).length}`,
+			`- Entries: ${total}`,
 			`- Decryptable: ${hits.length}`,
 			`- Undecryptable: ${undecryptable}`,
 		].join("\n");
