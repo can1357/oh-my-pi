@@ -882,6 +882,90 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(notices(harness)).toHaveLength(told);
 		});
 
+		const restored = { details: { added: [], removed: [], changed: [], restored: ["bash"] } };
+		const expireCache = () => setSystemTime(new Date(Date.now() + 60 * 60_000));
+
+		/** GPT was told that `bash` is no longer available. */
+		async function toldRemoval() {
+			const harness = fixture({ model: ADDING_MODEL });
+			await roster(harness);
+			await harness.session.prompt("first");
+			await roster(harness, READ);
+			await harness.session.prompt("removed");
+			expect(notices(harness)).toMatchObject([removed(["bash"])]);
+			return harness;
+		}
+
+		it.each([
+			["after", true],
+			["before", false],
+		])("takes a told removal back when a cold-cache fold declares a tool enabled %s expiry", async (_label, cold) => {
+			const harness = await toldRemoval();
+			if (cold) expireCache();
+			await roster(harness);
+			if (!cold) expireCache();
+			await harness.session.prompt("returned");
+			expect(requestText(harness, 2)).toContain("Available again as declared, superseding an earlier notice: bash.");
+			await harness.session.prompt("still there");
+
+			expect(harness.wireTools.slice(2)).toEqual([BOTH, BOTH]);
+			expect(notices(harness).slice(1)).toMatchObject([restored]);
+		});
+
+		it("takes a told removal back when the tool returns after a cold-cache fold dropped it", async () => {
+			const harness = await toldRemoval();
+			expireCache();
+			await harness.session.prompt("folded");
+			expect(harness.wireTools[2]).toEqual(READ);
+			expect(notices(harness)).toHaveLength(1);
+			await roster(harness);
+			await harness.session.prompt("returned");
+			await harness.session.prompt("still there");
+
+			expect(harness.wireTools.slice(3)).toEqual([BOTH, BOTH]);
+			expect(notices(harness).slice(1)).toMatchObject([restored]);
+		});
+
+		it("takes a told removal back once when the tool returns on another model", async () => {
+			const harness = await toldRemoval();
+			harness.session.agent.setModel(SECOND_MODEL);
+			await roster(harness);
+			await harness.session.prompt("on the second model");
+			await harness.session.prompt("still on the second model");
+			harness.session.agent.setModel(ADDING_MODEL);
+			await harness.session.prompt("back");
+			await harness.session.prompt("again");
+
+			expect(notices(harness).slice(1)).toMatchObject([restored]);
+		});
+
+		it.each([
+			["in the same run", false],
+			["after a move in /tree", true],
+		])("does not call a returning tool declared once OpenAI refused additional_tools (%s)", async (_label, moves) => {
+			const harness = await toldRemoval();
+			await roster(harness, ["read", "grep"]);
+			harness.session.noteProviderLatch({
+				provider: ADDING_MODEL.provider,
+				api: ADDING_MODEL.api,
+				modelId: ADDING_MODEL.id,
+				name: "additional-tools",
+			});
+			await harness.session.prompt("refused");
+			if (moves) {
+				const reply = harness.session.sessionManager.getEntries().findLast(entry => entry.type === "message")!;
+				await harness.session.prompt("left behind");
+				await harness.session.navigateTree(reply.id);
+			}
+			await roster(harness, ["read", "grep", "bash"]);
+			await harness.session.prompt("returned");
+			await harness.session.prompt("still there");
+
+			expect(harness.wireTools.at(-1)).toEqual(["read", "grep"]);
+			expect(notices(harness).slice(1)).toMatchObject([{ details: { added: ["bash"], removed: [], changed: [] } }]);
+			expect(notices(harness).at(-1)).not.toHaveProperty("details.restored");
+		});
+
 		it("finds nothing to reload when a schema only lists its keys in another order", async () => {
 			const harness = await firstTurn({ model: REMOVING_MODEL, readParameters: parameters(PATH_FIRST) });
 			harness.reshape("read", parameters(LIMIT_FIRST));

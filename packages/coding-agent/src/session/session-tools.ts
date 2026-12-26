@@ -2265,7 +2265,7 @@ export class SessionTools {
 		const names = restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames();
 		// `additional_tools` cannot withdraw a tool, so a removed one that moved to standby is still declared.
 		const model = this.#host.model();
-		if (model && sendsAdditionalTools(model)) {
+		if (model && sendsAdditionalTools(model) && !this.#carryRefused.has(`${model.provider}\0${model.id}`)) {
 			const standby = new Set(restored.wire?.standby.map(tool => tool.name));
 			names.push(...this.#toldRemovals(name => standby.has(name)));
 		}
@@ -2281,7 +2281,7 @@ export class SessionTools {
 		this.#carryDue = true;
 	}
 
-	/** Tools the notices in context last called removed, of those the head being restored still `declares`. */
+	/** Tools the notices in context last called removed, of those the head `declares`. */
 	#toldRemovals(declares: (name: string) => boolean): string[] {
 		const removed = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
@@ -2568,14 +2568,22 @@ export class SessionTools {
 	 * The hidden notice for a held roster change: tools enabled since the committed head (callable
 	 * once a fold declares them), tools no longer enabled (refused when called), declared tools whose
 	 * parameters changed, and what an earlier notice said that no longer holds (a removed tool enabled
-	 * again). Derived from the committed head, the live roster and the last notice, and told once per
-	 * difference.
+	 * again, also when a fold declares it). Derived from the committed head, the live roster and the
+	 * notices in context, and told once per difference.
 	 */
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
-		// request's model call: it declares the live roster itself, so there is nothing to tell.
-		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
-		// Nor about a tool change the reconcile before that call would carry.
+		// request's model call: it declares the live roster itself, so only a told removal can be wrong.
+		if (this.#headDrift && this.#headFoldAllowed(false)) {
+			const folding = new Set(this.getActiveToolNames());
+			return this.#toolRosterNotice(
+				[],
+				[],
+				[],
+				this.#toldRemovals(name => folding.has(name)),
+			);
+		}
+		// Nothing to tell about a tool change the reconcile before that call would carry.
 		this.#carryDueTools();
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
@@ -2594,19 +2602,30 @@ export class SessionTools {
 		];
 		// Changed parameters stay told while a carry withdraws the tool: it returns as told, or as declared again.
 		const toldChanged = [...changed, ...advertised.changed.filter(name => !declared.has(name))];
+		const changedSet = new Set(changed);
+		const returned = (name: string) => declared.has(name) && liveSet.has(name) && !changedSet.has(name);
+		// From the notices in context, which outlive the fold that empties `advertised`.
+		const restored = this.#toldRemovals(returned);
+		for (const name of advertised.changed) if (returned(name) && !restored.includes(name)) restored.push(name);
 		if (
+			restored.length === 0 &&
 			samePromptBlocks(added, advertised.added) &&
 			sameNames(removed, advertised.removed) &&
 			sameNames(toldChanged, advertised.changed)
 		) {
 			return undefined;
 		}
-		const changedSet = new Set(changed);
-		const restored = [...advertised.removed, ...advertised.changed].filter(
-			(name, index, names) =>
-				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
-		);
 		this.#rosterAdvertised = { added, removed, changed: toldChanged };
+		return this.#toolRosterNotice(added, removed, changed, restored);
+	}
+
+	/** The hidden notice telling these differences; undefined when there are none. */
+	#toolRosterNotice(
+		added: string[],
+		removed: string[],
+		changed: string[],
+		restored: string[],
+	): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
 			return undefined;
 		}
@@ -3359,10 +3378,20 @@ export class SessionTools {
 
 	/**
 	 * The provider refused to carry tool changes for a model (OpenAI rejected `additional_tools`) and
-	 * redeclares its tools from now on: later tool changes on it are held like any uncarried model's.
+	 * redeclares its tools from now on: later tool changes on it are held like any uncarried model's, and
+	 * removed tools its head kept declared no longer are.
 	 */
 	noteToolCarryRefused(provider: string, modelId: string): void {
-		this.#carryRefused.add(`${provider}\0${modelId}`);
+		const refused = `${provider}\0${modelId}`;
+		this.#carryRefused.add(refused);
+		for (const [key, head] of this.#heads) {
+			if (!head.wire || !key.startsWith(`${refused}\0`)) continue;
+			const standby = new Set(head.wire.standby.map(tool => tool.name));
+			this.#heads.set(key, { ...head, activeToolNames: head.activeToolNames.filter(name => !standby.has(name)) });
+			if (key !== this.#headModelKey) continue;
+			const { removed } = this.#rosterAdvertised;
+			this.#rosterAdvertised = { ...this.#rosterAdvertised, removed: removed.filter(name => !standby.has(name)) };
+		}
 	}
 
 	/** The provider refused to redefine a declared tool for a model: later changes to one wait for a fold. */
