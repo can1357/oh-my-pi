@@ -248,6 +248,7 @@ import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
+	inheritableSkills,
 	isSkillListed,
 	loadSkillPrompt,
 	parseSkillInvocation,
@@ -403,6 +404,7 @@ import {
 	type AgentModelChange,
 	type AgentModelSelectionState,
 	type AgentViewSession,
+	type InheritedContext,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
@@ -1136,6 +1138,16 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
+type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+> & {
+	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
+	keywordSource?: string;
+	queueChipText?: string;
+	queueOnly?: boolean;
+};
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1809,6 +1821,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #sideTools: AdvisorToolFactory | undefined;
 	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
+	#inheritance: AgentSessionConfig["inheritance"];
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
 	#projectScopeRefresher: (() => Promise<void>) | undefined;
 	#projectScopeRefresh: Promise<void> = Promise.resolve();
@@ -3545,6 +3558,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#sessionToolsHost = sessionToolsHost;
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
+		this.#inheritance = config.inheritance;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
 		const ttsrHost: TtsrCoordinatorHost = {
 			agent: this.agent,
@@ -8293,7 +8307,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `keepCache` the reload only proposes the new head (held while the cache is warm).
 	 */
 	async reloadContext(keepCache = false): Promise<HeadReload> {
-		return await this.foldHead(() => this.refreshSkillsAndCommands(), keepCache);
+		return await this.foldHead(async () => {
+			const inherited = await this.#parentContext();
+			const skills = inherited && this.#inheritance?.adopt(inherited);
+			if (skills) this.#tools.adoptSkills(skills);
+			await this.refreshSkillsAndCommands();
+		}, keepCache);
+	}
+
+	/** What the live parent of this subagent would hand it now; undefined when there is none to ask. */
+	async #parentContext(): Promise<InheritedContext | undefined> {
+		const registry = this.#agentRegistry;
+		const parentId = this.#agentId && registry?.get(this.#agentId)?.parentId;
+		const parent = parentId ? registry?.get(parentId)?.session : undefined;
+		try {
+			return await parent?.inheritableContext();
+		} catch (error) {
+			logger.warn("Reload kept the inherited context: the parent session did not answer", {
+				id: this.#agentId,
+				error: String(error),
+			});
+			return undefined;
+		}
+	}
+
+	/** See {@link AgentSessionHandle.inheritableContext}. */
+	async inheritableContext(): Promise<InheritedContext> {
+		return { ...this.#inheritance?.current(), skills: inheritableSkills(this.skills, this.hiddenSkillNames) };
 	}
 
 	/**
@@ -8380,7 +8420,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
 	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
-	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
+	 * Parents go first, so each child takes the rules, skills and context files its parent has now.
+	 * Parked subagents are skipped: a revive rereads the prompt files, but keeps what it was handed last.
 	 */
 	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
 		const registry = this.#agentRegistry;
@@ -8388,18 +8429,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!registry || !this.#agentId) return result;
 		const refs = registry.list();
 		const byId = new Map(refs.map(ref => [ref.id, ref]));
-		// The registry does not enforce a tree (reclaimed ids, restored records), so stop on a repeated id.
-		const descends = (ref: AgentRef): boolean => {
+		// Levels below this session, 0 for an agent outside its tree. The registry does not enforce a
+		// tree (reclaimed ids, restored records), so stop on a repeated id.
+		const depthBelow = (ref: AgentRef): number => {
 			const seen = new Set<string>([ref.id]);
 			for (let parent = ref.parentId; parent && !seen.has(parent); parent = byId.get(parent)?.parentId) {
-				if (parent === this.#agentId) return true;
+				if (parent === this.#agentId) return seen.size;
 				seen.add(parent);
 			}
-			return false;
+			return 0;
 		};
-		for (const ref of refs) {
+		const descendants = refs
+			.map(ref => ({ ref, depth: depthBelow(ref) }))
+			.filter(({ depth }) => depth > 0)
+			.sort((a, b) => a.depth - b.depth);
+		for (const { ref } of descendants) {
 			const session = ref.session;
-			if (!session || ref.runsElsewhere || !descends(ref)) continue;
+			if (!session || ref.runsElsewhere) continue;
 			try {
 				if ((await session.reloadContext(keepCache)) !== "unchanged") result.changed++;
 				result.reloaded++;
@@ -11344,10 +11390,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return cfgMagicKeywordsEnabled.get(this.settings) && cfgMagicKeyword[keyword].get(this.settings);
 	}
 
-	#createMagicKeywordNotices(text: string): CustomMessage[] {
-		const timestamp = Date.now();
+	#beginTurnBudget(text: string): void {
 		const turnBudget = parseTurnBudget(text);
 		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
+	}
+
+	#createMagicKeywordNotices(text: string): CustomMessage[] {
+		const timestamp = Date.now();
 		const keywordNotices: CustomMessage[] = [];
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
@@ -11775,6 +11824,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
+		if (!options?.synthetic) this.#beginTurnBudget(expandedText);
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
@@ -12006,28 +12056,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
@@ -12077,16 +12113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomPrompt<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options:
-			| (Pick<
-					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-			  > & {
-					queueChipText?: string;
-					queueOnly?: boolean;
-					onPromptQueued?: PromptOptions["onPromptQueued"];
-			  })
-			| undefined,
+		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
@@ -12108,12 +12135,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
 		if (skillDetails) {
-			keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
+			const args = skillDetails.args ?? "";
+			this.#beginTurnBudget(args);
+			keywordNotices = this.#createMagicKeywordNotices(args);
 			const sessionAgentNotice =
 				options?.queueOnly || this.isStreaming
 					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		} else if (options?.keywordSource !== undefined) {
+			keywordNotices = queuedNotices = this.#createMagicKeywordNotices(options.keywordSource);
 		}
 
 		if (options?.queueOnly || this.isStreaming) {
@@ -12275,7 +12306,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				// A rewritten request may have lost the word that its notice still carries.
+				const noticed = messages.some(m => m.role === "custom" && m.customType === "chillax-notice");
+				this.#models.applyChillax(noticed ? "chillax" : promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -12479,6 +12512,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
 		> & {
 			prependMessages?: AgentMessage[];
+			/** See {@link CustomPromptOptions}. */
+			keywordSource?: string;
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
@@ -12668,10 +12703,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-auto sessions are skipped. Never blocks the turn — failures fall
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
+			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
+			const effortText = isUserTurn ? expandedText : options?.keywordSource;
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
+			if (
+				this.isAutoThinking &&
+				effortText !== undefined &&
+				!relaxed &&
+				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
+			) {
+				await this.#models.applyAutoThinkingLevel(effortText, generation, options?.solutionSpace);
 				if (this.#promptGeneration !== generation) {
 					return false;
 				}

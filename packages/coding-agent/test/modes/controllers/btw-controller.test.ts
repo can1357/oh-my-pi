@@ -1,11 +1,12 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, Effort, type ImageContent, type Message } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { BTW_INJECT_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	ASIDE_STALE_MS,
 	ASIDE_STALE_TURNS,
@@ -43,6 +44,7 @@ import {
 	notesIn,
 	setNative,
 } from "../../helpers/btw-ui";
+import { useSessionHarness } from "../../helpers/agent-session-8";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
@@ -2282,6 +2284,44 @@ describe("BtwController while working", () => {
 		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
 		await until(() => turn.mock.calls.length === 2);
 		expect(turn.mock.calls[1]![0].history).toEqual([]);
+	});
+});
+
+describe("BtwController magic keywords", () => {
+	const harness = useSessionHarness();
+
+	it("applies a keyword from the question when the side answer's block drops it", async () => {
+		const typed = "chillax, and also handle the empty input case";
+		const { session, mock } = harness.create({
+			mock: { responses: [{ content: ["working"] }, { content: ["done"] }] },
+			model: getBundledModel("anthropic", "claude-sonnet-5-5"),
+			agent: { convertToLlm },
+		});
+		session.setThinkingLevel(Effort.High);
+		const block = "<inject>Also handle the empty input case.</inject>";
+		vi.spyOn(session, "runEphemeralTurn").mockImplementation(async args => {
+			args.onTextDelta?.(block);
+			return reply(block);
+		});
+		const controller = track(new BtwController(makeCtx(session)));
+		let asked = false;
+		session.agent.setOnBeforeYield(async () => {
+			if (asked) return;
+			asked = true;
+			const queued = Promise.withResolvers<void>();
+			const stop = session.subscribe(event => {
+				if (event.type === "queue_update") queued.resolve();
+			});
+			expect(await controller.askWhileWorking({ question: typed, draft: { text: typed } })).toBe(true);
+			await queued.promise;
+			stop();
+		});
+
+		await session.prompt("refactor the parser");
+
+		const custom = session.messages.flatMap(message => (message.role === "custom" ? [message.customType] : []));
+		expect(custom).toEqual(["chillax-notice", BTW_INJECT_MESSAGE_TYPE]);
+		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([Effort.High, Effort.Low]);
 	});
 });
 
