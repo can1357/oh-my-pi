@@ -114,15 +114,20 @@ describe("commit draft output in eval", () => {
 			const from = (repo: string) =>
 				language === "js" ? `{ repo: ${JSON.stringify(repo)} }` : `repo=${JSON.stringify(repo)}`;
 
-			for (const args of ["", from("."), from("missing")]) {
+			const refusal = (args: string) => {
 				const attempt = `await commit.draft(${args})`;
 				const caught =
 					language === "js"
 						? `try { ${attempt} } catch (error) { print(error.message) }`
 						: `try:\n    ${attempt}\nexcept RuntimeError as error:\n    print(error)`;
-				const refusal = await run(`${chdir(other)}\n${caught}`);
-				expect(refusal).toContain(`${await fs.realpath(cwd)} from ${cwd}, ${await fs.realpath(other)} from `);
-				expect(refusal).toContain("absolute `repo`");
+				return run(`${chdir(other)}\n${caught}`);
+			};
+			const fromOther = `${await fs.realpath(other)} from `;
+
+			for (const args of ["", from("."), from("missing")]) {
+				const text = await refusal(args);
+				expect(text).toContain(`${await fs.realpath(cwd)} from ${cwd}, ${fromOther}`);
+				expect(text).toContain("absolute `repo`");
 			}
 			expect(await run(`${chdir(other)}\nawait commit.draft(${from(other)})`)).toContain("moved.txt");
 			expect(await run(`${chdir(path.join(cwd, "sub"))}\nawait commit.draft()`)).toContain("session.txt");
@@ -130,15 +135,20 @@ describe("commit draft output in eval", () => {
 				"moved.txt",
 			);
 
-			if (language === "py") return;
-			// While a cell that moved waits, the next one starts in `other`; moving there itself still counts.
-			const moved = Promise.withResolvers<void>();
-			const hold = `${chdir(other)}\nglobalThis.gate = Promise.withResolvers();\nprint("moved");\nawait gate.promise;`;
-			const waiting = run(hold, () => moved.resolve());
-			await moved.promise;
-			const drafting = `try { await commit.draft() } catch (error) { print(error.message) } finally { gate.resolve() }`;
-			expect(await run(`${chdir(other)}\n${drafting}`)).toContain("absolute `repo`");
-			await waiting;
+			if (language === "js") {
+				// While a cell that moved waits, the next one starts in `other`; moving there itself still counts.
+				const moved = Promise.withResolvers<void>();
+				const hold = `${chdir(other)}\nglobalThis.gate = Promise.withResolvers();\nprint("moved");\nawait gate.promise;`;
+				const waiting = run(hold, () => moved.resolve());
+				await moved.promise;
+				const drafting = `try { await commit.draft() } catch (error) { print(error.message) } finally { gate.resolve() }`;
+				expect(await run(`${chdir(other)}\n${drafting}`)).toContain("absolute `repo`");
+				await waiting;
+			}
+
+			// A session directory outside any repository.
+			await fs.rm(path.join(cwd, ".git"), { recursive: true });
+			expect(await refusal("")).toContain(`${cwd} (not inside a git repository) from ${cwd}, ${fromOther}`);
 		});
 	}
 });

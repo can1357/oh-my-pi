@@ -157,7 +157,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				]);
 				if (processRoot !== undefined && processRoot !== root) {
 					throw new ToolError(
-						`${repo === undefined ? "No repo given" : `repo ${JSON.stringify(repo)} is relative`}, and the session directory and eval's current directory lead to different places: ` +
+						`${repo === undefined ? "No repo given" : `repo ${JSON.stringify(repo)} depends on the current directory`}, and the session directory and eval's current directory lead to different places: ` +
 							`${root ?? `${cwd} (not inside a git repository)`} from ${session.cwd}, ${processRoot} from ${processCwd}. ` +
 							"Pass the one you mean to commit.draft as an absolute `repo` path.",
 					);
