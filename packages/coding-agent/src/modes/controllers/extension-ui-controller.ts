@@ -53,7 +53,7 @@ import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOp
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
-import { composerDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { composerDraft, holdsDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
@@ -463,6 +463,7 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			branch: async entryId => {
+				const before = this.ctx.returnedDraft;
 				await this.ctx.prepareSessionSwitch();
 				const result = await session.branch(entryId);
 				if (result.cancelled) return { cancelled: true };
@@ -470,11 +471,12 @@ export class ExtensionUiController {
 				this.ctx.eventController.resetTranscriptAnchors();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
-				// The composer holds the asides the switch returned: the prompt goes in front.
-				const { composer } = this.ctx;
-				const held = composerDraft(composer);
+				// The prompt replaces the draft, but goes in front of asides the switch returned, or a stop before it.
+				const { composer, returnedDraft } = this.ctx;
+				const returned = returnedDraft && (returnedDraft !== before || holdsDraft(composer, returnedDraft));
+				const held = returned ? composerDraft(composer) : undefined;
 				composer.setDraft(result.selectedText, result.selectedImages);
-				if (held.richText.length > 0) {
+				if (held?.richText.length) {
 					const prompt = composerDraft(composer);
 					composer.setRichText(held.richText, held.images, held.links, held.audios, held.audioLinks);
 					restoreDetachedDraft(composer, prompt.richText, prompt.images, prompt.links);

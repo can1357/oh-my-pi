@@ -633,6 +633,30 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside", "third aside"));
 	});
 
+	it("behind the prompt an extension command branches from once it has stopped the agent", async () => {
+		await working();
+		await ask("");
+		const prompt = await promptEntryId();
+		const context = h.session.extensionRunner!.createCommandContext();
+		context.abort();
+		await idle();
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside"));
+		await context.branch(prompt);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+	});
+
+	it("but a draft without any is replaced by the prompt an extension command branches from", async () => {
+		mainReply = Promise.resolve({ content: ["Done."] });
+		await h.session.prompt("Long task");
+		await idle();
+		const prompt = await promptEntryId();
+		h.mode.composer.setText("my draft");
+		await h.session.extensionRunner!.createCommandContext().branch(prompt);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("Long task");
+	});
+
 	it.each(["/fork opens a Tern pane", "an extension cancels /new", "an extension cancels a resume"])(
 		"but stay with the run when %s",
 		async how => {
