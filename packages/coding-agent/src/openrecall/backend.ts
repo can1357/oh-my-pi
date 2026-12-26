@@ -95,7 +95,8 @@ export const openRecallBackend: MemoryBackend = {
 
 	async save(context, input) {
 		const session = requireSession(context);
-		if (!input.content.trim()) return { backend: "openrecall", stored: 0, message: "Nothing stored: content is empty." };
+		if (!input.content.trim())
+			return { backend: "openrecall", stored: 0, message: "Nothing stored: content is empty." };
 		const client = await clientFor(session);
 		const key = await client.save({
 			content: input.content,

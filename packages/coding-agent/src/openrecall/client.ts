@@ -113,7 +113,8 @@ export function makeEntryKey(content: string, now = Date.now()): string {
 function extractEntries(payload: unknown): Record<string, string> {
 	if (!payload || typeof payload !== "object") return {};
 	const record = payload as Record<string, unknown>;
-	const content = record.content && typeof record.content === "object" ? (record.content as Record<string, unknown>) : undefined;
+	const content =
+		record.content && typeof record.content === "object" ? (record.content as Record<string, unknown>) : undefined;
 	const raw = (content?.entries ?? record.entries) as unknown;
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 	const entries: Record<string, string> = {};
@@ -212,7 +213,9 @@ export class OpenRecallClient {
 		}
 		if (!response.ok && response.status !== 404) {
 			const detail = typeof payload === "string" ? payload : JSON.stringify(payload);
-			throw new Error(`OpenRecall ${method} ${path} failed: HTTP ${response.status}${detail ? ` ${detail.slice(0, 300)}` : ""}`);
+			throw new Error(
+				`OpenRecall ${method} ${path} failed: HTTP ${response.status}${detail ? ` ${detail.slice(0, 300)}` : ""}`,
+			);
 		}
 		return { status: response.status, payload };
 	}
@@ -227,9 +230,14 @@ export class OpenRecallClient {
 	}
 
 	async getEntriesRaw(signal?: AbortSignal): Promise<Record<string, string>> {
-		const { status, payload } = await this.#request("GET", `/api/memory/${encodeURIComponent(this.#namespace)}`, undefined, {
-			signal,
-		});
+		const { status, payload } = await this.#request(
+			"GET",
+			`/api/memory/${encodeURIComponent(this.#namespace)}`,
+			undefined,
+			{
+				signal,
+			},
+		);
 		if (status === 404) return {};
 		return extractEntries(payload);
 	}
@@ -248,7 +256,10 @@ export class OpenRecallClient {
 		if (status !== 404 && status >= 400) throw new Error(`OpenRecall DELETE failed: HTTP ${status}`);
 	}
 
-	async save(input: { content: string; context?: string; source?: string; key?: string }, signal?: AbortSignal): Promise<string> {
+	async save(
+		input: { content: string; context?: string; source?: string; key?: string },
+		signal?: AbortSignal,
+	): Promise<string> {
 		const content = input.content.trim();
 		if (!content) throw new Error("Cannot store empty memory content.");
 		const entryKey = input.key ?? makeEntryKey(content);
