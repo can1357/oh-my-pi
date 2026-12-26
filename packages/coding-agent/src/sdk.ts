@@ -215,7 +215,7 @@ import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
-import { cfgMemoryBackend } from "./memory-backend/settings";
+import { cfgActiveMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
@@ -2813,7 +2813,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		!autoThinking &&
 		!modelRegistry.hasLazyRuntimeMetadata(model.provider) &&
 		!cfgAdvisorEnabled.get(settings) &&
-		cfgMemoryBackend.get(settings) === "off" &&
+		cfgActiveMemoryBackend.get(settings) === "off" &&
 		!modelGrantAdvertisementNeedsCatalog(settings);
 	const startupCatalog = (async () => {
 		if (canDeferModelCaches) {

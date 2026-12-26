@@ -13,6 +13,8 @@ import {
 	cfgBashPatterns,
 	DEFAULT_BASH_INTERCEPTOR_RULES,
 } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { cfgActiveMemoryBackend, cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgMnemopiExcludedDirectories } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
@@ -118,6 +120,19 @@ describe("settings registry", () => {
 		cfgTopP.override(settings, 0.5);
 		await tick();
 		expect(seen).toHaveLength(1);
+	});
+
+	it("notifies backend listeners when directory exclusions change across overlays", async () => {
+		const parent = Settings.isolated({ "memory.backend": "mnemopi" });
+		const child = parent.overlay({ "memory.backend": "mnemopi" });
+		const seen: string[] = [];
+		cfgActiveMemoryBackend.listen(parent, next => void seen.push(`parent:${next}`));
+		cfgActiveMemoryBackend.listen(child, next => void seen.push(`child:${next}`));
+		cfgMnemopiExcludedDirectories.override(parent, [path.join(parent.getCwd(), "elsewhere")]);
+		cfgMnemopiExcludedDirectories.override(parent, [parent.getCwd()]);
+		await tick();
+		expect(seen.sort()).toEqual(["child:off", "parent:off"]);
+		expect(cfgMemoryBackend.get(child)).toBe("mnemopi");
 	});
 
 	it("delivers every synchronous parent write to overlays at any depth until an overlay's own value pins it", async () => {

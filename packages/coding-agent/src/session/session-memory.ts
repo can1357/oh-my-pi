@@ -11,7 +11,7 @@ import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend, cfgMemoryBackend } from "../memory-backend/settings";
 
 /** Id prefixes of the memory backends' own settings; their live edits reconfigure the active backend. */
 const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter."];
@@ -28,7 +28,7 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 						handle.id === cfgMemoryBackend.id ||
 						MEMORY_BACKEND_SETTING_PREFIXES.some(prefix => handle.id.startsWith(prefix)),
 				)
-				.map(handle => [handle.id, handle]),
+				.map(handle => [handle.id, handle === cfgMemoryBackend ? cfgActiveMemoryBackend : handle]),
 		),
 	);
 	return memorySettings;
@@ -193,14 +193,14 @@ export class SessionMemory {
 	}
 
 	#rekeyHindsightMemoryForCurrentSessionId(): void {
-		if (cfgMemoryBackend.get(this.#host.settings) !== "hindsight") return;
+		if (cfgActiveMemoryBackend.get(this.#host.settings) !== "hindsight") return;
 		const sid = this.#host.agent.sessionId;
 		if (!sid) return;
 		this.#host.getHindsightSessionState()?.setSessionId(sid);
 	}
 
 	#rekeyMnemopiMemoryForCurrentSessionId(): void {
-		if (cfgMemoryBackend.get(this.#host.settings) !== "mnemopi") return;
+		if (cfgActiveMemoryBackend.get(this.#host.settings) !== "mnemopi") return;
 		const sid = this.#host.agent.sessionId;
 		if (!sid) return;
 		this.#host.getMnemopiSessionState()?.setSessionId(sid);
@@ -208,7 +208,7 @@ export class SessionMemory {
 
 	/** New transcript: reset Hindsight counters and reload its frozen mental-model snapshot. */
 	#resetHindsightConversationTrackingIfHindsight(): boolean {
-		if (cfgMemoryBackend.get(this.#host.settings) !== "hindsight") return false;
+		if (cfgActiveMemoryBackend.get(this.#host.settings) !== "hindsight") return false;
 		const state = this.#host.getHindsightSessionState();
 		if (!state || state.aliasOf) return false;
 		state.resetConversationTracking();
@@ -220,7 +220,7 @@ export class SessionMemory {
 	}
 
 	#resetMnemopiConversationTrackingIfMnemopi(): boolean {
-		if (cfgMemoryBackend.get(this.#host.settings) !== "mnemopi") return false;
+		if (cfgActiveMemoryBackend.get(this.#host.settings) !== "mnemopi") return false;
 		const state = this.#host.getMnemopiSessionState();
 		if (!state || state.aliasOf) return false;
 		state.resetConversationTracking();

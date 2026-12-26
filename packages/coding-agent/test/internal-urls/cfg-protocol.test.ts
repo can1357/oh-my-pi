@@ -18,6 +18,8 @@ import { cfgAdvisorEnabled, cfgAdvisorSyncBacklog } from "@oh-my-pi/pi-coding-ag
 import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgBashPatterns } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgMnemopiExcludedDirectories } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import type { InternalWriteResult } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 
@@ -186,6 +188,59 @@ describe("CfgProtocolHandler", () => {
 			if (previous === undefined) delete Bun.env.SEARXNG_ENDPOINT;
 			else Bun.env.SEARXNG_ENDPOINT = previous;
 		}
+	});
+
+	it("reports a directory exclusion on memory writes and lets the session undo the masked selection", async () => {
+		const settings = Settings.isolated();
+		cfgMnemopiExcludedDirectories.override(settings, [settings.getCwd()]);
+		const asked = captureApproval(settings);
+		for (const url of ["cfg://memory/backend", "cfg://memory/backend/save"]) {
+			const result = await write(url, "mnemopi", settings);
+			expect(asked.at(-1)?.shadowedBy).toBe("mnemopi.excludedDirectories");
+			expect(result.details?.cfg?.effective).toBe('"off"');
+			expect(textOf(result)).toContain("mnemopi.excludedDirectories");
+			if (!url.endsWith("/save")) {
+				await write(url, "off", settings);
+				expect(settings.ownOverrideValue(cfgMemoryBackend)).toBe("off");
+			}
+		}
+		cfgMnemopiExcludedDirectories.clearOverride(settings);
+		expect(cfgMemoryBackend.get(settings)).toBe("mnemopi");
+	});
+
+	it("keeps a session off after leaving an excluded directory with Mnemopi configured globally", async () => {
+		await using dir = TempDir.createSync("omp-cfg-memory-");
+		const agentDir = dir.join("agent");
+		const cwd = dir.join("scratch");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			YAML.stringify({ memory: { backend: "mnemopi" }, mnemopi: { excludedDirectories: [cwd] } }),
+		);
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		const url = "cfg://memory/backend";
+		const configured = await read(url, settings);
+		expect(configured.content).toStartWith('memory.backend: "mnemopi"');
+		expect(configured.content).toContain("source: global config");
+		const asked = captureApproval(settings);
+		await write(url, "off", settings);
+		expect(asked[0]?.previous).toBe('"mnemopi"');
+		await settings.reloadForCwd(dir.path());
+		expect(cfgMemoryBackend.get(settings)).toBe("off");
+	});
+
+	it("credits the directory exclusion when project config agrees with a saved backend", async () => {
+		await using dir = TempDir.createSync("omp-cfg-project-memory-");
+		const cwd = dir.join("project");
+		await Bun.write(
+			path.join(cwd, ".omp", "config.yml"),
+			YAML.stringify({ memory: { backend: "mnemopi" }, mnemopi: { excludedDirectories: [cwd] } }),
+		);
+		const settings = await Settings.loadIsolated({ cwd, agentDir: dir.join("agent") });
+		const asked = captureApproval(settings);
+		const result = await write("cfg://memory/backend/save", "mnemopi", settings);
+		expect(asked[0]?.shadowedBy).toBe("mnemopi.excludedDirectories");
+		expect(result.details?.cfg?.effective).toBe('"off"');
+		expect(textOf(result)).toContain("mnemopi.excludedDirectories");
 	});
 
 	it("writes a record as a patch naming only the entries it changes", async () => {

@@ -1,7 +1,7 @@
 import type { ScopeLike } from "../config/registry";
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMnemopiScoping } from "../mnemopi/settings";
-import { cfgMemoryBackend } from "./settings";
+import { cfgActiveMemoryBackend } from "./settings";
 
 /** Where `retain`/`learn` store an item: the active project's scope, or the scope every project recalls. */
 export type MemoryWriteScope = "project" | "global";
@@ -21,7 +21,7 @@ export interface GlobalMemoryScopeSession {
  * wherever this is false.
  */
 export function isGlobalMemoryScopeAvailable(session: GlobalMemoryScopeSession): boolean {
-	switch (cfgMemoryBackend.get(session.settings)) {
+	switch (cfgActiveMemoryBackend.get(session.settings)) {
 		case "mnemopi":
 			return cfgMnemopiScoping.get(session.settings) !== "per-project";
 		case "hindsight":
