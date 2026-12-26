@@ -295,14 +295,16 @@ export type RunInTabOptions = {
 	session: ToolSession;
 	/** The call is a direct `tab.waitForDownload()`. */
 	waitsForDownload?: boolean;
-	/** On a Chromium tab, let the actions before the call land first, as `tab.observe()` does. */
-	settle?: boolean;
 	/**
 	 * Hears what the tab raised while the run goes on (a native popup, an in-page dialog, a blocked download), at
 	 * once rather than with the run's result, so a run that later fails or hangs still shows it.
 	 */
 	onNotice?: (text: string) => void;
-} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
+} & (
+	| { code: string; callChain?: undefined; settle?: undefined }
+	/** `settle`: on a Chromium tab, let the actions before the call land first, as `tab.observe()` does. */
+	| { callChain: readonly TabCallStep[]; code?: undefined; settle?: boolean }
+);
 
 export interface ReleaseTabOptions {
 	kill?: boolean;

@@ -146,15 +146,8 @@ function tabCaller(
 	return async (callChain: TabCallStep[], settle?: boolean): Promise<unknown> => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Tab helper timed out after ${timeoutMs}ms`);
-		const { returnValue } = await runInTab(name, {
-			callChain,
-			timeoutMs: remaining,
-			signal,
-			session,
-			settle,
-			onNotice,
-		});
-		return returnValue;
+		const run = await runInTab(name, { callChain, timeoutMs: remaining, signal, session, settle, onNotice });
+		return run.returnValue;
 	};
 }
 
@@ -301,9 +294,20 @@ export async function expectInTab(
 	onNotice?: (text: string) => void,
 ): Promise<ExpectVerdict> {
 	const call = tabCaller(session, name, timeoutMs, signal, onNotice);
-	const url = String(await call([{ method: "url", args: [] }], true));
-	const title = String(await call([{ method: "title", args: [] }]));
-	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
+	// The title first: it waits for a navigation the step asked for, which `url()` does not.
+	const readPage = async (settle?: boolean) => ({
+		title: String(await call([{ method: "title", args: [] }], settle)),
+		url: String(await call([{ method: "url", args: [] }])),
+	});
+	const shoot = () => call([{ method: "screenshot", args: [{ silent: true }] }]);
+	let page = await readPage(true);
+	let shot = await shoot();
+	const after = await readPage();
+	// A page that changed meanwhile may be the one in the screenshot.
+	if (after.url !== page.url || after.title !== page.title) {
+		page = after;
+		shot = await shoot();
+	}
 	if (typeof shot !== "string") throw new ToolError("tab.expect() could not take a screenshot of the tab");
 	const loaded = await loadImageInput({ path: shot, cwd: session.cwd, autoResize: false });
 	if (!loaded) throw new ToolError(`tab.expect() could not load its screenshot ${shot}`);
@@ -311,7 +315,7 @@ export async function expectInTab(
 		session,
 		{
 			condition,
-			page: { url, title },
+			page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},
