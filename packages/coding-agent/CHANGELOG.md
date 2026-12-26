@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Edits now report the diff and line numbers of the file as written when a formatter reformatted it on write, instead of showing the stale pre-format lines ([#24182](https://github.com/can1357/oh-my-pi/pull/24182) by [@eggpeat](https://github.com/eggpeat))
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
 - `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
 - `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
