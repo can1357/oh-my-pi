@@ -127,7 +127,8 @@
 			const [[scope], options] = parse("draft", args, ["agents", "repo", "silent"], 1);
 			const { repo, silent } = options;
 			const agents = either("draft", "agents", scope, options.agents);
-			const { text, details } = await call("draft", { agents, repo });
+			const processCwd = globalThis.__omp_process_cwd__?.();
+			const { text, details } = await call("draft", { agents, repo, processCwd });
 			log(text, silent);
 			return quiet(new Draft(details, text));
 		},
