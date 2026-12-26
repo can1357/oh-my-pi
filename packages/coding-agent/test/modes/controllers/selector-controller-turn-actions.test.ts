@@ -1,9 +1,14 @@
-import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { initTheme } from "../../../src/ui/theme/service";
+import { stubTool } from "../../helpers/agent-session-setup";
+import { useModeHarness } from "../../helpers/tcodingagen19";
 
 beforeAll(() => {
 	initTheme();
@@ -109,5 +114,218 @@ describe("SelectorController turn actions", () => {
 		expect(h.navigateTree).toHaveBeenCalledWith("u1", REWIND);
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
 		expect(h.statuses).toEqual([]);
+	});
+});
+
+describe("Fork from here", () => {
+	/** The model's reply to each request, in order; a request past them stays open until it is aborted. */
+	let replies: (MockResponse | Promise<MockResponse>)[];
+	const model = createMockModel({
+		handler: () => replies.shift() ?? Promise.withResolvers<MockResponse>().promise,
+	});
+	let jobs: AsyncJobManager;
+	let job: PromiseWithResolvers<string>;
+	const h = useModeHarness({
+		session: () => {
+			jobs = new AsyncJobManager({});
+			job = Promise.withResolvers<string>();
+			return { asyncJobManager: jobs };
+		},
+		agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		terminal: { columns: 120, rows: 40 },
+	});
+	afterEach(async () => {
+		job.resolve("done");
+		jobs.cancelAll();
+		await jobs.dispose();
+	});
+	const asked = (screen: string[]) => screen.some(row => row.includes("Fork from here?"));
+	// Below the runner's own 5 s limit, so a question that never shows or never closes fails with the screen.
+	const questionOpens = () => h.term.waitFor(asked, 2000);
+	const questionCloses = () => h.term.waitFor(screen => !asked(screen), 2000);
+	const userTexts = () =>
+		h.session.messages.flatMap(m =>
+			m.role === "user"
+				? [typeof m.content === "string" ? m.content : m.content.map(c => "text" in c && c.text).join("")]
+				: [],
+		);
+
+	/** One answered turn, then `Fork from here` on its prompt as `fork()`. */
+	async function start() {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		await h.session.prompt("first prompt");
+		const first = h.session.messages.find(m => m.role === "user")!;
+		const id = h.session.sessionManager.getSessionId();
+		return {
+			fork: () => new SelectorController(h.mode).runTurnAction("fork", { role: "user", at: first.timestamp }),
+			forked: () => h.session.sessionManager.getSessionId() !== id,
+		};
+	}
+
+	/** Send `text` and resolve once the model has the request. */
+	async function run(text: string): Promise<{ turn: Promise<unknown> }> {
+		const calls = model.calls.length;
+		const turn = h.session.prompt(text);
+		while (model.calls.length === calls) await Bun.sleep(1);
+		return { turn };
+	}
+
+	it("forks an idle session without asking", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		const confirm = vi.spyOn(h.mode, "showHookConfirm");
+
+		await s.fork();
+
+		expect(confirm).not.toHaveBeenCalled();
+		expect(s.forked()).toBe(true);
+	});
+
+	it("stops the running turn and forks on Yes", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		const { turn } = await run("second prompt");
+
+		const fork = s.fork();
+		await questionOpens();
+		expect(h.session.isStreaming).toBe(true);
+		expect(s.forked()).toBe(false);
+		h.term.press("enter");
+		await fork;
+		await turn;
+
+		expect(h.session.isStreaming).toBe(false);
+		expect(s.forked()).toBe(true);
+		expect(userTexts()).toEqual(["first prompt"]);
+	});
+
+	it("leaves the turn, the queue and the draft alone on No", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise, { content: ["three"] }];
+		const s = await start();
+		const { turn } = await run("second prompt");
+		await h.session.followUp("queued prompt");
+		h.mode.composer.setText("half-typed");
+		const queued = h.session.getQueuedMessages();
+
+		const fork = s.fork();
+		await questionOpens();
+		h.term.press("escape");
+		await fork;
+
+		expect(h.session.isStreaming).toBe(true);
+		expect(h.session.getQueuedMessages()).toEqual(queued);
+		expect(h.mode.composer.text()).toBe("half-typed");
+		expect(s.forked()).toBe(false);
+		// The turn was never interrupted: it completes and the queued message follows it.
+		reply.resolve({ content: ["two"] });
+		await turn;
+		await h.session.waitForIdle();
+		expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
+	});
+
+	it("keeps the question through the turn's tool calls, and Yes still stops it", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		h.session.agent.setTools([stubTool("probe")]);
+		const { turn } = await run("second prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve({ content: [{ type: "toolCall", name: "probe", arguments: {} }] });
+		while (model.calls.length === calls) await Bun.sleep(1);
+		await h.term.settle();
+		expect(asked(h.term.screen())).toBe(true);
+		h.term.press("enter");
+		await fork;
+		await turn;
+
+		expect(h.session.isStreaming).toBe(false);
+		expect(s.forked()).toBe(true);
+	});
+
+	const endedFirst = expect.stringContaining("The turn ended before you answered");
+
+	it("takes the question down with its turn", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		const status = vi.spyOn(h.mode, "showStatus");
+		const { turn } = await run("second prompt");
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve({ content: ["two"] });
+		await questionCloses();
+		await fork;
+		await turn;
+
+		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(s.forked()).toBe(false);
+	});
+
+	it("takes the question down when a queued message's turn follows, which keeps running", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		const status = vi.spyOn(h.mode, "showStatus");
+		await run("second prompt");
+		await h.session.followUp("queued prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve({ content: ["two"] });
+		while (model.calls.length === calls) await Bun.sleep(1);
+		await questionCloses();
+		await fork;
+
+		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(s.forked()).toBe(false);
+		expect(h.session.isStreaming).toBe(true);
+		expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
+	});
+
+	it("takes the question down when the turn ends but its run waits for a background job", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		const status = vi.spyOn(h.mode, "showStatus");
+		const { turn } = await run("second prompt");
+		jobs.register("bash", "sleep 150", () => job.promise);
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve({ content: ["two"] });
+		await turn;
+		await questionCloses();
+		await fork;
+
+		expect(h.session.isRunActive).toBe(true);
+		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(s.forked()).toBe(false);
+	});
+
+	it("takes the question down when the prompt fails before it reaches the model", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		const status = vi.spyOn(h.mode, "showStatus");
+		const key = Promise.withResolvers<string | undefined>();
+		vi.spyOn(h.modelRegistry, "getApiKey").mockReturnValue(key.promise);
+		const turn = h.session.prompt("second prompt").catch((error: Error) => error);
+		while (!h.session.isStreaming) await Bun.sleep(1);
+
+		const fork = s.fork();
+		await questionOpens();
+		key.resolve(undefined);
+		expect(await turn).toBeInstanceOf(Error);
+		await questionCloses();
+		await fork;
+
+		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(s.forked()).toBe(false);
 	});
 });

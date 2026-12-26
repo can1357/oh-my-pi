@@ -2009,10 +2009,29 @@ export class SelectorController {
 		await this.#rewindTo(prompt.id, { turn });
 	}
 
-	/** Fork from here: the session moves onto a new file holding the conversation up to `entryId`. */
+	/**
+	 * Fork from here: the session moves onto a new file holding the conversation up to `entryId`. An entry fork
+	 * requires an idle session, so a running turn is stopped first, once the user agrees. The question belongs to
+	 * the turn it was asked about: that turn's end dismisses it and nothing is forked, so a late yes can never
+	 * stop a turn started after it (a queued message, a background result, loop mode).
+	 */
 	async #forkAt(entryId: string): Promise<void> {
-		// An entry fork requires an idle session; stop the running turn first.
-		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		const session = this.ctx.session;
+		if (session.isStreaming) {
+			const turnEnd = session.watchTurnEnd();
+			const confirmed = await this.ctx.showHookConfirm(
+				"Fork from here?",
+				"This stops the running turn.",
+				{ signal: turnEnd },
+				{ kind: "user" },
+			);
+			if (turnEnd.aborted) {
+				this.ctx.showStatus("The turn ended before you answered. Choose Fork from here again to fork");
+				return;
+			}
+			if (!confirmed || this.ctx.session !== session) return;
+			await session.abort();
+		}
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
 		const shown = this.ctx.transcriptMessages();

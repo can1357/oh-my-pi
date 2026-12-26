@@ -1462,6 +1462,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
 	#runEnded: PromiseWithResolvers<void> | undefined;
 	#runCheckScheduled = false;
+	/** Handed out by {@link watchTurnEnd} for the current turn; undefined while nobody watches it. */
+	#turnEnd: AbortController | undefined;
+	/** The latest turn ended, though its prompt may still be in flight: the next `turn_start` belongs to another turn. */
+	#turnEnded = false;
 	/** In-flight settle-callback flushes; the stranded-message drain after each may still start a loop. */
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -2032,6 +2036,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#beginInFlight(): number {
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
+			this.#turnEnded = false;
 			this.#acquirePowerAssertion();
 			this.#beginComputerTurn();
 		}
@@ -2045,6 +2050,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// finishing has its bracket reset by it and ends here.
 		if (epoch === this.#inFlightEpoch) this.#promptInFlightCount = Math.max(0, this.#promptInFlightCount - 1);
 		if (this.#promptInFlightCount !== 0) return;
+		this.#endTurn();
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -2748,6 +2754,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
 		this.#clientRunClaimed = false;
+		this.#endTurn();
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -3292,6 +3299,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// Detached: a memory release must never hold up the loop.
 			void this.#pythonMemory.onTurnEnd();
+			if (!context?.willContinue) this.#endTurn();
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -6165,6 +6173,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The previous loop's end lost the race to this start: announce its pause first,
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
+			// The previous loop's end is still routing, so this start may be another turn's: never keep its watch.
+			else if (this.#runActive) this.#endTurn();
 			this.#loopEnd = undefined;
 			this.#openRun();
 			this.#runEpoch++;
@@ -6172,7 +6182,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
-		if (event.type === "turn_start") this.#streamingEditGuard.reset();
+		if (event.type === "turn_start") {
+			this.#streamingEditGuard.reset();
+			// A question asked after the answer, while the prompt was still settling, ends here.
+			if (this.#turnEnded) this.#endTurn();
+			this.#turnEnded = false;
+		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run
 		// before queued microtasks drain, so `#takeMidRunTodoNudge` MUST see the
@@ -7527,6 +7542,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
+		if (!options?.continuing) this.#endTurn();
 		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
 		this.#loopEnd = end;
 		if (options?.continuing) this.#pauseLoop(end);
@@ -7655,6 +7671,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
+		this.#endTurn();
 		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
@@ -7774,6 +7791,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void {
 		this.#runStateListeners.add(listener);
 		return () => this.#runStateListeners.delete(listener);
+	}
+
+	/**
+	 * A signal that aborts when the turn in progress ends, for UI that belongs to that turn: on the model's final
+	 * answer, an abort, a failure without a retry, or a prompt that settles without reaching the model. Tool batches
+	 * do not end it. The run may outlive it: a queued message or a background result starts another turn, and the
+	 * signal has always aborted by then. Call while {@link isStreaming}.
+	 */
+	watchTurnEnd(): AbortSignal {
+		this.#turnEnd ??= new AbortController();
+		return this.#turnEnd.signal;
+	}
+
+	#endTurn(): void {
+		this.#turnEnded = true;
+		const ended = this.#turnEnd;
+		this.#turnEnd = undefined;
+		ended?.abort();
 	}
 
 	subscribeSpeculationState(listener: () => void): () => void {
