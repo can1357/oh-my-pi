@@ -700,7 +700,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "extended-context",
 		inline: true,
 		icon: "expand",
-		description: "Toggle extended context windows",
+		description: "Toggle extended context windows for this session",
 		acpDescription: "Toggle extended context",
 		acpInputHint: "[on|off|status]",
 		subcommands: subcommands({
@@ -717,8 +717,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (arg === "status") return `Extended context is ${current ? "on" : "off"}.`;
 			const enabled = toggleTarget(arg === "toggle" ? "" : arg, current);
 			if (enabled === undefined) return undefined;
-			cfgExtendedContext.set(settings, enabled);
-			return `Extended context ${enabled ? "enabled" : "disabled"}.`;
+			// Session-scoped override: a persisted write would resize every running instance's window.
+			cfgExtendedContext.override(settings, enabled);
+			return `Extended context ${enabled ? "enabled" : "disabled"} for this session.`;
 		}),
 	},
 	{
