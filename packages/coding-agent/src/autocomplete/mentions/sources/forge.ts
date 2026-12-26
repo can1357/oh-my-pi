@@ -55,6 +55,14 @@ interface GhListRow {
 	updatedAt?: string;
 }
 
+function ghListArgs(kind: "pr" | "issue", repo: string, search?: string): string[] {
+	const fields = kind === "pr" ? "number,title,state,isDraft,author,updatedAt" : "number,title,state,author,updatedAt";
+	const args = [kind, "list", "--repo", repo, "--state", "all"];
+	if (search !== undefined) args.push("--search", search);
+	args.push("--limit", search === undefined ? "40" : "10", "--json", fields);
+	return args;
+}
+
 function stateBadge(kind: "pr" | "issue", rawState: string): { text: string; tone: TspTone } {
 	const state = rawState.toLowerCase();
 	if (state === "open") return { text: "open", tone: "success" };
@@ -208,34 +216,8 @@ export class GithubMentionPart implements MentionPart {
 		const promise = (async () => {
 			try {
 				const [prs, issues] = await Promise.all([
-					github
-						.json<GhListRow[]>(cwd, [
-							"pr",
-							"list",
-							"--repo",
-							repo,
-							"--state",
-							"all",
-							"--limit",
-							"40",
-							"--json",
-							"number,title,state,isDraft,author,updatedAt",
-						])
-						.catch(() => [] as GhListRow[]),
-					github
-						.json<GhListRow[]>(cwd, [
-							"issue",
-							"list",
-							"--repo",
-							repo,
-							"--state",
-							"all",
-							"--limit",
-							"40",
-							"--json",
-							"number,title,state,author,updatedAt",
-						])
-						.catch(() => [] as GhListRow[]),
+					github.json<GhListRow[]>(cwd, ghListArgs("pr", repo)).catch(() => [] as GhListRow[]),
+					github.json<GhListRow[]>(cwd, ghListArgs("issue", repo)).catch(() => [] as GhListRow[]),
 				]);
 				const entries = [...toIndexEntries("pr", prs), ...toIndexEntries("issue", issues)];
 				if (entries.length > 0) upsertForgeIndex(repo, entries, authKey);
@@ -400,47 +382,11 @@ export class GithubMentionPart implements MentionPart {
 		try {
 			const [prs, issues] = await Promise.all([
 				wantPr
-					? github
-							.json<GhListRow[]>(
-								cwd,
-								[
-									"pr",
-									"list",
-									"--repo",
-									repo,
-									"--state",
-									"all",
-									"--search",
-									trimmed,
-									"--limit",
-									"10",
-									"--json",
-									"number,title,state,isDraft,author,updatedAt",
-								],
-								signal,
-							)
-							.catch(() => [] as GhListRow[])
+					? github.json<GhListRow[]>(cwd, ghListArgs("pr", repo, trimmed), signal).catch(() => [] as GhListRow[])
 					: Promise.resolve([] as GhListRow[]),
 				wantIssue
 					? github
-							.json<GhListRow[]>(
-								cwd,
-								[
-									"issue",
-									"list",
-									"--repo",
-									repo,
-									"--state",
-									"all",
-									"--search",
-									trimmed,
-									"--limit",
-									"10",
-									"--json",
-									"number,title,state,author,updatedAt",
-								],
-								signal,
-							)
+							.json<GhListRow[]>(cwd, ghListArgs("issue", repo, trimmed), signal)
 							.catch(() => [] as GhListRow[])
 					: Promise.resolve([] as GhListRow[]),
 			]);
