@@ -5752,10 +5752,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			);
 			if (!obfuscator) return stream;
 			const scrub = (inner: AssistantMessageEventStream) =>
-				obfuscator.withOutputRedaction(() => obfuscateProviderStream(obfuscator, inner, secretWire?.canonicalize));
+				obfuscator.withOutputRedaction(() =>
+					obfuscateProviderStream(obfuscator, inner, secretWire?.canonicalize, streamModel.provider),
+				);
 			return stream instanceof Promise
 				? stream.then(scrub, error => {
-						throw obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error));
+						throw obfuscator.withOutputRedaction(() =>
+							obfuscateProviderError(obfuscator, error, streamModel.provider),
+						);
 					})
 				: scrub(stream);
 		};

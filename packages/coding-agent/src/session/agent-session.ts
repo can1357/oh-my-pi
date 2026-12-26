@@ -17781,7 +17781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
 				let roundMessage: AssistantMessage | undefined;
 				const source = await this.#sideStreamFn(model, context, options);
-				const stream = obfuscateProviderStream(this.#obfuscator, source);
+				const stream = obfuscateProviderStream(this.#obfuscator, source, undefined, model.provider);
 				for await (const event of stream) {
 					if (event.type === "text_delta") {
 						providerReplyText += event.delta;
@@ -17846,7 +17846,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} catch (error) {
 			streamAbort.abort();
-			throw obfuscateProviderError(this.#obfuscator, error);
+			throw obfuscateProviderError(this.#obfuscator, error, model.provider);
 		} finally {
 			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);

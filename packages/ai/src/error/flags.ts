@@ -963,15 +963,6 @@ export function classify(error: unknown, api?: Api, provider?: string): number {
 				linkKinds |= Flag.Transient;
 			}
 			if (
-				codeStatus === 403 &&
-				(effectiveProvider === undefined || effectiveProvider === "anthropic") &&
-				(code === "oauth_not_allowed_for_organization" ||
-					code === "permission_error" ||
-					ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.message))
-			) {
-				linkKinds |= Flag.AccountPolicy;
-			}
-			if (
 				(codeStatus === 401 || codeStatus === 403) &&
 				!(codeStatus === 403 && parseRateLimitReason(link.message) === "CONCURRENT_LIMIT")
 			) {

@@ -10,7 +10,7 @@ import {
 import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
-import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isAccountPolicyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
 	getStreamingPartialJson,
 	isCursorExecResolved,
@@ -584,5 +584,18 @@ describe("provider secret stream", () => {
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).cause).toBeUndefined();
 		expect((error as Error).stack).not.toContain(LITERAL);
+	});
+
+	it.each([
+		["a coded 403", new ProviderHttpError("403 Access denied", 403, { code: "permission_error" })],
+		["a status-less message", new Error("permission_error")],
+	])("keeps %s from becoming an Anthropic account denial after stream redaction", async (_kind, error) => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: LITERAL }], "Q".repeat(43));
+		const inner = new AssistantMessageEventStream();
+		const stream = obfuscateProviderStream(obfuscator, inner, undefined, "openai");
+		inner.fail(error);
+		const projected = await stream.result().catch((error: unknown) => error);
+		expect(projected).toBeInstanceOf(Error);
+		expect(isAccountPolicyError(projected, "openai-responses", "openai")).toBe(false);
 	});
 });
