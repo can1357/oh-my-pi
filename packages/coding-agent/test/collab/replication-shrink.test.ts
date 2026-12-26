@@ -140,6 +140,7 @@ async function snapshotTrain(source: SessionManager | readonly SessionEntry[]) {
 					getSessionId: () => "sess-big",
 					getCwd: () => "/tmp",
 					getEntry: (id: string) => source.find(entry => entry.id === id),
+					getActiveTime: () => ({ ms: 0 }),
 					snapshotForReplication: () => ({ header: sessionHeader("sess-big"), entries: source }),
 					onEntryAppended: undefined,
 				};

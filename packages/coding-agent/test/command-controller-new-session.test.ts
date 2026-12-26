@@ -26,7 +26,7 @@ it.each([false, true])("resets transcript state on /new with a focused subagent:
 		unfocusSession: unfocus,
 		eventController: { resetTranscriptAnchors: () => calls.push("anchors") },
 		resetObserverRegistry: () => {},
-		statusLine: { refresh: () => {}, resetActiveTime: () => {} },
+		statusLine: { refresh: () => {} },
 		updateEditorBorderColor: () => {},
 		clearTransientSessionUi: () => {},
 		resetTranscript: () => calls.push("transcript"),

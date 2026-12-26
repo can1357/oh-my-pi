@@ -136,10 +136,12 @@ it("tells guests as soon as a question opens, and when it is answered", async ()
 	vi.useFakeTimers();
 	quiet.hello(1);
 	for (const userWaits of [{ ms: 0, since: 5_000 }, { ms: 600_000 }]) {
+		const activeTime = { ms: 60_000, ...(userWaits.since === undefined ? { since: 605_000 } : {}) };
 		Object.assign(h.ctx.session, { userWaits });
+		Object.assign(h.ctx.sessionManager, { getActiveTime: () => activeTime });
 		changed();
 		vi.advanceTimersByTime(150);
-		expect(sentStates(quiet).at(-1)?.state.userWaits).toEqual(userWaits);
+		expect(sentStates(quiet).at(-1)?.state).toMatchObject({ userWaits, activeTime });
 	}
 });
 

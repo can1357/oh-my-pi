@@ -154,7 +154,7 @@ Recognize the record by `type: "title"` and `v: 1`, remove it from the entry str
 | `previousSessionFiles` | string[] | Earlier absolute paths of this file, recorded when it was moved. Optional. |
 | `origin` | string | Set when a client other than the terminal started the session. Optional. |
 | `providerPromptCacheKey`, `taskPromptCacheKey` | string | Opaque cache identities. Keep them; do not read or invent them. Optional. |
-| `inheritedThroughEntryId`, `forkBaseline` | string, object | Cost accounting for forks. Keep them. Optional. |
+| `inheritedThroughEntryId`, `forkBaseline`, `activeTimeBaseline` | string, object, object | Cost and time accounting for forks. Keep them. Optional. |
 
 `parentSession` links files. It does not promise that the other file still exists.
 
@@ -170,6 +170,7 @@ Every line after the header is an entry. All entries share these fields:
 | `timestamp` | string | ISO 8601 time the entry was saved. |
 | `runtime` | object | The omp build that wrote the entry: `version` and sometimes `commit`, `branch`, `label`. Optional. |
 | `activeLeafId` | string or `null` | See below. Optional. |
+| `activeMs` | number | Milliseconds omp had worked in the session, over all its runs, when it saved the entry. The largest one is the total. Optional. |
 
 The file is a journal, not a flat conversation. Entries form a tree through `parentId`. One conversation is the chain you get by starting at a leaf, following `parentId` to `null`, and reversing it. Two entries with the same parent are two branches. [Session tree](/docs/session-tree) describes how users create them.
 

@@ -103,6 +103,7 @@ Notes:
    - The stash does not survive a fork, move, branch, new-session reset, or switch to a different session; a rolled-back move or switch restores it.
 - `parentSession` is an opaque lineage string. Current code writes either a session id or a session path depending on flow (`fork`, `forkFrom`, `createBranchedSession`, or explicit `newSession({ parentSession })`). Treat it as metadata, not a typed foreign key.
 - `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `btw`, `tan`, `transfer`, `collab`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
+- `activeTimeBaseline` (`{ ms, untimed }`) is the part of `activeMs` a fork took over with its parent's entries, and how many of those replies had no `activeMs`. The fork's own time starts from zero above it.
 - `forkedAt` and `branchOf` are set on automatic forks only. `forkedAt` is the last entry kept (null when the fork went back to the start). `branchOf` is the session whose own turns the fork went back into: where it branches off in the conversation, which can be an ancestor of `parentSession` when the session it was made from had itself gone back past that point. A new fork finds it by walking up the `branchOf` chain, reading each session's header from the session directory, while the kept entry lies in that session's copied prefix; a header it cannot read ends the walk there. A lease move-off keeps all three fork fields.
 
 - `titleSource` is `auto` or `user`; automatic renames cannot overwrite a user title.
@@ -119,6 +120,8 @@ All non-header entries include:
 	"timestamp": "2026-02-16T10:20:30.000Z"
 }
 ```
+
+`activeMs` is how long omp had worked in the session when it wrote the entry, in milliseconds over all its runs, without waits for the user's answers. Every reply of a run has it, other entries only when it grew. The largest one in the file, on any branch, is the session's total. When a run works on after its last entry (it waited for a background job), a `custom` entry of type `active-time` saves the rest off the branch.
 
 `parentId` can be `null` for a root entry (first append, or after `resetLeaf()`). Generated entry ids are normally eight hexadecimal characters, with a full Snowflake id as the collision-exhaustion fallback; consumers must not assume a fixed width.
 

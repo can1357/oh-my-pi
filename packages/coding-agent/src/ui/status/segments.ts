@@ -813,9 +813,11 @@ export function segmentView(
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;
-			const text = formatDuration(facts.activeMs);
-			const running = facts.turnStartedAt !== undefined;
-			const motion: SegMotion = running
+			const time = formatDuration(facts.activeMs);
+			// A lower bound: some replies in the session have no saved time.
+			const text = facts.activePartial ? `≥ ${time}` : time;
+			if (facts.activePartial) return view(input, [span(text)], [{ icon: "time" }, { t: text }], "time");
+			const motion: SegMotion = facts.activeRunning
 				? { kind: "elapsed", age: facts.activeMs }
 				: { kind: "elapsed", age: facts.activeMs, stopped: facts.activeMs };
 			return { ...view(input, [], [{ icon: "time" }, { t: text }], "time"), motion };

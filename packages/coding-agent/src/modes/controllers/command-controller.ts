@@ -1511,7 +1511,6 @@ export class CommandController {
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
 		this.ctx.statusLine.refresh();
-		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		this.ctx.resetTranscript();

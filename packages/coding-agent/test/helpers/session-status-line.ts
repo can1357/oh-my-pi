@@ -34,6 +34,7 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 		}),
 		getAssistantCacheStatistics: () => ({ input: 0, cacheRead: 0, cacheWrite: 0 }),
 		getForkBaseline: () => undefined,
+		getActiveTime: () => ({ ms: 0 }),
 		getCompactionCount: () => 0,
 		...(overrides.sessionManager as object | undefined),
 	};

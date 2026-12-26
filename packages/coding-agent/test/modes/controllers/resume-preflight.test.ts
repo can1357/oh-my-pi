@@ -70,7 +70,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		reloadTodos: vi.fn(async () => {}),
 		showStatus: vi.fn(),
 		showError: vi.fn(),
-		statusLine: { refresh: vi.fn(), resetActiveTime: vi.fn() },
+		statusLine: { refresh: vi.fn() },
 		shell: {
 			native: () => false,
 			size: () => ({ columns: 80, rows: 24 }),

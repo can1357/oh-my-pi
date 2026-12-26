@@ -457,7 +457,6 @@ export class ExtensionUiController {
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
-				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
 				await this.ctx.reloadTodos();

@@ -203,8 +203,12 @@ export interface StatusFacts {
 	readonly jobs: number;
 	/** The freshest live widget among them: the jobs badge appends its sparkline. */
 	readonly jobGlance?: JobWidgetView;
-	/** Active processing time this session, ms. */
+	/** Time omp worked in this session over all its runs, ms. */
 	readonly activeMs: number;
+	/** That time is counting: a run is open and does not wait for the user. */
+	readonly activeRunning?: boolean;
+	/** The real time is longer: the session holds replies of versions that did not save theirs. */
+	readonly activePartial?: boolean;
 	/** Terminal-clock ms the running turn started at; undefined while idle. */
 	readonly turnStartedAt?: number;
 	/** Terminal-clock ms the working state last changed: the brand's color fades from the old state's. */

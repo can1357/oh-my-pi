@@ -1488,6 +1488,7 @@ export class CollabHost {
 			runStartedAt: session.runStartedAt,
 			lastPromptAt: session.lastPromptAt,
 			userWaits: session.userWaits,
+			activeTime: this.#ctx.sessionManager.getActiveTime(),
 		};
 	}
 

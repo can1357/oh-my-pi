@@ -168,6 +168,9 @@ const FIELD_RULES: Record<string, Rule> = {
 		"artifactElidedBytes",
 		"durationMs",
 		"totalDurationMs",
+		"activeMs",
+		"ms",
+		"untimed",
 		"snapshotsPruned",
 		"index",
 		"lines",
@@ -383,6 +386,7 @@ const FIELD_RULES: Record<string, Rule> = {
 	content: "content",
 	...fields("struct", [
 		"message",
+		"activeTimeBaseline",
 		"completion",
 		"parentIrc",
 		"usage",

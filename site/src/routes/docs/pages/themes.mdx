@@ -218,6 +218,8 @@ statusLine:
 
 Available segments: `pi`, `status`, `model`, `mode`, `path`, `git`, `pr`, `subagents`, `token_in`, `token_out`, `token_total`, `token_rate`, `cost`, `context_pct`, `context_total`, `time_spent`, `time`, `session`, `session_name`, `hostname`, `cache_read`, `cache_write`, `cache_hit`, `cache`, `usage`, `collab`, `stream`, `vim`, `tree`.
 
+`time_spent` is how long omp worked in this session, added up over all its runs, also after a resume. It leaves out the time between runs, while omp was closed, and while a run waits for your answer. Waits for background jobs and agents count. Going back in the conversation (`/rewind`, `/tree`, a turn's Edit or Retry) keeps the total. A fork starts from zero, and so does any other branch that opens as a new session, such as one from `/btw`, an extension, or an RPC or ACP client. `≥ 12m` means the session holds replies from an older version or another agent, whose time is not known.
+
 A few segments take options under `statusLine.segmentOptions`:
 
 | Option | Default | What it does |

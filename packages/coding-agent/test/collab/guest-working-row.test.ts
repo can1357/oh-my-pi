@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
+import { activeMsAt } from "@oh-my-pi/pi-coding-agent/session/active-time-clock";
 import type { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { WorkingRows } from "../../src/modes/interactive/working";
@@ -75,6 +76,11 @@ async function guestRow(state: object, ahead?: number) {
 			);
 		},
 		spec: () => status.row.peek(),
+		/** Milliseconds the host's session worked so far, as Time spent reads it. */
+		workedMs: () => {
+			const time = guest?.state?.activeTime;
+			return time && activeMsAt(time, Date.now());
+		},
 		async report(over: object) {
 			room.send({ t: "state", ...sent(over) } as CollabFrame);
 			await room.barrier();
@@ -125,6 +131,15 @@ it.each([7 * MINUTE, -7 * MINUTE])("times the host's open wait when its clock is
 
 	await guest.report({ ...run, userWaits: { ms: 3 * MINUTE } });
 	expect(guest.ages()).toEqual([2 * 60, 20 * 60]);
+});
+
+it.each([7 * MINUTE, -7 * MINUTE])("reads the host's time spent when its clock is %p ms ahead", async ahead => {
+	const run = { isStreaming: true, runStartedAt: hostAgo(2, ahead) };
+	const guest = await guestRow({ ...run, activeTime: { ms: 3 * MINUTE, since: hostAgo(2, ahead) } }, ahead);
+	expect(Math.round(guest.workedMs()! / 1000)).toBe(5 * 60);
+
+	await guest.report({ activeTime: { ms: 6 * MINUTE } });
+	expect(guest.workedMs()).toBe(6 * MINUTE);
 });
 
 it("takes an older host's times as they are", async () => {

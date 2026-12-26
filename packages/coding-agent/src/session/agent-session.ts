@@ -2911,6 +2911,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		this.#userWaitClock.subscribe(() => this.#syncActiveTime());
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -5398,6 +5399,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#lastPromptAt = undefined;
 			this.#userWaitClock.reset();
 		} else this.#runStartedAt ??= Date.now();
+		this.#syncActiveTime();
 		for (const listener of this.#runStateListeners) {
 			try {
 				listener(state);
@@ -5407,6 +5409,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		}
+	}
+
+	/** The session's active time counts while a run is open, except while that waits for the user's answer. */
+	#syncActiveTime(): void {
+		this.sessionManager.setActive(this.#runStartedAt !== undefined && this.#userWaitClock.waits?.since === undefined);
 	}
 
 	#emitSpeculationChange(): void {
@@ -7759,6 +7766,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#runActive = false;
 		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
+		try {
+			this.sessionManager.saveActiveTime();
+		} catch (error) {
+			// The run ends all the same.
+			logger.warn("Failed to save the session's active time", { error: String(error) });
+		}
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
 		this.#runEnded = undefined;
@@ -16112,6 +16125,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// The fork starts its own time; an open run's time so far stays with this session.
+		this.sessionManager.saveActiveTime();
 		await this.flushToDisk();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
@@ -16256,13 +16271,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (onActivePath) next = active[index++];
 			else {
 				const children = this.sessionManager.getChildren(cursor);
+				// Entries journaled off the branch (`activeLeafId`) do not make it fork.
+				const onBranch = children.filter(child => child.activeLeafId === undefined);
 				next =
 					children.findLast(
 						child =>
 							child.type === "message" &&
 							child.message.role === "toolResult" &&
 							pending.has(child.message.toolCallId),
-					) ?? (children.length === 1 ? children[0] : undefined);
+					) ?? (onBranch.length === 1 ? onBranch[0] : undefined);
 			}
 			if (!next) break;
 			if (next.type === "message") {
@@ -18351,6 +18368,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
+		// A run still open is closed only once the target is loaded; its time so far belongs to this session.
+		this.sessionManager.saveActiveTime();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
@@ -18441,6 +18460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// failure or refusal never leaves a window where another process can claim it.
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
+			if (switchingToDifferentSession) this.sessionManager.setActive(false);
 			await this.sessionManager.setSessionFile(sessionPath);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
@@ -18703,6 +18723,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
+			this.#syncActiveTime();
 			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();

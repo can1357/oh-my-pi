@@ -213,11 +213,9 @@ export interface StatusLineModel extends StatusLineView {
 	refresh(): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
 	refreshVcs(): void;
-	/** Restart the active-processing clock (new session, `/new`). */
-	resetActiveTime(): void;
-	/** A turn started (the active clock runs). */
+	/** A turn started. */
 	markActivityStart(): void;
-	/** The turn ended (the active clock stops). */
+	/** The turn ended. */
 	markActivityEnd(): void;
 	/** An extension status by key (`undefined` removes it). */
 	setHookStatus(key: string, text: string | undefined): void;

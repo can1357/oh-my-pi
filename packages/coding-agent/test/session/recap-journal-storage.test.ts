@@ -313,7 +313,7 @@ describe("the idle recap journal of a session with an agent dir of its own", () 
 				eventController: { resetTranscriptAnchors: () => {} },
 				resetObserverRegistry: () => {},
 				clearTransientSessionUi: () => {},
-				statusLine: { refresh: () => {}, resetActiveTime: () => {} },
+				statusLine: { refresh: () => {} },
 				updateEditorBorderColor: () => {},
 				renderInitialMessages: async () => {},
 				reloadTodos: async () => {},

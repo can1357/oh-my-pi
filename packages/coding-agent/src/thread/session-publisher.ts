@@ -119,6 +119,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		artifactsDir: read.artifactsDir(session),
 		usageStatistics: read.usageStatistics(session),
 		forkBaseline: read.forkBaseline(session),
+		activeTime: read.activeTime(session),
 		ownSessionStats: toWireData(session.getSessionStatsWithoutAiu()),
 		advisorOverview: read.advisorOverview(session),
 		sessionAgents: read.sessionAgents(session),

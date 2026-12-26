@@ -222,7 +222,11 @@ export const cfgComposerBar = register({
 			{ value: "token_total", label: "Tokens" },
 			{ value: "token_in", label: "Input tokens" },
 			{ value: "token_out", label: "Output tokens" },
-			{ value: "time_spent", label: "Time spent", description: "How long the agent worked" },
+			{
+				value: "time_spent",
+				label: "Time spent",
+				description: "How long the agent worked in this session, over all its runs",
+			},
 			{ value: "time", label: "Clock" },
 			{ value: "status", label: "Extension status", description: "What extensions report, as one item" },
 			{ value: "collab", label: "Collab", description: "Who shares the session" },

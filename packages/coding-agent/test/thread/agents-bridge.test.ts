@@ -114,6 +114,7 @@ describe("agent bridging across subagent workers", () => {
 		await probe.answerDialog();
 		await waitFor(() => waits.length === 2);
 		expect(waits).toEqual([true, false]);
+		expect(remote.sessionManager.getActiveTime().since).toBeNumber();
 
 		await probe.openGate();
 		expect(await prompting).toBe(true);
@@ -125,6 +126,9 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.getSessionStats().assistantMessages).toBeGreaterThan(0);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(events).toContain("agent_end");
+		const time = remote.sessionManager.getActiveTime();
+		expect(time.ms).toBeGreaterThan(0);
+		expect(time.since).toBeUndefined();
 	});
 
 	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {

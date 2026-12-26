@@ -1,7 +1,7 @@
 /**
  * Status line behaviours carried over from the old bar: the jobs badge glances at the freshest live
- * job widget, the cost repaints at a time-based tariff change while idle, and active time is metered
- * per viewed session (a session file swapped in place starts over).
+ * job widget, the cost repaints at a time-based tariff change while idle, and each viewed session
+ * works or idles on its own (a session file swapped in place starts over).
  */
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -89,25 +89,20 @@ describe("tariff boundary", () => {
 	});
 });
 
-describe("active time per session", () => {
-	it("keeps each viewed session's meter apart and starts over when the session file changes in place", () => {
+describe("the open run per session", () => {
+	it("never makes main look busy while a viewed subagent works", () => {
 		vi.useFakeTimers();
 		setSystemTime(2_000_000);
 		const main = statusSession({ sessionFile: "/s/main.jsonl" });
-		const sub = statusSession({ sessionFile: "/s/sub.jsonl" });
+		const sub = statusSession({ sessionFile: "/s/sub.jsonl", runStartedAt: 2_000_000 });
 		const line = statusLine(main, BARE);
+		line.setSession(sub, "sub");
 		line.markActivityStart();
 		setSystemTime(2_003_000);
-		line.markActivityEnd();
-		line.setSession(sub, "sub");
-		expect(line.activeMs()).toBe(0);
-		line.markActivityStart();
-		setSystemTime(2_004_000);
-		line.markActivityEnd();
 		line.setSession(main);
-		expect(line.activeMs()).toBe(3_000);
-		(main as unknown as { sessionFile: string }).sessionFile = "/s/resumed.jsonl";
-		expect(line.activeMs()).toBe(0);
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		line.setSession(sub, "sub");
+		expect(line.facts().turnStartedAt).toBe(2_000_000);
 	});
 
 	it("carries an open window over the file change only while the session's run goes on", () => {
@@ -121,8 +116,6 @@ describe("active time per session", () => {
 		Object.assign(forked, { sessionFile: "/s/forked.jsonl" });
 		forkedLine.refresh();
 		expect(forkedLine.facts().turnStartedAt).toBe(2_005_000);
-		setSystemTime(2_007_000);
-		expect(forkedLine.activeMs()).toBe(2_000);
 
 		// `/resume` after a run that closed without `agent_end`: its window was left open, the run is over.
 		const resumed = statusSession({ sessionFile: "/s/main.jsonl" });
@@ -133,15 +126,15 @@ describe("active time per session", () => {
 		expect(resumedLine.facts().turnStartedAt).toBeUndefined();
 	});
 
-	it("ticks a run that starts on the new file before the status line reads it", () => {
+	it("shows a run that starts on the new file before the status line reads it", () => {
 		vi.useFakeTimers({ now: 3_000_000 });
 		const session = statusSession({ sessionFile: "/s/main.jsonl" });
 		const line = statusLine(session, { ...BARE, leftSegments: ["time_spent"] });
-		expect(line.facts().activeMs).toBe(0);
+		expect(line.facts().turnStartedAt).toBeUndefined();
 		// An idle `/fork` whose `session_switch` hook starts a turn: the file changes, then the run starts.
 		Object.assign(session, { sessionFile: "/s/forked.jsonl", runStartedAt: 3_000_000 });
 		line.markActivityStart();
 		vi.advanceTimersByTime(3_000);
-		expect(line.facts().activeMs).toBe(3_000);
+		expect(line.facts().turnStartedAt).toBe(3_000_000);
 	});
 });

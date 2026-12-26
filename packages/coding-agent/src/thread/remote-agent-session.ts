@@ -70,6 +70,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { activeMsAt } from "../session/active-time-clock";
 import type { UserWaits } from "../session/user-wait-clock";
 import type {
 	AgentSessionDisposeOptions,
@@ -181,6 +182,7 @@ export function emptyMirrorState(): SessionMirrorState {
 			aiuUnknownCalls: 0,
 		},
 		forkBaseline: undefined,
+		activeTime: { ms: 0 },
 		sessionStats: {
 			sessionFile: undefined,
 			sessionId: "",
@@ -401,6 +403,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
 			getForkBaseline: () => this.#state.forkBaseline,
+			getActiveTime: () => this.#state.activeTime,
 			getSessionName: () => this.#view.sessionName,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
@@ -1182,8 +1185,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;
 		const wasRunning = this.#state.runStartedAt !== undefined;
+		const activeTime = this.#state.activeTime;
 		this.#state = {
 			...this.#state,
+			activeTime: { ...activeTime, ms: activeMsAt(activeTime, Date.now()), since: undefined },
 			isStreaming: false,
 			runStartedAt: undefined,
 			lastPromptAt: undefined,

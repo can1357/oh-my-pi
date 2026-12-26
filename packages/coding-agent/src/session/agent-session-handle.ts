@@ -32,6 +32,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
+import type { ActiveTime } from "./active-time-clock";
 import type { UserWaits } from "./user-wait-clock";
 import type {
 	AgentSessionDisposeOptions,
@@ -83,6 +84,8 @@ export interface AgentSessionManagerHandle {
 	getUsageStatistics(): UsageStatistics;
 	/** Spend the session held when it was forked; its counters start from zero above it. */
 	getForkBaseline(): SessionSpend | undefined;
+	/** Time omp worked in the session over all its runs. */
+	getActiveTime(): ActiveTime;
 }
 
 /** Live agent-loop state other agents' code reads on a session it does not own. */

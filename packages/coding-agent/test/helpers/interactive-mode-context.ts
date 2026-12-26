@@ -293,7 +293,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		settings: () => ({}) as StatusLineSettings,
 		refresh: vi.fn(),
 		refreshVcs: vi.fn(),
-		resetActiveTime: vi.fn(),
 		markActivityStart: vi.fn(),
 		markActivityEnd: vi.fn(),
 		setHookStatus: vi.fn(),

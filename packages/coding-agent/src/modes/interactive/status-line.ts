@@ -28,6 +28,7 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import { type ActiveTime, activeMsAt } from "../../session/active-time-clock";
 import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
@@ -100,14 +101,11 @@ type SessionFacts = Omit<
 	| "slowModeLabel"
 >;
 
-/** One viewed session's active-processing meter. */
-interface ActiveMeter {
-	/** Completed active windows since the last reset. */
-	activeMs: number;
-	/** The open window's start; undefined while idle. */
+/** Whether a viewed session works. */
+interface TurnWindow {
+	/** Epoch ms the open run was first seen; undefined while idle. */
 	since: number | undefined;
-	/** Last observed active timestamp for an open window. */
-	/** The session file the meter counts for. */
+	/** The session file the run belongs to. */
 	file: string | undefined;
 }
 
@@ -162,13 +160,9 @@ export class SessionStatusLine implements StatusLineModel {
 	#bumpQueued: "session" | "tool" | undefined;
 	#streamBump: NodeJS.Timeout | undefined;
 	#clockTimer: NodeJS.Timeout | undefined;
-	/**
-	 * Active-processing time per viewed session (a focused subagent's turns never feed main's): the
-	 * completed windows since the last reset and the open one's start. A session whose file changed in
-	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
-	 */
-	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
-	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
+	/** The open run per viewed session: a focused subagent's never makes main look busy. */
+	readonly #turns = new WeakMap<AgentViewSession, TurnWindow>();
+	readonly #openTurnWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
@@ -371,65 +365,51 @@ export class SessionStatusLine implements StatusLineModel {
 		this.refresh();
 	}
 
-	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
-	resetActiveTime(): void {
-		this.#clearOpenMeterWatcher(this.#session);
-		const meter = this.#meter();
-		if (meter.activeMs === 0 && meter.since === undefined) return;
-		meter.activeMs = 0;
-		meter.since = undefined;
-		this.#syncClock();
-		this.refresh();
-	}
-
 	markActivityStart(): void {
 		const session = this.#session;
-		const meter = this.#meter();
-		if (meter.since !== undefined) return;
+		const turn = this.#turn();
+		if (turn.since !== undefined) return;
 		const now = Date.now();
-		meter.since = now;
-		this.#watchOpenMeter(session);
+		turn.since = now;
+		this.#watchOpenTurn(session);
 		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
 	}
 
 	markActivityEnd(): void {
-		this.#clearOpenMeterWatcher(this.#session);
-		const meter = this.#meter();
-		if (meter.since === undefined) return;
-		const now = Date.now();
-		meter.activeMs += Math.max(0, now - meter.since);
-		meter.since = undefined;
-		this.#setBrandEdge(now);
+		this.#clearOpenTurnWatcher(this.#session);
+		// Also with no window open: a switch to another session file already replaced the one of the run it ends.
 		this.#syncClock();
+		const turn = this.#turn();
+		if (turn.since === undefined) return;
+		turn.since = undefined;
+		this.#setBrandEdge(Date.now());
 		this.refresh();
 	}
 
-	#watchOpenMeter(session: AgentViewSession): void {
-		if (this.#openMeterWatchers.has(session)) return;
+	#watchOpenTurn(session: AgentViewSession): void {
+		if (this.#openTurnWatchers.has(session)) return;
 		const unsubscribe = session.subscribeRunState(state => {
 			if (state !== "idle") return;
-			this.#clearOpenMeterWatcher(session);
-			const current = this.#meters.get(session);
+			this.#clearOpenTurnWatcher(session);
+			const current = this.#turns.get(session);
 			if (current && current.since !== undefined) {
-				const now = Date.now();
-				current.activeMs += Math.max(0, now - current.since);
 				current.since = undefined;
 				if (session === this.#session) {
-					this.#setBrandEdge(now);
+					this.#setBrandEdge(Date.now());
 					this.#syncClock();
 					this.refresh();
 				}
 			}
 		});
-		this.#openMeterWatchers.set(session, unsubscribe);
+		this.#openTurnWatchers.set(session, unsubscribe);
 	}
 
-	#clearOpenMeterWatcher(session: AgentViewSession): void {
-		const unsubscribe = this.#openMeterWatchers.get(session);
+	#clearOpenTurnWatcher(session: AgentViewSession): void {
+		const unsubscribe = this.#openTurnWatchers.get(session);
 		if (!unsubscribe) return;
-		this.#openMeterWatchers.delete(session);
+		this.#openTurnWatchers.delete(session);
 		unsubscribe();
 	}
 
@@ -452,26 +432,20 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#brandFade.unref?.();
 	}
 
-	/** The viewed session's active time at `now`, the open window included. */
-	activeMs(now = Date.now()): number {
-		const meter = this.#meter();
-		return meter.activeMs + (meter.since === undefined ? 0 : Math.max(0, now - meter.since));
-	}
-
-	#meter(): ActiveMeter {
+	#turn(): TurnWindow {
 		const session = this.#session;
 		const file = session.sessionFile;
-		let meter = this.#meters.get(session);
-		if (!meter || (file !== undefined && meter.file !== undefined && meter.file !== file)) {
+		let turn = this.#turns.get(session);
+		if (!turn || (file !== undefined && turn.file !== undefined && turn.file !== file)) {
 			// An open window outlives a file change while the run goes on (a fork or `/wt` during a background
 			// wait), counted from this first read on the new file; its clock already ticks. A closed one
 			// stays closed: a run starting on the new file opens it.
-			const open = meter?.since !== undefined && session.runStartedAt !== undefined;
-			meter = { activeMs: 0, since: open ? Date.now() : undefined, file };
-			this.#meters.set(session, meter);
+			const open = turn?.since !== undefined && session.runStartedAt !== undefined;
+			turn = { since: open ? Date.now() : undefined, file };
+			this.#turns.set(session, turn);
 		}
-		meter.file = file;
-		return meter;
+		turn.file = file;
+		return turn;
 	}
 
 	setHookStatus(key: string, text: string | undefined): void {
@@ -487,6 +461,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	setCollabStatus(status: CollabStatus | null): void {
 		this.#collab.set(status);
+		this.#syncClock();
 	}
 
 	setRunningSubagents(agentIds: readonly string[]): boolean {
@@ -506,10 +481,9 @@ export class SessionStatusLine implements StatusLineModel {
 		if (session !== this.#session) {
 			this.#session = session;
 			this.#startupContext = undefined;
-			const existing = this.#meters.get(session);
+			const existing = this.#turns.get(session);
 			if (existing?.since !== undefined && !hasOpenRun(session)) {
-				this.#clearOpenMeterWatcher(session);
-				existing.activeMs += Math.max(0, Date.now() - existing.since);
+				this.#clearOpenTurnWatcher(session);
 				existing.since = undefined;
 			}
 			this.#attach(session);
@@ -565,10 +539,10 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
-		for (const unsubscribe of this.#openMeterWatchers.values()) {
+		for (const unsubscribe of this.#openTurnWatchers.values()) {
 			unsubscribe();
 		}
-		this.#openMeterWatchers.clear();
+		this.#openTurnWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
@@ -637,11 +611,14 @@ export class SessionStatusLine implements StatusLineModel {
 		const unsubscribeRunState = session.subscribeRunState(state => {
 			if (state === "idle") this.markActivityEnd();
 		});
+		// The active time stops while the run waits for the user.
+		const unsubscribeUserWaits = session.subscribeUserWaits?.(() => this.#queueBump("session"));
 		const unsubscribeSpeculation = session.subscribeSpeculationState?.(() => {
 			this.#queueBump("session");
 		});
 		this.#unsubscribe = () => {
 			unsubscribeSpeculation?.();
+			unsubscribeUserWaits?.();
 			unsubscribeRunState();
 			unsubscribeEvents();
 		};
@@ -662,7 +639,10 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#bumpQueued = undefined;
 			if (this.#disposed) return;
 			if (queued === "tool") this.#toolRevision.set(this.#toolRevision.peek() + 1);
-			else this.refresh();
+			else {
+				this.#syncClock();
+				this.refresh();
+			}
 		});
 	}
 
@@ -676,12 +656,20 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#streamBump.unref?.();
 	}
 
-	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */
+	/** The shown session's active time. A guest's main session is the host's, whose time comes with the state frames. */
+	#activeTime(): ActiveTime {
+		return (
+			(this.#focusedAgentId === undefined && this.#collab.peek()?.stateOverride?.activeTime) ||
+			this.#session.sessionManager.getActiveTime()
+		);
+	}
+
+	/** Tick the wall clock once a second while a segment shows the time or an active time that counts. */
 	#syncClock(): void {
 		const segments = this.#segments();
 		const needs =
 			segments.includes("time") ||
-			(segments.includes("time_spent") && this.#meter().since !== undefined) ||
+			(segments.includes("time_spent") && this.#activeTime().since !== undefined) ||
 			this.#modes.peek().loop?.limit?.kind === "duration";
 		if (needs && !this.#clockTimer) {
 			this.#clockTimer = setInterval(() => this.#clock.set(Date.now()), 1_000);
@@ -747,8 +735,8 @@ export class SessionStatusLine implements StatusLineModel {
 		const thinkingLevel = session.state.thinkingLevel;
 		const sessionManager = session.sessionManager;
 		const forkBaseline = sessionManager.getForkBaseline();
-		const turnStartedAt = this.#meter().since;
-		const activeMs = this.activeMs(now);
+		const turnStartedAt = this.#turn().since;
+		const activeTime = this.#activeTime();
 		this.#syncPricingTimer(segments.includes("cost") ? model?.cost : undefined, now);
 		const fastTier =
 			model && session.isFastModeActive()
@@ -831,7 +819,9 @@ export class SessionStatusLine implements StatusLineModel {
 			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
 			...(modes.stream ? { stream: modes.stream } : {}),
 			...(modes.recording ? { recording: true } : {}),
-			activeMs,
+			activeMs: activeMsAt(activeTime, Date.now()),
+			...(activeTime.since !== undefined ? { activeRunning: true } : {}),
+			...(activeTime.partial ? { activePartial: true } : {}),
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),

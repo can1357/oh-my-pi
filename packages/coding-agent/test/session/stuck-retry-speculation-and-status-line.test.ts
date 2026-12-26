@@ -23,7 +23,7 @@ describe("speculation notification and status-line focus meter", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("closes an idle subagent's open active-time meter when re-focusing after it finished while unfocused", () => {
+	it("shows a subagent idle when re-focusing it after it finished while unfocused", () => {
 		vi.useFakeTimers();
 		setSystemTime(1_000_000);
 		const main = statusSession({ sessionFile: "/s/main.jsonl" });
@@ -38,7 +38,7 @@ describe("speculation notification and status-line focus meter", () => {
 		line.setSession(sub, "sub-1");
 		line.markActivityStart();
 		setSystemTime(1_003_000);
-		expect(line.activeMs()).toBe(3_000);
+		expect(line.facts().turnStartedAt).toBe(1_000_000);
 
 		// Unfocus to main; subagent ends while unfocused so status line never receives its agent_end.
 		line.setSession(main);
@@ -46,12 +46,9 @@ describe("speculation notification and status-line focus meter", () => {
 		subRunStartedAt = undefined;
 		setSystemTime(1_010_000);
 
-		// Re-focus idle subagent: open meter closes and activeMs stops advancing.
+		// Re-focus idle subagent: its run is over.
 		line.setSession(sub, "sub-1");
 		expect(line.facts().turnStartedAt).toBeUndefined();
-		const frozenMs = line.activeMs();
-		setSystemTime(1_020_000);
-		expect(line.activeMs()).toBe(frozenMs);
 	});
 
 	it("notifies status line when speculation settles while idle and cancels speculation across session boundaries", async () => {
@@ -134,7 +131,7 @@ describe("speculation notification and status-line focus meter", () => {
 		expect(listener).toHaveBeenCalledTimes(2);
 	});
 
-	it("activeMs() stops at the idle timestamp across a file change and focus round-trip", () => {
+	it("shows the session idle once its run ends after a file change", () => {
 		vi.useFakeTimers();
 		try {
 			let runStateListener: ((state: "running" | "idle") => void) | undefined;
@@ -157,12 +154,10 @@ describe("speculation notification and status-line focus meter", () => {
 			const line = statusLine(session);
 			line.markActivityStart();
 			currentFile = "/tmp/session-b.jsonl";
-			expect(line.activeMs()).toBeGreaterThanOrEqual(0);
+			expect(line.facts().turnStartedAt).toBeNumber();
 			runStartedAt = undefined;
 			runStateListener?.("idle");
-			const idleAt = line.activeMs();
-			vi.advanceTimersByTime(15);
-			expect(line.activeMs()).toBe(idleAt);
+			expect(line.facts().turnStartedAt).toBeUndefined();
 		} finally {
 			vi.useRealTimers();
 		}

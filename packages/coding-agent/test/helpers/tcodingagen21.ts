@@ -78,6 +78,7 @@ export function hostContext(
 	const ctx: Record<string, unknown> = {
 		settings: Settings.isolated(),
 		sessionManager: {
+			getActiveTime: () => ({ ms: 0 }),
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
@@ -128,7 +129,6 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 		statusLine: {
 			setCollabStatus: noop,
 			setAwaitingAnswer: noop,
-			resetActiveTime: noop,
 			refresh: noop,
 			markActivityStart: noop,
 			markActivityEnd: noop,
@@ -146,6 +146,7 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 			dispatchSessionEvent: resolved,
 			dispatchMainEvent: resolved,
 			reconcileMainRun: noop,
+			runSerialized: (run: () => Promise<void>) => run(),
 			reconcileHostViewActivity: resolved,
 			resetMainRun: noop,
 			handleEvent: resolved,

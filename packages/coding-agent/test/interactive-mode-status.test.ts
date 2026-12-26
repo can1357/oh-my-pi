@@ -187,6 +187,7 @@ describe("InteractiveMode.showStatus", () => {
 				inheritTurnUsage: () => {},
 				dispatchMainEvent: async () => {},
 				reconcileMainRun: () => {},
+				runSerialized: run => run(),
 				reconcileHostViewActivity: async () => {},
 				resetMainRun: () => {},
 			},

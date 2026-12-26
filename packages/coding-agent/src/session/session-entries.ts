@@ -40,6 +40,9 @@ export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
  */
 export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
 
+/** Entry that only saves {@link SessionEntryBase.activeMs}, when a run worked on after its last entry. */
+export const ACTIVE_TIME_CUSTOM_TYPE = "active-time";
+
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
 
@@ -134,6 +137,15 @@ export interface SessionHeader {
 	inheritedThroughEntryId?: string;
 	/** Spend this session already held when it was forked: its counters start from zero above it. */
 	forkBaseline?: SessionSpend;
+	/** Active time this session already held when it was forked: its own starts from zero above it. */
+	activeTimeBaseline?: ActiveTimeBaseline;
+}
+
+/** The part of a session's {@link SessionEntryBase.activeMs} total that is its parent's. */
+export interface ActiveTimeBaseline {
+	ms: number;
+	/** Copied replies without a saved time. */
+	untimed: number;
 }
 
 /** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
@@ -225,6 +237,12 @@ export interface SessionEntryBase {
 	 * cleared leaf.
 	 */
 	activeLeafId?: string | null;
+	/**
+	 * How long omp had worked in the session when it wrote this entry, in ms over all runs. The largest one in the
+	 * file is the session's total. Set on every reply of a run, on other entries when it grew; a reply without
+	 * it (an older version's, or an imported one) took unknown time.
+	 */
+	activeMs?: number;
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {

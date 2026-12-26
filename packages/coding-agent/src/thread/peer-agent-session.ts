@@ -113,6 +113,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 			getArtifactsDir: () => this.#field("artifactsDir"),
 			getUsageStatistics: () => this.#field("usageStatistics"),
 			getForkBaseline: () => this.#field("forkBaseline"),
+			getActiveTime: () => this.#field("activeTime"),
 		};
 	}
 

@@ -46,6 +46,7 @@ import type {
 	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import type { ActiveTime } from "../session/active-time-clock";
 import type { UserWaits } from "../session/user-wait-clock";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -266,6 +267,7 @@ export interface SessionMirrorState {
 	artifactsDir: string | null;
 	usageStatistics: UsageStatistics;
 	forkBaseline: SessionSpend | undefined;
+	activeTime: ActiveTime;
 	sessionStats: SessionStats;
 	advisorOverview: AgentSessionAdvisorOverview;
 	sessionAgents: AgentDefinition[];
@@ -571,6 +573,7 @@ export const SESSION_STATE_READERS: {
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),
 	usageStatistics: session => toWireData(session.sessionManager.getUsageStatistics()),
 	forkBaseline: session => toWireData(session.sessionManager.getForkBaseline()),
+	activeTime: session => session.sessionManager.getActiveTime(),
 	sessionStats: session => toWireData(session.getSessionStats()),
 	advisorOverview: session => toWireData(session.getAdvisorStatusOverview()),
 	sessionAgents: session => toWireData(session.getSessionAgents()),

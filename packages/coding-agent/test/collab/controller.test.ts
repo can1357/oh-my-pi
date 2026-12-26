@@ -104,6 +104,7 @@ function makeControllerContext(over: { autoStart?: "off" | "view" | "control"; r
 	const ctx = hostContext({
 		settings: state.settings,
 		sessionManager: {
+			getActiveTime: () => ({ ms: 0 }),
 			getSessionId: () => state.sessionId,
 			getCwd: () => CWD,
 			snapshotForReplication: () => ({ header: sessionHeader(state.sessionId, CWD), entries: [] }),
@@ -687,6 +688,31 @@ describe("interactive collaboration startup", () => {
 		expect(local.sessionManager.getSessionFile()).toBe(localFile);
 		expect(local.collabGuest).toBeUndefined();
 		expect(local.collabHost?.sessionId).toBe(local.sessionManager.getSessionId());
+	});
+
+	it("shows an unsaved local session idle after leaving while the host still works", async () => {
+		await testSession.cleanup();
+		testSession = await createTestSession({ inMemory: true });
+		const local = await initMode();
+		const { ctx } = makeControllerContext();
+		Object.defineProperty(ctx.session, "isStreaming", { value: true });
+		const remote = new CollabHost(ctx);
+		remoteHosts.push(remote);
+		await remote.start(RELAY_URL);
+		const guest = new CollabGuestLink(local);
+		await guest.join(remote.link);
+		expect(local.statusLine.facts().turnStartedAt).toBeNumber();
+
+		// The host's next loop start still waits behind an event being handled.
+		const handling = Promise.withResolvers<void>();
+		void local.eventController.runSerialized(() => handling.promise);
+		const queued = local.eventController.dispatchMainEvent({ type: "agent_start" });
+		const leaving = guest.leave("left");
+		handling.resolve();
+		await Promise.all([queued, leaving]);
+		await local.eventController.runSerialized(async () => {});
+		expect(local.sessionManager.getSessionFile()).toBeUndefined();
+		expect(local.statusLine.facts().turnStartedAt).toBeUndefined();
 	});
 
 	it("does not release a replica when the void resume wrapper silently cancels restoration", async () => {

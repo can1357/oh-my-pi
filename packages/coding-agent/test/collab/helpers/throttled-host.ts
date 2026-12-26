@@ -52,6 +52,7 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 	return {
 		settings: Settings.isolated(),
 		sessionManager: {
+			getActiveTime: () => ({ ms: 0 }),
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			// SessionManager deep-clones per call, and the host mutates what it gets

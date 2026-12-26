@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { SessionState } from "@oh-my-pi/pi-wire";
+import type { ActiveTime } from "../../../session/active-time-clock";
 import type { UserWaits } from "../../../session/user-wait-clock";
 import type {
 	ContextLineMode,
@@ -28,6 +29,8 @@ export type CollabSessionState = SessionState & {
 	contextUsage?: ContextUsage;
 	/** The run's waits for the user's answers since that prompt (host clock); absent before the first or from an older host. */
 	userWaits?: UserWaits;
+	/** Time omp worked in the host's session over all its runs (host clock); absent from an older host. */
+	activeTime?: ActiveTime;
 };
 
 export interface StatusLineSegmentOptions {

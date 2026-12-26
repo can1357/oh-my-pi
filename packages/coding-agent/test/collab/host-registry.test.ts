@@ -69,6 +69,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 	};
 	const ctx = hostContext({
 		sessionManager: {
+			getActiveTime: () => ({ ms: 0 }),
 			getSessionId: () => {
 				state.onSessionIdRead?.();
 				return state.sessionId;

@@ -111,8 +111,7 @@ export interface GuestIdleReconcilerCtx {
  * matching `agent_end` never reached us — most often because a reconnect
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
  * (the live `state`-frame and welcome/resync reconciler) when the host reports no open run:
- * folds the in-flight active-time window into the per-session meter (so
- * `time_spent` stops ticking), takes down the turn's `Working…` row if one
+ * shows the status line idle, takes down the turn's `Working…` row if one
  * still shows, and settles the run status and progress. No-op while the host's
  * run is open.
  *
@@ -830,16 +829,17 @@ export class CollabGuestLink {
 		if (sentAt === undefined || Math.abs(offset - this.#clockOffset) >= CLOCK_SLACK_MS) this.#clockOffset = offset;
 	}
 
-	/** `state` with the host's times on this machine's clock, which the working row counts from. */
+	/** `state` with the host's times on this machine's clock, which the working row and Time spent count from. */
 	#onGuestClock(state: CollabSessionState): CollabSessionState {
 		const offset = this.#clockOffset;
 		if (offset === 0) return state;
-		const { runStartedAt, lastPromptAt, userWaits } = state;
+		const { runStartedAt, lastPromptAt, userWaits, activeTime } = state;
 		return {
 			...state,
 			...(runStartedAt !== undefined && { runStartedAt: runStartedAt + offset }),
 			...(lastPromptAt !== undefined && { lastPromptAt: lastPromptAt + offset }),
 			...(userWaits?.since !== undefined && { userWaits: { ...userWaits, since: userWaits.since + offset } }),
+			...(activeTime?.since !== undefined && { activeTime: { ...activeTime, since: activeTime.since + offset } }),
 		};
 	}
 
@@ -1066,6 +1066,13 @@ export class CollabGuestLink {
 		this.#flushPendingTranscripts();
 		// A pending coalesced mirror message_update must not flush after leave.
 		this.#ctx.eventController.resetTranscriptAnchors();
+		// The host's run is over for the status line too, once the mirrored events already queued are handled:
+		// an `agent_start` among them would show it working again.
+		this.#ctx.eventController
+			.runSerialized(async () => this.#ctx.statusLine.markActivityEnd())
+			.catch(err => {
+				logger.warn("collab guest status line reconcile failed", { error: String(err) });
+			});
 		this.#clearAgentMirror();
 		this.#ctx.syncRunningSubagentBadge();
 		this.#ctx.resetObserverRegistry();
@@ -1087,7 +1094,6 @@ export class CollabGuestLink {
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
 		this.#ctx.statusLine.refresh();
-		this.#ctx.statusLine.resetActiveTime();
 		this.#ctx.updateEditorBorderColor();
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();

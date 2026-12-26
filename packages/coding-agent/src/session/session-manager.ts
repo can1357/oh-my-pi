@@ -92,6 +92,8 @@ import {
 	type ModelUsageEntry,
 	type ModelUsageRecord,
 	lastSelfSelectedLeafId,
+	ACTIVE_TIME_CUSTOM_TYPE,
+	type ActiveTimeBaseline,
 	type NewSessionOptions,
 	isAutomaticForkTrigger,
 	type SessionForkTrigger,
@@ -120,6 +122,7 @@ import {
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
+import { type ActiveTime, ActiveTimeClock } from "./active-time-clock";
 import {
 	allProjectsRootFor,
 	findMostRecentNonEmptySession,
@@ -631,8 +634,8 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "credential_pin":
 			return true;
 		case "custom":
-			// A process start or session switch (`--restore` boundary), not conversation state.
-			return entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE;
+			// A process start or session switch (`--restore` boundary), or time worked: not conversation state.
+			return entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE || entry.customType === ACTIVE_TIME_CUSTOM_TYPE;
 		default:
 			return false;
 	}
@@ -697,6 +700,8 @@ export class SessionEntryIndex {
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
+	#activeMs = 0;
+	#untimedReplies = 0;
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -736,6 +741,8 @@ export class SessionEntryIndex {
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
+		this.#activeMs = 0;
+		this.#untimedReplies = 0;
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
@@ -787,6 +794,9 @@ export class SessionEntryIndex {
 			else this.#labels.delete(entry.targetId);
 		}
 
+		if (entry.activeMs !== undefined) this.#activeMs = Math.max(this.#activeMs, entry.activeMs);
+		else if (isAssistantEntry(entry)) this.#untimedReplies++;
+
 		const usage = entryUsage(entry);
 		addUsage(this.#usage, usage);
 		// Completed `task` results carry the child's spend; tracked apart so the
@@ -804,6 +814,11 @@ export class SessionEntryIndex {
 		const aiu = call ? callAiu(call) : undefined;
 		if (aiu === "unknown") this.#usage.aiuUnknownCalls++;
 		else if (aiu !== undefined) this.#usage.aiuNano += aiu;
+	}
+
+	/** Saved active time of all branches, and the replies that came without one. */
+	savedActiveTime(): ActiveTimeBaseline {
+		return { ms: this.#activeMs, untimed: this.#untimedReplies };
 	}
 
 	has(id: string): boolean {
@@ -1112,6 +1127,9 @@ interface OwnedSessionClaim {
 	refs: number;
 }
 
+/** Unsaved active time worth an entry of its own. */
+const UNSAVED_ACTIVE_MS = 1_000;
+
 interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
@@ -1131,6 +1149,7 @@ interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	activeMs: number;
 }
 
 interface DiskQueueOptions {
@@ -1367,6 +1386,7 @@ export class SessionManager {
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
+	readonly #activeTime = new ActiveTimeClock();
 	/**
 	 * Spill space for the bulky fields of messages outside the model's context ({@link #stowColdEntries});
 	 * `undefined` until first needed, `null` when it could not be created.
@@ -2823,6 +2843,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#activeTime.restart(0);
 		this.#cold = undefined;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -2862,6 +2883,7 @@ export class SessionManager {
 		const repaired = normalizeLoadedMessages(entries);
 		if (repaired > 0) logger.warn("Loaded assistant messages with missing usage or model", { count: repaired });
 		this.#index.rebuild(entries);
+		this.#activeTime.restart(this.#savedActiveMs());
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -2882,7 +2904,8 @@ export class SessionManager {
 		}
 	}
 
-	#recordEntry(entry: SessionEntry): void {
+	/** `replicated`: another process wrote the entry; it keeps the time that one saved. */
+	#recordEntry(entry: SessionEntry, replicated = false): void {
 		this.#moveWriter.assertWritable();
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
@@ -2890,6 +2913,12 @@ export class SessionManager {
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantMessage(entry.message)) {
 			logger.warn("Assistant message recorded with missing usage or model", { id: entry.id });
+		}
+		if (!replicated) {
+			const activeMs = this.#activeTime.ms;
+			// Replies imported from another agent come before any time was counted, and keep none.
+			const timed = activeMs > 0 || this.#activeTime.running;
+			if (activeMs > this.#savedActiveMs() || (timed && isAssistantEntry(entry))) entry.activeMs = activeMs;
 		}
 		this.#entries.push(entry);
 		this.#index.insert(entry);
@@ -3049,6 +3078,7 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			activeMs: this.#activeTime.ms,
 		};
 	}
 
@@ -3092,6 +3122,7 @@ export class SessionManager {
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
+		this.#activeTime.restart(snapshot.activeMs);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 
@@ -3527,7 +3558,13 @@ export class SessionManager {
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
+			// Entries kept from another writer can hold more time than this manager counted.
+			activeTimeBaseline: {
+				ms: Math.max(this.#activeTime.ms, this.#savedActiveMs()),
+				untimed: this.#index.savedActiveTime().untimed,
+			},
 		};
+		this.#activeTime.restart(this.#savedActiveMs());
 		this.#sessionName = this.#header.title;
 		this.#titleSource = this.#header.titleSource;
 		this.#titleUpdatedAt = timestamp;
@@ -3856,8 +3893,10 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
+		manager.#header.activeTimeBaseline = this.#header.activeTimeBaseline;
 		manager.#entries = readColdTransiently(() => structuredClone(this.#entries));
 		manager.#index.rebuild(manager.#entries);
+		manager.#activeTime.restart(this.#activeTime.ms);
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();
 		return manager;
@@ -4347,6 +4386,43 @@ export class SessionManager {
 		return this.#header.forkBaseline;
 	}
 
+	/** Time omp worked in this session over all its runs, on every branch; a fork's own, without its parent's. */
+	getActiveTime(): ActiveTime {
+		const { ms, since } = this.#activeTime.read();
+		const baseline = this.#header.activeTimeBaseline;
+		return {
+			ms: ms - (baseline?.ms ?? 0),
+			...(since === undefined ? {} : { since }),
+			...(this.#index.savedActiveTime().untimed > (baseline?.untimed ?? 0) ? { partial: true } : {}),
+		};
+	}
+
+	/** Count active time from now on, or stop. The total is saved with the entries written meanwhile. */
+	setActive(active: boolean): void {
+		this.#activeTime.setRunning(active);
+	}
+
+	/**
+	 * Save active time that no entry holds yet: a run that waited for a background job ends without writing one.
+	 * Kept off the branch, so the leaf stays where it is.
+	 */
+	saveActiveTime(): void {
+		if (!this.#persist || this.#activeTime.ms - this.#savedActiveMs() < UNSAVED_ACTIVE_MS) return;
+		// The first write to a session another process owns would move this one to a new file.
+		if (this.isOwnedElsewhere()) return;
+		const fields = this.#freshEntryFields();
+		this.#recordEntry({
+			type: "custom",
+			customType: ACTIVE_TIME_CUSTOM_TYPE,
+			...fields,
+			activeLeafId: fields.parentId,
+		});
+	}
+
+	#savedActiveMs(): number {
+		return Math.max(this.#index.savedActiveTime().ms, this.#header.activeTimeBaseline?.ms ?? 0);
+	}
+
 	/**
 	 * What the indexed entries and `subagentTree` spent: a fork's starting point. Undefined when they spent nothing,
 	 * so a fork of a free session keeps the cost segment hidden.
@@ -4777,7 +4853,7 @@ export class SessionManager {
 	 * `id`/`parentId`. Used by collab guests to mirror the host session.
 	 */
 	ingestReplicatedEntry(entry: SessionEntry): void {
-		this.#recordEntry(entry);
+		this.#recordEntry(entry, true);
 	}
 
 	/**
@@ -5619,6 +5695,8 @@ export class SessionManager {
 		this.#hasTitleSlot = true;
 		this.#index.rebuild(this.#entries);
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
+		header.activeTimeBaseline = this.#index.savedActiveTime();
+		this.#activeTime.restart(header.activeTimeBaseline.ms);
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;
@@ -5796,6 +5874,10 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#index.rebuild(history);
+		// A transfer goes on with the same conversation, so its time does too.
+		manager.#header.activeTimeBaseline =
+			options?.trigger === "transfer" ? sourceHeader?.activeTimeBaseline : manager.#index.savedActiveTime();
+		manager.#activeTime.restart(manager.#savedActiveMs());
 		// Sanitizing bumps the revision, which voids the copy; the repaired tail serializes after it.
 		if (verbatimBody) {
 			manager.#verbatimEntryLines = {
