@@ -28,8 +28,8 @@ import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { createVideoPreviewImage, isVideoPath } from "./video-preview";
 
-/** Regex to match @filepath patterns in text */
-const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|([^\s@]+))/g;
+/** Regex to match @filepath patterns in text. An unquoted path may start with `@`, or contain one after a letter, digit, `_`, `-` or slash. */
+const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|(@?[^\s@]+(?:(?<=[\p{L}\p{N}_/\\-])@[^\s@]+)*))/gu;
 const LEADING_PUNCTUATION_REGEX = /^[`"'([{<]+/;
 const TRAILING_PUNCTUATION_REGEX = /[)\]}>.,;:!?"'`]+$/;
 const MENTION_BOUNDARY_REGEX = /[\s([{<"'`]/;

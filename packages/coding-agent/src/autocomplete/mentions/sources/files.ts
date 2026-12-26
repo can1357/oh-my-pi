@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isOsJunkName } from "../../os-junk";
-import { subsequenceMatch } from "../../tokens";
+import { buildCompletionValue, subsequenceMatch } from "../../tokens";
 import {
 	bestMatchTier,
 	MATCH_TIER,
@@ -46,16 +46,6 @@ function expandHomePath(filePath: string): string {
 		return filePath.endsWith("/") && !expanded.endsWith("/") ? `${expanded}/` : expanded;
 	}
 	return filePath === "~" ? os.homedir() : filePath;
-}
-
-function formatFileInsertText(
-	relativePath: string,
-	options: { isDirectory: boolean; quoted: boolean; lineSuffix?: string },
-): string {
-	const withLine = !options.isDirectory && options.lineSuffix ? `${relativePath}${options.lineSuffix}` : relativePath;
-	const needsQuotes = options.quoted || withLine.includes(" ");
-	if (!needsQuotes) return `@${withLine}`;
-	return options.isDirectory ? `@"${withLine}` : `@"${withLine}"`;
 }
 
 function classifyFileTier(query: string, displayPath: string, baseName: string): MatchTier {
@@ -95,12 +85,13 @@ function buildFileItem(
 	const baseName = path.posix.basename(cleanPath) || cleanPath;
 	const parentDir = path.posix.dirname(cleanPath);
 	const completionPath = options.isDirectory ? `${cleanPath}/` : cleanPath;
-	const insertText = formatFileInsertText(completionPath, {
+	const suffix = options.isDirectory ? "" : (options.lineSuffix ?? "");
+	const insertText = buildCompletionValue(completionPath + suffix, {
 		isDirectory: options.isDirectory,
-		quoted: options.quoted,
-		lineSuffix: options.lineSuffix,
+		isAtPrefix: true,
+		isQuotedPrefix: options.quoted,
 	});
-	const label = `${baseName}${options.isDirectory ? "/" : ""}${!options.isDirectory && options.lineSuffix ? options.lineSuffix : ""}`;
+	const label = `${baseName}${options.isDirectory ? "/" : suffix}`;
 	const detail = parentDir === "." ? "" : parentDir;
 	const facts: Record<string, string> = {};
 	if (options.dirty) facts.right = "dirty";
