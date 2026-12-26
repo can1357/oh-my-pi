@@ -8,6 +8,7 @@ import {
 	MemorySessionStorage,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: TempDir[] = [];
@@ -444,10 +445,10 @@ describe("SessionManager.pendingSaves on a file store", () => {
 	class HeldTitle extends FileSessionStorage {
 		readonly reached = Promise.withResolvers<void>();
 		readonly released = Promise.withResolvers<void>();
-		override async updateSessionTitle(...args: Parameters<FileSessionStorage["updateSessionTitle"]>) {
+		override async updateSessionTitle(filePath: string, update: SessionTitleUpdate): Promise<void> {
 			this.reached.resolve();
 			await this.released.promise;
-			return super.updateSessionTitle(...args);
+			return super.updateSessionTitle(filePath, update);
 		}
 	}
 	function createHeldTitle() {
