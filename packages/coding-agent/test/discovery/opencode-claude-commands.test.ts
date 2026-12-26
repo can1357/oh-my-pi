@@ -65,6 +65,7 @@ describe("OpenCode and Claude slash-command frontmatter", () => {
 		const commands = await loadSlashCommands({ cwd: dirs.project });
 		const sitrep = commands.find(command => command.name === "sitrep");
 		expect(sitrep?.side).toBe(true);
+		expect(sitrep?.description).toBe("Situation report");
 		expect(sitrep?.content.trim()).toBe("Report status");
 		const quoted = commands.find(command => command.name === "quoted");
 		if (!quoted) throw new Error("quoted command missing");

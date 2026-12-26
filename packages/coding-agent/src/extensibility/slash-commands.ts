@@ -87,7 +87,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 
 		return {
 			name: cmd.name,
-			description,
+			description: cmd.description ?? description,
 			argumentHint: cmd.argumentHint ?? argumentHint,
 			content: body,
 			source: sourceStr,
