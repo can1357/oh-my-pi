@@ -5553,23 +5553,10 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 			let (cg_button, down, up, _, number) = button_types(button);
 			warp_pointer(point)?;
 			let result = with_global_modifiers(source, modifiers, |flags| {
-				if flags != CGEventFlags::empty() {
-					// Primes cursor tracking with the modifiers down so a modified
-					// press extends the existing selection.
-					post_global_mouse(
-						source,
-						CGEventType::MouseMoved,
-						CGMouseButton::Left,
-						point,
-						0,
-						0,
-						flags,
-					)?;
-					control::wait(Duration::from_millis(12))?;
-				}
-				global_click_presses(
+				global_click(
 					count,
 					aimed_row_check(&PointerEvent::Click { x, y, button, count, modifiers }),
+					|| post_arrival(source, point, flags),
 					|pressed, click_state| {
 						post_global_mouse(
 							source,
@@ -5607,6 +5594,8 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 			warp_pointer(point)?;
 			let flags = held_flags(&keys);
 			with_held_keys(source, &keys, KEY_GAP, post_global, || {
+				post_arrival(source, point, flags)?;
+				control::wait(ARRIVAL_SETTLE)?;
 				control::bounded_hold(duration, |pressed| {
 					post_global_mouse(
 						source,
@@ -5625,13 +5614,29 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 	}
 }
 
-/// Recheck the aimed row immediately before every takeover press, retaining
-/// the release of each press that already went out.
-fn global_click_presses(
+/// Lets the target handle [`post_arrival`]'s move before a press there.
+const ARRIVAL_SETTLE: Duration = Duration::from_millis(12);
+
+/// Tells the target the pointer is at `point`, with `flags` held. A warp
+/// generates no mouse move, and an app that places a press where it last
+/// saw the pointer move, such as Blender, would press somewhere else; a
+/// modified press also extends the existing selection only after a move with
+/// the modifiers down.
+fn post_arrival(source: &CGEventSource, point: CGPoint, flags: CGEventFlags) -> CoreResult<()> {
+	post_global_mouse(source, CGEventType::MouseMoved, CGMouseButton::Left, point, 0, 0, flags)
+}
+
+/// Takeover click: the pointer's arrival (`arrive`), then `count` presses.
+/// Rechecks the aimed row immediately before every press, retaining the
+/// release of each press that already went out.
+fn global_click(
 	count: u32,
 	before_press: impl Fn(bool) -> CoreResult<()>,
+	arrive: impl FnOnce() -> CoreResult<()>,
 	post: impl Fn(bool, i64) -> CoreResult<()>,
 ) -> CoreResult<()> {
+	arrive()?;
+	control::wait(ARRIVAL_SETTLE)?;
 	button_presses(count, || before_press(true), post)
 }
 
@@ -9582,16 +9587,31 @@ mod tests {
 	fn row_action_takeover_rechecks_each_press() {
 		let lands = Cell::new(true);
 		let posted = std::cell::RefCell::new(Vec::new());
-		let error = global_click_presses(2, row_press_check(|| lands.get()), |pressed, state| {
-			posted.borrow_mut().push((pressed, state));
+		let arrive = || {
+			posted.borrow_mut().push(("arrive", 0));
+			Ok(())
+		};
+		let press = |pressed: bool, state: i64| {
+			posted
+				.borrow_mut()
+				.push((if pressed { "press" } else { "release" }, state));
 			if !pressed {
 				lands.set(false);
 			}
 			Ok(())
-		})
-		.unwrap_err();
+		};
+		let error = global_click(2, row_press_check(|| lands.get()), arrive, press).unwrap_err();
 		assert_eq!(error.code, crate::desktop::error::ErrorCode::InputFailed);
-		assert_eq!(*posted.borrow(), [(true, 1), (false, 1)]);
+		assert_eq!(*posted.borrow(), [("arrive", 0), ("press", 1), ("release", 1)]);
+		// The move can shift the rows, so the first press is checked after it.
+		lands.set(true);
+		let shift = || {
+			lands.set(false);
+			Ok(())
+		};
+		let press = |_: bool, _: i64| -> CoreResult<()> { panic!("pressed another row") };
+		let error = global_click(1, row_press_check(|| lands.get()), shift, press).unwrap_err();
+		assert_eq!(error.code, crate::desktop::error::ErrorCode::StaleRef);
 	}
 
 	#[test]
