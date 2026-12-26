@@ -41,7 +41,7 @@ describe("status line PR lookup timeout guard", () => {
 		lineText(statusLine(statusSession(), bar(["pr"])));
 		const call = await ghCalled.promise;
 		ghUnblock.resolve();
-		expect(call.args).toEqual(["pr", "view", "--json", "number,url"]);
+		expect(call.args).toEqual(["pr", "view", "--json", "number,url,state"]);
 		// A raw `$` would drop the signal entirely; the bounded one has not fired yet.
 		expect(call.signal).toBeInstanceOf(AbortSignal);
 		expect(call.signal?.aborted).toBe(false);

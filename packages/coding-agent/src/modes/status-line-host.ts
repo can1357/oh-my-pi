@@ -11,6 +11,7 @@ import { calculateTokensPerSecond } from "../utils/token-rate";
 import {
 	cfgGitEnabled,
 	cfgGitChildRepoDiscovery,
+	cfgGitOpenPrOnly,
 	cfgStatusLineCompactThinkingLevel,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
@@ -63,7 +64,9 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 		session.fetchUsageReports?.(signal, background) ?? Promise.resolve(null),
 	resolveActiveRepo: cwd => (cfgGitChildRepoDiscovery.get(settings) ? resolveActiveRepoContextSync(cwd) : null),
 	lookupPullRequest: cwd =>
-		github.run(cwd, ["pr", "view", "--json", "number,url"], AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)),
+		github.run(cwd, ["pr", "view", "--json", "number,url,state"], AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)),
+	openPullRequestsOnly: () => cfgGitOpenPrOnly.get(settings),
+	onOpenPullRequestsOnlyChange: listener => cfgGitOpenPrOnly.listen(settings, listener),
 	calculateTokensPerSecond,
 	limitMatchesActiveAccount,
 	classifyResetExpiry,

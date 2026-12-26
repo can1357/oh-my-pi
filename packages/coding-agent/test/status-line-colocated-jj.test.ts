@@ -77,7 +77,7 @@ describe("status line display detector", () => {
 		const run = vi.spyOn(github, "run").mockResolvedValue(PR_7);
 		const painted = await paintCheckout(refHead("git-branch-name"), jj("feature-x"), ["git", "pr"]);
 		expect(run).toHaveBeenCalledTimes(1);
-		expect(run.mock.calls[0]?.[1]).toEqual(["pr", "view", "--json", "number,url"]);
+		expect(run.mock.calls[0]?.[1]).toEqual(["pr", "view", "--json", "number,url,state"]);
 		expect(painted).toContain("feature-x");
 		expect(painted).toContain("#7");
 	});
