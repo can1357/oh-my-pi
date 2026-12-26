@@ -114,7 +114,7 @@ describe("commit draft output in eval", () => {
 			const from = (repo: string) =>
 				language === "js" ? `{ repo: ${JSON.stringify(repo)} }` : `repo=${JSON.stringify(repo)}`;
 
-			for (const args of ["", from(".")]) {
+			for (const args of ["", from("."), from("missing")]) {
 				const attempt = `await commit.draft(${args})`;
 				const caught =
 					language === "js"

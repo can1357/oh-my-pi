@@ -148,10 +148,12 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			// The process reports real paths; a session directory reached through a symlink has not moved.
 			if (processCwd !== undefined && processCwd !== (await fs.realpath(session.cwd).catch(() => session.cwd))) {
 				const processTarget = repo === undefined ? processCwd : resolveToCwd(repo, processCwd);
+				// A `repo` that exists only from the session directory can mean only that one: git discovery would walk up
+				// from the missing path to a repository `repo` never named.
+				const onlySession = !(await fs.exists(processTarget)) && (await fs.exists(cwd));
 				const [root, processRoot] = await Promise.all([
 					repositoryRoot(cwd),
-					// Git discovery walks up from a missing path to a repository `repo` never named.
-					fs.exists(processTarget).then(exists => (exists ? repositoryRoot(processTarget) : undefined)),
+					onlySession ? undefined : repositoryRoot(processTarget),
 				]);
 				if (processRoot !== undefined && processRoot !== root) {
 					throw new ToolError(
