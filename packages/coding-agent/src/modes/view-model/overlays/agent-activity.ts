@@ -80,6 +80,27 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 		}
 		case "wait":
 			return "Waiting for background work or a peer";
+		case "tutor": {
+			// What the call is about, in words: the row never shows the args as JSON.
+			const level = typeof args.level === "number" ? ` → ${args.level}` : "";
+			const count = Array.isArray(args.subskills) ? `${args.subskills.length} subskills` : undefined;
+			switch (firstString(args, "op")) {
+				case "level":
+					return `${firstString(args, "subskill") ?? "level"}${level}`;
+				case "define":
+					return firstString(args, "term") ?? "defining a term";
+				case "create":
+					return firstString(args, "topic") ?? "new course";
+				case "outline":
+					return count ?? "course outline";
+				case "note":
+					return firstString(args, "text") ?? "course note";
+				case "prefer":
+					return firstString(args, "text") ?? "standing preference";
+				default:
+					return "reading the course";
+			}
+		}
 		default: {
 			const common = pathSummary(args) ?? firstString(args, "query", "name", "task", "title");
 			if (common) return common;

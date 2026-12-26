@@ -430,6 +430,15 @@ import {
 import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
+import { renderTutorInterview, renderTutorKickoff } from "../tutor/context";
+import { TutorTerms, tutorTermGroups } from "../ui/overlays/panels/tutor-terms";
+import type { TutorCourse } from "../tutor/course";
+import { cfgTutorEnabled } from "../tutor/settings";
+import { createCourse, deleteCourse, listCourses, loadCourse, updateCourseInTurn } from "../tutor/store";
+import { label as tutorLabel, presentTutorDashboard } from "../ui/apps/tutor";
+
+/** What the other modes say while tutor mode, or its interview, is on. */
+const TUTOR_FIRST = "Exit tutor mode first (/tutor off).";
 import {
 	formatGoalDetails,
 	GOAL_ALREADY_ACTIVE,
@@ -868,6 +877,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	planModeEnabled = false;
 	goalModeEnabled = false;
 	goalModePaused = false;
+	tutorModeEnabled = false;
+	/** Tutor mode put `tutor` in the active tools, so leaving the mode takes it out again. */
+	#tutorToolAddedByMode = false;
 	vibeModeEnabled = false;
 	preciseModeEnabled = false;
 	planModePlanFilePath: string | undefined = undefined;
@@ -2792,6 +2804,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
 			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
+			this.session.subscribeTutorCourse(course => this.#onTutorCourseChanged(course)),
 			this.session.subscribeCommandMetadataChanged(() => {
 				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
@@ -3456,6 +3469,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (goalBlocks) return conflict("goal");
 				if (this.vibeModeEnabled) return conflict("vibe");
 				if (this.preciseModeEnabled) return conflict("precise");
+				if (this.#tutorEngaged) return conflict("tutor");
 				return () => this.#enterPlanMode();
 			case "vibe":
 				if (request.action === "exit") return this.vibeModeEnabled ? () => this.#exitVibeMode() : undefined;
@@ -3464,6 +3478,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.planModeEnabled) return conflict("plan");
 				if (this.preciseModeEnabled) return conflict("precise");
 				if (goalBlocks) return conflict("goal");
+				if (this.#tutorEngaged) return conflict("tutor");
 				return () => this.#enterVibeMode();
 			case "precise":
 				if (request.action === "exit") return this.preciseModeEnabled ? () => this.#exitPreciseMode() : undefined;
@@ -3472,6 +3487,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.planModeEnabled) return conflict("plan");
 				if (this.vibeModeEnabled) return conflict("vibe");
 				if (goalBlocks) return conflict("goal");
+				if (this.#tutorEngaged) return conflict("tutor");
 				return () => this.#enterPreciseMode();
 			case "goal":
 				switch (request.action) {
@@ -3492,6 +3508,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (this.planModeEnabled) return conflict("plan");
 						if (this.vibeModeEnabled) return conflict("vibe");
 						if (this.preciseModeEnabled) return conflict("precise");
+						if (this.#tutorEngaged) return conflict("tutor");
 						return () => this.#enterGoalMode({ objective, tokenBudget: budget });
 					}
 					case "pause":
@@ -3504,6 +3521,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (this.planModeEnabled) return conflict("plan");
 						if (this.vibeModeEnabled) return conflict("vibe");
 						if (this.preciseModeEnabled) return conflict("precise");
+						if (this.#tutorEngaged) return conflict("tutor");
 						return () => this.#enterGoalMode({ resume: true });
 					case "drop":
 						if (!goalBlocks) return undefined;
@@ -4787,6 +4805,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#resetGoalMode(false);
 		}
 
+		if (this.tutorModeEnabled) await this.#deactivateTutor();
+
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
 			const ownerScope = this.#vibeModeOwnerScope;
 			// The target session's tools are already restored; the snapshot belongs to the source: strip only vibe tools.
@@ -4815,6 +4835,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
 		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
+		// An interview belongs to the conversation it was opened in.
+		this.session.endTutorInterview();
 		const sessionContext = this.sessionManager.buildSessionContext();
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
@@ -4866,6 +4888,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		this.session.goalRuntime.clearAccounting();
+		if (sessionContext.mode === "tutor") {
+			// A session that cannot run the mode now leaves it journaled for one that can.
+			if (this.#tutorModeRefusal()) return;
+			const courseId = sessionContext.modeData?.courseId;
+			const course =
+				typeof courseId === "string" ? await loadCourse(courseId, this.settings.getAgentDir()) : undefined;
+			// A deleted course leaves nothing to restore.
+			if (!course) this.sessionManager.appendModeChange("none");
+			else await this.#activateTutor(await this.#rememberTutorSession(course));
+			return;
+		}
 		if (sessionContext.mode === "vibe") {
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
@@ -4925,6 +4958,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
 		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
+		if (this.#tutorEngaged) return this.showWarning(TUTOR_FIRST);
 		// Plan mode ends by `propose`, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Plan mode is unavailable in a --no-tools session.");
@@ -5083,6 +5117,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
 		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
+		if (this.#tutorEngaged) return this.showWarning(TUTOR_FIRST);
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Goal mode is unavailable in a --no-tools session.");
@@ -5119,6 +5154,253 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.session.isStreaming) await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		if (!options.silent)
 			this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.", feedback.state);
+	}
+
+	/** Why tutor mode cannot start now, if it cannot. */
+	#tutorModeRefusal(): string | undefined {
+		if (!cfgTutorEnabled.get(this.session.settings)) {
+			return "Tutor mode is disabled. Enable it in settings (tutor.enabled).";
+		}
+		// Progress is recorded through the `tutor` tool, which a --no-tools session does not register.
+		if (this.session.restrictToolNames) return "Tutor mode is unavailable in a --no-tools session.";
+		if (this.planModeEnabled) return "Exit plan mode first.";
+		if (this.goalModeEnabled || this.goalModePaused) return "Exit goal mode first.";
+		if (this.vibeModeEnabled) return "Exit vibe mode first.";
+		if (this.preciseModeEnabled) return "Exit precise mode first.";
+		return undefined;
+	}
+
+	/**
+	 * Note in the course's file that this session is where it is being taught, so `/tutor` can offer
+	 * to continue this conversation later. A session that keeps no file leaves the course as it is.
+	 */
+	async #rememberTutorSession(course: TutorCourse): Promise<TutorCourse> {
+		const session = this.sessionManager.getSessionFile();
+		if (!session || course.session === session) return course;
+		const agentDir = this.settings.getAgentDir();
+		try {
+			return await updateCourseInTurn(course.id, agentDir, async (stored, save) =>
+				stored ? save({ ...stored, session }) : course,
+			);
+		} catch (error) {
+			logger.warn("Could not note the tutor course's session", { course: course.id, error: String(error) });
+			return course;
+		}
+	}
+
+	/**
+	 * Reopen the session `course` was last taught in. That session's journal turns tutor mode back on;
+	 * one that had left the mode gets it turned on here.
+	 */
+	async #continueTutorConversation(course: TutorCourse, session: string): Promise<void> {
+		let switched = false;
+		try {
+			switched = await this.#selectorController.handleResumeSession(session, { followContinuation: true });
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+		if (!switched) return;
+		if (this.session.getTutorCourse()?.id === course.id) return;
+		const refusal = this.#tutorModeRefusal();
+		if (refusal) {
+			this.showWarning(refusal);
+			return;
+		}
+		if (this.tutorModeEnabled) await this.#deactivateTutor();
+		if (!(await this.#activateTutor(await this.#rememberTutorSession(course)))) return;
+		this.sessionManager.appendModeChange("tutor", { courseId: course.id });
+		this.showStatus(`Tutor mode on: ${tutorLabel(course.topic)}`, feedback.state);
+	}
+
+	/** Tutor mode is on, or a `/tutor new` interview is open: both keep the other modes out. */
+	get #tutorEngaged(): boolean {
+		return this.tutorModeEnabled || this.session.isTutorInterviewLive();
+	}
+
+	/** Give the session `course` and its `tutor` tool; false when the tool is not registered in this session. */
+	async #activateTutor(course: TutorCourse): Promise<boolean> {
+		const enabledTools = this.session.getEnabledToolNames();
+		if (!enabledTools.includes("tutor")) {
+			await this.session.setActiveToolsByName([...enabledTools, "tutor"], { modeSwitch: true });
+			// Registered at session start only: `tutor.enabled` turned on mid-session has no tool yet.
+			if (!this.session.getEnabledToolNames().includes("tutor")) return false;
+			this.#tutorToolAddedByMode = true;
+		}
+		// Before the course reaches the session: its listener journals a course that turns the mode on by itself.
+		this.tutorModeEnabled = true;
+		// A course chosen by hand replaces an interview that had not created one.
+		this.session.endTutorInterview();
+		this.session.setTutorCourse(course);
+		return true;
+	}
+
+	/**
+	 * Draw the session's course in the docked map and mark the subskill the lesson is on. A course that
+	 * arrives while the mode is off was created by the `/tutor new` interview: the mode starts here.
+	 */
+	#onTutorCourseChanged(course: TutorCourse | undefined): void {
+		const map = this.hud.tutor;
+		const previous = map.course.peek();
+		map.course.set(course);
+		if (!course) {
+			map.focus.set(undefined);
+			return;
+		}
+		const before = previous?.id === course.id ? previous.subskills : undefined;
+		const moved = course.subskills.find(skill => {
+			const was = before?.find(entry => entry.name === skill.name);
+			return was !== undefined && (was.level !== skill.level || was.evidence !== skill.evidence);
+		});
+		const shown = course.subskills.some(skill => skill.name === map.focus.peek());
+		if (moved) map.focus.set(moved.name);
+		else if (!before || !shown) map.focus.set(course.subskills.find(skill => skill.level < course.target)?.name);
+		if (this.tutorModeEnabled) return;
+		this.tutorModeEnabled = true;
+		void this.#rememberTutorSession(course);
+		this.sessionManager.appendModeChange("tutor", { courseId: course.id });
+		this.showStatus(`Tutor mode on: ${tutorLabel(course.topic)}`, feedback.state);
+	}
+
+	/** `/tutor new`: have the agent interview the user, then create the course with the `tutor` tool. */
+	async #startTutorInterview(initial: string): Promise<void> {
+		if (this.#tutorEngaged) {
+			this.showWarning(
+				this.tutorModeEnabled
+					? "Leave the current course first (/tutor off)."
+					: "An interview is already open; cancel it with /tutor off.",
+			);
+			return;
+		}
+		// The interview ends with `tutor create`; leaving the mode drops only the tool this added.
+		const enabledTools = this.session.getEnabledToolNames();
+		if (!enabledTools.includes("tutor")) {
+			await this.session.setActiveToolsByName([...enabledTools, "tutor"], { modeSwitch: true });
+			if (!this.session.getEnabledToolNames().includes("tutor")) {
+				this.showWarning("Tutor mode needs a new session after tutor.enabled is turned on.");
+				return;
+			}
+			this.#tutorToolAddedByMode = true;
+		}
+		// A hidden brief the session keeps out of the journal and drops when the interview ends; the
+		// interview itself is the visible conversation.
+		await this.session.startTutorInterview(
+			renderTutorInterview(initial, this.session.getActiveToolNames().includes("ask")),
+		);
+	}
+
+	/** `/tutor terms`: the current course's glossary in a lesson, every course's outside one. */
+	async #showTutorTerms(): Promise<void> {
+		const active = this.session.getTutorCourse();
+		const courses = active ? [active] : await listCourses(this.settings.getAgentDir());
+		const groups = tutorTermGroups(courses, !active);
+		this.showCommandReport({
+			title: active ? `Terms · ${tutorLabel(active.topic)}` : "Terms · all courses",
+			body: () => TutorTerms({ groups }),
+		});
+	}
+
+	/** Take the course and tutor mode's own tool change back out of the session. */
+	async #deactivateTutor(): Promise<void> {
+		if (this.#tutorToolAddedByMode) {
+			const liveTools = this.session.getEnabledToolNames();
+			if (liveTools.includes("tutor")) {
+				await this.session.setActiveToolsByName(liveTools.filter(name => name !== "tutor"));
+			}
+			this.#tutorToolAddedByMode = false;
+		}
+		this.session.endTutorInterview();
+		this.session.setTutorCourse(undefined);
+		this.tutorModeEnabled = false;
+	}
+
+	/**
+	 * `/tutor`: bare opens the course dashboard, `new` interviews the user before creating a course, `off`
+	 * leaves the mode, `map` folds or unfolds the docked subskill rows, `terms` shows the glossary, and
+	 * anything else names a topic, resuming the course on it or starting one. Returns the message that
+	 * opens the lesson.
+	 */
+	async handleTutorCommand(args: string): Promise<string | undefined> {
+		using _hold = this.#holdModeChanges();
+		const topic = args.trim();
+		const [verb = "", ...words] = topic.split(/\s+/);
+		if (topic.toLowerCase() === "off") {
+			if (this.tutorModeEnabled) {
+				await this.#deactivateTutor();
+				this.sessionManager.appendModeChange("none");
+				this.showStatus("Tutor mode off.", feedback.state);
+			} else if (this.session.isTutorInterviewLive()) {
+				// An interview that has not created its course yet: its brief leaves history with it.
+				await this.#deactivateTutor();
+				this.showStatus("Tutor interview cancelled.", feedback.state);
+			} else this.showStatus("Tutor mode is not on.");
+			return undefined;
+		}
+		if (topic.toLowerCase() === "terms") {
+			await this.#showTutorTerms();
+			return undefined;
+		}
+		if (topic.toLowerCase() === "map") {
+			const expanded = this.hud.tutor.expanded;
+			expanded.set(!expanded.peek());
+			return undefined;
+		}
+		const refusal = this.#tutorModeRefusal();
+		if (refusal) {
+			this.showWarning(refusal);
+			return undefined;
+		}
+		if (verb.toLowerCase() === "new") {
+			await this.#startTutorInterview(words.join(" "));
+			return undefined;
+		}
+		const agentDir = this.settings.getAgentDir();
+		let course: TutorCourse | undefined;
+		let created = false;
+		if (topic) {
+			const wanted = topic.toLowerCase();
+			course = (await listCourses(agentDir)).find(known => known.topic.toLowerCase() === wanted);
+			if (!course) {
+				course = await createCourse(topic, this.sessionManager.getCwd(), agentDir);
+				created = true;
+			}
+		} else {
+			const choice = await presentTutorDashboard(this.shell, {
+				list: () => listCourses(agentDir),
+				remove: async id => {
+					if (this.session.getTutorCourse()?.id === id) {
+						await this.#deactivateTutor();
+						this.sessionManager.appendModeChange("none");
+					}
+					await deleteCourse(id, agentDir);
+				},
+				hasConversation: async known =>
+					known.session !== undefined &&
+					known.session !== this.sessionManager.getSessionFile() &&
+					(await Bun.file(known.session).exists()),
+				activeId: this.session.getTutorCourse()?.id,
+			});
+			if (!choice) return undefined;
+			course = await loadCourse(choice.id, agentDir);
+			if (!course) {
+				this.showWarning("That course no longer exists.");
+				return undefined;
+			}
+			if (choice.conversation && course.session) {
+				await this.#continueTutorConversation(course, course.session);
+				return undefined;
+			}
+		}
+		course = await this.#rememberTutorSession(course);
+		if (!(await this.#activateTutor(course))) {
+			if (created) await deleteCourse(course.id, agentDir);
+			this.showWarning("Tutor mode needs a new session after tutor.enabled is turned on.");
+			return undefined;
+		}
+		this.sessionManager.appendModeChange("tutor", { courseId: course.id });
+		this.showStatus(`Tutor mode on: ${tutorLabel(course.topic)}`, feedback.state);
+		// A running turn takes the lesson's opening as a steer, which carries no mode context of its own.
+		if (this.session.isStreaming) await this.session.sendTutorModeContext({ deliverAs: "steer" });
+		return renderTutorKickoff(course);
 	}
 
 	/** Undo only goal mode's own tool change; tools registered or enabled after entry stay live. */
@@ -5731,6 +6013,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		// Refused here, before the prompt that came with the command can be sent.
+		if (this.#tutorEngaged) {
+			this.showWarning(TUTOR_FIRST);
+			return false;
+		}
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
 			return false;
@@ -5807,6 +6094,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * context; exiting restores the previous toolset and kills every worker session.
 	 */
 	async handleVibeModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		// Refused here, before the prompt that came with the command can be sent.
+		if (this.#tutorEngaged) {
+			this.showWarning(TUTOR_FIRST);
+			return false;
+		}
 		if (this.vibeModeEnabled) {
 			await this.#exitVibeMode();
 			return false;
@@ -5890,6 +6182,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
+		if (this.#tutorEngaged) return this.showWarning(TUTOR_FIRST);
 
 		const vibeRegistry = VibeSessionRegistry.global();
 		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
@@ -5948,6 +6241,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * corrections before marking the session done.
 	 */
 	async handlePreciseModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		// Refused here, before the prompt that came with the command can be sent.
+		if (this.#tutorEngaged) {
+			this.showWarning(TUTOR_FIRST);
+			return false;
+		}
 		if (this.preciseModeEnabled) {
 			await this.#exitPreciseMode();
 			return false;
@@ -5983,6 +6281,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
+		if (this.#tutorEngaged) return this.showWarning(TUTOR_FIRST);
 		this.preciseModeEnabled = true;
 		this.session.setPreciseModeState({ enabled: true });
 		this.#updatePreciseModeStatus();
@@ -6025,6 +6324,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) this.showWarning("Exit plan mode first.");
 		else if (this.vibeModeEnabled) this.showWarning("Exit vibe mode first.");
 		else if (this.preciseModeEnabled) this.showWarning("Exit precise mode first.");
+		else if (this.#tutorEngaged) this.showWarning(TUTOR_FIRST);
 		else if (!cfgGoalEnabled.get(this.session.settings)) {
 			this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 		} else return false;

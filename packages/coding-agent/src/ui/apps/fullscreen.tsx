@@ -39,6 +39,8 @@ export interface FullscreenApp<T> {
 	focus?(root: UiNode): UiNode;
 	/** Mouse reporting while the app is open (default off). */
 	readonly mouse?: MouseTracking;
+	/** Hold focus requests from views hidden by the app until it closes. */
+	readonly blockUnderlyingFocus?: boolean;
 	/** The page Tern draws the app as (default: a page of the session's role, all `main`). */
 	readonly page?: PageProps;
 	/** Tern draws the app in this sheet over the session instead of on a page of its own. */
@@ -77,7 +79,11 @@ export async function presentFullscreen<T>(
 					{app.view()}
 				</overlay>
 			),
-		{ focus: root => (focus ? focus(root) : (root.children()[0] ?? root)), mouse: app.mouse ?? "off" },
+		{
+			focus: root => (focus ? focus(root) : (root.children()[0] ?? root)),
+			mouse: app.mouse ?? "off",
+			blockUnderlyingFocus: app.blockUnderlyingFocus,
+		},
 	);
 	try {
 		return await app.done;

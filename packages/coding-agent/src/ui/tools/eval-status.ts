@@ -109,6 +109,7 @@ const OP_ICONS: Readonly<Record<string, string>> = {
 	gitlab: "tool.gl",
 	wait: "tool.job",
 	goal: "tool.goal",
+	tutor: "icon.extensionSkill",
 	resolve: "tool.resolve",
 	recall: "tool.memory",
 	reflect: "tool.memory",

@@ -878,7 +878,9 @@ export class TranscriptPresenter {
 				});
 			});
 			effect(() => {
-				const presentation = toolPresentation(answer(), display.toolActivity());
+				const answered = answer();
+				const keepsCard = answered === undefined && call.presenter.keepsCard?.(call.facts.args()) === true;
+				const presentation = keepsCard ? "full" : toolPresentation(answered, display.toolActivity());
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);

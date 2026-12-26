@@ -137,12 +137,16 @@ import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
 
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
- * goal mode activates `goal`, and declaring it only then re-writes Anthropic's cached prompt (issue #19826).
- * Applied when the session's agent is created and on every active-tool change.
+ * goal mode activates `goal` and tutor mode `tutor`, and declaring one only then re-writes Anthropic's cached
+ * prompt (issue #19826). Applied when the session's agent is created and on every active-tool change.
  */
 export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: readonly string[]): AgentTool[] {
-	const goal = active.includes("goal") ? undefined : registry.get("goal");
-	return goal ? [goal] : [];
+	const standby: AgentTool[] = [];
+	for (const name of ["goal", "tutor"]) {
+		const tool = active.includes(name) ? undefined : registry.get(name);
+		if (tool) standby.push(tool);
+	}
+	return standby;
 }
 
 /** Capabilities borrowed from the owning AgentSession. */

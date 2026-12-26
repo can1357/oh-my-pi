@@ -22,6 +22,7 @@ import "./resolve";
 import "./yield";
 import "./vibe";
 import "./todo";
+import "./tutor";
 import "./write";
 import "./irc";
 import "./read-url";

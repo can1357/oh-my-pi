@@ -21,6 +21,7 @@ export type DockSlot =
 	/** The latest open side card (`aside` or `/btw`) while `aside.holdLatest` keeps it at the transcript's end. */
 	| "btwAside"
 	| "todo"
+	| "tutor"
 	| "subagents"
 	| "btw"
 	/** A docked command report (`/changelog`, …); Esc clears it. */
@@ -59,6 +60,7 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"btwAside",
 	"pendingMessages",
 	"todo",
+	"tutor",
 	"subagents",
 	"btw",
 	"report",
@@ -88,6 +90,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"modelCycle",
 	"deferredCommand",
 	"pendingMessages",
+	"tutor",
 	"progress",
 	"widgetsAbove",
 	"status",

@@ -70,6 +70,7 @@ import type {
 	SubagentHudModel,
 	TangentsModel,
 	TodoHudModel,
+	TutorMapModel,
 	TrayModel,
 	WorkingSpec,
 } from "../ui/dock";
@@ -174,6 +175,7 @@ export interface DockModels {
 	readonly jobs: JobLinesModel;
 	/** `todo` slot (and natively the activity line): the plan. Fed through {@link InteractiveModeContext.setTodos}. */
 	readonly todo: TodoHudModel;
+	readonly tutor: TutorMapModel;
 	/** `subagents` slot: running agents. `onFocus`/`onToggle` are wired by the interactive mode. */
 	readonly subagents: SubagentHudModel;
 	/** `pendingMessages` slot: steering / follow-up queue. Fed through {@link InteractiveModeContext.updatePendingMessagesDisplay}. */
@@ -682,6 +684,7 @@ export interface InteractiveModeContext {
 	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
+	tutorModeEnabled: boolean;
 	loopModeEnabled: boolean;
 	loopModePaused: boolean;
 	loopPrompt?: string;
@@ -1257,6 +1260,8 @@ export interface InteractiveModeContext {
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
+	/** Run `/tutor` with its raw arguments; resolves to the message that opens the lesson, if one starts. */
+	handleTutorCommand(args: string): Promise<string | undefined>;
 	handleGoalModeCommand(
 		rest?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,

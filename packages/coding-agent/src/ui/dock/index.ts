@@ -11,5 +11,6 @@ export * from "./tangents";
 export * from "./tape";
 export * from "./todo";
 export * from "./tray";
+export * from "./tutor";
 export * from "./widgets";
 export * from "./working";
