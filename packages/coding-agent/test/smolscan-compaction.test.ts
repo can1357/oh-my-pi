@@ -11,6 +11,7 @@ import {
 	type SmolscanCompactionDetails,
 	type SmolscanCompleteFn,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -232,7 +233,7 @@ describe("smolscan compaction", () => {
 				fakeReply("First answer."),
 				{ role: "user", content: "Second turn kept live", timestamp: Date.now() },
 			],
-			opts?: { autoContinue?: boolean; keepRecentTokens?: number; isStreaming?: boolean },
+			opts?: { autoContinue?: boolean; keepRecentTokens?: number; isStreaming?: boolean; methodOrder?: string[] },
 		) {
 			const sessionManager = SessionManager.inMemory();
 			for (const message of seedMessages) sessionManager.appendMessage(message);
@@ -247,12 +248,13 @@ describe("smolscan compaction", () => {
 			});
 			const notices: string[] = [];
 			const resumes: unknown[] = [];
+			const events: AgentSessionEvent[] = [];
 			const fields: Record<string, unknown> = {
 				agent,
 				sessionManager,
 				settings: Settings.isolated({
 					modelRoles: { smol: `${SMOL_MODEL.provider}/${SMOL_MODEL.id}` },
-					"compaction.methodOrder": ["smolscan", "soft"],
+					"compaction.methodOrder": opts?.methodOrder ?? ["smolscan", "soft"],
 					"compaction.keepRecentTokens": opts?.keepRecentTokens ?? 1,
 					"compaction.autoContinue": opts?.autoContinue ?? false,
 					"compaction.asyncEnabled": false,
@@ -271,6 +273,9 @@ describe("smolscan compaction", () => {
 				messages: () => agent.state.messages,
 				nonMessageTokenSource: () => ({}),
 				emitNotice: (_level: string, message: string) => notices.push(message),
+				emitSessionEvent: async (event: AgentSessionEvent) => {
+					events.push(event);
+				},
 				scheduleCompactionContinuation: (payload: unknown) => resumes.push(payload),
 				buildDisplaySessionContext: () => sessionManager.buildSessionContext(),
 				replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
@@ -280,8 +285,103 @@ describe("smolscan compaction", () => {
 			const host = new Proxy(fields, {
 				get: (target, key) => (typeof key !== "string" || key in target ? target[key as string] : () => undefined),
 			}) as unknown as SessionMaintenanceHost;
-			return { maintenance: new SessionMaintenance(host), sessionManager, notices, resumes };
+			return { maintenance: new SessionMaintenance(host), agent, sessionManager, notices, resumes, events };
 		}
+
+		/** Two short turns: any smolscan summary of the first is larger than the turn it replaces. */
+		const shortTurns = (): Message[] => [
+			{ role: "user", content: "hi", timestamp: Date.now() },
+			fakeReply("Hello."),
+			{ role: "user", content: "bye", timestamp: Date.now() },
+			fakeReply("Bye."),
+		];
+
+		/** Older turns of thousands of tokens, so a short note in their place shrinks the context. */
+		const largeTurns = (): Message[] => [
+			{ role: "user", content: "alpha ".repeat(4_000), timestamp: Date.now() },
+			fakeReply("bravo ".repeat(4_000)),
+			{ role: "user", content: "charlie ".repeat(4_000), timestamp: Date.now() },
+			fakeReply("delta ".repeat(4_000)),
+			{ role: "user", content: "Latest turn kept live", timestamp: Date.now() },
+			fakeReply("Ready."),
+		];
+
+		function mockSmallMarkReply() {
+			vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) =>
+				fakeReply(`${cellKeys(promptOf(context))[0]}="short note"`),
+			);
+		}
+
+		function compactionTokens(sessionManager: SessionManager) {
+			return sessionManager
+				.getBranch()
+				.filter(e => e.type === "compaction")
+				.map(e => ({ before: e.tokensBefore, after: e.tokensAfter }));
+		}
+
+		it("rejects manual /compact smolscan that would grow the context and leaves the session unchanged", async () => {
+			const seed = shortTurns();
+			const { maintenance, agent, sessionManager } = createMaintenance(seed.slice());
+			mockSmallMarkReply();
+			const softSpy = vi.spyOn(compactionModule, "compact");
+
+			const error = await maintenance.compact(undefined, { mode: "smolscan" }).then(
+				() => undefined,
+				(reason: unknown) => reason,
+			);
+
+			expect(compactionTokens(sessionManager)).toEqual([]);
+			expect(String(error)).toContain("would not reduce context");
+			expect(softSpy).not.toHaveBeenCalled();
+			expect(agent.state.messages).toEqual(seed);
+			expect(sessionManager.buildSessionContext().messages).toEqual(seed);
+		});
+
+		it("skips automatic smolscan that would grow the context", async () => {
+			const seed = shortTurns();
+			const { maintenance, agent, sessionManager, events } = createMaintenance(seed.slice(), {
+				methodOrder: ["smolscan"],
+			});
+			mockSmallMarkReply();
+
+			await maintenance.runAutoCompaction("threshold", false, {
+				triggerContextTokens: 10,
+				pendingContextTokens: 0,
+				autoContinue: false,
+			});
+
+			expect(compactionTokens(sessionManager)).toEqual([]);
+			expect(events.find(e => e.type === "auto_compaction_end")).toMatchObject({
+				errorMessage: expect.stringContaining("would not reduce context"),
+			});
+			expect(agent.state.messages).toEqual(seed);
+		});
+
+		it("commits manual /compact smolscan when it shrinks the context", async () => {
+			const { maintenance, sessionManager } = createMaintenance(largeTurns());
+			mockSmallMarkReply();
+
+			await maintenance.compact(undefined, { mode: "smolscan" });
+
+			const committed = compactionTokens(sessionManager);
+			expect(committed).toHaveLength(1);
+			expect(committed[0].after).toBeLessThan(committed[0].before);
+		});
+
+		it("commits automatic smolscan when it shrinks the context", async () => {
+			const { maintenance, sessionManager } = createMaintenance(largeTurns(), { methodOrder: ["smolscan"] });
+			mockSmallMarkReply();
+
+			await maintenance.runAutoCompaction("threshold", false, {
+				triggerContextTokens: 20_000,
+				pendingContextTokens: 0,
+				autoContinue: false,
+			});
+
+			const committed = compactionTokens(sessionManager);
+			expect(committed).toHaveLength(1);
+			expect(committed[0].after).toBeLessThan(committed[0].before);
+		});
 
 		it("falls back to the next configured method when @smol fails during plain /compact", async () => {
 			const { maintenance, sessionManager, notices } = createMaintenance();
