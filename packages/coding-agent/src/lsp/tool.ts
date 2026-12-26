@@ -1780,23 +1780,26 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 
 				case "code_actions": {
-					const openVersion = client.openFiles.get(uri)?.version;
+					const openFile = client.openFiles.get(uri);
+					const openVersion = openFile?.version;
 					const cachedDiagnostics = client.diagnostics.get(uri);
 					const hasStaleVersion = isStaleDiagnosticsVersion(cachedDiagnostics?.version, openVersion);
+					const hasPendingDiagnostics = openFile?.diagnosticsPending === true;
 					const missingDiagnostics =
 						cachedDiagnostics === undefined &&
 						(supportsDocumentDiagnostics(client) || client.publishedDiagnostics.has(uri));
-					let diagnostics = hasStaleVersion ? [] : (cachedDiagnostics?.diagnostics ?? []);
+					let diagnostics = hasStaleVersion || hasPendingDiagnostics ? [] : (cachedDiagnostics?.diagnostics ?? []);
 					// A reconcile, refresh (such as after apply=true), or reopen drops cached
 					// diagnostics and pushes a didChange (or reopens a document closed for
 					// idleness); the server re-publishes (or a pull answers) asynchronously,
 					// so reading the map now hands quick-fix providers an empty
 					// context.diagnostics. Wait when reconciled, when cached diagnostics are
-					// older than the open document version, or when missing on a pull server
-					// or a URI that has previously published diagnostics.
+					// older than the open document version, when the open document is awaiting
+					// fresh diagnostics, or when missing on a pull server or a URI that has
+					// previously published diagnostics.
 					// Non-diagnostic actions (refactors, source actions) still return if the
 					// wait cannot complete, so leave part of the call deadline for codeAction.
-					if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
+					if (reconciledFromDisk || hasStaleVersion || hasPendingDiagnostics || missingDiagnostics) {
 						const remainingCallMs = callDeadline - Date.now();
 						const diagnosticsWaitMs = Math.min(
 							isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,

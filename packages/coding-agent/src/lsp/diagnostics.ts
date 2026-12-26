@@ -319,6 +319,20 @@ function isProvisionalColdPublish(
 	);
 }
 
+function clearPendingDiagnostics(
+	client: LspClient,
+	uri: string,
+	expectedDocumentVersion: number | undefined,
+	startVersion: number | undefined,
+): void {
+	const openFile = client.openFiles.get(uri);
+	if (!openFile) return;
+	const targetVersion = expectedDocumentVersion ?? startVersion;
+	if (targetVersion !== undefined && openFile.version <= targetVersion) {
+		openFile.diagnosticsPending = false;
+	}
+}
+
 /**
  * Wait for a fresh diagnostics report for `uri`: a pull answer, or a publish that
  * passes the freshness checks. Resolves `undefined` when none arrives within the
@@ -338,6 +352,7 @@ export async function waitForDiagnostics(
 		settleMs = DIAGNOSTICS_SETTLE_MS,
 		afterProjectLoad = false,
 	} = options;
+	const startVersion = client.openFiles.get(uri)?.version;
 	let deadline = Date.now() + timeoutMs;
 	let awaitingProjectLoad = afterProjectLoad;
 	// When to send the next pull; `undefined` once one is in flight or answered.
@@ -367,6 +382,7 @@ export async function waitForDiagnostics(
 		if (published && versionOk && !supportsDocumentDiagnostics(client)) {
 			// Server honored our exact document version → authoritative, accept now.
 			if (expectedDocumentVersion !== undefined && published.version === expectedDocumentVersion) {
+				clearPendingDiagnostics(client, uri, expectedDocumentVersion, startVersion);
 				return published.diagnostics;
 			}
 			// An empty unversioned publish from a newly started server is often its
@@ -381,6 +397,7 @@ export async function waitForDiagnostics(
 				now - settledAt >= settleMs &&
 				!isProvisionalColdPublish(client, uri, published, expectedDocumentVersion, now)
 			) {
+				clearPendingDiagnostics(client, uri, expectedDocumentVersion, startVersion);
 				return published.diagnostics;
 			}
 		}
@@ -419,6 +436,7 @@ export async function waitForDiagnostics(
 	const published = client.diagnostics.get(uri);
 	if (published && versionOk && !supportsDocumentDiagnostics(client)) {
 		if (expectedDocumentVersion !== undefined && published.version === expectedDocumentVersion) {
+			clearPendingDiagnostics(client, uri, expectedDocumentVersion, startVersion);
 			return published.diagnostics;
 		}
 		const now = Date.now();
@@ -427,6 +445,7 @@ export async function waitForDiagnostics(
 			now - settledAt >= settleMs &&
 			!isProvisionalColdPublish(client, uri, published, expectedDocumentVersion, now)
 		) {
+			clearPendingDiagnostics(client, uri, expectedDocumentVersion, startVersion);
 			return published.diagnostics;
 		}
 	}
@@ -458,6 +477,7 @@ export async function waitForDiagnostics(
 						version: expectedDocumentVersion ?? docVersion ?? null,
 					});
 					client.diagnosticsVersion += 1;
+					clearPendingDiagnostics(client, uri, expectedDocumentVersion, startVersion);
 					return merged;
 				}
 			}
@@ -487,6 +507,7 @@ export async function waitForDiagnostics(
 		version: expectedDocumentVersion ?? client.openFiles.get(uri)?.version ?? null,
 	});
 	client.diagnosticsVersion += 1;
+	clearPendingDiagnostics(client, uri, expectedDocumentVersion, startVersion);
 	return combined;
 }
 
@@ -537,7 +558,11 @@ export async function waitForRebuiltDiagnostics(
 		return undefined;
 	}
 	const published = client.diagnostics.get(uri);
-	return published?.version === version ? published.diagnostics : undefined;
+	if (published?.version === version) {
+		clearPendingDiagnostics(client, uri, version, version);
+		return published.diagnostics;
+	}
+	return undefined;
 }
 
 export type ServerVersionMap = Map<string, number>;

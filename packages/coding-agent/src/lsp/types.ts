@@ -398,6 +398,8 @@ export interface OpenFile {
 	lastUsedAt: number;
 	/** When OMP last reopened this document (an idle close, or a diagnostics reopen); absent for a first open. */
 	reopenedAt?: number;
+	/** Set when cached diagnostics were dropped or invalidated; cleared by a matching publish or a completed wait. */
+	diagnosticsPending?: boolean;
 }
 
 export interface PendingRequest {
