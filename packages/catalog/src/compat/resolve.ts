@@ -675,6 +675,19 @@ function fixupOpenAICompat(
 	) {
 		compat.omitReasoningEffort = true;
 	}
+	if (
+		d.facts.is("xai") &&
+		!d.endpoint.hosts.model.xai &&
+		!d.endpoint.knownHost &&
+		compatReasoning(spec, axes) &&
+		spec.compat?.supportsReasoningEffort === undefined &&
+		spec.compat?.omitReasoningEffort === undefined
+	) {
+		// Same lift as the Responses path: a custom gateway declaring reasoning
+		// capability isn't the api.x.ai host the grok lineage omission guards.
+		compat.supportsReasoningEffort = true;
+		compat.omitReasoningEffort = false;
+	}
 
 	const axisWhenThinking = compatReasoning(spec, axes) ? objectPayload(axes.wire.whenThinking) : undefined;
 	const whenThinkingPolicy =
@@ -858,6 +871,21 @@ function resolveOpenAIResponsesPolicy(
 		!compat.supportsReasoningEffort
 	) {
 		compat.omitReasoningEffort = true;
+	}
+	if (
+		facts.is("xai") &&
+		!isXaiHost &&
+		!endpoint.knownHost &&
+		reasoningCapable &&
+		spec.compat?.supportsReasoningEffort === undefined &&
+		spec.compat?.omitReasoningEffort === undefined
+	) {
+		// The grok lineage effort omission guards api.x.ai, which 400s on the
+		// effort field. A custom gateway declaring reasoning capability isn't
+		// that host, and spec declarations outrank lineage conservatism, so
+		// restore the dial instead of freezing it at off.
+		compat.supportsReasoningEffort = true;
+		compat.omitReasoningEffort = false;
 	}
 	if (
 		provider === "xai-oauth" &&
