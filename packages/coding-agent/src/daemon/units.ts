@@ -642,7 +642,9 @@ export class UnitTable {
 		if (request.adopt !== undefined && entry && !isTerminal(entry.snapshot.state)) {
 			throw new Error(`Service ${request.key} already exists`);
 		}
-		if (entry && !isTerminal(entry.snapshot.state) && entry.snapshot.state !== "stopping" && !request.replace) {
+		const replace =
+			request.replace === true || (entry !== undefined && this.#matchesReplaceIf(entry, request.replaceIf));
+		if (entry && !isTerminal(entry.snapshot.state) && entry.snapshot.state !== "stopping" && !replace) {
 			// Adopt the live unit.
 		} else {
 			const creation = this.#create(connection, request, entry);
@@ -1386,6 +1388,21 @@ export class UnitTable {
 			tunnels: new Set(),
 			ready: Promise.resolve(),
 		};
+	}
+
+	/** Whether a conditional replacement still targets the same live, unleased, idle unit generation. */
+	#matchesReplaceIf(entry: UnitEntry, condition: OpenRequest["replaceIf"]): boolean {
+		if (!condition) return false;
+		const snapshot = entry.snapshot;
+		return (
+			snapshot.id === condition.id &&
+			snapshot.generation === condition.generation &&
+			!isTerminal(snapshot.state) &&
+			snapshot.state !== "stopping" &&
+			snapshot.state !== "starting" &&
+			entry.leases.size === 0 &&
+			!this.#busy(entry)
+		);
 	}
 
 	async #create(
@@ -2629,6 +2646,7 @@ export class UnitTable {
 				return table.#trackModuleChild(child);
 			},
 			changed: unitId => table.#moduleChanged(unitId),
+			setPolicy: (unitId, policy) => table.#moduleSetPolicy(unitId, policy),
 			unit: (scope, key) => {
 				const entry = table.#byIdentity.get(identity(module.kind, scope, key));
 				return entry && !isTerminal(entry.snapshot.state) ? entry.moduleRuntime?.unit : undefined;
@@ -2669,6 +2687,14 @@ export class UnitTable {
 				logger.warn("Module unit snapshot failed", { id: unitId, error: errorMessage(error) });
 			}
 		}
+		this.#transition(entry);
+		this.#evaluateIdle(entry);
+	}
+
+	#moduleSetPolicy(unitId: string, policy: Partial<UnitPolicy>): void {
+		const entry = this.#units.get(unitId);
+		if (!entry?.moduleRuntime?.unit || isTerminal(entry.snapshot.state)) return;
+		entry.snapshot.policy = { ...entry.snapshot.policy, ...policy };
 		this.#transition(entry);
 		this.#evaluateIdle(entry);
 	}

@@ -91,6 +91,12 @@ export interface ModuleContext {
 	adoptChild(state: ManagedChildState): ManagedChild | undefined;
 	/** Publish a changed snapshot (pids, label) of a unit this module owns. */
 	changed(unitId: string): void;
+	/**
+	 * Change the lifecycle policy of a live unit this module owns (for a unit whose clients decide, after it
+	 * was opened, whether it is kept): the fields in `policy` replace the unit's, the change is persisted and
+	 * published on the board, and the idle timer is re-armed or cleared accordingly. No-op once the unit is gone.
+	 */
+	setPolicy(unitId: string, policy: Partial<UnitPolicy>): void;
 	/** Find a live unit of this module's kind. */
 	unit(scope: UnitScope, key: string): ModuleUnit | undefined;
 }

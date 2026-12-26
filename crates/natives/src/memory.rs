@@ -26,6 +26,8 @@
 //! released on close. Each of those calls [`released`], which counts as
 //! finished work, so the freed pages are trimmed in turn.
 
+use napi_derive::napi;
+
 /// Marks one blocking native job as running for the idle trimmer.
 #[must_use = "work counts as running only while the guard is alive"]
 pub struct NativeWork(());
@@ -60,6 +62,18 @@ impl Drop for NativeWork {
 pub fn released() {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	allocator::settled();
+}
+
+/// Report native memory freed on the JS thread (such as a disposed model).
+///
+/// The idle trimmer returns its pages to the OS after the next quiet period,
+/// coordinated with running native jobs; it never trims on the JS thread. A
+/// no-op where the allocator has no such call (not Linux, or a libc other than
+/// glibc).
+#[napi]
+#[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
+pub fn release_unused_pages() {
+	released();
 }
 
 /// Owns a job result until it leaves Rust, then reports it [`released`].
@@ -204,7 +218,7 @@ mod allocator {
 	static TRIMMER: Trimmer = Trimmer::new();
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	pub(super) fn begin() {
+	fn ensure_started() {
 		static STARTED: std::sync::Once = std::sync::Once::new();
 		STARTED.call_once(|| {
 			// Without the thread nothing is trimmed; the work itself is
@@ -215,6 +229,11 @@ mod allocator {
 				.spawn(|| TRIMMER.run(QUIET_PERIOD, release_unused_pages));
 			napi::bindgen_prelude::set_external_release_hook(super::released);
 		});
+	}
+
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	pub(super) fn begin() {
+		ensure_started();
 		TRIMMER.begin();
 	}
 
@@ -225,6 +244,7 @@ mod allocator {
 
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	pub(super) fn settled() {
+		ensure_started();
 		TRIMMER.settled();
 	}
 
@@ -308,6 +328,21 @@ mod allocator {
 				.recv_timeout(Duration::from_secs(10))
 				.expect("trim covering the later job");
 			proceed_tx.send(()).unwrap();
+		}
+
+		#[test]
+		fn settled_without_a_prior_job_schedules_a_trim_after_the_quiet_period() {
+			const QUIET: Duration = Duration::from_millis(50);
+			let (trimmed_tx, trimmed) = mpsc::channel();
+			let trimmer = spawn_trimmer(QUIET, move || trimmed_tx.send(()).unwrap());
+
+			// A JS-only caller (such as a speech worker disposing a model) never
+			// holds a NativeWork guard.
+			trimmer.settled();
+			trimmed
+				.recv_timeout(Duration::from_secs(10))
+				.expect("settled alone trims once quiet");
+			assert!(trimmed.recv_timeout(QUIET * 4).is_err());
 		}
 
 		#[test]

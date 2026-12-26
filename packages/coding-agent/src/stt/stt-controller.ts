@@ -3,7 +3,7 @@ import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcripti
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
@@ -14,7 +14,7 @@ import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
 
-import { cfgSttEnabled, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
+import { cfgSttEnabled, cfgSttKeepLoaded, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -61,6 +61,8 @@ function stopLateRecorder(recorder: CaptureHandle): void {
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
+	/** Settles when the catalog's in-flight background discovery has; a registry without background discovery omits it. */
+	awaitBackgroundRefresh?(): Promise<void>;
 }
 
 export interface STTControllerDependencies {
@@ -95,6 +97,19 @@ export function isDictationAvailable(
 	return !cfgOffline.get(settings) || resolveDictationCandidate(settings, registry, sessionProvider) !== undefined;
 }
 
+/**
+ * {@link STTController.warm} for a host that holds no controller (the TUI creates its own lazily; an RPC host makes
+ * one per capture): resolves once the warm-up is over, and never rejects.
+ */
+export async function warmDictationModel(dependencies: STTControllerDependencies, signal?: AbortSignal): Promise<void> {
+	const controller = new STTController(dependencies);
+	try {
+		await controller.warm(signal);
+	} finally {
+		controller.dispose();
+	}
+}
+
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
 export class STTController {
 	#state: SttState = "idle";
@@ -104,6 +119,8 @@ export class STTController {
 	/** Cancels the start in flight: its model preflight wait and whatever start step follows it. */
 	#startAbort: AbortController | null = null;
 	#disposed = false;
+	/** Startup warm-ups in flight, cancelled by {@link dispose}. */
+	readonly #warming = new Set<AbortController>();
 	/** The accelerated-device fallback warning is shown once per controller. */
 	#deviceFallbackWarned = false;
 	readonly #createCapture: CaptureFactory;
@@ -255,7 +272,54 @@ export class STTController {
 		});
 	}
 
+	/**
+	 * Load the dictation model into the shared speech worker before anyone presses the key, so the first press
+	 * after a start dictates at once. A no-op unless `stt.enabled` and `stt.keepLoaded` are on. It resolves the model
+	 * as a press does (once the catalog's background discovery settled, which may add the model the role names) and
+	 * loads it only when its files are already on disk: it never starts a download, and a cloud model has nothing
+	 * to load. A configured model the catalog does not list yet is skipped rather than replaced by the built-in
+	 * default. A failure only reaches the debug log.
+	 */
+	async warm(signal?: AbortSignal): Promise<void> {
+		const abort = new AbortController();
+		this.#warming.add(abort);
+		const stop = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
+		try {
+			await this.#awaitCatalog(stop);
+			const keepLoaded = cfgSttKeepLoaded.get(this.#settings);
+			// The setting may have turned off, or the controller been disposed, while discovery ran.
+			if (stop.aborted || !cfgSttEnabled.get(this.#settings) || !keepLoaded) return;
+			const first = this.#resolveCandidate();
+			if (cfgOffline.get(this.#settings) && !first) return;
+			const role = this.#settings.getModelRole("dictation")?.trim();
+			const unresolved = this.#unresolvedSelector(first);
+			if (unresolved !== undefined || (first === undefined && role)) {
+				logger.debug("stt: skipping dictation warm-up; the configured model is not in the catalog yet", {
+					role,
+					unresolved,
+				});
+				return;
+			}
+			const model = first?.model;
+			if (model && model.api !== "local-inference") return;
+			const modelKey = this.#resolveModelKey(model);
+			if (!(await isSttModelCached(modelKey)) || stop.aborted) return;
+			const loaded = await sttClient.warmModel(modelKey, { signal: stop, keepLoaded });
+			logger.debug("stt: dictation model warmed ahead of the first press", { modelKey, loaded });
+		} catch (err) {
+			if (!stop.aborted) {
+				logger.debug("stt: warming the dictation model failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		} finally {
+			this.#warming.delete(abort);
+		}
+	}
+
 	async #start(editor: SttTarget, options: SttCallbacks): Promise<void> {
+		// The worker follows this session's keepLoaded choice, whichever path opened it.
+		sttClient.syncKeepLoaded(cfgSttKeepLoaded.get(this.#settings));
 		const abort = new AbortController();
 		this.#startAbort = abort;
 		try {
@@ -265,23 +329,54 @@ export class STTController {
 		}
 	}
 
+	/**
+	 * The configured provider-qualified dictation selector the chain resolved nothing for, if any:
+	 * `first` is what replaced it, and none means the built-in local model runs.
+	 */
+	#unresolvedSelector(first: RoleChainCandidate | undefined): string | undefined {
+		if (first) return first.replaces;
+		if (!this.#registry) return undefined;
+		const role = this.#settings.getModelRole("dictation")?.trim();
+		return role
+			? (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).find(pattern => pattern.includes("/"))
+			: undefined;
+	}
+
+	/**
+	 * Wait for the registry's background model discovery to settle. A host can start dictating before it has:
+	 * the models it adds (a bundled local model newer than the catalog snapshot, a discovered one) are not
+	 * listed yet. False when the registry has no discovery to wait for; a cancelled warm is for the caller
+	 * to see in `signal`.
+	 */
+	async #awaitCatalog(signal: AbortSignal): Promise<boolean> {
+		const registry = this.#registry;
+		if (!registry?.awaitBackgroundRefresh) return false;
+		try {
+			await untilAborted(signal, registry.awaitBackgroundRefresh());
+		} catch (err) {
+			// Discovery failing is no reason to refuse dictation: resolve against the catalog as it stands.
+			if (!signal.aborted) {
+				logger.debug("stt: model discovery wait failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}
+		return true;
+	}
+
 	async #startWith(editor: SttTarget, options: SttCallbacks, signal: AbortSignal): Promise<void> {
 		const first = this.#resolveCandidate();
 		if (cfgOffline.get(this.#settings) && !first) {
 			options.showWarning("No dictation model matches the active session provider in offline mode.");
 			return;
 		}
-		if (first?.replaces) {
+		const unresolved = this.#unresolvedSelector(first);
+		if (unresolved !== undefined) {
 			options.showWarning(
-				`Dictation model ${first.replaces} not found; using ${first.model.provider}/${first.model.id}`,
+				first
+					? `Dictation model ${unresolved} not found; using ${first.model.provider}/${first.model.id}`
+					: `Dictation model ${unresolved} not found; using the built-in local model`,
 			);
-		} else if (!first && this.#registry) {
-			// Empty chain: nothing replaced the configured selector, so the built-in local model runs.
-			const role = this.#settings.getModelRole("dictation")?.trim();
-			const qualified = role
-				? (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).find(pattern => pattern.includes("/"))
-				: undefined;
-			if (qualified) options.showWarning(`Dictation model ${qualified} not found; using the built-in local model`);
 		}
 		let model = first?.model;
 		if (model && isTranscriptionApi(model.api)) {
@@ -638,6 +733,7 @@ export class STTController {
 
 	dispose(): void {
 		this.#disposed = true;
+		for (const warming of this.#warming) warming.abort();
 		this.#startAbort?.abort();
 		if (this.#streamAbort) {
 			this.#streamAbort.abort();

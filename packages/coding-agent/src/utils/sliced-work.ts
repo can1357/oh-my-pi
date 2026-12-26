@@ -60,7 +60,7 @@ export function drainWork<T>(work: Iterator<void | typeof END_SLICE, T>): T {
  * sits in the timer heap, which fake timers freeze, and work parked there
  * would never finish under a caller that only advances time at its own deadlines.
  */
-function yieldMacrotask(): Promise<void> {
+export function yieldMacrotask(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
 	setImmediate(resolve);
 	return promise;
