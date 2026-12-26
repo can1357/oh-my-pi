@@ -176,21 +176,25 @@ describe("executeBash", () => {
 	});
 
 	it("does not resend a snapshot newer than the polled revision", async () => {
-		const started = path.join(tempDir, "started");
 		const release = path.join(tempDir, "release");
-		const nativeVersion = piNatives.RunTrace.prototype.version;
-		let probes = 0;
-		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
-			const seq = nativeVersion.call(this);
-			if (fs.existsSync(started)) {
-				// Simulate a native event landing after the first revision probe.
-				if (++probes === 1) return seq - 1;
-				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
-			}
-			return seq;
-		});
 		const frames: ShellTrace[] = [];
-		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+		let spawnProbes = 0;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			// The revision and the Spawn check come from one snapshot, so no native event lands between them.
+			const trace: unknown = JSON.parse(this.snapshot());
+			if (!isShellTrace(trace)) throw new Error("Expected the live trace to validate");
+			const spawn = trace.history?.find(event => event.kind === "Spawn")?.seq;
+			// Report no change before the Spawn (the revision last forwarded, or pollRunTrace's initial -1), so a
+			// poll during the fork cannot forward the revision just below the Spawn and leave no room to lag.
+			if (spawn === undefined) return frames.at(-1)?.seq ?? -1;
+			// /bin/sh waits for `release` silently, so the trace stays at its Spawn revision until the second
+			// probe here releases it. The first reports the revision before the Spawn, as if the Spawn landed
+			// after the probe. If a frame already carries the Spawn revision, a lower report would resend it.
+			if (++spawnProbes === 1) return frames.at(-1)?.seq === spawn ? spawn : spawn - 1;
+			if (spawnProbes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			return trace.seq;
+		});
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release))}`, {
 			onTrace: trace => frames.push(trace),
 		});
 		expect(result.exitCode).toBe(0);
