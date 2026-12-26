@@ -33,6 +33,10 @@
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
+### Changed
+
+- On macOS, an automatic retry now waits for the machine to fully wake when it would run during a Power Nap or maintenance dark wake with the lid closed, instead of sending a request that stalls and re-writes the prompt cache; `power.sleepPrevention = "system"` keeps retrying as before ([#19543](https://github.com/can1357/oh-my-pi/issues/19543))
+
 ### Fixed
 
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
