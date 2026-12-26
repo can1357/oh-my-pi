@@ -26,7 +26,7 @@ interface MessagesRequest {
 	tools: Definition[];
 	messages: { role: string; content: unknown }[];
 	/** Responses API requests only. */
-	input?: { type?: string }[];
+	input?: { type?: string; tools?: { name: string }[] }[];
 }
 
 const A = getBundledModel("anthropic", "claude-opus-5-5");
@@ -332,6 +332,62 @@ describe("tool definitions on the wire across model switches", () => {
 		expect(requests[3].tools).toMatchObject([{ name: TOOL, parameters: { required: ["key"] } }]);
 		expect(requests[3].tools).toHaveLength(1);
 		expect(JSON.stringify(requests[3])).not.toContain('"required":["id"]');
+	});
+
+	describe("when a tool GPT got mid-conversation is removed and the cache expires before the next request", () => {
+		/** Every tool a request offers: the declared ones, then those in `additional_tools` items. */
+		const offered = ({ tools, input = [] }: MessagesRequest) =>
+			[...tools, ...input.flatMap(item => item.tools ?? [])].map(tool => tool.name);
+		const expireCache = () => setSystemTime(new Date(Date.now() + 48 * 60 * 60_000));
+
+		it("tells GPT with that request, once, about a redefined tool it still offers, and about its return", async () => {
+			const v2 = { ...V1, properties: { key: { type: "string" } } };
+			const { session, requests } = await open({ model: GPT });
+			await session.prompt("first");
+			for (const definition of [V1, v2]) {
+				await session.refreshMCPTools([mcpTool(definition)]);
+				await session.prompt("changed");
+			}
+			await session.refreshMCPTools([]);
+			expireCache();
+			for (const prompt of ["removed", "still removed"]) {
+				await session.prompt(prompt);
+				expect(offered(requests.at(-1)!)).toContain(TOOL);
+				expect(notices(session)).toMatchObject([{ details: { added: [], removed: [TOOL], changed: [] } }]);
+			}
+
+			await session.refreshMCPTools([mcpTool(v2)]);
+			expireCache();
+			for (const prompt of ["returned", "still there"]) {
+				await session.prompt(prompt);
+				expect(notices(session).slice(1)).toMatchObject([
+					{ details: { added: [], removed: [], changed: [], restored: [TOOL] } },
+				]);
+			}
+		});
+
+		it.each([
+			["tells GPT about the goal tool, which stays offered", "goal", true],
+			["does not tell GPT about a tool the request no longer offers", "bash", false],
+		])("%s", async (_label, name, stays) => {
+			const { session, requests, roster } = await open({
+				model: GPT,
+				tools: ["read", name].map(tool => mcpTool(V1, tool)),
+			});
+			await roster(["read"]);
+			await session.prompt("first");
+			await roster(["read", name]);
+			await session.prompt("added");
+			await roster(["read"]);
+			expireCache();
+			for (const prompt of ["removed", "still removed"]) {
+				await session.prompt(prompt);
+				expect(offered(requests.at(-1)!).includes(name)).toBe(stays);
+				expect(notices(session)).toMatchObject(
+					stays ? [{ details: { added: [], removed: [name], changed: [] } }] : [],
+				);
+			}
+		});
 	});
 
 	it.each([

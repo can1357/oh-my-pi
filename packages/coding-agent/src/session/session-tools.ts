@@ -424,7 +424,10 @@ interface ToolRosterNoticeDetails {
 	restored?: string[];
 }
 
-const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
+/** The part of a held roster difference that ends with the fold declaring it. */
+type AdvertisedRoster = Pick<ToolRosterNoticeDetails, "added" | "changed">;
+
+const NO_ROSTER_DIFFERENCE: AdvertisedRoster = { added: [], changed: [] };
 
 const parameterHashes = new WeakMap<object, string>();
 
@@ -641,7 +644,7 @@ export interface HeadsSnapshot {
 	readonly heads: ReadonlyMap<string, CommittedHead>;
 	readonly headModelKey: string | undefined;
 	readonly drift: boolean;
-	readonly rosterAdvertised: ToolRosterNoticeDetails;
+	readonly rosterAdvertised: AdvertisedRoster;
 }
 
 /** What a fold reports to the host. */
@@ -718,10 +721,10 @@ export class SessionTools {
 	 */
 	#restartSeq: number;
 	/**
-	 * Roster difference the last roster notice told the model, so each is told once and a reversal
-	 * (a removed tool enabled again before a fold) is told too. Empty once a fold declares the roster.
+	 * Enabled and changed tools the last roster notice told the model, so each is told once. Empty once a
+	 * fold declares the roster. Told removals can outlive a fold: {@link #toldRemovals} reads those.
 	 */
-	#rosterAdvertised: ToolRosterNoticeDetails = NO_ROSTER_DIFFERENCE;
+	#rosterAdvertised: AdvertisedRoster = NO_ROSTER_DIFFERENCE;
 	/**
 	 * The unsent head a request captured ({@link noteHeadInFlight}) and has not sent yet: replacing it
 	 * would change bytes that request is about to send, so it counts as sent until the request goes
@@ -2160,10 +2163,9 @@ export class SessionTools {
 				toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			// The carry declares added tools; a told removal and changed parameters it could not redefine still hold.
+			// The carry declares added tools; changed parameters it could not redefine still hold.
 			this.#rosterAdvertised = {
 				added: [],
-				removed: this.#rosterAdvertised.removed,
 				changed: this.#rosterAdvertised.changed.filter(name => !redefines(name)),
 			};
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
@@ -2258,27 +2260,32 @@ export class SessionTools {
 		this.#headModelKey = head.modelKey;
 		this.#headDrift = false;
 		this.#carryDue = false;
-		this.#rosterAdvertised = this.#toldDifference(head);
+		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
 		return head;
 	}
 
-	/**
-	 * Names of the tools the model can see as callable under `head`: its active ones and, as
-	 * `additional_tools` cannot withdraw a tool, those the model's own requests in context sent and still replay.
-	 */
+	/** Names of the tools the model can see as callable under `head`: its active ones and the {@link #replayedNames}. */
 	#declaredNames(head: CommittedHead): Set<string> {
 		const declared = new Set(head.activeToolNames);
 		const model = this.#host.model();
-		if (
-			!model ||
-			wireModelKey(model) !== head.modelKey ||
-			!sendsAdditionalTools(model) ||
-			this.#carryRefused.has(`${model.provider}\0${model.id}`)
-		) {
-			return declared;
+		if (model && wireModelKey(model) === head.modelKey) {
+			for (const name of this.#replayedNames(head.wire?.standby ?? [])) declared.add(name);
+		}
+		return declared;
+	}
+
+	/**
+	 * Names of the tools the current model's own requests in context sent and still replay under a head that
+	 * holds `standby` besides its active tools, as `additional_tools` cannot withdraw a tool.
+	 */
+	#replayedNames(standby: readonly { name: string }[]): Set<string> {
+		const replayed = new Set<string>();
+		const model = this.#host.model();
+		if (!model || !sendsAdditionalTools(model) || this.#carryRefused.has(`${model.provider}\0${model.id}`)) {
+			return replayed;
 		}
 		// A name is replayed only while the head holds its definition; a redefinition is replayed by value.
-		const defined = new Set(head.wire?.standby.map(tool => tool.name));
+		const defined = new Set(standby.map(tool => tool.name));
 		const { messages } = this.#host.agent.state;
 		// Replies a compaction kept sit at other positions now: their records are not replayed.
 		const rewrittenAt = messages.findLast(message => message.role === "compactionSummary")?.timestamp ?? -Infinity;
@@ -2288,18 +2295,12 @@ export class SessionTools {
 			const controls = message.timestamp <= rewrittenAt ? undefined : responsesToolControlsOf(message, model);
 			if (!controls) continue;
 			for (const name of newest ? [...controls.declared, ...controls.added] : controls.added) {
-				if (defined.has(name)) declared.add(name);
+				if (defined.has(name)) replayed.add(name);
 			}
-			for (const tool of controls.redefined ?? []) declared.add(tool.name);
+			for (const tool of controls.redefined ?? []) replayed.add(tool.name);
 			newest = false;
 		}
-		return declared;
-	}
-
-	/** What the notices in context already told about a head that is made current. */
-	#toldDifference(head: CommittedHead): ToolRosterNoticeDetails {
-		const declared = this.#declaredNames(head);
-		return { ...NO_ROSTER_DIFFERENCE, removed: this.#toldRemovals(name => declared.has(name)) };
+		return replayed;
 	}
 
 	/**
@@ -2319,8 +2320,8 @@ export class SessionTools {
 		this.#carryDue = true;
 	}
 
-	/** Tools the notices in context last called removed, of those the head `declares`. */
-	#toldRemovals(declares: (name: string) => boolean): string[] {
+	/** Tools the notices in context last called removed. */
+	#toldRemovals(): Set<string> {
 		const removed = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== TOOL_ROSTER_NOTICE_MESSAGE_TYPE) continue;
@@ -2331,7 +2332,7 @@ export class SessionTools {
 			}
 			if (Array.isArray(details.removed)) for (const name of details.removed) removed.add(name);
 		}
-		return [...removed].filter(declares);
+		return removed;
 	}
 
 	/**
@@ -2358,7 +2359,7 @@ export class SessionTools {
 		this.#host.agent.setWireTools(head.wire);
 		this.#headDrift = true;
 		this.#carryDue = true;
-		this.#rosterAdvertised = this.#toldDifference(head);
+		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
 	}
 
 	/**
@@ -2607,15 +2608,19 @@ export class SessionTools {
 	 * notices in context, and told once per difference.
 	 */
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
+		// From the notices in context, which outlive a fold.
+		const told = this.#toldRemovals();
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
-		// request's model call: it declares the live roster itself, so only a told removal can be wrong.
+		// request's model call: it declares the live roster itself, so only a told removal can be wrong, and
+		// only a removed tool the request replays all the same is left to tell.
 		if (this.#headDrift && this.#headFoldAllowed(false)) {
-			const folding = new Set(this.getActiveToolNames());
+			const folding = this.getActiveToolNames();
+			const replayed = this.#replayedNames(standbyTools(this.#toolRegistry, folding));
 			return this.#toolRosterNotice(
 				[],
+				[...replayed].filter(name => !folding.includes(name) && !told.has(name)),
 				[],
-				[],
-				this.#toldRemovals(name => folding.has(name)),
+				[...told].filter(name => folding.includes(name)),
 			);
 		}
 		// Nothing to tell about a tool change the reconcile before that call would carry.
@@ -2639,18 +2644,17 @@ export class SessionTools {
 		const toldChanged = [...changed, ...advertised.changed.filter(name => !declared.has(name))];
 		const changedSet = new Set(changed);
 		const returned = (name: string) => declared.has(name) && liveSet.has(name) && !changedSet.has(name);
-		// From the notices in context, which outlive the fold that empties `advertised`.
-		const restored = this.#toldRemovals(returned);
+		const restored = [...told].filter(returned);
 		for (const name of advertised.changed) if (returned(name) && !restored.includes(name)) restored.push(name);
 		if (
 			restored.length === 0 &&
 			samePromptBlocks(added, advertised.added) &&
-			sameNames(removed, advertised.removed) &&
+			removed.every(name => told.has(name)) &&
 			sameNames(toldChanged, advertised.changed)
 		) {
 			return undefined;
 		}
-		this.#rosterAdvertised = { added, removed, changed: toldChanged };
+		this.#rosterAdvertised = { added, changed: toldChanged };
 		return this.#toolRosterNotice(added, removed, changed, restored);
 	}
 
