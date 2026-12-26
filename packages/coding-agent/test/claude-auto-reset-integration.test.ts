@@ -36,7 +36,7 @@ const CREDENTIAL_ID = 7;
 const HOUR = 3_600_000;
 const POOL_KEY = `email:${EMAIL}|org:${ORG_ID}`;
 const CLAUDE_USAGE_LIMIT_ERROR =
-	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}} retry-after-ms=259200000';
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}}';
 const TARGET: ResetCreditTarget = {
 	provider: "anthropic",
 	credentialId: CREDENTIAL_ID,
@@ -118,6 +118,7 @@ interface SessionOptions {
 	status?: ResetCreditAccountStatus;
 	/** Quota-blocked until a reset restores it; otherwise the model answers at once. */
 	blocked?: boolean;
+	retryAfterMs?: number;
 	withExtensionRunner?: boolean;
 	transientFailures?: number;
 	listFailures?: number;
@@ -201,7 +202,9 @@ describe("Claude saved-reset trigger integration", () => {
 				const transientFailures = options.transientFailures ?? 0;
 				if (calls <= transientFailures) mock.push({ throw: "503 Service unavailable" });
 				else if (blocked && (calls === transientFailures + 1 || !quota.restored)) {
-					mock.push({ throw: CLAUDE_USAGE_LIMIT_ERROR });
+					mock.push({
+						throw: `${CLAUDE_USAGE_LIMIT_ERROR} retry-after-ms=${options.retryAfterMs ?? 3 * 24 * HOUR}`,
+					});
 				} else mock.push({ content: ["recovered after Claude reset"], stopReason: "stop" });
 				return mock.stream(requestedModel, context, streamOptions);
 			},
@@ -471,7 +474,8 @@ describe("Claude saved-reset trigger integration", () => {
 			nextCreditId: "five-hour-reset",
 			credits: [grant("five-hour-reset", ["anthropic:5h"])],
 		};
-		const { session, targets, run } = buildSession({ status: held });
+		// The 429 names the 5h reset, not the default weekly deadline.
+		const { session, targets, run } = buildSession({ status: held, retryAfterMs: 2 * HOUR });
 		vi.spyOn(authStorage.resets, "list").mockImplementation(async request =>
 			request?.provider === "anthropic" ? [held, other] : [],
 		);
