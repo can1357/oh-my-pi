@@ -36,6 +36,7 @@ export type RpcLoopSession = Pick<
 	AgentSession,
 	| "settings"
 	| "sessionManager"
+	| "parentSessionId"
 	| "isDisposed"
 	| "isStreaming"
 	| "isRunActive"
@@ -374,6 +375,7 @@ export class RpcLoopController {
 				timeoutMs: cfgLoopConditionTimeoutMs.get(session.settings),
 				signal: controller.signal,
 				sessionId,
+				parentSessionId: session.parentSessionId,
 				sessionFile: manager.getSessionFile(),
 				isSessionCurrent: () => manager.getSessionId() === sessionId,
 			}).finally(() => {

@@ -205,6 +205,8 @@ export async function startExtensionAgent(
 			agentSource: "user",
 			...(description ? { description } : {}),
 			status,
+			sessionId: transcript.getSessionId(),
+			model: progress.resolvedModel,
 			...(sessionFile ? { sessionFile } : {}),
 			index: 0,
 			detached: true,

@@ -322,6 +322,7 @@ export class TanCommandController {
 								tanFork: true,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
+								parentSessionId: parentLocalSessionId,
 								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
 								rootSessionId: parentLocalSessionId,
 								agentRegistry,
@@ -349,6 +350,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),
+							parentSessionId: parentLocalSessionId,
 						});
 						const abortClone = () => {
 							void clone?.abort();

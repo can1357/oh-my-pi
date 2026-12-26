@@ -3244,6 +3244,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				signal: controller.signal,
 				sessionId,
 				sessionFile: this.sessionManager.getSessionFile(),
+				parentSessionId: this.session.parentSessionId,
 				isSessionCurrent: () => this.sessionManager.getSessionId() === sessionId,
 			});
 		} finally {

@@ -3821,6 +3821,9 @@ pub struct SubagentSnapshot {
 	#[serde(rename = "agentSource")]
 	pub agent_source: AgentSource,
 	pub status: SubagentStatus,
+	/// The child's own session id (its `PI_SESSION_ID`).
+	#[serde(rename = "sessionId")]
+	pub session_id: String,
 	#[serde(rename = "lastUpdate")]
 	pub last_update: i64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3831,6 +3834,9 @@ pub struct SubagentSnapshot {
 	pub assignment: Option<String>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	/// The child's model as `provider/modelId`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
 	/// Raw `AgentProgress` record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub progress: Option<Map<String, Value>>,
@@ -4694,6 +4700,12 @@ pub struct SubagentLifecyclePayload {
 	pub description: Option<String>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	/// The child's own session id (its `PI_SESSION_ID`); set on start.
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	/// The child's model as `provider/modelId`; set on start.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
 	/// The subagent runs as a detached background job.

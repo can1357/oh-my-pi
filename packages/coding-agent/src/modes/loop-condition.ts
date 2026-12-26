@@ -42,6 +42,8 @@ export interface LoopConditionOptions {
 	sessionId: string;
 	/** Owning session's transcript, for the condition's `PI_SESSION_FILE`; absent when not persisted. */
 	sessionFile?: string;
+	/** Direct parent session id for a subagent's `PI_PARENT_SESSION_ID`; absent for a top-level session. */
+	parentSessionId?: string;
 	/** Asked once the run settles; `false` drops the condition shell if the owning session was left mid-run. */
 	isSessionCurrent?: () => boolean;
 }
@@ -106,7 +108,11 @@ export async function evaluateLoopCondition(
 			signal: options.signal,
 			sessionKey: `${LOOP_CONDITION_SESSION_KEY}:${options.sessionId}`,
 			isSessionCurrent: options.isSessionCurrent,
-			env: sessionShellEnv({ id: options.sessionId, file: options.sessionFile }),
+			env: sessionShellEnv({
+				id: options.sessionId,
+				file: options.sessionFile,
+				parentId: options.parentSessionId,
+			}),
 		});
 	} catch (error) {
 		logger.error("loop condition failed to start", { command: condition.command, error: String(error) });

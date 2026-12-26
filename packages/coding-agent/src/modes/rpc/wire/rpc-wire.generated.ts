@@ -890,11 +890,15 @@ export interface SubagentSnapshot {
 	agent: string;
 	agentSource: AgentSource;
 	status: SubagentStatus;
+	/** The child's own session id (its `PI_SESSION_ID`). */
+	sessionId: string;
 	lastUpdate: number;
 	description?: string;
 	task?: string;
 	assignment?: string;
 	sessionFile?: string;
+	/** The child's model as `provider/modelId`. */
+	model?: string;
 	/** Raw `AgentProgress` record. */
 	progress?: Record<string, unknown>;
 	parentToolCallId?: string;
@@ -1326,6 +1330,10 @@ export interface SubagentLifecyclePayload {
 	index: number;
 	description?: string;
 	sessionFile?: string;
+	/** The child's own session id (its `PI_SESSION_ID`); set on start. */
+	sessionId?: string;
+	/** The child's model as `provider/modelId`; set on start. */
+	model?: string;
 	parentToolCallId?: string;
 	/** The subagent runs as a detached background job. */
 	detached?: boolean;
