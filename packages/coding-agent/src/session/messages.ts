@@ -1573,7 +1573,7 @@ function convertMessageAt(
 		}
 		return fragment;
 	}
-	if (takesVideo && m.role === "user") {
+	if (takesVideo && (m.role === "user" || (m.role === "custom" && isUserInvokedSkillPrompt(m)))) {
 		const attachments = precedingVideoAttachments(messages, index);
 		if (attachments && attachments.size > 0) {
 			return projectUserVideoReferences(convert(m, false), attachments);
