@@ -74,7 +74,7 @@ const FORGE_CLIS: ForgeCli[] = [
 				url: /^https:\/\/([^/\s]+)\/([^/\s]+\/[^/\s]+)\/issues\/(\d+)(?:[/?#].*)?$/i,
 			},
 			pr: {
-				subcmds: new Set(words("close reopen merge ready edit comment review lock unlock")),
+				subcmds: new Set(words("close reopen merge update-branch ready edit comment review lock unlock")),
 				url: /^https:\/\/([^/\s]+)\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)(?:[/?#].*)?$/i,
 			},
 		},
