@@ -19,6 +19,8 @@ Root-marker detection at startup is cwd-only; it does not search parent director
 
 When the server's directory holds a Python virtual environment (`.venv/` or `venv/` with a `pyvenv.cfg`), the server starts with it activated: `VIRTUAL_ENV` points at it and its `bin/` (`Scripts\` on Windows) leads `PATH`. Python servers such as pyright then resolve the project's installed packages without any `venvPath` setting.
 
+With rust-analyzer 0.3.2441 (2025-04-28) or newer, Cargo uses each checkout's own Rust toolchain, even when the session starts in another repository. OMP leaves toolchain selection alone if `RUSTUP_TOOLCHAIN` is exported in its environment or set explicitly in rust-analyzer's `cargo.extraEnv`.
+
 ## Config file locations
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:

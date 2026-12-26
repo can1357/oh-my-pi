@@ -203,6 +203,29 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 		updated.omnisharp = { ...updated.omnisharp, args };
 	}
 
+	const rustAnalyzer = updated["rust-analyzer"];
+	if (rustAnalyzer && process.env.RUSTUP_TOOLCHAIN === undefined) {
+		// rustup's proxy pins rust-analyzer to the session's toolchain.
+		// Remove that Cargo pin in both configuration payloads so each checkout chooses its own.
+		// Skip both defaults if either payload explicitly chooses a toolchain.
+		const defaultCargoEnv = (value: unknown) => {
+			const options = isRecord(value) ? value : {};
+			const cargo = isRecord(options.cargo) ? options.cargo : {};
+			const extraEnv = isRecord(cargo.extraEnv) ? cargo.extraEnv : {};
+			if (Object.hasOwn(extraEnv, "RUSTUP_TOOLCHAIN")) return undefined;
+			return { ...options, cargo: { ...cargo, extraEnv: { ...extraEnv, RUSTUP_TOOLCHAIN: null } } };
+		};
+		const initOptions = defaultCargoEnv(rustAnalyzer.initOptions);
+		const settings = defaultCargoEnv(rustAnalyzer.settings?.["rust-analyzer"]);
+		if (initOptions && settings) {
+			updated["rust-analyzer"] = {
+				...rustAnalyzer,
+				initOptions,
+				settings: { ...rustAnalyzer.settings, "rust-analyzer": settings },
+			};
+		}
+	}
+
 	return updated;
 }
 
