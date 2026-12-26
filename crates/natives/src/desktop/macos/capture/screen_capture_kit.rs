@@ -261,7 +261,7 @@ impl CaptureClient {
 					unreachable!()
 				};
 				return Err(match code.as_str() {
-					"PermissionDenied" => DesktopError::permission_denied(error),
+					"PermissionDenied" => permission::denied(permission::screen_recording_pane()),
 					"WindowNotFound" => DesktopError::window_not_found(error),
 					"WindowUnavailable" => DesktopError::window_unavailable(error),
 					"InvalidTarget" => DesktopError::invalid_target(error),
@@ -475,12 +475,14 @@ fn capture_mode(
 	check: &dyn Fn() -> CoreResult<()>,
 ) -> CoreResult<Vec<Captured>> {
 	check()?;
-	if !super::capture_permission() {
-		return Err(permission::denied(permission::screen_recording_pane()));
-	}
 	if !*MODERN_CAPTURE
 		|| (exact.is_some_and(|s| s.owner_pid.is_some()) && strict_window_uses_quartz())
 	{
+		// Quartz can return an image without other apps' windows when denied. The
+		// helper below makes this check itself before every capture.
+		if !super::capture_permission() {
+			return Err(permission::denied(permission::screen_recording_pane()));
+		}
 		let max_pixels = if exact.is_some() {
 			MAX_SAMPLE_PIXELS
 		} else {

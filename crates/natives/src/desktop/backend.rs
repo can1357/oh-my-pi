@@ -353,6 +353,11 @@ pub trait Backend: Send {
 	}
 	fn capabilities(&mut self) -> DesktopCapabilities;
 	fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>>;
+	/// The same displays for a capture that already passed the permission
+	/// check `displays` makes on macOS, where each check is slow.
+	fn captured_layout(&mut self) -> CoreResult<Vec<DesktopDisplay>> {
+		self.displays()
+	}
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>>;
 	/// Logical bounds and owner of one exact visible window. This route
 	/// neither acquires pixels nor asks for screen recording permission.

@@ -1336,7 +1336,7 @@ impl Worker {
 			let covered = covered_before || self.window_covered(target)?;
 			let source_width = image.width();
 			let source_height = image.height();
-			let layout = self.backend()?.displays()?;
+			let layout = self.backend()?.captured_layout()?;
 			geometry.record_layout(&layout)?;
 			let image = apply_capture_caps(image, &mut geometry, caps)?;
 			match self.capture_metadata(target, &geometry, &layout, source_width, source_height) {
@@ -2346,7 +2346,7 @@ impl Worker {
 					}
 					self.require_pixel_observation(target, &stamp.id)?;
 				}
-				let layout = self.backend()?.displays().map_err(|error| {
+				let layout = self.backend()?.captured_layout().map_err(|error| {
 					DesktopError::invalid_coordinate_frame(format!(
 						"could not validate captured display layout: {error}"
 					))
