@@ -11,12 +11,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
+import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { createSpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
-import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
+import { type CalledToolResult, shapeCalledTool, shapeToolText } from "@oh-my-pi/pi-coding-agent/spotlight/index";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
 import { RecordingScorer } from "@oh-my-pi/pi-coding-agent/spotlight/scorer";
 import { readArtifactText } from "@oh-my-pi/pi-coding-agent/spotlight/sink";
@@ -926,6 +927,94 @@ describe("spotlight raw reads and path lists", () => {
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
 		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 1, 1, 1]);
 		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
+	});
+
+	it("continues wide disjoint :raw reads across a gap to exact source bytes on disk and in editor buffers", async () => {
+		// Distinct 500-character rows, each closed by LF; the continuation itself crosses the gap before line 200.
+		const rows = Array.from({ length: 250 }, (_, i) => `row ${String(i + 1).padStart(3, "0")} `.padEnd(500, "x"));
+		const source = `${rows.join("\n")}\n`;
+		const bridge: ClientBridge = {
+			capabilities: { readTextFile: true },
+			readTextFile: async () => source,
+		};
+		const expectedHead = rows.slice(99, 122).join("\n");
+		const expectedNote =
+			"[:raw truncated at 12000 chars: lines 100-122 of 100-140,200-240 shown verbatim. Read on with wide.ts:123-140,200-204:raw.]";
+		const expectedNext =
+			rows
+				.slice(122, 140)
+				.map(row => `${row}\n`)
+				.join("") +
+			rows
+				.slice(199, 204)
+				.map(row => `${row}\n`)
+				.join("");
+
+		for (const editorBuffer of [false, true]) {
+			const { session } = await experimentSession(undefined, {}, { scoreFree: 1 });
+			await Bun.write(path.join(session.cwd, "wide.ts"), source);
+			if (editorBuffer) session.getClientBridge = () => bridge;
+			const tool = new ReadTool(session);
+
+			const first = resultText(await tool.execute("first", { path: "wide.ts:100-140,200-240:raw" }));
+			expect(first).toBe(`${expectedHead}\n${expectedNote}\n`);
+			const selector = /Read on with (\S+:raw)\./.exec(first)?.[1];
+			expect(selector).toBe("wide.ts:123-140,200-204:raw");
+			if (!selector) throw new Error("expected a continuation selector");
+
+			expect(resultText(await tool.execute("next", { path: selector }))).toBe(expectedNext);
+		}
+	});
+
+	it("keeps a byte-capped editor :raw continuation after a blank row inside the requested range", async () => {
+		const { session } = await experimentSession(undefined, { "tools.artifactSpillThreshold": 14 }, { scoreFree: 1 });
+		// Line 129 is blank so the 14 KiB read budget stops right after it: truncateHead joins the 30 retained
+		// rows without a final terminator, so the result ends in LF before a retained blank row.
+		const rows = Array.from({ length: 250 }, (_, i) =>
+			i + 1 === 129 ? "" : `row ${String(i + 1).padStart(3, "0")} `.padEnd(480, "x"),
+		);
+		const source = `${rows.join("\n")}\n`;
+		await Bun.write(path.join(session.cwd, "buffer.ts"), source);
+		const bridge: ClientBridge = {
+			capabilities: { readTextFile: true },
+			readTextFile: async () => source,
+		};
+		session.getClientBridge = () => bridge;
+
+		const tool = new ReadTool(session);
+		const first = resultText(await tool.execute("capped", { path: "buffer.ts:100-160:raw" }));
+		expect(first).toBe(
+			`${rows.slice(99, 123).join("\n")}\n[:raw truncated at 12000 chars: lines 100-123 of 100-129 shown verbatim. Read on with buffer.ts:124-129:raw.]`,
+		);
+		const selector = /Read on with (\S+:raw)\./.exec(first)?.[1];
+		expect(selector).toBe("buffer.ts:124-129:raw");
+		if (!selector) throw new Error("expected a continuation selector");
+
+		// The next :raw read returns rows 124-129 verbatim, including the blank row 129's own terminator.
+		expect(resultText(await tool.execute("next", { path: selector }))).toBe(
+			rows
+				.slice(123, 129)
+				.map(row => `${row}\n`)
+				.join(""),
+		);
+	});
+
+	it("does not count a terminal newline as an extra row when truncating a windowless :raw read", async () => {
+		const { session } = await experimentSession(undefined, {}, { scoreFree: 1 });
+		const rows = Array.from({ length: 250 }, (_, i) => `row ${String(i + 1).padStart(3, "0")} `.padEnd(500, "x"));
+		const source = `${rows.join("\n")}\n`;
+
+		const shaped = await shapeToolText(session, "windowless", {
+			tool: "read",
+			source: "read wide.log:raw",
+			path: "wide.log:raw",
+			raw: true,
+			text: source,
+		});
+
+		expect(shaped.text).toBe(
+			`${rows.slice(0, 23).join("\n")}\n[:raw truncated at 12000 chars: lines 1-23 of 1-250 shown verbatim. Read on with wide.log:24-46:raw.]`,
+		);
 	});
 
 	it("keeps Cursor's edit reads verbatim and out of Spotlight state", async () => {

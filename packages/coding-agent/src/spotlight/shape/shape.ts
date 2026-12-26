@@ -216,8 +216,10 @@ function truncateRaw(input: ShapeInput): string | undefined {
 	if (input.text.length <= EXEMPT_MAX || countNewlines(input.text) === 0 || /^https?:\/\//i.test(target)) {
 		return undefined;
 	}
-	const block = subjectOf(input);
+	const block = input.read ? subjectOf(input) : undefined;
 	const lines = block?.view.lines ?? input.text.split("\n");
+	// A terminal newline closes the last source line; it does not add another line to the selection.
+	if (!block && input.text.endsWith("\n") && lines.at(-1) === "") lines.pop();
 	// The end of the longest run of whole lines from `from` within EXEMPT_MAX characters, at least one line.
 	const fit = (from: number) => {
 		let end = from + 1;
@@ -228,8 +230,22 @@ function truncateRaw(input: ShapeInput): string | undefined {
 	const shown = fit(0);
 	if (shown === lines.length) return undefined;
 	const first = input.read?.firstLine ?? 1;
+	const sourceLines = input.read?.lineNumbers;
+	const lineAt = (index: number) => sourceLines?.[index] ?? first + index;
+	const ranges = (from: number, to: number) => {
+		const formatted: string[] = [];
+		for (let i = from; i < to;) {
+			const start = lineAt(i);
+			let end = start;
+			while (i + 1 < to && lineAt(i + 1) === end + 1) end = lineAt(++i);
+			formatted.push(`${start}-${end}`);
+			i++;
+		}
+		return formatted.join(",");
+	};
 	const file = splitPathAndSel(target).path;
-	const note = `[:raw truncated at ${EXEMPT_MAX} chars: lines ${first}-${first + shown - 1} of ${first}-${first + lines.length - 1} shown verbatim. Read on with ${file}:${first + shown}-${first + fit(shown) - 1}:raw.]`;
+	const continuationEnd = fit(shown);
+	const note = `[:raw truncated at ${EXEMPT_MAX} chars: lines ${ranges(0, shown)} of ${ranges(0, lines.length)} shown verbatim. Read on with ${file}:${ranges(shown, continuationEnd)}:raw.]`;
 	return `${block?.before ?? ""}${lines.slice(0, shown).join("\n")}\n${note}${block?.after ?? ""}`;
 }
 
@@ -284,7 +300,10 @@ function subjectOf(input: ShapeInput): Subject | undefined {
 	return {
 		before: input.text.slice(0, at),
 		after: input.text.slice(at + block.length),
-		view: { lines: [...read.shown], spans: fileSpans(read.shown.length, read.firstLine) },
+		view: {
+			lines: [...read.shown],
+			spans: read.lineNumbers?.map((line): Span => [line, line]) ?? fileSpans(read.shown.length, read.firstLine),
+		},
 	};
 }
 
