@@ -26,7 +26,7 @@ import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
 import { buildCallContext, callCommand, callSummary } from "./context";
-import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
+import { RecordingScorer, SCORE_FREE_SCORER, type ScorerUsage } from "./scorer";
 import { SpotlightExperiment } from "./session";
 import { countTokens, noteCall, type ShapedBlock, shapeBlock, syncSeen, traceUnchanged } from "./shape";
 import {
@@ -246,22 +246,6 @@ export async function shapeToolBlocks(
 		...(holdout ? { holdout: true } : {}),
 		...(coins.scoreFree ? { scoreFree: true } : {}),
 	};
-	experiment.log(SPOTLIGHT_ENTRY.shape, {
-		toolCallId,
-		tool: call.tool,
-		steps,
-		inChars: inText.length,
-		outChars,
-		inTokens,
-		outTokens,
-		ms: Math.round(performance.now() - started),
-		spotlight: { ...scorer.usage, costUsd: Number(scorer.usage.costUsd.toFixed(8)) },
-		stats,
-		plainChars: plainText.length,
-		plainTokens: plainTokensOrIn,
-		...traceFields,
-		...(errors.length ? { error: errors.join("; ") } : {}),
-	});
 	const spotlight: SpotlightDetails = {
 		tool: call.tool,
 		steps,
@@ -276,6 +260,12 @@ export async function shapeToolBlocks(
 		savedTokens: cut ? plainTokensOrIn - outTokens : 0,
 		...traceFields,
 	};
+	journalShape(experiment, toolCallId, spotlight, {
+		ms: Math.round(performance.now() - started),
+		usage: scorer.usage,
+		stats,
+		errors,
+	});
 	if (cut) {
 		// A cut block's trace is its outcome's; a block shown plain beside it is traced as shown, unscored.
 		const traces = inputs.map((input, i) => (cutAt[i] ? outcomes[i]?.lines : traceUnchanged(input, plains[i])));
@@ -291,6 +281,32 @@ export async function shapeToolBlocks(
 	}
 	if (cut && !holdout) for (const [i, cutHere] of cutAt.entries()) if (cutHere) texts[i] = shapedTexts[i];
 	return { texts, spotlight };
+}
+
+/** What a shaped call's journal entry carries beside its trace: its wall time, Spotlight's bill, step stats, errors. */
+export interface ShapeCost {
+	ms: number;
+	usage: ScorerUsage;
+	stats: Record<string, number>;
+	errors: readonly string[];
+}
+
+/** Journals call `toolCallId`'s `spotlight:shape` entry: its trace's sizes, steps and coins, and its {@link ShapeCost}. */
+export function journalShape(
+	experiment: SpotlightExperiment,
+	toolCallId: string,
+	trace: SpotlightDetails,
+	cost: ShapeCost,
+): void {
+	const { savedTokens: _saved, original: _original, request: _request, ...fields } = trace;
+	experiment.log(SPOTLIGHT_ENTRY.shape, {
+		toolCallId,
+		...fields,
+		ms: cost.ms,
+		spotlight: { ...cost.usage, costUsd: Number(cost.usage.costUsd.toFixed(8)) },
+		stats: cost.stats,
+		...(cost.errors.length ? { error: cost.errors.join("; ") } : {}),
+	});
 }
 
 /**
