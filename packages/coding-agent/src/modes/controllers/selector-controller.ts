@@ -2020,7 +2020,7 @@ export class SelectorController {
 		if (session.isStreaming) {
 			const turnEnd = session.watchTurnEnd();
 			if (!turnEnd) {
-				this.ctx.showStatus("The turn just ended. Choose Fork from here again in a moment");
+				this.ctx.showStatus("Nothing to stop yet. Choose Fork from here again in a moment");
 				return;
 			}
 			const confirmed = await this.ctx.showHookConfirm(
