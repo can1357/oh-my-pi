@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -137,13 +137,21 @@ describe("tool definitions on the wire across model switches", () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const store of stores.splice(0)) store.close();
 		tempDir.removeSync();
+		setSystemTime();
 	});
 
 	async function open({
 		sessionManager = SessionManager.inMemory(),
 		tools = [],
 		model = A,
-	}: { sessionManager?: SessionManager; tools?: CustomTool[]; model?: Model } = {}) {
+		beforeReply,
+	}: {
+		sessionManager?: SessionManager;
+		tools?: CustomTool[];
+		model?: Model;
+		/** Runs after a request was sent, before its reply starts. */
+		beforeReply?: (request: MessagesRequest) => Promise<void>;
+	} = {}) {
 		const authStorage = await AuthStorage.create(tempDir.join(`auth-${stores.length}.db`));
 		stores.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "sk-ant-test");
@@ -153,6 +161,7 @@ describe("tool definitions on the wire across model switches", () => {
 		const fetch = asGlobalFetch(async (_input, init) => {
 			const request: MessagesRequest = JSON.parse(requestBodyText(init) ?? "{}");
 			requests.push(request);
+			await beforeReply?.(request);
 			return request.model.startsWith("gpt-") ? responsesReply() : reply(request.model);
 		});
 		const agent = new Agent({
@@ -224,6 +233,44 @@ describe("tool definitions on the wire across model switches", () => {
 		expect(definitions(requests[1])).toHaveLength(2);
 		expect({ ...second, messages: second.messages.slice(0, first.messages.length) }).toEqual(first);
 	});
+
+	it.each([
+		["another GPT model", GPT],
+		["Claude", A],
+	])(
+		"keeps a GPT model's declaration when a tool changes during its first request after %s",
+		async (_label, before) => {
+			const v2 = { ...V1, properties: { key: { type: "string" } } };
+			let changed = false;
+			const { session, requests } = await open({
+				model: before,
+				beforeReply: async ({ model }) => {
+					if (model !== GPT_NEXT.id || changed) return;
+					changed = true;
+					await session.refreshMCPTools([mcpTool(v2)]);
+				},
+			});
+			await session.refreshMCPTools([mcpTool(V1)]);
+			await session.prompt("on the earlier model");
+			session.agent.setModel(GPT_NEXT);
+			await session.prompt("changed during this request");
+			await session.prompt("next");
+			await session.prompt("after that");
+
+			const [first, ...later] = requests.slice(1);
+			expect(first.tools).toMatchObject([{ name: TOOL, parameters: { required: ["id"] } }]);
+			for (const { tools, input } of later) {
+				expect(JSON.stringify(tools)).toBe(JSON.stringify(first.tools));
+				expect(input?.filter(item => item.type === "additional_tools")).toEqual([]);
+			}
+			expect(session.headChangeHeld).toBe(true);
+			expect(notices(session)).toMatchObject([{ details: { added: [], removed: [], changed: [TOOL] } }]);
+
+			setSystemTime(new Date(Date.now() + 48 * 60 * 60_000));
+			await session.prompt("once the cache is cold");
+			expect(requests.at(-1)!.tools).toMatchObject([{ name: TOOL, parameters: { required: ["key"] } }]);
+		},
+	);
 
 	it("sends a description that changed while the session was closed", async () => {
 		const v2 = { ...V1, description: "Looks up a ticket or an epic" };

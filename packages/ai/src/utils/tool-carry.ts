@@ -59,5 +59,6 @@ export function redefinableTools(model: Model, messages: readonly object[]): (na
 		const controls = responsesToolControlsOf(messages[index]!, model);
 		if (controls) return name => !controls.declared.includes(name);
 	}
-	return () => true;
+	// Without a record, the model's first request declares every tool at the start; its reply may still be due.
+	return () => false;
 }
