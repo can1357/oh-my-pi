@@ -1,6 +1,8 @@
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
+import { comparableToolSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { sameToolDefinition } from "@oh-my-pi/pi-ai/utils/tool-changes";
 
 /**
  * The tool half of a committed request head: the exact specs, standby specs, dialect and
@@ -46,9 +48,23 @@ export function wireToolsHash(wire: WireTools): string {
 	return contentHash(wire);
 }
 
-/** Whether two definitions of a tool serialize the same. */
+/** {@link sameToolDefinition}, cheap for specs that serialize the same. */
 export function sameToolSpec(left: Tool, right: Tool): boolean {
-	return left === right || contentHash(left) === contentHash(right);
+	return left === right || contentHash(left) === contentHash(right) || sameToolDefinition(left, right);
+}
+
+function sameToolSpecs(left: readonly Tool[] = [], right: readonly Tool[] = []): boolean {
+	return left.length === right.length && left.every((tool, index) => sameToolSpec(tool, right[index]!));
+}
+
+/** Whether two heads declare the same tools in the same form ({@link sameToolSpec}), standby ones included. */
+export function sameWireTools(left: WireTools, right: WireTools): boolean {
+	return (
+		left.modelKey === right.modelKey &&
+		sameActiveTools(left, right) &&
+		sameToolSpecs(left.standby, right.standby) &&
+		sameToolSpecs(left.superseded, right.superseded)
+	);
 }
 
 /**
@@ -60,7 +76,7 @@ export function sameActiveTools(left: WireTools, right: WireTools): boolean {
 		left.dialect === right.dialect &&
 		left.intentTracing === right.intentTracing &&
 		left.pruned === right.pruned &&
-		contentHash(left.tools) === contentHash(right.tools)
+		sameToolSpecs(left.tools, right.tools)
 	);
 }
 
@@ -87,7 +103,7 @@ export function sameToolSchemas(left: readonly Tool[], right: readonly Tool[]): 
 			JSON.stringify(a.native) !== JSON.stringify(b.native) ||
 			a.customFormat !== b.customFormat ||
 			a.customWireName !== b.customWireName ||
-			JSON.stringify(a.parameters) !== JSON.stringify(b.parameters)
+			(a.parameters !== b.parameters && comparableToolSchema(a) !== comparableToolSchema(b))
 		) {
 			return false;
 		}

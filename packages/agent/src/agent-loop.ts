@@ -2352,7 +2352,7 @@ async function prepareProviderCall(
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
 	if (config.sentToolDefinitions) {
 		const standbyTools = wire ? [...wire.standby] : normalizeTools(context.standbyTools, toolOptions);
-		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools);
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, model, standbyTools);
 	}
 	laps?.lap("buildContextMs");
 	if (config.transformProviderContext) {
@@ -2391,7 +2391,7 @@ async function prepareProviderCall(
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		if (llmContext.inactiveTools) config.sentToolDefinitions.record(llmContext.inactiveTools);
 		// The transformed standby definitions, when no request has declared tools yet.
-		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, model, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
 	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };

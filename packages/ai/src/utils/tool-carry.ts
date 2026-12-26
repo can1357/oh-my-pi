@@ -1,5 +1,5 @@
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
-import type { AssistantMessage, Model } from "../types";
+import type { AssistantMessage, Model, ResponsesToolControls } from "../types";
 
 /**
  * Whether `model` sends Responses `additional_tools` items: the OpenAI Responses API on a host the
@@ -39,6 +39,15 @@ export function toolRedefinition(model: Model): "any" | "added" | undefined {
 }
 
 /**
+ * What the request answered by `message` declared, when `model` answered it. Another model's record
+ * says nothing about what `model` was sent: each keeps its own declaration and cache.
+ */
+export function responsesToolControlsOf(message: object, model: Model): ResponsesToolControls | undefined {
+	const reply = message as Partial<AssistantMessage>;
+	return reply.provider === model.provider && reply.model === model.id ? reply.responsesToolControls : undefined;
+}
+
+/**
  * Which tools a carried change may redefine (new schema or description under the same name) for
  * `model` over a transcript ({@link toolRedefinition}). The others keep their definition until the
  * head folds.
@@ -47,8 +56,9 @@ export function redefinableTools(model: Model, messages: readonly object[]): (na
 	const scope = toolRedefinition(model);
 	if (scope !== "added") return () => scope === "any";
 	for (let index = messages.length - 1; index >= 0; index--) {
-		const { responsesToolControls } = messages[index] as Partial<AssistantMessage>;
-		if (responsesToolControls) return name => !responsesToolControls.declared.includes(name);
+		const controls = responsesToolControlsOf(messages[index]!, model);
+		if (controls) return name => !controls.declared.includes(name);
 	}
-	return () => true;
+	// Without a record, the model's first request declares every tool at the start; its reply may still be due.
+	return () => false;
 }
