@@ -81,3 +81,12 @@ export function resolveDecodedAudioBudget(model: Model): DecodedAudioBudget | un
 	if (typeof bytesPerSecond !== "number" || !Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return undefined;
 	return { byteBudget, bytesPerSecond };
 }
+
+/**
+ * Longest single recording the model line takes, in seconds (`max-recording-seconds`), or `undefined` when no rule
+ * names it. Not gated on the host, like {@link resolveDecodedAudioBudget}.
+ */
+export function resolveMaxRecordingSeconds(model: Model): number | undefined {
+	const value = resolveCatalogPolicy(model).maxRecordingSeconds;
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}

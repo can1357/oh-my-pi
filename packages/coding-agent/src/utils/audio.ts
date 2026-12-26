@@ -8,7 +8,9 @@
  * WAV files transcode to MP3 via system ffmpeg.
  */
 import * as path from "node:path";
-import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type { Api, AudioContent, Model } from "@oh-my-pi/pi-ai";
+import { inlineMediaBudget, sendsAudioInputOnWire, takesResponsesAudio } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { resolveMaxRecordingSeconds } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { audioMimeForPath, isNativeResponsesAudioMime } from "./audio-preview";
 import {
@@ -24,7 +26,7 @@ import {
 
 const MP3_MIME = "audio/mpeg";
 
-/** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
+/** Longest recording to attach for a model whose catalog rules name no limit (20 minutes, OpenAI's limit). */
 export const MAX_AUDIO_DURATION_SEC = 20 * 60;
 /** Maximum inline `audio_url` data URL length accepted by the OpenAI Responses API (50 MiB). */
 export const MAX_INLINE_AUDIO_DATA_URL_BYTES = 50 * 1024 * 1024;
@@ -38,6 +40,8 @@ export const FALLBACK_AUDIO_WAVEFORM: readonly number[] = [
 /** Stream-level facts surfaced in audio attachment metadata text and hovercards. */
 export interface AudioMetadata {
 	readonly durationSec: number | undefined;
+	/** ffprobe's guess at a length the format does not state, when ffmpeg is missing to measure it. */
+	readonly guessedDurationSec?: number;
 	readonly audioCodec: string | undefined;
 	readonly sampleRate: number | undefined;
 	readonly channels: number | undefined;
@@ -77,6 +81,33 @@ export function inlineDataUrlLength(mimeType: string, byteLength: number): numbe
 	return `data:${mimeType};base64,`.length + 4 * Math.ceil(byteLength / 3);
 }
 
+/** Collect a media tool's output like `waitForMediaProcess`, reporting an abort as an `AudioError`. */
+async function waitForAudioProcess(
+	child: Bun.ReadableSubprocess,
+	signal: AbortSignal | undefined,
+): Promise<[stdout: string, stderr: string, exitCode: number]> {
+	try {
+		return await waitForMediaProcess(child, signal);
+	} catch (error) {
+		if (error instanceof VideoError) throw new AudioError(error.message);
+		throw error;
+	}
+}
+
+/** Length in seconds from the packet timestamps, without decoding; undefined when ffmpeg is missing or cannot tell. */
+async function measureDuration(absolutePath: string, signal: AbortSignal | undefined): Promise<number | undefined> {
+	const ffmpeg = findMediaBinary("ffmpeg");
+	if (!ffmpeg) return undefined;
+	const input = ["-v", "error", "-nostats", "-i", absolutePath, "-map", "0:a:0"];
+	const child = Bun.spawn([ffmpeg, ...input, "-c", "copy", "-progress", "pipe:1", "-f", "null", "-"], {
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, , exitCode] = await waitForAudioProcess(child, signal);
+	const microseconds = stdout.split("out_time_us=").at(-1)!;
+	return exitCode === 0 ? Number.parseInt(microseconds, 10) / 1e6 : undefined;
+}
+
 /**
  * Probe audio container metadata with ffprobe. Returns empty metadata when ffprobe is
  * unavailable so native formats (`.mp3`, `.wav`, `.m4a`, `.ogg`) still attach without ffmpeg.
@@ -89,7 +120,7 @@ export async function probeAudio(absolutePath: string, signal?: AbortSignal): Pr
 		[
 			ffprobe,
 			"-v",
-			"error",
+			"warning",
 			"-show_entries",
 			"format=duration,format_name,bit_rate:stream=codec_type,codec_name,sample_rate,channels,bit_rate,duration",
 			"-of",
@@ -98,15 +129,7 @@ export async function probeAudio(absolutePath: string, signal?: AbortSignal): Pr
 		],
 		{ stdout: "pipe", stderr: "pipe" },
 	);
-	let stdout: string;
-	let stderr: string;
-	let exitCode: number;
-	try {
-		[stdout, stderr, exitCode] = await waitForMediaProcess(child, signal);
-	} catch (error) {
-		if (error instanceof VideoError) throw new AudioError(error.message);
-		throw error;
-	}
+	const [stdout, stderr, exitCode] = await waitForAudioProcess(child, signal);
 	if (exitCode !== 0) {
 		throw new AudioError(
 			`Could not probe audio '${path.basename(absolutePath)}': ${stderr.trim().slice(-300) || `ffprobe exited ${exitCode}`}`,
@@ -120,12 +143,18 @@ export async function probeAudio(absolutePath: string, signal?: AbortSignal): Pr
 	}
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const rawDuration = parsed.format?.duration ?? audio?.duration;
-	const duration = rawDuration === undefined ? undefined : Number.parseFloat(rawDuration);
+	const known = (value: number) => (Number.isFinite(value) && value > 0 ? value : undefined);
+	const reported = rawDuration === undefined ? undefined : known(Number.parseFloat(rawDuration));
+	// Raw AAC and MP3 without a length header get a guess from the bitrate, which can be several times off.
+	const guessed = stderr.includes("Estimating duration from bitrate");
+	const needsMeasuring = audio !== undefined && (reported === undefined || guessed);
+	const durationSec = needsMeasuring ? known((await measureDuration(absolutePath, signal)) ?? 0) : reported;
 	const sampleRate = audio?.sample_rate === undefined ? undefined : Number.parseInt(audio.sample_rate, 10);
 	const rawBitrate = audio?.bit_rate ?? parsed.format?.bit_rate;
 	const bitrate = rawBitrate === undefined ? undefined : Number.parseInt(rawBitrate, 10);
 	return {
-		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
+		durationSec,
+		...(durationSec === undefined && reported !== undefined && { guessedDurationSec: reported }),
 		audioCodec: audio?.codec_name,
 		sampleRate: sampleRate !== undefined && Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : undefined,
 		channels: audio?.channels && audio.channels > 0 ? audio.channels : undefined,
@@ -347,9 +376,8 @@ export async function extractAudioWaveform(
 }
 
 /**
- * Prepare a local audio file as an inline `AudioContent` block ready for Responses API input.
- * Validates the 20-minute duration cap and 50 MiB inline data URL cap, transcoding non-native
- * formats, oversized uncompressed files and clips to MP3 via ffmpeg.
+ * Prepare a local audio file as an inline `AudioContent` block, within what `model` takes per recording and per
+ * request. Non-native formats, oversized uncompressed files and clips are transcoded to MP3 via ffmpeg.
  */
 export async function prepareAudioContent(
 	absolutePath: string,
@@ -363,6 +391,8 @@ export async function prepareAudioContent(
 		mimeType?: string;
 		/** Attach only this part of the recording. */
 		range?: MediaRange;
+		/** Model the recording is for; OpenAI's limits apply without one. */
+		model?: Model<Api>;
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
@@ -375,11 +405,17 @@ export async function prepareAudioContent(
 			`The clip starts after '${path.basename(absolutePath)}' ends (${formatDurationLong(meta.durationSec ?? 0)}).`,
 		);
 	}
-	if (durationSec !== undefined && durationSec > MAX_AUDIO_DURATION_SEC) {
+	const model = options?.model;
+	const maxSeconds = (model && resolveMaxRecordingSeconds(model)) ?? MAX_AUDIO_DURATION_SEC;
+	// Without ffmpeg to measure it, a guessed length still keeps a long recording out.
+	const length = durationSec ?? meta.guessedDurationSec;
+	if (length !== undefined && length > maxSeconds) {
 		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit. Read a shorter clip with :start-end (e.g. :0-1200).`,
+			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(length)}, exceeding the ${formatDurationLong(maxSeconds)} limit. Read a shorter clip with :start-end (e.g. :0-1200).`,
 		);
 	}
+	const sendsInline = model !== undefined && sendsAudioInputOnWire(model) && !takesResponsesAudio(model.api);
+	const maxUrlBytes = sendsInline ? inlineMediaBudget(model) : MAX_INLINE_AUDIO_DATA_URL_BYTES;
 
 	const detectedMime = options?.mimeType ?? audioMimeForPath(absolutePath);
 	const file = Bun.file(absolutePath);
@@ -392,7 +428,7 @@ export async function prepareAudioContent(
 		!range &&
 		detectedMime !== undefined &&
 		isNativeResponsesAudioMime(detectedMime) &&
-		inlineDataUrlLength(detectedMime, byteSize) <= MAX_INLINE_AUDIO_DATA_URL_BYTES;
+		inlineDataUrlLength(detectedMime, byteSize) <= maxUrlBytes;
 
 	if (nativeOk) {
 		const bytes = Buffer.from(await file.arrayBuffer());
@@ -417,15 +453,17 @@ export async function prepareAudioContent(
 				`Audio format '${path.extname(absolutePath) || detectedMime || "unknown"}' requires ffmpeg to transcode (install ffmpeg, or convert to .mp3, .wav, .m4a, or .ogg).`,
 			);
 		}
+		if (range)
+			throw new AudioError("Reading part of a recording requires ffmpeg. Install it, or read the whole file.");
 		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' (${formatByteSize(byteSize)}) exceeds the 50 MiB inline limit and ffmpeg is not installed to compress it.`,
+			`Audio '${path.basename(absolutePath)}' (${formatByteSize(byteSize)}) exceeds the ${formatByteSize(maxUrlBytes)} inline limit and ffmpeg is not installed to compress it.`,
 		);
 	}
 
 	const transcodedBytes = await transcodeToMp3(absolutePath, range, signal);
-	if (inlineDataUrlLength(MP3_MIME, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
+	if (inlineDataUrlLength(MP3_MIME, transcodedBytes.byteLength) > maxUrlBytes) {
 		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
+			`Audio '${path.basename(absolutePath)}' exceeds the ${formatByteSize(maxUrlBytes)} inline limit even after transcoding. Read a shorter clip with :start-end (e.g. :0-1200).`,
 		);
 	}
 	const waveform = range ? undefined : await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
