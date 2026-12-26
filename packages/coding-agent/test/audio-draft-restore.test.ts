@@ -4,6 +4,7 @@ import type { AudioContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { UiHelpers } from "../src/modes/utils/ui-helpers";
 import { toRestoredQueuedMessage } from "../src/session/queued-messages";
 import { SessionManager } from "../src/session/session-manager";
 import { userTurnForRewind } from "../src/session/user-turn-rewind";
@@ -63,12 +64,65 @@ test("a follow-up that fails to send gives its recording back", async () => {
 	expect(t.editor.pendingAudioLinks).toEqual(["/tmp/sent.mp3"]);
 });
 
-test("a message queued during compaction keeps its recording", async () => {
-	const queueCompactionMessage = vi.fn();
-	const t = createInputContext({ ctx: { queueCompactionMessage }, session: { isCompacting: true } });
-	t.editor.attachAudio(sent);
-	await new InputController(t.ctx).handleFollowUp();
-	expect(queueCompactionMessage.mock.calls[0]?.[3]).toMatchObject({ audios: [sent] });
+test("messages queued during compaction are sent with their recordings once it ends", async () => {
+	const session = {
+		isStreaming: false,
+		extensionRunner: undefined,
+		customCommands: [],
+		prompt: vi.fn(async () => true),
+		followUp: vi.fn(async () => {}),
+		dropQueuedMessages: () => {},
+	};
+	const ctx = {
+		session,
+		composer: new Composer({ text: "" }),
+		compactionQueuedMessages: [],
+		fileSlashCommands: new Set<string>(),
+		isKnownSlashCommand: () => false,
+		recordLocalSubmission: () => () => {},
+		withLocalSubmission: <T>(_text: string, run: () => Promise<T>) => run(),
+		updatePendingMessagesDisplay: () => {},
+		showStatus: () => {},
+		showError: () => {},
+	} as unknown as InteractiveModeContext;
+	const helpers = new UiHelpers(ctx);
+	helpers.queueCompactionMessage("Transcribe", "followUp", undefined, { richText, audios: [sent] });
+	helpers.queueCompactionMessage("Transcribe", "followUp", undefined, { richText, audios: [typed] });
+	await helpers.flushCompactionQueue();
+	expect(session.prompt.mock.calls).toMatchObject([["Transcribe ", { audios: [sent] }]]);
+	expect(session.followUp.mock.calls).toMatchObject([["Transcribe ", undefined, { audios: [typed] }]]);
+});
+
+/** Enter on a `Transcribe` draft holding `sent`, opened with `head`. */
+async function submitWithRecording(head: string, options: Parameters<typeof createInputContext>[0]) {
+	const t = createInputContext(options);
+	new InputController(t.ctx).setupEditorSubmitHandler();
+	t.editor.setRichText([head, { type: "audio", n: 1 }], [], undefined, { audios: [sent] });
+	await t.editor.onSubmit?.(t.editor.expandedText(), t.editor.richText());
+	return t;
+}
+
+test("an extension command that fails gives its recording back", async () => {
+	const prompt = vi.fn(async () => {
+		throw new Error("command failed");
+	});
+	const extensionRunner = {
+		getCommand: (name: string) => (name === "foo" ? {} : undefined),
+		hasHandlers: () => false,
+	};
+	const t = await submitWithRecording("/foo Transcribe ", { session: { prompt, extensionRunner } });
+	expect(prompt).toHaveBeenCalledTimes(1);
+	expect(chips(t.editor)).toEqual([sent]);
+});
+
+test("a message to another agent or a tangent takes its recording along", async () => {
+	const sendToAgent = vi.fn(async (..._args: unknown[]) => {});
+	await submitWithRecording("agent://Peer Transcribe ", { ctx: { isAddressable: () => true, sendToAgent } });
+	expect(sendToAgent.mock.calls[0]?.[4]).toEqual([sent]);
+
+	const submitTangentMessage = vi.fn(async (..._args: unknown[]) => {});
+	await submitWithRecording("Transcribe ", { ctx: { tangentFocus: "Peer", submitTangentMessage } });
+	expect(submitTangentMessage.mock.calls[0]?.[3]).toEqual([sent]);
 });
 
 test("a restored follow-up sent after the run stopped still carries its recording", async () => {

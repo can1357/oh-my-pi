@@ -1649,10 +1649,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
+		audios?: readonly AudioContent[],
 	): Promise<void> {
-		// An agent an extension runs elsewhere takes the text through its extension (images cannot cross).
+		// An agent an extension runs elsewhere takes the text through its extension (attachments cannot cross).
 		if (AgentRegistry.global().get(id)?.runsElsewhere) {
-			if (images?.length) throw new Error(`Agent ${id} runs outside this session and takes text only.`);
+			if (images?.length || audios?.length)
+				throw new Error(`Agent ${id} runs outside this session and takes text only.`);
 			await sendOperatorMessage(id, text, { lifecycle: AgentLifecycleManager.global() });
 			const receipt = richTextToPlainCopy(obfuscateRichText(richText ?? text, this.session.obfuscator));
 			this.#recordFleetRow({
@@ -1673,6 +1675,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			.prompt(text, {
 				streamingBehavior: "steer",
 				...(images?.length ? { images: [...images] } : {}),
+				...(audios?.length ? { audios: [...audios] } : {}),
 				...(richText ? { richText } : {}),
 			})
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
@@ -2107,7 +2110,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				jobs: () => this.session.asyncJobManager,
 				observers,
 				revive: id => AgentLifecycleManager.global().ensureLive(id),
-				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
+				send: (id, text, images, richText, audios) => this.sendToAgent(id, text, images, richText, audios),
 				open: id => void this.focusAgentSession(id),
 				cancelJob: id => this.session.cancelAsyncJob(id),
 				trayAct: (act, id) => this.#tray.act(act, id),
@@ -8274,8 +8277,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#tangents.focused();
 	}
 
-	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void> {
-		return this.#tangents.submit(text, images, richText);
+	submitTangentMessage(
+		text: string,
+		images?: ImageContent[],
+		richText?: readonly RichTextPart[],
+		audios?: AudioContent[],
+	): Promise<void> {
+		return this.#tangents.submit(text, images, richText, audios);
 	}
 
 	handleTangentEscape(): boolean {

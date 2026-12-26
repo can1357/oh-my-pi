@@ -1,8 +1,7 @@
-import { audioContent } from "./transcript/transcript-entry";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
-import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
+import { expandUnwrappedPastes, legacyTextToRichText, readMessageAudios, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
@@ -30,7 +29,7 @@ function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
 
 function queuedAudioContent(message: AgentMessage): AudioContent[] | undefined {
 	if (!("content" in message) || typeof message.content === "string") return undefined;
-	const audios = audioContent(message.content);
+	const audios = readMessageAudios(message.content);
 	return audios.length > 0 ? audios : undefined;
 }
 

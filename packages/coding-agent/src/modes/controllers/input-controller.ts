@@ -654,7 +654,7 @@ export class InputController {
 		images: readonly ImageContent[] | undefined,
 		imageLinks: readonly (string | undefined)[] | undefined,
 		error: unknown,
-		audio?: DraftAudio,
+		audio: DraftAudio | undefined,
 	): void {
 		restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks, audio);
 		this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1706,7 +1706,7 @@ export class InputController {
 				const deliveries = await Promise.allSettled(
 					address.ids.map(async id => {
 						if (!this.ctx.isAddressable(id)) throw new Error("Agent is no longer available");
-						await this.ctx.sendToAgent(id, body, inputImages, bodyRichText);
+						await this.ctx.sendToAgent(id, body, inputImages, bodyRichText, inputAudios);
 					}),
 				);
 				const failed: string[] = [];
@@ -1749,7 +1749,7 @@ export class InputController {
 				if (!text && !hasPendingImages && !richText?.length) return;
 				this.#clearDraft(text, richText);
 				try {
-					await this.ctx.submitTangentMessage(text, inputImages, richText);
+					await this.ctx.submitTangentMessage(text, inputImages, richText, inputAudios);
 				} catch (error) {
 					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks, captured);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -2053,7 +2053,7 @@ export class InputController {
 				try {
 					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
 				} catch (error) {
-					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
+					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error, captured);
 				}
 				return;
 			}

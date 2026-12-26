@@ -582,6 +582,7 @@ export interface InteractiveModeContext {
 		text: string,
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
+		audios?: readonly AudioContent[],
 	): Promise<void>;
 	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
 	drawsFleetReceipts(): boolean;
@@ -1192,7 +1193,12 @@ export interface InteractiveModeContext {
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
-	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	submitTangentMessage(
+		text: string,
+		images?: ImageContent[],
+		richText?: readonly RichTextPart[],
+		audios?: AudioContent[],
+	): Promise<void>;
 	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */

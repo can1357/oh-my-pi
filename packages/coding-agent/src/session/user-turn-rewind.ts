@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
+import { readMessageAudios } from "../atoms";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import {
@@ -13,7 +14,6 @@ import {
 } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 import {
-	audioContent,
 	imageContent,
 	isUserRequestEntry,
 	type TranscriptEntryLike,
@@ -38,7 +38,7 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 	const images: ImageContent[] =
 		request?.role === "user" || request?.role === "custom" ? imageContent(request.content) : [];
 	// A recording names its own kept file, so unlike an image it needs nothing from its companion.
-	const audios = request?.role === "user" || request?.role === "custom" ? audioContent(request.content) : [];
+	const audios = request?.role === "user" || request?.role === "custom" ? readMessageAudios(request.content) : [];
 	let parentId = entry.parentId;
 	let cursor = parentId;
 
