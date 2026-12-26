@@ -417,17 +417,31 @@ describe("dsm host capability", () => {
 			{ ...handle, action: "comment", target: "main", text: "" },
 			{ ...handle, action: "set_type", target: "main", decl: "int main()" },
 			{ ...handle, action: "make_function", target: "main" },
+			{ ...handle, backend: "binja", action: "make_function", target: "main", force: true },
 		])
 			expect(approval(parameters)).toBe("write");
 		expect(approval({ ...handle, action: "exec", code: "42" })).toBe("exec");
 		for (const parameters of [
 			{ action: "list", code: "hidden" },
 			{ ...handle, action: "view", timeout: 1 },
+			{ ...handle, action: "make_function", target: "main", force: "true" },
 			{ action: "close" },
 		]) {
 			expect(approval(parameters)).toBe("exec");
 			await expect(f.invoke(parameters)).rejects.toThrow("invalid arguments");
 		}
+		await expect(f.invoke({ ...handle, action: "make_function", target: "main", force: true })).rejects.toThrow(
+			/only supported by Binary Ninja/,
+		);
+	});
+
+	it("refuses function creation before an older Binary Ninja worker can split an existing function", async () => {
+		const f = await fixture();
+		f.setBackend("binja");
+		const db = await f.invoke({ action: "open", path: "sample" });
+		const args = { lease: field(db, "lease"), backend: "binja", action: "make_function", target: 4097 };
+		await expect(f.invoke(args)).rejects.toThrow(/cannot check function placement/);
+		expect(f.requests.some(r => r.op === "call" && r.method === "make_function")).toBe(false);
 	});
 
 	it("caps exec deadlines and forwards cancellation to the real database connection", async () => {

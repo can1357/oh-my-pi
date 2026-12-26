@@ -51,8 +51,8 @@
 		async setType(target, decl) {
 			return this.#run("set_type", { target, decl });
 		}
-		async makeFunction(target) {
-			return this.#run("make_function", { target });
+		async makeFunction(target, settings = {}) {
+			return this.#run("make_function", { target, ...options(settings, ["force"]) });
 		}
 		async save() {
 			return this.#run("save");
