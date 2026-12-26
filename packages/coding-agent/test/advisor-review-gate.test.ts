@@ -27,11 +27,11 @@ if (!LOCAL) throw new Error("Expected bundled local judge model");
 
 const UPDATE = "ran `bun test`; 3 failures in sync engine";
 
-function gate(mode: "off" | "auto" | "on", judge: Model<Api>) {
+function gate(mode: "off" | "auto" | "on", judge: Model<Api>, others: Model<Api>[] = []) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("typesafe", "ts-key");
 	const registry = new ModelRegistry(authStorage, "/nonexistent/advisor-review-gate-models.yml");
-	vi.spyOn(registry, "getAvailable").mockReturnValue([judge]);
+	vi.spyOn(registry, "getAvailable").mockReturnValue([judge, ...others]);
 	const settings = Settings.isolated({
 		"advisor.judgeGate": mode,
 		modelRoles: { judge: `${judge.provider}/${judge.id}` },
@@ -39,14 +39,13 @@ function gate(mode: "off" | "auto" | "on", judge: Model<Api>) {
 	return judgeAdvisorReview(UPDATE, { settings, registry, sessionId: "s", timeoutMs: 4_000 });
 }
 
-/** Serve one System One reply with `destructive` at `p` and every other risk at 0.01. */
-function serveJev(p: number) {
-	const noul = (value: number) => ({ type: "noul", noul: value });
+/** Serve one System One reply with the concern at `p`. */
+function serveJudge(p: number, model = "jev-1.16.0") {
 	return vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async () =>
 			Response.json({
-				model: "jev-1.14.0",
-				answers: { destructive: noul(p), guessing: noul(0.01), looping: noul(0.01), shortcut: noul(0.01) },
+				model,
+				answers: { concern: { type: "noul", noul: p } },
 				usage: { input_tokens: 8, output_tokens: 4 },
 			}),
 		),
@@ -59,10 +58,10 @@ afterEach(() => {
 
 describe("advisor.judgeGate", () => {
 	it.each([
-		["holds when every risk is under the band", 0.19, false],
-		["reviews when one risk reaches the band", 0.2, true],
-	] as const)("auto with a native judge %s", async (_label, p, review) => {
-		serveJev(p);
+		["holds when the concern is under the cutoff", 0.24, false],
+		["reviews when the concern reaches the cutoff", 0.25, true],
+	] as const)("auto with Jev %s", async (_label, p, review) => {
+		serveJudge(p);
 		expect(await gate("auto", JEV)).toBe(review);
 	});
 
@@ -75,10 +74,29 @@ describe("advisor.judgeGate", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
+	it("auto asks Jev 1.16 even when the judge role names another Jev", async () => {
+		const fetchSpy = serveJudge(0.01);
+		const jev = (id: string) => ({ ...JEV, id }) as Model<Api>;
+
+		await gate("auto", jev("jev-1.14.0"), [jev("jev-1.16.0")]);
+		const asked = fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model);
+		expect(asked).toEqual(["jev-1.16.0"]);
+	});
+
+	it("auto with another native judge reviews ungated and asks no judge", () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+		expect(gate("auto", { ...JEV, id: "drex-max-v2" } as Model<Api>)).toBeUndefined();
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("auto reviews a low score that another model answered", async () => {
+		serveJudge(0.01, "drex-max-v2");
+		expect(await gate("auto", JEV)).toBe(true);
+	});
+
 	it("on gates with a prompted judge, holding on its one-hot no", async () => {
-		const complete = vi
-			.spyOn(tinyModelClient, "complete")
-			.mockResolvedValue("destructive: no\nguessing: no\nlooping: no\nshortcut: no");
+		const complete = vi.spyOn(tinyModelClient, "complete").mockResolvedValue("no");
 
 		expect(await gate("on", LOCAL)).toBe(false);
 		expect(complete).toHaveBeenCalled();
