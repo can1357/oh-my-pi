@@ -641,7 +641,7 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
-import { completionRecord, journalCompletion } from "./model-usage-journal";
+import { completionRecord, journalCompletion, standsAtLeaf } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
@@ -18773,7 +18773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("Cannot branch /btw: session is not persisted");
 		}
 
-		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
+		if (!leafId || this.sessionManager.getSessionId() !== sessionId || !standsAtLeaf(this.sessionManager, leafId)) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
 
@@ -18791,7 +18791,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
+		if (this.sessionManager.getSessionId() !== sessionId || !standsAtLeaf(this.sessionManager, leafId)) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
 
@@ -18826,7 +18826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
+				if (this.sessionManager.getSessionId() !== sessionId || !standsAtLeaf(this.sessionManager, leafId)) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
 				// A prompt may have been admitted during the flush/drain awaits

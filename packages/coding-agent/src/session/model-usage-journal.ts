@@ -66,6 +66,21 @@ export interface CompletionJournalOptions {
 	usageOnly?: boolean;
 }
 
+/**
+ * Whether the session still stands at `leafId`, the leaf when a side question was asked: only usage records
+ * (the question's own, a title's) may have moved the leaf on. Not other bookkeeping, such as extension state:
+ * a branch cut at `leafId` leaves out what follows it, and only usage is the original session's alone.
+ */
+export function standsAtLeaf(manager: Pick<SessionManager, "getLeafId" | "getEntry">, leafId: string): boolean {
+	let id = manager.getLeafId();
+	while (id !== null && id !== leafId) {
+		const entry = manager.getEntry(id);
+		if (entry?.type !== "model_usage") return false;
+		id = entry.parentId;
+	}
+	return id === leafId;
+}
+
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */
 export type CompletionJournal = (message: AssistantMessage, prompt?: string) => void;
 

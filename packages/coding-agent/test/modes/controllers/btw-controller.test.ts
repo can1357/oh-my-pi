@@ -20,11 +20,12 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
-import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
@@ -183,6 +184,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
+			getEntry: () => undefined,
 			getBranch: () => [],
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
@@ -969,6 +971,47 @@ describe("BtwController", () => {
 			await drain();
 			expect(copy).toHaveBeenCalledWith("Saved side answer");
 			expect(panel.text(120)).toContain("Copied");
+		});
+	});
+
+	it("shows the branch key as soon as the answer completes", async () => {
+		const { pending, turn } = held();
+		const { ctx } = await ask({ turn });
+		const panel = ctx.shell.dock.slot("btw").view();
+		if (!isUiNode(panel)) throw new Error("Expected a mounted /btw panel");
+		// Repainted on every change, as the terminal does: a hint worked out too early stays wrong.
+		let painted = "";
+		const dispose = createRoot(stop => {
+			effect(() => {
+				painted = paintNode(staticEnvironment(currentTheme()), panel, 100).rows.join("\n");
+			});
+			return stop;
+		});
+		pending.resolve(reply("Answer"));
+		await drain();
+		dispose();
+		expect(painted).toContain("to branch");
+	});
+
+	it("offers to branch an answer whose own usage record moved the session's leaf, until the chat goes on", async () => {
+		await withManager(async manager => {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: 1 });
+			const answered = reply("Side answer");
+			const turn: Turn = vi.fn(async () => {
+				journalCompletion(manager, { purpose: "btw" })!(answered.assistantMessage);
+				return answered;
+			});
+			const ctx = makeCtx(fakeSession(turn));
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			const asked = manager.getLeafId();
+			await controller.start("Side question");
+			await drain();
+			await controller.flush();
+			expect(manager.getLeafId()).not.toBe(asked);
+			expect(controller.canBranch()).toBe(true);
+			manager.appendMessage({ role: "user", content: "Next task", timestamp: 2 });
+			expect(controller.canBranch()).toBe(false);
 		});
 	});
 

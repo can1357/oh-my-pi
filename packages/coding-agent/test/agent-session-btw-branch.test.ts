@@ -8,6 +8,7 @@ import type {
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -159,6 +160,33 @@ it("does not record a late advisor turn into a /btw branch", async () => {
 	const replacementFile = session.sessionFile!;
 	await session.dispose();
 	expect((await loadAdvisorTranscriptCosts(replacementFile)).get("")).toBeUndefined();
+});
+
+it("branches past the usage the /btw answer recorded, leaving that usage in the original session", async () => {
+	const { session } = await btwSession();
+	const { sessionManager } = session;
+	const leafId = sessionManager.getLeafId()!;
+	const usageEntries = () => sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+	journalCompletion(sessionManager, { purpose: "btw" })!(btwAssistant());
+	journalCompletion(sessionManager, { purpose: "title" })!(btwAssistant());
+	expect(usageEntries()).toHaveLength(2);
+
+	await session.branchFromBtw("question", btwAssistant(), leafId, sessionManager.getSessionId());
+	expectPromoted(session, "question");
+	// The promoted answer carries its own usage: the record beside it would count the question twice.
+	expect(usageEntries()).toEqual([]);
+});
+
+it("refuses when anything but usage followed the question, even under a later usage record", async () => {
+	const { session, originalFile } = await btwSession();
+	const { sessionManager } = session;
+	const leafId = sessionManager.getLeafId()!;
+	sessionManager.appendCustomEntry("extension-state", { saved: true });
+	journalCompletion(sessionManager, { purpose: "btw" })!(btwAssistant());
+	await expect(
+		session.branchFromBtw("question", btwAssistant(), leafId, sessionManager.getSessionId()),
+	).rejects.toThrow(CHANGED);
+	expect(session.sessionFile).toBe(originalFile);
 });
 
 it("honors session_before_branch cancellation without creating a branch", async () => {
