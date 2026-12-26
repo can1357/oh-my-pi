@@ -57,6 +57,11 @@ export class StencilCredential {
 		this.#borrowed = authStorage;
 	}
 
+	/** The borrowed auth store, or `undefined` when {@link resolve} opens the default store. */
+	get authStorage(): AuthStorage | undefined {
+		return this.#borrowed;
+	}
+
 	async resolve(): Promise<string | null> {
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
 		if (fromEnv) return fromEnv;

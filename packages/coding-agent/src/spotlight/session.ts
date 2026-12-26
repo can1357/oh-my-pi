@@ -1,11 +1,13 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { AuthStorage } from "../session/auth-storage";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import { StencilCredential } from "../stencil/credential";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
 import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
-import { createSpotlightClient, spotlightAllowed } from "./access";
+import { createSpotlightClient, spotlightSessionAccess } from "./access";
 import type { SpotlightClient } from "./client";
 import {
 	cfgSpotlightExperimentEnabled,
@@ -204,11 +206,13 @@ export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
 	getSessionProvider?: () => string | undefined,
+	authStorage?: AuthStorage,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
+		credential: authStorage ? new StencilCredential(authStorage) : undefined,
 	});
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
@@ -220,12 +224,21 @@ export function startSpotlightExperiment(
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed} and
- * `spotlight.experiment.find` is on, else undefined (the judge ranks). Nothing is journaled, since no session exists.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightSessionAccess} permits it
+ * and `spotlight.experiment.find` is on, else undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
-export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (!spotlightAllowed(settings) || !cfgSpotlightExperimentFind.get(settings)) return undefined;
-	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
+export function standaloneFindSpotlight(
+	settings: Settings,
+	authStorage?: AuthStorage,
+): Pick<SpotlightSession, "client" | "thinking"> | undefined {
+	if (!cfgSpotlightExperimentFind.get(settings) || spotlightSessionAccess(settings, authStorage) === "unavailable")
+		return undefined;
+	return {
+		client: createSpotlightClient(settings, {
+			credential: authStorage ? new StencilCredential(authStorage) : undefined,
+		}),
+		thinking: cfgSpotlightThinking.get(settings),
+	};
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

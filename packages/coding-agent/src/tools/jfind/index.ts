@@ -22,6 +22,7 @@ import {
 	sharedJudgmentCache,
 } from "../../judgment";
 import findDescription from "../../prompts/tools/find.md" with { type: "text" };
+import { spotlightSessionAccess } from "../../spotlight/access";
 import { cfgSpotlightExperimentFind } from "../../spotlight/settings";
 import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "..";
@@ -150,6 +151,18 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const verifyModel = cfgFindVerifyModel.get(this.session.settings)?.trim();
 		const verifyJudge = verifyModel ? resolveJudge({ ...judgeDeps, leadModel: verifyModel }) : undefined;
 		const experiment = this.session.spotlight;
+		const spotlight =
+			experiment &&
+			cfgSpotlightExperimentFind.get(this.session.settings) &&
+			spotlightSessionAccess(
+				this.session.settings,
+				experiment.client.authStorage,
+				sessionModel?.provider,
+				undefined,
+				experiment.client.url,
+			) !== "unavailable"
+				? { client: experiment.client, thinking: experiment.thinking }
+				: undefined;
 		const started = performance.now();
 		const timeoutMs = cfgFindTimeoutMs.get(this.session.settings);
 		const deadline = AbortSignal.timeout(timeoutMs);
@@ -164,10 +177,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				extraKeywords: params.grep_keywords,
 				judge,
 				verifyJudge,
-				spotlight:
-					experiment && cfgSpotlightExperimentFind.get(this.session.settings)
-						? { client: experiment.client, thinking: experiment.thinking }
-						: undefined,
+				spotlight,
 				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),
 				includeHidden: false,
 				signal,
