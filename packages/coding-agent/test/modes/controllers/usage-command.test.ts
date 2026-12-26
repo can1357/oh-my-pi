@@ -467,6 +467,7 @@ describe("interactive /usage account visibility", () => {
 				getSessionStats: () => ({}),
 			},
 			shell,
+			statusLine: { updateUsageReports: () => {} },
 			showWarning: (message: string) => warnings.push(message),
 			showError: () => {},
 		} as unknown as InteractiveModeContext;

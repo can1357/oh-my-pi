@@ -335,6 +335,19 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#revision.set(this.#revision.peek() + 1);
 	}
 
+	updateUsageReports(session: AgentViewSession, reports: readonly UsageReport[]): void {
+		if (this.#disposed || this.#session !== session) return;
+		const model = session.state.model ?? session.model;
+		if (!model) return;
+		const context = this.#usageContext(model.provider, model.id);
+		this.#usageKey = context.key;
+		this.#usageFetchedAt = Date.now();
+		// A report already requested by the dashboard supersedes outstanding background reads.
+		this.#usageApplied = this.#usageSequence;
+		this.#applyUsageReports(reports, context);
+		this.#scheduleUsagePoll();
+	}
+
 	/** A job widget or the running job roster changed independently of the conversation. */
 	refreshJobs(): void {
 		this.#queueBump("tool");
@@ -1003,15 +1016,43 @@ export class SessionStatusLine implements StatusLineModel {
 		if (event) this.#onCodexResetFireworks?.(event);
 	}
 
+	#usageContext(provider: string, modelId: string | undefined) {
+		const identity = statusLineHost.activeAccount(this.#session, provider);
+		const key = [provider, modelId ?? "", JSON.stringify(identity ?? {})].join("\0");
+		return { provider, modelId, identity, key };
+	}
+
+	#applyUsageReports(reports: unknown, context: Parameters<typeof quotaFromReports>[1]): void {
+		this.#quota.set(quotaFromReports(reports, context, statusLineHost, Date.now()));
+		if (this.#focusedAgentId === undefined && Array.isArray(reports) && this.#onResetExpiryNotice) {
+			const notice = statusLineHost.resetExpiryNotice?.(this.#session, reports, Date.now());
+			if (notice) this.#onResetExpiryNotice(notice);
+		}
+		if (context.provider === "openai-codex" && Array.isArray(reports)) this.#noteCodexResets(reports, context);
+	}
+
+	#scheduleUsagePoll(): void {
+		clearTimeout(this.#usagePollTimer);
+		const interval = statusLineHost.usageRefreshIntervalMs();
+		if (interval === null || this.#disposed) return;
+		this.#usagePollTimer = setTimeout(() => this.#usagePoll.set(this.#usagePoll.peek() + 1), interval);
+		this.#usagePollTimer.unref?.();
+	}
+
 	#syncUsage(provider: string | undefined, modelId: string | undefined, failedAt: number | undefined): void {
 		const session = this.#session;
 		if (this.#disposed || !provider || !statusLineHost.canFetchUsageReports(session)) return;
-		const identity = statusLineHost.activeAccount(session, provider);
-		const key = [provider, modelId ?? "", JSON.stringify(identity ?? {})].join("\0");
+		const context = this.#usageContext(provider, modelId);
+		const { key } = context;
 		if (key !== this.#usageKey) {
 			this.#usageKey = key;
 			this.#usageFetchedAt = 0;
-			if (this.#quota.peek() !== undefined) queueMicrotask(() => this.#quota.set(undefined));
+			const previous = this.#quota.peek();
+			if (previous !== undefined) {
+				queueMicrotask(() => {
+					if (this.#usageKey === key && this.#quota.peek() === previous) this.#quota.set(undefined);
+				});
+			}
 		}
 		// A failed turn may have just recorded a usage limit (a retry-after block): refresh now, not at the TTL.
 		if (failedAt !== undefined && failedAt !== this.#usageFailedAt) {
@@ -1022,10 +1063,8 @@ export class SessionStatusLine implements StatusLineModel {
 		if (this.#usageInFlight) return;
 		if (!this.#usageAfterTurn && this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl) return;
 		this.#usageInFlight = true;
-		this.#usageTimer = setTimeout(
-			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
-			USAGE_START_DELAY_MS,
-		);
+		const sequence = ++this.#usageSequence;
+		this.#usageTimer = setTimeout(() => void this.#fetchUsage(session, key, context, sequence), USAGE_START_DELAY_MS);
 		this.#usageTimer.unref?.();
 	}
 
@@ -1033,8 +1072,8 @@ export class SessionStatusLine implements StatusLineModel {
 		session: StatusSession,
 		key: string,
 		context: Parameters<typeof quotaFromReports>[1],
+		sequence: number,
 	): Promise<void> {
-		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
 		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted, and re-reads
@@ -1061,25 +1100,15 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageAfterTurn = false;
 			const reports = await statusLineHost.fetchUsageReports(session, controller.signal, background);
 			if (this.#disposed || this.#session !== session || this.#usageKey !== key) return;
-			if (sequence < this.#usageApplied) return;
+			if (sequence <= this.#usageApplied) return;
 			this.#usageApplied = sequence;
-			this.#quota.set(quotaFromReports(reports, context, statusLineHost, Date.now()));
-			if (this.#focusedAgentId === undefined && Array.isArray(reports) && this.#onResetExpiryNotice) {
-				const notice = statusLineHost.resetExpiryNotice?.(session, reports, Date.now());
-				if (notice) this.#onResetExpiryNotice(notice);
-			}
-			if (context.provider === "openai-codex" && Array.isArray(reports)) this.#noteCodexResets(reports, context);
+			this.#applyUsageReports(reports, context);
 		} catch {
 			// A failed fetch keeps the last quota; the TTL retries.
 		} finally {
 			clearTimeout(deadline);
 			release();
-			const interval = statusLineHost.usageRefreshIntervalMs();
-			if (interval !== null && !this.#disposed) {
-				clearTimeout(this.#usagePollTimer);
-				this.#usagePollTimer = setTimeout(() => this.#usagePoll.set(this.#usagePoll.peek() + 1), interval);
-				this.#usagePollTimer.unref?.();
-			}
+			this.#scheduleUsagePoll();
 		}
 	}
 }
