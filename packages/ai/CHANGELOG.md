@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- OpenAI-compatible requests to Qianfan Personal Token Plan and QwenCloud Token Plan require their own credentials and never fall back to `OPENAI_API_KEY` ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 - The auth gateway's `/v1/responses` now honors structured `text.format` (`json_schema`/`json_object`) on OpenAI Responses, Azure, Codex and Chat Completions upstreams, and returns 400 for upstreams that cannot, instead of silently returning free text. `/v1/chat/completions` `response_format` now also reaches Responses, Azure and Codex upstreams ([#24499](https://github.com/can1357/oh-my-pi/issues/24499))
 - Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
 - Claude models behind OpenAI-compatible gateways no longer get stuck on `Invalid signature in thinking block` after the system prompt, tools or earlier messages change: thinking from the refused message on is dropped and the request is retried, as on direct Anthropic and Bedrock connections ([#24119](https://github.com/can1357/oh-my-pi/pull/24119) by [@nopnoppwn](https://github.com/nopnoppwn)).

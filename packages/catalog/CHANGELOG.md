@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
 - Added `tool-redefinition`, which tools a model lets a mid-conversation change define again (`any`, or only ones `added` that way)
 - GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
