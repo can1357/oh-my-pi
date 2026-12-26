@@ -1,7 +1,9 @@
 // Provider-wire compat for "openai"; regenerated from the frozen census using deployment contract selectors.
 
 provider "openai" {
-	default-model "gpt-5.5"
+	// Same id as `openai-codex`: startup ranks providers sharing a default, so a
+	// ChatGPT sign-in is picked over a paid API key.
+	default-model "gpt-6.1-sol"
 	native-tool-calls #true
 	env "OPENAI_API_KEY"
 	image-count-budget 200

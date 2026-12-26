@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`
+- Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
+### Fixed
+
+- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+### Fixed
+
+- Shake and tool-output pruning presets now keep answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Use `Agent.contextTools()` to inspect the active model’s tool definitions, including in-band tools but excluding standby tools ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added the `doses` agent option to dose neurons only while their associated model is selected.
+
+### Fixed
+
+- Compaction and branch summaries now track files named only inside `edit` patches and report both the old and new paths when a file is moved ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz)).
+- The agent now retries at most three times in a row when the output limit cuts off tool calls, then ends the run if the calls are still incomplete ([#23388](https://github.com/can1357/oh-my-pi/pull/23388) by [@sjawhar](https://github.com/sjawhar)).
+- Compaction now groups reads by the actual file opened, including reads with tail, image, raw, or colon-folded selectors. A full plain read replaces earlier text-range and tail reads without discarding image or raw reads or reads of distinct filenames containing colons ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes

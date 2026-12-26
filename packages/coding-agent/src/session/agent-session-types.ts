@@ -39,11 +39,14 @@ import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
-import type { MCPLoadResult } from "../mcp";
+import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
+import type { MCPLoadResult, MCPManagerApi } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
+import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
+import type { InheritedContext } from "./agent-session-handle";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { SessionSecrets } from "../secrets/session-secrets";
@@ -157,6 +160,29 @@ export interface AsyncJobTree {
 	agents: { id: string; parentId?: string }[];
 }
 
+/**
+ * What a reload did to the head the model gets: nothing, tool changes sent after the cached prompt, or
+ * a fold (the next request rewrites the cached prompt).
+ */
+export type HeadReload = "unchanged" | "carried" | "folded";
+
+/** The outcome of {@link AgentSession.reloadAll}. */
+export interface ReloadOutcome {
+	head: HeadReload;
+	/** Extensions and tools that did not load; each keeps its previous version when it had one. */
+	errors: ExtensionReloadResult["errors"];
+}
+
+/** What a host adds to {@link AgentSession.reloadSources}: its own surfaces, never the sources themselves. */
+export interface ReloadHost {
+	/** Clears UI the previous extensions own, before the restarted ones start. */
+	beforeExtensionStart?(): void;
+	/** Reconnects the MCP servers the host manages. */
+	reconnectMcpServers?(): Promise<void>;
+	/** Shows the reloaded commands. */
+	refreshCommands?(): Promise<void>;
+}
+
 export type { ShakeMode, ShakeResult } from "./compaction";
 
 /**
@@ -194,14 +220,16 @@ export type UsageFallbackConfirmer = (confirmation: UsageFallbackConfirmation, s
 
 /** Identifies a retry fallback chain already entered during startup model resolution. */
 export interface InitialRetryFallbackState {
-	/** Role whose configured primary was unavailable. */
+	/** Chain key that produced this fallback: a model role or a selector. */
 	role: string;
 	/** Configured primary selector retained for restoration when it becomes available. */
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
-	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
+	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
+	/** Only for usage fallbacks: earliest reported reset in epoch ms, shown to the user, or null when none was reported. */
+	usageResetAt?: number | null;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
@@ -305,10 +333,21 @@ export interface AgentSessionConfig {
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
 	/**
+	 * Whether this session republishes its skills as the process-wide list; false for a session that binds no process
+	 * state, which never publishes it. Default: true.
+	 */
+	publishesSkills?: boolean;
+	/**
 	 * On warm revival, restore live hides and hold the committed prompt's hides until the first primary call.
 	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.
 	 */
 	initialSkillVisibility?: SkillVisibilitySnapshot;
+	/** The rules and context files this session hands its subagents, and how it takes its own parent's on a reload. */
+	inheritance?: {
+		current(): InheritedContext;
+		/** Takes over what applies here; returns the skills to use from now on, if those were handed down. */
+		adopt(parent: InheritedContext): Skill[] | undefined;
+	};
 	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
 	explicitSkills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
@@ -382,9 +421,11 @@ export interface AgentSessionConfig {
 	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	/** What the main loop's {@link transformProviderContext} did with images; its evictions are saved with each reply. */
+	sentImages?: SentImages;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
-	 * conversation, so it gets its own transform state (the date/cwd reminder).
+	 * conversation, so it gets its own transform state (the date/cwd reminder, sent images).
 	 * Without it, advisors share {@link transformProviderContext}.
 	 */
 	createAdvisorTransformProviderContext?: () => (
@@ -436,6 +477,8 @@ export interface AgentSessionConfig {
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
+	/** Installs or clears a host-owned MCP manager; see {@link AgentSession.setHostMcpManager}. */
+	setHostMcpManager?: (manager: MCPManagerApi | undefined) => void;
 	/** Time-traveling stream-rule manager. */
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */

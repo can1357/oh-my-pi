@@ -8,6 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { drive, elapse, flush } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -47,7 +48,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import { fileToUri, uriToFile } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -632,6 +633,26 @@ describe("lsp regressions", () => {
 		expect(fake.messages("textDocument/didOpen").map(message => message.params)).toMatchObject([
 			{ textDocument: { uri: fileToUri(filePath), languageId: "gdscript" } },
 			{ textDocument: { uri: fileToUri(unsavedPath), languageId: "gdscript" } },
+		]);
+	});
+
+	it("sends the GLSL language id to LSP without treating .fs as a shader", async () => {
+		const server = fakeServer();
+		const client = await startClient({ fileTypes: [".comp", ".frag", ".fs"] });
+		const computePath = path.join(cwd, "shader.comp");
+		const fragmentPath = path.join(cwd, "shader.FRAG");
+		const fsharpPath = path.join(cwd, "Program.fs");
+		const shader = "#version 450\nvoid main() {}\n";
+
+		await Bun.write(computePath, shader);
+		await lspClient.ensureFileOpen(client, computePath);
+		await lspClient.syncContent(client, fragmentPath, shader);
+		await lspClient.syncContent(client, fsharpPath, "let value = 42\n");
+		await server.waitFor(message => documentUri(message.params) === fileToUri(fsharpPath));
+		expect(server.messages("textDocument/didOpen").map(message => message.params)).toMatchObject([
+			{ textDocument: { uri: fileToUri(computePath), languageId: "glsl" } },
+			{ textDocument: { uri: fileToUri(fragmentPath), languageId: "glsl" } },
+			{ textDocument: { uri: fileToUri(fsharpPath), languageId: "fsharp" } },
 		]);
 	});
 
@@ -1231,11 +1252,55 @@ describe("lsp regressions", () => {
 		expect(await resolveSymbolColumn(filePath, 1, "foo")).toBe(0);
 		expect(await resolveSymbolColumn(filePath, 1, "foo#2")).toBe(8);
 		await expect(resolveSymbolColumn(filePath, 1, "nonexistent_symbol")).rejects.toThrow(
-			'Symbol "nonexistent_symbol" not found on line 1',
+			'Symbol "nonexistent_symbol" not found on line 1; occurs nowhere in the file',
 		);
 		await expect(resolveSymbolColumn(filePath, 1, "foo#3")).rejects.toThrow(
 			'Symbol "foo" occurrence 3 is out of bounds on line 1 (found 2)',
 		);
+	});
+
+	it.each<[string, string, number, string, string]>([
+		["an off-by-one line", "run();\nstop();\n", 2, "run", 'Symbol "run" not found on line 2; nearest: line 1'],
+		[
+			"more than three matching lines, with a tie and repeated matches on one line",
+			["run();", "", "run();", "", "run(); run();", "", "run();", "run();"].join("\n"),
+			6,
+			"run",
+			'Symbol "run" not found on line 6; nearest: lines 5, 7, 8',
+		],
+		[
+			"nearer compound identifiers",
+			"run();\nrunner();\n\nrerun();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; nearest: line 1',
+		],
+		[
+			"a case-insensitive-only match",
+			"RUNNER();\n\nRUN();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 3',
+		],
+		[
+			"a farther exact match taking precedence over a nearer differently cased match",
+			"RUN();\n\n\nrun();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 4',
+		],
+		["a line past EOF", "run();\n\nrun();\n", 10, "run", 'Symbol "run" not found on line 10; nearest: lines 3, 1'],
+		[
+			"an occurrence selector on a miss",
+			"\n\nrun();\n",
+			1,
+			"run#2",
+			'Symbol "run" not found on line 1; nearest: line 3',
+		],
+	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
+		const filePath = path.join(cwd, "nearest.ts");
+		await Bun.write(filePath, contents);
+		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {
@@ -2145,6 +2210,42 @@ describe("lsp regressions", () => {
 		expect(output).toContain("Renamed");
 	});
 
+	it("rename_file journals the import edits and the move of every file as the calling session's changes", async () => {
+		const consumer = path.join(cwd, "consumer.ts");
+		const original = "import { value } from './old/nested/value';\n";
+		const rewritten = "import { value } from './new/nested/value';\n";
+		await Bun.write(path.join(cwd, "old", "nested", "value.ts"), "export const value = 42;\n");
+		await Bun.write(consumer, original);
+		renameServer({
+			result: {
+				changes: {
+					[fileToUri(consumer)]: [
+						{
+							range: { start: { line: 0, character: 25 }, end: { line: 0, character: 28 } },
+							newText: "new",
+						},
+					],
+				},
+			},
+		});
+		const changes: FileChangeReport[] = [];
+		const session = { ...makeLspSession(cwd), recordFileChange: (change: FileChangeReport) => changes.push(change) };
+
+		await new LspTool(session).execute("lsp", {
+			action: "rename_file",
+			file: path.join(cwd, "old"),
+			new_name: path.join(cwd, "new"),
+		});
+
+		const value = "export const value = 42;\n";
+		const byName = changes.map(change => ({ ...change, path: path.relative(cwd, change.path) }));
+		expect(byName).toEqual([
+			{ path: "consumer.ts", tool: "lsp", before: original, after: rewritten },
+			{ path: path.join("old", "nested", "value.ts"), tool: "lsp", before: value, after: null },
+			{ path: path.join("new", "nested", "value.ts"), tool: "lsp", before: null, after: value },
+		]);
+	});
+
 	it("rename_file rejects a snippet edit before writing any file", async () => {
 		const source = path.join(cwd, "src", "old.ts");
 		const dest = path.join(cwd, "src", "new.ts");
@@ -2389,6 +2490,124 @@ describe("lsp regressions", () => {
 		await runLsp({ action: "rename", file, line: 2, symbol: "OldName", new_name: "NewName" });
 		expect(await Bun.file(file).text()).toContain("NewName");
 		expect(await runLsp({ action: "symbols", file })).toContain("NewName");
+	});
+
+	it("journals each file an applied rename rewrites as the calling session's change (#23670)", async () => {
+		// Without a record, `commit.draft()` attributes the renamed lines to an unrecorded actor.
+		const declaration = path.join(cwd, "api.py");
+		const usage = path.join(cwd, "consumer.py");
+		await Bun.write(declaration, "def record_task():\n    return 1\n");
+		await Bun.write(usage, "from api import record_task\nrecord_task()\n");
+		const range = (line: number, start: number) => ({
+			start: { line, character: start },
+			end: { line, character: start + "record_task".length },
+		});
+		overlayServer({ renameProvider: true }, new Map(), message =>
+			message.method === "textDocument/rename"
+				? {
+						changes: {
+							[fileToUri(declaration)]: [{ range: range(0, 4), newText: "save_task" }],
+							[fileToUri(usage)]: [
+								{ range: range(0, 16), newText: "save_task" },
+								{ range: range(1, 0), newText: "save_task" },
+							],
+						},
+					}
+				: null,
+		);
+		useServers({ "fake-py": { ...FAKE_TS, fileTypes: [".py"] } });
+		const changes: FileChangeReport[] = [];
+		const session = { ...makeLspSession(cwd), recordFileChange: (change: FileChangeReport) => changes.push(change) };
+
+		await new LspTool(session).execute("lsp", {
+			action: "rename",
+			file: declaration,
+			line: 1,
+			symbol: "record_task",
+			new_name: "save_task",
+		});
+
+		expect(changes).toEqual([
+			{
+				path: declaration,
+				tool: "lsp",
+				before: "def record_task():\n    return 1\n",
+				after: "def save_task():\n    return 1\n",
+			},
+			{
+				path: usage,
+				tool: "lsp",
+				before: "from api import record_task\nrecord_task()\n",
+				after: "from api import save_task\nsave_task()\n",
+			},
+		]);
+	});
+
+	it("journals the edits a server applies while running the agent's command, resource operations included", async () => {
+		const source = path.join(cwd, "Old.ts");
+		const stale = path.join(cwd, "stale.ts");
+		await Bun.write(source, "class Old {}\n");
+		await Bun.write(stale, "stale\n");
+		const uri = (name: string) => fileToUri(path.join(cwd, name));
+		const applyEdit = {
+			id: "push-1",
+			method: "workspace/applyEdit",
+			params: {
+				edit: {
+					documentChanges: [
+						{
+							textDocument: { uri: uri("Old.ts"), version: null },
+							edits: [
+								{
+									range: { start: { line: 0, character: 6 }, end: { line: 0, character: 9 } },
+									newText: "New",
+								},
+							],
+						},
+						{ kind: "rename", oldUri: uri("Old.ts"), newUri: uri("New.ts") },
+						{ kind: "create", uri: uri("created.ts") },
+						{ kind: "delete", uri: uri("stale.ts") },
+					],
+				},
+			},
+		};
+		let pushed: RpcMessage | undefined;
+		useServers({ "fake-lsp": FAKE_TS });
+		fakeServer({ codeActionProvider: true }, (message, server) => {
+			if (message.method === "textDocument/didOpen") {
+				server.send({
+					method: "textDocument/publishDiagnostics",
+					params: { uri: documentUri(message.params), version: 1, diagnostics: [] },
+				});
+			} else if (message.method === "textDocument/codeAction") {
+				server.reply(message, [{ title: "Move class", command: "move" }]);
+			} else if (message.method === "workspace/executeCommand") {
+				pushed = message;
+				server.send(applyEdit);
+			} else if (message.id === applyEdit.id && pushed) {
+				server.reply(pushed, null);
+			} else return false;
+			return true;
+		});
+		const changes: FileChangeReport[] = [];
+		const session = { ...makeLspSession(cwd), recordFileChange: (change: FileChangeReport) => changes.push(change) };
+
+		const result = await new LspTool(session).execute("lsp", {
+			action: "code_actions",
+			file: source,
+			line: 1,
+			apply: true,
+			query: "Move class",
+		});
+
+		expect(textResult(result)).toContain('Applied "Move class"');
+		expect(changes.map(change => ({ ...change, path: path.relative(cwd, change.path) }))).toEqual([
+			{ path: "Old.ts", tool: "lsp", before: "class Old {}\n", after: "class New {}\n" },
+			{ path: "Old.ts", tool: "lsp", before: "class New {}\n", after: null },
+			{ path: "New.ts", tool: "lsp", before: null, after: "class New {}\n" },
+			{ path: "created.ts", tool: "lsp", before: null, after: "" },
+			{ path: "stale.ts", tool: "lsp", before: "stale\n", after: null },
+		]);
 	});
 
 	it("reconciles an open document from disk before a semantic query after an external edit", async () => {
@@ -2701,7 +2920,7 @@ describe("lsp regressions", () => {
 			const { server, client } = await serverClient((message, srv) => {
 				if (message.method !== "textDocument/hover") return false;
 				// Like rust-analyzer when another document is synced while it answers.
-				if (++hovers === 1) srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				if (++hovers <= 3) srv.send({ id: message.id, error: CONTENT_MODIFIED });
 				else srv.reply(message, { contents: "ok" });
 				return true;
 			});
@@ -2710,7 +2929,7 @@ describe("lsp regressions", () => {
 
 			const answer = await lspClient.sendRequest(client, "textDocument/hover", {}, AbortSignal.timeout(5_000));
 			expect(answer).toEqual({ contents: "ok" });
-			expect(hovers).toBe(2);
+			expect(hovers).toBe(4);
 		});
 
 		it("adds worktrees and checkouts nested in or around the session's, never one holding home", async () => {
@@ -2868,6 +3087,44 @@ describe("lsp regressions", () => {
 			const command = lspClient.sendRequest(client, "workspace/executeCommand", { command: "x" }, undefined, 1_000);
 			expect(String(await rejectionOf(command))).toContain("-32801");
 			expect(commands).toBe(1);
+		});
+
+		it.each([
+			{ stop: "the last retry", timeout: undefined, pauses: [1, 50, 100, 200, 400, 800], hovers: 7 },
+			{ stop: "the request's deadline", timeout: 300, pauses: [1, 50, 100, 149], hovers: 4 },
+			{ stop: "the caller's abort", timeout: undefined, pauses: [1, 50, 25], hovers: 3 },
+		])("stops retrying ContentModified at $stop", async ({ stop, timeout, pauses, hovers }) => {
+			const { server, client } = await serverClient((message, srv) => {
+				if (message.method !== "textDocument/hover") return false;
+				srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				return true;
+			});
+			const caller = new AbortController();
+			vi.useFakeTimers();
+			try {
+				progressRun(server, "startup");
+				await barrier(client);
+				await drive(lspClient.waitForProjectLoaded(client));
+				let settled = false;
+				const hover = lspClient.sendRequest(client, "textDocument/hover", {}, caller.signal, timeout);
+				const failure = rejectionOf(hover).finally(() => {
+					settled = true;
+				});
+				await barrier(client);
+				for (const pause of pauses) {
+					expect(settled).toBe(false);
+					await elapse(pause);
+				}
+				const aborts = stop === "the caller's abort";
+				if (aborts) caller.abort(new Error("caller gave up"));
+				await flush();
+				expect(settled).toBe(true);
+				expect(String(await failure)).toContain(aborts ? "caller gave up" : "-32801");
+				await elapse(1_000);
+				expect(server.messages("textDocument/hover")).toHaveLength(hovers);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("adds nothing for a caller aborted before delivery; a later abort does not cancel a concurrent add", async () => {
@@ -3616,7 +3873,7 @@ describe("lsp regressions", () => {
 		};
 		const executed: ExecutedWorkspaceChange[] = [];
 		await expect(
-			applyWorkspaceEdit({ documentChanges: [rename] }, cwd, change => executed.push(change)),
+			applyWorkspaceEdit({ documentChanges: [rename] }, cwd, { onExecuted: change => executed.push(change) }),
 		).rejects.toThrow("EXDEV");
 
 		expect(fs.readFileSync(oldPath, "utf8")).toBe("SOURCE");
@@ -3726,6 +3983,64 @@ describe("lsp regressions", () => {
 		);
 		expect(output).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
 		expect(output).toContain("Reloaded fake-lsp");
+	});
+
+	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {
+		const root = path.join(cwd, "session");
+		const project = path.join(root, "nested");
+		const external = path.join(cwd, "external");
+		const file = path.join(project, "src", "a.ts");
+		const externalFile = path.join(external, "b.example");
+		const command = "reload-test-lsp";
+		const externalCommand = "other-test-lsp";
+		const local = path.join(project, "node_modules", ".bin", command);
+		const fallback = path.join(cwd, "bin", command);
+		const server = { ...FAKE_TS, command, rootMarkers: ["package.json"] };
+		await Bun.write(
+			path.join(root, ".omp", "lsp.json"),
+			JSON.stringify({
+				servers: {
+					[command]: server,
+					[externalCommand]: { command: externalCommand, fileTypes: [".example"], rootMarkers: [".example-root"] },
+				},
+			}),
+		);
+		await Bun.write(path.join(project, "package.json"), "{}");
+		await Bun.write(path.join(external, ".example-root"), "");
+		await Bun.write(local, "");
+		await Bun.write(file, "export const a = 1;\n");
+		await Bun.write(externalFile, "");
+		let onPath: string | null = fallback;
+		vi.spyOn(piUtils, "$which").mockImplementation(name => {
+			if (name === command) return onPath;
+			return name === externalCommand ? path.join(cwd, "bin", name) : null;
+		});
+		const serve = (version: string) =>
+			fakeServer({}, (message, peer) => {
+				if (message.method !== "test/version") return false;
+				peer.reply(message, version);
+				return true;
+			});
+		const versionOf = (file: string) => runLsp({ action: "request", file, query: "test/version" }, root);
+		const reload = () => runLsp({ action: "reload", file }, root);
+
+		const old = serve("project-local");
+		expect(await versionOf(file)).toContain("project-local");
+		const unrelated = serve("other-checkout");
+		expect(await versionOf(externalFile)).toContain("other-checkout");
+
+		await fsp.unlink(local);
+		const replacement = serve("on-PATH");
+		await reload();
+		expect(old.messages("exit")).toHaveLength(1);
+		expect(await lspClient.getActiveOrPendingClient({ ...server, resolvedCommand: fallback }, root)).toBeDefined();
+		expect(await versionOf(file)).toContain("on-PATH");
+
+		onPath = null;
+		expect(await reload()).toContain(`\`${command}\` not found on PATH`);
+		expect(replacement.messages("exit")).toHaveLength(1);
+		expect(await versionOf(externalFile)).toContain("other-checkout");
+		expect(unrelated.messages("shutdown")).toEqual([]);
 	});
 
 	it("workspace reload blocks fresh client creation until stale teardown finishes", async () => {

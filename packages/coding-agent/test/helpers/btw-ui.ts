@@ -2,7 +2,7 @@
  * Reads and drives what the /btw controller mounts on a real {@link Shell}: the inline panel in
  * the `btw` slot, the history sheet overlay and Tern's transcript notes.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "./input-harness";
 import type { BtwNoteAction } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-note";
 import type { InteractiveModeContext, PresentOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -38,7 +38,7 @@ export function nodeText(node: UiNode | undefined, width = 120): string {
 	return Bun.stripANSI(printRows(() => node, width).join("\n"));
 }
 
-/** The inline panel's text (empty when the slot is clear). */
+/** The inline panel's text (`btw` dock slot, empty when clear). */
 export function inlineText(shell: Shell, width = 120): string {
 	const view = shell.dock.slot("btw").view();
 	return view ? Bun.stripANSI(printRows(() => view, width).join("\n")) : "";
@@ -96,9 +96,9 @@ export function historySheet(shell: Shell): HistorySheet {
 	};
 }
 
-/** A transcript note (Tern). */
+/** A side-answer card (held in `btwAside` or placed in the transcript). */
 export interface NoteView {
-	readonly block: TranscriptBlock;
+	readonly block: TranscriptBlock | undefined;
 	readonly node: UiNode;
 	readonly role: string | undefined;
 	readonly folded: boolean;
@@ -112,29 +112,36 @@ export interface NoteView {
 	text(width?: number): string;
 }
 
-function noteNode(block: TranscriptBlock): UiNode | undefined {
-	// A mid-turn aside shares the note's roles, but not its actions.
-	return find(block.node, node => roleOf(node) === "omp.btw.aside" && noteHead(node) !== undefined);
+function cardNode(root: UiNode): UiNode | undefined {
+	return find(root, node => roleOf(node) === "omp.btw.aside" && noteHead(node) !== undefined);
 }
 
 function clickOf(node: UiNode): string | undefined {
 	return propsOf<{ actions?: { click?: string } }>(node).actions?.click;
 }
 
-/** A note's head or folded line, which carries its click and menu. */
+/** A card's head or folded line, which carries its click and menu. */
 function noteHead(note: UiNode): UiNode | undefined {
-	return note.children().find(child => ["btw-focus", "btw-expand"].includes(clickOf(child) ?? ""));
+	return note
+		.children()
+		.find(
+			child =>
+				["btw-focus", "btw-expand"].includes(clickOf(child) ?? "") ||
+				roleOf(child) === "omp.btw.aside.head" ||
+				roleOf(child) === "omp.btw.aside.folded",
+		);
 }
 
-/** Whether `block` holds a /btw note. */
+/** Whether `block` holds a side card (`aside` or `/btw`). */
 export function isNoteBlock(block: TranscriptBlock): boolean {
-	return noteNode(block) !== undefined;
+	return cardNode(block.node) !== undefined;
 }
 
-function noteView(block: TranscriptBlock): NoteView {
+function noteView(getRoot: () => UiNode | undefined, block?: TranscriptBlock): NoteView {
 	const current = () => {
-		const node = noteNode(block);
-		if (!node) throw new Error("Expected a /btw note");
+		const root = getRoot();
+		const node = root ? cardNode(root) : undefined;
+		if (!node) throw new Error("Expected a side card");
 		return node;
 	};
 	return {
@@ -146,7 +153,8 @@ function noteView(block: TranscriptBlock): NoteView {
 			return roleOf(current());
 		},
 		get folded() {
-			return clickOf(noteHead(current())!) === "btw-expand";
+			const head = noteHead(current());
+			return head !== undefined && (clickOf(head) === "btw-expand" || roleOf(head) === "omp.btw.aside.folded");
 		},
 		get menu() {
 			const menu =
@@ -168,18 +176,44 @@ function noteView(block: TranscriptBlock): NoteView {
 		press(act) {
 			current().handlers.onAction?.(act, { type: "action", key: "", act, mods: [] } as never);
 		},
-		// Resolved inside the print: the first one installs the theme, which rebuilds the note.
+		// Resolved inside the print: the first one installs the theme, which rebuilds the card.
 		text: (width = 120) => Bun.stripANSI(printRows(current, width).join("\n")),
 	};
 }
 
-/** The /btw notes in transcript order. */
+/** Side cards in transcript order, including any card currently held in `btwAside`. */
 export function notesIn(shell: Shell): NoteView[] {
-	return shell.transcript.blocks().filter(isNoteBlock).map(noteView);
+	const out: NoteView[] = shell.transcript
+		.blocks()
+		.filter(isNoteBlock)
+		.map(block => noteView(() => block.node, block));
+	const held = shell.dock.slot("btwAside").view();
+	const heldCard = isUiNode(held) ? cardNode(held) : undefined;
+	if (isUiNode(held) && heldCard) {
+		const questionOf = (card: UiNode): string => {
+			const q = find(card, n => roleOf(n) === "omp.btw.aside.question");
+			return q ? nodeText(q) : "";
+		};
+		const question = questionOf(heldCard);
+		out.push(
+			noteView(() => {
+				const live = shell.dock.slot("btwAside").view();
+				const liveCard = isUiNode(live) ? cardNode(live) : undefined;
+				if (isUiNode(live) && liveCard && (liveCard === heldCard || questionOf(liveCard) === question)) return live;
+				// If it settled into the transcript after this NoteView was captured, follow it there.
+				const match = shell.transcript.blocks().findLast(block => {
+					const candidate = cardNode(block.node);
+					return candidate !== undefined && questionOf(candidate) === question;
+				});
+				return match?.node ?? shell.transcript.blocks().findLast(isNoteBlock)?.node;
+			}),
+		);
+	}
+	return out;
 }
 
 export function noteIn(shell: Shell): NoteView {
 	const [note] = notesIn(shell);
-	if (!note) throw new Error("expected a /btw note in the transcript");
+	if (!note) throw new Error("expected a side card in the transcript or held slot");
 	return note;
 }

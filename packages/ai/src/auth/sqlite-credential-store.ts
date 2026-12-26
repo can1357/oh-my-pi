@@ -163,6 +163,10 @@ const CODEX_METER_BLOCK_SCOPES = ["chat", "spark"] as const;
  * must not take the SQLite write lock on every selection.
  */
 const CREDENTIAL_BLOCK_SWEEP_INTERVAL_MS = 60_000;
+/** Quiet time after a failed vault retry, so one turn's many key lookups raise at most one keychain dialog. */
+const VAULT_RETRY_INTERVAL_MS = 5_000;
+/** Longest a key lookup waits on a vault retry; a dialog nobody answers must not hang the request. */
+const VAULT_RETRY_WAIT_MS = 3_000;
 
 // SQLite error classifiers live in pi-utils so the credential store and the
 // model cache share one implementation; re-exported here to preserve the
@@ -509,7 +513,8 @@ export interface SqliteAuthCredentialStoreOptions {
  *
  * Credential rows may be sealed under the OS-vault master key
  * ({@link CredentialCipher}): {@link unlock} loads the key, `encrypt` seals new
- * writes, and rows written in plaintext stay readable.
+ * writes, and rows written in plaintext stay readable. A key the vault withheld
+ * then (a locked keychain) is asked for again by {@link unlockSealedCredentials}.
  */
 export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#db: Database;
@@ -517,8 +522,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	readonly #statements: Statement[] = [];
 	#cipher: CredentialCipher | undefined;
 	#encrypt: boolean;
-	/** One warning per store for rows sealed under a key this machine does not hold. */
+	/** Whether writes are to be sealed once a key is there; `#encrypt` is this with a key in hand. */
+	#encryption: CredentialEncryption;
+	/** One warning per store and key for rows that do not open. */
 	#warnedUnopenable = false;
+	/** The wait for the vault retry in flight, shared by concurrent lookups. */
+	#vaultRetry: Promise<void> | undefined;
+	#vaultRetryAfterMs = 0;
+	/** A retry loaded the key: rows listed before it are stale until the next poll reports them. */
+	#keyRecovered = false;
 	/** Sealed OAuth rows still owe their identity key: the constructor reads them only with a cipher. */
 	#sealedIdentityKeysPending: boolean;
 	#listActiveStmt: Statement;
@@ -534,6 +546,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#getCacheIncludingExpiredStmt: Statement;
 	#upsertCacheStmt: Statement;
 	#deleteCachePrefixStmt: Statement;
+	#deleteCachePrefixExceptStmt: Statement;
+	#listCacheKeysStmt: Statement;
 	#deleteExpiredCacheStmt: Statement;
 	#getCredentialBlockStmt: Statement;
 	#listCredentialBlockScopesStmt: Statement;
@@ -567,7 +581,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#borrowConnection = options.borrowConnection === true;
 		this.#cipher = options.cipher;
 		this.#sealedIdentityKeysPending = options.cipher === undefined;
-		this.#encrypt = options.encrypt === true && options.cipher !== undefined;
+		this.#encryption = options.encrypt === true;
+		this.#encrypt = this.#encryption && options.cipher !== undefined;
 		this.#initializeSchema();
 		this.#dataVersion = this.#readDataVersion();
 		this.#authRevision = this.#readAuthRevision();
@@ -610,6 +625,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
 			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+			this.#deleteCachePrefixExceptStmt = prepare(
+				"DELETE FROM cache WHERE substr(key, 1, ?) = ? AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE substr(cache.key, 1, length(value)) = value)",
+			);
+			this.#listCacheKeysStmt = prepare(
+				`SELECT key FROM cache WHERE substr(key, 1, ?) = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
+			);
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 			this.#getCredentialBlockStmt = prepare(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -746,6 +767,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * A host without a vault keeps writing plaintext.
 	 */
 	async unlock(options: { encrypt?: CredentialEncryption } = {}): Promise<void> {
+		this.#encryption = options.encrypt ?? false;
 		const sealedRows = this.#db.query("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 		let encrypt = options.encrypt === true;
 		if (options.encrypt === "auto") {
@@ -760,6 +782,53 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
 		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
+	}
+
+	/**
+	 * Ask the vault again for a master key it withheld at {@link unlock}, when
+	 * `provider` has a login sealed under it: a peer that holds the key seals the
+	 * logins it refreshes, which this store could read until then. Never creates a
+	 * key. Once loaded, {@link pollExternalChanges} reports the rows as changed and
+	 * writes are sealed as `unlock` was asked to.
+	 */
+	async unlockSealedCredentials(provider: string): Promise<void> {
+		if (this.#cipher) return;
+		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
+		if (!rows.some(row => row.salt !== null)) return;
+		if (!this.#vaultRetry) {
+			if (Date.now() < this.#vaultRetryAfterMs) return;
+			const { promise, resolve } = Promise.withResolvers<void>();
+			const timer = setTimeout(resolve, VAULT_RETRY_WAIT_MS);
+			this.#vaultRetry = promise;
+			void this.#retryUnlock().finally(() => {
+				clearTimeout(timer);
+				this.#vaultRetry = undefined;
+				this.#vaultRetryAfterMs = Date.now() + VAULT_RETRY_INTERVAL_MS;
+				resolve();
+			});
+		}
+		await this.#vaultRetry;
+	}
+
+	async #retryUnlock(): Promise<void> {
+		try {
+			const cipher = await loadCredentialCipher();
+			if (!cipher || this.#cipher || this.#closed) return;
+			this.#cipher = cipher;
+			// Sealed rows exist, so "auto" keeps sealing, as `unlock` decides it.
+			this.#encrypt = this.#encryption !== false;
+			this.#keyRecovered = true;
+			this.#warnedUnopenable = false;
+			if (this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
+		} catch (error) {
+			logger.warn("Retrying the OS credential vault failed", { error: String(error) });
+		}
+	}
+
+	/** Whether `provider` has an active login sealed under a master key this store does not hold. */
+	hasSealedCredentials(provider: string): boolean {
+		const rows = this.#listActiveByProviderStmt.all(provider) as AuthRow[];
+		return rows.some(row => this.#openData(row) === undefined);
 	}
 
 	/**
@@ -909,16 +978,27 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return opened;
 	}
 
+	/** The plaintext of `row`'s `data`; `undefined` when it is sealed and does not open. */
+	#openData({ data, salt }: { data: string; salt: string | null }): string | undefined {
+		if (salt === null) return data;
+		try {
+			return this.#cipher?.open({ data, salt });
+		} catch {
+			return undefined;
+		}
+	}
+
 	/** `row` with sealed `data` opened; a row this machine cannot open reads as unparsable, like a corrupt one. */
 	#reveal<T extends { data: string; salt: string | null }>(row: T): T {
 		if (row.salt === null) return row;
-		try {
-			if (this.#cipher) return { ...row, data: this.#cipher.open({ data: row.data, salt: row.salt }) };
-		} catch {}
+		const data = this.#openData(row);
+		if (data !== undefined) return { ...row, data };
 		if (!this.#warnedUnopenable) {
 			this.#warnedUnopenable = true;
 			logger.warn(
-				"Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them",
+				this.#cipher
+					? "Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them"
+					: "Stored credentials are sealed and the OS credential vault did not provide their master key; unlock the vault to use them",
 			);
 		}
 		return { ...row, data: "" };
@@ -2046,20 +2126,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// Sealed rows differ byte-wise on every write, so the compare-and-set runs on
 		// opened `data` under the write lock instead of in the UPDATE's WHERE clause.
 		let rewrittenProvider: string | undefined;
-		const matched = this.#db
-			.transaction((): boolean => {
-				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
-				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
-				const serialized = serializeCredential(row.provider, credential);
-				if (!serialized) return false;
-				// Rewriting identical bytes would only churn the revision.
-				if (storesSerializedCredential(row, serialized)) return true;
-				this.#updateRow(id, serialized);
-				rewrittenProvider = row.provider;
-				return true;
-			})
-			.immediate();
+		const update = (locked: boolean): boolean | undefined => {
+			const row = this.#credentialState(id);
+			if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
+			if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+			const serialized = serializeCredential(row.provider, credential);
+			if (!serialized) return false;
+			// Rewriting identical bytes would only churn the revision.
+			if (storesSerializedCredential(row, serialized)) return true;
+			if (!locked) return undefined;
+			this.#updateRow(id, serialized);
+			rewrittenProvider = row.provider;
+			return true;
+		};
+		// Requests save the credential they selected, which is usually already stored. Settle
+		// that by reading, so a peer holding the write lock cannot fail a request with nothing to write.
+		const matched = update(false) ?? this.#db.transaction(() => update(true) === true).immediate();
 		if (rewrittenProvider) {
 			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
 		}
@@ -2123,12 +2205,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix(prefix: string): void {
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		try {
-			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+			if (except?.length) this.#deleteCachePrefixExceptStmt.run(prefix.length, prefix, JSON.stringify(except));
+			else this.#deleteCachePrefixStmt.run(prefix.length, prefix);
 		} catch {
 			// Ignore cache delete failures
+		}
+	}
+
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys(prefix: string): string[] {
+		try {
+			return (this.#listCacheKeysStmt.all(prefix.length, prefix) as { key: string }[]).map(row => row.key);
+		} catch {
+			return [];
 		}
 	}
 
@@ -2646,6 +2738,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * writes leave it unchanged and already notify AuthStorage directly.
 	 */
 	pollExternalChanges(): boolean {
+		const recovered = this.#keyRecovered;
+		this.#keyRecovered = false;
+		// Poll either way: the probe also consumes the commit it reports.
+		return this.#pollCommits() || recovered;
+	}
+
+	#pollCommits(): boolean {
 		const dataVersion = this.#readDataVersion();
 		if (dataVersion === this.#dataVersion) return false;
 		this.#acknowledgeLocalAuthChanges();

@@ -54,7 +54,7 @@ For repositories you don't trust to run code as you, set these in your user conf
 
 Servers still open the project's files, and some load project code by design (for example `typescript-language-server` uses the workspace's `node_modules/typescript`).
 
-Config is cached per cwd. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
+Config is cached per cwd. After changing LSP files, root markers, or installed binaries, use `action: "reload"` to reread config and shut down clients whose configuration is no longer current. Pass `file` to reload only that file's server, or use `file: "*"` (or omit `file`) to reload the workspace servers.
 
 ## File shape
 

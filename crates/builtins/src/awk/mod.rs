@@ -16,6 +16,7 @@
 //!
 //! The language is POSIX AWK plus gawk's `strftime([fmt[, ts[, utc]]])` and
 //! `systime()`, `fflush`, `nextfile`, `delete array`, `**`, and a regex `RS`.
+//! As in gawk, a `/` inside a regex bracket expression need not be escaped.
 //! Commands (`system`, `print | cmd`, `cmd | getline`, `close`) are command
 //! lines of the invoking shell, run in a subshell as `sh -c cmd` would, so
 //! pi's builtins and `scheme://` paths work in them; output for `print | cmd`

@@ -35,7 +35,7 @@ use crate::bash::{
 	fs::{Stat, StatKind},
 	host::EnvView,
 	ids::{Dialect, ModeId},
-	invocation::{Input, ShellArgs},
+	invocation::{Input, ShellArgs, default_path},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 };
 
@@ -115,6 +115,7 @@ pub fn start(
 	}
 	let pairs = env_pairs(env);
 	let mut dollar0 = args.dollar0_in(&pairs);
+	let mut found = None;
 	// What the shell reads: `-c`, the script (bash's `open_shell_script`
 	// messages and statuses) or its standard input.
 	let (src, stdin, origin) = match &args.input {
@@ -134,6 +135,16 @@ pub fn start(
 						path = file;
 					},
 					Ok(_) => {},
+				}
+			}
+			if args.pathscript() && !name.contains(&b'/') {
+				match script_on_path(k, cx, vp, env, &path, name) {
+					Err(key) => return Some(Flow::Block(key)),
+					Ok(None) => {},
+					Ok(Some(file)) => {
+						path.clone_from(&file);
+						found = Some(file);
+					},
 				}
 			}
 			let max = super::command::EXEC_HEADER_PROBE_BYTES;
@@ -178,9 +189,42 @@ pub fn start(
 	// Bash rewrites an inherited `$PWD` only in the POSIX mode it starts in,
 	// not in the one `sh` turns on after its startup files.
 	let posix = args.mode.dialect() != Dialect::Zsh && args.posix_at_start(&pairs);
-	let new =
-		New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin, posix, script_file: false };
+	let new = New {
+		args: &args,
+		env,
+		pairs: &pairs,
+		dollar0: &dollar0,
+		argv0: found.as_ref().unwrap_or(&dollar0),
+		origin,
+		posix,
+		script_file: false,
+	};
 	launch(k, vp, cx, &new, &src, stdin)
+}
+
+/// The first file called `name` in the command's own `PATH`, unless `path`,
+/// its place in the cwd, exists.
+fn script_on_path(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	env: &EnvView,
+	path: &[u8],
+	name: &[u8],
+) -> Result<Option<BString>, WaitKey> {
+	if stat(k, cx, vp, path)?.is_some() {
+		return Ok(None);
+	}
+	let platform = k.engine.config().platform;
+	let search = env
+		.get(b"PATH")
+		.map_or_else(|| default_path(platform).as_bytes(), |v| v.as_bytes());
+	for cand in probe::candidates(search, name, &vp.cwd, platform, &[]) {
+		if stat(k, cx, vp, &cand)?.is_some_and(|st| st.kind != StatKind::Dir) {
+			return Ok(Some(cand));
+		}
+	}
+	Ok(None)
 }
 
 /// Run `text`, the file at `path` the OS would not execute (`ENOEXEC`), as
@@ -215,6 +259,7 @@ pub fn start_script(
 		env,
 		pairs: &pairs,
 		dollar0: &dollar0,
+		argv0: &dollar0,
 		origin: "",
 		posix: false,
 		script_file: true,
@@ -236,6 +281,9 @@ struct New<'a> {
 	/// [`Self::env`] as pairs.
 	pairs:       &'a [(BString, BString)],
 	dollar0:     &'a [u8],
+	/// The script as `BASH_SOURCE` and diagnostics name it: where `PATH` had it,
+	/// else `$0`.
+	argv0:       &'a [u8],
 	/// `$-`'s `c` or `s` (`MiscKey::RunOrigin`), empty for a script.
 	origin:      &'static str,
 	/// Whether the shell starts in POSIX mode (`--posix`, `-o posix`,
@@ -260,7 +308,7 @@ fn launch(
 	src: &[u8],
 	stdin: bool,
 ) -> Option<Flow> {
-	let New { args, env, pairs, dollar0, origin, posix, script_file } = *new;
+	let New { args, env, pairs, posix, script_file, .. } = *new;
 	// The environment the new shell starts from, with the `$PWD` it binds:
 	// bash binds it before it expands `BASH_ENV` or `ENV`.
 	let rebound;
@@ -312,7 +360,7 @@ fn launch(
 			notes.push(b'\n');
 		},
 	}
-	let mut child = match fresh_shell(k, cx, vp, args, pairs, dollar0, origin) {
+	let mut child = match fresh_shell(k, cx, vp, new, pairs) {
 		Ok(child) => child,
 		Err(err) => {
 			k.fail(err);
@@ -465,11 +513,10 @@ fn fresh_shell(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &Vproc,
-	args: &ShellArgs,
+	new: &New<'_>,
 	env: &[(BString, BString)],
-	dollar0: &[u8],
-	origin: &str,
 ) -> Result<Vproc, StoreError> {
+	let New { args, dollar0, argv0, origin, .. } = *new;
 	let vpid = k.vpid(cx.store);
 	let (mut image, _) = state::fork_image(&k.root, cx.store, vp)?;
 	// Nothing of the parent shell shows through.
@@ -512,7 +559,7 @@ fn fresh_shell(
 	let vpid_text = BString::from(vpid.0.to_string());
 	let interactive = if args.interactive { "1" } else { "0" };
 	for (key, value) in [
-		(MiscKey::Argv0, BString::from(dollar0)),
+		(MiscKey::Argv0, BString::from(argv0)),
 		(MiscKey::Dollar0, BString::from(dollar0)),
 		(MiscKey::ShellPid, vpid_text.clone()),
 		(MiscKey::NestedShell, vpid_text),

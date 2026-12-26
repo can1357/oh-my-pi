@@ -222,6 +222,8 @@ pub struct GrepResult {
 	/// Paths, relative to the search root, of files skipped as binary although
 	/// their content matches; search one as an explicit path to read it as text.
 	pub binary_matches:     Option<Vec<String>>,
+	/// Why the pattern is no valid regex, when it was searched as literal text.
+	pub literal_fallback:   Option<String>,
 }
 
 const fn to_mode(mode: Option<GrepOutputMode>) -> omp_xfs::grep::Mode {
@@ -404,6 +406,10 @@ async fn grep_async(
 		..omp_xfs::grep::GrepOptions::compile(request.pattern, request.ignore_case, request.multiline)
 			.map_err(Error::from_reason)?
 	};
+	let literal_fallback = opts
+		.source
+		.as_ref()
+		.and_then(|source| source.literal_fallback.clone());
 	let search = omp_xfs::grep::grep(&fs, &root, opts);
 	let result = match batches {
 		Some((callback, receiver)) => {
@@ -434,6 +440,7 @@ async fn grep_async(
 		skipped_oversized: (result.skipped_oversized > 0)
 			.then(|| clamp_u32(result.skipped_oversized)),
 		binary_matches: (!result.binary_matches.is_empty()).then_some(result.binary_matches),
+		literal_fallback,
 	})
 }
 

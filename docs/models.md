@@ -390,14 +390,22 @@ Behavior:
   (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
   the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
   refreshed token opens a new socket.
-- One socket per session id, one request at a time. A request made while the
-  session's previous response is still ending waits for it, for up to 3 seconds. A
-  request without a session id, one whose session is still streaming after that
-  wait, and a body over the server's limit go over HTTP as before.
-- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
-  the upgrade only. Of the request headers, `content-type`,
-  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
-  `idempotency-key` are sent with each turn; others are dropped.
+- One socket per session id, one request at a time — except that multiple
+  `transport: pi-native` providers sharing one gateway URL each keep their own
+  socket and anchor per provider so switching providers within a session does
+  not tear down the other's anchor. A request made while the socket's previous
+  response is still ending waits for it, for up to 3 seconds. A request without
+  a session id, one whose socket is still streaming after that wait, and a body
+  over the server's limit go over HTTP as before.
+- Credentials and a pi-native client's `x-omp-*` usage attribution travel on
+  the upgrade only; for `transport: pi-native`, any additional custom `headers`
+  configured on the provider also travel on the upgrade only (excluding
+  hop-by-hop headers, including fields named by `Connection`, and WebSocket
+  handshake headers). Any change to those upgrade headers replaces the socket
+  and its anchor. Per turn, only `content-type`, `accept`, `anthropic-version`,
+  `anthropic-beta`, `x-session-id` and `idempotency-key` are sent (except any
+  named by `Connection` on `pi-native`); other request headers are not sent on
+  turns (and on non-`pi-native` routes are dropped altogether).
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
   origin on HTTP for 5 minutes, and two failed connections keep the session there.
 - Both ends hold the previous request body and the end of its response in memory
@@ -1341,9 +1349,9 @@ the serving engine, or pick the dialect directly; for example,
 - `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.
 - `qwenTemplateReasoningEffort` — route the selected effort onto the Qwen 3.8+ chat template's `reasoning_effort` kwarg (`chat_template_kwargs.reasoning_effort`, plus the top-level field on the `qwen` dialect). Default: catalog policy (enabled for Qwen 3.8+ on LM Studio, llama.cpp discovery, and vLLM). Set `false` for strict servers that reject unknown `chat_template_kwargs`; effort selections are then not sent for the Qwen dialects and the template runs at its own default.
 - `reasoningContentField` — assistant field carrying chain-of-thought: `"reasoning_content"`, `"reasoning"`, or `"reasoning_text"`. Default: auto.
-- `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field. Default: endpoint/model policy (including DeepSeek, Kimi, and reasoning-enabled OpenRouter).
+- `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field. Default: endpoint/model policy (including DeepSeek, Kimi on Moonshot and Kimi Code, and reasoning-enabled OpenRouter except Kimi).
 - `allowsSyntheticReasoningContentForToolCalls` — allow a placeholder reasoning field when a prior assistant tool-call turn lacks provider reasoning content. Default: endpoint/model policy; set `false` for providers that validate the exact reasoning value.
-- `requiresAssistantContentForToolCalls` — assistant tool-call turns must include non-empty text content. Default: endpoint/model policy (including Kimi and direct DeepSeek reasoning).
+- `requiresAssistantContentForToolCalls` — assistant tool-call turns must include non-empty text content. Default: endpoint/model policy (including Kimi on Moonshot and Kimi Code, and direct DeepSeek reasoning).
 - `whenThinking` — partial compat overrides applied only when a request actually engages thinking mode (deep-merged over the baseline compat).
 
 Tool / message normalization:

@@ -669,6 +669,19 @@ export type OpenAIResponseInclude =
 /** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
+/** One MLP neuron pushed by `dose` times its layer's typical residual norm; a negative dose pushes the other way. */
+export interface NeuronDose {
+	readonly layer: number;
+	readonly neuron: number;
+	readonly dose: number;
+}
+
+/** Neurons to dose and the model they belong to: their indices mean nothing to another one. */
+export interface ModelDoses {
+	readonly modelId: string;
+	readonly neurons: readonly NeuronDose[];
+}
+
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
@@ -691,6 +704,8 @@ export interface StreamOptions {
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose at every token. Sent only to models with `supportsDoses`. */
+	doses?: readonly NeuronDose[];
 	/**
 	 * Stop sequences. Anthropic encodes as `stop_sequences` (array, max 4);
 	 * OpenAI chat-completions encodes as `stop` (string or array of up to 4);
@@ -805,6 +820,8 @@ export interface StreamOptions {
 	 * `x-grok-conv-id`; when omitted, they fall back to `sessionId`.
 	 */
 	promptCacheKey?: string;
+	/** Cache route of an independent fork. Unlike parentSessionId this never inherits request controls. */
+	cacheAffinitySessionId?: string;
 	/**
 	 * OpenAI GPT-5.6+ prompt-cache policy. Ignored by providers that do not
 	 * support explicit OpenAI cache breakpoints; explicit mode fails locally on
@@ -1403,8 +1420,10 @@ export interface VideoReferenceContent {
 	sourcePath: string;
 	/** Container MIME type (e.g. `video/mp4`). */
 	mimeType: string;
-	/** Contact-sheet preview image used for UI display and fallback on models without native `video_read`. */
+	/** Contact-sheet preview image used for UI display and fallback on models that cannot take the video. */
 	preview?: ImageContent;
+	/** Base64 bytes, loaded only into a request to a model that takes inline video; never stored in history. */
+	data?: string;
 	/** Optional probed stream metadata. */
 	metadata?: {
 		durationSeconds?: number;
@@ -1412,6 +1431,8 @@ export interface VideoReferenceContent {
 		height?: number;
 		sourceFps?: number;
 		hasAudio?: boolean;
+		/** File size in bytes. */
+		fileSize?: number;
 	};
 }
 
@@ -1590,11 +1611,14 @@ export interface OpenAIResponsesHistoryPayload {
 /** Anthropic `output_config.effort` level. */
 export type AnthropicOutputEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
-/** One `tool_addition`/`tool_removal` block of an Anthropic mid-conversation system message. */
-export interface AnthropicToolChange {
-	type: "tool_addition" | "tool_removal";
-	name: string;
-}
+/**
+ * One `tool_addition`/`tool_removal` block of an Anthropic mid-conversation system message. An
+ * addition with a `definition` defines the tool by value (`toolRedefinition`), replacing any
+ * earlier definition of the name from that position on; without one it offers a declared tool.
+ */
+export type AnthropicToolChange =
+	| { type: "tool_addition"; name: string; definition?: Tool }
+	| { type: "tool_removal"; name: string };
 
 /** Anthropic-only controls attached to a mid-conversation system message. */
 export interface AnthropicMessagePayload {
@@ -1624,6 +1648,8 @@ export interface AnthropicRequestControls {
 		deferred: string[];
 		/** Tools active at the end of the request, in `context.tools` order. */
 		active: string[];
+		/** Definitions this request sent by value after its history, as sent, so later requests replay them. */
+		redefined?: Tool[];
 	};
 	/** Present when the request kept a stable effort (`supportsPerMessageEffort`); `null` = API default. */
 	effort?: { topLevel: AnthropicOutputEffort | null; tail: AnthropicOutputEffort | null };
@@ -1793,6 +1819,8 @@ export interface ResponsesToolControls {
 	declared: string[];
 	/** Tools this request added in an `additional_tools` item placed right before its response. */
 	added: string[];
+	/** Tools that item defined again, as sent, so later requests replay them. */
+	redefined?: Tool[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -2400,6 +2428,11 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * The definitions the transcript's requests first declared for tools redefined since. A provider that can
+	 * redefine tools (`toolRedefinition`) keeps declaring these and sends the newer definition after the history.
+	 */
+	supersededTools?: Tool[];
 	/**
 	 * Set on the wire copy of a request once the markup its reply is parsed for has been defused
 	 * (`utils/tool-markup-defuse.ts`): no later layer defuses it again, and whoever set it restores the reply.
