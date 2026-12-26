@@ -181,7 +181,10 @@ mod background {
 	use std::{ffi::c_void, time::Duration};
 
 	use windows_sys::Win32::{
-		Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, WPARAM},
+		Foundation::{
+			ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, POINT,
+			WPARAM,
+		},
 		UI::{
 			Input::KeyboardAndMouse::{
 				IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyExW, VK_BACK, VK_CAPITAL, VK_CONTROL,
@@ -300,20 +303,30 @@ mod background {
 	}
 
 	fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> CoreResult<()> {
+		if post_if_open(hwnd, message, wparam, lparam)? {
+			Ok(())
+		} else {
+			Err(DesktopError::input_failed(format!(
+				"PostMessageW failed with Win32 error {ERROR_INVALID_WINDOW_HANDLE}"
+			)))
+		}
+	}
+
+	/// Posts a message, or returns `false` when `hwnd` no longer exists.
+	fn post_if_open(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> CoreResult<bool> {
 		control::check()?;
 		// SAFETY: Win32 copies these scalar message parameters into the validated
 		// target's queue and retains no borrowed memory.
 		if unsafe { PostMessageW(hwnd, message, wparam, lparam) } != 0 {
-			Ok(())
-		} else {
-			// SAFETY: GetLastError has no preconditions and is read immediately.
-			let error = unsafe { GetLastError() };
-			let message = format!("PostMessageW failed with Win32 error {error}");
-			Err(if error == ERROR_ACCESS_DENIED {
-				DesktopError::permission_denied(message)
-			} else {
-				DesktopError::input_failed(message)
-			})
+			return Ok(true);
+		}
+		// SAFETY: GetLastError has no preconditions and is read immediately.
+		let error = unsafe { GetLastError() };
+		let message = format!("PostMessageW failed with Win32 error {error}");
+		match error {
+			ERROR_INVALID_WINDOW_HANDLE => Ok(false),
+			ERROR_ACCESS_DENIED => Err(DesktopError::permission_denied(message)),
+			_ => Err(DesktopError::input_failed(message)),
 		}
 	}
 
@@ -696,6 +709,19 @@ mod background {
 		/// ([`ensure_unmodified`]), so Alt is never down and no transition is a
 		/// `WM_SYSKEY*` message.
 		fn transition(&self, vk: u16, down: bool) -> CoreResult<()> {
+			let (message, lparam) = self.message(vk, down);
+			post(self.hwnd, message, usize::from(vk), lparam)
+		}
+
+		/// Releases a key [`KEY_GAP`] after its press. A window gone so soon was
+		/// most likely closed by the press, as Return does a dialog, and none is
+		/// left holding the key.
+		fn release_tap(&self, vk: u16) -> CoreResult<()> {
+			let (message, lparam) = self.message(vk, false);
+			control::cleanup(|| post_if_open(self.hwnd, message, usize::from(vk), lparam)).map(drop)
+		}
+
+		fn message(&self, vk: u16, down: bool) -> (u32, LPARAM) {
 			// SAFETY: MapVirtualKeyExW is a pure scalar lookup in the receiving
 			// layout.
 			let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, self.layout) } & 0xff;
@@ -706,12 +732,7 @@ mod background {
 			if !down {
 				bits |= (1 << 30) | (1 << 31);
 			}
-			post(
-				self.hwnd,
-				if down { WM_KEYDOWN } else { WM_KEYUP },
-				usize::from(vk),
-				i32::from_ne_bytes(bits.to_ne_bytes()) as isize,
-			)
+			(if down { WM_KEYDOWN } else { WM_KEYUP }, i32::from_ne_bytes(bits.to_ne_bytes()) as isize)
 		}
 
 		fn emit(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
@@ -723,22 +744,10 @@ mod background {
 
 		/// [`Self::emit`] for a key released [`KEY_GAP`] after its press.
 		fn tap(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
-			let sent = self.emit(key, direction);
 			match direction {
-				KeyDirection::Press => sent,
-				KeyDirection::Release => self.closed_by_press(sent),
+				KeyDirection::Press => self.key(key, true),
+				KeyDirection::Release => self.release_tap(virtual_key(key, self.layout)?.0),
 			}
-		}
-
-		/// Lets the key-up of a tap fail because its window is gone: so soon
-		/// after, the press most likely closed it, as Return does a dialog, and
-		/// no window is left holding the key.
-		fn closed_by_press(&self, released: CoreResult<()>) -> CoreResult<()> {
-			// SAFETY: IsWindow validates the handle.
-			if released.is_err() && unsafe { IsWindow(self.hwnd) } == 0 {
-				return Ok(());
-			}
-			released
 		}
 
 		fn key(&self, key: KeyName, down: bool) -> CoreResult<()> {
@@ -877,9 +886,7 @@ mod background {
 					TextUnit::Enter => {
 						emitter.transition(VK_RETURN, true)?;
 						let result = control::sent_gap_wait(KEY_GAP, sent);
-						let release = emitter
-							.closed_by_press(control::cleanup(|| emitter.transition(VK_RETURN, false)));
-						super::completed(result, release)?;
+						super::completed(result, emitter.release_tap(VK_RETURN))?;
 						control::sent_gap_wait(KEY_GAP + ENTER_SETTLE, sent)?;
 					},
 					TextUnit::Char(character) => {
@@ -902,8 +909,8 @@ mod background {
 			UI::{
 				HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
 				WindowsAndMessaging::{
-					BS_OWNERDRAW, BS_PUSHBUTTON, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow,
-					WS_VISIBLE,
+					BS_OWNERDRAW, BS_PUSHBUTTON, DefWindowProcW, DestroyWindow, GWLP_WNDPROC, GetParent,
+					SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WS_VISIBLE,
 				},
 			},
 		};
@@ -927,17 +934,47 @@ mod background {
 			}
 		}
 
+		/// A field whose window closes when it reads a Return, as a dialog's
+		/// does.
+		unsafe extern "system" fn closing_field(
+			hwnd: HWND,
+			message: u32,
+			wparam: WPARAM,
+			lparam: LPARAM,
+		) -> isize {
+			// SAFETY: this fixture owns both windows; the arguments are the
+			// procedure's own.
+			unsafe {
+				if message == WM_KEYDOWN && wparam == usize::from(VK_RETURN) {
+					DestroyWindow(GetParent(hwnd));
+					return 0;
+				}
+				DefWindowProcW(hwnd, message, wparam, lparam)
+			}
+		}
+
 		#[test]
-		fn only_a_tapped_key_may_lose_its_window_before_the_release() {
-			let hwnd = button_parent();
-			let mut emitter = KeyEmitter { hwnd, layout: std::ptr::null_mut() };
-			emitter.tap(KeyName::Enter, KeyDirection::Press).unwrap();
-			// SAFETY: this thread owns the window.
-			unsafe { DestroyWindow(hwnd) };
-			emitter.tap(KeyName::Enter, KeyDirection::Release).unwrap();
-			// A held key's release still says the hold lost its window.
-			assert!(emitter.emit(KeyName::Enter, KeyDirection::Release).is_err());
-			assert!(emitter.tap(KeyName::Enter, KeyDirection::Press).is_err());
+		fn a_return_that_closes_its_window_succeeds_unless_more_was_to_follow() {
+			let fixture = ButtonThread::new();
+			let into_dialog = |input: fn(&str, Option<HWND>) -> CoreResult<()>| {
+				let (parent, field) = fixture.run(|| {
+					let parent = button_parent();
+					let field = button(parent, "STATIC", 0);
+					// SAFETY: this thread owns the field.
+					unsafe {
+						SetWindowLongPtrW(field, GWLP_WNDPROC, closing_field as *const () as isize)
+					};
+					(parent as usize, field as usize)
+				});
+				input(&parent.to_string(), Some(field as HWND))
+			};
+			into_dialog(|id, field| type_text(id, "name\n", field)).unwrap();
+			into_dialog(|id, field| key_chord(id, &[KeyName::Enter], field)).unwrap();
+			into_dialog(|id, field| type_text(id, "name\nmore", field)).unwrap_err();
+			into_dialog(|id, field| {
+				hold_keys(id, &[KeyName::Enter], Duration::from_millis(200), field)
+			})
+			.unwrap_err();
 		}
 
 		#[test]
