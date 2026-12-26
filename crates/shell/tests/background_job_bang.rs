@@ -97,18 +97,36 @@ wait "$absent"; a=$?
 PATH="$dir" yes --version >/dev/null & nonexec=$!
 wait "$nonexec"; n=$?
 /bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/yes" '#!/bin/sh' 'exit 19'
-/bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/timeout" '#!/bin/sh' 'exit 21'
-/bin/chmod +x "$dir/yes" "$dir/timeout"
+/bin/chmod +x "$dir/yes"
 PATH="$dir" yes --version >/dev/null; fg=$?
 PATH="$dir" yes --version >/dev/null & external=$!
 wait "$external"; bg=$?
-PATH="$dir" timeout 1 printf 'foreground timeout\n'
-PATH="$dir" timeout 1 printf 'should not print\n' & wrapped=$!
-wait "$wrapped"; timeout_status=$?
 [ "$absent" -ge 1073741824 ] && [ "$nonexec" -ge 1073741824 ] &&
-[ "$external" -lt 1073741824 ] && [ "$wrapped" -lt 1073741824 ] &&
-printf 'statuses=%s,%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg" "$timeout_status""#,
-		"foreground timeout\nstatuses=0,0,0,19,21\n",
+[ "$external" -lt 1073741824 ] &&
+printf 'statuses=%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg""#,
+		"statuses=0,0,0,19\n",
+	)])
+	.await;
+}
+
+/// `timeout`'s operand is a shell command line, so a backgrounded `timeout`
+/// must stay the tool: `PATH`'s program execs its operand and cannot run a
+/// function or one of pi's own builtins (`timeout 30 pidwait -p "$pid"`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backgrounded_timeout_runs_its_operand_as_a_shell_command() {
+	// A child `sh` writes the script the fake program runs, for the reason
+	// `omp_shell::testkit::program` gives.
+	assert_shell_outputs(&[(
+		r#"dir=$(/usr/bin/mktemp -d) || exit
+trap 'rm -rf "$dir"' EXIT
+/bin/sh -c 'printf "%s\n" "$2" "$3" > "$1"' sh "$dir/timeout" '#!/bin/sh' 'printf "external\n"'
+/bin/chmod +x "$dir/timeout"
+f(){ printf 'function\n'; }
+PATH="$dir" timeout 5 f & p=$!
+wait "$p"; s=$?
+printf 'status=%s\n' "$s"
+[ "$p" -ge 1073741824 ] && printf 'in-process\n'"#,
+		"function\nstatus=0\nin-process\n",
 	)])
 	.await;
 }
