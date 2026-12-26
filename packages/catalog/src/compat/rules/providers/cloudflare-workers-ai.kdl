@@ -28,7 +28,9 @@ provider "cloudflare-workers-ai" {
 		}
 	}
 
-	models "*" {
-		kind "judge"
+	on-api "workers-ai-systemone" {
+		models "*" {
+			kind "judge"
+		}
 	}
 }

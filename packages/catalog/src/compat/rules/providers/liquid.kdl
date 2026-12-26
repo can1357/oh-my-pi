@@ -44,7 +44,9 @@ provider "liquid" {
 		}
 	}
 
-	models "*" {
-		kind "judge"
+	on-api "liquid-systemone" {
+		models "*" {
+			kind "judge"
+		}
 	}
 }

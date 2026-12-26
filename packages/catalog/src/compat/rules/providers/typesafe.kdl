@@ -54,7 +54,9 @@ provider "typesafe" {
 		}
 	}
 
-	models "*" {
-		kind "judge"
+	on-api "typesafe" {
+		models "*" {
+			kind "judge"
+		}
 	}
 }

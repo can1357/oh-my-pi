@@ -154,10 +154,10 @@ describe("ModelRegistry", () => {
 		return new ModelRegistry(authStorage, modelsJsonPath, options);
 	}
 
-	async function createFromYaml(providers: Providers): Promise<ModelRegistry> {
+	async function createFromYaml(providers: Providers, options?: RegistryOptions): Promise<ModelRegistry> {
 		const modelsPath = path.join(tempDir, "models.yml");
 		await Bun.write(modelsPath, Bun.YAML.stringify({ providers }));
-		return new ModelRegistry(authStorage, modelsPath);
+		return new ModelRegistry(authStorage, modelsPath, options);
 	}
 
 	/** Checks `provider/id`'s window, then flips extended context before each further expected window. */
@@ -197,6 +197,47 @@ describe("ModelRegistry", () => {
 			expect(registry.find("web", "duckduckgo")).toMatchObject({ kind: "search" });
 			expect(registry.find("typesafe", "jev-latest")).toMatchObject({ kind: "judge" });
 		});
+
+		test.each(["static", "discovery"] as const)(
+			"%s local chat models coexist with built-in runners",
+			async source => {
+				const localIds = ["qwen3-coder-30b", "qwen4-35b-a3b-ud-q4_k_xl", "lfm2-24b", "whisper-large-v3"];
+				const localUrl = "https://local.example.com/v1";
+				const webUrl = "https://web.example.com/v1";
+				const { fetch } = routes({ [`${localUrl}/models`]: listing(...localIds) });
+				const registry = await createFromYaml(
+					{
+						local:
+							source === "static"
+								? customProvider("openai-completions", localUrl, ...localIds)
+								: discoveryProvider("openai-models-list", localUrl),
+						web: customProvider("openai-completions", webUrl, "chat-model"),
+					},
+					{ fetch },
+				);
+				if (source === "discovery") await registry.refreshProvider("local", "online");
+
+				const chat = registry.getAll();
+				for (const id of localIds) {
+					expect(chat).toContainEqual(
+						expect.objectContaining({ provider: "local", id, api: "openai-completions" }),
+					);
+				}
+				expect(chat).toContainEqual(
+					expect.objectContaining({ provider: "web", id: "chat-model", api: "openai-completions" }),
+				);
+				const all = registry.getAll("all");
+				for (const [provider, api] of [
+					["local", "local-inference"],
+					["web", "web-search"],
+				] as const) {
+					for (const seed of getBundledModels(provider).filter(model => model.api === api)) {
+						expect(all).toContainEqual(expect.objectContaining({ provider, id: seed.id, api, kind: seed.kind }));
+					}
+					expect(chat.some(model => model.provider === provider && model.api === api)).toBe(false);
+				}
+			},
+		);
 
 		test("all and kind pools expose keyless runners and authenticated TypeSafe models", () => {
 			let allowTypeSafeAuth = false;
