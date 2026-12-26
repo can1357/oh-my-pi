@@ -189,6 +189,8 @@ export type RpcCommand =
 			suggestion: string;
 			accepted: boolean;
 	  }
+	// Whole-prompt prediction from the live session context
+	| { id?: string; type: "predict_prompt"; alternatives?: boolean; expectedLeafId?: string }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
 	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
@@ -740,6 +742,7 @@ export type RpcResponse =
 	// Word prediction
 	| { id?: string; type: "response"; command: "predict_word"; success: true; data: { suffix: string | null } }
 	| { id?: string; type: "response"; command: "predict_word_feedback"; success: true }
+	| { id?: string; type: "response"; command: "predict_prompt"; success: true; data: { suggestions: string[] } }
 
 	// Side questions (/btw)
 	| { id?: string; type: "response"; command: "btw"; success: true; data: { record: RpcBtwHistoryRecord } }

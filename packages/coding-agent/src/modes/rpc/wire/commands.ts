@@ -437,6 +437,16 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { text: "string", cursor: "number.integer", suggestion: "string", accepted: "boolean" },
 	},
 	{
+		name: "predict_prompt",
+		doc: "Predict the user's likely next message from the current session context; returns an empty list when skipped, busy, stale, or cancelled.",
+		params: {
+			"alternatives?": doc("boolean", "Return up to four distinct alternatives (most likely first) instead of one."),
+			"expectedLeafId?": doc("string", "Only predict when the session leaf still matches this entry id."),
+		},
+		result: { suggestions: "string[]" },
+		unwrap: "suggestions",
+	},
+	{
 		name: "btw",
 		doc: "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
 		params: {

@@ -1376,6 +1376,19 @@ export class RpcClient {
 	}
 
 	/**
+	 * Predict the user's likely next message from the live session context.
+	 * Returns an empty array when skipped, busy, stale, or cancelled.
+	 */
+	async predictPrompt(options: { alternatives?: boolean; expectedLeafId?: string } = {}): Promise<string[]> {
+		const response = await this.#send({
+			type: "predict_prompt",
+			...(options.alternatives === undefined ? {} : { alternatives: options.alternatives }),
+			...(options.expectedLeafId === undefined ? {} : { expectedLeafId: options.expectedLeafId }),
+		});
+		return this.#getData<{ suggestions: string[] }>(response).suggestions;
+	}
+
+	/**
 	 * Get one stable, byte-bounded message page.
 	 */
 	async getMessagesPage(options: RpcMessagesPageOptions = {}): Promise<RpcMessagesPage> {

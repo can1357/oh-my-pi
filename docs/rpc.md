@@ -328,6 +328,25 @@ Send `predict_word_feedback` with the `text` and `cursor` at which a
 suggestion was shown: `accepted: true` when the user took it, `false` when
 they typed past it. Feedback tunes the engine's learned state.
 
+### Prompt prediction
+
+- `{ id?, type: "predict_prompt", alternatives?: boolean, expectedLeafId?: string }` → `data: { suggestions: string[] }`
+
+Predicts the user's likely next message(s) from the active session context via an
+ephemeral side turn that reuses the main session's prompt prefix and cache
+(omitting `tools: false` while still enforcing zero tool rounds), runs with
+`minimizeEffort: true`, and journals usage under `composer-prediction`.
+
+- `alternatives`: when `true`, returns up to four distinct suggestions (most likely first); otherwise returns at most one.
+- `expectedLeafId`: optional staleness guard; returns `suggestions: []` without calling the model when the session leaf no longer matches.
+
+`predict_prompt` is dispatched concurrently like `predict_word`, so a slow
+prediction never blocks ordinary commands or prompts. A newer `predict_prompt`,
+any new input/abort/session-change command (`prompt`, `steer`, `follow_up`,
+`abort`, `new_session`, `switch_session`, `open_session`, `fork`,
+`navigate_tree`, `clear_context`, `compact`, etc.), `agent_start`, or shutdown
+cancels any in-flight prediction and causes it to return `suggestions: []`.
+
 ### Side questions
 
 - `{ id?, type: "btw", question: string, recordId?: string, inject?: boolean }` → `data: { record: BtwHistoryRecord }`
