@@ -162,6 +162,10 @@ pub(super) fn target(
 			) {
 			return Err(TargetError::NoSuchJob);
 		}
+		if ctx.k.runs_in_source(ctx.cx.store, job) {
+			let pid = job.pid().to_string();
+			return target(ctx, pid.as_bytes(), send, zsh);
+		}
 		// bash `kill_pid`: continuing a stopped job by `kill` acts like `bg`
 		// (the job runs, the current job stays).
 		if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
@@ -181,7 +185,12 @@ pub(super) fn target(
 	let named = u32::try_from(pid)
 		.ok()
 		.filter(|&p| p > 0)
-		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)));
+		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)))
+		// No vproc runs such a job here: the pid is its program's own.
+		.filter(|&v| {
+			let job = ctx.vp.jobs.by_vpid(v);
+			!job.is_some_and(|j| ctx.k.runs_in_source(ctx.cx.store, j))
+		});
 	let live = named.filter(|&v| {
 		let st = ctx.k.proc_state(ctx.cx.store, v);
 		// `$!` of a job disowned before the scheduler adopted it is known

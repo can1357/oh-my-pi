@@ -594,8 +594,9 @@ pub struct Job {
 	/// `J_NOHUP`).
 	pub nohup:     bool,
 	/// Copied from the parent shell into a command substitution (or a
-	/// `jobs` pipeline stage): listed, but not a child of this vproc. Never
-	/// set in the root shell's table.
+	/// `jobs` pipeline stage): listed, but not a child of this vproc. In the
+	/// root shell's table only for a job that runs in the shell this one was
+	/// forked from ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)).
 	pub inherited: bool,
 	/// Working directory it started in (`(wd: …)` when it differs).
 	pub wd:        BString,

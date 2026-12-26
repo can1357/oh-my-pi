@@ -898,6 +898,17 @@ impl Kernel {
 		}
 	}
 
+	/// Whether `job` runs in the shell this one was forked from
+	/// ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)): listed, with
+	/// no vproc here to wait for or to signal.
+	pub fn runs_in_source(
+		&mut self,
+		store: &mut dyn StateStore,
+		job: &crate::bash::store::Job,
+	) -> bool {
+		job.inherited && self.proc_state(store, job.vpid).is_none()
+	}
+
 	/// Whether `vp` started child vproc `vpid` (its record names `vp` as
 	/// parent): a subshell copies `$!`, not its parent's children.
 	pub fn started(&mut self, store: &mut dyn StateStore, vp: Vpid, vpid: Vpid) -> bool {
@@ -1820,6 +1831,15 @@ impl Shell {
 		for fd in 0..3 {
 			fds.set(fd, fresh.get(fd).cloned());
 		}
+	}
+
+	/// The root's own jobs that have not ended.
+	pub(crate) fn live_jobs(&self) -> impl Iterator<Item = (JobId, Vpid)> {
+		self.procs[0]
+			.jobs
+			.iter()
+			.filter(|j| !j.inherited && !matches!(j.state, proc::JobState::Done(_)))
+			.map(|j| (j.id, j.vpid))
 	}
 
 	/// Whether root option `opt` is on between runs. A store failure reads as

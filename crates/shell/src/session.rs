@@ -78,9 +78,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	bash::{
-		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobToken,
-		Lineage, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script, Shell,
-		ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
+		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobId,
+		JobToken, Lineage, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script,
+		Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, Vpid, VprocSel,
 		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
 	commands::SessionCommands,
@@ -360,7 +360,8 @@ impl Image {
 }
 
 /// The [`Image`] a [`Session`] published at its last command boundary, with
-/// the fork changes adopted since ([`LatestImage::adopt`]).
+/// the fork changes adopted since ([`LatestImage::adopt`]) and the jobs that
+/// ended since.
 ///
 /// Boundaries are its creation and the end of each command. Readable while a
 /// command runs: pi forks a busy session from it. Cheap to clone; clones share
@@ -430,6 +431,19 @@ impl LatestImage {
 	/// boundary.
 	fn publish(&self, store: &mut MemStore) {
 		self.slot.lock().publish(store);
+	}
+
+	/// Bring job `id`, run by `vpid`, up to date while a command runs.
+	fn publish_job(&self, store: &MemStore, id: JobId, vpid: Vpid) {
+		let mut latest = self.slot.lock();
+		let image = Arc::make_mut(&mut latest.image.0);
+		for key in [Key::Job(id), Key::Proc(vpid)] {
+			match store.record(key) {
+				// The record came from a store under this key, so it fits.
+				Some(record) => drop(image.put_out_of_band(key, record.clone())),
+				None => image.del_out_of_band(key),
+			}
+		}
 	}
 
 	/// [`Self::publish`] when changes were adopted since the last boundary
@@ -618,8 +632,8 @@ impl Session {
 	/// variables, functions, options and working directory are the image's,
 	/// so [`SessionConfig::env`] only configures pi's commands and
 	/// [`SessionConfig::cwd`] is unused. Background jobs the image lists as
-	/// running belong to the source session; here they are done (status
-	/// 137). `$RANDOM` is reseeded.
+	/// running belong to the source session: listed here, but not waitable.
+	/// `$RANDOM` is reseeded.
 	///
 	/// # Errors
 	///
@@ -683,7 +697,7 @@ impl Session {
 			},
 			Some(image) => {
 				let mut store = MemStore::clone(&image.0);
-				let opts = RestoreOpts { reseed_random: true, ..RestoreOpts::default() };
+				let opts = RestoreOpts { reseed_random: true, fork: true, ..RestoreOpts::default() };
 				let (shell, _) =
 					Shell::restore(&engine, &mut Cx { host: &mut host, store: &mut store }, opts)
 						.map_err(SessionError::Restore)?;
@@ -704,6 +718,7 @@ impl Session {
 			children: children.clone(),
 			tools,
 			image: image.clone(),
+			live_jobs: Vec::new(),
 		};
 		let driver = runtime.spawn(driver.serve()).abort_handle();
 		let jobs = Arc::new(jobs);
@@ -1007,6 +1022,8 @@ struct Driver {
 	tools:       ToolCalls,
 	/// Updated at the end of each command.
 	image:       LatestImage,
+	/// The jobs `image` lists as running.
+	live_jobs:   Vec<(JobId, Vpid)>,
 }
 
 impl Drop for Driver {
@@ -1237,6 +1254,8 @@ impl Driver {
 		self.host.close_touch_routes();
 		self.restore_overlay(saved);
 		self.image.publish(&mut self.store);
+		self.live_jobs.clear();
+		self.live_jobs.extend(self.shell.live_jobs());
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
@@ -1300,9 +1319,20 @@ impl Driver {
 	}
 
 	fn step(&mut self, budget: Budget) -> Step {
-		self
+		let step = self
 			.shell
-			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget)
+			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget);
+		// A fork taken during a command starts from the state before it, but
+		// must not list a job that ended meanwhile as running.
+		self.live_jobs.retain(|&(id, vpid)| {
+			let live =
+				matches!(self.store.record(Key::Proc(vpid)), Some(Record::Proc { status: None, .. }));
+			if !live {
+				self.image.publish_job(&self.store, id, vpid);
+			}
+			live
+		});
+		step
 	}
 
 	/// Suspend until the shell may make progress, a job or cancel request

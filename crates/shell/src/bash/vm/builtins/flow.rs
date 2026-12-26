@@ -592,6 +592,14 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		} else if a.starts_with(b"%") {
 			match super::jobs::spec(ctx, a) {
 				Ok(n) => {
+					if let Some(job) = ctx.vp.jobs.get(n)
+						&& ctx.k.runs_in_source(ctx.cx.store, job)
+					{
+						let pid = job.pid();
+						ctx.usage(format!("pid {pid} is not a child of this shell"));
+						status = 127;
+						continue;
+					}
 					let job = ctx.vp.jobs.get(n).map(|j| (j.vpid, j.state));
 					if let Some((_, crate::bash::vm::proc::JobState::Stopped(_))) = job {
 						ctx.diag(Diag::Warning {
@@ -632,6 +640,7 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 			.jobs
 			.get(n)
 			.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
+			.filter(|j| !ctx.k.runs_in_source(ctx.cx.store, j))
 			.map(|j| j.vpid),
 		_ => None,
 	};
@@ -676,7 +685,7 @@ fn is_child(ctx: &mut Ctx<'_, '_>, pid: Vpid) -> bool {
 /// `wait` without operands: every running job (bash
 /// `wait_for_background_pids`); with job control a stopped job is skipped
 /// with a warning. A command substitution's copies of its parent's jobs
-/// are not its children.
+/// are not its children; those a fork's source shell runs are left alone.
 fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	let control = super::jobs::active(ctx)?;
 	let foreign: Vec<u32> = ctx
@@ -684,15 +693,18 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 		.jobs
 		.iter()
 		.filter(|j| j.inherited && j.state == crate::bash::vm::proc::JobState::Running)
+		.filter(|j| !ctx.k.runs_in_source(ctx.cx.store, j))
 		.map(crate::bash::vm::proc::Job::pid)
 		.collect();
 	for pid in foreign {
 		ctx.usage(format!("pid {pid} is not a child of this shell"));
 	}
-	ctx.vp.jobs.remove_where(|j| j.inherited);
+	ctx.vp
+		.jobs
+		.remove_where(|j| j.inherited && !ctx.k.runs_in_source(ctx.cx.store, j));
 	let mut list = Vec::new();
 	let mut stopped = Vec::new();
-	for job in ctx.vp.jobs.iter() {
+	for job in ctx.vp.jobs.iter().filter(|j| !j.inherited) {
 		match job.state {
 			crate::bash::vm::proc::JobState::Stopped(_) if control => {
 				stopped.push((job.number, job.pid()));
@@ -761,6 +773,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 				None => super::jobs::spec(ctx, a)
 					.ok()
 					.and_then(|n| ctx.vp.jobs.get(n))
+					.filter(|j| !ctx.k.runs_in_source(ctx.cx.store, j))
 					.map(|j| j.vpid),
 			};
 			match found {

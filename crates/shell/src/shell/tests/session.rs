@@ -1487,6 +1487,62 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 	assert_eq!(run_ok(&shell, "printf %s \"$PI_FORK_VAR\"").await, "during");
 }
 
+/// A fork of a busy shell lists the jobs that shell still runs as running. It
+/// cannot wait for them, and can signal only one that is a program.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	run_ok(&shell, "serve() { sleep 60; }; serve api & /bin/sleep 60 &").await;
+	let owner = run_held(&shell, ":", &gate).await;
+	for (command, expected) in [
+		("jobs | grep -c Running", "2\n"),
+		("wait %1 2> /dev/null; echo $?", "127\n"),
+		("wait $! 2> /dev/null; echo $?", "127\n"),
+		("wait -n %1 2> /dev/null; echo $?", "127\n"),
+		("wait -n; echo $?", "127\n"),
+		// Its own job is all a plain `wait` waits for, without a complaint.
+		("(exit 3) & wait; echo $?; jobs | grep -c Running", "0\n2\n"),
+		("kill %1 2> /dev/null; echo $?", "1\n"),
+		("kill -0 %2 && kill -0 $! && kill %2; echo $?", "0\n"),
+	] {
+		let seen = time::timeout(Duration::from_secs(5), run_ok(&shell.fork(), command))
+			.await
+			.unwrap_or_else(|_| panic!("{command} hung"));
+		assert_eq!(seen, expected, "{command}");
+	}
+	release_held(owner, &gate).await;
+	assert_eq!(run_ok(&shell, "wait %2; echo $?; kill %1; wait %1; echo $?").await, "143\n143\n");
+}
+
+/// A job that ends while the shell is busy has ended in the next fork too,
+/// with its status; one the running command waited for is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_ended_during_the_running_command() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	let wait_for_go = "while [ ! -e go ]; do sleep 0.01; done";
+	run_ok(&shell, &format!("cd {cwd}; ({wait_for_go}; exit 3) & ({wait_for_go}; exit 4) &")).await;
+	let owner = run_held(
+		&shell,
+		"set_by_owner=1; : > go; wait %2; while [ \"$(jobs -r)\" ]; do :; done",
+		&gate,
+	)
+	.await;
+	let seen =
+		run_ok(&shell.fork(), r"jobs | grep -c '^\['; wait %1; echo $? ${set_by_owner-unset}").await;
+	release_held(owner, &gate).await;
+	assert_eq!(seen, "1\n3 unset\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
+}
+
 /// `adopt` carries what a fork of a busy shell set back into it: forks taken
 /// afterwards see it at once, the shell takes it when its command ends, a
 /// name both changed keeps the value of the command that ended last, and the
