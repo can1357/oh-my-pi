@@ -33,9 +33,8 @@ export interface ContextSavingsEstimate {
 /** Real sessions satisfy this view without wrapping or copying their state. */
 export interface ContextUsageSession extends NonMessageTokenSource {
 	readonly model: Model | undefined;
-	readonly agent: {
+	readonly agent: NonNullable<NonMessageTokenSource["agent"]> & {
 		readonly tokenizer: Tokenizer;
-		readonly state?: { readonly tools?: readonly ContextTool[] };
 	};
 	readonly messages?: AgentMessage[];
 	getContextBreakdown?():
@@ -191,14 +190,50 @@ export function claimPromptSources(
 	return { byBlock, left };
 }
 
+export interface ContextTokenDetail {
+	readonly name: string;
+	readonly tokens: number;
+}
+
+export interface ContextUsageDetails {
+	readonly tools: readonly ContextTokenDetail[];
+	readonly skills: readonly ContextTokenDetail[];
+}
+
+function compareTokenDetails(left: ContextTokenDetail, right: ContextTokenDetail): number {
+	return right.tokens - left.tokens || left.name.localeCompare(right.name);
+}
+
+/** Per-skill tokens for the skill sources {@link claimPromptSources} attributes, matching the Skills category. */
+function estimateSkillsTokenDetails(session: NonMessageTokenSource, tokenizer: Tokenizer): ContextTokenDetail[] {
+	const systemPromptParts = session.systemPrompt ?? EMPTY_STRING_PARTS;
+	const { byBlock } = claimPromptSources(systemPromptParts, session.systemPromptSources);
+	const details: ContextTokenDetail[] = [];
+	for (const [index, sources] of byBlock) {
+		const block = systemPromptParts[index] ?? "";
+		for (const source of sources) {
+			if (source.kind !== "skills") continue;
+			details.push({ name: source.label, tokens: tokenizer.countTokens(block.slice(source.start, source.end)) });
+		}
+	}
+	return details;
+}
+
 type ToolSchemaSource = readonly ContextTool[];
+
+interface ToolSchemaTokenEstimate {
+	tools: ToolSchemaSource;
+	revision: number;
+	sourceRevision: number;
+	pruneDescriptions: boolean;
+	normalized: boolean;
+	tokens: number;
+	details?: readonly ContextTokenDetail[];
+}
 
 interface ToolSchemaTokenCache {
 	revision: number;
-	byTokenizer: WeakMap<
-		Tokenizer,
-		{ revision: number; sourceRevision: number; pruneDescriptions: boolean; normalized: boolean; tokens: number }
-	>;
+	byTokenizer: WeakMap<Tokenizer, ToolSchemaTokenEstimate>;
 }
 
 /**
@@ -326,11 +361,11 @@ export interface ToolSchemaEstimateOptions extends Pick<ToolSchemaFragmentOption
  * live getters must either advance `sourceRevision` or call
  * {@link invalidateToolSchemaMetadata} when those inputs change.
  */
-export function estimateToolSchemaTokens(
+function estimateToolSchemas(
 	tools: ToolSchemaSource,
 	tokenizer: Tokenizer,
 	options: ToolSchemaEstimateOptions = {},
-): number {
+): ToolSchemaTokenEstimate {
 	const { sourceRevision = 0, pruneDescriptions = false, normalized = false } = options;
 	const cache = toolSchemaTokenCache(tools);
 	const cached = cache.byTokenizer.get(tokenizer);
@@ -340,7 +375,7 @@ export function estimateToolSchemaTokens(
 		cached.pruneDescriptions === pruneDescriptions &&
 		cached.normalized === normalized
 	)
-		return cached.tokens;
+		return cached;
 
 	const fragments = tools.flatMap(tool => toolSchemaFragments(tool, options).fragments);
 	const counter: SchemaTokenizer = tokenizer;
@@ -356,14 +391,39 @@ export function estimateToolSchemaTokens(
 		tokens = tokenizer.countTokens(fragments);
 		if (Object.isExtensible(counter)) counter[LAST_TOOL_SCHEMA_ESTIMATE] = { fragments, tokens };
 	}
-	cache.byTokenizer.set(tokenizer, {
+	const estimate: ToolSchemaTokenEstimate = {
+		tools,
 		revision: cache.revision,
 		sourceRevision,
 		pruneDescriptions,
 		normalized,
 		tokens,
-	});
-	return tokens;
+	};
+	cache.byTokenizer.set(tokenizer, estimate);
+	return estimate;
+}
+
+function estimateToolSchemaTokenDetails(
+	estimate: ToolSchemaTokenEstimate,
+	tokenizer: Tokenizer,
+): readonly ContextTokenDetail[] {
+	if (estimate.details) return estimate.details;
+
+	const details: ContextTokenDetail[] = [];
+	for (const tool of estimate.tools) {
+		const { fragments } = toolSchemaFragments(tool, estimate);
+		const name = typeof tool.name === "string" ? tool.name : "(unnamed)";
+		details.push({ name, tokens: tokenizer.countTokens(fragments) });
+	}
+	return (estimate.details = details.sort(compareTokenDetails));
+}
+
+export function estimateToolSchemaTokens(
+	tools: ToolSchemaSource,
+	tokenizer: Tokenizer,
+	options: ToolSchemaEstimateOptions = {},
+): number {
+	return estimateToolSchemas(tools, tokenizer, options).tokens;
 }
 
 /** Count schemas carried on every request, excluding server-side deferred catalogs. */
@@ -396,7 +456,7 @@ interface NonMessageTokenCache {
 	wireRef: WireTools | undefined;
 	modelRef: Model | undefined;
 	intentTracing: boolean | undefined;
-	toolsTokens: number;
+	toolEstimate: ToolSchemaTokenEstimate | undefined;
 	toolSchemasInContext: boolean;
 	pruneToolDescriptions: boolean;
 	toolsRevision: number;
@@ -463,12 +523,14 @@ function nonMessageTokenCacheEntry(
 		wireRef,
 		modelRef: model,
 		intentTracing,
-		toolsTokens: estimateContextToolSchemaTokens(normalized ?? toolsRef, tokenizer, model, {
-			// A normalized array is a snapshot, not a roster of live getters.
-			sourceRevision: normalized ? 0 : sourceRevision,
-			pruneDescriptions: pruneToolDescriptions,
-			normalized: normalized !== undefined,
-		}),
+		toolEstimate: toolSchemasInContext
+			? estimateToolSchemas(normalized ?? toolsRef, tokenizer, {
+					// A normalized array is a snapshot, not a roster of live getters.
+					sourceRevision: normalized ? 0 : sourceRevision,
+					pruneDescriptions: pruneToolDescriptions,
+					normalized: normalized !== undefined,
+				})
+			: undefined,
 		toolSchemasInContext,
 		pruneToolDescriptions,
 		toolsRevision,
@@ -487,7 +549,7 @@ export function computeSessionToolSchemaTokens(
 	tokenizer: Tokenizer,
 	sourceRevision = 0,
 ): number {
-	return nonMessageTokenCacheEntry(session, tokenizer, sourceRevision).toolsTokens;
+	return nonMessageTokenCacheEntry(session, tokenizer, sourceRevision).toolEstimate?.tokens ?? 0;
 }
 
 export function computeNonMessageTokens(
@@ -497,7 +559,8 @@ export function computeNonMessageTokens(
 ): number {
 	const entry = nonMessageTokenCacheEntry(session, tokenizer, sourceRevision);
 	if (entry.tokens !== undefined) return entry.tokens;
-	const tokens = tokenizer.countTokens(Array.from(entry.systemPromptRef, part => part ?? "")) + entry.toolsTokens;
+	const tokens =
+		tokenizer.countTokens(Array.from(entry.systemPromptRef, part => part ?? "")) + (entry.toolEstimate?.tokens ?? 0);
 	entry.tokens = tokens;
 	return tokens;
 }
@@ -517,7 +580,7 @@ export function computeNonMessageBreakdown(
 	const promptSourcesRef = session.systemPromptSources;
 	if (entry.breakdown && entry.promptSourcesRef === promptSourcesRef) return entry.breakdown;
 	entry.promptSourcesRef = promptSourcesRef;
-	const { toolsTokens } = entry;
+	const toolsTokens = entry.toolEstimate?.tokens ?? 0;
 	const systemPromptParts = session.systemPrompt ?? EMPTY_STRING_PARTS;
 	const { byBlock } = claimPromptSources(systemPromptParts, promptSourcesRef);
 	let skillsTokens = 0;
@@ -542,6 +605,19 @@ export function computeNonMessageBreakdown(
 	const breakdown = { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens, systemPromptTokens };
 	entry.breakdown = breakdown;
 	return breakdown;
+}
+
+/** Per-tool and per-skill estimates shown by `/context all`. */
+export function computeContextUsageDetails(
+	session: ContextUsageSession,
+	options: Pick<ContextUsageOptions, "sourceRevision"> = {},
+): ContextUsageDetails {
+	const tokenizer = session.agent.tokenizer;
+	const { toolEstimate } = nonMessageTokenCacheEntry(session, tokenizer, options.sourceRevision ?? 0);
+	return {
+		tools: toolEstimate ? estimateToolSchemaTokenDetails(toolEstimate, tokenizer) : [],
+		skills: estimateSkillsTokenDetails(session, tokenizer).sort(compareTokenDetails),
+	};
 }
 
 /**
