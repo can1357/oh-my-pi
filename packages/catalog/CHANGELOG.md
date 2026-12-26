@@ -6,6 +6,7 @@
 
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added `antigravity-cli` quota tier mappings (`gemini`, `argon`, `claude-gpt`) for per-counter quota scoping ([#22159](https://github.com/can1357/oh-my-pi/pull/22159) by [@pedropaulovc](https://github.com/pedropaulovc))
 
 ### Fixed
 

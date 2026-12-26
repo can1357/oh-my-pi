@@ -5,6 +5,7 @@
 ### Added
 
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- Added `/usage` and `omp usage` quota reporting and per-bucket credential ranking for `antigravity-cli` via `agy usage --json` ([#22159](https://github.com/can1357/oh-my-pi/pull/22159) by [@pedropaulovc](https://github.com/pedropaulovc))
 
 ### Fixed
 
