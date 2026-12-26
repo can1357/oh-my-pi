@@ -12833,6 +12833,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			openPlanReview: async () => false,
 			resolveToolApproval: () => false,
 			getPendingToolApprovals: () => [],
+			getApprovalMode: () => this.#tools.getApprovalMode(),
 			getContextUsage: () => this.getContextUsage(),
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(this),
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),

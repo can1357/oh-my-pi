@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can read the effective session approval mode with `ctx.getApprovalMode()` without waiting for a prompt ([#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
+
 ### Fixed
 
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
