@@ -1353,43 +1353,75 @@ describe("async result batch messages", () => {
 		expect(oldConsumerDetails.jobs.map(job => `${job.jobId}:${job.label ?? ""}`)).toEqual(["render-job:render task"]);
 	});
 
-	it("records dead-lettered owned jobs in the transcript when dispose cancels them", async () => {
-		const { manager, sessionManager } = await startSession({ agentId: "SubAgent" });
-		const appendSpy = vi.spyOn(sessionManager, "appendCustomMessageEntry");
-
+	it("a revived subagent sees only its own cancelled jobs in the persisted context", async () => {
+		await using temp = await TempDir.create("async-dead-letter-");
+		const saved = SessionManager.create(temp.path(), temp.path());
+		const { manager } = await startSession({ agentId: "SubAgent", sessionManager: saved });
+		await session.prompt("rebuild");
+		const sessionFile = saved.getSessionFile()!;
 		const never = Promise.withResolvers<string>();
-		manager.register(
-			"bash",
-			"long rebuild",
-			({ signal }) => untilAborted(signal, never.promise).then(() => "unreachable"),
-			{ id: "sub-job", ownerId: "SubAgent" },
-		);
-		expect(session.wakeSources !== undefined).toBe(true);
+		for (const [id, ownerId, label] of [
+			["sub-job", "SubAgent", "long rebuild"],
+			["foreign-job", "OtherAgent", "foreign work"],
+		] as const) {
+			manager.register("bash", label, ({ signal }) => untilAborted(signal, never.promise), {
+				id,
+				ownerId,
+			});
+		}
 
 		await session.dispose();
+		expect(manager.getJob("sub-job")?.status).toBe("cancelled");
+		expect(manager.getJob("foreign-job")?.status).toBe("running");
+		manager.cancelAll();
 		never.resolve("too late");
 
-		// The dead-letter record is appended to the transcript manager before
-		// the terminal write barrier seals it — a revived agent reads what was
-		// lost instead of confabulating job state.
-		const deadLetterCalls = appendSpy.mock.calls.filter(call => call[0] === ASYNC_JOBS_DEAD_LETTERED_TYPE);
-		expect(deadLetterCalls.length).toBe(1);
-		const [customType, content, display, details] = deadLetterCalls[0]!;
-		expect(customType).toBe(ASYNC_JOBS_DEAD_LETTERED_TYPE);
-		expect(display).toBe(false);
-		expect(content as string).toContain("1 owned background job(s)");
-		expect(content as string).toContain("sub-job");
-		expect(content as string).toContain("long rebuild");
-		expect(details).toMatchObject({ jobs: [{ id: "sub-job", type: "bash", label: "long rebuild" }] });
+		const revived = await SessionManager.open(sessionFile);
+		try {
+			expect(
+				revived
+					.getEntries()
+					.filter(entry => entry.type === "custom_message" && entry.customType === ASYNC_JOBS_DEAD_LETTERED_TYPE),
+			).toHaveLength(1);
+			const notices = revived
+				.buildSessionContext()
+				.messages.filter(
+					(message): message is CustomMessage =>
+						message.role === "custom" && message.customType === ASYNC_JOBS_DEAD_LETTERED_TYPE,
+				);
+			expect(notices).toHaveLength(1);
+			expect(notices[0]!.display).toBe(false);
+			expect(textOf(notices[0]!.content)).toContain("sub-job");
+			expect(textOf(notices[0]!.content)).toContain("long rebuild");
+			expect(textOf(notices[0]!.content)).not.toContain("foreign work");
+			expect(notices[0]!.details).toMatchObject({
+				jobs: [{ id: "sub-job", type: "bash", label: "long rebuild" }],
+			});
+		} finally {
+			await revived.close();
+		}
 	});
 
-	it("writes no dead-letter record when dispose has no pending owned jobs", async () => {
-		const { sessionManager } = await startSession({ agentId: "SubAgent" });
-		const appendSpy = vi.spyOn(sessionManager, "appendCustomMessageEntry");
+	it("revival contains no cancellation notice when teardown had no pending jobs", async () => {
+		await using temp = await TempDir.create("async-no-dead-letter-");
+		const saved = SessionManager.create(temp.path(), temp.path());
+		await startSession({ agentId: "SubAgent", sessionManager: saved });
+		await session.prompt("nothing pending");
+		const sessionFile = saved.getSessionFile()!;
 
 		await session.dispose();
 
-		const deadLetterCalls = appendSpy.mock.calls.filter(call => call[0] === ASYNC_JOBS_DEAD_LETTERED_TYPE);
-		expect(deadLetterCalls.length).toBe(0);
+		const revived = await SessionManager.open(sessionFile);
+		try {
+			expect(
+				revived
+					.buildSessionContext()
+					.messages.filter(
+						message => message.role === "custom" && message.customType === ASYNC_JOBS_DEAD_LETTERED_TYPE,
+					),
+			).toHaveLength(0);
+		} finally {
+			await revived.close();
+		}
 	});
 });

@@ -297,6 +297,7 @@ import planModeActivePrompt from "../prompts/system/plan-mode-active.md" with { 
 import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" with { type: "text" };
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
+import asyncJobsDeadLetteredTemplate from "../prompts/system/async-jobs-dead-lettered.md" with { type: "text" };
 import sessionStopBlockedPrompt from "../prompts/system/session-stop-blocked.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
 import sideChannelReadToolsReminder from "../prompts/system/side-channel-read-tools.md" with { type: "text" };
@@ -8853,14 +8854,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentId) {
 			const deadLettered = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }) ?? [];
 			if (deadLettered.length > 0) {
-				const lines = deadLettered.map(
-					job =>
-						`- ${job.id} (${job.type}) ${job.label} — cancelled by session teardown, completion dead-lettered`,
-				);
 				try {
 					this.sessionManager.appendCustomMessageEntry(
 						ASYNC_JOBS_DEAD_LETTERED_TYPE,
-						`Session teardown cancelled ${deadLettered.length} owned background job(s) before completion; their results will not be delivered:\n${lines.join("\n")}`,
+						prompt.render(asyncJobsDeadLetteredTemplate, { jobs: deadLettered }),
 						false,
 						{
 							jobs: deadLettered.map(job => ({
