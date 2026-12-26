@@ -453,7 +453,10 @@ export class FrameWriter {
 		if (!this.#started) return undefined;
 		if (frame.fullscreen) {
 			this.#deferred = undefined;
-			if (!this.#anchoring) this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
+			if (!this.#anchoring) {
+				this.#paintAlternate(frame.fullscreen, frame.cursor, "", true);
+				frame.onPresented?.();
+			}
 			return undefined;
 		}
 		this.#deferred = frame;
@@ -478,7 +481,9 @@ export class FrameWriter {
 			return undefined;
 		}
 		this.#deferred = undefined;
-		return this.#paintInline(frame, prefix);
+		const written = this.#paintInline(frame, prefix);
+		frame.onPresented?.();
+		return written;
 	}
 
 	/**
@@ -1387,6 +1392,7 @@ export class FrameWriter {
 		const cursor =
 			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + top, col: frame.cursor.col } : null;
 		this.#paintAlternate(rows, cursor, prefix, false);
+		frame.onPresented?.();
 	}
 
 	// ── resize ────────────────────────────────────────────────────────────
