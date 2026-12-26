@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { COMMITTED_HEAD_CUSTOM_TYPE, type ModelUsageRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -157,7 +158,7 @@ describe("AgentSession prompt-cache status", () => {
 		}
 	});
 
-	it.each([
+	it.each<{ name: string; replyUsage?: Usage; fallback?: boolean; record: () => void }>([
 		{ name: "part of the entry", record: () => recordSideTurn(usage({ cacheRead: 45_000 })) },
 		{
 			name: "all a reply reported cached but little of its prompt",
@@ -172,13 +173,19 @@ describe("AgentSession prompt-cache status", () => {
 			name: "another model's entry",
 			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { model: "claude-other" }),
 		},
-		{
-			name: "another thinking level's entry",
+		...(
+			[
+				["a thinking level", sm => sm.appendThinkingLevelChange("low")],
+				["a speed", sm => sm.appendServiceTierChange(null)],
+				["a model", sm => sm.appendModelChange("anthropic/claude-other")],
+			] satisfies [string, (sm: SessionManager) => void][]
+		).map(([setting, change]) => ({
+			name: `the entry of ${setting} switched to after the reply`,
 			record: () => {
-				session.sessionManager.appendThinkingLevelChange("low");
+				change(session.sessionManager);
 				recordSideTurn(usage({ cacheRead: 50_000 }));
 			},
-		},
+		})),
 		{
 			name: "the entry an earlier side turn wrote",
 			record: () => {
