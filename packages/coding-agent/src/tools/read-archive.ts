@@ -102,10 +102,20 @@ export async function readArchive(
 	let node = archive.getNode(archiveSubPath);
 	// A literal member containing `?` wins; only a miss admits a JSON query.
 	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
-	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
+	let jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
 	if (jsonTarget && jsonSelector) {
 		archiveSubPath = jsonTarget.jsonPath;
 		node = archive.getNode(archiveSubPath);
+	}
+	// A bare `?` selector on an archive root targets the sole decompressed stem
+	// member when present; containers (including a tar inside a compressed
+	// stream) keep the root node so the directory branch rejects the selector.
+	if (archiveSubPath === "" && resolvedArchivePath.jsonSelector) {
+		jsonSelector ??= resolvedArchivePath.jsonSelector;
+		if (archive.singleStreamMemberPath !== undefined) {
+			archiveSubPath = archive.singleStreamMemberPath;
+			node = archive.getNode(archiveSubPath);
+		}
 	}
 	if (!node && archiveSubPath) {
 		// `archive.zip:500` / `archive.zip:raw`: a subPath naming no member is a selector on the archive root.

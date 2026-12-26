@@ -69,6 +69,23 @@ const EXTENSION_TABLE: readonly (readonly [string, ArchiveFormat])[] = Object.en
  */
 export const ARCHIVE_EXTENSION_ALTERNATION = EXTENSION_TABLE.map(([ext]) => ext.replace(/\./g, "\\.")).join("|");
 
+const SINGLE_STREAM_FORMATS: ReadonlySet<ArchiveFormat> = new Set(["gz", "bz2", "xz", "zst", "Z", "lzma"]);
+
+/** Whether `format` is a compressed container (single-stream codec or `tar.<codec>`). */
+export function isCompressedArchiveFormat(format: ArchiveFormat): boolean {
+	return SINGLE_STREAM_FORMATS.has(format) || format.startsWith("tar.");
+}
+
+/**
+ * Single-stream compressor extensions (bare `.gz`, `.bz2`, `.xz`, `.zst`, `.z`, `.lzma`),
+ * as opposed to `tar.<codec>` compound containers. Used by `read` to admit bare
+ * JSON-selector queries (`example.json.gz?q=.ok`) against the sole decompressed member.
+ */
+export const SINGLE_STREAM_EXTENSION_ALTERNATION = [...SINGLE_STREAM_FORMATS]
+	.flatMap(format => FORMAT_EXTENSIONS[format])
+	.map(ext => `\\.${ext}`)
+	.join("|");
+
 /** Infer an archive format from a filesystem path's extension. */
 export function archiveFormatFromPath(filePath: string): ArchiveFormat | undefined {
 	const normalized = filePath.toLowerCase();
@@ -100,6 +117,11 @@ class BufferMember implements MemberSource {
 	async read(): Promise<Uint8Array> {
 		return this.#bytes;
 	}
+}
+
+/** Whether `entry` is the sole stem-named member emitted when a compressed stream is not a tar archive. */
+export function isSingleStreamMember(entry: ArchiveIndexEntry): boolean {
+	return entry.storage?.type === "member" && entry.storage.source instanceof BufferMember;
 }
 
 /** Index decompressed bytes as tar when they are one, else as a single stem-named member. */

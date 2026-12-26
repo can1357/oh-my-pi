@@ -5,6 +5,7 @@
 
 ### Added
 
+- Exported `isCompressedArchiveFormat`, `isSingleStreamMember`, `SINGLE_STREAM_EXTENSION_ALTERNATION`, and `ArchiveReader.singleStreamMemberPath` from `@oh-my-pi/pi-utils/ar` ([#24360](https://github.com/can1357/oh-my-pi/pull/24360) by [@eggpeat](https://github.com/eggpeat))
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
