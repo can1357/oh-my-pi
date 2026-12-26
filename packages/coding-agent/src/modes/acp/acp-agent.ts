@@ -410,7 +410,13 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 }
 
 type AcpLifetimeNotification = {
-	method: "_omp/compaction/start" | "_omp/compaction/end" | "_omp/retry/start" | "_omp/retry/end";
+	method:
+		| "_omp/compaction/start"
+		| "_omp/compaction/end"
+		| "_omp/retry/start"
+		| "_omp/retry/end"
+		| "_omp/extension/status"
+		| "_omp/extension/notify";
 	params: Record<string, unknown>;
 };
 
@@ -855,8 +861,12 @@ function isAcceptedElicitation(
  * returned by `getSessionId()`. Hosts supply the stable protocol handle,
  * even when an extension changes the underlying durable session.
  *
- * The non-elicitation surface (custom components, theming, terminal
- * input) remains stubbed — ACP clients render those themselves or not
+ * `setStatus` and `notify` go out as plain-text `_omp/extension/*` notifications
+ * through `sendNotification`; the agent passes one that waits until the client
+ * knows the session and stops once the session is closed.
+ *
+ * The remaining surface (custom components, theming, terminal
+ * input) is stubbed — ACP clients render those themselves or not
  * at all. Capability gating respects the client's `initialize`
  * advertisement.
  */
@@ -864,6 +874,7 @@ export function createAcpExtensionUiContext(
 	connection: AgentSideConnection,
 	getSessionId: () => string,
 	clientCapabilities: ClientCapabilities | undefined,
+	sendNotification: (notification: AcpLifetimeNotification) => void,
 ): ExtensionUIContext {
 	const supportsForm = clientCapabilities?.elicitation?.form != null;
 	/** An HTML form as one ACP form elicitation: its data, the client's explicit decline or cancel, or `undefined` once aborted. */
@@ -1031,12 +1042,26 @@ export function createAcpExtensionUiContext(
 			: undefined,
 		notify: (message, type) => {
 			logger.debug("ACP extension notification", { message, type });
+			sendNotification({
+				method: "_omp/extension/notify",
+				params: { sessionId: getSessionId(), message: Bun.stripANSI(message), type },
+			});
 		},
 		onTerminalInput: () => () => {},
 		rerenderMessage: () => {},
 		refreshTranscript: () => {},
 		getLinkClicksAvailable: () => false,
-		setStatus: () => {},
+		setStatus: (key, text) => {
+			// An undefined `statusText` (cleared status) drops out of the JSON-RPC payload.
+			sendNotification({
+				method: "_omp/extension/status",
+				params: {
+					sessionId: getSessionId(),
+					statusKey: key,
+					statusText: text === undefined ? undefined : Bun.stripANSI(text),
+				},
+			});
+		},
 		setWorkingMessage: () => {},
 		setWidget: () => {},
 		setFooter: () => {},
@@ -2225,6 +2250,12 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
+		this.#sendLifetimeNotification(record, notification);
+	}
+
+	/** Deliver now, or hold the notification until the client knows the session. */
+	#sendLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
+		if (record.closedError) return;
 		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
 		else (record.pendingLifetimeNotifications ??= []).push(notification);
 	}
@@ -3550,6 +3581,7 @@ export class AcpAgent implements Agent {
 			this.#connection,
 			() => record.protocolSessionId,
 			this.#clientCapabilities,
+			notification => this.#sendLifetimeNotification(record, notification),
 		);
 		if (this.#clientCapabilities?.elicitation?.form != null) {
 			record.setToolUIContext?.(uiContext, true);

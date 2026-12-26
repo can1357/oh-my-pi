@@ -509,6 +509,8 @@ interface HarnessOptions {
 	permissionHandler?: (request: RequestPermissionRequest) => void;
 	/** Gives each session the factory creates a real extension runner with no extensions. */
 	extensionRunners?: boolean;
+	/** Runs before an extension notification is recorded; throw to fail its delivery. */
+	extNotificationHook?: (method: string) => void;
 	/** Exposed to each created session's `modelRegistry` for MCP credential round-trips. */
 	authStorage?: AuthStorage;
 	/** Models each created session only lists after its background model refresh. */
@@ -609,6 +611,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 			updates.push(notification);
 		},
 		extNotification: async (method: string, params: Record<string, unknown>) => {
+			options.extNotificationHook?.(method);
 			extNotifications.push({ method, params });
 		},
 		requestPermissionWithCancel: (request: RequestPermissionRequest) => {
@@ -1362,6 +1365,58 @@ describe("ACP agent", () => {
 				params: expect.objectContaining({ sessionId, action: "context-full", aborted: false, willRetry: true }),
 			},
 		]);
+	});
+
+	it("buffers extension status and notify until the client knows the session", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({ extensionRunners: true }, false);
+		const ui = session.extensionRunner!.getUIContext();
+		ui.setStatus("build", "Building");
+		ui.notify("Ready", "info");
+		expect(harness.extNotifications).toEqual([]);
+
+		await advanceBootstrapGuard();
+		ui.setStatus("build", undefined);
+		expect(harness.extNotifications).toEqual([
+			{ method: "_omp/extension/status", params: { sessionId, statusKey: "build", statusText: "Building" } },
+			{ method: "_omp/extension/notify", params: { sessionId, message: "Ready", type: "info" } },
+			{ method: "_omp/extension/status", params: { sessionId, statusKey: "build" } },
+		]);
+	});
+
+	it("keeps serving prompts when extension notifications cannot be delivered", async () => {
+		const attempted: string[] = [];
+		const { harness, sessionId, session } = await openWithFakeTimers({
+			extensionRunners: true,
+			extNotificationHook: method => {
+				attempted.push(method);
+				throw new Error("closed");
+			},
+		});
+		vi.useRealTimers();
+		const ui = session.extensionRunner!.getUIContext();
+		ui.setStatus("build", "Building");
+		ui.notify("Ready", "info");
+		// An unhandled rejection from either delivery fails this test.
+		await Bun.sleep(1);
+		expect(attempted).toEqual(["_omp/extension/status", "_omp/extension/notify"]);
+		expect((await promptText(harness, sessionId, "ping")).stopReason).toBe("end_turn");
+	});
+
+	it("drops extension status and notify after session/close", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({ extensionRunners: true });
+		vi.useRealTimers();
+		const ui = session.extensionRunner!.getUIContext();
+		ui.setStatus("build", "Building");
+		expect(harness.extNotifications).toEqual([
+			{ method: "_omp/extension/status", params: { sessionId, statusKey: "build", statusText: "Building" } },
+		]);
+
+		harness.extNotifications.length = 0;
+		await harness.agent.closeSession({ sessionId });
+
+		ui.setStatus("build", undefined);
+		ui.notify("Late message", "info");
+		expect(harness.extNotifications).toEqual([]);
 	});
 
 	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {
@@ -3509,7 +3564,15 @@ describe("ACP elicitation bridge", () => {
 				return typeof response === "function" ? response(req) : response;
 			},
 		} as unknown as AgentSideConnection;
-		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls };
+		return {
+			ctx: createAcpExtensionUiContext(
+				connection,
+				() => "acp-session",
+				capabilities,
+				() => {},
+			),
+			calls,
+		};
 	}
 
 	function formRequest(calls: CreateElicitationRequest[], index = 0) {
