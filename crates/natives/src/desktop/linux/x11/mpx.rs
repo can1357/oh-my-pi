@@ -48,6 +48,7 @@ use x11rb::{
 
 use super::{
 	input::{button_detail, scroll_notches},
+	keyboard_state::lock_group,
 	keymap::{self, KeyStep, Keymap},
 	text_mapping::TextMapping,
 	uinput::{UInputDevice, X_KEYCODE_OFFSET},
@@ -121,6 +122,8 @@ pub(super) struct Mpx {
 	/// it stays plugged off the pair (see [`Mpx::create`]).
 	probe:           Option<UInputDevice>,
 	keyboard:        Option<VirtualKeyboard>,
+	/// The layout group locked on the pair's keyboard for its last keys.
+	group:           u8,
 	text_mapping:    TextMapping,
 	/// A timeout can leave kernel events in flight. Never retarget that pair
 	/// to another window after an uncertain dispatch.
@@ -328,6 +331,7 @@ impl Mpx {
 			pointer_slave,
 			probe,
 			keyboard: None,
+			group: 0,
 			uncertain: false,
 			sent: false,
 			#[cfg(test)]
@@ -521,7 +525,7 @@ impl Mpx {
 		self.text_mapping.bind(&mut keymap, text)?;
 		let steps = keymap.plan_text(text)?;
 		let before = self.text_mapping.presses();
-		self.deliver_keys(target, &steps).map_err(|mut error| {
+		self.deliver_keys(target, &steps, 0).map_err(|mut error| {
 			if self.text_mapping.presses() != before {
 				error
 					.message
@@ -533,13 +537,15 @@ impl Mpx {
 
 	pub(super) fn key_chord(&mut self, target: Window, keys: &[KeyName]) -> CoreResult<()> {
 		self.begin(false)?;
-		let steps = self.keyboard_keymap()?.plan_chord(keys)?;
-		self.deliver_keys(target, &steps)
+		let keymap = self.keyboard_keymap()?;
+		let steps = keymap.plan_chord(keys)?;
+		self.deliver_keys(target, &steps, keymap.chord_group(keys).unwrap_or(0))
 	}
 
-	fn deliver_keys(&mut self, target: Window, steps: &[KeyStep]) -> CoreResult<()> {
+	fn deliver_keys(&mut self, target: Window, steps: &[KeyStep], group: u8) -> CoreResult<()> {
 		self.warm()?;
 		self.focus(target)?;
+		self.lock_group(group)?;
 		let result = self.emit_keys(steps);
 		if result.is_err() {
 			self.uncertain = true;
@@ -619,6 +625,7 @@ impl Mpx {
 		}
 		self.warm()?;
 		self.focus(target)?;
+		self.lock_group(keymap.chord_group(keys).unwrap_or(0))?;
 		let presses: Vec<KeyStep> = keycodes
 			.iter()
 			.map(|&keycode| KeyStep { keycode, press: true })
@@ -1036,6 +1043,17 @@ impl Mpx {
 		keyboard.warm = warmed.is_ok();
 		self.keyboard = Some(keyboard);
 		warmed
+	}
+
+	/// Locks the layout group the next keys are planned on. A pair starts on
+	/// the first, where most keymaps keep every key, and any other is locked
+	/// again each time: a keyboard plugged in since may have reset it.
+	fn lock_group(&mut self, group: u8) -> CoreResult<()> {
+		if group != 0 || self.group != 0 {
+			lock_group(&self.conn, self.master_keyboard, group)?;
+			self.group = group;
+		}
+		Ok(())
 	}
 
 	/// Pushes a symbol-less key through the whole pipeline of a keyboard
@@ -2530,6 +2548,7 @@ mod tests {
 			.deviceid;
 		let conn = Arc::new(conn);
 		Mpx {
+			group: 0,
 			text_mapping: TextMapping::new(Arc::clone(&conn)),
 			conn,
 			root,
