@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- JS `eval` now loads packages added or upgraded during a live session (including with `%bun add`) without restarting the worker or clearing variables, and resolves transitive bare imports inside workspace packages ([#23784](https://github.com/can1357/oh-my-pi/pull/23784) by [@eggpeat](https://github.com/eggpeat))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))

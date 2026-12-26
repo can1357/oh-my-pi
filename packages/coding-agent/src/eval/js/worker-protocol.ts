@@ -22,6 +22,8 @@ export interface SessionSnapshot {
 	packageRoot?: string;
 	/** Model-visible description of the selected package environment. */
 	packageEnvironment?: string;
+	/** This cell installed packages into `packageRoot`: the worker reads them from disk again. */
+	packagesInstalled?: boolean;
 }
 
 export interface RunErrorPayload {
