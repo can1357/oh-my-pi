@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -173,8 +174,31 @@ it("branches past the usage the /btw answer recorded, leaving that usage in the 
 
 	await session.branchFromBtw("question", btwAssistant(), leafId, sessionManager.getSessionId());
 	expectPromoted(session, "question");
-	// The promoted answer carries its own usage: the record beside it would count the question twice.
 	expect(usageEntries()).toEqual([]);
+});
+
+it.each([
+	["the original session's usage record", true],
+	["the branch, when the usage record was never written", false],
+])("counts a branched /btw answer once in omp stats, from %s", async (_label, recorded) => {
+	const { session, originalFile } = await btwSession();
+	const { sessionManager } = session;
+	const leafId = sessionManager.getLeafId()!;
+	const answer = btwAssistant();
+	answer.usage = { ...answer.usage, input: 4321, totalTokens: 4321 };
+	if (recorded) journalCompletion(sessionManager, { purpose: "btw" })!(answer);
+	await session.branchFromBtw("question", answer, leafId, sessionManager.getSessionId());
+	await sessionManager.flush();
+
+	const counted = await Promise.all(
+		[originalFile!, session.sessionFile!].map(async file => {
+			const { stats } = await parseSessionFile(file);
+			return stats.filter(row => row.usage.input === 4321).length;
+		}),
+	);
+	expect(counted).toEqual(recorded ? [1, 0] : [0, 1]);
+	// The answer keeps its usage in the branch, where it measures the context.
+	expect(session.messages.at(-1)).toMatchObject({ role: "assistant", usage: { input: 4321 } });
 });
 
 it("refuses when anything but usage followed the question, even under a later usage record", async () => {

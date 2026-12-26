@@ -230,6 +230,11 @@ export interface SessionEntryBase {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	/**
+	 * The request behind this assistant message is already on record in another session (a `/btw` answer
+	 * promoted into a branch): its usage still measures the context here, but `omp stats` must not count it again.
+	 */
+	billedElsewhere?: true;
 }
 
 /**

@@ -111,6 +111,8 @@ export interface SessionMessageEntry {
 	parentId: string | null;
 	timestamp: string;
 	message: AssistantMessage | { role: "user" | "toolResult" };
+	/** The request is on record in another session, which counts it. */
+	billedElsewhere?: true;
 }
 
 export interface SessionServiceTierChangeEntry {

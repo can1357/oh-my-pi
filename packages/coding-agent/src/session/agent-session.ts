@@ -18820,6 +18820,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
+		let billedElsewhere = false;
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
@@ -18832,6 +18833,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
+				// Its own usage record stays behind in the original session.
+				billedElsewhere = this.sessionManager
+					.getEntries()
+					.some(entry => entry.type === "model_usage" && Bun.deepEquals(entry.usage, assistantMessage.usage));
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
@@ -18852,7 +18857,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: "user",
 				timestamp: Date.now(),
 			});
-			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
+			this.sessionManager.appendMessage(
+				sanitizeAssistantForReparentedHistory(assistantMessage),
+				billedElsewhere ? { billedElsewhere } : undefined,
+			);
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
