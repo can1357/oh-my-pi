@@ -11,7 +11,7 @@
  * card or another click on its head. When the run such a message started ends, its reply lands at
  * the end of Main's transcript as a card of its own (a display-only `tan-result` row).
  */
-import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
@@ -45,7 +45,13 @@ export interface TangentHost {
 	/** Agent `id`'s live session, revived when it is parked. */
 	revive(id: string): Promise<AgentSessionHandle>;
 	/** Send `text` to agent `id` as the user's message. */
-	send(id: string, text: string, images?: readonly ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	send(
+		id: string,
+		text: string,
+		images?: readonly ImageContent[],
+		richText?: readonly RichTextPart[],
+		audios?: readonly AudioContent[],
+	): Promise<void>;
 	/** Show agent `id`'s chat. */
 	open(id: string): void;
 	/** Cancel background job `id`. */
@@ -260,13 +266,18 @@ export class TangentFeed {
 	 * before the message starts its run, so the run's reply gets a card; nothing is sent while the
 	 * composer talks to no tangent.
 	 */
-	async submit(text: string, images?: readonly ImageContent[], richText?: readonly RichTextPart[]): Promise<void> {
+	async submit(
+		text: string,
+		images?: readonly ImageContent[],
+		richText?: readonly RichTextPart[],
+		audios?: readonly AudioContent[],
+	): Promise<void> {
 		const id = this.#focus.peek();
 		if (id === undefined) return;
 		this.#asked.set(id, { text, ran: this.#live.get(id)?.running === true });
 		try {
 			this.#watch(id, await this.#host.revive(id));
-			await this.#host.send(id, text, images, richText);
+			await this.#host.send(id, text, images, richText, audios);
 		} catch (error) {
 			this.#asked.delete(id);
 			throw error;

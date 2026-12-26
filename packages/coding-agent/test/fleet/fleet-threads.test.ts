@@ -799,7 +799,7 @@ describe("composer address", () => {
 			ctx.composer.submit();
 			await controller.waitForSubmissionDispatches();
 			expect(sendToAgent.mock.calls).toEqual(
-				recipients.map(id => [id, "tighten the radius", undefined, ["tighten the radius"]]),
+				recipients.map(id => [id, "tighten the radius", undefined, ["tighten the radius"], undefined]),
 			);
 			expect(prompt).not.toHaveBeenCalled();
 

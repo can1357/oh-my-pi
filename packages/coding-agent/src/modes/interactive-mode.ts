@@ -27,7 +27,13 @@ import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
+import {
+	legacyTextToRichText,
+	obfuscateRichText,
+	richTextToPlainCopy,
+	shiftAudioAtoms,
+	shiftImageAtoms,
+} from "../atoms";
 import {
 	$env,
 	errorMessage,
@@ -777,10 +783,23 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
 
 function recoveredPrompt(
-	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
-): { richText: RichText; images: readonly ImageContent[]; links?: readonly (string | undefined)[] } {
+	input: Pick<
+		SubmittedUserInput,
+		"text" | "richText" | "followUps" | "images" | "imageLinks" | "audios" | "audioLinks"
+	>,
+): {
+	richText: RichText;
+	images: readonly ImageContent[];
+	links?: readonly (string | undefined)[];
+	audios: readonly AudioContent[];
+	audioLinks: readonly (string | undefined)[];
+} {
+	const audios = [...(input.audios ?? [])];
+	const audioLinks = audios.map((_, i) => input.audioLinks?.[i]);
 	const richText = input.richText ?? legacyTextToRichText(input.text);
-	if (!input.followUps?.length) return { richText, images: input.images ?? [], links: input.imageLinks };
+	if (!input.followUps?.length) {
+		return { richText, images: input.images ?? [], links: input.imageLinks, audios, audioLinks };
+	}
 	const images = [...(input.images ?? [])];
 	const links = images.map((_, i) => input.imageLinks?.[i]);
 	const messages: RichText[] = [richText];
@@ -789,13 +808,18 @@ function recoveredPrompt(
 			messages.push(legacyTextToRichText(entry));
 			continue;
 		}
-		messages.push(shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0));
+		const shifted = shiftImageAtoms(entry.richText, images.length, entry.images?.length ?? 0);
+		messages.push(shiftAudioAtoms(shifted, audios.length, entry.audios?.length ?? 0));
+		for (const audio of entry.audios ?? []) {
+			audios.push(audio);
+			audioLinks.push(undefined);
+		}
 		for (const image of entry.images ?? []) {
 			images.push(image);
 			links.push(undefined);
 		}
 	}
-	return { richText: formatQueuedRichText(messages), images, links };
+	return { richText: formatQueuedRichText(messages), images, links, audios, audioLinks };
 }
 type PlanPreModelState = {
 	model?: Model;
@@ -1630,10 +1654,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
+		audios?: readonly AudioContent[],
 	): Promise<void> {
-		// An agent an extension runs elsewhere takes the text through its extension (images cannot cross).
+		// An agent an extension runs elsewhere takes the text through its extension (attachments cannot cross).
 		if (AgentRegistry.global().get(id)?.runsElsewhere) {
-			if (images?.length) throw new Error(`Agent ${id} runs outside this session and takes text only.`);
+			if (images?.length || audios?.length)
+				throw new Error(`Agent ${id} runs outside this session and takes text only.`);
 			await sendOperatorMessage(id, text, { lifecycle: AgentLifecycleManager.global() });
 			const receipt = richTextToPlainCopy(obfuscateRichText(richText ?? text, this.session.obfuscator));
 			this.#recordFleetRow({
@@ -1654,6 +1680,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			.prompt(text, {
 				streamingBehavior: "steer",
 				...(images?.length ? { images: [...images] } : {}),
+				...(audios?.length ? { audios: [...audios] } : {}),
 				...(richText ? { richText } : {}),
 			})
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
@@ -2088,7 +2115,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				jobs: () => this.session.asyncJobManager,
 				observers,
 				revive: id => AgentLifecycleManager.global().ensureLive(id),
-				send: (id, text, images, richText) => this.sendToAgent(id, text, images, richText),
+				send: (id, text, images, richText, audios) => this.sendToAgent(id, text, images, richText, audios),
 				open: id => void this.focusAgentSession(id),
 				cancelJob: id => this.session.cancelAsyncJob(id),
 				trayAct: (act, id) => this.#tray.act(act, id),
@@ -2734,6 +2761,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					[draft, composer.richText()],
 					[...composer.pendingImages],
 					[...composer.pendingImageLinks],
+					{ audios: [...composer.pendingAudios], audioLinks: [...composer.pendingAudioLinks] },
 				);
 				this.updateEditorBorderColor();
 			}
@@ -3663,6 +3691,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -3677,6 +3706,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			images: input.images,
 			imageLinks: input.imageLinks,
 			audios: input.audios,
+			audioLinks: input.audioLinks,
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
@@ -3726,13 +3756,22 @@ export class InteractiveMode implements InteractiveModeContext {
 			const later = composer.richText();
 			const images = [...restored.images, ...composer.pendingImages];
 			const links = [...restored.images.map((_, i) => restored.links?.[i]), ...composer.pendingImageLinks];
+			const audio = {
+				audios: [...restored.audios, ...composer.pendingAudios],
+				audioLinks: [...restored.audioLinks, ...composer.pendingAudioLinks],
+			};
 			this.rebuildChatFromMessages();
 			composer.setRichText(
 				later.length
-					? [restored.richText, "\n", shiftImageAtoms(later, restored.images.length)]
+					? [
+							restored.richText,
+							"\n",
+							shiftAudioAtoms(shiftImageAtoms(later, restored.images.length), restored.audios.length),
+						]
 					: restored.richText,
 				images,
 				links,
+				audio,
 			);
 		}
 		this.updateEditorBorderColor();
@@ -3799,7 +3838,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
 		if (!this.composer.text().trim()) {
 			const restored = recoveredPrompt(prompt);
-			this.composer.setRichText(restored.richText, restored.images, restored.links);
+			this.composer.setRichText(restored.richText, restored.images, restored.links, restored);
 		}
 	}
 
@@ -7610,7 +7649,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void {
 		this.#uiHelpers.queueCompactionMessage(text, mode, images, options);
 	}
@@ -8273,8 +8312,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#tangents.focused();
 	}
 
-	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void> {
-		return this.#tangents.submit(text, images, richText);
+	submitTangentMessage(
+		text: string,
+		images?: ImageContent[],
+		richText?: readonly RichTextPart[],
+		audios?: AudioContent[],
+	): Promise<void> {
+		return this.#tangents.submit(text, images, richText, audios);
 	}
 
 	handleTangentEscape(): boolean {

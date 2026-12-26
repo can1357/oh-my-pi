@@ -110,6 +110,7 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	audios?: AudioContent[];
 };
 
 /**
@@ -135,6 +136,7 @@ export type SubmittedUserInput = {
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
 	audios?: AudioContent[];
+	audioLinks?: (string | undefined)[];
 	customType?: string;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
@@ -580,6 +582,7 @@ export interface InteractiveModeContext {
 		text: string,
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
+		audios?: readonly AudioContent[],
 	): Promise<void>;
 	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
 	drawsFleetReceipts(): boolean;
@@ -877,7 +880,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; audios?: AudioContent[] },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -919,6 +922,7 @@ export interface InteractiveModeContext {
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
 			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -1189,7 +1193,12 @@ export interface InteractiveModeContext {
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
-	submitTangentMessage(text: string, images?: ImageContent[], richText?: readonly RichTextPart[]): Promise<void>;
+	submitTangentMessage(
+		text: string,
+		images?: ImageContent[],
+		richText?: readonly RichTextPart[],
+		audios?: AudioContent[],
+	): Promise<void>;
 	/** Esc while the composer talks to a tangent: back to Main; false when it talks to none. */
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */

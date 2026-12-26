@@ -1,8 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
+import { readMessageAudios } from "../atoms";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import {
@@ -25,6 +26,7 @@ export interface RewoundUserTurn {
 	text: string;
 	richText: RichText | undefined;
 	images: ImageContent[];
+	audios: AudioContent[];
 }
 
 /**
@@ -35,6 +37,8 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 	const request = transcriptEntryMessage(entry);
 	const images: ImageContent[] =
 		request?.role === "user" || request?.role === "custom" ? imageContent(request.content) : [];
+	// A recording names its own kept file, so unlike an image it needs nothing from its companion.
+	const audios = request?.role === "user" || request?.role === "custom" ? readMessageAudios(request.content) : [];
 	let parentId = entry.parentId;
 	let cursor = parentId;
 
@@ -81,6 +85,7 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 		text: userTurnDraft(entry) ?? "",
 		richText: request ? readMessageRichText(request) : undefined,
 		images,
+		audios,
 	};
 }
 
@@ -120,8 +125,9 @@ async function copyLocalUrl(
  * the very first entry, or when `local://` lives outside the journal directory (`--no-session`
  * or a long Windows path). Transfer only the files belonging to the restored draft.
  */
-export async function carryDraftImageFiles(
+export async function carryDraftFiles(
 	images: ImageContent[],
+	audios: AudioContent[],
 	previous: LocalProtocolOptions,
 	current: SessionManager,
 ): Promise<void> {
@@ -143,6 +149,11 @@ export async function carryDraftImageFiles(
 			!(await copyLocalUrl(source.keptPath, previous, current, next, state))
 		) {
 			images[index] = tagImageAttachmentSource(image, source.path, source.kind, { videoId: source.videoId });
+		}
+	}
+	for (const [index, audio] of audios.entries()) {
+		if (audio.sourcePath && !(await copyLocalUrl(audio.sourcePath, previous, current, next, state))) {
+			audios[index] = { ...audio, sourcePath: undefined };
 		}
 	}
 }
