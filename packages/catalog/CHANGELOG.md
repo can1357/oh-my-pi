@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- New GPT-6.2 and later sessions and subagents on the omp pass (`stencil`) now read the system prompt an earlier one cached instead of paying to cache it again
+- New GPT-6.2 and later sessions and subagents on the omp pass (`stencil`) now read the system prompt an earlier one cached instead of paying to cache it again ([#24488](https://github.com/can1357/oh-my-pi/pull/24488) by [@will-bogusz](https://github.com/will-bogusz))
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24
