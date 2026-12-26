@@ -646,6 +646,7 @@ import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
+	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
 	type SamplingOverrides,
@@ -1027,7 +1028,7 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
-	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
+	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
 	refreshMissed: boolean;
@@ -1058,6 +1059,30 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
+/** `purpose` of the side turns that replay the live conversation, so their cache reads are reads of its entry. */
+const SIDE_TURN_PURPOSES: ReadonlySet<string> = new Set([
+	"btw",
+	"composer-prediction",
+	"omfg",
+	"recap",
+	"task-completion-probe",
+	"title-fork",
+]);
+
+/** Share of the last prompt a side turn must read: a reply that reports no cache writes understates what it cached. */
+const SIDE_TURN_MIN_PROMPT_SHARE = 0.8;
+
+/** When a side turn that read all `reply` cached was sent; undefined for any other usage. */
+function sideTurnReadAt(entry: ModelUsageEntry, reply: AssistantMessage): number | undefined {
+	if (!SIDE_TURN_PURPOSES.has(entry.purpose) || entry.duration === undefined) return undefined;
+	if (entry.provider !== reply.provider || entry.model !== reply.model) return undefined;
+	const { cacheRead, cacheWrite } = reply.usage;
+	const needed = Math.max(cacheRead + cacheWrite, promptTokensOf(reply.usage) * SIDE_TURN_MIN_PROMPT_SHARE);
+	// A proxied provider can settle a request without usage.
+	if (!(entry.usage?.cacheRead >= needed)) return undefined;
+	return Date.parse(entry.timestamp) - entry.duration;
+}
+
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
 function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
@@ -1083,6 +1108,12 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			const cached = hit || entry.usage.cacheWrite > 0;
 			observation.warmedAt = cached ? sentAt : 0;
 			observation.refreshMissed = !cached;
+			continue;
+		}
+		// A read restarts the entry's lifetime. After a missed refresh only the next reply shows it cached again.
+		if (entry.type === "model_usage") {
+			const readAt = observation && !observation.refreshMissed && sideTurnReadAt(entry, observation.reply);
+			if (readAt) observation.warmedAt = Math.max(observation.warmedAt, readAt);
 			continue;
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -7924,6 +7955,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? { ...confirmed, change, inferred: false }
 			: this.#inferredPromptCacheEntry();
 		if (!entry) return undefined;
+		// The warmer sees only its own requests and the conversation's; side turns are read off the branch.
+		const observed = live ? this.#branchPromptCacheObservation() : undefined;
+		if (observed?.reply.provider === entry.model.provider && observed.reply.model === entry.model.id) {
+			entry.touchedAt = Math.max(entry.touchedAt, observed.warmedAt);
+		}
 		return promptCacheStatus(entry, {
 			nowMs,
 			warming: live && !own ? view?.warming : undefined,
