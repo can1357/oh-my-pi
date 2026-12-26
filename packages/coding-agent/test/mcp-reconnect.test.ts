@@ -18,7 +18,12 @@ import {
 	MCPTool,
 } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPImageContent } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
-import type { MCPServerConnection, MCPToolCallResult, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type {
+	MCPServerConnection,
+	MCPToolCallResult,
+	MCPToolDefinition,
+	MCPTransport,
+} from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -48,6 +53,59 @@ function makeConnection(transport: MCPTransport, name = "test-server"): MCPServe
 		capabilities: { tools: {} },
 	};
 }
+
+describe("MCPTool schema stability across reconnects", () => {
+	it("skips a missing input schema without losing sibling tools", () => {
+		const connection = makeConnection(mockTransport(async () => toolCallResult("ok")));
+		const tools = MCPTool.fromTools(connection, [{ name: "broken" } as MCPToolDefinition, TOOL_DEF]);
+		expect(tools.map(tool => tool.name)).toEqual([new MCPTool(connection, TOOL_DEF).name]);
+	});
+
+	function discover(inputSchema: MCPToolDefinition["inputSchema"]) {
+		return new MCPTool(makeConnection(mockTransport(async () => toolCallResult("ok"))), { ...TOOL_DEF, inputSchema });
+	}
+
+	it("commits identical bytes for reordered mappings without reordering arrays or retaining caller data", () => {
+		const schema = {
+			type: "object" as const,
+			properties: {
+				z: { type: "object", properties: { second: { type: "number" }, first: { type: "string" } } },
+				a: { type: "boolean" },
+			},
+			required: ["z", "a"],
+			propertyOrdering: ["z", "a"],
+		};
+		const first = discover(schema);
+		const second = discover(
+			Object.freeze({
+				propertyOrdering: ["z", "a"],
+				required: ["z", "a"],
+				properties: Object.freeze({
+					a: { type: "boolean" },
+					z: {
+						properties: Object.freeze({ first: { type: "string" }, second: { type: "number" } }),
+						type: "object",
+					},
+				}),
+				type: "object" as const,
+			}),
+		);
+		const bytes = JSON.stringify(first.parameters);
+		expect(bytes).toBe(JSON.stringify(second.parameters));
+		expect(first.parameters).toMatchObject({ required: ["z", "a"], propertyOrdering: ["z", "a"] });
+		schema.properties.z.properties.first.type = "boolean";
+		expect(JSON.stringify(discover(schema).parameters)).not.toBe(bytes);
+		schema.required.reverse();
+		expect(JSON.stringify(first.parameters)).toBe(bytes);
+	});
+
+	it("keeps changes to oneOf alternative order visible on the wire", () => {
+		const oneOf = [{ type: "string" }, { type: "number" }];
+		const first = discover({ type: "object", oneOf });
+		const second = discover({ type: "object", oneOf: oneOf.toReversed() });
+		expect(JSON.stringify(first.parameters)).not.toBe(JSON.stringify(second.parameters));
+	});
+});
 
 describe("deduplicateMCPToolsByName", () => {
 	it("keeps the same collision winner after a reconnect reorders the tool list", () => {

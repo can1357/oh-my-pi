@@ -10,7 +10,7 @@ import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
-import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stableStringifyJson, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
@@ -908,7 +908,16 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		reconnect?: MCPReconnect,
 		observeCall?: MCPToolCallObserver,
 	): MCPTool[] {
-		return tools.map(tool => new MCPTool(connection, tool, reconnect, observeCall));
+		return tools
+			.filter(tool => {
+				if (isRecord(tool.inputSchema)) return true;
+				logger.warn("Skipping MCP tool without an object inputSchema", {
+					server: connection.name,
+					tool: tool.name,
+				});
+				return false;
+			})
+			.map(tool => new MCPTool(connection, tool, reconnect, observeCall));
 	}
 
 	constructor(
@@ -921,7 +930,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		this.legacyName = createLegacyMCPToolName(connection.name, tool.name);
 		this.label = `${connection.name}/${tool.name}`;
 		this.description = tool.description ?? `MCP tool from ${connection.name}`;
-		this.parameters = normalizeSchemaForMCP(tool.inputSchema) as TSchema;
+		this.parameters = JSON.parse(stableStringifyJson(normalizeSchemaForMCP(tool.inputSchema))) as TSchema;
 		this.mcpToolName = tool.name;
 		this.mcpServerName = connection.name;
 		this.mcpReadOnlyHint = tool.annotations?.readOnlyHint;
