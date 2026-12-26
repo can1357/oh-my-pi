@@ -13,6 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -56,6 +57,8 @@ interface TestSession {
 	wireSchemas: Record<string, unknown>[];
 	promptCacheKeys: (string | undefined)[];
 	rebuild: Mock<(toolNames: string[]) => Promise<string>>;
+	/** Replaces a tool by one with another schema, as an MCP refresh does; the next roster applies it. */
+	reshape: (name: string, parameters: AgentTool["parameters"]) => void;
 	/** Changes a non-roster prompt input, so the next fold renders different bytes anyway. */
 	changePromptInputs: (inputs?: string) => void;
 }
@@ -75,6 +78,8 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	/** Makes a session switch fail after its transcript was loaded, so it rolls back. */
+	failSwitch?: boolean;
 	/** Tools active from construction on. Default `read`. */
 	startupTools?: string[];
 }
@@ -103,7 +108,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			createMockModel({
 				id: candidate.id,
 				provider: candidate.provider,
-				responses: Array.from({ length: 4 }, () => ({ content: ["ok"], usage })),
+				responses: Array.from({ length: 6 }, () => ({ content: ["ok"], usage })),
 			}),
 		]),
 	);
@@ -150,16 +155,21 @@ function newSession(options: SessionOptions = {}): TestSession {
 			find: (provider: string, id: string) =>
 				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
 			isUsingOAuth: () => false,
+			hasConfiguredAuth: () => true,
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
 		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
-		extensionRunner: options.beforeAgentStartSystemPrompt
-			? ({
-					emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
-					emit: async () => undefined,
-				} as unknown as ExtensionRunner)
-			: undefined,
+		extensionRunner:
+			options.beforeAgentStartSystemPrompt || options.failSwitch
+				? ({
+						hasHandlers: () => false,
+						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+						emit: async ({ type: event }: { type: string }) => {
+							if (options.failSwitch && event === "session_switch") throw new Error("switch hook failed");
+						},
+					} as unknown as ExtensionRunner)
+				: undefined,
 		rebuildSystemPrompt: async toolNames => ({
 			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
 		}),
@@ -172,6 +182,9 @@ function newSession(options: SessionOptions = {}): TestSession {
 		wireSchemas,
 		promptCacheKeys,
 		rebuild,
+		reshape: (name, parameters) => {
+			toolRegistry.set(name, { ...toolRegistry.get(name)!, parameters });
+		},
 		changePromptInputs: (inputs = ";changed") => {
 			promptInputs = inputs;
 		},
@@ -761,198 +774,140 @@ describe("tool roster changes against a warm prompt cache", () => {
 	});
 
 	describe("on a model that carries tool changes", () => {
-		const CARRYING_MODEL = {
+		/** OpenAI `additional_tools`: a removed tool stays declared. */
+		const ADDING_MODEL = {
 			...FIRST_MODEL,
 			baseUrl: "https://api.openai.com/v1",
 			compat: { ...FIRST_MODEL.compat, supportsAdditionalTools: true },
 		} as Model;
-		/** Anthropic tool controls, which can also take a tool back. */
+		/** Anthropic tool controls, which withdraw a removed tool. */
 		const REMOVING_MODEL = {
-			...CARRYING_MODEL,
+			...ADDING_MODEL,
 			compat: { ...FIRST_MODEL.compat, supportsMidConversationToolChanges: true },
 		} as Model;
-
-		async function removedAfterFirstTurn(sessionManager = SessionManager.inMemory(), model = CARRYING_MODEL) {
-			const harness = fixture({ model, sessionManager });
-			harness.session.getToolByName("bash")!.parameters = parameters(PATH_FIRST);
-			await roster(harness);
-			await harness.session.prompt("first");
-			await roster(harness, READ);
-			return harness;
-		}
-
-		it("offers a tool again when it returns after a carried removal", async () => {
-			const harness = await removedAfterFirstTurn();
-			await harness.session.prompt("removed");
-			await roster(harness);
-			await harness.session.prompt("returned");
-
-			expect(harness.wireTools).toEqual([BOTH, READ, BOTH]);
-			expect(harness.systemPrompts[2]).toEqual(harness.systemPrompts[0]);
-			expect(notices(harness)).toHaveLength(0);
-		});
-
-		it("offers a tool that returns with its schema keys in another order without a notice", async () => {
-			const harness = await removedAfterFirstTurn();
-			await harness.session.prompt("removed");
-			harness.session.getToolByName("bash")!.parameters = parameters(LIMIT_FIRST);
-			await roster(harness);
-			await harness.session.prompt("returned");
-
-			expect(harness.wireTools).toEqual([BOTH, READ, BOTH]);
-			expect(notices(harness)).toHaveLength(0);
-		});
-
-		it("tells the model when a removed tool returned with other parameters while the session was closed", async () => {
-			const sessionManager = SessionManager.inMemory();
-			const live = await removedAfterFirstTurn(sessionManager);
-			await live.session.prompt("removed");
-
-			const resumed = fixture({ model: CARRYING_MODEL, sessionManager });
-			resumed.session.getToolByName("bash")!.parameters = parameters({ url: { type: "string" } });
-			await roster(resumed);
-			await resumed.session.prompt("returned");
-
-			expect(resumed.wireTools).toEqual([BOTH]);
-			expect(resumed.wireSchemas[0]?.bash).toEqual(live.wireSchemas[0]?.bash);
-			expect(notices(resumed)).toMatchObject([{ details: { added: [], removed: [], changed: ["bash"] } }]);
-		});
-
-		it("tells the model when a tool returns with other parameters after a carried removal", async () => {
-			const harness = await removedAfterFirstTurn();
-			harness.session.getToolByName("bash")!.parameters = type({ path: "string" }) as never;
-			await roster(harness);
-			await harness.session.prompt("returned");
-
-			// The removal left it declared, so it returns with the schema the prefix holds.
-			expect(harness.wireSchemas[1]?.bash).toEqual(harness.wireSchemas[0]?.bash);
-			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["bash"] } }]);
-		});
-
-		it("offers a tool that returned while another model was current after the switch back", async () => {
-			const harness = await removedAfterFirstTurn(undefined, REMOVING_MODEL);
-			await harness.session.prompt("removed");
-			harness.session.agent.setModel(SECOND_MODEL);
-			await harness.session.prompt("on the second model");
-			await roster(harness);
-			await harness.session.prompt("returned on the second model");
-			const before = notices(harness).length;
-
-			harness.session.agent.setModel(REMOVING_MODEL);
-			await harness.session.prompt("back on the first");
-
-			expect(harness.wireTools.at(-1)).toEqual(BOTH);
-			expect(harness.wireSchemas.at(-1)?.bash).toEqual(harness.wireSchemas[0]?.bash);
-			expect(harness.systemPrompts.at(-1)).toEqual(harness.systemPrompts[0]);
-			expect(notices(harness)).toHaveLength(before);
-		});
-
-		it("offers a removed tool that is back when the session resumes, without a notice", async () => {
-			const sessionManager = SessionManager.inMemory();
-			const live = await removedAfterFirstTurn(sessionManager, REMOVING_MODEL);
-			await live.session.prompt("removed");
-
-			const resumed = fixture({ model: REMOVING_MODEL, sessionManager, startupTools: BOTH });
-			resumed.session.getToolByName("bash")!.parameters = parameters(PATH_FIRST);
-			await resumed.session.prompt("returned");
-
-			expect(resumed.wireTools).toEqual([BOTH]);
-			expect(resumed.wireSchemas[0]?.bash).toEqual(live.wireSchemas[0]?.bash);
-			expect(notices(resumed)).toHaveLength(0);
-		});
+		const removed = (names: string[]) => ({ details: { added: [], removed: names, changed: [] } });
 
 		it.each([
 			["another model was current", false],
 			["the session was closed", true],
-		])("tells a model that cannot take a tool back about one removed while %s", async (_label, resumes) => {
+		])("withdraws and offers a tool that moved while %s, without a notice", async (_label, resumes) => {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ model: CARRYING_MODEL, sessionManager });
+			const live = fixture({ model: REMOVING_MODEL, sessionManager });
+			await roster(live);
+			await live.session.prompt("first");
+			let harness = live;
+			for (const tools of [READ, BOTH]) {
+				if (resumes) {
+					harness = fixture({ model: REMOVING_MODEL, sessionManager, startupTools: tools });
+				} else {
+					live.session.agent.setModel(SECOND_MODEL);
+					await roster(live, tools);
+					live.session.agent.setModel(REMOVING_MODEL);
+				}
+				await harness.session.prompt("back");
+				expect(harness.wireTools.at(-1)).toEqual(tools);
+				expect(harness.systemPrompts.at(-1)).toEqual(live.systemPrompts[0]);
+			}
+			expect(notices(harness)).toHaveLength(0);
+		});
+
+		it.each([
+			["in one run", false],
+			["across a resume", true],
+		])(
+			"tells GPT once about a removed tool, which stays declared, and about its return (%s)",
+			async (_label, resumes) => {
+				const sessionManager = SessionManager.inMemory();
+				let harness = fixture({ model: ADDING_MODEL, sessionManager });
+				const reopen = (startupTools: string[]) => {
+					if (resumes) harness = fixture({ model: ADDING_MODEL, sessionManager, startupTools });
+				};
+				await roster(harness);
+				await harness.session.prompt("first");
+				await roster(harness, READ);
+				await harness.session.prompt("removed");
+				reopen(READ);
+				await roster(harness, READ);
+				await harness.session.prompt("still removed");
+				expect(notices(harness)).toMatchObject([removed(["bash"])]);
+
+				reopen(BOTH);
+				await roster(harness);
+				await harness.session.prompt("returned");
+				await harness.session.prompt("still there");
+				expect(notices(harness).slice(1)).toMatchObject([{ details: { removed: [], restored: ["bash"] } }]);
+			},
+		);
+
+		it.each([
+			["another model was current", false],
+			["the session was closed", true],
+		])("tells GPT about a tool removed while %s", async (_label, resumes) => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ model: ADDING_MODEL, sessionManager });
 			await roster(live);
 			await live.session.prompt("first");
 			let harness = live;
 			if (resumes) {
-				harness = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: READ });
-				// Startup seeds the signature; MCP discovery then applies the same roster before the first prompt.
-				harness.session.seedHeadSignature();
-				await roster(harness, READ);
+				harness = fixture({ model: ADDING_MODEL, sessionManager, startupTools: READ });
 			} else {
 				live.session.agent.setModel(SECOND_MODEL);
 				// Before the second model's first request, so its head folds without a notice.
 				await roster(live, READ);
 				await live.session.prompt("on the second model");
-				expect(notices(live)).toHaveLength(0);
-				live.session.agent.setModel(CARRYING_MODEL);
+				live.session.agent.setModel(ADDING_MODEL);
 			}
-
 			await harness.session.prompt("back");
 			await harness.session.prompt("again");
 
-			expect(harness.wireTools.at(-1)).toEqual(BOTH);
-			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
+			expect(notices(harness)).toMatchObject([removed(["bash"])]);
 		});
 
-		it.each([
-			["added", BOTH, BOTH],
-			["swapped in", ["bash"], READ],
-		])("tells a model that cannot take a tool back about one %s and removed again", async (_label, interim, last) => {
-			const harness = await firstTurn({ model: CARRYING_MODEL });
-			await roster(harness, interim);
-			await harness.session.prompt("added");
-			// The roster the prompt was rendered for is back, but the model keeps the added declaration.
-			await roster(harness, READ);
-			await harness.session.prompt("removed");
-			await harness.session.prompt("still removed");
-
-			expect(harness.wireTools).toEqual([READ, interim, last, last]);
-			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
-		});
-
-		it.each([
-			["open", false],
-			["closed", true],
-		])("tells a removal that comes with another tool's changed parameters (session %s)", async (_label, resumes) => {
-			const sessionManager = SessionManager.inMemory();
-			let harness = await firstTurn({ model: CARRYING_MODEL, sessionManager });
-			await roster(harness);
-			await harness.session.prompt("added");
-			if (resumes) {
-				harness = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: READ });
-				harness.session.seedHeadSignature();
+		it("repeats no removal to GPT after a round trip to another model", async () => {
+			const harness = fixture({ model: ADDING_MODEL });
+			await roster(harness, ["read", "bash", "grep"]);
+			await harness.session.prompt("first");
+			for (const tools of [["read", "bash"], ["bash"]]) {
+				await roster(harness, tools);
+				await harness.session.prompt("removed");
 			}
-			harness.session.getToolByName("read")!.parameters = parameters({ url: { type: "string" } });
-			await roster(harness, READ);
-			await harness.session.prompt("removed");
-			await roster(harness, READ);
-			await harness.session.prompt("still removed");
+			const told = notices(harness).length;
+			harness.session.agent.setModel(SECOND_MODEL);
+			await harness.session.prompt("on the second model");
+			harness.session.agent.setModel(ADDING_MODEL);
+			await harness.session.prompt("back");
+			await harness.session.prompt("again");
 
-			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: ["read"] } }]);
-			expect(harness.wireTools.at(-1)).toEqual(BOTH);
+			expect(told).toBe(2);
+			expect(notices(harness)).toHaveLength(told);
 		});
 
-		it("takes back a told removal when the tool returns to a model that cannot take a tool back", async () => {
-			const harness = await firstTurn({ model: CARRYING_MODEL });
-			await roster(harness);
-			await harness.session.prompt("added");
+		it("finds nothing to reload when a schema only lists its keys in another order", async () => {
+			const harness = await firstTurn({ model: REMOVING_MODEL, readParameters: parameters(PATH_FIRST) });
+			harness.reshape("read", parameters(LIMIT_FIRST));
 			await roster(harness, READ);
-			await harness.session.prompt("removed");
-			await roster(harness);
-			await harness.session.prompt("returned");
+			expect(await harness.session.foldHead()).toBe("unchanged");
+		});
 
-			expect(harness.wireTools.at(-1)).toEqual(BOTH);
-			expect(notices(harness)).toMatchObject([
-				{ details: { removed: ["bash"] } },
-				{ details: { added: [], removed: [], changed: [], restored: ["bash"] } },
-			]);
+		it("holds nothing once a changed schema was redefined", async () => {
+			const compat = { ...REMOVING_MODEL.compat, toolRedefinition: "any" };
+			const harness = await firstTurn({ model: { ...REMOVING_MODEL, compat } as Model });
+			harness.reshape("read", parameters(PATH_FIRST));
+			await roster(harness, READ);
+			await harness.session.prompt("second");
+
+			expect(harness.wireSchemas[1]?.read).toMatchObject({ properties: PATH_FIRST });
+			expect(harness.session.headChangeHeld).toBe(false);
+			expect(notices(harness)).toHaveLength(0);
 		});
 
 		it("takes back a told removal when the tool returns after another tool was added", async () => {
-			const harness = await firstTurn({ model: CARRYING_MODEL });
+			const harness = await firstTurn({ model: ADDING_MODEL });
 			for (const tools of [BOTH, READ, ["read", "grep"]]) {
 				await roster(harness, tools);
 				await harness.session.prompt("changed");
 			}
-			await harness.session.prompt("still removed");
-			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
+			expect(notices(harness)).toMatchObject([removed(["bash"])]);
 
 			await roster(harness, ["read", "grep", "bash"]);
 			await harness.session.prompt("returned");
@@ -963,63 +918,56 @@ describe("tool roster changes against a warm prompt cache", () => {
 			]);
 		});
 
-		it("tells a removal once when the same roster is applied again after the notice", async () => {
-			const sessionManager = SessionManager.inMemory();
-			await firstTurn({ model: CARRYING_MODEL, sessionManager });
-			const resumed = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: ["bash"] });
-			resumed.session.seedHeadSignature();
-			await resumed.session.prompt("back");
-			await roster(resumed, ["bash"]);
-			await resumed.session.prompt("again");
-
-			expect(resumed.wireTools).toEqual([READ, ["bash"]]);
-			expect(notices(resumed)).toMatchObject([{ details: { added: ["bash"], removed: ["read"], changed: [] } }]);
-		});
-
-		it("tells changed parameters of two tools once while one of them is removed and returns", async () => {
-			const harness = fixture({ model: CARRYING_MODEL });
+		it("tells GPT about a removal that lands with another tool's changed parameters", async () => {
+			const harness = fixture({ model: ADDING_MODEL });
 			await roster(harness);
 			await harness.session.prompt("first");
-			for (const name of BOTH) {
-				harness.session.getToolByName(name)!.parameters = parameters({ url: { type: "string" } });
-			}
-			await roster(harness);
-			await harness.session.prompt("changed");
-			expect(notices(harness)).toMatchObject([{ details: { changed: BOTH } }]);
-
-			await roster(harness, ["bash"]);
-			await harness.session.prompt("removed");
-			expect(notices(harness)).toHaveLength(1);
-			await roster(harness);
-			await harness.session.prompt("returned");
-
-			expect(harness.wireTools.slice(2)).toEqual([["bash"], BOTH]);
-			expect(notices(harness)).toHaveLength(1);
-		});
-
-		it("takes back a changed-parameters notice when the tool returns as declared after a carried removal", async () => {
-			const harness = fixture({ model: CARRYING_MODEL });
-			const bash = harness.session.getToolByName("bash")!;
-			const declared = bash.parameters;
-			await roster(harness);
-			await harness.session.prompt("first");
-			bash.parameters = parameters({ url: { type: "string" } });
-			await roster(harness);
-			await harness.session.prompt("changed");
+			harness.reshape("read", parameters({ url: { type: "string" } }));
 			await roster(harness, READ);
 			await harness.session.prompt("removed");
 			await harness.session.prompt("still removed");
+
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: ["read"] } }]);
+		});
+
+		it("tells changed parameters of two tools once while one of them is withdrawn and returns", async () => {
+			const harness = fixture({ model: REMOVING_MODEL });
+			await roster(harness);
+			await harness.session.prompt("first");
+			for (const name of BOTH) {
+				harness.reshape(name, parameters({ url: { type: "string" } }));
+			}
+			for (const tools of [BOTH, ["bash"], BOTH]) {
+				await roster(harness, tools);
+				await harness.session.prompt("changed");
+			}
+
+			expect(harness.wireTools).toEqual([BOTH, BOTH, ["bash"], BOTH]);
+			expect(notices(harness)).toMatchObject([{ details: { changed: BOTH } }]);
+		});
+
+		it.each([
+			["repeats no notice when it returns as told", false],
+			["takes the notice back when it returns as declared", true],
+		])("remembers changed parameters while the tool is withdrawn: %s", async (_label, reverts) => {
+			const harness = fixture({ model: REMOVING_MODEL });
+			const declared = harness.session.getToolByName("bash")!.parameters;
+			await roster(harness);
+			await harness.session.prompt("first");
+			harness.reshape("bash", parameters({ url: { type: "string" } }));
+			await roster(harness);
+			await harness.session.prompt("changed");
+			await roster(harness, READ);
+			await harness.session.prompt("withdrawn");
 			expect(notices(harness)).toMatchObject([{ details: { changed: ["bash"] } }]);
 
-			bash.parameters = declared;
+			if (reverts) harness.reshape("bash", declared);
 			await roster(harness);
 			await harness.session.prompt("returned");
-			await harness.session.prompt("still there");
 
-			expect(notices(harness)).toHaveLength(2);
-			expect(notices(harness)[1]).toMatchObject({
-				details: { added: [], removed: [], changed: [], restored: ["bash"] },
-			});
+			expect(notices(harness).slice(1)).toMatchObject(
+				reverts ? [{ details: { changed: [], restored: ["bash"] } }] : [],
+			);
 		});
 	});
 
@@ -1104,24 +1052,49 @@ describe("tool roster changes against a warm prompt cache", () => {
 	describe("when a server changes only a tool's parameters", () => {
 		async function reshaped(properties: Record<string, unknown>) {
 			const harness = await firstTurn({ readParameters: parameters(PATH_FIRST) });
-			harness.session.getToolByName("read")!.parameters = parameters(properties);
+			harness.reshape("read", parameters(properties));
 			return harness;
 		}
 
-		it("holds and announces the change while the cache is warm, then declares it once the cache is cold", async () => {
-			const harness = await reshaped({ url: { type: "string" } });
+		it.each([
+			["no tool changes, as on Bedrock", {}, {}],
+			["tool controls without redefinition", {}, { supportsMidConversationToolChanges: true }],
+			[
+				"top-level GPT tools",
+				{ baseUrl: "https://api.openai.com/v1" },
+				{ supportsAdditionalTools: true, toolRedefinition: "added" },
+			],
+		])(
+			"holds and announces the change while warm, then declares it once cold (%s)",
+			async (_label, fields, compat) => {
+				const model = { ...FIRST_MODEL, ...fields, compat: { ...FIRST_MODEL.compat, ...compat } } as Model;
+				const harness = await firstTurn({ model, readParameters: parameters(PATH_FIRST) });
+				const reply = harness.session.agent.state.messages.findLast(message => message.role === "assistant")!;
+				Object.assign(reply, { responsesToolControls: { messageIndex: 1, declared: READ, added: [] } });
+				harness.reshape("read", parameters({ url: { type: "string" } }));
+				await roster(harness, READ);
+				expect(harness.session.headChangeHeld).toBe(true);
+				await harness.session.prompt("warm");
+
+				expect(harness.wireSchemas[1]).toEqual(harness.wireSchemas[0]);
+				expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+				expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["read"] } }]);
+
+				setSystemTime(new Date(Date.now() + 60 * 60_000));
+				await harness.session.prompt("cold");
+				expect(harness.wireSchemas[2]?.read).toMatchObject({ properties: { url: { type: "string" } } });
+				expect(harness.session.headChangeHeld).toBe(false);
+			},
+		);
+
+		it("declares the change at once to a model whose cache never expires", async () => {
+			const harness = await firstTurn({ model: PERSISTENT_MODEL, readParameters: parameters(PATH_FIRST) });
+			harness.reshape("read", parameters({ url: { type: "string" } }));
 			await roster(harness, READ);
-			expect(harness.session.headChangeHeld).toBe(true);
-			await harness.session.prompt("warm");
+			await harness.session.prompt("second");
 
-			expect(harness.wireSchemas[1]).toEqual(harness.wireSchemas[0]);
-			expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
-			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["read"] } }]);
-
-			setSystemTime(new Date(Date.now() + 60 * 60_000));
-			await harness.session.prompt("cold");
-			expect(harness.wireSchemas[2]?.read).toMatchObject({ properties: { url: { type: "string" } } });
-			expect(harness.session.headChangeHeld).toBe(false);
+			expect(harness.wireSchemas[1]?.read).toMatchObject({ properties: { url: { type: "string" } } });
+			expect(notices(harness)).toHaveLength(0);
 		});
 
 		it("keeps the head when the same schema lists its keys in another order", async () => {
@@ -1139,6 +1112,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		it("holds nothing when a refresh finds the same schema with its keys in another order", async () => {
 			const harness = await reshaped(LIMIT_FIRST);
+			await roster(harness, READ);
 			await harness.session.proposeHeadRefresh();
 			expect(harness.session.headChangeHeld).toBe(false);
 		});
@@ -1193,6 +1167,25 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.wireTools[2]).toEqual(BOTH);
 		expect(notices(harness).at(-1)).toMatchObject({ details: { added: [], removed: ["bash"] } });
 		expect(requestText(harness, 2)).toContain(REMOVED_NOTICE);
+	});
+
+	it("repeats no notice after a session switch that failed and rolled back", async () => {
+		using dir = TempDir.createSync("roster-failed-switch-");
+		const target = SessionManager.create(dir.path(), dir.path());
+		await (await firstTurn({ sessionManager: target })).session.prompt("second");
+		await target.flush();
+		const harness = await firstTurn({
+			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			failSwitch: true,
+		});
+		await roster(harness, ["bash"]);
+		await harness.session.prompt("second");
+		expect(notices(harness)).toHaveLength(1);
+
+		await expect(harness.session.switchSession(target.getSessionFile()!)).rejects.toThrow("switch hook failed");
+		await harness.session.prompt("third");
+
+		expect(notices(harness)).toHaveLength(1);
 	});
 
 	it("tells the model a removed tool is available again when it is re-enabled before a fold", async () => {
