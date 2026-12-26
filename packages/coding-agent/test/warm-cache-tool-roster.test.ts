@@ -4,6 +4,11 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	planResponsesToolControls,
+	recordResponsesToolControls,
+} from "@oh-my-pi/pi-ai/providers/responses-tool-controls";
+import { sendsAdditionalTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -59,6 +64,8 @@ interface TestSession {
 	rebuild: Mock<(toolNames: string[]) => Promise<string>>;
 	/** Replaces a tool by one with another schema, as an MCP refresh does; the next roster applies it. */
 	reshape: (name: string, parameters: AgentTool["parameters"]) => void;
+	/** OpenAI rejects `additional_tools` from now on. */
+	refuseAdditionalTools: () => void;
 	/** Changes a non-roster prompt input, so the next fold renders different bytes anyway. */
 	changePromptInputs: (inputs?: string) => void;
 }
@@ -101,6 +108,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		[grep.name, grep],
 	]);
 	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
+	let additionalToolsRefused = false;
 	// Replies name the model they were sent to, so they count as its cache observations.
 	const mocks = new Map(
 		MODELS.map(candidate => [
@@ -142,7 +150,12 @@ function newSession(options: SessionOptions = {}): TestSession {
 			wireSchemas.push(Object.fromEntries((context.tools ?? []).map(tool => [tool.name, tool.parameters])));
 			promptCacheKeys.push(streamOptions?.promptCacheKey);
 			await options.beforeRequest?.();
-			return mocks.get(requestModel.id)!.stream(requestModel, context, streamOptions);
+			const stream = mocks.get(requestModel.id)!.stream(requestModel, context, streamOptions);
+			// The provider records on its reply which tools it declared or added, for later requests to replay.
+			const carries = sendsAdditionalTools(requestModel) && !additionalToolsRefused;
+			const { record } = planResponsesToolControls(context, requestModel, carries);
+			recordResponsesToolControls(await stream.result(), record);
+			return stream;
 		},
 	});
 	const session = new AgentSession({
@@ -184,6 +197,11 @@ function newSession(options: SessionOptions = {}): TestSession {
 		rebuild,
 		reshape: (name, parameters) => {
 			toolRegistry.set(name, { ...toolRegistry.get(name)!, parameters });
+		},
+		refuseAdditionalTools: () => {
+			additionalToolsRefused = true;
+			const { provider, api, id: modelId } = session.agent.state.model!;
+			session.noteProviderLatch({ provider, api, modelId, name: "additional-tools" });
 		},
 		changePromptInputs: (inputs = ";changed") => {
 			promptInputs = inputs;
@@ -945,12 +963,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		])("does not call a returning tool declared once OpenAI refused additional_tools (%s)", async (_label, moves) => {
 			const harness = await toldRemoval();
 			await roster(harness, ["read", "grep"]);
-			harness.session.noteProviderLatch({
-				provider: ADDING_MODEL.provider,
-				api: ADDING_MODEL.api,
-				modelId: ADDING_MODEL.id,
-				name: "additional-tools",
-			});
+			harness.refuseAdditionalTools();
 			await harness.session.prompt("refused");
 			if (moves) {
 				const reply = harness.session.sessionManager.getEntries().findLast(entry => entry.type === "message")!;
@@ -964,6 +977,23 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(harness.wireTools.at(-1)).toEqual(["read", "grep"]);
 			expect(notices(harness).slice(1)).toMatchObject([{ details: { added: ["bash"], removed: [], changed: [] } }]);
 			expect(notices(harness).at(-1)).not.toHaveProperty("details.restored");
+		});
+
+		it("tells GPT nothing about a removed tool whose declaration a compaction ended", async () => {
+			const harness = fixture({ model: ADDING_MODEL });
+			await roster(harness);
+			await harness.session.prompt("first");
+			await roster(harness, READ);
+			const { agent } = harness.session;
+			const reply = agent.state.messages.findLast(message => message.role === "assistant")!;
+			agent.replaceMessages([
+				{ role: "compactionSummary", summary: "Earlier work.", tokensBefore: 100, timestamp: Date.now() },
+				reply,
+			]);
+			await harness.session.prompt("after the compaction");
+
+			expect(harness.wireTools[1]).toEqual(READ);
+			expect(notices(harness)).toHaveLength(0);
 		});
 
 		it("finds nothing to reload when a schema only lists its keys in another order", async () => {
@@ -1063,12 +1093,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 			baseUrl: "https://api.openai.com/v1",
 			compat: { ...model.compat, supportsAdditionalTools: true },
 		} as typeof model);
-		harness.session.noteProviderLatch({
-			provider: model.provider,
-			api: model.api,
-			modelId: model.id,
-			name: "additional-tools",
-		});
+		harness.refuseAdditionalTools();
 
 		await roster(harness);
 		await harness.session.prompt("second");

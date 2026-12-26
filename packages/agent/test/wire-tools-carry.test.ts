@@ -106,9 +106,10 @@ describe("Agent.carryWireTools", () => {
 		expect(agent.commitWireTools()?.superseded).toBeUndefined();
 	});
 
-	it("keeps a pinned or inherited spec when the live schema only lists its keys in another order", () => {
+	it("keeps a pinned or inherited spec when the live schema only lists its keys and required names in another order", () => {
 		const fork = (properties: Record<string, unknown>) => {
-			const read = { ...tool("read", () => "read v1"), parameters: { type: "object", properties } } as AgentTool;
+			const parameters = { type: "object", properties, required: Object.keys(properties) };
+			const read = { ...tool("read", () => "read v1"), parameters } as AgentTool;
 			return new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [read], messages: [] } });
 		};
 		const path = { type: "string" };

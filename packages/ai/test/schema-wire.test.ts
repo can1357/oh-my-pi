@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { Tool } from "@oh-my-pi/pi-ai/types";
 import {
 	adaptSchemaForStrict,
+	comparableToolSchema,
 	normalizeEmptySchemas,
 	stripSchemaDescriptions,
 	stripToolDescriptions,
@@ -33,6 +34,28 @@ function hasPermissiveBranch(node: unknown): boolean {
 	}
 	return Object.values(obj).some(hasPermissiveBranch);
 }
+
+describe("comparableToolSchema", () => {
+	const comparable = (parameters: unknown) => comparableToolSchema(tool(parameters));
+
+	it("ignores the order of `required` in nested schemas and leaves the sent schema alone", () => {
+		const listing = (required: string[]) => {
+			const node = object({ a: string, b: string }, { required });
+			return object({ list: { type: "array", items: node } }, { $defs: { node }, anyOf: [node] });
+		};
+		const sent = tool(listing(["b", "a"]));
+		expect(comparableToolSchema(sent)).toBe(comparable(listing(["a", "b"])));
+		expect(comparableToolSchema(sent)).not.toBe(comparable(listing(["a"])));
+		expect(toolWireSchema(sent)).toHaveProperty("properties.list.items.required", ["b", "a"]);
+	});
+
+	it("keeps the order of `required` where it is a name or data", () => {
+		const named = (order: string[]) => object({ required: { type: "string", enum: order } });
+		expect(comparable(named(["b", "a"]))).not.toBe(comparable(named(["a", "b"])));
+		const data = (order: string[]) => object({ a: { type: "object", default: { required: order } } });
+		expect(comparable(data(["b", "a"]))).not.toBe(comparable(data(["a", "b"])));
+	});
+});
 
 describe("tool schema normalization", () => {
 	it("rewrites empty schemas only at schema positions", () => {

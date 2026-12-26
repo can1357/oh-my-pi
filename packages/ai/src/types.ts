@@ -1805,7 +1805,7 @@ export interface DeveloperMessage {
 
 /**
  * The tool declaration an OpenAI Responses request kept stable (`supportsAdditionalTools`),
- * recorded on its response so later requests over the same transcript replay a byte-identical
+ * recorded on its response so the same model's later requests over the transcript replay a byte-identical
  * prefix: top-level `tools` stays `declared`, and tools enabled since ride `additional_tools`
  * items at the position each was first sent. Source tool names, not wire names.
  */

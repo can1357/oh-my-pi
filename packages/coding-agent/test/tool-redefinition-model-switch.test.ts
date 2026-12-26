@@ -31,19 +31,28 @@ interface MessagesRequest {
 const A = getBundledModel("anthropic", "claude-opus-5-5");
 const B = getBundledModel("anthropic", "claude-sonnet-5-5");
 const GPT = getBundledModel("openai", "gpt-5.4");
+const GPT_NEXT = getBundledModel("openai", "gpt-5.5");
 const TOOL = "mcp__tracker_lookup";
 
 const V1 = { description: "Looks up a ticket", properties: { id: { type: "string" } } };
 
 function mcpTool(
-	{ description, properties }: { description: string; properties: Record<string, unknown> },
+	{
+		description,
+		...schema
+	}: {
+		description: string;
+		properties: Record<string, unknown>;
+		required?: string[];
+		$defs?: Record<string, unknown>;
+	},
 	name = TOOL,
 ): CustomTool {
 	return {
 		name,
 		label: name,
 		description,
-		parameters: { type: "object", properties },
+		parameters: { type: "object", ...schema },
 		execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
 	} as unknown as CustomTool;
 }
@@ -109,6 +118,12 @@ function sent({ tools, system, messages }: MessagesRequest): Pick<MessagesReques
 	);
 }
 
+function notices(session: AgentSession) {
+	return session.agent.state.messages.filter(
+		message => message.role === "custom" && message.customType === "tool-roster-notice",
+	);
+}
+
 describe("tool definitions on the wire across model switches", () => {
 	const sessions: AgentSession[] = [];
 	const stores: AuthStorage[] = [];
@@ -138,7 +153,7 @@ describe("tool definitions on the wire across model switches", () => {
 		const fetch = asGlobalFetch(async (_input, init) => {
 			const request: MessagesRequest = JSON.parse(requestBodyText(init) ?? "{}");
 			requests.push(request);
-			return request.model === GPT.id ? responsesReply() : reply(request.model);
+			return request.model.startsWith("gpt-") ? responsesReply() : reply(request.model);
 		});
 		const agent = new Agent({
 			getApiKey: () => "sk-ant-test",
@@ -262,6 +277,47 @@ describe("tool definitions on the wire across model switches", () => {
 		expect(definitions(requests[4])).toHaveLength(2);
 	});
 
+	describe("when a server lists the same `required` names in another order", () => {
+		const id = { type: "string" };
+		const limit = { type: "integer" };
+		const listed = {
+			...V1,
+			properties: { id, limit, range: { type: "object", properties: { id, limit }, required: ["id", "limit"] } },
+			required: ["id", "limit"],
+		};
+		const reordered = {
+			...V1,
+			properties: { range: { type: "object", properties: { limit, id }, required: ["limit", "id"] }, limit, id },
+			required: ["limit", "id"],
+		};
+
+		it.each([
+			["GPT", GPT],
+			["Claude", A],
+		])("sends %s no notice and no new definition", async (_label, model) => {
+			const { session, requests } = await open({ model });
+			await session.refreshMCPTools([mcpTool(listed)]);
+			await session.prompt("first");
+			await session.refreshMCPTools([mcpTool(reordered)]);
+			expect(session.headChangeHeld).toBe(false);
+			await session.prompt("second");
+
+			expect(JSON.stringify(requests[1].tools)).toBe(JSON.stringify(requests[0].tools));
+			expect(JSON.stringify(requests[1])).not.toContain("tool_definition");
+			expect(notices(session)).toHaveLength(0);
+		});
+
+		it("still redefines a tool whose required names differ", async () => {
+			const { session, requests } = await open();
+			await session.refreshMCPTools([mcpTool(listed)]);
+			await session.prompt("first");
+			await session.refreshMCPTools([mcpTool({ ...listed, required: ["id"] })]);
+			await session.prompt("second");
+
+			expect(definitions(requests[1])).toHaveLength(2);
+		});
+	});
+
 	describe("with a tool disabled around a round trip to another model", () => {
 		const READ = ["read"];
 		const BOTH = ["read", "bash"];
@@ -287,6 +343,103 @@ describe("tool definitions on the wire across model switches", () => {
 
 			expect(requests[0].tools.map(tool => tool.name)).toEqual(BOTH);
 			for (const { model, tools } of requests) if (model === GPT.id) expect(tools).toEqual(requests[0].tools);
+		});
+
+		it.each([
+			["after a Claude turn", true],
+			["with GPT turns only", false],
+		])("keeps each GPT model's own declaration across a switch between two (%s)", async (_label, claudeFirst) => {
+			const { session, requests, roster } = await open({ model: claudeFirst ? A : GPT, tools: startupTools() });
+			if (claudeFirst) {
+				await session.prompt("on Claude");
+				session.agent.setModel(GPT);
+			}
+			await session.prompt("on the first GPT");
+			await roster(READ);
+			await session.prompt("disabled there");
+			session.agent.setModel(GPT_NEXT);
+			await session.prompt("on the second GPT");
+			session.agent.setModel(GPT);
+			await session.prompt("back");
+			expect(session.headChangeHeld).toBe(true);
+			await session.prompt("still there");
+			session.agent.setModel(GPT_NEXT);
+			await session.prompt("on the second GPT again");
+
+			const toolsOf = (model: Model) =>
+				requests.filter(request => request.model === model.id).map(({ tools }) => tools);
+			const first = toolsOf(GPT);
+			expect(first).toHaveLength(4);
+			expect(first[0].map(tool => tool.name).sort()).toEqual(["bash", "read"]);
+			for (const tools of first) expect(JSON.stringify(tools)).toBe(JSON.stringify(first[0]));
+			const second = toolsOf(GPT_NEXT);
+			expect(second.map(tools => tools.map(tool => tool.name))).toEqual([READ, READ]);
+		});
+
+		it("keeps a tool added on one GPT model out of the other's cached request", async () => {
+			const { session, requests, roster } = await open({ model: GPT, tools: startupTools() });
+			await roster(READ);
+			await session.prompt("on the first GPT");
+			session.agent.setModel(GPT_NEXT);
+			await session.prompt("on the second GPT");
+			await roster(BOTH);
+			await session.prompt("added there");
+			session.agent.setModel(GPT);
+			await session.prompt("back");
+
+			const items = requests.map(({ input }) => input?.filter(item => item.type === "additional_tools"));
+			expect(items.map(item => item?.length)).toEqual([0, 0, 1, 1]);
+			expect(requests[3].tools).toEqual(requests[0].tools);
+			// Sent to this model only now: at the end of its request, not where the other model got it.
+			expect(requests[3].input?.at(-1)?.type).toBe("additional_tools");
+		});
+
+		it("tells GPT once, after a resume, about a removal only an agent-initiated turn followed", async () => {
+			const directory = tempDir.join("sessions");
+			const live = await open({
+				model: GPT,
+				tools: startupTools(),
+				sessionManager: SessionManager.create(tempDir.path(), directory),
+			});
+			await live.session.prompt("first");
+			await live.roster(READ);
+			await live.session.sendCustomMessage(
+				{ customType: "test-agent-turn", content: "continue", display: false, attribution: "agent" },
+				{ triggerTurn: true },
+			);
+			await live.session.agent.waitForIdle();
+			expect(live.requests).toHaveLength(2);
+			expect(notices(live.session)).toHaveLength(0);
+			const file = live.session.sessionManager.getSessionFile()!;
+			await live.session.dispose();
+			sessions.splice(sessions.indexOf(live.session), 1);
+
+			const resumed = await open({
+				model: GPT,
+				tools: startupTools().slice(0, 1),
+				sessionManager: await SessionManager.open(file, directory),
+			});
+			await resumed.session.prompt("second");
+			await resumed.session.prompt("third");
+
+			for (const { tools } of resumed.requests) expect(tools).toEqual(live.requests[0].tools);
+			expect(notices(resumed.session)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
+			expect(JSON.stringify(resumed.requests[0].input)).toContain("calls are refused: bash.");
+		});
+
+		it("tells GPT nothing about a tool enabled and disabled again between two requests", async () => {
+			const { session, requests, roster } = await open({ model: GPT, tools: startupTools() });
+			await roster(READ);
+			await session.prompt("first");
+			await session.refreshMCPTools([mcpTool(V1)]);
+			await session.refreshMCPTools([]);
+			await roster(BOTH);
+			await roster(READ);
+			await session.prompt("second");
+
+			expect(requests[1].tools).toEqual(requests[0].tools);
+			expect(requests[1].input?.filter(item => item.type === "additional_tools")).toEqual([]);
+			expect(notices(session)).toHaveLength(0);
 		});
 
 		it("keeps replaying to GPT a disabled tool that was added mid-conversation", async () => {
