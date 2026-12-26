@@ -639,6 +639,56 @@ try {
 			expect(JSON.parse(payload)).toEqual(expected);
 		});
 
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"reports a start aborted before the PTY opens as cancelled instead of rejecting",
+			async () => {
+				const session = new PtySession();
+				const controller = new AbortController();
+				controller.abort();
+				let spawned = false;
+				const result = await session.startArgv(
+					{
+						...options(["-e", "setTimeout(() => {}, 10_000)"]),
+						signal: controller.signal,
+					},
+					undefined,
+					() => {
+						spawned = true;
+					},
+				);
+
+				expect(result.cancelled).toBeTrue();
+				expect(result.timedOut).toBeFalse();
+				expect(result.exitCode).toBeUndefined();
+				expect(spawned).toBeFalse();
+			},
+		);
+
+		// Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"reports a start whose timeout elapsed before the PTY opens as timed out instead of rejecting",
+			async () => {
+				const session = new PtySession();
+				let spawned = false;
+				const result = await session.startArgv(
+					{
+						...options(["-e", "setTimeout(() => {}, 10_000)"]),
+						timeoutMs: 0,
+					},
+					undefined,
+					() => {
+						spawned = true;
+					},
+				);
+
+				expect(result.cancelled).toBeFalse();
+				expect(result.timedOut).toBeTrue();
+				expect(result.exitCode).toBeUndefined();
+				expect(spawned).toBeFalse();
+			},
+		);
+
 		it("reports the child PID as soon as the PTY process starts", async () => {
 			const session = new PtySession();
 			const started = Promise.withResolvers<number>();
