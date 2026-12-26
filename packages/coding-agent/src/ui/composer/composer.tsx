@@ -136,7 +136,7 @@ import {
 } from "./autocomplete";
 import type { VimMode } from "./vim";
 import { type Addressee, type DraftAddress, addressPrefix, draftAddress } from "./address";
-import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
+import { UndoHistory, type UndoStacks, VimEditor, type VimModeSnapshot, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
 import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
@@ -447,6 +447,19 @@ interface StashedDraft {
 }
 
 export type { ComposerClipboard } from "./atom-doc";
+
+/** A local composer draft snapshot, including structured atoms, attachments, undo, and Vim mode. */
+export interface ComposerDraftSnapshot {
+	readonly document: AtomDocument;
+	readonly text: string;
+	readonly cursor: number;
+	readonly images: readonly DraftImage[];
+	readonly links: readonly (string | undefined)[];
+	readonly audios: readonly AudioContent[];
+	readonly audioLinks: readonly (string | undefined)[];
+	readonly undo: UndoStacks;
+	readonly vim: VimModeSnapshot | null;
+}
 
 interface ImageAttachmentOptions {
 	readonly type?: "image" | "video";
@@ -1542,6 +1555,11 @@ export class Composer {
 		this.#passthrough.set(on);
 	}
 
+	/** The hint an empty draft shows in the terminal (reactive). */
+	get placeholder(): Accessor<TspText | undefined> {
+		return this.#placeholder;
+	}
+
 	/** The hint an empty draft shows in the terminal (`undefined`: none). */
 	setPlaceholder(placeholder: TspText | undefined): void {
 		this.#placeholder.set(placeholder);
@@ -1877,6 +1895,56 @@ export class Composer {
 		const text = this.#text();
 		if (options?.recall !== false && text.trim() !== "") this.#remember({ text, state: this.#draftState() });
 		this.#resetDraft();
+	}
+
+	/** Snapshot the full editable draft (document, cursor, attachments, undo, and Vim mode). */
+	captureDraft(): ComposerDraftSnapshot {
+		const document = this.#document.peek();
+		return {
+			document,
+			text: document.text,
+			cursor: this.#cursor(),
+			images: [...this.pendingImages],
+			links: [...this.pendingImageLinks],
+			audios: [...this.pendingAudios],
+			audioLinks: [...this.pendingAudioLinks],
+			undo: this.#history.save(),
+			vim: this.#vim?.captureMode() ?? null,
+		};
+	}
+
+	/** Restore an isolated draft without adding it to prompt history. */
+	restoreDraft(snapshot: ComposerDraftSnapshot): void {
+		this.#jump = undefined;
+		this.#typingAt = -1;
+		this.#historyIndex = -1;
+		this.#historyDraft = null;
+		this.#vimBrowse = null;
+		this.#vimEdits.clear();
+		this.#closeCompletion();
+		this.#recalledState = false;
+		this.#revision++;
+		this.#releaseHeld(false);
+		batch(() => {
+			this.pendingImages.splice(0, this.pendingImages.length, ...snapshot.images);
+			this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...snapshot.links);
+			this.pendingAudios.splice(0, this.pendingAudios.length, ...snapshot.audios);
+			this.pendingAudioLinks.splice(0, this.pendingAudioLinks.length, ...snapshot.audioLinks);
+			const current = this.#restoreSnapshot({
+				document: snapshot.document,
+				cursor: snapshot.cursor,
+				text: snapshot.text,
+			});
+			this.#document.set(current.document);
+			this.#cursor.set(current.document.clampCursor(current.cursor, current.cursor));
+			this.field.fieldSelection!.anchor = null;
+		});
+		this.#history.restore(snapshot.undo);
+		this.relinkImages();
+		if (this.#vim) {
+			if (snapshot.vim) this.#vim.restoreMode(snapshot.vim);
+			else this.#vim.begin();
+		}
 	}
 
 	/**

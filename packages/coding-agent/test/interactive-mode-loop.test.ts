@@ -9,6 +9,7 @@ import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { useModeHarness } from "./helpers/tcodingagen19";
+import { key, sendKey } from "./ui/composer/harness";
 
 describe("InteractiveMode loop auto-submit", () => {
 	const harness = useModeHarness({}, "all");
@@ -49,6 +50,11 @@ describe("InteractiveMode loop auto-submit", () => {
 		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await pendingInput;
 		pendingInput = undefined;
+		// Vibe tests mock tool activation but still persist the mode on this shared session.
+		if (session.getVibeModeState()?.enabled) {
+			session.setVibeModeState(undefined);
+			session.sessionManager.appendModeChange("none");
+		}
 		mode.vibeModeEnabled = false;
 		for (const key in busy) Reflect.deleteProperty(session, key);
 		vi.useRealTimers();
@@ -328,5 +334,48 @@ describe("InteractiveMode loop auto-submit", () => {
 		await tick();
 		expect(resolved.map(input => input.text)).toEqual([prompt]);
 		expect(mode.addMessageToChat).toHaveBeenCalledTimes(rows);
+	});
+
+	it("resubmits consecutive loop iterations without clearing an untouched restored stash", async () => {
+		vi.useRealTimers();
+		await mode.init({ suppressWelcomeIntro: true });
+		vi.useFakeTimers();
+		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" as const };
+		mode.composer.pendingImages.splice(0, mode.composer.pendingImages.length, image);
+		mode.composer.pendingImageLinks.splice(0, mode.composer.pendingImageLinks.length, "file:///stash.png");
+		mode.composer.setText("draft [Image #1]");
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		sendKey(mode.composer.node, mode.composer.field, key("\x13"));
+		expect(mode.composer.expandedText()).toBe("draft [Image #1]");
+
+		mode.loopModeEnabled = true;
+		mode.loopPrompt = "repeat this";
+		for (let iteration = 0; iteration < 2; iteration++) {
+			pendingInput = mode.getUserInput();
+			vi.advanceTimersByTime(800);
+			const input = await pendingInput;
+			expect(input.text).toBe("repeat this");
+			expect(mode.composer.expandedText()).toBe("draft [Image #1]");
+			expect(mode.composer.pendingImages).toEqual([image]);
+			expect(mode.composer.pendingImageLinks).toEqual(["file:///stash.png"]);
+			mode.markPendingSubmissionStarted(input);
+			mode.finishPendingSubmission(input);
+		}
+
+		// Only an untouched restored stash lets loop auto-submit proceed; once the
+		// user edits the draft, loop auto-submit holds until the composer is cleared.
+		sendKey(mode.composer.node, mode.composer.field, key("x"));
+		let settled = false;
+		pendingInput = mode.getUserInput().then(result => {
+			settled = true;
+			return result;
+		});
+		vi.advanceTimersByTime(800);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		mode.composer.setText("");
+		vi.advanceTimersByTime(800);
+		expect((await pendingInput).text).toBe("repeat this");
+		expect(mode.composer.text()).toBe("");
 	});
 });

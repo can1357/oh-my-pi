@@ -16,14 +16,14 @@ describe("/guided-goal slash command", () => {
 		h.composer.clearDraft.mockClear();
 
 		resolve(true);
-		expect(await dispatched).toBe(true);
+		expect(await dispatched).toEqual({ pending: true });
 		expect(h.composer.clearDraft).not.toHaveBeenCalled();
 		expect(h.handleGuidedGoalCommand).toHaveBeenCalledWith("ship the release", input);
 	});
 
 	it("passes no objective for a bare invocation", async () => {
 		const h = tuiSlash({ handleGuidedGoalCommand: vi.fn(async () => true) });
-		expect(await h.run("/guided-goal   ")).toBe(true);
+		expect(await h.run("/guided-goal   ")).toEqual({ pending: true });
 		expect(h.handleGuidedGoalCommand).toHaveBeenCalledWith(undefined, undefined);
 	});
 });

@@ -41,6 +41,8 @@ describe("InputController Python prompt prefix", () => {
 	])("keeps space-separated Python shortcut %p available", async (text, excluded) => {
 		const t = await submit(text);
 		expect(t.handlePythonCommand).toHaveBeenCalledWith("print(1)", excluded);
+		expect(t.addToHistory).toHaveBeenCalledTimes(1);
+		expect(t.addToHistory).toHaveBeenCalledWith(text, undefined);
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 

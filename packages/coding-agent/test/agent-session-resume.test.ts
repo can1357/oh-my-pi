@@ -157,4 +157,60 @@ describe("AgentSession.resume", () => {
 
 		expect(transcript(session)).toEqual([first, ...CONTINUED]);
 	});
+
+	for (const answered of [false, true]) {
+		it(`accepts a ${answered ? "continue directive" : "re-run"} before its response finishes`, async () => {
+			const { session, mock } = createSession();
+			if (answered) {
+				mock.push({ content: ["done"] });
+				await session.prompt("do the thing");
+			} else {
+				await interrupt(session, mock, () => session.prompt("do the thing"));
+			}
+			const resumedStarted = Promise.withResolvers<void>();
+			mock.push(() => {
+				resumedStarted.resolve();
+				return { content: ["too late"], delayMs: 60_000 };
+			});
+			const acceptedSignal = Promise.withResolvers<void>();
+			let accepted = 0;
+			const pending = session.resume({
+				onAccepted: () => {
+					accepted++;
+					acceptedSignal.resolve();
+				},
+			});
+			await Promise.all([resumedStarted.promise, acceptedSignal.promise]);
+			expect(accepted).toBe(1);
+			await session.abort();
+			await pending;
+			await session.waitForIdle();
+			expect(accepted).toBe(1);
+		});
+	}
+
+	it("accepts a continue that interrupts a running turn once the continuation is live", async () => {
+		const { session, mock } = createSession();
+		const runningStarted = Promise.withResolvers<void>();
+		const resumedStarted = Promise.withResolvers<void>();
+		mock.push(() => {
+			runningStarted.resolve();
+			return { content: ["too late"], delayMs: 60_000 };
+		});
+		mock.push(() => {
+			resumedStarted.resolve();
+			return { content: ["too late"], delayMs: 60_000 };
+		});
+		const pending = session.prompt("still running");
+		await runningStarted.promise;
+		let accepted = 0;
+		const resuming = session.resume({ onAccepted: () => accepted++ });
+		await resumedStarted.promise;
+		expect(accepted).toBe(1);
+		await pending;
+		await session.abort();
+		await resuming;
+		await session.waitForIdle();
+		expect(accepted).toBe(1);
+	});
 });
