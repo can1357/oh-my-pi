@@ -380,7 +380,7 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual(["Reloaded. The next request rewrites the cached prompt (one cache break)."]);
 	});
 
-	it("toggles extended context with explicit controls and reports state", async () => {
+	it("toggles extended context for the session without changing the saved setting", async () => {
 		const { output, runtime } = createRuntime();
 		const states: boolean[] = [];
 		for (const cmd of ["/extended-context off", "/extended-context on", "/extended-context"]) {
@@ -389,10 +389,11 @@ describe("ACP builtin slash commands", () => {
 		}
 		await run("/extended-context status", runtime);
 		expect(states).toEqual([false, true, false]);
+		expect(runtime.settings.globalValue(cfgExtendedContext)).toBeUndefined();
 		expect(output).toEqual([
-			"Extended context disabled.",
-			"Extended context enabled.",
-			"Extended context disabled.",
+			"Extended context disabled for this session.",
+			"Extended context enabled for this session.",
+			"Extended context disabled for this session.",
 			"Extended context is off.",
 		]);
 	});
