@@ -43,6 +43,7 @@
 
 ### Changed
 
+- Replanning todos no longer renames a session whose generated title still fits the work ([#24292](https://github.com/can1357/oh-my-pi/issues/24292), [#24293](https://github.com/can1357/oh-my-pi/pull/24293) by [@koeria](https://github.com/koeria)).
 - Claude on NanoGPT now keeps up to 90 images per request and on Snowflake up to 20, instead of 5, within each host's request size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
 - A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))

@@ -732,7 +732,7 @@ const IMAGE_DESCRIPTION_NOTICE_MESSAGE_TYPE = "image-description-notice";
 const DEFERRED_TITLE_MIN_WORDS = 40;
 /** Cap on the forked title request itself (measured p90 2.3s). */
 const TITLE_FORK_TIMEOUT_MS = 15_000;
-/** Cap on the judgment that decides whether a `title.refreshAfterPrompts` check regenerates the title. */
+/** Cap on the judgment that decides whether a title refresh regenerates the title. */
 const TITLE_DRIFT_JUDGE_TIMEOUT_MS = 15_000;
 
 import { StallGuard, stalledWaiters } from "./stalled-waiters";
@@ -1158,7 +1158,7 @@ type ActiveAgentContinue = {
 };
 
 type SessionTitleSource = "auto" | "user";
-/** What refreshed an automatic title: a todo-init replan, or a judge finding it stale after `title.refreshAfterPrompts` operator prompts. */
+/** What refreshed an automatic title: a todo-init replan, or `title.refreshAfterPrompts` operator prompts a judge finds the title no longer fits. */
 type SessionNameTrigger = "replan" | "drift";
 type SetSessionNameWithTrigger = (
 	name: string,
@@ -14963,8 +14963,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Retitle a generated title from recent conversation: after a todo-init
 	 * replan, or once `title.refreshAfterPrompts` operator prompts have run since
-	 * it was last refreshed and the judge finds it no longer fits. A title the
-	 * user set is never replaced.
+	 * the title was last checked. Either trigger asks the judge first and only
+	 * regenerates a title it finds no longer fitting; an untitled session still
+	 * names itself on a replan without a judgment. A title the user set is never
+	 * replaced.
 	 */
 	#scheduleTitleRefresh(trigger: SessionNameTrigger): void {
 		if ($env.PI_NO_TITLE) return;
@@ -14985,7 +14987,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return;
 		if (!this.#titleRefreshable(sessionId, trigger)) return;
 		// A check consumes the prompts that triggered it whatever its verdict; prompts sent while it runs count toward the next.
-		if (trigger === "drift") this.#titleDrift = undefined;
+		// A replan of a titled session goes through the same judge, so it clears the counter too: the replanning
+		// prompt is judged once, and the run-end check counts prompts sent after it.
+		if (trigger === "drift" || this.sessionName !== undefined) this.#titleDrift = undefined;
 		const refresh = this.#refreshTitle(sessionId, trigger)
 			.catch(err => {
 				logger.warn("title-generator: title refresh failed", {
@@ -15426,12 +15430,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Regenerate the title from recent conversation. A prompt-count check first
-	 * asks the judge, and regenerates only a title it finds stale.
+	 * Regenerate the title from recent conversation. A replan of a titled session
+	 * or a prompt-count check first asks the judge, and regenerates only a title
+	 * it finds stale.
 	 */
 	async #refreshTitle(sessionId: string, trigger: SessionNameTrigger): Promise<void> {
-		// A fitting title, one no judge could rate, or a session renamed or switched meanwhile keeps its title.
-		if (trigger === "drift" && !((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, trigger))) return;
+		// A replan refresh of a titled session goes through the same judge as a prompt-count check (#24292):
+		// retitling on every replan churns the title to the latest step and loses the goal the first title
+		// named. An untitled session still names itself on replan without a judgment.
+		if (trigger === "drift" || this.sessionName !== undefined) {
+			const drifted = await this.#titleDrifted();
+			if (!drifted) {
+				// A title the judge did not find stale keeps its text. A plain auto title (a subagent, an
+				// imported session, a plan approval) still gets its card here: the replan was the only place it got one.
+				if (this.#cardsAutoTitles() && this.sessionName) {
+					const carded = await this.#cardTitle(this.sessionName);
+					if (carded !== this.sessionName && this.#titleRefreshable(sessionId, trigger)) {
+						const setSessionName = this.sessionManager.setSessionName as SetSessionNameWithTrigger;
+						await setSessionName.call(this.sessionManager, carded, "auto", trigger);
+					}
+				}
+				return;
+			}
+			// A rename or session switch while the judge ran keeps its title.
+			if (!this.#titleRefreshable(sessionId, trigger)) return;
+		}
 		const context = this.#buildReplanTitleContext();
 		if (!context) return;
 		const retitled = await this.#retitle(context);

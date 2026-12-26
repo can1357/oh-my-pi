@@ -1,8 +1,8 @@
 /**
  * Title drift detection: one yes/no judge question whether a session's
- * generated title still names its recent conversation, so a
- * `title.refreshAfterPrompts` check regenerates only a title the session has
- * moved away from.
+ * generated title still names its recent conversation, so a title refresh (a
+ * todo-init replan or a `title.refreshAfterPrompts` check) regenerates only a
+ * title the session has moved away from.
  */
 import { type Judge, judgeQuestions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
