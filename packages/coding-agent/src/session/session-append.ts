@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 
-export const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
+/** Readable too: {@link finishAppend} compares through the writer's descriptor, which follows a moved file. */
+export const SESSION_WRITE_FLAGS = fs.constants.O_RDWR | fs.constants.O_CREAT;
 
 export interface FileIdentity {
 	ino: bigint;
@@ -58,30 +59,19 @@ export function appendToTarget(target: AppendTarget, line: string, beforeWrite?:
 /**
  * Finish the append of `line` that a thread left at an unknown point when it ended; the file had
  * `originalSize` bytes before it. Compares what the file holds from there on with the line and writes only
- * the bytes that are missing. Throws, writing nothing, when the file holds anything else.
+ * the bytes that are missing. Throws, writing nothing, when the file holds anything else. Returns false, as
+ * {@link appendToTarget} does, when the file was deleted.
  */
 export function finishAppend(target: AppendTarget, line: string, originalSize: number): boolean {
 	const buf = Buffer.from(line, "utf-8");
-	let fd: number;
-	try {
-		// The writer's own descriptor cannot read.
-		fd = fs.openSync(target.path, "r");
-	} catch (err) {
-		// Deleted meanwhile, with whatever was written.
-		if (isEnoent(err)) return appendToTarget(target, line);
-		throw err;
-	}
-	let written: number;
-	try {
-		const live = fs.fstatSync(fd, { bigint: true });
-		const held = fs.fstatSync(target.fd, { bigint: true });
-		written = Number(live.size) - originalSize;
-		const same = live.ino === held.ino && live.dev === held.dev && written >= 0 && written <= buf.length;
-		if (!same || !holdsAt(fd, originalSize, buf.subarray(0, written))) {
-			throw new Error("Session file changed while an append to it was cut short");
-		}
-	} finally {
-		closeQuietly(fd);
+	const live = statPathByHandle(target.path);
+	if (!live && directoryKept(target)) return false;
+	// With its directory moved or removed, the path names nothing, but the held file still has what was written.
+	const held = fs.fstatSync(target.fd, { bigint: true });
+	const written = Number(held.size) - originalSize;
+	const same = (!live || isSameFile(live, held)) && written >= 0 && written <= buf.length;
+	if (!same || !holdsAt(target.fd, originalSize, buf.subarray(0, written))) {
+		throw new Error("Session file changed while an append to it was cut short");
 	}
 	writeOrRollBack(target, buf, written, originalSize);
 	return true;

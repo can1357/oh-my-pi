@@ -379,7 +379,7 @@ export function setMainThreadSessionWrites(settled: (file: string) => Promise<vo
 
 /**
  * Resolves once the appends queued so far for `file` have finished, without blocking: for a reader that repeats,
- * and for one on a subagent's worker thread.
+ * for the archive views, and for a reader on a subagent's worker thread.
  */
 export async function backgroundSessionWritesSettled(file: string): Promise<void> {
 	if (settledOnMainThread) return settledOnMainThread(file);

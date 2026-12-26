@@ -91,18 +91,25 @@ describe("SessionAppendQueue", () => {
 
 	const LINES = ["none", "half", "whole"].flatMap(share => [`before ${share}`, `dies ${share}`, `after ${share}`]);
 
-	it("stores every line once when the worker ends in the middle of a write", async () => {
-		globalThis.Worker = class extends NativeWorker {
-			constructor(_url: string | URL, options?: WorkerOptions) {
-				super(DYING_WORKER, options);
-			}
-		} as typeof Worker;
-		const queue = new SessionAppendQueue();
-		const results = LINES.map(line => push(queue, `${line}\n`));
-		await queue.settled(owner => owner.target === target);
-		expect(results).toEqual(LINES.map(() => [[true, undefined]]));
-		expect(fs.readFileSync(file, "utf8")).toBe(`${LINES.join("\n")}\n`);
-	});
+	it.each(["stayed in place", "was moved"])(
+		"stores every line once when the worker ends in the middle of a write and the directory %s",
+		async directory => {
+			globalThis.Worker = class extends NativeWorker {
+				constructor(_url: string | URL, options?: WorkerOptions) {
+					super(DYING_WORKER, options);
+				}
+			} as typeof Worker;
+			fs.closeSync(target.fd);
+			target = openAppendTarget(temp.join("old", "session.jsonl"), "a");
+			const now = directory === "was moved" ? "new" : "old";
+			if (now === "new") fs.renameSync(temp.join("old"), temp.join("new"));
+			const queue = new SessionAppendQueue();
+			const results = LINES.map(line => push(queue, `${line}\n`));
+			await queue.settled(owner => owner.target === target);
+			expect(results).toEqual(LINES.map(() => [[true, undefined]]));
+			expect(fs.readFileSync(temp.join(now, "session.jsonl"), "utf8")).toBe(`${LINES.join("\n")}\n`);
+		},
+	);
 
 	// In a process of its own, which can be killed: without an end the blocking settle stops its thread for good.
 	it("ends a blocking settle when the worker ends in the middle of a write, and stores every line once", async () => {

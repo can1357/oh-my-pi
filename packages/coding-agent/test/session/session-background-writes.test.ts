@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-costs";
 import { ADVISOR_TRANSCRIPT_FILENAME } from "@oh-my-pi/pi-coding-agent/advisor/transcript-names";
+import { archiveGrep, readTranscript } from "@oh-my-pi/pi-coding-agent/archive/activity";
 import { listRecentSessions, readSessionPaths } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -23,7 +24,7 @@ import { ContextNotesTool } from "@oh-my-pi/pi-coding-agent/tools/context-notes"
 import { Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { AgentActivityIndex } from "../../src/activity";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -403,6 +404,47 @@ describe.skipIf(process.platform === "win32")("session writes in the background"
 		};
 		return { advisor, artifacts, bill };
 	};
+
+	const archiveViews: Record<string, (file: string) => Promise<(string | null)[]>> = {
+		"one transcript": async file =>
+			(await readTranscript(file, { limit: 10 })).records.map(({ text }) => text ?? null),
+		"the subagents of a project": async () => {
+			const scope = { cwd: temp.path(), window: undefined, limit: 10, subagents: true };
+			return (await archiveGrep("newest", {}, { sources: ["assistant"] }, scope)).records.map(({ text }) => text);
+		},
+	};
+	for (const [name, read] of Object.entries(archiveViews)) {
+		it(`waits for a queued reply when the archive reads ${name}, without blocking`, async () => {
+			const agentDir = getAgentDir();
+			setAgentDir(path.join(temp.path(), "agent"));
+			const parent = SessionManager.create(temp.path());
+			let subagent: SessionManager | undefined;
+			try {
+				await parent.ensureOnDisk();
+				const file = path.join(parent.getSessionFile()!.slice(0, -".jsonl".length), "Sub.jsonl");
+				subagent = await SessionManager.open(file, undefined, undefined, {
+					initialCwd: temp.path(),
+					suppressBreadcrumb: true,
+				});
+				subagent.appendMessage({ role: "user", content: "question", timestamp: 1 });
+				subagent.appendMessage(createAssistantMessage("older"));
+				await subagent.flush();
+				held = holdSessionWrites(temp.path());
+				subagent.appendMessage(createAssistantMessage("newest"));
+				const reading = read(file);
+				// Real time, as the scanner runs on a native thread: a read that does not wait answers within it.
+				await Promise.race([reading, Bun.sleep(250)]);
+				expect(subagent.pendingSaves()).toBeDefined();
+				held.release();
+				expect(await reading).toContain("newest");
+			} finally {
+				held?.release();
+				await subagent?.close();
+				await parent.close();
+				setAgentDir(agentDir);
+			}
+		});
+	}
 
 	it("counts and copies the queued lines of an advisor's transcript", async () => {
 		const file = manager.getSessionFile()!;
