@@ -8,8 +8,8 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, f64_of, fetch, format_number, segment, str_of,
-	strs_of, u64_of, unix_date,
+	Action, Context, Done, Fetch, Site, arr_of, f64_of, fetch, format_number,
+	percent_decode as decode_segment, segment, str_of, strs_of, u64_of, unix_date,
 };
 
 /// Registry entry.
@@ -125,27 +125,6 @@ fn markdown(package: &Value) -> String {
 	let _ =
 		write!(md, "git clone https://aur.archlinux.org/{base}.git\ncd {base}\nmakepkg -si\n```\n");
 	md
-}
-
-/// Percent-decode one URL path segment (`decodeURIComponent`).
-fn decode_segment(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& bytes[i + 1].is_ascii_hexdigit()
-			&& bytes[i + 2].is_ascii_hexdigit()
-		{
-			out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap_or(bytes[i]));
-			i += 3;
-		} else {
-			out.push(bytes[i]);
-			i += 1;
-		}
-	}
-	String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

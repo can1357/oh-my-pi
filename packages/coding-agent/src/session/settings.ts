@@ -1056,7 +1056,8 @@ export const cfgRetryFallbackRevertPolicy = register({
 			{
 				value: "cooldown-expiry",
 				label: "Cooldown expiry",
-				description: "Return to the primary model after its suppression window ends",
+				description:
+					"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback",
 			},
 			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
 		],
@@ -1194,7 +1195,7 @@ export const cfgProvidersFireworksTier = register({
 		group: "Fireworks",
 		label: "Fireworks Tier",
 		description:
-			'Serving path for Fireworks requests. Priority sends `service_tier: "priority"` for higher reliability during peak traffic at a higher price; Standard omits it. Fast (`-fast`) models ignore this — Fast is its own serving path.',
+			'Serving path for Fireworks and Fireworks Nexus requests. Priority sends `service_tier: "priority"` for higher reliability during peak traffic at a higher price; Standard omits it. Fast (`-fast`), Ultrafast, Flex, and router models without a Priority lane ignore this.',
 		options: [
 			{ value: "standard", label: "Standard", description: "Default serving path (no service_tier)" },
 			{

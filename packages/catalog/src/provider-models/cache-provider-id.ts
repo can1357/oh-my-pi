@@ -64,6 +64,9 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// A Nexus key's roster is the models its plan includes (Pro/Team vs Ultra/Enterprise),
+	// and discovery is authoritative.
+	"fireworks-nexus": true,
 };
 
 function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
@@ -263,7 +266,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "neuralwatt":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "fireworks-nexus": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;

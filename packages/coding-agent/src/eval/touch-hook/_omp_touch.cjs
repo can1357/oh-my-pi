@@ -87,11 +87,28 @@ function install(getRoute) {
 	wrap(fs, "createWriteStream", args => (writes(streamFlags(args[1])) ? first(args) : []));
 	if (typeof Bun !== "undefined") {
 		wrap(Bun, "write", args => [bunPath(args[0])]);
-		const file = Object.getPrototypeOf(Bun.file("."));
-		for (const name of ["write", "writer", "delete", "unlink"]) wrap(file, name, (_args, self) => [bunPath(self)]);
+		wrapBunFiles();
 	}
 	// Node: ESM importers of `node:fs` see the wrappers too. Bun's namespaces stay snapshots.
 	require("node:module").syncBuiltinESMExports?.();
+}
+
+/**
+ * Log writes made through `Bun.file()` objects. Their shared prototype takes the wrappers, except in an
+ * ahead-of-time compiled executable, where built-in prototypes are read-only: there every file
+ * `Bun.file` returns gets a prototype holding the wrappers between it and the built-in one.
+ */
+function wrapBunFiles() {
+	const base = Object.getPrototypeOf(Bun.file("."));
+	const layer = Object.create(base);
+	const methods = ["write", "writer", "delete", "unlink"].filter(name => typeof base[name] === "function");
+	for (const name of methods) wrap(layer, name, (_args, self) => [bunPath(self)]);
+	if (methods.every(name => Reflect.set(base, name, layer[name]))) return;
+	const open = Bun.file;
+	Bun.file = function file(...args) {
+		const opened = Reflect.apply(open, this, args);
+		return Object.getPrototypeOf(opened) === base ? Object.setPrototypeOf(opened, layer) : opened;
+	};
 }
 
 /** `namespace` (the module `specifier` named) as code should see it: for `node:fs`, with the wrappers. */

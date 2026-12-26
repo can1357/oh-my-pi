@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -59,7 +60,6 @@ import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionFormDialogResult,
 	type ExtensionFormDismissal,
@@ -95,7 +95,6 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
-import { refreshAgentDiscovery } from "../../task";
 import { AUTO_THINKING, canTurnThinkingOff, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
 	cardContext,
@@ -125,8 +124,10 @@ import {
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
+import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
 	buildUserMessageChunks,
+	displayedNoteContent,
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
@@ -442,6 +443,8 @@ type ManagedSessionRecord = {
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
 	openToolCallIds: Set<string>;
+	/** Live terminal cards of bash calls; absent when the client cannot draw them. */
+	displayTerminals: AcpDisplayTerminals | undefined;
 	extensionsConfigured: boolean;
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
@@ -1514,7 +1517,11 @@ export class AcpAgent implements Agent {
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
-			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
+			reloadPlugins: restartExtensions =>
+				record.session.reloadSources(restartExtensions && record.extensionsConfigured, {
+					refreshCommands: () =>
+						this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
+				}),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -1729,6 +1736,7 @@ export class AcpAgent implements Agent {
 				}
 			}
 		});
+		record.displayTerminals?.closeAll();
 		const cleanup = this.#runCancelCleanup(record, promptTurn, reason, notifyOpenTools);
 		promptTurn.cleanup = cleanup;
 		void this.#finishCancelledAfterHandlers(record, promptTurn);
@@ -2089,8 +2097,16 @@ export class AcpAgent implements Agent {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
+		record.displayTerminals = AcpDisplayTerminals.create(this.#clientCapabilities, update => {
+			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }).catch((error: unknown) => {
+				logger.warn("ACP terminal output update failed", { toolCallId: update.toolCallId, error });
+			});
+		});
 		session.setClientBridge({
-			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
+			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities, () =>
+				record.session.sessionManager.getCwd(),
+			),
+			openToolOutput: toolCallId => record.displayTerminals?.openOutput(toolCallId),
 			isToolCallPublished(toolCallId, toolName, customWireName, emittedName) {
 				const entry = record.promptTurn?.publishedToolCalls.get(toolCallId);
 				return entry && (entry.name === toolName || entry.name === customWireName || entry.name === emittedName)
@@ -2144,6 +2160,7 @@ export class AcpAgent implements Agent {
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
 			openToolCallIds: new Set(),
+			displayTerminals: undefined,
 			extensionsConfigured: false,
 			closedError: undefined,
 			pendingPromptDispatches: [],
@@ -2333,8 +2350,10 @@ export class AcpAgent implements Agent {
 			) {
 				record.openToolCallIds.delete(notification.update.toolCallId);
 			}
+			record.displayTerminals?.apply(event, notification.update, record.session.sessionManager.getCwd());
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
+				record.displayTerminals?.announced(event.toolCallId);
 				// Bounded by in-flight calls: every start/end above removes its entry.
 				promptTurn.publishedToolCalls.set(event.toolCallId, {
 					name: event.toolName,
@@ -2538,6 +2557,7 @@ export class AcpAgent implements Agent {
 		}
 		promptTurn.settled = true;
 		promptTurn.unsubscribe?.();
+		record.displayTerminals?.closeAll();
 		record.openToolCallIds.clear();
 		record.toolArgsById.clear();
 		// Keep the slot occupied until cancel cleanup finishes — `#runCancelCleanup`
@@ -2622,7 +2642,13 @@ export class AcpAgent implements Agent {
 
 	#assertAbsoluteCwd(cwd: string): void {
 		if (!path.isAbsolute(cwd)) {
-			throw new Error(`ACP cwd must be absolute: ${cwd}`);
+			// The other platform's absolute path: the editor runs on another machine than omp.
+			const foreign = path.win32.isAbsolute(cwd) || path.posix.isAbsolute(cwd);
+			throw new Error(
+				foreign
+					? `${cwd} is a folder on your editor's machine, but omp runs on another one (${os.hostname()}). Open the folder there as a remote project in your editor and start omp from that project.`
+					: `ACP cwd must be absolute: ${cwd}`,
+			);
 		}
 	}
 
@@ -3188,22 +3214,6 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	/**
-	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload keep` flow: invalidates the plugin-roots cache,
-	 * refreshes task agents, resets the capability cache, refreshes the
-	 * session's slash-command state, then re-advertises commands so the client
-	 * sees newly installed/disabled plugins.
-	 */
-	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
-		await record.session.refreshSkillsAndCommands();
-		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
-	}
-
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		const sessionId = record.protocolSessionId;
 
@@ -3352,11 +3362,9 @@ export class AcpAgent implements Agent {
 			return this.#replayAssistantMessage(sessionId, message, cwd, replayedToolCallIds, replayedToolCallArgs);
 		}
 		// Keep model-only instructions out of the replay without changing the loaded context.
-		if (
-			message.role === "user" ||
-			((message.role === "custom" || message.role === "hookMessage") && message.display === true)
-		) {
-			return buildUserMessageChunks(sessionId, message.content);
+		if (message.role === "user") return buildUserMessageChunks(sessionId, message.content);
+		if ((message.role === "custom" || message.role === "hookMessage") && message.display === true) {
+			return buildUserMessageChunks(sessionId, displayedNoteContent(message));
 		}
 		if (
 			message.role === "toolResult" &&
@@ -3655,7 +3663,10 @@ export class AcpAgent implements Agent {
 
 	async #configureMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
 		if (record.mcpManager) {
-			await record.mcpManager.disconnectAll();
+			const previous = record.mcpManager;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
+			await previous.disconnectAll();
 		}
 		// Drain any in-flight refresh queued by a previous configuration: a refresh
 		// that already passed its manager guard could otherwise finish applying a
@@ -3693,6 +3704,7 @@ export class AcpAgent implements Agent {
 		}
 		if (Object.keys(configs).length === 0) {
 			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
 			await record.session.refreshMCPTools([]);
 			return;
 		}
@@ -3743,6 +3755,7 @@ export class AcpAgent implements Agent {
 		// reconnect hook retries with the fresh credential. The client is told
 		// through a chunk instead of the session refusing to load.
 		record.mcpManager = manager;
+		record.session.setHostMcpManager(manager);
 		await enqueueMcpToolsRefresh();
 		// The failure chunk is queued, not sent: `#configureMcpServers` runs
 		// inside `#registerPreparedSession`, before the newSession/loadSession
@@ -3817,12 +3830,14 @@ export class AcpAgent implements Agent {
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
 		if (record.mcpManager) {
+			const previous = record.mcpManager;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
 			try {
-				await record.mcpManager.disconnectAll();
+				await previous.disconnectAll();
 			} catch (error) {
 				logger.warn("Failed to disconnect ACP MCP servers", { error });
 			}
-			record.mcpManager = undefined;
 		}
 		try {
 			await record.session.dispose({ reason });
