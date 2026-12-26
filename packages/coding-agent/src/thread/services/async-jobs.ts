@@ -23,6 +23,8 @@ import {
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
+	type AsyncJobWatchOptions,
+	distinctJobIds,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
@@ -218,6 +220,109 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	return result;
 }
 
+/** One job watch a worker opened on a main manager, keyed by the row generation it saw. */
+interface OutstandingJobWatch {
+	manager: AsyncJobManager;
+	jobId: string;
+	generation: number | undefined;
+	holdEviction: boolean;
+	stop?: () => void;
+}
+
+/**
+ * Outstanding `watchJobs` calls of one worker. A normal unwatch disarms its cleanup; a worker
+ * exit runs what remains so an interrupted wait cannot pin a settled row forever. Eviction
+ * already drops the manager's own watch counts, so the exit path acts only while the row is
+ * still the watched generation: otherwise the id may have been reused by someone else's job.
+ */
+class PeerJobWatches {
+	readonly #threadId: WorkerPeer["threadId"];
+	readonly #subscriptions: PeerCleanups;
+	readonly #watches = new Map<AsyncJobManager, Map<string, OutstandingJobWatch[]>>();
+
+	constructor(threadId: WorkerPeer["threadId"], subscriptions: PeerCleanups) {
+		this.#threadId = threadId;
+		this.#subscriptions = subscriptions;
+	}
+
+	add(manager: AsyncJobManager, jobIds: string[], options?: AsyncJobWatchOptions): void {
+		const holdEviction = options?.holdEviction ?? true;
+		for (const jobId of distinctJobIds(jobIds)) {
+			const generation = this.#pruneReplaced(manager, jobId);
+			const watch: OutstandingJobWatch = {
+				manager,
+				jobId,
+				generation,
+				holdEviction,
+			};
+			watch.stop = this.#subscriptions.track(this.#threadId, () => this.#releaseOnExit(watch));
+			this.#records(manager, jobId).push(watch);
+		}
+	}
+
+	release(manager: AsyncJobManager, jobIds: string[], options?: AsyncJobWatchOptions): void {
+		const holdEviction = options?.holdEviction ?? true;
+		for (const jobId of distinctJobIds(jobIds)) {
+			const generation = this.#pruneReplaced(manager, jobId);
+			const records = this.#watches.get(manager)?.get(jobId);
+			if (!records?.length) continue;
+			const current = records.findIndex(
+				watch => watch.generation === generation && watch.holdEviction === holdEviction,
+			);
+			if (current < 0) continue;
+			const watch = records[current]!;
+			this.#forget(watch);
+			watch.stop?.();
+		}
+	}
+
+	/** Forget watches eviction already erased: their row went or the id now belongs to another generation. */
+	#pruneReplaced(manager: AsyncJobManager, jobId: string): number | undefined {
+		const generation = manager.getJob(jobId)?.generation;
+		const records = this.#watches.get(manager)?.get(jobId);
+		if (records) {
+			for (let index = records.length - 1; index >= 0; index--) {
+				const watch = records[index]!;
+				if (watch.generation === undefined || watch.generation === generation) continue;
+				this.#forget(watch);
+				watch.stop?.();
+			}
+		}
+		return generation;
+	}
+
+	#records(manager: AsyncJobManager, jobId: string): OutstandingJobWatch[] {
+		let byJob = this.#watches.get(manager);
+		if (!byJob) {
+			byJob = new Map();
+			this.#watches.set(manager, byJob);
+		}
+		let records = byJob.get(jobId);
+		if (!records) {
+			records = [];
+			byJob.set(jobId, records);
+		}
+		return records;
+	}
+
+	#releaseOnExit(watch: OutstandingJobWatch): void {
+		if (!this.#forget(watch)) return;
+		if (watch.manager.getJob(watch.jobId)?.generation !== watch.generation) return;
+		watch.manager.unwatchJobs([watch.jobId], { holdEviction: watch.holdEviction });
+	}
+
+	#forget(watch: OutstandingJobWatch): boolean {
+		const byJob = this.#watches.get(watch.manager);
+		const records = byJob?.get(watch.jobId);
+		const index = records?.indexOf(watch) ?? -1;
+		if (!byJob || !records || index < 0) return false;
+		records.splice(index, 1);
+		if (records.length === 0) byJob.delete(watch.jobId);
+		if (byJob.size === 0) this.#watches.delete(watch.manager);
+		return true;
+	}
+}
+
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 let cleanups: PeerCleanups | undefined;
 
@@ -226,6 +331,7 @@ function serveManager(
 	subscriptions: PeerCleanups,
 ): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	const { threadId } = peer;
+	const watches = new PeerJobWatches(threadId, subscriptions);
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
@@ -325,8 +431,15 @@ function serveManager(
 		},
 		getDeliveryState: (manager, filter, holdingOnly) => manager.getDeliveryState(filter, holdingOnly),
 		hasPendingDeliveries: (manager, filter) => manager.hasPendingDeliveries(filter),
-		watchJobs: (manager, jobIds) => manager.watchJobs(jobIds),
-		unwatchJobs: (manager, jobIds) => manager.unwatchJobs(jobIds),
+		watchJobs: (manager, jobIds, options) => {
+			const watched = manager.watchJobs(jobIds, options);
+			watches.add(manager, jobIds, options);
+			return watched;
+		},
+		unwatchJobs: (manager, jobIds, options) => {
+			watches.release(manager, jobIds, options);
+			return manager.unwatchJobs(jobIds, options);
+		},
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),

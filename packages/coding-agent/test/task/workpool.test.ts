@@ -47,8 +47,9 @@ function makeSession(
 	concurrency = 2,
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
+	managerOptions: ConstructorParameters<typeof AsyncJobManager>[0] = {},
 ): ToolSession {
-	const manager = new AsyncJobManager({});
+	const manager = new AsyncJobManager(managerOptions);
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -173,6 +174,7 @@ function stubFollowUps(before?: () => unknown, result = (id: string) => singleRe
 }
 
 afterEach(async () => {
+	vi.useRealTimers();
 	for (const manager of managers) await manager.dispose();
 	managers.clear();
 	vi.restoreAllMocks();
@@ -331,6 +333,145 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.peek().pending).toBe(0);
 		expect(workpool.peek().batches).toHaveLength(1);
 		expect(consume).toHaveBeenCalledWith([workpool.batches[0]!.jobId]);
+	});
+
+	it("lets a finished batch expire while another batch is still running", async () => {
+		vi.useFakeTimers();
+		const session = makeSession([], 2, false, undefined, { retentionMs: 100, consumedResultEvictionMs: 25 });
+		const { gates } = gatedFirstTurns();
+		const workpool = pool(session, "expiry");
+		workpool.push(["fast", "slow"]);
+		await until(() => workpool.agents.length === 2 && workpool.batches.length === 2);
+		const fastJobId = workpool.batches[0]!.jobId;
+		const slowJobId = workpool.batches[1]!.jobId;
+
+		gates.get(workpool.agents[0]!.id)?.resolve();
+		await until(() => workpool.batches[0]?.status === "completed");
+		await session.asyncJobManager?.getJob(fastJobId)?.promise;
+		vi.advanceTimersByTime(150);
+
+		expect(session.asyncJobManager?.getJob(fastJobId)).toBeUndefined();
+		expect(session.asyncJobManager?.getJob(slowJobId)).toBeDefined();
+
+		gates.get(workpool.agents[1]!.id)?.resolve();
+		await finishPool(session, workpool);
+	});
+
+	it("cancels and consumes its own batches when the manager projects fresh rows per lookup", async () => {
+		const session = makeSession([], 1);
+		const real = session.asyncJobManager!;
+		// Worker-thread managers rebuild the row object on every lookup (see
+		// RemoteAsyncJobManager.getJob), so a pool must recognize its batches by
+		// id and generation, never by object identity.
+		session.asyncJobManager = new Proxy(real, {
+			get(target, prop) {
+				if (prop === "getJob") {
+					return (id: string) => {
+						const job = target.getJob(id);
+						return job ? { ...job } : undefined;
+					};
+				}
+				const value = Reflect.get(target, prop);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const first = Promise.withResolvers<void>();
+		stubFirstTurns(() => first.promise);
+		const workpool = pool(session, "projected");
+		workpool.push(["one"]);
+		await until(() => workpool.batches.length === 1);
+		const batchJobId = workpool.batches[0]!.jobId;
+		expect(real.getJob(batchJobId)?.status).toBe("running");
+
+		real.cancel(workpool.name, { ownerId: "Main" });
+		expect(real.getJob(batchJobId)?.status).toBe("cancelled");
+
+		first.resolve();
+		await finishPool(session, workpool);
+		expect(real.isJobResultConsumed(batchJobId)).toBe(true);
+	});
+
+	it("does not cancel another pool that claimed an expired batch job id", async () => {
+		vi.useFakeTimers();
+		const session = makeSession([], 2, false, undefined, { retentionMs: 100, consumedResultEvictionMs: 25 });
+		const { gates } = gatedFirstTurns();
+		const manager = session.asyncJobManager!;
+		const firstPool = pool(session, "first-pool");
+		firstPool.push(["fast", "slow"]);
+		await until(() => firstPool.batches.length === 2);
+		const expiredJobId = firstPool.batches[0]!.jobId;
+		const fastWorkerId = firstPool.batches[0]!.agentId;
+
+		gates.get(fastWorkerId)?.resolve();
+		await until(() => firstPool.batches[0]?.status === "completed");
+		await manager.getJob(expiredJobId)?.promise;
+		vi.advanceTimersByTime(150);
+		expect(manager.getJob(expiredJobId)).toBeUndefined();
+
+		try {
+			// A second pool in the same session claims the expired batch job id as its pool name.
+			const secondPool = pool(session, expiredJobId);
+			secondPool.push(["unrelated"]);
+			await until(() => secondPool.batches.length === 1);
+			const secondBatchJobId = secondPool.batches[0]!.jobId;
+			expect(manager.getJob(expiredJobId)).toMatchObject({ id: expiredJobId, status: "running" });
+			expect(manager.getJob(secondBatchJobId)?.status).toBe("running");
+
+			manager.cancel(firstPool.name, { ownerId: "Main" });
+
+			expect(manager.getJob(expiredJobId)?.status).toBe("running");
+			expect(manager.getJob(secondBatchJobId)?.status).toBe("running");
+			expect(secondPool.items[0]?.status).toBe("running");
+
+			for (const gate of gates.values()) gate.resolve();
+			await Promise.all([finishPool(session, firstPool), finishPool(session, secondPool)]);
+		} finally {
+			for (const gate of gates.values()) gate.resolve();
+		}
+	});
+
+	it("does not await, consume, or unwatch a replacement job when draining after batch expiry", async () => {
+		vi.useFakeTimers();
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 2, false, deliveries, { retentionMs: 100, consumedResultEvictionMs: 25 });
+		const { gates } = gatedFirstTurns();
+		const manager = session.asyncJobManager!;
+		const firstPool = pool(session, "drain-first");
+		firstPool.push(["fast", "slow"]);
+		await until(() => firstPool.batches.length === 2);
+		const expiredJobId = firstPool.batches[0]!.jobId;
+		const fastWorkerId = firstPool.batches[0]!.agentId;
+
+		gates.get(fastWorkerId)?.resolve();
+		await until(() => firstPool.batches[0]?.status === "completed");
+		await manager.getJob(expiredJobId)?.promise;
+		vi.advanceTimersByTime(150);
+		expect(manager.getJob(expiredJobId)).toBeUndefined();
+
+		const secondPool = pool(session, expiredJobId);
+		try {
+			secondPool.push(["unrelated"]);
+			await until(() => secondPool.batches.length === 1);
+			// A concurrent waiter watches the second pool's aggregate job under the reused id.
+			manager.watchJobs([expiredJobId]);
+
+			// The first pool finishes its own work and drains while the second pool is still running.
+			gates.get(firstPool.batches[1]!.agentId)?.resolve();
+			await until(() => firstPool.closed);
+			await finishPool(session, firstPool);
+
+			expect(manager.getJob(expiredJobId)?.status).toBe("running");
+			expect(manager.isDeliverySuppressed(expiredJobId)).toBe(true);
+
+			gates.get(secondPool.batches[0]!.agentId)?.resolve();
+			await finishPool(session, secondPool);
+			manager.unwatchJobs([expiredJobId]);
+			await manager.drainDeliveries({ filter: { ownerId: "Main" } });
+
+			expect(deliveries.map(delivery => delivery.id)).toContain(expiredJobId);
+		} finally {
+			for (const gate of gates.values()) gate.resolve();
+		}
 	});
 
 	it("auto-delivers one aggregate completion under the pool id", async () => {
