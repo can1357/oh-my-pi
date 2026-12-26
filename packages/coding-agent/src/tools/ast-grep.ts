@@ -4,7 +4,7 @@ import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
-import { getEditStore } from "../edit/store";
+import { getEditStore, recordUnseenSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
@@ -20,7 +20,8 @@ import { resolveToolTier } from "./approval";
 import type { AstGrepToolDetails } from "./details/ast-grep";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { type FileMatchSection, formatFileMatches, groupedOutputRows } from "./grouped-file-output";
+import { creditOutputRows } from "./output-meta";
 import { formatMatchLine } from "./match-line-format";
 import {
 	expandDelimitedPathEntries,
@@ -270,7 +271,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					if (snapshotPath === undefined) continue;
 					// Whole-file content tag: any anchor validates while the file is
 					// unchanged; over-cap / unreadable files get no tag (plain output).
-					const tag = store.recordSnapshotFile(snapshotPath);
+					const tag = recordUnseenSnapshot(store, snapshotPath);
 					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
 				}
 			}
@@ -295,19 +296,17 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 							.sort(([left], [right]) => left.localeCompare(right))
 							.map(([key, value]) => `${key}=${value}`)
 							.join(", ");
-						model.push(`  meta: ${serializedMeta}`);
+						model.push(...`  meta: ${serializedMeta}`.split("\n"));
 						// A capture can span lines; its display row stays one row, so the
 						// renderer can tell it from the match's code frames and file headers.
 						display.push(`  meta: ${singleLine(serializedMeta)}`);
 					}
 				}
-				if (hashContext) {
-					getEditStore(this.session).recordSeenLinesFromBody(hashContext.path, hashContext.tag, model.join("\n"));
-				}
 				return { model, display, tag: hashContext?.tag };
 			};
 
 			const matchOutput = formatFileMatches(fileList, isDirectory, renderMatchesForFile);
+			const rows = groupedOutputRows(matchOutput, hashContexts);
 			const outputLines = matchOutput.model;
 			const nextSkip = result.limitReached ? skip + result.matches.length : undefined;
 			if (nextSkip !== undefined) {
@@ -318,7 +317,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			details.displayContent = matchOutput.display.join("\n");
 			for (const note of notes) outputLines.push("", note);
 
-			return toolResult(details).text(outputLines.join("\n")).done();
+			const output = toolResult(details).text(outputLines.join("\n")).done();
+			creditOutputRows(this, output, getEditStore(this.session), rows);
+			return output;
 		});
 	}
 }
