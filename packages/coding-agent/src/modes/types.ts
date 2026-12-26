@@ -1170,6 +1170,8 @@ export interface InteractiveModeContext {
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
+	/** Whether a hook dialog, an approval or an ask is open: a `showHook*` dialog asked for now stays unseen until it is answered. */
+	readonly isDialogPresented: boolean;
 	/** Whether an ask waits above the composer: a plain message sent then skips it, or with `interruptMode: wait` stays queued until it ends. */
 	readonly isAskWaiting: boolean;
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */

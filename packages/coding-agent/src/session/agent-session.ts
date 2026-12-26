@@ -1462,6 +1462,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
 	#runEnded: PromiseWithResolvers<void> | undefined;
 	#runCheckScheduled = false;
+	/**
+	 * The turn in progress: set as its loop starts, cleared by its final answer, its loop's end or an abort. Never
+	 * handed to a later loop, a retry included: which loop starts next is only certain once it has.
+	 */
+	#turn: AbortController | undefined;
 	/** In-flight settle-callback flushes; the stranded-message drain after each may still start a loop. */
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -3292,6 +3297,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// Detached: a memory release must never hold up the loop.
 			void this.#pythonMemory.onTurnEnd();
+			if (!context?.willContinue) this.#endTurn();
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -6149,12 +6155,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		event: AgentEvent,
 		eventPromptGeneration: number,
 	): CustomMessage<InterruptedThinkingDetails> | undefined {
-		if (event.type === "agent_end" && this.#activeAgentContinue) {
-			this.#activeAgentContinue.turnEnded = true;
+		if (event.type === "agent_end") {
+			this.#endTurn();
+			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			this.#endTurn();
+			this.#turn = new AbortController();
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
@@ -6172,7 +6181,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.
-		if (event.type === "turn_start") this.#streamingEditGuard.reset();
+		if (event.type === "turn_start") {
+			this.#streamingEditGuard.reset();
+			// Past a final answer, the same loop goes on with a queued message: another turn.
+			this.#turn ??= new AbortController();
+		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run
 		// before queued microtasks drain, so `#takeMidRunTodoNudge` MUST see the
@@ -7774,6 +7787,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void {
 		this.#runStateListeners.add(listener);
 		return () => this.#runStateListeners.delete(listener);
+	}
+
+	/**
+	 * A signal that aborts when the turn in progress ends, for UI that belongs to that turn: on the model's final
+	 * answer, an abort, or the end of its loop, also when a retry follows. Tool batches do not end it. Undefined when
+	 * no turn is in progress, which {@link isStreaming} does not tell: it is also true while a prompt is set up or
+	 * settles, a queued message is prepared or a retry is due.
+	 */
+	watchTurnEnd(): AbortSignal | undefined {
+		return this.#turn?.signal;
+	}
+
+	/**
+	 * Stop the turn `turnEnd` was handed out for by {@link watchTurnEnd}. False, with nothing stopped, once that turn
+	 * is over. A project move holds aborts, and another turn may start meanwhile, so the check follows that wait;
+	 * `abort()` then stops the agent without awaiting first.
+	 */
+	async abortTurn(turnEnd: AbortSignal): Promise<boolean> {
+		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
+		if (this.#turn?.signal !== turnEnd) return false;
+		await this.abort();
+		return true;
+	}
+
+	#endTurn(): void {
+		const ended = this.#turn;
+		this.#turn = undefined;
+		ended?.abort();
 	}
 
 	subscribeSpeculationState(listener: () => void): () => void {
@@ -15416,6 +15457,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
+		// Transitions detach from the agent before they abort, so its end may go unseen.
+		this.#endTurn();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();

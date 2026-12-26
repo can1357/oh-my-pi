@@ -8218,6 +8218,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleEscape();
 	}
 
+	get isDialogPresented(): boolean {
+		return this.#extensionUiController.dialogPresented;
+	}
+
 	get isAskWaiting(): boolean {
 		return this.#extensionUiController.composerAsk() !== undefined;
 	}
