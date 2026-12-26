@@ -4,8 +4,15 @@ import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { formatOpenRecallHits } from "../openrecall/client";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	createSessionOpenRecallClient,
+	hasRecallBackend,
+	logFailure,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -42,13 +49,21 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	}
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
-	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
+	async #recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
 				const results = await state.recallResultsScoped(query);
 				if (results.length === 0) return undefined;
 				return { count: results.length, formatted: state.formatScopedRecallWithIds(results) };
+			});
+		}
+		if (cfgMemoryBackend.get(this.session.settings) === "openrecall") {
+			const client = await createSessionOpenRecallClient(this.session);
+			return logFailure("recall", { backend: "openrecall", namespace: client.namespace }, async () => {
+				const hits = await client.recall(query, 10);
+				if (hits.length === 0) return undefined;
+				return { count: hits.length, formatted: formatOpenRecallHits(hits) };
 			});
 		}
 		const state = requireHindsight(this.session);

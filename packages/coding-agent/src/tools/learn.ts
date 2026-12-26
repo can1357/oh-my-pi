@@ -9,7 +9,13 @@ import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	createSessionOpenRecallClient,
+	hasRecallBackend,
+	rememberToolFact,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
@@ -155,6 +161,11 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			} catch (error) {
 				throw new Error(`Mnemopi did not store the lesson: ${errorMessage(error)}`, { cause: error });
 			}
+			return "Lesson stored";
+		}
+		if (backend === "openrecall") {
+			const client = await createSessionOpenRecallClient(this.session);
+			await client.save({ content: params.memory, context: params.context, source: "coding-agent-learn" });
 			return "Lesson stored";
 		}
 		if (backend === "local") {

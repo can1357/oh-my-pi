@@ -4,13 +4,20 @@ import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config"
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { MnemopiBankTarget, MnemopiSessionState } from "../mnemopi/state";
+import type { OpenRecallClient } from "../openrecall/client";
+import { createOpenRecallClient } from "../openrecall/config";
 import type { ToolSession } from "./registry";
 
-/** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, or a configured Hindsight. */
+/** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, OpenRecall, or a configured Hindsight. */
 export function hasRecallBackend(session: ToolSession): boolean {
 	const backend = cfgMemoryBackend.get(session.settings);
-	if (backend === "mnemopi") return true;
+	if (backend === "mnemopi" || backend === "openrecall") return true;
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
+}
+
+/** The session's OpenRecall client, built from its OpenRecall settings and passphrase source. */
+export function createSessionOpenRecallClient(session: ToolSession): Promise<OpenRecallClient> {
+	return createOpenRecallClient(session.settings);
 }
 
 /** The session's Mnemopi state, or the error a tool reports when it is missing. */
