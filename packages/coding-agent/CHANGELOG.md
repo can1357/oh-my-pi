@@ -2,8 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
+- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
+- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
+- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
+- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
+- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
+
 ### Fixed
 
+- Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
+- `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
@@ -19,8 +30,10 @@
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
 - Streaming SVG figures, ask previews, replaced embeds, closed forms and closed image views (reads, shell results, messages, gallery thumbnails and draft attachments) no longer leave their drawn pictures in memory, while open views keep theirs even under cache pressure ([#24487](https://github.com/can1357/oh-my-pi/pull/24487) by [@eggpeat](https://github.com/eggpeat))
+- On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
 ### Added
 
+- omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
@@ -39,6 +52,13 @@
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Sessions keep saving after the omp daemon takes more than 10 seconds to answer; before, every later save in that process could fail with "Another writer holds session" ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
+- Sessions whose saved assistant messages have no `model`, as some imported ones do, can be resumed and prompted again ([#24448](https://github.com/can1357/oh-my-pi/issues/24448))
+### Fixed
+
+- Lines made only of tool commands no longer raise a critical bash prompt when a quoted argument contains `$`, `<`, `>`, or a backtick, such as a regex ending in `$` ([#24201](https://github.com/can1357/oh-my-pi/issues/24201)).
+### Fixed
+
+- The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
 
 ## [19.8.14] - 2026-12-24
 

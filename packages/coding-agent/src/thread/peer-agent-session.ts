@@ -21,10 +21,12 @@ import type {
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
 	AgentSessionManagerHandle,
+	InheritedContext,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
+	HeadReload,
 	PromptOptions,
 	SessionStats,
 	SteerOptions,
@@ -238,8 +240,12 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("setWorkPoolYieldItems", this, items);
 	}
 
-	reloadContext(keepCache?: boolean): Promise<boolean> {
+	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return mainBridge().remote.call("reloadContext", this, keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return mainBridge().remote.call("inheritableContext", this);
 	}
 
 	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {

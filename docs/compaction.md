@@ -223,7 +223,7 @@ store.[^experimental-context-history]
 
 ### Shake method
 
-Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
+Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Loaded skills and answered `ask` forms are never replaced. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
@@ -267,7 +267,7 @@ Default prune policy:
 - Protect newest `40_000` tool-output tokens.
 - Require at least `20_000` total estimated savings.
 - Never blank a result below `50` tokens (`MIN_PRUNE_TOKENS`): the `[Output truncated - N tokens]` placeholder costs ~8 tokens, so pruning a sub-floor result would grow the context and churn the prompt cache for nothing. (Superseded and useless results keep their own rules — the useless collector already drops no-savings candidates; superseded reads prune for correctness regardless of size.)
-- Never prune `skill` tool results, `read` results of `skill://` paths, or reads of the active plan reference file (added via `AgentSession`'s plan protection).
+- Never prune `skill` tool results, `ask` answers, `read` results of `skill://` paths, or reads of the active plan reference file (added via `AgentSession`'s plan protection).
 
 Pruned tool results are replaced with:
 
