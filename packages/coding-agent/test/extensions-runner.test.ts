@@ -1699,7 +1699,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledTimes(1);
 		});
 
-		it("cancels a call before prompting if preflight moved the session", async () => {
+		it("cancels before interception or prompting if preflight moved the session", async () => {
 			const runner = bareRunner();
 			const executed: unknown[] = [];
 			const select = vi.fn(async () => "Approve");
@@ -1712,7 +1712,15 @@ describe("ExtensionRunner", () => {
 				},
 				cancel,
 			});
-			await expect(exec(promptTool(executed), runner, { command: "echo test" }, toolContext())).rejects.toThrow(
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"toolInterceptor.enabled": true,
+				"toolInterceptor.rules": [
+					{ tools: ["prompt_tool"], whenPolicy: "prompt", pattern: "echo", message: "Intercepted stale call" },
+				],
+			});
+			const context = toolContext("always-ask", { settings, toolNames: ["prompt_tool"] });
+			await expect(exec(promptTool(executed), runner, { command: "echo test" }, context)).rejects.toThrow(
 				"changed while awaiting tool approval",
 			);
 			expect(select).not.toHaveBeenCalled();
@@ -1720,8 +1728,8 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
-		it("does not journal an orphan resolution if the session switches while preparing the request", async () => {
-			const runner = bareRunner();
+		it("does not announce or journal approval if the session switches while preparing the request", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
 			const select = vi.fn(async () => "Approve");
 			selectWith(runner, select);
 			vi.spyOn(sessionManager, "ensureOnDisk").mockImplementationOnce(async () => {
@@ -1730,12 +1738,14 @@ describe("ExtensionRunner", () => {
 			await expect(exec(approvalTool, runner, {}, toolContext())).rejects.toThrow(
 				"changed while awaiting tool approval",
 			);
+			expect(rec).toEqual([]);
 			expect(select).not.toHaveBeenCalled();
 			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toEqual([]);
 		});
 
-		it("keeps both approval records in the original journal when the prompt switches sessions", async () => {
+		it("skips resolution without reopening the old journal after a direct session switch", async () => {
 			const manager = SessionManager.create(tempDir.path(), tempDir.join("approval-switch"));
+			const open = vi.spyOn(SessionManager, "open");
 			try {
 				const { runner } = await setup({}, { sessionManager: manager });
 				const original = manager.getSessionFile()!;
@@ -1751,12 +1761,13 @@ describe("ExtensionRunner", () => {
 					(await loadEntriesFromFile(file, undefined, { throwIfMissing: true })).filter(
 						entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"),
 					);
+				expect(open).not.toHaveBeenCalled();
 				expect(await records(manager.getSessionFile()!)).toEqual([]);
 				expect(await records(original)).toMatchObject([
 					{ customType: "tool_approval_requested", data: { toolCallId: "call" } },
-					{ customType: "tool_approval_resolved", data: { toolCallId: "call", approved: true } },
 				]);
 			} finally {
+				open.mockRestore();
 				await manager.close();
 			}
 		});

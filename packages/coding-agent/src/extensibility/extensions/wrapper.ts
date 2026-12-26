@@ -501,6 +501,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			reason:
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
+		const checkApprovalContext = () => {
+			if (approvalSession !== this.runner.sessionId || approvalCwd !== this.runner.cwd) {
+				throw new Error("Session or working directory changed while awaiting tool approval");
+			}
+		};
 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
 		if (interceptorEnabled && approvalSettings && !acpBypass) {
 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
@@ -508,6 +513,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			);
 			let interception: InterceptionResult;
 			try {
+				checkApprovalContext();
 				interception = await untilAborted(signal, () =>
 					checkToolInterception(this.tool.name, resolvedArgs, {
 						availableTools: context?.toolNames ?? [],
@@ -542,11 +548,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		const checkApprovalContext = () => {
-			if (approvalSession !== this.runner.sessionId || approvalCwd !== this.runner.cwd) {
-				throw new Error("Session or working directory changed while awaiting tool approval");
-			}
-		};
 		try {
 			checkApprovalContext();
 			if (approvalCheck.required) {
@@ -586,8 +587,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					if (acpApprovals) checkApprovalContext();
 					return this.runner.approvalBroker.request(
 						ui,
-						() =>
-							buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
+						() => {
+							checkApprovalContext();
+							return buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
 								reason: approvalCheck.reason,
 								sanitizeText: secrets?.sanitizeText,
 								appendix: safetyChecks
@@ -598,7 +600,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
-							}),
+							});
+						},
 						{
 							subject: {
 								sessionId: context?.sessionManager?.getSessionId() ?? "",
