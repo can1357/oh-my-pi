@@ -1034,16 +1034,21 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	input_modalities?: unknown;
 	architecture?: unknown;
 	metadata?: unknown;
+	capabilities?: unknown;
 }): ("text" | "image")[] | undefined {
 	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
+	const capabilities = isRecord(item.capabilities) ? item.capabilities : undefined;
 	const modalities = collectModalities([
 		item.input,
 		item.input_modalities,
 		architecture?.input_modalities,
 		metadata?.input_modalities,
 	]);
-	if (modalities.size === 0) return undefined;
+	if (modalities.size === 0) {
+		if (capabilities?.image === true) return ["text", "image"];
+		return undefined;
+	}
 	return modalities.has("image") ? ["text", "image"] : ["text"];
 }
 
@@ -1154,15 +1159,23 @@ function extractAdvertisedReasoning(
 		reasoning?: unknown;
 		reasoning_effort_map?: unknown;
 		reasoning_required?: unknown;
+		capabilities?: unknown;
 	},
 ): AdvertisedReasoning | undefined {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
+	const capabilities = isRecord(item.capabilities) ? item.capabilities : undefined;
+	const capabilitiesReasoning =
+		capabilities?.reasoning === true || capabilities?.reasoning === false ? capabilities.reasoning : undefined;
+	const capabilitiesLadder = Array.isArray(capabilities?.reasoning_efforts)
+		? capabilities.reasoning_efforts
+		: undefined;
 	// codex-lb nests every reasoning field under `metadata`; read the denial from
 	// the same place the ladder below comes from, or a nested `reasoning: false`
 	// would keep the reference dial alive.
-	const reasoning = metadata?.reasoning ?? item.reasoning;
+	const levels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const reasoning = metadata?.reasoning ?? item.reasoning ?? (levels == null ? capabilitiesReasoning : undefined);
 	if (reasoning === false) return { kind: "none" };
-	const flatLevels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
+	const flatLevels = levels ?? (isRecord(reasoning) ? undefined : capabilitiesLadder);
 	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
 	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
 	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
