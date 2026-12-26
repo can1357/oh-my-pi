@@ -92,6 +92,15 @@ describe("AgentSession prompt-cache status", () => {
 		expect(session.getPromptCacheStatus(at)).toMatchObject(expected);
 	const user = () => session.agent.appendMessage({ role: "user", content: "question", timestamp: Date.now() });
 	const append = (replyUsage: Usage) => session.sessionManager.appendMessage(reply(model, replyUsage));
+	/** A finished side turn (recap, composer prediction) of the session's model, recorded `duration` ms after its send. */
+	const sideTurn = (sideUsage: Usage, duration: number) => {
+		const { api, provider, id } = model;
+		const sm = session.sessionManager;
+		sm.appendModelUsage(
+			{ purpose: "recap", api, provider, model: id, usage: sideUsage, stopReason: "stop", duration },
+			{ sessionId: sm.getSessionId(), parentId: sm.getLeafId() },
+		);
+	};
 	const compactAfter = (replyUsage: Usage) =>
 		session.sessionManager.appendCompaction("summary", undefined, append(replyUsage), 50_000);
 
@@ -185,6 +194,19 @@ describe("AgentSession prompt-cache status", () => {
 			refreshUsage = usage({});
 			await tick();
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+		});
+
+		it("restarts the lifetime when a side turn reads the whole entry, not when it reads part of it", () => {
+			const sentAt = send();
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(200_000);
+			sideTurn(usage({ cacheRead: 20_000 }), 2_000);
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+
+			sideTurn(usage({ cacheRead: 50_000, cacheWrite: 400 }), 2_000);
+			const readAt = Date.now() - 2_000;
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: false, touchedAt: readAt });
+			expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
 		});
 
 		it("records no refresh outcome for a failed refresh or one the conversation moved on from", async () => {
@@ -433,6 +455,11 @@ describe("AgentSession prompt-cache status", () => {
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+
+			// A side turn that then read the whole entry shows it is cached after all.
+			vi.advanceTimersByTime(5_000);
+			sideTurn(usage({ cacheRead: 50_000 }), 2_000);
+			expectStatus(Date.now(), { state: "warm", touchedAt: Date.now() - 2_000 });
 		});
 	});
 });

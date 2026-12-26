@@ -1027,7 +1027,7 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
-	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
+	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
 	refreshMissed: boolean;
@@ -1083,6 +1083,18 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			const cached = hit || entry.usage.cacheWrite > 0;
 			observation.warmedAt = cached ? sentAt : 0;
 			observation.refreshMissed = !cached;
+			continue;
+		}
+		// A side turn (recap, composer prediction, /btw) replays the live prefix. One that read everything the reply
+		// left cached restarted its lifetime; a shorter read is another request's prefix, or a miss.
+		if (entry.type === "model_usage") {
+			const observed = scan.byModel.get(cacheModelKey(entry.provider, entry.model));
+			if (!observed) continue;
+			const { cacheRead, cacheWrite } = observed.reply.usage;
+			if (entry.usage.cacheRead < cacheRead + cacheWrite) continue;
+			const sentAt = Date.parse(entry.timestamp) - (entry.duration ?? 0);
+			observed.warmedAt = Math.max(observed.warmedAt, sentAt);
+			observed.refreshMissed = false;
 			continue;
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -7920,8 +7932,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
 		const live = confirmed !== undefined && change?.kind !== "history";
+		// The warmer follows its own refreshes; the branch also records side turns that read the entry.
+		const readAt = confirmed
+			? this.#branchPromptCacheScanned().byModel.get(cacheModelKey(confirmed.model.provider, confirmed.model.id))
+					?.warmedAt
+			: undefined;
 		const entry: ObservedPromptCacheEntry | undefined = live
-			? { ...confirmed, change, inferred: false }
+			? { ...confirmed, touchedAt: Math.max(confirmed.touchedAt, readAt ?? 0), change, inferred: false }
 			: this.#inferredPromptCacheEntry();
 		if (!entry) return undefined;
 		return promptCacheStatus(entry, {
