@@ -63,11 +63,14 @@ export type TurnPlan =
  * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
  * `recordedLedger` looks up a conversation's ledger, which still vouches for a checkpoint after local elisions
  * changed the visible messages its digest covers.
+ * `hasConversation` skips checkpoints whose conversation store is no longer available on disk; it is asked
+ * newest candidate first and only until one store answers, so older conversations are never probed needlessly.
  */
 export function planTurn(
 	messages: readonly Message[],
 	ledger: Ledger | undefined,
 	recordedLedger?: (conversationId: string) => Ledger | undefined,
+	hasConversation?: (conversationId: string) => boolean,
 ): TurnPlan {
 	if (
 		ledger &&
@@ -91,8 +94,8 @@ export function planTurn(
 	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
 	let hash: Bun.CryptoHasher | undefined;
 	let hashed = 0;
-	let latest: AntigravityCliPayload | undefined;
-	let replayStart = 0;
+	const candidates: { payload: AntigravityCliPayload; checkpoint: AntigravityCliCheckpoint; replayStart: number }[] =
+		[];
 	const prefixes = new Map<string, LedgerPrefix>();
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
@@ -109,17 +112,23 @@ export function planTurn(
 			}
 			if (prefix.entries[index]?.turnDigest !== payload.digest || !holdsThrough(prefix, messages, index)) continue;
 		}
-		latest = payload;
-		replayStart = hashed;
+		candidates.push({ payload, checkpoint: payload.checkpoint, replayStart: hashed });
 	}
-	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
-	return {
-		kind: "restore",
-		conversationId: latest.conversationId,
-		digest: latest.digest,
-		checkpoint: latest.checkpoint,
-		replay: messages.slice(replayStart),
-	};
+	// Store availability is probed from the newest transcript-valid checkpoint backwards and stops at the
+	// first store still on disk, so a usable newest checkpoint never lists account directories for every
+	// older conversation.
+	for (let index = candidates.length - 1; index >= 0; index--) {
+		const { payload, checkpoint, replayStart } = candidates[index]!;
+		if (hasConversation && !hasConversation(payload.conversationId)) continue;
+		return {
+			kind: "restore",
+			conversationId: payload.conversationId,
+			digest: payload.digest,
+			checkpoint,
+			replay: messages.slice(replayStart),
+		};
+	}
+	return { kind: "fresh", replay: [...messages] };
 }
 
 function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {

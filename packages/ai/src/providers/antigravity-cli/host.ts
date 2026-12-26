@@ -325,14 +325,29 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
-			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
+			const locations = new Map<string, string | undefined>();
+			const locate = (id: string): string | undefined => {
+				if (locations.has(id)) return locations.get(id);
+				const found = locateConversation(this.#geminiDir, id);
+				locations.set(id, found);
+				return found;
+			};
+			const hasConversation = (id: string): boolean => {
+				try {
+					return locate(id) !== undefined;
+				} catch (error) {
+					logger.debug("Antigravity CLI conversation store is unreadable", { error: String(error) });
+					return false;
+				}
+			};
 			const recordedLedger = (id: string): Ledger | undefined => this.#recordedLedger(id)?.ledger;
-			let plan = planTurn(context.messages, this.#ledger, recordedLedger);
+			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
+			let plan = planTurn(context.messages, this.#ledger, recordedLedger, hasConversation);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				// When this session owns the store in the current account directory and no rows follow the checkpoint,
 				// resuming in place preserves the conversation id (and prompt cache) without a fork.
-				const exact = planTurn(context.messages, undefined, recordedLedger);
+				const exact = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
 					if (
 						reattached.ownerMatches &&
@@ -360,7 +375,7 @@ export class AgyHost implements ProviderSessionState {
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
-				plan = planTurn(context.messages, undefined, recordedLedger);
+				plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
@@ -379,7 +394,7 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
 			} else if (plan.kind === "restore") {
 				try {
-					const from = locateConversation(this.#geminiDir, plan.conversationId);
+					const from = locate(plan.conversationId);
 					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
 					const { checkpoint, digest } = plan;
 					loadId = this.#own(forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }));

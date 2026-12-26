@@ -1546,4 +1546,65 @@ describe("AgyHost on-disk conversations", () => {
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
+
+	it("skips a deleted side conversation and restores the main checkpoint for a follow-up over the replay limit", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const options = {
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn =>
+				turn === 8 ? "first side answer" : `${filler}-${turn}`,
+			),
+		};
+		const states = new Map<string, ProviderSessionState>();
+		const main = new AgyHost(options, { id: "main", ownerId: "main", key: "main-key", states });
+		const sideFirst = new AgyHost(options, { id: "main:side-first", key: "side-first", states });
+		const sideFollowUp = new AgyHost(options, { id: "main:side-followup", key: "side-followup", states });
+		states.set("main-key", main).set("side-first", sideFirst).set("side-followup", sideFollowUp);
+		try {
+			const messages: Message[] = [user("turn 0")];
+			for (let turn = 0; turn < 7; turn++) {
+				const step = await run(main, harness, messages, harness.geminiDir, "v1");
+				messages.push(step.output);
+				if (turn < 6) messages.push(user(`continue ${turn}`));
+			}
+			const reminder: Message = { role: "developer", content: "side reminder", timestamp: 0 };
+
+			const firstSideReply = await run(
+				sideFirst,
+				harness,
+				[...messages, reminder, user("first side question")],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(firstSideReply.output.stopReason).toBe("stop");
+			await sideFirst.releaseSession("main:side-first");
+
+			const followUpReply = await run(
+				sideFollowUp,
+				harness,
+				[...messages, reminder, user("first side question"), firstSideReply.output, user("follow up?")],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(followUpReply.output.stopReason).toBe("stop");
+			const followUpPrompt = promptText(prompts[8]!);
+			expect(followUpPrompt).toContain("first side answer");
+			expect(followUpPrompt).toContain("follow up?");
+			expect(followUpPrompt).not.toContain("z".repeat(1_000));
+
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions).not.toContain(harness.sessions[0]);
+
+			const mainReply = await run(main, harness, [...messages, user("main next")], harness.geminiDir, "v1");
+			expect(mainReply.output.stopReason).toBe("stop");
+		} finally {
+			main.close();
+			sideFirst.close();
+			sideFollowUp.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
 });
