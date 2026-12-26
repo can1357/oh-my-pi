@@ -72,6 +72,24 @@ export function isReadableUrlPath(value: string): boolean {
 	return /^https?:\/\/?/i.test(value) || /^www\./i.test(value);
 }
 
+/** Query parameters accepted by JSON selector reads. */
+export const JSON_SELECTOR_QUERY_KEYS: ReadonlySet<string> = new Set([
+	"q",
+	"query",
+	"raw",
+	"compact",
+	"offset",
+	"limit",
+]);
+
+/** Whether a query string selects from a file: any {@link JSON_SELECTOR_QUERY_KEYS}, `q`/`query` only with a `=`. */
+export function isJsonSelectorQuery(queryString: string): boolean {
+	if (/(?:^|&)(?:q|query)=/.test(queryString)) return true;
+	for (const key of new URLSearchParams(queryString).keys())
+		if (key !== "q" && key !== "query" && JSON_SELECTOR_QUERY_KEYS.has(key)) return true;
+	return false;
+}
+
 /** Return the first selected line when every range has valid one-based bounds. */
 export function readSelectorRangeStart(selector: string): number | undefined {
 	try {

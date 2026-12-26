@@ -15,7 +15,7 @@ import { formatBytes, sanitizeText, splitPathAndSel, splitUrlScheme } from "@oh-
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
+import { isJsonSelectorQuery, type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
 import {
 	formatArtifactErrorNotice,
 	formatFullOutputReference,
@@ -189,6 +189,18 @@ export function readLinkPath(details: ReadToolDetails | undefined): string | und
 	return source?.type === "path" && typeof source.value === "string" ? source.value : undefined;
 }
 
+/**
+ * The file a local `path?q=…` target names, without its query and selector. Native clients link a
+ * path target themselves but cannot tell omp's query from a literal file name. Splits at the first
+ * `?`, as the read tool does.
+ */
+export function queryLinkPath(rawPath: string): string | undefined {
+	const query = rawPath.indexOf("?");
+	if (query <= 0 || splitUrlScheme(rawPath) || isReadableUrlPath(rawPath)) return undefined;
+	if (!isJsonSelectorQuery(rawPath.slice(query + 1))) return undefined;
+	return pendingLinkPath(splitTarget(rawPath.slice(0, query)).path);
+}
+
 function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToolDetails): ToolHead {
 	const split = splitTarget(rawPath);
 	const suffix = details?.suffixResolution;
@@ -200,7 +212,7 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 	const summary = (details as { summary?: { elidedSpans: number } } | undefined)?.summary;
 	if (summary) meta.push(`summary: ${summary.elidedSpans} elided span${summary.elidedSpans === 1 ? "" : "s"}`);
 	const conflicts = (details as { conflictCount?: number } | undefined)?.conflictCount ?? 0;
-	const href = fileHref(readLinkPath(details));
+	const href = fileHref(readLinkPath(details) ?? queryLinkPath(rawPath));
 	return {
 		title: "Read",
 		target: sanitizeText(target) || "…",
@@ -246,7 +258,10 @@ function readTermLink(
 ): Pick<ReadTerm, "link"> {
 	const split = splitTarget(rawPath);
 	const base = split.path || rawPath;
-	const target = readLinkPath(details) ?? (base && !splitUrlScheme(base) ? pendingLinkPath(base) : undefined);
+	const target =
+		readLinkPath(details) ??
+		queryLinkPath(rawPath) ??
+		(base && !splitUrlScheme(base) ? pendingLinkPath(base) : undefined);
 	if (!target) return {};
 	const line =
 		firstSelectorLine(split.sel) ??

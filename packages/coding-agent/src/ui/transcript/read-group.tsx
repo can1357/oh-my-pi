@@ -30,7 +30,7 @@ import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 import { fileHref, fileNames } from "../tools/file-common";
-import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
+import { ContentCode, firstSelectorLine, queryLinkPath, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
 import { providerDisplayData } from "./provider-text";
@@ -445,14 +445,17 @@ export class ReadGroup {
 		const raw =
 			typeof shown.file_path === "string" ? shown.file_path : typeof shown.path === "string" ? shown.path : "";
 		const pathChanged = shown.file_path !== args.file_path || shown.path !== args.path;
+		// The file, not its selector or query: `/abs/a.ts:5-9` links `/abs/a.ts` (at line 5).
+		const linkPath = pathChanged
+			? undefined
+			: (queryLinkPath(raw) ?? (path.isAbsolute(raw) ? splitTarget(raw).path : undefined));
 		return {
 			[kSourceArgs]: args,
 			[kProjection]: obfuscator?.projectionKey,
 			path: sanitizeText(raw),
 			raw: args.raw === true,
 			args: shown,
-			// The file, not its selector: `/abs/a.ts:5-9` links `/abs/a.ts` (at line 5).
-			...(!pathChanged && path.isAbsolute(raw) ? { linkPath: splitTarget(raw).path } : {}),
+			...(linkPath ? { linkPath } : {}),
 		};
 	}
 
