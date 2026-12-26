@@ -126,7 +126,7 @@ export interface AdvisorRuntimeHost {
 	 * earlier held update) only if the promise resolves `true` or rejects.
 	 * Final (non-`willContinue`) updates are never gated.
 	 */
-	// ponytail: judges only the newest update, so cross-update loops surface at the final review; pass held text if that proves too late.
+	// Judges only the newest update, so a loop spread across updates surfaces when the held updates are reviewed; pass held text if that proves too late.
 	gateReview?(update: string): Promise<boolean> | undefined;
 	/**
 	 * Bounds on consecutive `gateReview` holds, read at each in-progress boundary.
