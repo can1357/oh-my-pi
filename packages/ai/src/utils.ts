@@ -299,7 +299,7 @@ function collectOpenAIResponsesComputerLinkedReasoningItems(
 	return computerLinkedReasoningItems;
 }
 
-const provisionalOpenAIResponsesComputerReasoningItems = new WeakSet<object>();
+export const provisionalOpenAIResponsesComputerReasoningItems = new WeakSet<object>();
 
 export function sanitizeOpenAIResponsesHistoryItemsForReplay(
 	items: Array<Record<string, unknown>>,

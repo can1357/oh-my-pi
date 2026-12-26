@@ -522,7 +522,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 				messages.push({
 					role: "toolResult",
 					toolCallId: output.call_id,
-					toolName: findToolNameById(messages, output.call_id),
+					toolName: pairToolResult(messages, output.call_id),
 					content: functionOutputContent(output.output),
 					isError: false,
 					timestamp: now,
@@ -534,7 +534,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 				messages.push({
 					role: "toolResult",
 					toolCallId: output.call_id,
-					toolName: findToolNameById(messages, output.call_id) || "computer",
+					toolName: pairToolResult(messages, output.call_id) || "computer",
 					content: [],
 					isError: output.status === "failed",
 					providerMetadata: {
@@ -548,7 +548,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 			}
 			if (effectiveType === "custom_tool_call_output") {
 				const output = item as OpenAIResponsesCustomToolCallOutputItem;
-				const toolName = findToolNameById(messages, output.call_id);
+				const toolName = pairToolResult(messages, output.call_id);
 				messages.push({
 					role: "toolResult",
 					toolCallId: output.call_id,
@@ -621,12 +621,17 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	};
 }
 
-function findToolNameById(messages: Message[], callId: string): string {
+function pairToolResult(messages: Message[], callId: string): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const m = messages[i];
 		if (m.role !== "assistant") continue;
 		for (const c of m.content) {
-			if (c.type === "toolCall" && c.id === callId) return c.name;
+			if (c.type !== "toolCall" || c.id !== callId) continue;
+			// Responses history omits stop reasons. A matching result establishes
+			// that the call ran; otherwise replay treats it as abandoned and
+			// strips the turn's reasoning signatures.
+			m.stopReason = "toolUse";
+			return c.name;
 		}
 	}
 	return "";
