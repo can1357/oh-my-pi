@@ -37,7 +37,9 @@ export function styledText(theme: Theme, content: TspText | undefined): string {
 
 /** Shift a block's cursor and hits down by `rows` and right by `cols`. */
 export function offsetBlock(block: Block, rows: number, cols: number): { cursor?: Cell; hits?: Hit[] } {
-	const cursor = block.cursor ? { row: block.cursor.row + rows, col: block.cursor.col + cols } : undefined;
+	const cursor = block.cursor
+		? { ...block.cursor, row: block.cursor.row + rows, col: block.cursor.col + cols }
+		: undefined;
 	const hits = block.hits?.map(hit => ({ ...hit, row: hit.row + rows, col: hit.col + cols }));
 	return { cursor, hits };
 }

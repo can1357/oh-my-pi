@@ -5,6 +5,7 @@
 ### Fixed
 
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
+- Inline suggestions that don't fit on the terminal row now end in an ellipsis ([#23300](https://github.com/can1357/oh-my-pi/pull/23300) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.13] - 2026-12-24
 
