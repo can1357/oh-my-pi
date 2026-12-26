@@ -463,8 +463,17 @@ function activeRejection(
  * Judge-heavy features gate on it, e.g. the `find` tool under `find.enabled: auto`.
  */
 export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
+	return primaryNativeJudge(settings, registry, sessionModel) !== undefined;
+}
+
+/** The model behind {@link hasNativeJudge}, for features whose thresholds suit only some native judges. */
+export function primaryNativeJudge(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionModel?: Model,
+): Model | undefined {
 	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
-	return primary !== undefined && kindOf(primary) === "native";
+	return primary !== undefined && kindOf(primary) === "native" ? primary.model : undefined;
 }
 
 /**
@@ -561,6 +570,8 @@ export interface NativeJudgmentDeps {
 	signal?: AbortSignal;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** Tried before the judge role; see {@link JudgeDeps.leadModel}. */
+	leadModel?: string;
 }
 
 /**
@@ -585,6 +596,7 @@ export async function judgeNatively<Q extends Questions>(
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
+		leadModel: deps.leadModel,
 	});
 	const timeout = AbortSignal.timeout(timeoutMs);
 	const options = { signal: deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout };

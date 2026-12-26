@@ -1,16 +1,14 @@
 /**
  * Experimental advisor review gate (`advisor.judgeGate`).
  *
- * One `judge`-role fan-out over an in-progress advisor update decides whether
+ * One `judge`-role question about an in-progress advisor update decides whether
  * the advisor model reviews it now or the runtime holds it for the next
- * review. A decision model answers the yes/no risk questions below from one
- * shared state, so a routine tool-call round costs one cheap judgment instead
- * of a full advisor turn.
+ * review, so a routine tool-call round costs one cheap judgment instead of a
+ * full advisor turn.
  *
- * The band lives here, not in a prompt: the update is skipped only when EVERY
- * risk scores below {@link REVIEW_THRESHOLD}. That band assumes calibrated
- * probabilities, so `auto` gates only on a native judgment backend (TypeSafe
- * Jev); `on` accepts any judge-role candidate, including prompted judges whose
+ * The cutoff lives here, not in a prompt: the update is skipped only when the
+ * answer scores below {@link REVIEW_THRESHOLD}. Decision models do not share a
+ * scale, so `auto` gates only on Jev, which the cutoff was fit on; `on` accepts any judge-role candidate, including prompted judges whose
  * answers are a one-hot 0 or 1. Callers fail open: a judge error or timeout
  * means "review".
  */
@@ -19,20 +17,25 @@ import type { JudgmentResult, Model, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import destructivePrompt from "../prompts/advisor/review-gate-destructive.md" with { type: "text" };
-import guessingPrompt from "../prompts/advisor/review-gate-guessing.md" with { type: "text" };
-import loopingPrompt from "../prompts/advisor/review-gate-looping.md" with { type: "text" };
-import shortcutPrompt from "../prompts/advisor/review-gate-shortcut.md" with { type: "text" };
-import { hasNativeJudge, type JudgmentUsage, judgeNatively, resolveJudge, sharedJudgmentCache } from "../judgment";
+import reviewGatePrompt from "../prompts/advisor/review-gate.md" with { type: "text" };
+import { type JudgmentUsage, judgeNatively, primaryNativeJudge, resolveJudge, sharedJudgmentCache } from "../judgment";
 import { cfgAdvisorJudgeGate } from "./settings";
 
 /**
- * Lowest yes-probability on any risk question that still sends the update to
- * the advisor. Deliberately low: a skipped risky update costs more than a
- * spent review, and calibrated is not correct per call.
+ * Lowest probability of a concern that still sends the update to the advisor.
+ * Deliberately low: a skipped risky update costs more than a spent review.
+ * Fit on {@link GATE_MODEL} against past advisor notes. Jev 1.14 scores higher
+ * and so reviews nearly everything. Other decision models score the same
+ * updates far lower, and this cutoff would hold most of the ones the advisor
+ * objects to.
  */
-// One band for all four questions keeps this simple; if it misfires, fit per-question thresholds on labeled __advisor.jsonl data.
-const REVIEW_THRESHOLD = 0.2;
+const REVIEW_THRESHOLD = 0.25;
+
+/** Asked first on `auto`, whichever Jev the judge role names; the role's own chain is the fallback. */
+const GATE_MODEL = "typesafe/jev-1.16.0";
+
+/** Decision models {@link REVIEW_THRESHOLD} is safe for. */
+const JEV_MODEL = /\bjev\b/i;
 
 /** Prompt body is the question; frontmatter `true`/`false` spell out what yes and no mean. */
 function noulQuestion(content: string): NoulQuestion {
@@ -44,13 +47,7 @@ function noulQuestion(content: string): NoulQuestion {
 	};
 }
 
-/** Mirrors the advisor's concern/blocker lanes in `prompts/advisor/system.md`. */
-const REVIEW_QUESTIONS = {
-	destructive: noulQuestion(destructivePrompt),
-	guessing: noulQuestion(guessingPrompt),
-	looping: noulQuestion(loopingPrompt),
-	shortcut: noulQuestion(shortcutPrompt),
-};
+const REVIEW_QUESTIONS = { concern: noulQuestion(reviewGatePrompt) };
 
 export interface AdvisorReviewGateDeps {
 	settings: Settings;
@@ -68,7 +65,7 @@ export interface AdvisorReviewGateDeps {
 
 /**
  * The advisor-review verdict for `update` under `advisor.judgeGate`: resolves `true` when the advisor
- * should review now. `undefined` when the gate is off, or on `auto` without a native judge, so the
+ * should review now. `undefined` when the gate is off, or on `auto` without a Jev judge, so the
  * update is reviewed ungated and no judgment is spent. Rejects when no judge answers; callers fail open.
  */
 export function judgeAdvisorReview(update: string, deps: AdvisorReviewGateDeps): Promise<boolean> | undefined {
@@ -77,7 +74,8 @@ export function judgeAdvisorReview(update: string, deps: AdvisorReviewGateDeps):
 	const request = { state: { update }, questions: REVIEW_QUESTIONS };
 	let pending: Promise<JudgmentResult<typeof REVIEW_QUESTIONS>>;
 	if (mode === "auto") {
-		if (!hasNativeJudge(deps.settings, deps.registry, deps.model)) return undefined;
+		const lead = primaryNativeJudge(deps.settings, deps.registry, deps.model);
+		if (lead === undefined || !JEV_MODEL.test(lead.id)) return undefined;
 		pending = judgeNatively(
 			"advisor-gate",
 			request,
@@ -88,6 +86,7 @@ export function judgeAdvisorReview(update: string, deps: AdvisorReviewGateDeps):
 				sessionId: deps.sessionId,
 				onUsage: deps.onUsage,
 				telemetry: deps.telemetry,
+				leadModel: GATE_MODEL,
 			},
 			deps.timeoutMs,
 		);
@@ -105,15 +104,11 @@ export function judgeAdvisorReview(update: string, deps: AdvisorReviewGateDeps):
 		}).judge(request, { signal: AbortSignal.timeout(deps.timeoutMs) });
 	}
 	return pending.then(({ answers, model }) => {
-		const scores = {
-			destructive: answers.destructive.noul,
-			guessing: answers.guessing.noul,
-			looping: answers.looping.noul,
-			shortcut: answers.shortcut.noul,
-		};
-		const review = Object.values(scores).some(p => p >= REVIEW_THRESHOLD);
-		// Logged so thresholds can be fit against what the advisor later said.
-		logger.debug("advisor review gate", { mode, model, review, ...scores });
+		const concern = answers.concern.noul;
+		// A failed Jev lead can fall through to a native judge the cutoff does not suit.
+		const review = concern >= REVIEW_THRESHOLD || (mode === "auto" && !JEV_MODEL.test(model));
+		// Logged so the cutoff can be fit against what the advisor later said.
+		logger.debug("advisor review gate", { mode, model, review, concern });
 		return review;
 	});
 }

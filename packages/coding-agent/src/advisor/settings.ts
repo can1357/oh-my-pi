@@ -198,14 +198,14 @@ export const cfgAdvisorJudgeGate = register({
 		group: "Advisor",
 		label: "Advisor Judge Gate (experimental)",
 		description:
-			"Before each in-progress review, ask the 'judge' model role whether the update shows risk. Low-risk updates are held for the next review instead of costing a full advisor turn, up to the hold count and age caps below. Final turns are never gated, though review cadence can still hold them; judge failures review anyway.",
+			"Before each in-progress review, ask the 'judge' model role whether a careful reviewer would object to the update. Updates that look routine are held for the next review instead of costing a full advisor turn, up to the hold count and age caps below. Final turns are never gated, though review cadence can still hold them; judge failures review anyway.",
 		options: [
 			{ value: "off", label: "Off", description: "Review every in-progress update. Default." },
 			{
 				value: "auto",
 				label: "Auto",
 				description:
-					"Gate only when the judge role resolves to a native judgment model (TypeSafe jev), whose calibrated probabilities the risk threshold assumes",
+					"Gate only when the judge role resolves to TypeSafe Jev, and ask Jev 1.16, which the cutoff was fit on, when it is available",
 			},
 			{
 				value: "on",
