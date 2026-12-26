@@ -721,7 +721,7 @@ compaction on a cold resume count from it.
 
 Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
 catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic and
-Claude on `stencil` pre-warm with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
+Claude on Stencil's Messages endpoint pre-warm with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
 for any model whose responses report cache usage. Everything else — other gateways and proxies
 reusing a provider id, Bedrock's Anthropic Messages routes, OpenRouter (which
 bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
