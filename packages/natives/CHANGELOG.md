@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Android ARM64 (Termux / Bionic) native addon support and non-`pidfd` fallbacks for pre-5.3 Android kernels ([#23577](https://github.com/can1357/oh-my-pi/pull/23577) by [@nickarcade](https://github.com/nickarcade)).
+
 ### Fixed
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).

@@ -201,12 +201,10 @@ async function copyNatively(text: string): Promise<void> {
 	// Also try native tools (best effort for local sessions)
 	try {
 		if (process.env.TERMUX_VERSION) {
-			try {
-				await spawnCapture(["termux-clipboard-set"], { input: text, timeoutMs: 5000 });
-				return;
-			} catch {
-				// Fall through to native
-			}
+			// Android has no in-process native clipboard API; keep one bounded
+			// Termux clipboard path rather than retrying via nativeCopyToClipboard.
+			await spawnCapture(["termux-clipboard-set"], { input: text, timeoutMs: 5000 });
+			return;
 		}
 		// macOS: prefer `pbcopy` over the in-process AppKit write, mirroring the
 		// read path which already shells out to `pbpaste`. An in-process

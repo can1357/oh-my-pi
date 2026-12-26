@@ -259,6 +259,9 @@ impl State {
 				});
 			if gone {
 				// SAFETY: plain syscall on a live descriptor.
+				#[cfg(target_os = "android")]
+				unsafe { libc::inotify_rm_watch(inotify, wd as u32) };
+				#[cfg(not(target_os = "android"))]
 				unsafe { libc::inotify_rm_watch(inotify, wd) };
 			}
 			!gone
@@ -369,6 +372,9 @@ impl State {
 			let path = watch.path.clone();
 			self.forget_below(&path, false);
 			// SAFETY: plain syscall on a live descriptor.
+			#[cfg(target_os = "android")]
+			unsafe { libc::inotify_rm_watch(self.inotify.as_raw_fd(), wd as u32) };
+			#[cfg(not(target_os = "android"))]
 			unsafe { libc::inotify_rm_watch(self.inotify.as_raw_fd(), wd) };
 		}
 		Ok(())

@@ -59,9 +59,9 @@ use crate::{
 	proc_snapshot::ProcInfo,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use linux as platform;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -2141,7 +2141,7 @@ mod tests {
 		/// The mount root holding a temp dir lists a file held open in it. In a
 		/// container whose `/` is overlayfs, the file reports its layer's device
 		/// and `/` the overlay's, but the file is open through `/`'s mount.
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		#[tokio::test]
 		async fn mount_root_operand_lists_a_file_held_under_it() {
 			use std::path::Path;
@@ -2168,7 +2168,7 @@ mod tests {
 		/// device than its directory's (overlayfs gives `dir dev 1048628 file
 		/// dev 1048662`) is no mount point, and `/proc` is one even given its
 		/// parent's device.
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		#[test]
 		fn the_kernel_not_the_device_pair_decides_a_mount_point() {
 			use std::{os::unix::fs::MetadataExt, path::Path};

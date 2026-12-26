@@ -5,7 +5,9 @@ import { OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 // The child is started from the physical binary, but /restart must still follow
 // a launcher path that has since been repointed to a new build.
 const SUPERVISED_ARG = "__omp_supervised";
+export const OMP_RESTART_LAUNCHER_ENV = "OMP_RESTART_LAUNCHER";
 let launcherArgv0: string | undefined;
+let capturedRestartLauncher: string | undefined;
 
 /**
  * Variables Bun sets so the child opens the supervisor's IPC pipe. Only this
@@ -46,6 +48,30 @@ export function attachRestartSupervisor(): boolean {
 /** Original invocation name, even when the interactive CLI is a supervised child. */
 export function restartLauncherArgv0(): string {
 	return launcherArgv0 ?? process.argv0;
+}
+
+/**
+ * Capture an explicit restart launcher path (e.g. a Termux wrapper script) into
+ * memory and remove it from `process.env` so child shells, tools, and nested
+ * checkouts never inherit it.
+ */
+export function captureRestartLauncher(): void {
+	const raw = process.env[OMP_RESTART_LAUNCHER_ENV]?.trim();
+	if (raw) {
+		capturedRestartLauncher = raw;
+	}
+	unsetEnv([OMP_RESTART_LAUNCHER_ENV]);
+}
+
+/** Explicit restart launcher path supplied by a wrapper script, if any. */
+export function restartLauncherPath(): string | undefined {
+	const raw = capturedRestartLauncher ?? process.env[OMP_RESTART_LAUNCHER_ENV]?.trim();
+	return raw || undefined;
+}
+
+/** Test-only reset for {@link captureRestartLauncher}. */
+export function resetRestartLauncherForTests(): void {
+	capturedRestartLauncher = undefined;
 }
 
 /** Hand the resume command to the supervisor before the interactive runtime exits. */

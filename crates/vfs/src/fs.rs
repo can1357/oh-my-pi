@@ -594,7 +594,12 @@ fn may_access(path: &Path, mode: libc::c_int) -> bool {
 		return false;
 	};
 	// SAFETY: `path` is a NUL-terminated string alive for the call.
-	unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+	// Bionic's libc crate omits AT_EACCESS; Android/Termux is non-setuid and kernel 4.14 lacks faccessat2.
+	#[cfg(target_os = "android")]
+	let flags = 0;
+	#[cfg(not(target_os = "android"))]
+	let flags = libc::AT_EACCESS;
+	unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, flags) == 0 }
 }
 
 /// Reads a whole host file. Under a cancellable scope the read goes through

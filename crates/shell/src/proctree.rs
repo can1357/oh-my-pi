@@ -15,7 +15,7 @@ pub use omp_builtins::ProcessStatus;
 
 use crate::cancel::CancelToken;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod platform {
 	use std::{
 		collections::HashSet,
@@ -29,11 +29,12 @@ mod platform {
 
 	use super::ProcessStatus;
 
-	/// Stable Linux process reference backed by a pidfd.
+	/// Stable Linux/Android process reference backed by a pidfd when supported,
+	/// falling back to `(pid, start_time)` validation on pre-5.3 kernels (`ENOSYS`).
 	#[derive(Clone)]
 	pub struct Process {
 		pid:        i32,
-		pidfd:      Arc<OwnedFd>,
+		pidfd:      Option<Arc<OwnedFd>>,
 		start_time: u64,
 	}
 
@@ -42,7 +43,7 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let pidfd = Arc::new(sys::open_pidfd(pid)?);
+			let pidfd = try_open_pidfd(pid).ok()?.map(Arc::new);
 			let start_time = sys::start_time(pid)?;
 			Some(Self { pid, pidfd, start_time })
 		}
@@ -194,7 +195,10 @@ mod platform {
 		}
 
 		pub fn kill(&self, signal: i32) -> bool {
-			sys::pidfd_send_signal(self.pidfd.as_fd(), signal)
+			match &self.pidfd {
+				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
+				None => sys::signal_pid_checked(self.pid, self.start_time, signal).unwrap_or(false),
+			}
 		}
 
 		pub fn group_id(&self) -> Option<i32> {
@@ -210,9 +214,12 @@ mod platform {
 		}
 
 		pub fn status(&self) -> ProcessStatus {
+			let Some(pidfd) = &self.pidfd else {
+				return sys::process_status(self.pid, self.start_time);
+			};
 			loop {
 				let mut pollfd =
-					libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+					libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
 				// SAFETY: `pollfd` points to one initialized `pollfd` element, and
 				// the pidfd remains open for the duration of the call. Timeout
 				// zero makes this a non-blocking readiness probe.
@@ -240,13 +247,20 @@ mod platform {
 			}
 		}
 
-		/// Resolves once the process exits: its pidfd becomes readable then.
+		/// Resolves once the process exits: its pidfd becomes readable then, or
+		/// polls `/proc/<pid>/stat` when `pidfd_open` is unavailable (`ENOSYS`).
 		pub async fn exited(&self) -> std::io::Result<()> {
+			let Some(pidfd) = &self.pidfd else {
+				while self.status() == ProcessStatus::Running {
+					tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+				}
+				return Ok(());
+			};
 			// SAFETY: the cloned `OwnedFd` keeps its descriptor open and
 			// unchanged for the `AsyncFd`'s lifetime.
 			let pidfd = unsafe {
 				tokio::io::unix::AsyncFd::register_with_interest(
-					self.pidfd.try_clone()?,
+					pidfd.try_clone()?,
 					tokio::io::Interest::READABLE,
 				)
 			}?;
@@ -297,6 +311,10 @@ mod platform {
 		/// thread list and the read.
 		pub static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+
+		/// When true on the current thread, [`try_open_pidfd`] behaves as if the
+		/// kernel returned `ENOSYS` (pre-5.3 Android kernels without `pidfd_open`).
+		pub static FORCE_NO_PIDFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 	}
 
 	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
@@ -309,6 +327,15 @@ mod platform {
 			Some(&(_, errno)) => Err(io::Error::from_raw_os_error(errno)),
 			None => Ok(()),
 		})
+	}
+
+	/// Open a pidfd, or return `Ok(None)` when `pidfd_open` is unsupported (`ENOSYS`).
+	fn try_open_pidfd(pid: i32) -> io::Result<Option<OwnedFd>> {
+		#[cfg(test)]
+		if FORCE_NO_PIDFD.with(std::cell::Cell::get) {
+			return Ok(None);
+		}
+		sys::try_open_pidfd(pid)
 	}
 
 	/// The entries of `/proc/<pid>/task`.
@@ -1615,7 +1642,7 @@ mod tests {
 	/// second `sleep 30`, so that its exit status says whether a signal
 	/// reached the `sh` itself, not only its sleep. Returns the `sh` and the
 	/// first sleep's pid.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	fn sh_with_a_sleep() -> (std::process::Child, i32) {
 		use std::io::BufRead as _;
 
@@ -1631,6 +1658,33 @@ mod tests {
 		(root, line.trim().parse().unwrap())
 	}
 
+	/// On pre-5.3 Android kernels without `pidfd_open` (`ENOSYS`), `Process`
+	/// must still pin, observe, and signal a live child via `(pid, start_time)`.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn from_pid_and_signal_fall_back_without_pidfd() {
+		struct NoPidfdGuard;
+		impl Drop for NoPidfdGuard {
+			fn drop(&mut self) {
+				platform::FORCE_NO_PIDFD.set(false);
+			}
+		}
+		platform::FORCE_NO_PIDFD.set(true);
+		let _guard = NoPidfdGuard;
+
+		let mut child = std::process::Command::new("sleep")
+			.arg("30")
+			.spawn()
+			.expect("spawn sleep");
+		let pid = i32::try_from(child.id()).expect("pid fits in i32");
+		let proc_handle = Process::from_pid(pid).expect("pin live child without pidfd");
+		assert_eq!(proc_handle.status(), ProcessStatus::Running);
+		assert!(proc_handle.signal(KILL_SIGNAL), "signal live child without pidfd");
+		let status = child.wait().expect("wait for killed child");
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(KILL_SIGNAL));
+		assert_eq!(proc_handle.status(), ProcessStatus::Exited);
+	}
+
 	/// gVisor answers a listing of `/proc/<pid>/task` with `ENOENT` from the
 	/// moment the process's leader thread exits, while the process, and so
 	/// its pidfd, runs on until its last thread exits
@@ -1638,7 +1692,7 @@ mod tests {
 	/// of the process's children then, so a kill left them running. Here
 	/// the root's thread list gives that answer while the root runs: the
 	/// walk finds the root's child by its parent, so `kill_tree` kills both.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {
 		let (mut root, sleep_pid) = sh_with_a_sleep();
@@ -1661,7 +1715,7 @@ mod tests {
 	}
 
 	/// The variable that lets [`a_thread_that_forked_a_sleep`] run.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	const FORKING_THREAD: &str = "PI_SHELL_TEST_FORKING_THREAD";
 
 	/// A child is listed in the `children` file of the thread that forked
@@ -1672,7 +1726,7 @@ mod tests {
 	/// thread forked a `sleep`, and the read of that thread's file fails as
 	/// when the thread has exited. The walk finds the sleep by its parent,
 	/// so `kill_tree` kills both.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn a_thread_that_left_before_its_children_were_read_loses_no_child() {
 		use std::io::BufRead as _;
@@ -1722,7 +1776,7 @@ mod tests {
 	/// a second thread forks a `sleep 30`, prints its own thread id and the
 	/// sleep's pid, and waits for the sleep; the first thread waits a
 	/// minute, unless the process is killed first.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	#[ignore = "spawned by a_thread_that_left_before_its_children_were_read_loses_no_child"]
 	fn a_thread_that_forked_a_sleep() {
