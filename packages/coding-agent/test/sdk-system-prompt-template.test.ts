@@ -135,7 +135,7 @@ describe("/reload re-reads prompt files", () => {
 		expect(session.systemPrompt.join("\n")).toContain("APPEND v1");
 		await Bun.write(kit.dir.join("project", CONFIG_DIR_NAME, "SYSTEM_TEMPLATE.md"), "TEMPLATE v2");
 		await Bun.write(appendFile, "APPEND v2");
-		expect(await session.foldHead()).toBe(true);
+		expect(await session.foldHead()).toBe("folded");
 		const text = session.systemPrompt.join("\n");
 		expect(text).toContain("TEMPLATE v2");
 		expect(text).toContain("APPEND v2");
@@ -148,9 +148,9 @@ describe("/reload re-reads prompt files", () => {
 		const session = await start({ promptFiles: { systemPromptTemplateFile: file } });
 		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v1");
 		await Bun.write(file, "CLI TEMPLATE v2");
-		expect(await session.foldHead()).toBe(true);
+		expect(await session.foldHead()).toBe("folded");
 		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v2");
-		expect(await session.foldHead()).toBe(false);
+		expect(await session.foldHead()).toBe("unchanged");
 	});
 
 	it("keeps the last loaded --system-prompt-template text when the file goes missing or empty", async () => {
@@ -160,9 +160,9 @@ describe("/reload re-reads prompt files", () => {
 		// A fresh session has no committed head yet; the first fold commits it.
 		await session.foldHead();
 		await Bun.write(file, "");
-		expect(await session.foldHead()).toBe(false);
+		expect(await session.foldHead()).toBe("unchanged");
 		await fs.rm(file);
-		expect(await session.foldHead()).toBe(false);
+		expect(await session.foldHead()).toBe("unchanged");
 		expect(session.systemPrompt[0]).toBe("CLI TEMPLATE v1");
 	});
 
@@ -177,7 +177,7 @@ describe("/reload re-reads prompt files", () => {
 				// What `/reload keep` runs: a skill refresh that proposes (and, cold, commits) the head.
 				await session.refreshSkills();
 			}),
-		).toBe(true);
+		).toBe("folded");
 		expect(session.systemPrompt.join("\n")).toContain("APPEND FROM RELOAD");
 	});
 });
