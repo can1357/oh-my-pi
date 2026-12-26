@@ -5,6 +5,8 @@ declare const devicePixelRatio: number;
 declare const window: { open(url: string, target: string, features: string): unknown };
 
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -23,7 +25,8 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import type { CDPSession } from "puppeteer-core";
+import { errorMessage } from "@oh-my-pi/pi-utils";
+import type { Browser, CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
 setDefaultTimeout(45_000);
@@ -37,21 +40,278 @@ const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" &
 // way another test reads.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
 
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
+// When the shared browser is lost, later scenarios get a replaced browser, and no error carries how the first one
+// ended. So for each browser it acquires, the fixture keeps what it can observe of that browser's end, and writes
+// it to the test log once that browser is lost. It attributes no cause: a recorded call shows only that it was
+// made, so its outcome is recorded with it.
+const LOSS_LINE_PREFIX = "OMP_BROWSER_LOSS ";
+const STDERR_TAIL_BYTES = 4_096;
+const EXIT_SETTLE_MS = 2_000;
+const CALL_STACK_FRAMES = 6;
+
+type JsonScalar = string | number | boolean | null;
+type CallArgs = Record<string, JsonScalar>;
+/** Calls that can end the process, calls that ask whether it exists, and calls that dispose of the browser. */
+type CallKind = "termination" | "existence" | "disposal";
+
+interface ObservedCall {
+	kind: CallKind;
+	operation: string;
+	at: string;
+	args: CallArgs;
+	stack: string[];
+	/** Null until the call returns or throws, or until its promise settles. */
+	outcome: { returned: JsonScalar } | { threw: string } | null;
+}
+
+/** What the fixture observed of one browser it acquired: a record not seen yet is null, and a list is empty. */
+interface WatchedBrowser {
+	/** 1 for the browser of `beforeAll`, then one more for each replacement. */
+	ordinal: number;
+	pid: number | null;
+	exit: { code: number | null; signal: string | null; at: string } | null;
+	closeAt: string | null;
+	disconnectedAt: string | null;
+	refCountAtDisconnect: number | null;
+	stderrTail: Buffer | null;
+	calls: ObservedCall[];
+	events: Array<"disconnected" | "exit" | "close">;
+	linesWritten: number;
+	cancelExitTimer?: () => void;
+}
+
+const watchedByBrowser = new Map<Browser, WatchedBrowser>();
+const watchedByPid = new Map<number, WatchedBrowser>();
+const lossRestores: Array<() => void> = [];
+let lossTeardownStarted = false;
+
+/** Spies that pass every call through, and record the calls on a watched browser's process or Browser. */
+function installLossSpies(): void {
+	const { gracefulKillTreeOnce, killTreeOnce } = attach;
+	const { closeLaunchedBrowser } = launch;
+	const processKill = process.kill.bind(process);
+	const spies = [
+		spyOn(attach, "killTreeOnce").mockImplementation(pid => {
+			const watched = watchedByPid.get(pid);
+			if (!watched) return killTreeOnce(pid);
+			const call = recordCall(watched, "termination", "killTreeOnce", { pid });
+			return settleAsync(call, () => killTreeOnce(pid));
+		}),
+		spyOn(attach, "gracefulKillTreeOnce").mockImplementation((...args) => {
+			const [pid, gracePeriodMs] = args;
+			const watched = watchedByPid.get(pid);
+			if (!watched) return gracefulKillTreeOnce(...args);
+			const recorded = { pid, gracePeriodMs: gracePeriodMs ?? null };
+			const call = recordCall(watched, "termination", "gracefulKillTreeOnce", recorded);
+			return settleAsync(call, () => gracefulKillTreeOnce(...args));
+		}),
+		spyOn(process, "kill").mockImplementation((...args) => {
+			const [pid, signal] = args;
+			const watched = watchedByPid.get(Math.abs(pid));
+			if (!watched) return processKill(...args);
+			// Signal 0 sends nothing: it asks whether the process exists.
+			const kind = signal === 0 ? "existence" : "termination";
+			const call = recordCall(watched, kind, "process.kill", { pid, signal: signal ?? null });
+			return settleSync(call, () => processKill(...args));
+		}),
+		spyOn(launch, "closeLaunchedBrowser").mockImplementation(options => {
+			const watched = watchedByBrowser.get(options.browser);
+			if (!watched) return closeLaunchedBrowser(options);
+			// The Browser is no JSON value: its pid stands for it.
+			const recorded = { pid: watched.pid, userDataDir: options.userDataDir ?? null };
+			const call = recordCall(watched, "disposal", "closeLaunchedBrowser", recorded);
+			return settleAsync(call, () => closeLaunchedBrowser(options));
+		}),
+	];
+	for (const spy of spies) lossRestores.push(() => spy.mockRestore());
+}
+
+/** Starts keeping the records of a browser the fixture acquired. */
+function watchForLoss(handle: PuppeteerBrowserHandle): void {
+	const { browser } = handle;
+	if (watchedByBrowser.has(browser)) return;
+	const child = browser.process();
+	const watched: WatchedBrowser = {
+		ordinal: watchedByBrowser.size + 1,
+		pid: child?.pid ?? null,
+		exit: null,
+		closeAt: null,
+		disconnectedAt: null,
+		refCountAtDisconnect: null,
+		stderrTail: null,
+		calls: [],
+		events: [],
+		linesWritten: 0,
+	};
+	watchedByBrowser.set(browser, watched);
+	if (watched.pid !== null) watchedByPid.set(watched.pid, watched);
+	browser.on("disconnected", () => {
+		watched.events.push("disconnected");
+		watched.disconnectedAt = new Date().toISOString();
+		// The count only: it records no disposal or kill.
+		watched.refCountAtDisconnect = handle.refCount;
+		if (!lossTeardownStarted) writeLossLine(watched, 1, "disconnected");
+	});
+	const close = browser.close.bind(browser);
+	wrapOwn(browser, "close", () => {
+		const call = recordCall(watched, "disposal", "browser.close", {});
+		return settleAsync(call, close);
+	});
+	const disconnect = browser.disconnect.bind(browser);
+	wrapOwn(browser, "disconnect", () => {
+		const call = recordCall(watched, "disposal", "browser.disconnect", {});
+		return settleAsync(call, disconnect);
+	});
+	if (!child) return;
+	child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+		watched.events.push("exit");
+		watched.exit = { code, signal, at: new Date().toISOString() };
+		if (lossTeardownStarted) return;
+		writeLossLine(watched, 1, "exit");
+		if (watched.linesWritten === 2) return;
+		// Real time, as this times a real Chromium's end; nothing waits on the timer, and line 2 cancels it.
+		const timer = setTimeout(() => writeLossLine(watched, 2, `${EXIT_SETTLE_MS} ms after exit`), EXIT_SETTLE_MS);
+		watched.cancelExitTimer = () => clearTimeout(timer);
+	});
+	child.on("close", () => {
+		watched.events.push("close");
+		watched.closeAt = new Date().toISOString();
+		if (!lossTeardownStarted) writeLossLine(watched, 2, "close");
+	});
+	// Puppeteer's launcher pipes this stream and reads it too, and one more listener changes nothing for it.
+	// Bytes that Chromium wrote before this listener attached are not in the tail.
+	child.stderr?.on("data", (chunk: Buffer | string) => {
+		const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+		const tail = watched.stderrTail ? Buffer.concat([watched.stderrTail, bytes]) : bytes;
+		watched.stderrTail = tail.subarray(Math.max(0, tail.length - STDERR_TAIL_BYTES));
+	});
+	const kill = child.kill.bind(child);
+	wrapOwn(child, "kill", (...args) => {
+		const recorded = { pid: watched.pid, signal: args[0] ?? null };
+		const call = recordCall(watched, "termination", "childProcess.kill", recorded);
+		return settleSync(call, () => kill(...args));
+	});
+}
+
+/** Replaces an instance's method with an own property; teardown puts back what was there. */
+function wrapOwn<T extends object, K extends keyof T>(target: T, name: K, replacement: T[K]): void {
+	const own = Object.getOwnPropertyDescriptor(target, name);
+	target[name] = replacement;
+	lossRestores.push(() => {
+		if (own) Object.defineProperty(target, name, own);
+		else Reflect.deleteProperty(target, name);
+	});
+}
+
+/** Records a call on a watched browser as it starts, with the first frames of its caller's stack. */
+function recordCall(watched: WatchedBrowser, kind: CallKind, operation: string, args: CallArgs): ObservedCall {
+	const frames = (new Error().stack ?? "").split("\n").slice(1);
+	// The recorder's own frames lead the stack: keep the frames from the first one outside this file.
+	const first = Math.max(
+		0,
+		frames.findIndex(frame => !frame.includes(import.meta.path)),
+	);
+	const call: ObservedCall = {
+		kind,
+		operation,
+		at: new Date().toISOString(),
+		args,
+		stack: frames.slice(first, first + CALL_STACK_FRAMES).map(frame => frame.trim()),
+		outcome: null,
+	};
+	watched.calls.push(call);
+	return call;
+}
+
+/** Runs the call, records what it returned or threw, and returns or throws that same value. */
+function settleSync<T>(call: ObservedCall, run: () => T): T {
+	try {
+		const value = run();
+		call.outcome = { returned: jsonScalar(value) };
+		return value;
+	} catch (error) {
+		call.outcome = { threw: errorMessage(error) };
+		throw error;
+	}
+}
+
+/** Runs the call, records what its promise resolved to or rejected with, and resolves or rejects with that. */
+async function settleAsync<T>(call: ObservedCall, run: () => Promise<T>): Promise<T> {
+	try {
+		const value = await run();
+		call.outcome = { returned: jsonScalar(value) };
+		return value;
+	} catch (error) {
+		call.outcome = { threw: errorMessage(error) };
+		throw error;
+	}
+}
+
+/** The value itself when JSON carries it as it is, else the name of its type. */
+function jsonScalar(value: unknown): JsonScalar {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+	return typeof value === "number" && Number.isFinite(value) ? value : typeof value;
+}
+
+/** Writes line 1 of a browser's loss, or line 2 once line 1 is out; no line is written twice. */
+function writeLossLine(watched: WatchedBrowser, line: 1 | 2, reason: string): void {
+	if (watched.linesWritten !== line - 1) return;
+	watched.linesWritten = line;
+	if (line === 2) watched.cancelExitTimer?.();
+	const record = {
+		line,
+		reason,
+		events: watched.events,
+		browser: watched.ordinal,
+		pid: watched.pid,
+		exit: watched.exit,
+		closeAt: watched.closeAt,
+		disconnectedAt: watched.disconnectedAt,
+		refCountAtDisconnect: watched.refCountAtDisconnect,
+		stderrTail: watched.stderrTail?.toString("utf8") ?? null,
+		calls: watched.calls,
+	};
+	process.stderr.write(`${LOSS_LINE_PREFIX}${JSON.stringify(record)}\n`);
+}
+
+async function acquireSharedHeadless(): Promise<PuppeteerBrowserHandle> {
 	const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
+	watchForLoss(launched);
 	holdBrowser(launched);
 	sharedHeadless = launched;
+	return launched;
+}
+
+beforeAll(async () => {
+	if (!CHROMIUM_AVAILABLE) return;
+	installLossSpies();
+	await acquireSharedHeadless();
 });
 
 afterAll(async () => {
-	if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
+	lossTeardownStarted = true;
+	for (const watched of watchedByBrowser.values()) writeLossLine(watched, 2, "afterAll");
+	try {
+		if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
+	} finally {
+		for (const restore of lossRestores.splice(0).reverse()) restore();
+	}
 });
 
-function headless(): PuppeteerBrowserHandle {
-	if (!sharedHeadless?.browser.connected) throw new Error("Expected the shared headless browser");
-	return sharedHeadless;
+/** The shared browser, replaced if it disconnected: take it only at a scenario's entry, then reuse that handle. */
+async function headless(): Promise<PuppeteerBrowserHandle> {
+	if (sharedHeadless === undefined) throw new Error("Expected the shared headless browser");
+	if (sharedHeadless.browser.connected) return sharedHeadless;
+	// One lost shared browser must fail only the scenario that lost it, so later scenarios get a new one.
+	await releaseBrowser(sharedHeadless, { kill: true });
+	return await acquireSharedHeadless();
+}
+
+/** The scenario's own handle, refused once disconnected: a replacement browser would hide the disconnection. */
+function requireConnected(handle: PuppeteerBrowserHandle): PuppeteerBrowserHandle {
+	if (!handle.browser.connected) throw new Error("The scenario's browser disconnected");
+	return handle;
 }
 
 const session = {
@@ -63,19 +323,88 @@ const session = {
 
 const html = (body: string): string => `data:text/html,${encodeURIComponent(body)}`;
 
-/** Open a headless tab (default page: titled with the tab's name), run `body`, then kill the tab. */
+/**
+ * Open a headless tab (default page: titled with the tab's name) in `options.browser`, else in the shared browser
+ * taken here as the scenario's entry, run `body` with that browser, then kill the tab.
+ */
 async function withTab(
-	options: { url?: string; ownerSessionId?: string },
-	body: (name: string, url: string) => Promise<void>,
+	options: { url?: string; ownerSessionId?: string; browser?: PuppeteerBrowserHandle },
+	body: (name: string, url: string, browser: PuppeteerBrowserHandle) => Promise<void>,
 ): Promise<void> {
 	const name = `tab-${crypto.randomUUID()}`;
 	const url = options.url ?? `data:text/html,<title>${name}</title>`;
 	try {
-		await acquireTab(name, headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
-		await body(name, url);
+		const browser = options.browser ?? (await headless());
+		await acquireTab(name, requireConnected(browser), {
+			url,
+			ownerSessionId: options.ownerSessionId,
+			timeoutMs: 30_000,
+		});
+		await body(name, url, browser);
 	} finally {
 		await releaseTab(name, { kill: true });
 	}
+}
+
+/** The load gate and the real server whose responses wait on it. */
+interface PopupFixture {
+	server: Bun.Server<undefined>;
+	loadGate: PromiseWithResolvers<void>;
+}
+
+/**
+ * Run `setup`, then `body`, against a load gate and a real server whose responses wait on it. Cleanup covers the
+ * server from its creation, before anything that can fail, so a failed setup cannot leave it listening. It then
+ * releases the gate, stops the server, and only then closes the opener `setup` returned, so a close that hangs
+ * cannot hold the listener open.
+ */
+async function withPopupSetup<Setup extends { opener: { close(): Promise<void> } }>(
+	setup: (fixture: PopupFixture) => Promise<Setup>,
+	body: (fixture: PopupFixture, prepared: Setup) => Promise<void>,
+): Promise<void> {
+	const loadGate = Promise.withResolvers<void>();
+	let opener: { close(): Promise<void> } | undefined;
+	// Whether setup or body threw, kept apart from what it threw: a callback may throw `undefined`.
+	let runFailed = false;
+	let runError: unknown;
+	const server = Bun.serve({
+		port: 0,
+		fetch: async () => {
+			await loadGate.promise;
+			return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
+		},
+	});
+	try {
+		const fixture: PopupFixture = { server, loadGate };
+		const prepared = await setup(fixture);
+		opener = prepared.opener;
+		await body(fixture, prepared);
+	} catch (error) {
+		runFailed = true;
+		runError = error;
+	}
+	let cleanupFailed = false;
+	let cleanupError: unknown;
+	loadGate.resolve();
+	try {
+		await server.stop(true);
+	} catch (error) {
+		cleanupFailed = true;
+		cleanupError = error;
+	}
+	if (opener !== undefined) {
+		try {
+			await opener.close();
+		} catch (error) {
+			if (!cleanupFailed) {
+				cleanupFailed = true;
+				cleanupError = error;
+			}
+		}
+	}
+	// A setup or body failure outranks every cleanup failure; the first cleanup failure outranks the rest.
+	if (runFailed) throw runError;
+	if (cleanupFailed) throw cleanupError;
 }
 
 async function run(name: string, code: string, timeoutMs = 10_000): Promise<unknown> {
@@ -102,8 +431,9 @@ function afterTerminate(worker: { terminate(): Promise<void> }, after: () => Pro
 	});
 }
 
-async function liveTargetIds(): Promise<string[]> {
-	const watcher = await headless().browser.target().createCDPSession();
+/** Use the scenario's handle so a replacement browser cannot hide a disconnection. */
+async function liveTargetIds(handle: PuppeteerBrowserHandle): Promise<string[]> {
+	const watcher = await requireConnected(handle).browser.target().createCDPSession();
 	const { targetInfos } = await watcher.send("Target.getTargets");
 	await watcher.detach();
 	return targetInfos.map(info => info.targetId);
@@ -188,7 +518,7 @@ describe("browser tab worker startup", () => {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 	it("continues detached polling after a real document context replacement", async () => {
-		const page = await headless().browser.newPage();
+		const page = await requireConnected(await headless()).browser.newPage();
 		const queried = Promise.withResolvers<void>();
 		const replaced = Promise.withResolvers<void>();
 		let first = true;
@@ -650,8 +980,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser input", () => {
 	it("clicks background tabs through selector, observed handle, and raw Puppeteer actions", async () => {
 		const fixture = `<button onclick="document.querySelector('output').textContent++">Increment</button><output>0</output>`;
-		await withTab({ url: html(fixture) }, async name => {
-			const foreground = await headless().browser.newPage();
+		await withTab({ url: html(fixture) }, async (name, _url, browser) => {
+			const foreground = await requireConnected(browser).browser.newPage();
 			try {
 				await foreground.bringToFront();
 				const code = `await tab.click("button");
@@ -786,8 +1116,8 @@ describe("visible OMP-owned browser tabs", () => {
 	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)("keeps deterministic viewport emulation for hidden launches", async () => {
-		await withTab({}, async (_name, url) => {
-			const page = (await headless().browser.pages()).find(candidate => candidate.url() === url);
+		await withTab({}, async (_name, url, browser) => {
+			const page = (await requireConnected(browser).browser.pages()).find(candidate => candidate.url() === url);
 			if (!page) throw new Error("Expected the managed hidden page");
 			expect(await page.evaluate(() => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio }))).toEqual(
 				{ width: 1365, height: 768, dpr: 1.25 },
@@ -802,6 +1132,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 		browser: PuppeteerBrowserHandle,
 		url: string,
 	): Promise<{ client: CDPSession; crashed: Promise<void> }> {
+		requireConnected(browser);
 		const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, { timeout: 5_000 });
 		const client = await target.createCDPSession();
 		const crashed = Promise.withResolvers<void>();
@@ -811,7 +1142,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	}
 
 	/** Kill the page's renderer; resolves once Chromium reports the crash. */
-	async function crashRenderer(url: string, browser = headless()): Promise<void> {
+	async function crashRenderer(url: string, browser: PuppeteerBrowserHandle): Promise<void> {
 		const { client, crashed } = await watchRenderer(browser, url);
 		// Page.crash never answers: the renderer it would answer from is gone.
 		void client.send("Page.crash").catch(() => undefined);
@@ -823,22 +1154,22 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 	it("fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next and closed on release", async () => {
 		await withTab({}, async (name, url) => {
-			const { targetId } = workerTab(name);
-			await crashRenderer(url);
+			const { browser, targetId } = workerTab(name);
+			await crashRenderer(url, browser);
 			const idle = await failure(name, TITLE);
 			expect(idle).toContain("Browser tab's renderer");
 			expect(idle).toContain(RELOADED);
 			expect(await run(name, TITLE)).toBe(name);
 			// Releasing the reattached headless tab closes its page.
 			await releaseTab(name, { kill: false });
-			expect(await liveTargetIds()).not.toContain(targetId);
+			expect(await liveTargetIds(browser)).not.toContain(targetId);
 		});
 	});
 
 	it("fails the call in flight when the renderer crashes under it", async () => {
-		await withTab({}, async (name, url) => {
+		await withTab({}, async (name, url, browser) => {
 			const stalled = failure(name, "return await page.evaluate(() => new Promise(() => {}));");
-			await crashRenderer(url);
+			await crashRenderer(url, browser);
 			const failed = await stalled;
 			expect(failed).toContain("Browser tab's renderer crashed during this run");
 			expect(failed).toContain(RELOADED);
@@ -847,9 +1178,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("keeps a crashed tab busy while the failing call reloads it", async () => {
-		await withTab({}, async (name, url) => {
+		await withTab({}, async (name, url, browser) => {
 			const tab = workerTab(name);
-			await crashRenderer(url);
+			await crashRenderer(url, browser);
 			const recycling = Promise.withResolvers<void>();
 			const resume = Promise.withResolvers<void>();
 			// The recycle terminates the crashed page's worker before starting a new one: hold it there.
@@ -872,8 +1203,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("closes a tab whose page crashes again as it reloads", async () => {
-		await withTab({}, async (name, url) => {
-			const { client } = await watchRenderer(headless(), url);
+		await withTab({}, async (name, url, browser) => {
+			const { client } = await watchRenderer(browser, url);
 			// chrome://crash kills the renderer on every load, so reattaching cannot bring the page back. The call
 			// fails the same way whether the crash lands under it or just before it.
 			const failed = failure(name, "await wait(5_000);");
@@ -895,18 +1226,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 	it("brings back a settle-frozen tab whose renderer crashed", async () => {
 		const owner = `crashed-frozen-owner-${crypto.randomUUID()}`;
-		await withTab({ ownerSessionId: owner }, async (name, url) => {
+		await withTab({ ownerSessionId: owner }, async (name, url, browser) => {
 			expect(await freezeTabsForOwner(owner)).toBe(1);
-			await crashRenderer(url);
+			await crashRenderer(url, browser);
 			expect(await failure(name, "return 1;")).toContain(RELOADED);
 			expect(await run(name, `await page.evaluate(() => new Promise(requestAnimationFrame)); ${TITLE}`)).toBe(name);
 		});
 	});
 
 	it("reports the reload when an open navigates a tab whose renderer crashed", async () => {
-		await withTab({}, async (name, url) => {
-			await crashRenderer(url);
-			const reopened = await acquireTab(name, headless(), { url, timeoutMs: 30_000 });
+		await withTab({}, async (name, url, browser) => {
+			await crashRenderer(url, browser);
+			const reopened = await acquireTab(name, requireConnected(browser), { url, timeoutMs: 30_000 });
 			expect(reopened.created).toBe(false);
 			expect(reopened.note).toContain("This tab's renderer had crashed");
 			expect(reopened.tab.info.title).toBe(name);
@@ -914,20 +1245,20 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("leaves a tab closed while its crashed page is being reattached closed", async () => {
-		const launched = headless();
+		const launched = await headless();
 		const name = `crashed-closed-${crypto.randomUUID()}`;
 		const url = `data:text/html,<title>${name}</title>`;
-		const userPage = await launched.browser.newPage();
+		const userPage = await requireConnected(launched).browser.newPage();
 		try {
 			await userPage.goto(url);
 			// A connected tab: closing it leaves the page there for a reattach to find.
 			const connected = await acquireBrowser(
-				{ kind: "connected", cdpUrl: `http://${new URL(launched.wsEndpoint).host}` },
+				{ kind: "connected", cdpUrl: `http://${new URL(requireConnected(launched).wsEndpoint).host}` },
 				{ cwd: process.cwd() },
 			);
 			await acquireTab(name, connected, { target: url, timeoutMs: 30_000 });
 			const tab = workerTab(name);
-			await crashRenderer(url);
+			await crashRenderer(url, launched);
 			const crashedWorker = tab.worker;
 			let released: Promise<boolean> | undefined;
 			// The reattach terminates the crashed page's worker before starting a new one: close the tab right then.
@@ -952,7 +1283,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	it("leaves a tab reopened under the same name alone when the closed one's reattach fails", async () => {
 		await withTab({}, async (name, url) => {
 			const tab = workerTab(name);
-			await crashRenderer(url);
+			await crashRenderer(url, tab.browser);
 			let reopening = false;
 			// The reattach terminates the crashed page's worker first: close the tab (its page goes with it) and open
 			// a new one under the same name right then, so the reattach finds no page. The close terminates it again.
@@ -960,7 +1291,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 				if (reopening) return;
 				reopening = true;
 				await releaseTab(name, { kill: true });
-				await acquireTab(name, headless(), { url: `data:text/html,<title>${name}-new</title>`, timeoutMs: 30_000 });
+				await acquireTab(name, requireConnected(tab.browser), {
+					url: `data:text/html,<title>${name}-new</title>`,
+					timeoutMs: 30_000,
+				});
 			});
 			try {
 				expect(await failure(name, "return 1;")).toContain("was closed");
@@ -975,63 +1309,58 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("reattaches to a page Puppeteer has not listed yet because its URL is still empty", async () => {
-		const loadGate = Promise.withResolvers<void>();
-		const server = Bun.serve({
-			port: 0,
-			fetch: async () => {
-				await loadGate.promise;
-				return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
+		await withPopupSetup(
+			async () => {
+				const browser = await headless();
+				const opener = await requireConnected(browser).browser.newPage();
+				return { browser, opener };
 			},
-		});
-		const browser = headless();
-		const opener = await browser.browser.newPage();
-		try {
-			await withTab({}, async (name, url) => {
-				const tab = workerTab(name);
-				// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
-				// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
-				// so the reattach here is pointed at one.
-				const watcher = await browser.browser.target().createCDPSession();
-				await watcher.send("Target.setDiscoverTargets", { discover: true });
-				const popupCreated = Promise.withResolvers<string>();
-				watcher.on("Target.targetCreated", event => {
-					if (event.targetInfo.type === "page" && event.targetInfo.url === "")
-						popupCreated.resolve(event.targetInfo.targetId);
-				});
-				await opener.evaluate(
-					popupUrl => void window.open(popupUrl, "_blank", "noopener"),
-					`http://127.0.0.1:${server.port}/popup`,
-				);
-				const popupId = await popupCreated.promise;
-				await watcher.detach();
-				await crashRenderer(url);
-				tab.targetId = popupId;
-				// Commit the popup's load only after the new worker has looked the target up. The worker lists
-				// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
-				const RealWorker = globalThis.Worker;
-				globalThis.Worker = class SetupReportingWorker extends RealWorker {
-					constructor(...args: ConstructorParameters<typeof Worker>) {
-						super(...args);
-						this.addEventListener("message", event => {
-							if ((event.data as WorkerOutbound).type === "setup") loadGate.resolve();
-						});
+			async ({ server, loadGate }, { browser, opener }) => {
+				await withTab({ browser }, async (name, url) => {
+					const tab = workerTab(name);
+					// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
+					// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
+					// so the reattach here is pointed at one.
+					const watcher = await requireConnected(browser).browser.target().createCDPSession();
+					await watcher.send("Target.setDiscoverTargets", { discover: true });
+					const popupCreated = Promise.withResolvers<string>();
+					watcher.on("Target.targetCreated", event => {
+						if (event.targetInfo.type === "page" && event.targetInfo.url === "")
+							popupCreated.resolve(event.targetInfo.targetId);
+					});
+					await opener.evaluate(
+						popupUrl => void window.open(popupUrl, "_blank", "noopener"),
+						`http://127.0.0.1:${server.port}/popup`,
+					);
+					const popupId = await popupCreated.promise;
+					await watcher.detach();
+					await crashRenderer(url, browser);
+					tab.targetId = popupId;
+					// Commit the popup's load only after the new worker has looked the target up. The worker lists
+					// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
+					const RealWorker = globalThis.Worker;
+					globalThis.Worker = class SetupReportingWorker extends RealWorker {
+						constructor(...args: ConstructorParameters<typeof Worker>) {
+							super(...args);
+							this.addEventListener("message", event => {
+								if ((event.data as WorkerOutbound).type === "setup") loadGate.resolve();
+							});
+						}
+					};
+					let failed: string;
+					try {
+						failed = await failure(name, "return 1;");
+					} finally {
+						globalThis.Worker = RealWorker;
 					}
-				};
-				let failed: string;
-				try {
-					failed = await failure(name, "return 1;");
-				} finally {
-					globalThis.Worker = RealWorker;
-				}
-				expect(failed).toContain(RELOADED);
-				// The worker that looked the page up adopted it; an inline fallback would retry after the load committed.
-				expect(getTab(name)).toMatchObject({ worker: { mode: "worker" } });
-				expect(await run(name, TITLE)).toBe("late-commit");
-			});
-		} finally {
-			await opener.close().catch(() => undefined);
-			server.stop(true);
-		}
+					expect(failed).toContain(RELOADED);
+					// The worker that looked the page up adopted it; an inline fallback would retry
+					// after the load committed.
+					expect(getTab(name)).toMatchObject({ worker: { mode: "worker" } });
+					expect(await run(name, TITLE)).toBe("late-commit");
+				});
+			},
+		);
 	});
 });
 
@@ -1039,7 +1368,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 	it("closes the page by id when its worker reports closed without closing it", async () => {
 		const name = `unconfirmed-close-${crypto.randomUUID()}`;
 		try {
-			await acquireTab(name, headless(), { timeoutMs: 30_000 });
+			await acquireTab(name, requireConnected(await headless()), { timeoutMs: 30_000 });
 			const tab = workerTab(name);
 			const targetId = tab.targetId;
 			// A worker whose page close failed (its CDP socket broke) still answers `closed`.
@@ -1061,7 +1390,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 				});
 			});
 			await releaseTab(name, { kill: false });
-			expect(await liveTargetIds()).not.toContain(targetId);
+			expect(await liveTargetIds(tab.browser)).not.toContain(targetId);
 		} finally {
 			await releaseTab(name, { kill: true });
 		}
