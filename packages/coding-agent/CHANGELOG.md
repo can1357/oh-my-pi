@@ -59,6 +59,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Extensions and SDK callers can customize or short-circuit per-model `auto` thinking classification via `registerAutoThinkingResolver` (exported from `@oh-my-pi/pi-coding-agent` and `@oh-my-pi/pi-coding-agent/auto-thinking`) ([#24504](https://github.com/can1357/oh-my-pi/pull/24504) by [@Mouriya-Emma](https://github.com/Mouriya-Emma))
 
 ## [19.9.0] - 2026-12-29
 
