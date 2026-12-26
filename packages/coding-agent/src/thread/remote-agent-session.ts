@@ -65,6 +65,7 @@ import {
 	type AgentViewSession,
 	type AgentViewSessionManager,
 	type AgentViewState,
+	type InheritedContext,
 	isLocalAgentSession,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
@@ -962,6 +963,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return this.#command("inheritableContext");
 	}
 
 	/**
