@@ -176,7 +176,7 @@ export const cfgToolsArtifactSpillThreshold = register({
 export const cfgToolsArtifactTailBytes = register({
 	id: "tools.artifactTailBytes",
 	type: "number",
-	default: 20,
+	default: 10,
 	ui: {
 		tab: "tools",
 		group: "Output Limits",
@@ -186,8 +186,8 @@ export const cfgToolsArtifactTailBytes = register({
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
 			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
 			{ value: "5", label: "5 KB", description: "~1.25K tokens" },
-			{ value: "10", label: "10 KB", description: "~2.5K tokens" },
-			{ value: "20", label: "20 KB", description: "Default; ~5K tokens" },
+			{ value: "10", label: "10 KB", description: "Default; ~2.5K tokens" },
+			{ value: "20", label: "20 KB", description: "~5K tokens" },
 			{ value: "50", label: "50 KB", description: "~12.5K tokens" },
 			{ value: "100", label: "100 KB", description: "~25K tokens" },
 			{ value: "200", label: "200 KB", description: "~50K tokens" },
@@ -198,7 +198,7 @@ export const cfgToolsArtifactTailBytes = register({
 export const cfgToolsArtifactHeadBytes = register({
 	id: "tools.artifactHeadBytes",
 	type: "number",
-	default: 20,
+	default: 2.5,
 	ui: {
 		tab: "tools",
 		group: "Output Limits",
@@ -208,10 +208,10 @@ export const cfgToolsArtifactHeadBytes = register({
 		options: [
 			{ value: "0", label: "0 KB", description: "Disabled; tail-only truncation" },
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
-			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
+			{ value: "2.5", label: "2.5 KB", description: "Default; ~625 tokens" },
 			{ value: "5", label: "5 KB", description: "~1.25K tokens" },
 			{ value: "10", label: "10 KB", description: "~2.5K tokens" },
-			{ value: "20", label: "20 KB", description: "Default; ~5K tokens" },
+			{ value: "20", label: "20 KB", description: "~5K tokens" },
 			{ value: "50", label: "50 KB", description: "~12.5K tokens" },
 			{ value: "100", label: "100 KB", description: "~25K tokens" },
 			{ value: "200", label: "200 KB", description: "~50K tokens" },
@@ -244,17 +244,17 @@ export const cfgToolsOutputMaxColumns = register({
 export const cfgToolsArtifactTailLines = register({
 	id: "tools.artifactTailLines",
 	type: "number",
-	default: 500,
+	default: 50,
 	ui: {
 		tab: "tools",
 		group: "Output Limits",
 		label: "Artifact Tail Lines",
 		description: "Maximum lines of tail content kept inline when output spills to artifact",
 		options: [
-			{ value: "50", label: "50 lines", description: "~250 tokens" },
+			{ value: "50", label: "50 lines", description: "Default; ~250 tokens" },
 			{ value: "100", label: "100 lines", description: "~500 tokens" },
 			{ value: "250", label: "250 lines", description: "~1.25K tokens" },
-			{ value: "500", label: "500 lines", description: "Default; ~2.5K tokens" },
+			{ value: "500", label: "500 lines", description: "~2.5K tokens" },
 			{ value: "1000", label: "1000 lines", description: "~5K tokens" },
 			{ value: "2000", label: "2000 lines", description: "~10K tokens" },
 			{ value: "5000", label: "5000 lines", description: "~25K tokens" },
