@@ -22,6 +22,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { AutoThinkingResolver } from "../auto-thinking/resolver";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { AgentDefinition } from "../task/types";
@@ -258,6 +259,8 @@ export interface AgentSessionConfig {
 	launchThinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	/** Session-scoped SDK resolvers for `auto` thinking classification; run before active extension resolvers. */
+	autoThinkingResolvers?: readonly AutoThinkingResolver[];
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */
 	assertDispatchModel?: (model: Model) => void;
 	/**

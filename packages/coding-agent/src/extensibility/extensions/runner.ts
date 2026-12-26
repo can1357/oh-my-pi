@@ -33,6 +33,7 @@ import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybi
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
+import type { AutoThinkingResolver } from "../../auto-thinking/resolver";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
 import { type Settings, withActiveSettings } from "../../config/settings";
@@ -1750,6 +1751,19 @@ export class ExtensionRunner {
 	getAssistantTextRenderers(): AssistantTextRenderer[] {
 		if (!this.settings || !cfgExtensionAssistantTextRenderers.get(this.settings)) return [];
 		return this.#drawingExtensions().flatMap(ext => ext.assistantTextRenderers);
+	}
+
+	/**
+	 * Auto-thinking resolvers registered by active (non-suspended) extensions for this session,
+	 * in extension load and registration order.
+	 */
+	getAutoThinkingResolvers(): AutoThinkingResolver[] {
+		const resolvers: AutoThinkingResolver[] = [];
+		for (const ext of this.extensions) {
+			if (this.#suspendedExtensions.has(ext) || !ext.autoThinkingResolvers?.length) continue;
+			resolvers.push(...ext.autoThinkingResolvers);
+		}
+		return resolvers;
 	}
 
 	/**

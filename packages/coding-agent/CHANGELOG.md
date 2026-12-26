@@ -25,7 +25,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
-- Extensions and SDK callers can customize or short-circuit per-model `auto` thinking classification via `registerAutoThinkingResolver` (exported from `@oh-my-pi/pi-coding-agent` and `@oh-my-pi/pi-coding-agent/auto-thinking`) ([#24504](https://github.com/can1357/oh-my-pi/pull/24504) by [@Mouriya-Emma](https://github.com/Mouriya-Emma))
+- Extensions (`pi.registerAutoThinkingResolver`) and SDK callers (`createAgentSession({ autoThinkingResolvers })`) can customize or short-circuit per-model `auto` thinking classification per session ([#24504](https://github.com/can1357/oh-my-pi/pull/24504) by [@Mouriya-Emma](https://github.com/Mouriya-Emma))
 
 ### Changed
 
