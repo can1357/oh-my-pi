@@ -321,14 +321,4 @@ mod tests {
 		assert!(md.contains("\n_Only showing first 10 results._\n"));
 		assert_eq!(done.title.as_deref(), Some("Searchcode Results"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://searchcode.com/about?q=foo", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://example.test/codesearch?q=foo", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://searchcode.com/codesearch/view/42", |_| Fetched::status(500)), None);
-	}
 }

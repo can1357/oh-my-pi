@@ -54,6 +54,7 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type NeuronDose,
 	type ProviderInputTransformation,
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
@@ -1034,6 +1035,8 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
+	/** Stencil Cloud's name for {@link StreamOptions.doses}. */
+	steering?: readonly NeuronDose[];
 	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
@@ -3457,6 +3460,9 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 			status: "completed",
 			output: readOutput,
 		} as ResponseInput[number]);
+		if (toolResult.providerMetadata?.type === "video_read" && toolResult.providerMetadata.note) {
+			hoistedUserMedia?.push({ type: "input_text", text: toolResult.providerMetadata.note });
+		}
 		return;
 	}
 	const { output, outputText } = encodeResponsesToolResultOutput(
@@ -4895,8 +4901,14 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// compatibility encoder force-closes still-open calls before forwarding an
 		// upstream `length` stop. Only an explicit arguments/input-done event sets
 		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
+		// retained strict-complete JSON. The encoder also sends a cut function
+		// call's streamed text as its arguments-done, so the marker proves such a
+		// call finished only when those arguments parsed; it sends no input-done
+		// for a custom call the stop may have cut.
+		if (pending[kStreamingArgumentsDone]) {
+			if (pending.customWireName === undefined && "__parseError" in pending.arguments) return false;
+			continue;
+		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}

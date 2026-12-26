@@ -1317,6 +1317,11 @@ export class Settings {
 		return value !== undefined && value !== null;
 	}
 
+	/** What the user's global config sets `setting` to, whatever other layers say. `null` counts as unset. */
+	globalValue(setting: AnySetting): unknown {
+		return getByPath(this.#global, setting.segments) ?? this.#parent?.globalValue(setting);
+	}
+
 	/**
 	 * Layer supplying the effective value of `setting`, in merge precedence order:
 	 * runtime override → config overlay → project → global → (overlay parent) → schema default.
@@ -2088,6 +2093,16 @@ export class Settings {
 
 	getAgentDir(): string {
 		return this.#agentDir;
+	}
+
+	/** Whether this instance exists only in memory (`Settings.isolated`, overlays, projections). */
+	get isInMemory(): boolean {
+		return this.#configPath === null;
+	}
+
+	/** Whether this instance persists global state to disk (`false` for in-memory and read-only loads). */
+	get isPersisted(): boolean {
+		return this.#persist;
 	}
 
 	/** Resolved absolute paths of the config overlays supplied to this instance. */
@@ -3599,7 +3614,7 @@ export class Settings {
 		// compaction.strategy / compaction.remoteEnabled → compaction.methodOrder.
 		// The old single strategy could not express a capability-dependent fallback
 		// chain. Preserve explicit legacy intent while new installs use the
-		// server → snapcompact → handoff → shake → soft default.
+		// `DEFAULT_COMPACTION_METHOD_ORDER`.
 		const compactionObj = isRecord(raw.compaction) ? raw.compaction : undefined;
 		const configuredMethodOrder = compactionObj?.methodOrder ?? raw["compaction.methodOrder"];
 		const legacyStrategy = compactionObj?.strategy ?? raw["compaction.strategy"];

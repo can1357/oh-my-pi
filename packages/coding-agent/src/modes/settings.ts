@@ -402,11 +402,15 @@ export const cfgImagesEvictionStep = register({
 	ui: {
 		tab: "appearance",
 		group: "Images",
-		label: "Image Eviction Step",
+		label: "Image and Audio Eviction Step",
 		description:
-			"When a conversation holds more images (or image bytes) than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image past the limit.",
+			"When a conversation holds more images, image bytes or decoded audio than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image or recording past the limit.",
 		options: [
-			{ value: "0", label: "0%", description: "Drop exactly what is over; a cache break per new image" },
+			{
+				value: "0",
+				label: "0%",
+				description: "Drop exactly what is over; a cache break per new image or recording",
+			},
 			{ value: "10", label: "10%", description: "Small steps" },
 			{ value: "25", label: "25%", description: "Default" },
 			{ value: "50", label: "50%", description: "Large steps; fewest cache breaks" },
@@ -1250,13 +1254,13 @@ export const cfgInterruptMode = register({
 export const cfgBtwInject = register({
 	id: "btw.inject",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+			"When /btw gets an actionable request, correction, or preference for the main session, offer a drafted steer in <inject> tags to send with a click or Alt+I (app.btw.inject)",
 	},
 });
 
@@ -1270,10 +1274,22 @@ export const cfgSteeringTarget = register({
 		group: "Input",
 		label: "Steering Target",
 		description:
-			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 
+export const cfgAsideHoldLatest = register({
+	id: "aside.holdLatest",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Hold Latest Aside",
+		description:
+			"Keep the latest aside (Steering Target: aside) at the bottom of the transcript until you fold it, a newer one comes or the agent replies; off keeps every aside where you sent its message",
+	},
+});
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
 	prepaint: true,

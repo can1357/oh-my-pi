@@ -4,8 +4,59 @@
 
 ### Fixed
 
-- Fixed live voice calls hanging on macOS, and ignoring cancel, while the microphone permission prompt is unanswered ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
-- Fixed a live voice call hung up while another microphone open was pending starting capture once that open finished.
+- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- npm and Bun installs on macOS now get the Developer ID-signed and notarized native addon, as the standalone binary already did.
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Fixed slow Bash command launches and UI freezes in Linux sessions with high memory usage ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
+- Fixed the built-in `perl` corrupting existing non-ASCII text when inserting an environment variable’s value into a file ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed the built-in `awk` rejecting slashes inside regular expression bracket expressions, such as `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed Computer Use screenshot capture on affected Wayland compositors, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+
+## [19.8.12] - 2026-12-23
+
+### Added
+
+- `msysTmpAlias(path)` in `@oh-my-pi/pi-natives/path` returns the temp-dir path a POSIX `/tmp/x` names on Windows, matching the embedded shell ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
+
+### Fixed
+
+- Fixed saving settings and sessions failing with `Operation not permitted` in Linux sandboxes that deny creating Unix sockets ([#23983](https://github.com/can1357/oh-my-pi/issues/23983)).
+- `Shell.jobStreams()` now includes output from nested commands that a background group waits for ([#23560](https://github.com/can1357/oh-my-pi/issues/23560), [#23679](https://github.com/can1357/oh-my-pi/pull/23679) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
+- Fixed the macOS prompt editor flagging spellings from the selected regional English dictionary, such as `optimised` with Australian English ([#23535](https://github.com/can1357/oh-my-pi/pull/23535) by [@JoshRodd](https://github.com/JoshRodd)).
+
+## [19.8.10] - 2026-12-22
+
+### Fixed
+
+- Fixed a background job that outlives the command that started it sometimes finishing with its last output missing.
+- Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+
+## [19.8.9] - 2026-12-22
+
+### Added
+
+- Added `LiveSocketAudio` for live voice calls. It captures microphone audio with echo cancellation, noise suppression, and automatic gain control, and plays incoming audio. The host app sends and receives Opus packets over its own socket.
+
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- On macOS, Windows, and X11, the agent cursor is now a pixel arrow that fills on press, stays outlined until release, and leaves a short trail while dragging ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The embedded shell’s `ls -C` and `ls -x` lay out large directories faster at typical terminal widths ([#23040](https://github.com/can1357/oh-my-pi/pull/23040) by [@itskaism](https://github.com/itskaism)).
+- Built-in `sed` uses less memory for substitutions on UTF-8 text ([#23039](https://github.com/can1357/oh-my-pi/pull/23039) by [@itskaism](https://github.com/itskaism)).
+- `diffLines` and `structuredPatchHunks` use less memory when files begin with many unchanged lines ([#23012](https://github.com/can1357/oh-my-pi/pull/23012) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- On macOS, live voice calls no longer hang while waiting for microphone permission. You can cancel while the prompt is open, and recording won’t start after the call ends ([#23685](https://github.com/can1357/oh-my-pi/pull/23685) by [@bnivanov](https://github.com/bnivanov)).
+- On macOS, the agent cursor no longer appears over foreground windows when the agent is working in a window behind them ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+- The macOS shell now matches Bash by using only the lowest eight bits of external command exit codes. For example, an exit code of 256 is treated as success ([#23430](https://github.com/can1357/oh-my-pi/pull/23430) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Linux, `PowerAssertion` modes `idle` and `system` now prevent sleep during agent turns without blocking the screensaver, screen lock, or monitor power-off. Use `display` to prevent those screen behaviors ([#21908](https://github.com/can1357/oh-my-pi/issues/21908)).
 
 ## [19.8.5] - 2026-12-20
 
@@ -2332,88 +2383,4 @@
 
 - Changed `MacOSPowerAssertion.stop()` documentation to indicate it releases all held assertions and is safe to call repeatedly as a no-op
 
-## [14.9.2] - 2026-05-10
-
-### Added
-
-- Added `listWorkspace`, a native single-pass workspace walker that returns bounded tree entries and AGENTS.md directory-context candidates together.
-
-## [14.7.1] - 2026-05-06
-
-### Added
-
-- Added `size` property to `GlobMatch` for regular files to expose their byte size
-
-### Changed
-
-- Sped up native `grep` files-with-matches searches by stopping after the first match per file, reading small files without mmap overhead, and relying on grep-searcher binary detection instead of a separate full-file NUL scan.
-
-### Fixed
-
-- Fixed native `grep` `filesWithMatches` mode so `totalMatches` reports the number of matching files rather than line-match totals
-- Fixed native `grep` count-mode limits applying to files instead of matches, and restored timeout/abort cancellation checks for small native filesystem scans.
-
-## [14.7.0] - 2026-05-04
-
-### Added
-
-- Added `summarizeCode` function to expose native code summarization with `kind`, `startLine`, `endLine`, and optional `text` segments plus parse/elision metadata
-- Added `minBodyLines` and `minCommentLines` options to `summarizeCode` to control when function/body and multiline comment elision is applied
-- Added `SummaryOptions` and `SummaryResult` TypeScript definitions for typed `summarizeCode` input and output
-
-## [14.6.1] - 2026-05-02
-
-### Changed
-
-- Changed the native package loader from CommonJS analyzer-visible assignments to a template-rendered ESM entry point with explicit named exports
-
-## [14.5.13] - 2026-05-01
-
-### Changed
-
-- Stopped overriding `CARGO_TARGET_DIR` with an internal `target/napi-build/...` directory during native builds, so Cargo now uses the default or caller-provided target directory
-- Simplified native build profile suffix formatting without changing `local` and `ci` values
-- Changed the native build output behavior to avoid setting an isolated Cargo target directory automatically
-
-### Removed
-
-- Removed the host Zig CPU contract wrapper (`zig-safe-wrapper.ts`) and its `ZIG`/`PI_NATIVE_REAL_ZIG`/`PI_NATIVE_ZIG_TARGET`/`PI_NATIVE_ZIG_CPU` env handling, since the `zlob` Rust dependency that required Zig is gone
-- Removed the `ci-release-verify-natives` script and its AVX-512 marker scan from the release pipeline
-
-## [14.5.12] - 2026-04-30
-
-### Breaking Changes
-
-- Changed `waitForExit` to accept a single options object instead of a numeric timeout argument
-
-### Added
-
-- Added a `signal` option to `terminate` for cancelling termination while waiting for process shutdown
-- Added abort `signal` support to `waitForExit` via `ProcessWaitOptions`
-- Added a `ProcessWaitOptions` type and updated `waitForExit` to accept an options object
-
-## [14.5.9] - 2026-04-30
-
-### Fixed
-
-- Fixed shell minimizer output so successful commands whose noise is fully stripped still return `OK` instead of an artifact-only result
-
-## [14.5.6] - 2026-04-29
-
-### Added
-
-- Added shell minimizer support for CMake, CTest, Ninja, GoogleTest binaries, and Bun/Bunx wrappers that run those tools
-
-## [14.5.2] - 2026-04-26
-
-### Changed
-
-- Changed local native build profile from `dev` to `local` for non-CI builds, updating the profile used by the build and local build output label
-
-## [14.4.2] - 2026-04-26
-
-### Removed
-
-- Removed the `chunk` napi module (`ChunkState`, chunk schema, chunk rendering, chunk edit) and dropped `generate_chunk_schema()` from the build script
-
-Older entries are archived in [packages/natives/CHANGELOG.md@5a277aea7765](https://github.com/can1357/oh-my-pi/blob/5a277aea77656337e2d51aa749b28fe98e0a6c0d/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@c8c16c38bce7](https://github.com/can1357/oh-my-pi/blob/c8c16c38bce7ac649c4227f382191ffecfee8274/packages/natives/CHANGELOG.md).

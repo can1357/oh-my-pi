@@ -4,10 +4,11 @@ import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-cat
 import {
 	costReference,
 	getBundledModelReferenceIndex,
+	inheritReferenceInput,
 	inheritReferenceThinking,
 	resolveModelReference,
 } from "@oh-my-pi/pi-catalog/identity";
-import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { type InputModality, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
 import { authoredPatchCompat, type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
@@ -103,6 +104,7 @@ export function buildCustomModelOverlay(
 		maxContextWindow: modelDef.maxContextWindow,
 		maxTokens: modelDef.maxTokens,
 		omitMaxOutputTokens: modelDef.omitMaxOutputTokens,
+		sideTurnCache: modelDef.sideTurnCache,
 		preferWebsockets: modelDef.preferWebsockets,
 		resolveHeaders: mergeCustomModelHeaders(providerHeaders, modelDef.headers, authHeader, providerApiKey),
 		compat: mergeCompat(providerCompat, authoredPatchCompat(modelDef)),
@@ -144,7 +146,11 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		resolvedModel.cost ??
 		costReference(resolvedModel.id, reference)?.cost ??
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
-	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
+	const provider = resolvedModel.providerType ?? resolvedModel.provider;
+	const input =
+		resolvedModel.input ??
+		(reference && inheritReferenceInput(reference, provider)) ??
+		(options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
 	const built = buildModel({
 		id: resolvedModel.id,
@@ -160,7 +166,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image" | "audio")[],
+		input: input as InputModality[],
+		inputConfig: resolvedModel.input,
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,
@@ -174,6 +181,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		headers: resolvedModel.headers,
 		resolveHeaders: resolvedModel.resolveHeaders,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
+		// The host decides fork caching, not the model id: never lent by a reference.
+		sideTurnCache: resolvedModel.sideTurnCache,
 		preferWebsockets: resolvedModel.preferWebsockets,
 		compat: mergeCompat(
 			referenceCompatForProvider(reference, resolvedModel.providerType ?? resolvedModel.provider),

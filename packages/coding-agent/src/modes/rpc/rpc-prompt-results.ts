@@ -41,6 +41,8 @@ interface OpenPrompt {
 	ownOutcome?: RunOutcome;
 	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
 	queuedMessage?: AgentMessage;
+	/** Runs when a host queue edit takes {@link queuedMessage} back. */
+	onWithdrawn?: () => void;
 	/** Settled before the yield that carries its work (see {@link RpcPromptResults.observe}). */
 	waiting: boolean;
 	/**
@@ -136,10 +138,14 @@ export class RpcPromptResults {
 	 * The prompt pushed `messages` onto the steer or follow-up queue (`PromptOptions.onPromptQueued`);
 	 * its own message is the last. It then reports at the first yield after that message left the
 	 * queue, or `aborted` when {@link withdraw} sees a queue edit take it back.
+	 *
+	 * @param onWithdrawn runs when that edit takes the message back (a loop gives the prompt back)
 	 */
-	queued(ticket: RpcPromptTicket, messages: readonly AgentMessage[]): void {
+	queued(ticket: RpcPromptTicket, messages: readonly AgentMessage[], onWithdrawn?: () => void): void {
 		const open = this.#open.get(ticket);
-		if (open && this.#isQueued) open.queuedMessage = messages.at(-1);
+		if (!open || !this.#isQueued) return;
+		open.queuedMessage = messages.at(-1);
+		open.onWithdrawn = onWithdrawn;
 	}
 
 	/**
@@ -213,14 +219,15 @@ export class RpcPromptResults {
 	 * so no run reports it.
 	 */
 	withdraw<T>(edit: () => T): T {
-		const queued: [RpcPromptTicket, AgentMessage][] = [];
+		const queued: [RpcPromptTicket, OpenPrompt][] = [];
 		for (const [ticket, open] of this.#open) {
-			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open.queuedMessage]);
+			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open]);
 		}
 		const result = edit();
 		let withdrawn = false;
-		for (const [ticket, message] of queued) {
-			if (this.#isQueued?.(message)) continue;
+		for (const [ticket, open] of queued) {
+			if (this.#isQueued?.(open.queuedMessage!)) continue;
+			open.onWithdrawn?.();
 			this.#report(ticket, true, { status: "aborted" });
 			withdrawn = true;
 		}
@@ -315,6 +322,7 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorMessage: message.errorMessage,
 		errorClassificationMessage: message.errorClassificationMessage,
 		errorStatus: message.errorStatus,
+		errorRequiresCompaction: message.errorRequiresCompaction,
 	});
 	const error: RpcPromptError = {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",

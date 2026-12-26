@@ -10,7 +10,7 @@ import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import { resolveToolSearchScope } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 // Approval is pure over its args, and the write selector reject throws before any SSH access.
 const session = toolSession({ enableLsp: false });

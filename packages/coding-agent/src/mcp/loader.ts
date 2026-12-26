@@ -53,6 +53,7 @@ export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoa
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
 			allowedServers: options?.allowedServers,
+			settings: options?.settings,
 		});
 	} catch (error) {
 		// If discovery fails entirely, return empty result

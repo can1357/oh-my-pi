@@ -43,6 +43,10 @@
  *    all the reasoning and the notice asks for a tool call instead. Gemini
  *    only, on the first attempt of a request; `loopGuard.toolCallReminder:
  *    false` turns it off.
+ * 5. **Repeated tool calls** — one identical call emitted over and over in one
+ *    reply ({@link RepeatedToolCallDetector}, limit 16 in a row). The flood
+ *    repeats none of the model's own words, so the cut keeps all of them. The
+ *    check runs at every level except `off`.
  *
  * The semantic heuristics (2, 3) judge prose only: code-shaped lines are dropped
  * before analysis because legitimate code repeats one keyword skeleton with
@@ -81,6 +85,7 @@ import type {
 	ThinkingContent,
 	Usage,
 } from "../types";
+import { isCursorExecResolved } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
 
 /** Stable lead phrase of the guard's error message; exported for tests. The
@@ -497,6 +502,63 @@ export class GeminiHeaderRunDetector {
 	}
 }
 
+/** Identical consecutive tool calls in one reply that count as a loop. */
+const TOOL_CALL_REPEAT_LIMIT = 16;
+
+/** Calls with the same key in a row. An empty key breaks the run. */
+interface CallRun {
+	key: string;
+	count: number;
+}
+
+function extendRun(run: CallRun, key: string): number {
+	run.count = key !== "" && key === run.key ? run.count + 1 : 1;
+	run.key = key;
+	return run.count;
+}
+
+/**
+ * Counts identical tool calls that follow each other inside one reply, in two separate runs.
+ * The first compares streamed arguments when the next call starts. Chat-completions streams end
+ * every call after the last one, and waiting for those ends would let the flood reach the output
+ * limit. The second compares parsed arguments when a call ends. It covers calls that streamed no
+ * arguments or streamed them late.
+ */
+class RepeatedToolCallDetector {
+	#index: number | undefined;
+	#args = "";
+	readonly #streamed: CallRun = { key: "", count: 0 };
+	readonly #ended: CallRun = { key: "", count: 0 };
+	/** Arguments arrived for a call after the next one started. Streamed arguments are incomplete when compared. */
+	#interleaved = false;
+	#cursorRan = false;
+
+	push(
+		event: Extract<AssistantMessageEvent, { type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }>,
+	): string | null {
+		if (this.#cursorRan) return null;
+		let count: number;
+		if (event.type === "toolcall_delta") {
+			if (event.contentIndex === this.#index) this.#args += event.delta;
+			else this.#interleaved = true;
+			return null;
+		}
+		if (event.type === "toolcall_start") {
+			const block = this.#index === undefined ? undefined : event.partial.content[this.#index];
+			const complete = block?.type === "toolCall" && this.#args !== "" && !this.#interleaved;
+			count = extendRun(this.#streamed, complete ? `${block.name}\0${this.#args}` : "");
+			this.#index = event.contentIndex;
+			this.#args = "";
+		} else {
+			count = extendRun(this.#ended, `${event.toolCall.name}\0${JSON.stringify(event.toolCall.arguments)}`);
+		}
+		if (count < TOOL_CALL_REPEAT_LIMIT) return null;
+		// Cursor buffers output for calls it already ran, and a cut would strand that output.
+		this.#cursorRan = event.partial.content.some(block => block.type === "toolCall" && isCursorExecResolved(block));
+		return this.#cursorRan ? null : `${count} identical tool calls in a row`;
+	}
+}
+
 /** Loop-guard settings for one request. */
 interface GuardConfig {
 	/** Run the near-duplicate and progress-lexicon heuristics, not only exact cycles. */
@@ -573,7 +635,7 @@ export function withThinkingLoopGuard<
 				outer.push({ type: "error", reason: "error", error: prior.failed });
 				return;
 			}
-			logger.warn("Loop guard cut the reasoning; continuing from the progress before it.", {
+			logger.warn("Loop guard cut the reply; continuing from the progress before it.", {
 				model: model.id,
 				provider: model.provider,
 				detail: cut.detail,
@@ -581,7 +643,7 @@ export function withThinkingLoopGuard<
 			const next = launch(continuationContext(model, context, cut), options);
 			const again = await pumpAttempt(next.events, outer, config, prior);
 			if (!again) return;
-			logger.warn("Thinking loop detected again after continuing; failing the stream for retry.", {
+			logger.warn("Loop detected again after continuing; failing the stream for retry.", {
 				model: model.id,
 				provider: model.provider,
 				detail: again.detail,
@@ -613,6 +675,7 @@ async function pumpAttempt(
 	const textDetector = new ThinkingLoopDetector(config.semantic);
 	// A continuation is already the reminder: tripping again would only restart a long reasoning pass.
 	const headerDetector = config.headerRunaway && !prior ? new GeminiHeaderRunDetector() : undefined;
+	const toolCallDetector = new RepeatedToolCallDetector();
 	let thinkingArmed = true;
 	let textArmed = config.checkText;
 	let textStarted = false;
@@ -667,6 +730,7 @@ async function pumpAttempt(
 		}
 		let detail: string | null = null;
 		let inThinking = true;
+		let repeatedCall = false;
 		if (event.type === "thinking_delta") {
 			// Re-arm after thinking_end / toolcall_start unless visible answer
 			// text has already latched the detector off. Grok/xAI Responses can
@@ -689,13 +753,15 @@ async function pumpAttempt(
 				thinkingArmed = false;
 				textStarted = true;
 			}
+			text += event.delta;
 			if (textArmed) {
-				text += event.delta;
 				detail = textDetector.push(event.delta);
 				inThinking = false;
 			}
-		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
+		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
 			textArmed = false;
+			detail = toolCallDetector.push(event);
+			repeatedCall = detail !== null;
 		} else if (event.type === "done") {
 			if (thinkingArmed) {
 				detail = thinkingDetector.flush();
@@ -706,9 +772,16 @@ async function pumpAttempt(
 			}
 		}
 		if (detail) {
-			const progress = (
-				inThinking ? thinking.slice(0, thinkingDetector.loopStart) : text.slice(0, textDetector.loopStart)
-			).trimEnd();
+			let progress: string;
+			if (repeatedCall) {
+				// The flood repeats none of the model's words. All of its answer text stays, or its reasoning when it wrote no text.
+				inThinking = text.trim() === "";
+				progress = (inThinking ? thinking : text).trimEnd();
+			} else {
+				progress = (
+					inThinking ? thinking.slice(0, thinkingDetector.loopStart) : text.slice(0, textDetector.loopStart)
+				).trimEnd();
+			}
 			const notice = prompt.render(continuationPrompt, { progress: progress !== "" });
 			return { detail, progress, inThinking, notice, snapshot, firstDeltaAt };
 		}

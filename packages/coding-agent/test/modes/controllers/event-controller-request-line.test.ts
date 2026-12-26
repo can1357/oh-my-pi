@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { AssistantView } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
@@ -102,6 +103,33 @@ describe("EventController pending replies", () => {
 			},
 		});
 
+		expect(remove).toHaveBeenCalledWith(views[0]!.block);
+		expect(views).toHaveLength(2);
+		expect(views[1]!.request.peek()).toBe(trace);
+
+		await controller.handleEvent({ type: "message_start", message: assistantMessage([]) });
+		expect(views).toHaveLength(2);
+		expect(ctx.streaming).toBe(views[1]);
+	});
+
+	it("keeps a pending reply below a reconciled optimistic /skill: card (#22861)", async () => {
+		const { requests, ctx, controller, views, remove, settle } = await fixture();
+		ctx.optimisticSkillMessagePending = true;
+		const trace = requests.begin(model);
+		await settle();
+		await controller.handleEvent({
+			type: "message_start",
+			message: {
+				role: "custom",
+				customType: SKILL_PROMPT_MESSAGE_TYPE,
+				content: "run the skill",
+				display: true,
+				attribution: "user",
+				timestamp: Date.now(),
+			},
+		});
+
+		expect(ctx.reconcileOptimisticSkillMessage).toHaveBeenCalledTimes(1);
 		expect(remove).toHaveBeenCalledWith(views[0]!.block);
 		expect(views).toHaveLength(2);
 		expect(views[1]!.request.peek()).toBe(trace);

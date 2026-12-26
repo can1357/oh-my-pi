@@ -856,7 +856,7 @@ fn no_match_error(
 			),
 		}
 	};
-	let (literal, needle) = literals[index];
+	let literal = literals[index].0;
 	let occurrences = if found[index].is_empty() {
 		&found[index]
 	} else {
@@ -872,12 +872,18 @@ fn no_match_error(
 		return EditError::matched(first);
 	}
 	// Scores every line of the file: only for failures someone reads.
-	let closest = closest_fragment(content, needle);
+	// The newline joining a fragment to a `…` stays out of the comparison.
+	let core = literal.trim_matches('\n');
+	let closest = if core.contains('\n') {
+		closest_lines(content, core)
+	} else {
+		closest_fragment(content, &normalize_text(core).text)
+	};
 	let offset = occurrences
 		.first()
 		.map_or(closest.1, |occurrence| source_start(normalized, occurrence.start, 0));
 	let correction = if occurrences.is_empty() && closest.2 < 0.35 && !closest.0.is_empty() {
-		let corrected = operation.pattern_text.replacen(literal, &closest.0, 1);
+		let corrected = operation.pattern_text.replacen(core, &closest.0, 1);
 		format!(
 			"Copy-ready corrected operation:\n{}",
 			operation_payload(operation, path, operation.all, Some(&corrected))
@@ -897,15 +903,18 @@ fn closest_fragment(content: &str, pattern: &str) -> (String, usize, f64) {
 	let pattern_chars: Vec<char> = pattern.chars().collect();
 	let pattern_distance = PatternDistance::new(&pattern_chars);
 	let mut candidate_chars = Vec::new();
+	let mut score_candidate = |candidate: &str| {
+		candidate_chars.clear();
+		candidate_chars.extend(candidate.chars());
+		let denominator = pattern_chars.len().max(candidate_chars.len()).max(1);
+		pattern_distance.distance(&candidate_chars) as f64 / denominator as f64
+	};
 	let mut ranked = Vec::new();
 	let mut offset = 0;
 	for line in content.split('\n') {
 		let normalized = normalize_text(line);
 		if !normalized.text.is_empty() {
-			let denominator = pattern.len().max(normalized.text.len()).max(1);
-			candidate_chars.clear();
-			candidate_chars.extend(normalized.text.chars());
-			let score = pattern_distance.distance(&candidate_chars) as f64 / denominator as f64;
+			let score = score_candidate(&normalized.text);
 			ranked.push((line, offset, normalized, score));
 			ranked.sort_by(|left, right| left.3.total_cmp(&right.3));
 			ranked.truncate(3);
@@ -935,11 +944,7 @@ fn closest_fragment(content: &str, pattern: &str) -> (String, usize, f64) {
 				if end > normalized.text.len() || !normalized.text.is_char_boundary(end) {
 					continue;
 				}
-				let candidate = &normalized.text[start..end];
-				let denominator = pattern.len().max(candidate.len()).max(1);
-				candidate_chars.clear();
-				candidate_chars.extend(candidate.chars());
-				let score = pattern_distance.distance(&candidate_chars) as f64 / denominator as f64;
+				let score = score_candidate(&normalized.text[start..end]);
 				if score >= best.2 {
 					continue;
 				}
@@ -950,6 +955,87 @@ fn closest_fragment(content: &str, pattern: &str) -> (String, usize, f64) {
 		}
 	}
 	best
+}
+
+/// [`closest_fragment`] for text spanning lines: the run of lines each close to
+/// its counterpart, with their mean score. Text may start or end inside a
+/// line, so the outer lines give only the part it covers. Without one such run,
+/// or with two equally close, only the offset nearest the first line is useful.
+fn closest_lines(content: &str, pattern: &str) -> (String, usize, f64) {
+	let wanted: Vec<Vec<char>> = pattern
+		.split('\n')
+		.map(|line| normalize_text(line).text.chars().collect())
+		.collect();
+	let distances: Vec<_> = wanted
+		.iter()
+		.map(|line| PatternDistance::new(line))
+		.collect();
+	let mut lines = Vec::new();
+	let mut offset = 0;
+	for line in content.split('\n') {
+		let normalized = normalize_text(line);
+		let chars: Vec<char> = normalized.text.chars().collect();
+		lines.push((offset, line, normalized, chars));
+		offset += line.len() + 1;
+	}
+	let score = |index: usize, text: &[char]| {
+		let longest = wanted[index].len().max(text.len()).max(1);
+		distances[index].distance(text) as f64 / longest as f64
+	};
+	let last = wanted.len() - 1;
+	let mut best: Option<(usize, usize, f64)> = None;
+	let mut tied = false;
+	'runs: for run in lines.windows(wanted.len()) {
+		let mut total = 0.0;
+		let mut start = run[0].0;
+		let mut end = run[last].0 + run[last].1.len();
+		for (index, (line_start, line, normalized, chars)) in run.iter().enumerate() {
+			let mut line_score = score(index, chars);
+			let extra = chars.len().saturating_sub(wanted[index].len());
+			if extra > 0 && index == 0 {
+				let part = score(index, &chars[extra..]);
+				if part < line_score {
+					line_score = part;
+					let skipped = chars[..extra].iter().map(|ch| ch.len_utf8()).sum();
+					start = line_start + source_start(normalized, skipped, 0);
+				}
+			} else if extra > 0 && index == last {
+				let kept = &chars[..wanted[index].len()];
+				let part = score(index, kept);
+				if part < line_score {
+					line_score = part;
+					let kept = kept.iter().map(|ch| ch.len_utf8()).sum();
+					end = line_start + source_end(normalized, kept, line.len());
+				}
+			}
+			if line_score >= 0.35 {
+				continue 'runs;
+			}
+			total += line_score;
+		}
+		match best {
+			Some((.., lowest)) if total > lowest => {},
+			Some((.., lowest)) if total == lowest => tied = true,
+			_ => {
+				best = Some((start, end, total));
+				tied = false;
+			},
+		}
+	}
+	match best {
+		Some((start, end, total)) if !tied => {
+			(content[start..end].to_owned(), start, total / wanted.len() as f64)
+		},
+		_ => {
+			let first: String = wanted
+				.iter()
+				.find(|line| !line.is_empty())
+				.into_iter()
+				.flatten()
+				.collect();
+			(String::new(), closest_fragment(content, &first).1, 1.0)
+		},
+	}
 }
 
 fn same_rewrite_for_all(operation: &Operation, candidates: &[Candidate]) -> bool {

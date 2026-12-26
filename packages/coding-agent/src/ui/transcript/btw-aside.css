@@ -1,6 +1,6 @@
 /*
- * A mid-turn /btw answer in Tern (`omp.btw.aside`): the agent's own output face behind a 2px accent rail, so it
- * reads as a reply that is not the agent's turn.
+ * A side answer in Tern (`omp.btw.aside`: a mid-turn aside or a /btw note): the agent's own output face behind a
+ * 2px accent rail, so it reads as a reply that is not the agent's turn.
  */
 [data-role="omp.btw.aside"] {
 	border-left: 2px solid var(--accent);
@@ -10,4 +10,122 @@
 /* What it passed reached main: the rail takes the node's tone (`success`). */
 [data-role="omp.btw.aside"][data-tone] {
 	border-left-color: var(--tc);
+}
+
+/* The head takes clicks, and Tern fits such a row to its content: span the answer, so its tools line up. */
+.sf-row[data-role="omp.btw.aside.head"] {
+	align-self: stretch;
+	gap: 6px;
+}
+/* The chevron, status and tools stay on the first line of a question that wraps. */
+[data-role="omp.btw.aside.head"] > [data-role="omp.btw.aside.note"] {
+	align-self: flex-start;
+}
+[data-role="omp.btw.aside.head"] > .sf-icon {
+	display: grid;
+	place-items: center;
+	align-self: flex-start;
+	height: 1lh;
+}
+
+/* The tools sit at the end of the head, whatever the question's length, and show while the pointer is on the answer. */
+.sf-row[data-role="omp.btw.aside.tools"] {
+	flex: none;
+	gap: 4px;
+	align-self: flex-start;
+	height: 1lh;
+	margin-left: auto;
+	opacity: 0;
+	transition: opacity 0.1s var(--ease) 0.3s;
+}
+[data-role="omp.btw.aside.tools"] > * {
+	pointer-events: none;
+}
+[data-role="omp.btw.aside"]:hover .sf-row[data-role="omp.btw.aside.tools"],
+.sf-row[data-role="omp.btw.aside.tools"]:focus-within {
+	opacity: 1;
+	transition: opacity 0.18s var(--out);
+}
+[data-role="omp.btw.aside"]:hover [data-role="omp.btw.aside.tools"] > *,
+[data-role="omp.btw.aside.tools"]:focus-within > * {
+	pointer-events: auto;
+}
+
+/* Each tool is dim until the pointer is on it. */
+.sf-icon[data-role="omp.btw.aside.tool"] {
+	display: grid;
+	place-items: center;
+	width: 20px;
+	height: 20px;
+	border-radius: 5px;
+	color: var(--t3);
+	transition:
+		color 0.15s var(--ease),
+		background-color 0.15s var(--ease);
+}
+.sf-icon[data-role="omp.btw.aside.tool"] .ico {
+	width: 13px;
+	height: 13px;
+}
+.sf-icon[data-role="omp.btw.aside.tool"]:hover {
+	color: var(--t1);
+	background: var(--fill-2);
+	transition-duration: 0s;
+}
+
+/* Collapsed aside / /btw note: a thin single-line marker in the transcript. */
+[data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]) {
+	border-left-width: 1px;
+	/* The rail is 1px thinner: the text keeps the open card's left edge. */
+	padding-left: 13px;
+	opacity: 0.78;
+	transition: opacity 0.15s var(--ease);
+}
+[data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]):hover {
+	opacity: 1;
+}
+/* Like the head, it takes clicks: span the transcript, so a long line ends in an ellipsis instead of running past it. */
+.sf-row[data-role="omp.btw.aside.folded"] {
+	align-self: stretch;
+	gap: 6px;
+	font-size: 0.9em;
+	line-height: 1.25;
+}
+/* So is the chevron, open or folded, until the pointer is on its line. */
+[data-role="omp.btw.aside.head"] > .sf-icon,
+[data-role="omp.btw.aside.folded"] > .sf-icon {
+	color: var(--t3);
+	transition: color 0.15s var(--ease);
+}
+[data-role="omp.btw.aside.head"] > .sf-icon .ico,
+[data-role="omp.btw.aside.folded"] > .sf-icon .ico {
+	width: 12px;
+	height: 12px;
+}
+[data-role="omp.btw.aside.head"]:hover > .sf-icon,
+[data-role="omp.btw.aside.folded"]:hover > .sf-icon {
+	color: var(--t1);
+	transition-duration: 0s;
+}
+
+/* Drafted steer block (`omp.btw.inject`): only a line above and a line below. */
+[data-role="omp.btw.inject"] {
+	align-self: stretch;
+	border-top: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 35%, transparent);
+	border-bottom: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 35%, transparent);
+	padding: 6px 0;
+	margin: 2px 0;
+}
+
+/* Clickable steer offer action inside a drafted `<inject>` block. */
+[data-role="omp.btw.inject.action"] {
+	cursor: pointer;
+	width: fit-content;
+	padding: 2px 6px;
+	margin-left: -6px;
+	border-radius: 3px;
+	transition: background-color 0.15s var(--ease);
+}
+[data-role="omp.btw.inject.action"]:hover {
+	background: var(--fill-2);
 }

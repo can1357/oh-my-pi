@@ -15,6 +15,7 @@ import {
 	completeSimple,
 	type Message,
 	type Model,
+	type ProviderSessionState,
 	retryTransientCompletion,
 	type Tool,
 	type ToolCall,
@@ -25,10 +26,11 @@ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { EditToolDetails, EditToolPerFileResult } from "../tools/details/edit";
 import { splitMagicSections } from "./magic-sections";
 import { ToolError } from "../tools/tool-errors";
-import { isEnoent, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import { journalCompletion } from "../session/model-usage-journal";
+import { resolveWebsocketPreference } from "../session/settings-stream-fn";
 import type { ToolSession } from "../tools";
 import { resolvePlanPath } from "../tools/plan-mode-guard";
 import applyFeedbackPrompt from "./magic-apply-feedback.md" with { type: "text" };
@@ -47,6 +49,7 @@ import { type FileView, fileViews } from "./magic-view";
 import { normalizeToLF, stripBom } from "./normalize";
 import type { ReplaceBatchParams } from "./schemas";
 import { cfgEditMagicModel } from "./settings";
+import { cfgToolsTextToolCalls } from "../session/context-settings";
 
 /** Maximum model turns for one file's edit session. */
 const MAX_TURNS = 12;
@@ -163,6 +166,8 @@ export async function applyDescribedChange(options: {
 	content: string;
 	/** Initial views of `content`, narrowest first; at least one view. */
 	views?: FileView[];
+	/** Whether calls the model writes as text run (`tools.textToolCalls`); off, it is told to use the tools. */
+	textToolCalls: boolean;
 	/** Run one model completion turn with the current conversation and tools. */
 	complete: (messages: Message[], tools: Tool[]) => Promise<AssistantMessage>;
 	apply: (edits: ReplaceEdit[]) => Promise<AgentToolResult<EditToolDetails>>;
@@ -211,8 +216,8 @@ export async function applyDescribedChange(options: {
 						.join("")
 						.trim();
 					const written = parseWrittenToolCalls(text);
-					if (written.calls.length === 0) {
-						feedback.callFormat = written.attempted;
+					if (written.calls.length === 0 || !options.textToolCalls) {
+						feedback.callFormat = written.attempted || written.calls.length > 0;
 					} else {
 						calls = written.calls.map((call, n) => ({ type: "toolCall", id: `written_${turn}_${n}`, ...call }));
 						reply = withWrittenToolCalls(response, calls);
@@ -306,7 +311,9 @@ export async function applyDescribedChange(options: {
 				messages.push(response);
 			}
 
-			const correction = prompt.render(applyFeedbackPrompt, feedback).trim();
+			const correction = prompt
+				.render(applyFeedbackPrompt, { ...feedback, textToolCalls: options.textToolCalls })
+				.trim();
 			if (turn === MAX_TURNS || correction === lastFeedback) {
 				throw new ToolError(`The change to ${path} did not finish; the file is unchanged. ${correction}`);
 			}
@@ -319,10 +326,35 @@ export async function applyDescribedChange(options: {
 	throw new ToolError(`The change to ${path} could not be applied; the file is unchanged.`);
 }
 
-/** The model that drives the apply tools, and one completion turn against it. */
+/**
+ * One file section's own provider session: a routing id that names neither the calling conversation nor
+ * another section, and the provider state its turns retain between them.
+ */
+interface SectionSession {
+	sessionId: string;
+	providerSessionState: Map<string, ProviderSessionState>;
+}
+
+/** The model that drives the apply tools, and one completion turn of a section's provider session. */
 interface Applier {
 	model: Model<Api>;
-	complete(messages: Message[], tools: Tool[]): Promise<AssistantMessage>;
+	complete(messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage>;
+}
+
+/** End a finished section's provider sessions: release deletes what they stored, close stops what they run. */
+function closeSectionSession({ sessionId, providerSessionState }: SectionSession): void {
+	for (const state of providerSessionState.values()) {
+		try {
+			try {
+				state.releaseSession?.(sessionId);
+			} finally {
+				state.close();
+			}
+		} catch (error) {
+			// The edit's own outcome stands.
+			logger.warn("Could not end a magic edit provider session", { error: String(error) });
+		}
+	}
 }
 
 /**
@@ -364,7 +396,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
-	const complete = async (messages: Message[], tools: Tool[]): Promise<AssistantMessage> => {
+	const complete = async (messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage> => {
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "magic-edit",
 			role: selector ? undefined : "smol",
@@ -381,8 +413,11 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						tools,
 					},
 					{
+						// The credential stays sticky to the calling conversation.
 						apiKey: registry.resolver(model, sessionId),
-						sessionId,
+						sessionId: section.sessionId,
+						providerSessionState: section.providerSessionState,
+						preferWebsockets: resolveWebsocketPreference(session.settings, model),
 						maxTokens: ceiling,
 						reasoning,
 						disableReasoning: reasoning === undefined,
@@ -441,14 +476,25 @@ async function applySection(options: {
 	const content = normalizeToLF(stripBom(raw).text);
 	const window = applier.model.contextWindow ?? 0;
 	const limit = window > 0 ? window * MAX_CONTEXT_SHARE * CHARS_PER_TOKEN : undefined;
-	return applyDescribedChange({
-		path: target,
-		change,
-		content,
-		views: fileViews(content, change, limit),
-		complete: applier.complete,
-		apply: edits => options.apply(edits, raw),
-	});
+	// Sections run at once, and a stateful provider keys its conversation on the session id: each section
+	// gets a provider session of its own, kept across its turns and closed when it finishes.
+	const section: SectionSession = {
+		sessionId: `magic-edit:${crypto.randomUUID()}`,
+		providerSessionState: new Map(),
+	};
+	try {
+		return await applyDescribedChange({
+			path: target,
+			change,
+			content,
+			views: fileViews(content, change, limit),
+			textToolCalls: cfgToolsTextToolCalls.get(session.settings.grantAuthority()),
+			complete: (messages, tools) => applier.complete(messages, tools, section),
+			apply: edits => options.apply(edits, raw),
+		});
+	} finally {
+		closeSectionSession(section);
+	}
 }
 
 /**
@@ -494,10 +540,12 @@ export async function runMagicEdit(options: {
 
 	const content: AgentToolResult<EditToolDetails>["content"] = [];
 	const perFileResults: EditToolPerFileResult[] = [];
+	const editedPaths: string[] = [];
 	for (const { section, result, failure } of settled) {
 		if (result) {
 			content.push(...result.content);
 			const details = result.details;
+			if (details?.editedPaths) editedPaths.push(...details.editedPaths);
 			perFileResults.push({
 				path: details?.path ?? section.path,
 				checkoutNotice: details?.checkoutNotice,
@@ -519,6 +567,7 @@ export async function runMagicEdit(options: {
 			diff: applied.map(file => file.diff).join("\n"),
 			firstChangedLine: applied[0]?.firstChangedLine,
 			perFileResults,
+			editedPaths,
 		},
 		isError: applied.length === 0 ? true : undefined,
 	};

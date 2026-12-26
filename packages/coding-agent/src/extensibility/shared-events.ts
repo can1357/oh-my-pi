@@ -26,6 +26,7 @@ import type { EditToolDetails } from "../tools/details/edit";
 import type { GlobToolDetails } from "../tools/details/glob";
 import type { GrepToolDetails } from "../tools/details/grep";
 import type { ReadToolDetails } from "../tools/details/read";
+import type { WriteToolDetails } from "../tools/details/write";
 
 // ============================================================================
 // Session Events
@@ -118,9 +119,19 @@ export interface SessionBeforeShutdownEvent {
 	signal: AbortSignal;
 }
 
-/** Fired on process exit (SIGINT/SIGTERM) */
+/**
+ * Fired on process exit (SIGINT/SIGTERM), and before an extension is torn down
+ * for a reload.
+ *
+ * `reason` distinguishes the two. Handlers that announce the session ending,
+ * flush a transcript, or otherwise tell something outside the process that the
+ * work is over should check it: on `"reload"` the session continues, only this
+ * extension instance is being replaced. Absent means `"shutdown"`, so existing
+ * handlers keep their current behaviour.
+ */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
+	reason?: "shutdown" | "reload";
 }
 
 /** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */
@@ -408,7 +419,7 @@ export interface EditToolResultEvent extends ToolResultEventBase {
 /** Tool result event for write tool */
 export interface WriteToolResultEvent extends ToolResultEventBase {
 	toolName: "write";
-	details: undefined;
+	details: WriteToolDetails | undefined;
 }
 
 /** Tool result event for grep tool */

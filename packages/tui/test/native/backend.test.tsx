@@ -364,6 +364,17 @@ describe("native reconciler", () => {
 		expect(h.doc().tree("main/0").p).toEqual({ stream: true, text: "Bye" });
 	});
 
+	it("splices whole emoji when a neighbour shares half of their surrogate pair", async () => {
+		const text = signal("Thank you! 🙂😊");
+		const h = await mount(() => ({ dock: <editor text={text} /> }));
+		// 🙂, 😊 and 💜 share their first half; 🔥 and 🤥 share their second.
+		expect(h.run(() => text.set("Thank you! 😊"))).toEqual([["splice", "dock/0", 11, 2, ""]]);
+		for (const next of ["Thank you! 💜😊", "Thank you! 💜🔥", "Thank you! 💜🤥", "Thank you! 🤥"]) {
+			h.run(() => text.set(next));
+			expect(h.doc().tree("dock/0").p).toMatchObject({ text: next });
+		}
+	});
+
 	it("holds a streaming md's partial table row until its line ends", async () => {
 		const text = signal("| a | b |\n|---|---|\n| 1 | 2 |\n| 3");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));
@@ -625,6 +636,35 @@ describe("native reconciler", () => {
 		]);
 		expect(h.doc().nodes.get("main/call/out")?.p.text).toBe("b");
 		expect(h.doc().settled.has("main/call")).toBe(true);
+	});
+
+	it("settles a finished block again after moving it, so it never blocks eviction", async () => {
+		const row = (key: string) => <text key={key} ref={settle} text={key} />;
+		const [a, b, c] = [row("a"), row("b"), row("c")];
+		const order = signal([a, b, c]);
+		const h = await mount(() => ({ main: () => order() }));
+		const ops = h.run(() => order.set([c, a, b]));
+		expect(ops).toEqual([
+			["move", "main/c", "main", "main/a"],
+			["settle", "main/c"],
+		]);
+		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b", "main/c"]);
+	});
+
+	it("leaves a moved block unsettled when a live one takes its place in the same frame", async () => {
+		const live = signal(false);
+		const row = (key: string, done = true) => <text key={key} ref={done ? settle : undefined} text={key} />;
+		const h = await mount(() => ({
+			main: () => (live() ? [row("c", false), row("a"), row("b")] : [row("a"), row("b"), row("c")]),
+		}));
+		h.run(() => live.set(true));
+		expect(
+			h
+				.doc()
+				.tree("main")
+				.c?.map(node => node.id),
+		).toEqual(["main/c", "main/a", "main/b"]);
+		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b"]);
 	});
 
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
