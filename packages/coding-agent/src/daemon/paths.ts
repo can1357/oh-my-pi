@@ -44,7 +44,10 @@ export function daemonHandoverPath(): string {
 	return path.join(daemonDir(), "handover.json");
 }
 
-/** Shared claim of the client currently launching the daemon (`launch.ts`); its mtime dates the launch. */
+/**
+ * Shared claim on launching the daemon (`launch.ts`): its mtime dates the
+ * launch, its content names the launched daemon, which removes it once started.
+ */
 export function daemonLaunchClaimPath(): string {
 	return path.join(daemonDir(), "launch.claim");
 }

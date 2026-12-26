@@ -27,8 +27,14 @@ export function tokenizeShellSegments(command: string): string[][] {
 	return segments;
 }
 
-/** One lexical piece of a shell command: a word, or the whitespace/operator run between words. */
-export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: "separator"; raw: string };
+/**
+ * One lexical piece of a shell command: a word, or the whitespace/operator run between words.
+ * `literal` is false when the word holds a `$` or backtick the shell may expand, or a `<`/`>` it
+ * reads as a redirection; quoting or escaping that makes the character plain text keeps it true.
+ */
+export type ShellToken =
+	| { kind: "word"; raw: string; value: string; literal: boolean }
+	| { kind: "separator"; raw: string };
 
 /**
  * Lex a command into words and separators with their source text, so callers can rewrite words
@@ -39,6 +45,7 @@ export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: 
 export function lexShellCommand(command: string): ShellToken[] {
 	const tokens: ShellToken[] = [];
 	let value = "";
+	let literal = true;
 	let wordStart = -1;
 	let separatorStart = -1;
 	let inSingle = false;
@@ -53,8 +60,9 @@ export function lexShellCommand(command: string): ShellToken[] {
 	};
 	const endWord = (index: number) => {
 		if (wordStart < 0) return;
-		tokens.push({ kind: "word", raw: command.slice(wordStart, index), value });
+		tokens.push({ kind: "word", raw: command.slice(wordStart, index), value, literal });
 		value = "";
+		literal = true;
 		wordStart = -1;
 	};
 	for (let i = 0; i < command.length; i++) {
@@ -73,8 +81,12 @@ export function lexShellCommand(command: string): ShellToken[] {
 					continue;
 				}
 			}
-			if (ch === '"') inDouble = false;
-			else value += ch;
+			if (ch === '"') {
+				inDouble = false;
+			} else {
+				if (ch === "$" || ch === "`") literal = false;
+				value += ch;
+			}
 			continue;
 		}
 		if (
@@ -100,6 +112,7 @@ export function lexShellCommand(command: string): ShellToken[] {
 			value += command[i + 1];
 			i++;
 		} else {
+			if (ch === "$" || ch === "`" || ch === "<" || ch === ">") literal = false;
 			value += ch;
 		}
 	}

@@ -65,7 +65,7 @@ See [Session tree](/docs/session-tree).
 | `/fresh` | Reset the connection state with the provider. The transcript does not change. |
 | `/reload` | Reload everything that reaches the model and apply it now: prompt files (`SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`), context files, rules, skills, task agents, custom commands, plugins, and MCP server connections, plus held tool and setting changes. The next request rebuilds the cached prompt once. Reports when the model's context is already current. Extension hooks and tools still need a restart. Also works in a subagent's view, where it refreshes that subagent. |
 | `/reload tree` | Run `/reload`, then reload every live (not parked) subagent below the current session, including subagents of subagents. Parked subagents load the current files when they resume. |
-| `/extended-context [on\|off\|status]` | Turn larger context windows on or off. |
+| `/extended-context [on\|off\|status]` | Turn larger context windows on or off for this session. |
 | `/memory view` | Show the memory text currently added to the session. `/memory` alone does the same. |
 | `/memory stats`, `/memory diagnose` | Show memory statistics or run diagnostics. |
 | `/memory queue`, `/memory sync` | Show memory updates waiting to be merged, or merge them now. |
