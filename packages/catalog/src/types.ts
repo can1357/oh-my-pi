@@ -792,6 +792,12 @@ export interface AnthropicCompat {
 	supportsTurnScopedSystem?: boolean;
 	/** Whether tool availability can change through system-message tool references. */
 	supportsMidConversationToolChanges?: boolean;
+	/**
+	 * Which tools a mid-conversation tool change may define again under the same name: any, or only
+	 * those an earlier change `added` (the model ignores a new definition of a top-level one). Unset:
+	 * none, so a declared tool keeps its definition until the head folds.
+	 */
+	toolRedefinition?: "any" | "added";
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;
 	/**
@@ -1325,6 +1331,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * endpoints only.
 	 */
 	supportsAdditionalTools: boolean;
+	/** Which tools an `additional_tools` item may define again; see {@link AnthropicCompat.toolRedefinition}. */
+	toolRedefinition?: AnthropicCompat["toolRedefinition"];
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1398,6 +1406,7 @@ export type ResolvedAnthropicCompat = Required<
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
 		| "disabledThinking"
+		| "toolRedefinition"
 		| "stripThinkingHistory"
 		| "fastMode"
 		| "additiveSessionHeader"
@@ -1408,6 +1417,8 @@ export type ResolvedAnthropicCompat = Required<
 > & {
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */
 	disabledThinking?: AnthropicCompat["disabledThinking"];
+	/** Which declared tools a mid-conversation change may define again; undefined means none. */
+	toolRedefinition?: AnthropicCompat["toolRedefinition"];
 	/** Strip thinking history on non-thinking-led and disabled-thinking turns; undefined behaves as false. */
 	stripThinkingHistory?: AnthropicCompat["stripThinkingHistory"];
 	/** Fast-mode SKU; undefined behaves as false. */

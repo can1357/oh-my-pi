@@ -65,6 +65,7 @@ import {
 	type AgentViewSession,
 	type AgentViewSessionManager,
 	type AgentViewState,
+	type InheritedContext,
 	isLocalAgentSession,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
@@ -85,6 +86,7 @@ import type {
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
+	HeadReload,
 } from "../session/agent-session-types";
 import {
 	asyncJobSnapshot,
@@ -959,8 +961,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	reloadContext(keepCache?: boolean): Promise<boolean> {
+	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return this.#command("inheritableContext");
 	}
 
 	/**
