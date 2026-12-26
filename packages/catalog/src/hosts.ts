@@ -279,8 +279,9 @@ export function isBedrockOpenAIUrl(baseUrl: string | undefined): boolean {
 }
 
 /**
- * True when `baseUrl` resolves to a loopback, RFC1918 or `.local` host — local/LAN servers
- * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
+ * True when `baseUrl` resolves to a loopback, RFC1918, `.local` or single-label host — local/LAN
+ * servers (llama.cpp, vLLM, sglang, Docker/K8s service names) under any provider id. IPv6
+ * literals other than loopback are public and do not count. Hostname only; ports, paths and
  * unparseable URLs do not count.
  */
 export function hasLocalLoopbackBaseUrl(
@@ -310,5 +311,10 @@ export function hasLocalLoopbackBaseUrl(
 	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
 	// Common ".local" mDNS hostnames used for home-LAN boxes.
 	if (hostname.endsWith(".local")) return true;
+	// Single-label names are commonly Docker/Kubernetes service names. They
+	// have no public DNS suffix and are only resolvable inside the local
+	// network, so treat them like other local endpoints. IPv6 literals
+	// (`[...]`) are excluded — public ones contain no dot either.
+	if (!hostname.includes(".") && !hostname.startsWith("[")) return true;
 	return false;
 }
