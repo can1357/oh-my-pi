@@ -6,6 +6,8 @@
 
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
 - `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
+- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
+- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
 - `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
 - On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
 
@@ -30,6 +32,7 @@
 - Fixed GPT-5.4 and later not being told that a tool was disabled mid-session, or that it is available again ([#24370](https://github.com/can1357/oh-my-pi/pull/24370) by [@Xytronix](https://github.com/Xytronix))
 - Fixed the cached prompt of GPT-5.4 and later being rewritten when a tool was disabled and the session then switched to another model and back ([#24370](https://github.com/can1357/oh-my-pi/pull/24370) by [@Xytronix](https://github.com/Xytronix))
 - A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
+- On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
@@ -51,6 +54,13 @@
 - Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Sessions keep saving after the omp daemon takes more than 10 seconds to answer; before, every later save in that process could fail with "Another writer holds session" ([#24173](https://github.com/can1357/oh-my-pi/pull/24173) by [@wolfiesch](https://github.com/wolfiesch))
 - Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
+- Sessions whose saved assistant messages have no `model`, as some imported ones do, can be resumed and prompted again ([#24448](https://github.com/can1357/oh-my-pi/issues/24448))
+### Fixed
+
+- Lines made only of tool commands no longer raise a critical bash prompt when a quoted argument contains `$`, `<`, `>`, or a backtick, such as a regex ending in `$` ([#24201](https://github.com/can1357/oh-my-pi/issues/24201)).
+### Fixed
+
+- The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
 
 ## [19.8.14] - 2026-12-24
 

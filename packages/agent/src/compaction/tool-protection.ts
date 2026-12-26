@@ -54,6 +54,12 @@ export function isSkillReadToolResult(context: ProtectedToolContext): boolean {
 	return getReadToolPath(context)?.startsWith(SKILL_INTERNAL_URL_PREFIX) ?? false;
 }
 
+/**
+ * Results every prune and shake preset keeps: loaded skills, and `ask` answers, which are the user's own words.
+ * A model that loses an answer asks for the same decision again.
+ */
+export const BASE_PROTECTED_TOOLS: readonly ProtectedToolMatcher[] = ["skill", isSkillReadToolResult, "ask"];
+
 /** Whether `path` reads a session spill (`local://N.log`, with or without a selector). */
 function isSpillPath(path: string | undefined): boolean {
 	return path !== undefined && parseSpillUrl(path) !== undefined;
