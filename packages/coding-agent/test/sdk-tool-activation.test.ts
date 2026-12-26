@@ -330,8 +330,18 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				return ctx.invokeTool({ path: "help://read/urls" });
 			},
 		});
-		const session = await open({ extensions: [wrapper] });
+		const session = await open({
+			extensions: [wrapper],
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+		});
 		await initExtensions(session);
+		// Neither lookup should require a prior call to the native reader.
+		const grep = session.getToolByName("grep")!;
+		const bash = session.getToolByName("bash")!;
+		const matches = await grep.execute("grep-help", { pattern: "git://", path: "help://read/urls" });
+		expect(toolResultText(matches)).toContain("git://status");
+		const cat = await bash.execute("bash-help", { command: "cat help://read/urls" });
+		expect(toolResultText(cat)).toContain("git://status");
 		// Only the wrapper maps this path to the native topic.
 		const result = await session.getToolByName("read")!.execute("read-help", { path: "url-reference" });
 		expect(toolResultText(result)).toContain("git://status");

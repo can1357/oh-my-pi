@@ -4,6 +4,7 @@ import helpReferenceDoc from "../prompts/internal-urls/help-reference.md" with {
 import type { ToolSession } from "../tools";
 import { parseHelpUrl } from "../tools/doc-topics";
 import { getEvalDocTopics } from "../tools/eval-doc-topics";
+import { getReadDocTopics } from "../tools/read-doc-topics";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
 /**
@@ -23,6 +24,8 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		compactTranscript: true,
 	};
 
+	constructor(private readonly urlReference?: () => readonly string[]) {}
+
 	promptReference(): string {
 		return helpReferenceDoc.trim();
 	}
@@ -34,20 +37,21 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		if (!target) throw new ToolError(`Invalid help:// URL: ${url.href}. Use help://<tool-name>/<topic>.`);
 		const { tool, topic } = target;
 		if (!tool) throw new ToolError("help:// needs a tool and topic: use help://<tool>/<topic>.");
-		const topics = this.#topics(session, tool, context?.readDocTopics);
-		const content = topic === null ? this.#listTopics(topics, tool) : this.#topic(topics, tool, topic);
+		const content = topic === null ? this.#listTopics(session, tool) : this.#topic(session, tool, topic);
 		return { url: url.href, content, contentType: "text/plain", size: Buffer.byteLength(content) };
 	}
 
 	/** `help://<tool>`: one line per doc topic, each `help://<tool>/<topic>`. */
-	#listTopics(topics: Readonly<Record<string, string>>, name: string): string {
+	#listTopics(session: ToolSession, name: string): string {
+		const topics = this.#topics(session, name);
 		const lines: string[] = [];
 		for (const topic in topics) lines.push(`help://${name}/${topic}`);
 		return lines.join("\n");
 	}
 
 	/** `help://<tool>/<topic>`: one named doc topic. */
-	#topic(topics: Readonly<Record<string, string>>, name: string, topic: string): string {
+	#topic(session: ToolSession, name: string, topic: string): string {
+		const topics = this.#topics(session, name);
 		const doc = topics[topic];
 		if (doc === undefined) {
 			const available: string[] = [];
@@ -57,18 +61,21 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		return doc;
 	}
 
-	/** A tool's doc topics; a session without eval still serves the eval docs its assignments link. */
-	#topics(session: ToolSession, name: string, readDocTopics: ResolveContext["readDocTopics"]) {
-		const tool = session.getToolByName?.(name);
-		const topics =
-			tool?.docTopics?.() ??
-			(name === "read" ? readDocTopics?.() : undefined) ??
-			(name === "eval" && !tool
-				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
-				: undefined);
-		if (!topics) {
-			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
+	#topics(session: ToolSession, name: string): Readonly<Record<string, string>> {
+		// createTools can populate the registry without installing the SDK lookup.
+		const tool =
+			name === "read" && !session.getToolByName ? session.toolRegistry?.get(name) : session.getToolByName?.(name);
+		const topics = tool?.docTopics?.();
+		if (topics) return topics;
+		// Serve the built-in reference for undocumented overrides and standalone `omp read`,
+		// but not when the session's registry explicitly omits read.
+		if (name === "read" && this.urlReference && (tool || (!session.getToolByName && !session.toolRegistry))) {
+			return getReadDocTopics(session.settings, this.urlReference());
 		}
-		return topics;
+		// A session without eval still serves the eval docs its assignments link.
+		if (name === "eval" && !tool) {
+			return getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) });
+		}
+		throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
 	}
 }

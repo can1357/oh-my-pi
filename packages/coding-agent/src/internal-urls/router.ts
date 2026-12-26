@@ -123,7 +123,7 @@ export class InternalUrlRouter {
 		this.register(new GitProtocolHandler());
 		this.register(resourceFallback);
 		this.register(new OmpProtocolHandler());
-		this.register(new HelpProtocolHandler());
+		this.register(new HelpProtocolHandler(() => this.reference()));
 		this.register(new AttachmentProtocolHandler());
 		this.register(new ConflictProtocolHandler());
 		this.#builtinSchemes = new Set(this.#handlers.keys());

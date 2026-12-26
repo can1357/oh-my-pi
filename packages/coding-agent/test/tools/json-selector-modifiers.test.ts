@@ -223,6 +223,30 @@ describe("help:// selectors", () => {
 		await expect(read("help://read/sources")).rejects.toThrow(/Unknown topic.*remote/);
 	});
 
+	it("does not backfill explicitly empty reader topics", async () => {
+		const replacement: Tool = new ReadTool(session);
+		replacement.docTopics = () => ({});
+		session.getToolByName = name => (name === "read" ? replacement : undefined);
+
+		expect(await read("help://read")).not.toContain("help://read/");
+		await expect(read("help://read/sources")).rejects.toThrow(/Unknown topic 'sources' for read/);
+	});
+
+	it("resolves read through the registry only without a lookup callback", async () => {
+		delete session.getToolByName;
+		session.toolRegistry = new Map();
+		await expect(read("help://read/sources")).rejects.toThrow(/No tool 'read' in this session/);
+
+		const replacement: Tool = new ReadTool(session);
+		replacement.docTopics = () => ({ remote: "first\nsecond\nthird\nfourth" });
+		session.toolRegistry.set("read", replacement);
+		expect(await read("help://read/remote:2-3:raw")).toBe("second\nthird\n");
+
+		// An installed callback is authoritative, even when it returns undefined.
+		session.getToolByName = () => undefined;
+		await expect(read("help://read/sources")).rejects.toThrow(/No tool 'read' in this session/);
+	});
+
 	// A reviewer subagent without eval still reads and lists the eval docs its assignment links.
 	it("serves eval doc topics in a session without the eval tool", async () => {
 		const helpers = await read("help://eval/helpers");
