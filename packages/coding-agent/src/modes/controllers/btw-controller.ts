@@ -1295,6 +1295,7 @@ export class BtwController {
 		// Each goes in front of the draft, so the first sent goes last.
 		for (const { draft, images } of all.toReversed())
 			restoreDetachedDraft(composer, draft.richText ?? draft.text, images, draft.imageLinks);
+		composer.markReturned();
 		this.#returned = { messages: all, behind, held: composerDraft(composer) };
 		return messages.toSorted(this.#bySendOrder);
 	}

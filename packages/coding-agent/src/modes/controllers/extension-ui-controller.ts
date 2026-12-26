@@ -53,7 +53,7 @@ import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOp
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
-import { composerDraft, holdsDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { composerDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
@@ -463,7 +463,6 @@ export class ExtensionUiController {
 				return { cancelled: false };
 			},
 			branch: async entryId => {
-				const before = this.ctx.returnedDraft;
 				await this.ctx.prepareSessionSwitch();
 				const result = await session.branch(entryId);
 				if (result.cancelled) return { cancelled: true };
@@ -471,15 +470,15 @@ export class ExtensionUiController {
 				this.ctx.eventController.resetTranscriptAnchors();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
-				// The prompt replaces the draft, but goes in front of asides the switch returned, or a stop before it.
-				const { composer, returnedDraft } = this.ctx;
-				const returned = returnedDraft && (returnedDraft !== before || holdsDraft(composer, returnedDraft));
-				const held = returned ? composerDraft(composer) : undefined;
+				// The prompt replaces the draft, but goes in front of one that asides went back to, edited since or not.
+				const { composer } = this.ctx;
+				const held = composer.holdsReturned ? composerDraft(composer) : undefined;
 				composer.setDraft(result.selectedText, result.selectedImages);
-				if (held?.richText.length) {
+				if (held) {
 					const prompt = composerDraft(composer);
 					composer.setRichText(held.richText, held.images, held.links, held.audios, held.audioLinks);
 					restoreDetachedDraft(composer, prompt.richText, prompt.images, prompt.links);
+					composer.markReturned();
 				}
 				return { cancelled: false };
 			},

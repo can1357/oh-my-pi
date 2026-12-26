@@ -764,6 +764,52 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
 	});
 
+	it.each(["edited", "deleted and undone", "replaced by a recalled prompt", "sent and recalled", "cleared"])(
+		"behind the prompt an extension command branches from while the draft still goes back to them, once it was %s",
+		async how => {
+			const { composer } = h.mode;
+			await working();
+			await ask("");
+			const prompt = await promptEntryId();
+			const context = h.session.extensionRunner!.createCommandContext();
+			context.abort();
+			await idle();
+			expect(composer.text()).toBe(joined("first aside", "second aside"));
+			if (how === "deleted and undone") {
+				composer.setText("");
+				composer.insertText("typed");
+				composer.undo();
+				composer.undo();
+			} else if (how === "replaced by a recalled prompt") {
+				composer.addToHistory("old prompt");
+				// Vim's `k` off the first line recalls over a draft.
+				composer.setVimStartMode("normal");
+				composer.setVim(true);
+				composer.setCursor(0);
+				h.term.press("k");
+				await h.term.waitFor(() => composer.text() === "old prompt");
+			} else if (how === "sent and recalled") {
+				composer.onSubmit = text => composer.addToHistory(text);
+				composer.submit();
+				expect(composer.text()).toBe("");
+				h.term.press("up");
+				await h.term.waitFor(() => composer.text() === joined("first aside", "second aside"));
+			} else {
+				if (how === "cleared") composer.clearDraft();
+				composer.insertText(" please");
+			}
+			await context.branch(prompt);
+			await h.term.settle();
+			expect(composer.text()).toBe(
+				how === "edited"
+					? joined("Long task", "first aside", "second aside please")
+					: how === "deleted and undone"
+						? joined("Long task", "first aside", "second aside")
+						: "Long task",
+			);
+		},
+	);
+
 	it("but a draft without any is replaced by the prompt an extension command branches from", async () => {
 		mainReply = Promise.resolve({ content: ["Done."] });
 		await h.session.prompt("Long task");

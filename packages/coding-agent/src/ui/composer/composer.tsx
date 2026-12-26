@@ -476,6 +476,8 @@ export class Composer {
 	#symbols: AtomSymbols | undefined;
 	readonly #cursor: Signal<number>;
 	#revision = 0;
+	/** The draft's states that hold messages that went back to the composer, so undo and recall know them too. */
+	readonly #returned = new WeakSet<AtomDocument>();
 
 	readonly #history = new UndoHistory();
 	#typingAt = -1;
@@ -665,6 +667,20 @@ export class Composer {
 		return this.#vim?.mode() ?? null;
 	}
 
+	/**
+	 * Whether the draft goes back to messages returned to the composer ({@link markReturned}), whatever the user edited
+	 * or what joined it since. Sending or clearing it ends that, as does starting anew once everything was deleted.
+	 */
+	get holdsReturned(): boolean {
+		const document = this.#document.peek();
+		return document.text.trim() !== "" && this.#returned.has(document);
+	}
+
+	/** The draft now holds messages that went back to the composer. */
+	markReturned(): void {
+		this.#returned.add(this.#document.peek());
+	}
+
 	/** Whether the completion popup is open. */
 	completing(): boolean {
 		return this.#completion() !== null;
@@ -675,7 +691,10 @@ export class Composer {
 		this.setRichText(text);
 	}
 
-	/** Replace the draft. Supplying image slots starts a new draft, `audios` its recordings, rather than editing this one. */
+	/**
+	 * Replace the draft. Supplying image slots starts a new draft, `audios` its recordings, rather than editing this one.
+	 * Callers merge the old draft into the new one this way too, so {@link holdsReturned} stays.
+	 */
 	setRichText(
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
@@ -686,13 +705,17 @@ export class Composer {
 		this.#recalledState = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
+		const { holdsReturned } = this;
 		batch(() => {
 			if (images) this.#resetDraft();
 			const withImages = images ? this.#appendImageSlots(rich, images, links) : rich;
 			const content = audios?.length ? this.#appendAudioSlots(withImages, audios, audioLinks) : withImages;
 			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages, this.pendingAudios);
 			this.#commitEdit(document, document.text.length, images ? "history" : "edit");
-			if (images) this.relinkImages();
+			if (images) {
+				if (holdsReturned) this.markReturned();
+				this.relinkImages();
+			}
 		});
 	}
 
@@ -808,6 +831,7 @@ export class Composer {
 			} else if (data.link) this.pendingImageLinks[at] ??= data.link;
 		}
 		const relabeled = sized.document.relabel(this.#symbols);
+		if (this.#returned.has(snapshot.document!)) this.#returned.add(relabeled.document);
 		return { document: relabeled.document, cursor: relabeled.offset(sized.offset(cursor)) };
 	}
 
@@ -850,6 +874,8 @@ export class Composer {
 		if (changed) {
 			this.#revision++;
 			if (kind !== "history" && kind !== "relabel") this.#historyIndex = -1;
+			// What is put into an empty draft is a new one.
+			if (this.holdsReturned) this.#returned.add(document);
 		}
 		batch(() => {
 			this.#document.set(document);
@@ -1295,8 +1321,9 @@ export class Composer {
 		return richTextToLlmText(this.richText());
 	}
 
-	/** Read a legacy text-only draft from a dialog or older session. */
+	/** Read a legacy text-only draft from a dialog or older session, in place of this one. */
 	setDraft(text: string, images: readonly DraftImage[] = []): void {
+		this.#returned.delete(this.#document.peek());
 		this.setRichText(
 			legacyTextToRichText(text, {
 				imageCount: images.length,
@@ -2029,6 +2056,7 @@ export class Composer {
 		const tall =
 			text.includes("\n") || layoutText(text, lastWrapWidth(this.field) ?? Number.MAX_SAFE_INTEGER).length > 1;
 		const cursor = draft ? draft.cursor : from === "up" && tall ? 0 : text.length;
+		const holdsReturned = state !== undefined && this.#returned.has(state.document);
 		this.#history.clear();
 		this.#typingAt = -1;
 		batch(() => {
@@ -2042,6 +2070,8 @@ export class Composer {
 				this.#commitEdit(new AtomDocument(text), cursor, "history");
 				this.#atomizeTyped(true);
 			}
+			// It takes the draft's place rather than editing it.
+			if (!holdsReturned) this.#returned.delete(this.#document.peek());
 			this.#recalledState = !draft && state !== undefined;
 		});
 		// Back on the draft: its undo history too.
@@ -2861,6 +2891,8 @@ export class Composer {
 			if (next === undefined) return;
 			text = next;
 		}
+		// Sent: recalled, it is a prompt like any other.
+		this.#returned.delete(this.#document.peek());
 		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.
 		if (this.onSubmit) this.#submitted = { entry, sent: text };

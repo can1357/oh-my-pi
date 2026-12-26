@@ -1831,6 +1831,8 @@ export class SelectorController {
 			links: (string | undefined)[] | undefined,
 			behind: readonly ComposerDraft[],
 		) => {
+			// Emptied first: the prompt replaces the draft, returned asides included, rather than joining it.
+			composer.setRichText([], []);
 			composer.setRichText(rich, images, links);
 			if (turn === "retry") composer.submit();
 			if (behind.length === 0) return;
@@ -1838,6 +1840,7 @@ export class SelectorController {
 			for (const aside of behind.toReversed())
 				restoreDetachedDraft(composer, aside.richText, aside.images, aside.links, aside.audios, aside.audioLinks);
 			if (turn !== "retry") restoreDetachedDraft(composer, rich, images, links);
+			composer.markReturned();
 		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;

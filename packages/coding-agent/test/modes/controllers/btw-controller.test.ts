@@ -1150,6 +1150,7 @@ describe("BtwController while working", () => {
 			setRichText(next: RichText) {
 				rich = next;
 			},
+			markReturned: () => {},
 			text: () =>
 				flattenRichText(rich)
 					.map(part => (typeof part === "string" ? part : ""))
