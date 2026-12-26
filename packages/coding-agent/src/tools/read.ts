@@ -2445,6 +2445,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (notices.length > 0) {
 			const notice = notices.join("\n");
 			const allRangesSkipped = skippedRanges === ranges.length;
+			if (allRangesSkipped) details.canSupersede = false;
 			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
 		}
 		return { outputText, columnCut: cuts.cut, details };
@@ -3550,6 +3551,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								? "The file is empty."
 								: `Use ${selectorBase}:1- to read from the start, or ${selectorBase}:${totalFileLines} to read the last line.`;
 						const boundsDetails: ReadToolDetails = {
+							canSupersede: false,
 							resolvedPath: absolutePath,
 							suffixResolution,
 							raw: rawSelector || undefined,
@@ -4153,6 +4155,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const { offset, limit } = selToOffsetLimit(resolveTailSelector(parsed, allLines.length));
 			const start = offset ? Math.max(0, offset - 1) : 0;
 			if (start >= allLines.length) {
+				details.canSupersede = false;
 				const suggestion =
 					allLines.length === 0
 						? "The listing is empty."

@@ -306,6 +306,22 @@ for (const mode of ["stale", "overflow"] as const) {
 			expect(texts(pairs.map(([, result]) => result))).toEqual([F, S, F]);
 		});
 
+		test("an ineligible result replaces a prior failure but keeps the last successful result", () => {
+			const pairs = [
+				readPair("src/foo.ts", T0),
+				readPair("src/foo.ts", T0 + 1_000, "Error: EACCES", { isError: true }),
+				readPair("src/foo.ts", T0 + 2_000, "No data"),
+			];
+			const notice = resultMessage(pairs[2]![1]);
+			const config = {
+				supersedeKey: readToolSupersedeKey,
+				supersedeEligible: (message: ToolResultMessage) => message !== notice,
+			};
+			if (mode === "stale") stalePass(pairs.flat(), config);
+			else overflowPass(pairs.flat(), config);
+			expect(texts(pairs.map(([, result]) => result))).toEqual([F, S, "No data"]);
+		});
+
 		test("a newer error keeps an earlier success but replaces an earlier error", () => {
 			const pairs = [
 				readPair("src/foo.ts", T0),
