@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Standalone omp now rejects a corrupted native addon on extraction instead of caching it for later starts ([#23765](https://github.com/can1357/oh-my-pi/issues/23765), [#24229](https://github.com/can1357/oh-my-pi/pull/24229) by [@GrampHoang](https://github.com/GrampHoang)).
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
 
