@@ -52,6 +52,7 @@ describe("AgentSession prompt-cache status", () => {
 
 	/** What a side turn's request reports. */
 	let sideUsage: Usage;
+	let sideContent: AssistantMessage["content"] | undefined;
 	/** Holds a side turn before it is sent, and its response after. */
 	let sideGate: Promise<void> | undefined;
 	let sideResponseGate: Promise<void> | undefined;
@@ -61,6 +62,7 @@ describe("AgentSession prompt-cache status", () => {
 		model = sessionModel;
 		refreshUsage = usage({ cacheRead: 100_000 });
 		refreshStopReason = "stop";
+		sideContent = undefined;
 		refreshGate = responseGate = sideGate = sideResponseGate = undefined;
 		settings = Settings.isolated();
 		warmer = new CacheWarmer({
@@ -81,7 +83,8 @@ describe("AgentSession prompt-cache status", () => {
 		});
 		const sideStreamFn: StreamFn = (sideModel, _context, options) => {
 			const stream = new AssistantMessageEventStream();
-			const message = { ...reply(sideModel, sideUsage), timestamp: Date.now() };
+			const answer = reply(sideModel, sideUsage);
+			const message = { ...answer, content: sideContent ?? answer.content, timestamp: Date.now() };
 			const [sendGate, answerGate] = [sideGate, sideResponseGate];
 			void (async () => {
 				await sendGate;
@@ -274,6 +277,31 @@ describe("AgentSession prompt-cache status", () => {
 
 			reopen();
 			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
+		});
+
+		it("measures a side turn against the transcript on screen after a branch switch", async () => {
+			const sentAt = Date.now();
+			append(usage({ cacheWrite: 100_000 }));
+			// Live entry of 50K tokens for a transcript the session then leaves.
+			user();
+			send();
+			session.agent.replaceMessages(session.messages.map(message => ({ ...message })));
+			vi.advanceTimersByTime(200_000);
+			await recap(50_000);
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+			const readAt = await recap(100_000);
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
+		});
+
+		it("ignores a side turn a server-side fallback answered under the requested model's name", async () => {
+			const sentAt = send();
+			vi.advanceTimersByTime(200_000);
+			sideContent = [
+				{ type: "fallback", from: { model: model.id }, to: { model: "claude-unlisted-fallback" } },
+				{ type: "text", text: "done" },
+			];
+			await recap(50_000);
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 		});
 
 		it("counts a side turn's lifetime from its dispatch, past a slot wait", async () => {
@@ -539,6 +567,28 @@ describe("AgentSession prompt-cache status", () => {
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+		});
+
+		it("measures a side turn against what a later refresh wrote", async () => {
+			append(usage({ cacheWrite: 50_000 }));
+			const { api, provider, id } = model;
+			const sm = session.sessionManager;
+			const rewrittenAt = Date.now();
+			sm.appendModelUsage(
+				{
+					purpose: "cache-warm",
+					api,
+					provider,
+					model: id,
+					usage: usage({ cacheRead: 50_000, cacheWrite: 50_000 }),
+					stopReason: "stop",
+					cacheRefresh: { sentAt: rewrittenAt, hit: false },
+				},
+				{ sessionId: sm.getSessionId(), parentId: sm.getLeafId() },
+			);
+			vi.advanceTimersByTime(200_000);
+			await recap(50_000);
+			expectStatus(rewrittenAt + SHORT_TTL_MS, expired(rewrittenAt + SHORT_TTL_MS));
 		});
 
 		it("counts a side turn sent before the first main request", async () => {

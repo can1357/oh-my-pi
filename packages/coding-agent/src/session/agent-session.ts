@@ -624,6 +624,7 @@ import {
 	promptCacheTtlMs,
 	promptTokensOf,
 	resolvePromptCacheTier,
+	type SideTurnCacheObserver,
 } from "./cache-warmer";
 import { computeOwnerWake, hasOwnerWake, type OwnerWake, type PendingWake, readsOwnerWakeOnMain } from "./owner-wake";
 import type { PersistentThinking } from "./persistent-thinking";
@@ -1028,6 +1029,8 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
+	/** Prompt tokens the entry holds: the reply's, or those of a later refresh that wrote it again. */
+	cachedTokens: number;
 	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** Send time of the latest warm refresh or side turn with an outcome after the reply, hit or miss; 0 without one. */
@@ -1072,6 +1075,7 @@ function applyCacheRefresh(observed: BranchPromptCacheObservation, refresh: Cach
 	if (refresh.sentAt < observed.outcomeAt) return;
 	// A refresh that wrote the prefix again left it cached from its send, as a hit does.
 	const cached = refresh.hit || usage.cacheWrite > 0;
+	if (cached && !refresh.hit) observed.cachedTokens = usage.cacheRead + usage.cacheWrite;
 	observed.outcomeAt = refresh.sentAt;
 	observed.warmedAt = cached ? refresh.sentAt : 0;
 	observed.refreshMissed = !cached;
@@ -1117,8 +1121,9 @@ function foldBranchPromptCacheEntry(scan: BranchPromptCacheScan, entry: SessionE
 	}
 	if (entry.type !== "message" || entry.message.role !== "assistant") return;
 	const reply = entry.message;
-	if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) return;
-	scan.observation = { reply, warmedAt: 0, outcomeAt: 0, refreshMissed: false, compacted: false };
+	const cachedTokens = reply.usage.cacheRead + reply.usage.cacheWrite;
+	if (reply.stopReason === "error" || cachedTokens <= 0) return;
+	scan.observation = { reply, cachedTokens, warmedAt: 0, outcomeAt: 0, refreshMissed: false, compacted: false };
 	scan.byModel.set(cacheModelKey(reply.provider, requestedModelId(reply)), scan.observation);
 }
 
@@ -8009,19 +8014,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * What a side turn on `model`, sent at `sentAt`, says about the conversation's cache entry: a hit when `model`
-	 * itself served it and it read all the entry holds, else nothing. Before this process sends the conversation
-	 * (a reopened session), the branch's saved reply says what the entry holds.
+	 * Follows a side turn about to replay the conversation on `model`, against the same entry
+	 * {@link getPromptCacheStatus} reports: the live one, or what the branch's saved reply cached when this process has
+	 * not sent the transcript on screen (a reopened session, a branch switch).
 	 */
-	#sideTurnCacheRefresh(model: Model, message: AssistantMessage, sentAt: number): CacheRefreshOutcome | undefined {
-		if (message.model !== model.id) return undefined;
+	#trackSideTurnCache(model: Model): SideTurnCacheObserver | undefined {
+		if (!this.#cacheWarmer) return undefined;
 		if (this.#promptCacheArmSessionId === this.sessionManager.getSessionId()) {
-			return this.#cacheWarmer?.onSideTurn(model, message.usage, sentAt);
+			const live = this.#cacheWarmer.confirmedEntryFor(wireModelKey(model));
+			if (live?.change?.kind !== "history") return this.#cacheWarmer.trackSideTurn(model);
 		}
 		const observed = this.#branchPromptCacheScanned().byModel.get(cacheModelKey(model.provider, model.id));
 		if (!observed || observed.compacted) return undefined;
-		const saved = observed.reply.usage;
-		return message.usage.cacheRead >= saved.cacheRead + saved.cacheWrite ? { sentAt, hit: true } : undefined;
+		const { cachedTokens } = observed;
+		return (usage, sentAt) => (usage.cacheRead >= cachedTokens ? { sentAt, hit: true } : undefined);
 	}
 
 	/** How the live head differs from the head the branch last sent `model`, read off its persisted entry. */
@@ -17723,6 +17729,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const history = args.history && (await this.#prepareSideHistory(args.history));
 		assertEphemeralTurnReady();
 		const cacheSessionId = this.sessionId;
+		const observeCache = this.#trackSideTurnCache(model);
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const journal = args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined;
 		const usageReporter: EphemeralTurnOptions["onUsage"] =
@@ -17815,9 +17822,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Reported where the provider settles the request, before any later step can throw it away.
 		const reportUsage = (message: AssistantMessage) => {
 			// The prefix it read is the live conversation's, unless that was replaced while it ran.
+			// A reply a server-side fallback served, retagged or not, read another model's cache.
 			const cacheRefresh =
-				this.#sessionGeneration === sessionGeneration
-					? this.#sideTurnCacheRefresh(model, message, sentAt ?? message.timestamp)
+				this.#sessionGeneration === sessionGeneration &&
+				message.model === model.id &&
+				!message.content.some(block => block.type === "fallback")
+					? observeCache?.(message.usage, sentAt ?? message.timestamp)
 					: undefined;
 			try {
 				usageReporter?.(message, cacheRefresh);

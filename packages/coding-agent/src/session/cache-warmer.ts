@@ -451,6 +451,9 @@ export interface CacheRefreshOutcome {
 	hit: boolean;
 }
 
+/** Judges what a side turn's response, for a request sent at `sentAt`, shows about the cache entry it replayed. */
+export type SideTurnCacheObserver = (usage: Usage, sentAt: number) => CacheRefreshOutcome | undefined;
+
 interface TrackedCacheEntry {
 	model: Model<Api>;
 	tier: PromptCacheTier;
@@ -757,15 +760,19 @@ export class CacheWarmer {
 	}
 
 	/**
-	 * A side turn (recap, composer prediction, `/btw`) on `model`, sent at `sentAt`, replayed the live conversation.
-	 * One that read all `model`'s entry holds shows it cached and restarts its lifetime from the send, as a refresh hit
-	 * does. A shorter read says nothing: a side turn can miss for reasons of its own.
+	 * Follows a side turn (recap, composer prediction, `/btw`) about to replay the live conversation on `model`; call the
+	 * result with what it read and when it was sent. One that read all `model`'s entry holds shows it cached and restarts
+	 * its lifetime from the send, as a refresh hit does. A shorter read says nothing: a side turn can miss for reasons of
+	 * its own. The entry is the one live now, whatever the conversation sends before the side turn settles.
 	 */
-	onSideTurn(model: Model<Api>, usage: Usage, sentAt: number): CacheRefreshOutcome | undefined {
+	trackSideTurn(model: Model<Api>): SideTurnCacheObserver | undefined {
 		const entry = this.#entries.get(wireModelKey(model));
-		if (entry?.cachedTokens === undefined || usage.cacheRead < entry.cachedTokens) return undefined;
-		entry.touchedAt = Math.max(entry.touchedAt, sentAt);
-		return { sentAt, hit: true };
+		if (!entry) return undefined;
+		return (usage, sentAt) => {
+			if (entry.cachedTokens === undefined || usage.cacheRead < entry.cachedTokens) return undefined;
+			entry.touchedAt = Math.max(entry.touchedAt, sentAt);
+			return { sentAt, hit: true };
+		};
 	}
 
 	onAgentSettled(): void {
