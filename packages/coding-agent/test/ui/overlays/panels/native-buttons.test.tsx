@@ -17,6 +17,9 @@ import {
 import { PauseScreen } from "../../../../src/ui/overlays/panels/pause-screen";
 import { ReportPanel } from "../../../../src/ui/overlays/panels/report-panel";
 import { Shell } from "../../../../src/ui/shell/shell";
+// The first terminal-renderer start in a process loads every terminal style synchronously (1,000+ modules); loading
+// them here keeps that one-time cost out of the plain-terminal case's per-test timer.
+import "../../../../src/ui/styles";
 import { nativeShell } from "../../../helpers/native-shell";
 
 /** Every control once, under one node recording the actions it receives. */
