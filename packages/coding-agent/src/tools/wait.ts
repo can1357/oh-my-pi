@@ -646,7 +646,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			// A batch's results reach the model together, and later calls run only
 			// after this one: blocking for a message would withhold both (#24146).
 			// A program's own `wait` (a bridged call) is not part of the batch.
-			if (!caller && (context?.toolCall?.total ?? 1) > 1) {
+			if (!caller && !signal?.aborted && (context?.toolCall?.total ?? 1) > 1) {
 				return {
 					content: [
 						{
@@ -845,7 +845,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const otherLegs = [
 				...(busLeg ? [busLeg.then(() => "message" as const)] : []),
 				...(serviceLeg ? [serviceLeg.then(() => "service" as const)] : []),
-				...(awaited.length > 0 ? [unanswerable.promise.then(() => "unanswerable" as const)] : []),
+				...(replyWait || awaited.length > 0 ? [unanswerable.promise.then(() => "unanswerable" as const)] : []),
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
 			];
@@ -934,7 +934,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read. `waited` holds
 				// every member of the waves it covers, so the report can tell which of them are still open.
 				const current = watchedJobs();
-				if (wake === "unanswerable" && cycle && current.every(stillRunning)) {
+				// A member its wave still holds is no news: its result follows with the wave.
+				if (wake === "unanswerable" && cycle && waitedJobs(current).length === current.length) {
 					return {
 						content: [
 							{

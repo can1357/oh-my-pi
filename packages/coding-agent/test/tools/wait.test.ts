@@ -1228,6 +1228,28 @@ describe("wait", () => {
 			]);
 		});
 
+		test("a batched wait reports the interrupt that landed before it", async () => {
+			registerParentAndChild({ subagent: true });
+			const signal = AbortSignal.abort(TOOL_INTERRUPT_ABORT_REASON);
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			const result = await tool.execute("w", {}, signal, undefined, batch(1));
+			expect(result.details).toMatchObject({ op: "wait", interrupted: true });
+		});
+
+		test("a reply wait ends on the next change when the agent asked became unable to answer as it began", async () => {
+			const { registry } = registerParentAndChild();
+			await ask();
+			// On a worker, the wait's two reads of who still owes a reply can straddle a change on main.
+			const bus = IrcBus.global();
+			const owed = bus.unansweredSends("Child", 0);
+			vi.spyOn(bus, "unansweredSends").mockReturnValueOnce(owed).mockReturnValue([]);
+			const waiting = childWait();
+			expect(await stillPending(waiting)).toBe(true);
+			const release = registry.awaits.hold("Main", ["Peer"], { interruptible: true });
+			await withTimeout(waiting, 1_000, "the wait ignored the change");
+			release();
+		});
+
 		test("a wait bridged from a program in a batched call still blocks for its reply", async () => {
 			const { child } = registerParentAndChild();
 			await ask();
@@ -1705,6 +1727,34 @@ describe("wait", () => {
 				expect(report(await parentWait)).toContain("built");
 				release();
 				run.resolve("done");
+			});
+
+			test("a parent is told its last running subagent blocks on it while the wave still holds another's result", async () => {
+				const registry = AgentRegistry.global();
+				const manager = quietManager();
+				const live = () => new LiveSession().session;
+				registry.register({ id: "Main", displayName: "Main", kind: "main", session: live() });
+				registry.register({ id: "Child", displayName: "Child", kind: "sub", parentId: "Main", session: live() });
+				const done = waveJob(manager, "done");
+				const run = Promise.withResolvers<string>();
+				manager.register("task", "Child", async () => run.promise, {
+					id: "Child",
+					agentId: "Child",
+					ownerId: "Main",
+					deliveryGroup: "wave:1",
+				});
+				done.resolve("done output");
+				await manager.getJob(done.id)?.promise;
+				const parentWait = waitAs("Main", manager);
+				expect(await stillPending(parentWait)).toBe(true);
+				const release = registry.awaits.hold("Child", ["Main"], { interruptible: false });
+				const text = report(await withTimeout(parentWait, 1_000, "the parent missed the cycle"));
+				expect(text).toContain("`Child` is waiting on you");
+				expect(manager.isJobResultConsumed(done.id)).toBe(false);
+				release();
+				run.resolve("child output");
+				const rest = await waitAs("Main", manager);
+				expect(rest.details?.jobs?.map(job => job.resultText)).toEqual(["done output", "child output"]);
 			});
 
 			test("a parent keeps waiting when its message is already freeing the blocked subagent", async () => {
