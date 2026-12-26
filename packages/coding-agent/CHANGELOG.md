@@ -113,6 +113,7 @@
 - Printing a commit draft in eval now shows only its summary. `d.commit(subject, amend=True)` can reword HEAD with nothing selected; pass `allow_empty=True` if changes are awaiting review ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm), [#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 - Turn off the new `aside.holdLatest` setting to keep every mid-turn aside in the transcript where you sent its message, rather than the latest one at the bottom.
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- Set `git.openPrOnly: true` (**Open PRs Only** in `/settings`) to show the current branch's pull request in the status line only while it is open, hiding merged and closed ones ([#22750](https://github.com/can1357/oh-my-pi/issues/22750), [#22785](https://github.com/can1357/oh-my-pi/pull/22785) by [@ykakade](https://github.com/ykakade))
 
 ## [19.8.12] - 2026-12-23
 

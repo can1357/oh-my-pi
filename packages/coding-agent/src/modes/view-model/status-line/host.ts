@@ -171,7 +171,11 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	canFetchUsageReports(session: TSession): boolean;
 	fetchUsageReports(session: TSession, signal: AbortSignal, background: boolean): Promise<unknown>;
 	resolveActiveRepo(cwd: string): ActiveRepoContext | null;
+	/** `gh pr view` for the checkout's branch: JSON with `number`, `url` and `state`. */
 	lookupPullRequest(cwd: string): Promise<{ stdout: string; exitCode: number }>;
+	/** Whether to show only an open pull request (`git.openPrOnly`). */
+	openPullRequestsOnly(): boolean;
+	onOpenPullRequestsOnlyChange(listener: (enabled: boolean) => void): () => void;
 	calculateTokensPerSecond(messages: readonly AgentMessage[], isStreaming: boolean): number | null;
 	limitMatchesActiveAccount(report: UsageReport, limit: UsageLimit, identity: StatusAccountIdentity): boolean;
 	classifyResetExpiry?(report: UsageReport, nowMs: number): StatusResetExpiry | undefined;
