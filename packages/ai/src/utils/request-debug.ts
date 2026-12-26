@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import * as fs from "node:fs/promises";
-import { redactHeaders } from "./http-inspector";
+import { redactHeaders, sanitizeFallbackCreditTokenRequestBody } from "./http-inspector";
 import { decodeRequestBodyBytes } from "./request-body";
 
 const REQUEST_DEBUG_ENV = "PI_REQ_DEBUG";
@@ -65,8 +65,13 @@ export async function createRequestDebugSession(payload: RequestDebugPayload): P
 	};
 	const headers = redactHeaders(headersToRecord(payload.headers));
 	if (headers) requestDump.headers = headers;
-	if (payload.body !== undefined) requestDump.body = payload.body;
-	if (payload.bodyText !== undefined) requestDump.bodyText = payload.bodyText;
+	const fallbackCreditTokens = new Set<string>();
+	if (payload.body !== undefined) {
+		requestDump.body = sanitizeFallbackCreditTokenRequestBody(payload.body, fallbackCreditTokens);
+	}
+	if (payload.bodyText !== undefined) {
+		requestDump.bodyText = sanitizeFallbackCreditTokenRequestBody(payload.bodyText, fallbackCreditTokens);
+	}
 	if (payload.bodyBase64 !== undefined) requestDump.bodyBase64 = payload.bodyBase64;
 	if (payload.bodyUnavailable !== undefined) requestDump.bodyUnavailable = payload.bodyUnavailable;
 

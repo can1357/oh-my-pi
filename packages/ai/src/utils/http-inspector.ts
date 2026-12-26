@@ -32,6 +32,76 @@ export type CapturedHttpErrorResponse = {
  * body, not its transport headers.
  */
 const SENSITIVE_HEADER_PATTERN = /key|token|secret|auth|credential|cookie/i;
+const FALLBACK_CREDIT_TOKEN_JSON_PATTERN = /("fallback_credit_token"\s*:\s*)"((?:\\.|[^"\\])+)"/g;
+const EMPTY_TOKENS: ReadonlySet<string> = new Set();
+
+function addFallbackCreditToken(tokens: Set<string>, token: unknown): void {
+	if (typeof token === "string" && token.length > 0 && token !== "[redacted]") {
+		tokens.add(token);
+	}
+}
+
+/** Collect redeemable fallback-credit tokens attached to an assistant refusal message. */
+export function collectAssistantFallbackCreditTokens(
+	message: Pick<AssistantMessage, "stopDetails" | "fallbackCreditHandle" | "fallbackCreditRedactionTokens">,
+	tokens = new Set<string>(),
+): Set<string> {
+	addFallbackCreditToken(tokens, message.stopDetails?.fallback_credit_token);
+	addFallbackCreditToken(tokens, message.fallbackCreditHandle?.token);
+	for (const token of message.fallbackCreditRedactionTokens ?? []) addFallbackCreditToken(tokens, token);
+	for (const token of message.fallbackCreditHandle?.fallbackCreditRedactionTokens ?? []) {
+		addFallbackCreditToken(tokens, token);
+	}
+	return tokens;
+}
+
+/** Replace any known fallback-credit token values (and JSON `fallback_credit_token` fields) with `[redacted]`. */
+export function maskFallbackCreditTokens(text: string, tokens: ReadonlySet<string>): string {
+	if (!text) return text;
+	let masked = text;
+	for (const token of tokens) {
+		if (masked.includes(token)) {
+			masked = masked.replaceAll(token, "[redacted]");
+		}
+		const jsonEscaped = JSON.stringify(token).slice(1, -1);
+		if (jsonEscaped !== token && masked.includes(jsonEscaped)) {
+			masked = masked.replaceAll(jsonEscaped, "[redacted]");
+		}
+	}
+	if (masked.includes("fallback_credit_token")) {
+		masked = masked.replace(FALLBACK_CREDIT_TOKEN_JSON_PATTERN, '$1"[redacted]"');
+	}
+	return masked;
+}
+
+/** Copy-on-write projection that masks known credit tokens in every nested string. */
+export function maskFallbackCreditTokensInValue<T>(value: T, tokens: ReadonlySet<string>): T {
+	if (typeof value === "string") return maskFallbackCreditTokens(value, tokens) as T;
+	if (Array.isArray(value)) {
+		let masked: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const item = maskFallbackCreditTokensInValue(value[index], tokens);
+			if (item !== value[index]) {
+				masked ??= value.slice();
+				masked[index] = item;
+			}
+		}
+		return (masked ?? value) as T;
+	}
+	if (!isRecord(value)) return value;
+	let masked: Record<string, unknown> | undefined;
+	for (const [key, item] of Object.entries(value)) {
+		const next =
+			key === "fallback_credit_token" && typeof item === "string" && item.length > 0
+				? "[redacted]"
+				: maskFallbackCreditTokensInValue(item, tokens);
+		if (next !== item) {
+			masked ??= { ...value };
+			masked[key] = next;
+		}
+	}
+	return (masked ?? value) as T;
+}
 
 /**
  * Build the JSON persisted for a rejected request. Request fields stay at the
@@ -44,9 +114,51 @@ export function buildHttp400DumpPayload(
 	error: unknown,
 	message: string,
 ): RawHttpRequestDump & { errorResponse: { status: number | undefined; message: string } } {
+	const { dump: sanitized, tokens } = prepareSanitizedDump(dump);
 	return {
-		...sanitizeDump(dump),
-		errorResponse: { status: AIError.status(error), message },
+		...sanitized,
+		errorResponse: { status: AIError.status(error), message: maskFallbackCreditTokens(message, tokens) },
+	};
+}
+
+/**
+ * Build the JSON persisted for a refused request and its partial reply without
+ * mutating the live reply or its fallback-credit handle.
+ */
+export function buildRefusalDumpPayload(
+	dump: RawHttpRequestDump,
+	message: string,
+	reply: AssistantMessage,
+): RawHttpRequestDump & {
+	errorResponse: { message: string };
+	reply: Pick<AssistantMessage, "requestId" | "stopDetails" | "content" | "refusalTimeline">;
+} {
+	const tokens = collectAssistantFallbackCreditTokens(reply);
+	const { dump: sanitized } = prepareSanitizedDump(dump, tokens);
+	const cleanMessage = maskFallbackCreditTokens(message, tokens);
+	const rawStopDetails = reply.stopDetails;
+	const stopDetails = rawStopDetails
+		? {
+				...rawStopDetails,
+				...(typeof rawStopDetails.explanation === "string"
+					? { explanation: maskFallbackCreditTokens(rawStopDetails.explanation, tokens) }
+					: {}),
+				...(typeof rawStopDetails.fallback_credit_token === "string" &&
+				rawStopDetails.fallback_credit_token.length > 0
+					? { fallback_credit_token: "[redacted]" }
+					: {}),
+			}
+		: rawStopDetails;
+	const { requestId, content, refusalTimeline } = reply;
+	return {
+		...sanitized,
+		errorResponse: { message: cleanMessage },
+		reply: {
+			requestId,
+			stopDetails,
+			content: maskFallbackCreditTokensInValue(content, tokens),
+			refusalTimeline,
+		},
 	};
 }
 
@@ -95,8 +207,14 @@ export async function appendRawHttpRequestDumpFor400(
 	error: unknown,
 	dump: RawHttpRequestDump | undefined,
 ): Promise<string> {
-	if (!dump || !shouldDumpRejectedRequest(error)) return message;
-	return writeRequestDump(message, buildHttp400DumpPayload(dump, error, message));
+	if (!dump) return maskFallbackCreditTokens(message, EMPTY_TOKENS);
+	if (!shouldDumpRejectedRequest(error)) {
+		const tokens = new Set<string>();
+		sanitizeFallbackCreditTokenRequestBody(dump.body, tokens);
+		return maskFallbackCreditTokens(message, tokens);
+	}
+	const payload = buildHttp400DumpPayload(dump, error, message);
+	return writeRequestDump(payload.errorResponse.message, payload);
 }
 
 /**
@@ -112,13 +230,9 @@ export async function appendRawHttpRequestDumpForRefusal(
 	dump: RawHttpRequestDump | undefined,
 	reply: AssistantMessage,
 ): Promise<string> {
-	if (!dump) return message;
-	const { requestId, stopDetails, content, refusalTimeline } = reply;
-	return writeRequestDump(message, {
-		...sanitizeDump(dump),
-		errorResponse: { message },
-		reply: { requestId, stopDetails, content, refusalTimeline },
-	});
+	if (!dump) return maskFallbackCreditTokens(message, collectAssistantFallbackCreditTokens(reply));
+	const payload = buildRefusalDumpPayload(dump, message, reply);
+	return writeRequestDump(payload.errorResponse.message, payload);
 }
 
 /**
@@ -300,11 +414,47 @@ export function rewriteClinePassError(errorMessage: string, provider: string): s
 	return errorMessage;
 }
 
-function sanitizeDump(dump: RawHttpRequestDump): RawHttpRequestDump {
+function collectFallbackCreditTokensFromValue(value: unknown, tokens: Set<string>): void {
+	if (typeof value === "string") {
+		if (!value.includes("fallback_credit_token")) return;
+		for (const match of value.matchAll(FALLBACK_CREDIT_TOKEN_JSON_PATTERN)) {
+			const rawToken = match[2];
+			if (rawToken === undefined || rawToken === "[redacted]") continue;
+			try {
+				addFallbackCreditToken(tokens, JSON.parse(`"${rawToken}"`));
+			} catch {
+				addFallbackCreditToken(tokens, rawToken);
+			}
+		}
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) collectFallbackCreditTokensFromValue(item, tokens);
+		return;
+	}
+	if (!isRecord(value)) return;
+	addFallbackCreditToken(tokens, value.fallback_credit_token);
+	for (const item of Object.values(value)) collectFallbackCreditTokensFromValue(item, tokens);
+}
+
+/** Redact credit fields and their echoes from a copied request snapshot, never the outgoing body. */
+export function sanitizeFallbackCreditTokenRequestBody(body: unknown, tokens = new Set<string>()): unknown {
+	collectFallbackCreditTokensFromValue(body, tokens);
+	return maskFallbackCreditTokensInValue(body, tokens);
+}
+
+function prepareSanitizedDump(
+	dump: RawHttpRequestDump,
+	tokens = new Set<string>(),
+): { dump: RawHttpRequestDump; tokens: Set<string> } {
 	return {
-		...dump,
-		url: redactUrlQuery(dump.url),
-		headers: redactHeaders(dump.headers),
+		dump: {
+			...dump,
+			url: redactUrlQuery(dump.url),
+			headers: redactHeaders(dump.headers),
+			body: sanitizeFallbackCreditTokenRequestBody(dump.body, tokens),
+		},
+		tokens,
 	};
 }
 
