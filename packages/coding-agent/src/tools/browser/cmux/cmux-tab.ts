@@ -1,4 +1,3 @@
-import { types } from "node:util";
 import { Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
@@ -1527,9 +1526,8 @@ export class CmuxTab implements InProcessRunTab {
 				: this.#evalScript<boolean>(
 						`(${textMatches.toString()})(null, ${JSON.stringify(source)}, ${JSON.stringify(flags)})`,
 					);
-			// A RegExp can keep the page busy past the deadline; a check begun near it still gets one poll interval.
-			const left = Math.max(100, deadline - Date.now());
-			if (await (types.isRegExp(text) ? withTimeout(check, left, timedOut, signal) : check)) return;
+			// A busy page can answer past the deadline; a check begun near it still gets one poll interval.
+			if (await withTimeout(check, Math.max(100, deadline - Date.now()), timedOut, signal)) return;
 			await untilAborted(signal, () => Bun.sleep(100));
 		}
 		throw timedOut;

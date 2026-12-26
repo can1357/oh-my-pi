@@ -208,7 +208,7 @@ describe("CmuxTab", () => {
 		]);
 	});
 
-	it("ends a RegExp waitForText at its timeout while the page never answers", async () => {
+	it("ends waitForText at its timeout while the page never answers", async () => {
 		const request = () => new Promise<never>(() => {});
 		const tab = new CmuxTab({ client: { request } as never, surfaceId: "s" });
 		expect(await rejectionOf(tab.waitForText(/x/, { timeout: 50 }))).toMatchObject({
