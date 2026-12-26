@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the `ago` format to `TspElapsedProps` for a past moment shown in the viewer's own time zone. It needs a terminal that lists the `ago` feature.
+- Added the `ago` format to `TspElapsedProps` for a past moment shown in the viewer's own time zone. It needs a terminal that lists the `ago` feature. ([#24568](https://github.com/can1357/oh-my-pi/pull/24568) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
 

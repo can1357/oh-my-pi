@@ -4,7 +4,7 @@
 
 ### Added
 
-- `<elapsed>` accepts `at`, the time it started, in place of `age`, and `pinnedNativeFeature(name)` reads a Tern feature once per connection so a row keeps the form it was first drawn in.
+- `<elapsed>` accepts `at`, the time it started, in place of `age`, and `pinnedNativeFeature(name)` reads a Tern feature once per connection so a row keeps the form it was first drawn in. ([#24568](https://github.com/can1357/oh-my-pi/pull/24568) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
