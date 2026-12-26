@@ -4,11 +4,14 @@
 
 ### Added
 
+- Added `tool-redefinition`, which tools a model lets a mid-conversation change define again (`any`, or only ones `added` that way)
+- GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
+- Custom chat models such as `deepseek` no longer lose native tool calls or inherit metadata from a bundled search engine with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24

@@ -1255,6 +1255,38 @@ describe("grammar tool-schema normalization (issue #5914)", () => {
 	});
 });
 
+// Extension and MCP tools built from a discriminated union carry only a root `anyOf`.
+describe("root union tool schemas (issue #24278)", () => {
+	const variant = (op: string) => ({
+		type: "object",
+		properties: { i: { type: "string" }, op: { const: op } },
+		required: ["op", "i"],
+		additionalProperties: false,
+	});
+	const union = { anyOf: [variant("state"), variant("summary")] };
+	const unionTool: Tool = { name: "agency_driver", description: "drive", parameters: union };
+	const wireTools = async (model: Model<"openai-completions">) => {
+		const payload = await capturePayload(model, userContext("go", { tools: [unionTool] }));
+		return payload.tools?.map(tool => tool.function);
+	};
+
+	// Bundled rows carry baked compat, so a rule change reaches them only once models.json is regenerated.
+	it("types the root and keeps every variant for bundled DeepSeek on Stencil", async () => {
+		const model = getBundledModel<"openai-completions">("stencil", "deepseek/deepseek-v4.1-flash");
+		const [unionWire] = (await wireTools(model)) ?? [];
+		expect(unionWire?.parameters).toEqual({ type: "object", ...union });
+		// Strict mode has no form for the typed union.
+		expect(unionWire).not.toHaveProperty("strict");
+	});
+
+	it("leaves the root untyped and strict for DeepSeek's own API, which accepts it", async () => {
+		const model = getBundledModel<"openai-completions">("deepseek", "deepseek-v4-pro");
+		const [unionWire] = (await wireTools(model)) ?? [];
+		expect(unionWire?.parameters).not.toHaveProperty("type");
+		expect(unionWire?.strict).toBe(true);
+	});
+});
+
 describe("mistral prompt_cache_key regression (#15079)", () => {
 	it("sends the session-stable prompt_cache_key unless cache retention is disabled", async () => {
 		expect(mistralSmallLatest.compat.supportsPromptCacheKey).toBe(true);
