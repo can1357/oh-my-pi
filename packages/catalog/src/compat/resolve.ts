@@ -768,6 +768,7 @@ function resolveOpenAIResponsesPolicy(
 		supportsSteering: false,
 		uncachedInstructions: false,
 		supportsAdditionalTools: false,
+		toolRedefinition: undefined,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
 		reasoningEffortMap: {},
@@ -891,6 +892,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsSteering: compat.supportsSteering,
 		uncachedInstructions: compat.uncachedInstructions,
 		supportsAdditionalTools: compat.supportsAdditionalTools,
+		toolRedefinition: compat.toolRedefinition,
 		officialEndpoint: compat.officialEndpoint,
 		harmonyLeakMitigation: compat.harmonyLeakMitigation,
 		cacheControlFormat: compat.cacheControlFormat,
@@ -961,6 +963,7 @@ function resolveAnthropicPolicy(
 		fastMode: undefined,
 		additiveSessionHeader: undefined,
 		disabledThinking: undefined,
+		toolRedefinition: undefined,
 		supportsNoneToolChoice: undefined,
 		streamIdleTimeoutMs: spec.compat?.streamIdleTimeoutMs,
 	};
