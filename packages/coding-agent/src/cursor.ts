@@ -110,6 +110,8 @@ interface CursorExecBridgeOptions {
 	 */
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
+	/** Why a call the model wrote must not run: it has fields the tool no longer has. */
+	staleCallRefusal?: (tool: AgentTool, args: unknown) => string | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
@@ -1299,6 +1301,26 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
 			const message = formatMcpToolErrorMessage(toolName, availableTools);
 			const result = buildToolErrorResult(message);
+			return createToolResultMessage(toolCallId, toolName, result, true);
+		}
+
+		const stale = this.options.staleCallRefusal?.(tool as AgentTool, args);
+		if (stale) {
+			const result = buildToolErrorResult(stale);
+			// The live tool card settles only on the end event, as after a failed validation in `executeTool`.
+			this.options.emitEvent?.({
+				type: "tool_execution_start",
+				toolCallId,
+				toolName,
+				args: omitUndefinedArgs(args),
+			});
+			this.options.emitEvent?.({
+				type: "tool_execution_end",
+				toolCallId,
+				toolName,
+				result: { content: sanitizedContent(result.content), details: result.details },
+				isError: true,
+			});
 			return createToolResultMessage(toolCallId, toolName, result, true);
 		}
 
