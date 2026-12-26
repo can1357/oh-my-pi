@@ -37,6 +37,7 @@ import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
 import * as githubCache from "../../src/tools/github-cache";
 import { Composer } from "../../src/ui/composer/composer";
+import { github } from "../../src/utils/github";
 import { key, sendKey } from "../ui/composer/harness";
 
 type Category = MentionItem["category"];
@@ -408,26 +409,31 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
 		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
+		vi.spyOn(github, "available").mockReturnValue(true);
+		vi.spyOn(githubCache, "getForgeIndexFreshnessSync").mockReturnValue(Date.now());
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
+		const open = { state: "open", author: "tester", updatedAt: "", fetchedAt: 0 } as const;
 		vi.spyOn(githubCache, "readForgeIndexSync").mockReturnValue([
-			{
-				kind: "issue",
-				number: 12,
-				title: "Crash on resume",
-				state: "open",
-				author: "tester",
-				updatedAt: "",
-				fetchedAt: 0,
-			},
+			{ ...open, kind: "issue", number: 12, title: "Crash on resume" },
+			{ ...open, kind: "pr", number: 15, title: "Fix resume crash" },
+			{ ...open, kind: "pr", number: 123, title: "Update docs" },
 		]);
 		const part = new GithubMentionPart(() => "/repo");
-		// One async pass resolves the repo and reads the index; sync queries are deterministic after.
-		await part.queryAsync(ask("@git:#12"), signal(), () => {});
-		expect(inserts(part.querySync(ask("@git:#12")))).toEqual(["issue://12"]);
-		// Unknown to the index: both kinds stay candidates.
-		expect(inserts(part.querySync(ask("@git:#99")))).toEqual(["pr://99", "issue://99"]);
-		expect(inserts(part.querySync(ask("@git:pr:")))).toEqual([]);
-		expect(inserts(part.querySync(ask("@git:issue:")))).toEqual(["issue://12"]);
+		// Resolve the repo with a fresh index and a query too short for live search.
+		await part.queryAsync(ask("@git:pr:"), signal(), () => {});
+		const suggestions = (text: string) => inserts(part.querySync(ask(text)));
+		expect(suggestions("@git:pr:")).toEqual(["pr://123", "pr://15"]);
+		expect(suggestions("@git:issue:")).toEqual(["issue://12"]);
+		expect(suggestions("@git:#12")).toEqual(["issue://12", "pr://123"]);
+		expect(suggestions("@git:pr:12")).toEqual(["pr://123"]);
+		expect(suggestions("@git:issue:15")).toEqual([]);
+		expect(suggestions("@git:issue:12")).toEqual(["issue://12"]);
+		expect(suggestions("@git:pr:15")).toEqual(["pr://15"]);
+		expect(suggestions("#15")).toEqual(["pr://15"]);
+		expect(suggestions("@git:#99")).toEqual(["pr://99", "issue://99"]);
+		expect(suggestions("#99")).toEqual(["pr://99", "issue://99"]);
+		expect(suggestions("@git:pr:99")).toEqual(["pr://99"]);
+		expect(suggestions("@git:issue:99")).toEqual(["issue://99"]);
 	});
 });
 
