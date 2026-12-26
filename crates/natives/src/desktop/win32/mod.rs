@@ -350,6 +350,7 @@ mod tests {
 
 	const USER: &str = "omp test: user window";
 	const TARGET: &str = "omp test: takeover target";
+	const OPENED: &str = "omp test: opened window";
 	/// Set for the copy of this test binary that hosts the windows.
 	const HOST: &str = "OMP_TAKEOVER_TEST_WINDOWS";
 
@@ -359,6 +360,8 @@ mod tests {
 	const HANG: u32 = WM_APP;
 	/// The target's Return moves the foreground to `wParam`.
 	const RETURN_TO: u32 = WM_APP + 1;
+	/// The target's Return opens another window of its process in front.
+	const RETURN_OPENS: u32 = WM_APP + 2;
 
 	/// Two top-level edit windows in another process, as another app's would
 	/// be: the user's window and the takeover target, each on its own thread.
@@ -494,12 +497,17 @@ mod tests {
 		fn pump() {
 			let mut hang = 0;
 			let mut return_to = std::ptr::null_mut();
+			let mut return_opens = false;
 			// SAFETY: `message` is writable for each call.
 			unsafe {
 				let mut message: MSG = std::mem::zeroed();
 				while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
 					if message.message == HANG {
 						hang = message.wParam as u64;
+						continue;
+					}
+					if message.message == RETURN_OPENS {
+						return_opens = true;
 						continue;
 					}
 					if message.message == RETURN_TO {
@@ -515,6 +523,13 @@ mod tests {
 						&& !return_to.is_null()
 					{
 						SetForegroundWindow(return_to);
+					}
+					if message.message == WM_KEYDOWN
+						&& message.wParam == usize::from(VK_RETURN)
+						&& return_opens
+					{
+						return_opens = false;
+						SetForegroundWindow(create(OPENED));
 					}
 					TranslateMessage(&message);
 					DispatchMessageW(&message);
@@ -733,6 +748,51 @@ mod tests {
 			control::take_focus_return().map(|r| (r.handed_back, r.previous_pid, r.front_pid)),
 			Some((false, pid, pid))
 		);
+	}
+
+	/// Types a Return in takeover into the target, which answers `message` with
+	/// `wparam`, starting with the user's window in front.
+	fn takeover_return(windows: &Windows, message: u32, wparam: usize) -> CoreResult<()> {
+		let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();
+		// SAFETY: both handles belong to the test host and the message carries
+		// no pointer.
+		unsafe {
+			PostMessageW(windows.target, message, wparam, 0);
+			SetForegroundWindow(windows.user);
+		}
+		assert!(
+			window::wait_for_foreground(windows.user, Duration::from_secs(2)).unwrap(),
+			"this process cannot take the foreground; run it from a focused terminal"
+		);
+		backend.type_text(
+			&Target::Window((windows.target as usize).to_string()),
+			"\n",
+			DeliveryMode::ForegroundReturnFocus,
+			&CancellationSource::default().token(),
+		)
+	}
+
+	#[test]
+	#[ignore = "moves the foreground between windows it opens; run with --ignored from a focused \
+	            terminal in a signed-in desktop session"]
+	fn takeover_hands_the_foreground_back_only_from_a_window_its_input_opened() {
+		let other = Windows::open();
+		let windows = Windows::open();
+		// SAFETY: no preconditions.
+		let front = || unsafe { GetForegroundWindow() };
+		takeover_return(&windows, RETURN_OPENS, 0).unwrap();
+		assert_eq!(front(), windows.user);
+
+		// A window the user could have switched to stays in front: the one of
+		// the same app that is there now, or another app's.
+		// SAFETY: the title is NUL-terminated and outlives the call.
+		let opened = unsafe { FindWindowW(std::ptr::null(), wide(OPENED).as_ptr()) };
+		assert!(!opened.is_null());
+		for window in [opened, other.user] {
+			let error = takeover_return(&windows, RETURN_TO, window as usize).unwrap_err();
+			assert_eq!(error.code, ErrorCode::InputFailed, "{error}");
+			assert_eq!(front(), window);
+		}
 	}
 
 	/// 240 characters, each block numbered so a dropped one shows.

@@ -1079,6 +1079,9 @@ mod foreground {
 		previous: HWND,
 		target:   HWND,
 		settle:   Duration,
+		/// The user's newest input and the target application's windows when the
+		/// takeover began sending.
+		began:    Option<(Option<Duration>, window::AppWindows)>,
 		armed:    bool,
 	}
 
@@ -1098,7 +1101,7 @@ mod foreground {
 					"cannot save the current foreground window; no input was sent",
 				));
 			}
-			let mut guard = Self { previous, target, settle, armed: true };
+			let mut guard = Self { previous, target, settle, began: None, armed: true };
 			let activation = activity::activated(|| {
 				if previous != target {
 					let _ = window::activate(target)?;
@@ -1121,15 +1124,40 @@ mod foreground {
 			let result = control::check()
 				.and_then(|()| ensure_foreground(self.target))
 				.and_then(|()| {
-					let _watch = UserWatch::enter(activity::last_input()?);
+					let baseline = activity::last_input()?;
+					self.began = window::AppWindows::of(self.target).map(|app| (baseline, app));
+					let _watch = UserWatch::enter(baseline);
 					operation(self.target)
 				});
 			// Preserve the target's consumption window after any delivery, even
 			// a partial one; a cancel during it leaves sent input reported sent.
 			control::settle(self.settle);
-			let restored = self.restore();
+			let mut restored = self.restore();
 			self.report(restored.is_ok());
+			if result.is_ok()
+				&& let Err(error) = &mut restored
+			{
+				error.message.insert_str(0, "the input was sent, but ");
+			}
 			super::completed(result, restored)
+		}
+
+		/// Whether the input, not the user, moved the foreground to `front`: the
+		/// target's process opened that window since the takeover began sending,
+		/// or the input closed the target the user already had in front. The
+		/// user's input since then rules it out, but Windows dates input in
+		/// ticks, so the user's within a tick of OMP's reads as OMP's: its
+		/// absence never clears a window that was there before. A window the
+		/// user opens in the target within such a tick, or asked for before the
+		/// takeover, still reads as the input's.
+		fn moved_by_input(&self, front: HWND) -> bool {
+			let Some((baseline, app)) = &self.began else {
+				return false;
+			};
+			// SAFETY: IsWindow validates the previously observed handle.
+			let closed = self.previous == self.target && unsafe { IsWindow(self.target) } == 0;
+			(closed || app.opened_since(front))
+				&& activity::last_input().is_ok_and(|newest| newest == *baseline)
 		}
 
 		/// Records for the host where the takeover left the foreground, read
@@ -1165,9 +1193,16 @@ mod foreground {
 				// null.
 				let owner = unsafe { GetAncestor(current, GA_ROOTOWNER) };
 				if current != self.target && owner != self.target {
-					return Err(DesktopError::input_failed(
-						"foreground changed during takeover; left the newly active window untouched",
-					));
+					if !self.moved_by_input(current) {
+						return Err(DesktopError::input_failed(
+							"foreground changed during takeover; left the newly active window untouched",
+						));
+					}
+					// The user was already in the target, so there is no other
+					// window to hand back; the one in front now stays there.
+					if self.previous == self.target {
+						return Ok(());
+					}
 				}
 				// SAFETY: IsWindow validates the previously observed handle.
 				if unsafe { IsWindow(self.previous) } == 0 {
@@ -1916,7 +1951,8 @@ mod foreground {
 			let target = unsafe { GetDesktopWindow() };
 			assert_ne!(previous, target);
 			let called = Cell::new(false);
-			let guard = ForegroundGuard { previous, target, settle: Duration::ZERO, armed: true };
+			let guard =
+				ForegroundGuard { previous, target, settle: Duration::ZERO, began: None, armed: true };
 			let result = guard.run(|_| {
 				called.set(true);
 				Ok(())
