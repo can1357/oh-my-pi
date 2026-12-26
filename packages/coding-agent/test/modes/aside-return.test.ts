@@ -21,6 +21,7 @@ import {
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import {
 	BTW_INJECT_MESSAGE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -1187,10 +1188,10 @@ describe("undecided asides return to the prompt once", () => {
 		},
 	);
 
-	/** Sends "held note" with Enter and waits until it is held for a second one. */
-	async function hold(): Promise<{ sent: Promise<void> }> {
-		const sent = Promise.resolve(h.mode.composer.onSubmit?.("held note", ["held note"]));
-		await h.term.waitFor(() => /held note[^]*Enter again to steer/.test(h.term.screen().join("\n")));
+	/** Sends `text` with Enter and waits until it is held for a second one. */
+	async function hold(text = "held note"): Promise<{ sent: Promise<void> }> {
+		const sent = Promise.resolve(h.mode.composer.onSubmit?.(text, [text]));
+		await h.term.waitFor(() => new RegExp(`${text}[^]*Enter again to steer`).test(h.term.screen().join("\n")));
 		return { sent };
 	}
 
@@ -1336,9 +1337,9 @@ describe("undecided asides return to the prompt once", () => {
 		return { entered: entered.promise, release: gate.resolve };
 	}
 
-	/** Steers "held note" from aside mode with a second Enter. */
-	async function steerAside(): Promise<void> {
-		const { sent } = await hold();
+	/** Steers `text` from aside mode with a second Enter. */
+	async function steerAside(text?: string): Promise<void> {
+		const { sent } = await hold(text);
 		await h.mode.composer.onSubmit?.("", []);
 		await sent;
 		await h.term.waitFor(queuedNote);
@@ -1372,6 +1373,49 @@ describe("undecided asides return to the prompt once", () => {
 		expect(JSON.stringify(h.session.messages)).not.toContain("note");
 		expect(mainRequests).toHaveLength(1);
 	});
+
+	it.each(["/new", "quit", "Esc"])(
+		"on %s, for one the run took for its next request before a later one was taken back",
+		async how => {
+			await takenAside();
+			await steerAside("later note");
+			h.mode.handleDequeue();
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(joined("later note", "my draft"));
+			if (how === "Esc") {
+				new InputController(h.mode).restoreQueuedMessagesToEditor({ abort: true });
+				await idle();
+			}
+			const draft = how === "Esc" ? h.mode.composer.text() : await leave(how);
+			expect(draft).toBe(joined("held note", "later note", "my draft"));
+			expect(JSON.stringify(h.session.messages)).not.toContain("held note");
+			expect(mainRequests).toHaveLength(1);
+		},
+	);
+
+	it.each(["a failed flush drops what it queued", "plan mode ends with its rules queued"])(
+		"on /new, for one the run took for its next request before %s",
+		async how => {
+			await takenAside();
+			const { agent } = h.session;
+			if (how === "plan mode ends with its rules queued") {
+				agent.steer({
+					role: "custom",
+					customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+					content: "Plan only.",
+					display: false,
+					timestamp: Date.now(),
+				});
+				h.session.setPlanModeState(undefined);
+			} else {
+				await h.session.steer("flushed note");
+				h.session.dropQueuedMessages(agent.peekSteeringQueue());
+			}
+			expect(agent.hasQueuedMessages()).toBe(false);
+			await h.term.settle();
+			expect(await leave("/new")).toBe(joined("held note", "my draft"));
+		},
+	);
 
 	it("on quit, for one the run took for its next request, which it no longer sends", async () => {
 		const { release } = await takenAside();

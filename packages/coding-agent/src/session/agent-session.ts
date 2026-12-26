@@ -2693,12 +2693,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const followUp = this.agent.peekFollowUpQueue();
 		const cards = [...steering, ...followUp].filter(isAdvisorCard);
 		if (cards.length === 0) return [];
-		this.agent.replaceQueues(
-			steering.filter(m => !isAdvisorCard(m)),
-			followUp.filter(m => !isAdvisorCard(m)),
-		);
-		this.#reconcileQueuedMessageDrain();
+		this.#filterQueues(m => !isAdvisorCard(m));
 		return cards;
+	}
+
+	/**
+	 * Keep only the queued messages `keep` accepts. Unlike `agent.replaceQueues`, input the run already took for its
+	 * next request stays with it, so its sender still knows it is on its way.
+	 */
+	#filterQueues(keep: (message: AgentMessage) => boolean): void {
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		const keptSteering = steering.filter(keep);
+		const keptFollowUp = followUp.filter(keep);
+		if (keptSteering.length === steering.length && keptFollowUp.length === followUp.length) return;
+		if (keptSteering.length !== steering.length) this.agent.replaceQueue("steering", keptSteering);
+		if (keptFollowUp.length !== followUp.length) this.agent.replaceQueue("followUp", keptFollowUp);
+		this.#reconcileQueuedMessageDrain();
 	}
 
 	/** Remove the queued messages an abort must not auto-resume on and return them in queue
@@ -2712,11 +2723,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const followUp = this.agent.peekFollowUpQueue();
 		const extracted = [...steering, ...followUp].filter(interrupted);
 		if (extracted.length === 0) return [];
-		this.agent.replaceQueues(
-			steering.filter(m => !interrupted(m)),
-			followUp.filter(m => !interrupted(m)),
-		);
-		this.#reconcileQueuedMessageDrain();
+		this.#filterQueues(m => !interrupted(m));
 		return extracted;
 	}
 
@@ -10767,14 +10774,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const historyChanged = filtered.length !== messages.length;
 		if (historyChanged) this.agent.replaceMessages(filtered);
 
-		const steering = this.agent.peekSteeringQueue();
-		const followUp = this.agent.peekFollowUpQueue();
-		const filteredSteering = steering.filter(message => !isModeContext(message));
-		const filteredFollowUp = followUp.filter(message => !isModeContext(message));
-		if (filteredSteering.length !== steering.length || filteredFollowUp.length !== followUp.length) {
-			this.agent.replaceQueues(filteredSteering, filteredFollowUp);
-			this.#reconcileQueuedMessageDrain();
-		}
+		this.#filterQueues(message => !isModeContext(message));
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isModeContext(message));
 
 		if (!historyChanged) return;
@@ -14457,9 +14457,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dropQueuedMessages(messages: Iterable<AgentMessage>): void {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
-		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
-		this.#reconcileQueuedMessageDrain();
+		this.#filterQueues(message => !dropped.has(message));
 	}
 
 	/**
@@ -14551,14 +14549,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fromSteer = lastUserIndex(steering);
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
-			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
+			this.agent.replaceQueue("steering", this.#withoutQueuedUserMessage(steering, fromSteer));
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "steering" };
 		}
 		const fromFollowUp = lastUserIndex(followUp);
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
-			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			this.agent.replaceQueue("followUp", this.#withoutQueuedUserMessage(followUp, fromFollowUp));
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
 		}
