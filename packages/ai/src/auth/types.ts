@@ -1639,8 +1639,14 @@ export interface ResetsApi {
 	redeem(options: RedeemResetCreditOptions): Promise<ResetCreditRedeemOutcome>;
 }
 
-/** Persisted credential rate-limit block operations. */
+/** Persisted and effective credential rate-limit block operations. */
 export interface BlocksApi {
+	/**
+	 * Effective deadline of one exact block scope for a credential (merged across
+	 * in-memory backoffs and persisted rows, without unscoped or protected scopes).
+	 * Store read failures are best-effort so local backoffs still apply.
+	 */
+	scopeBlockedUntil(credentialId: number, providerKey: string, blockScope: string): number | undefined;
 	/**
 	 * Broker-server seam: list non-expired persisted blocks for snapshot entries.
 	 */

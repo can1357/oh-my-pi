@@ -334,6 +334,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			return storage.resets.redeem({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
 
+		"blocks.scopeBlockedUntil": (storage, credentialId, providerKey, blockScope) =>
+			storage.blocks.scopeBlockedUntil(credentialId, providerKey, blockScope),
 		"blocks.list": (storage, credentialIds) => storage.blocks.list(credentialIds),
 		"blocks.upsert": (storage, block) => storage.blocks.upsert(block),
 		"blocks.delete": (storage, credentialId, providerKey, blockScope) =>

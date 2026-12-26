@@ -15,7 +15,6 @@ import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
 import {
-	actionableDisables,
 	annotateUsagePolicy,
 	buildRedactionMap,
 	collectHistoryIdentityStrings,
@@ -25,6 +24,7 @@ import {
 	runUsageCommand,
 	type UsagePolicyDiagnosticsOptions,
 } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
+import { actionableDisables } from "@oh-my-pi/pi-coding-agent/config/auth-diagnostics";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetAccountLockKey } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
