@@ -9,19 +9,20 @@
 
 use std::{
 	borrow::Cow,
-	collections::{HashMap, hash_map::Entry},
+	collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
 	fs::File,
 	io::{Read, Seek, SeekFrom},
 	iter::Peekable,
 	path::Path,
 	str::Chars,
-	sync::{LazyLock, OnceLock},
+	sync::{Arc, LazyLock, OnceLock, Weak},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fontdue::{Font, FontSettings, Metrics};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use parking_lot::Mutex;
 use resvg::usvg::fontdb::{FaceInfo, ID, Source, Stretch, Style, Weight};
 use ttf_parser::{Face, PlatformId, Tag, cmap};
 
@@ -69,23 +70,42 @@ static BUNDLED_FONT: LazyLock<Box<[u8]>> = LazyLock::new(|| {
 		.into_boxed_slice()
 });
 
+/// One face with only the outlines some text needs. `fontdue` expands every
+/// glyph the `cmap` maps when it parses a font: a CJK face costs 60-230 MiB
+/// that way, for the few hundred characters a transcript uses. Loaded faces
+/// are dropped after use; parsing a subset again takes tens of milliseconds.
 struct LoadedFace {
-	font: Font,
+	font:  Font,
+	/// Characters this face was loaded for, mapped or not.
+	chars: HashSet<char>,
 	/// `cmap` bytes copied from the same font snapshot as `font`, so lookup IDs
 	/// stay aligned with `font`'s glyph table even if the file changes on disk.
-	cmap: Box<[u8]>,
+	cmap:  Box<[u8]>,
 }
 
 impl LoadedFace {
-	fn parse(data: &[u8], collection_index: u32) -> Option<Self> {
-		let cmap = cmap_table(data, collection_index)?;
+	fn parse(mut data: Vec<u8>, collection_index: u32, chars: HashSet<char>) -> Option<Self> {
+		let cmap = cmap_table(&data, collection_index)?;
+		let subtable = cmap::Table::parse(&cmap).and_then(select_unicode_subtable)?;
+		// `M` sets the narrow cell scale (see `render_indexed`).
+		let glyphs: BTreeMap<_, _> = chars
+			.iter()
+			.copied()
+			.chain(['M'])
+			.filter_map(|ch| Some((ch, unicode_glyph_index(subtable, ch)?)))
+			.collect();
+		replace_cmap(&mut data, collection_index, &glyphs)?;
 		let font = Font::from_bytes(data, FontSettings {
 			collection_index,
 			load_substitutions: false,
 			..FontSettings::default()
 		})
 		.ok()?;
-		Some(Self { font, cmap })
+		Some(Self { font, chars, cmap })
+	}
+
+	fn subtable(&self) -> Option<cmap::Subtable<'_>> {
+		cmap::Table::parse(&self.cmap).and_then(select_unicode_subtable)
 	}
 }
 
@@ -97,39 +117,88 @@ fn cmap_table(data: &[u8], collection_index: u32) -> Option<Box<[u8]>> {
 		.map(Box::from)
 }
 
+/// Point the face's `cmap` record at an appended table that maps only `glyphs`.
+fn replace_cmap(data: &mut Vec<u8>, index: u32, glyphs: &BTreeMap<char, u16>) -> Option<()> {
+	let be32 = |data: &[u8], at: usize| {
+		let bytes = data.get(at..)?.first_chunk::<4>()?;
+		usize::try_from(u32::from_be_bytes(*bytes)).ok()
+	};
+	let face = if data.starts_with(b"ttcf") {
+		be32(data, 12 + 4 * index as usize)?
+	} else {
+		0
+	};
+	let tables = usize::from(u16::from_be_bytes(*data.get(face + 4..)?.first_chunk()?));
+	let record = (0..tables)
+		.map(|table| face + 12 + 16 * table)
+		.find(|&at| data.get(at..at + 4) == Some(b"cmap"))?;
+
+	// One Windows full-repertoire subtable (3, 10) in format 12, one group per
+	// character.
+	let mut table = Vec::with_capacity(28 + 12 * glyphs.len());
+	for half in [0u16, 1, 3, 10, 0, 12, 12, 0] {
+		table.extend(half.to_be_bytes());
+	}
+	for word in [16 + 12 * glyphs.len(), 0, glyphs.len()] {
+		table.extend(u32::try_from(word).ok()?.to_be_bytes());
+	}
+	for (&ch, &glyph) in glyphs {
+		for word in [ch as u32, ch as u32, u32::from(glyph)] {
+			table.extend(word.to_be_bytes());
+		}
+	}
+	data.resize(data.len().next_multiple_of(4), 0);
+	let offset = u32::try_from(data.len()).ok()?;
+	data[record + 8..record + 12].copy_from_slice(&offset.to_be_bytes());
+	data[record + 12..record + 16].copy_from_slice(&u32::try_from(table.len()).ok()?.to_be_bytes());
+	data.append(&mut table);
+	Some(())
+}
+
 enum FaceSource {
 	Installed(ID),
-	Bundled,
+	Embedded(&'static LazyLock<Box<[u8]>>),
 }
 
 impl FaceSource {
 	fn cmap(&self) -> Option<Box<[u8]>> {
 		match *self {
 			Self::Installed(id) => read_cmap(id),
-			Self::Bundled => cmap_table(&BUNDLED_FONT, 0),
+			Self::Embedded(data) => cmap_table(data, 0),
 		}
 	}
 
-	fn load(&self) -> Option<LoadedFace> {
-		match *self {
-			Self::Installed(id) => system_font_db()
-				.with_face_data(id, LoadedFace::parse)
-				.flatten(),
-			Self::Bundled => LoadedFace::parse(&BUNDLED_FONT, 0),
-		}
+	/// The face with the outlines of `chars`; characters it does not map are
+	/// left out.
+	fn load(&self, chars: HashSet<char>) -> Option<LoadedFace> {
+		let (data, index) = match *self {
+			Self::Installed(id) => {
+				let (source, index) = system_font_db().face_source(id)?;
+				let data = match source {
+					Source::File(path) => std::fs::read(path).ok()?,
+					Source::Binary(data) => (*data).as_ref().to_vec(),
+				};
+				(data, index)
+			},
+			Self::Embedded(data) => (data.to_vec(), 0),
+		};
+		LoadedFace::parse(data, index, chars)
 	}
 }
 
 struct CandidateFace {
-	source:   FaceSource,
-	/// Reject non-covering faces without loading all of their glyph outlines.
-	cmap:     OnceLock<Option<Box<[u8]>>>,
-	outlines: OnceLock<Option<LoadedFace>>,
+	source: FaceSource,
+	/// Reject non-covering faces without loading glyph outlines.
+	cmap:   OnceLock<Option<Box<[u8]>>>,
+	/// Whether each mapped character checked so far has a paintable outline.
+	inked:  Mutex<HashMap<char, bool>>,
+	/// The last face loaded for rendering, while a frame still uses it.
+	shared: Mutex<Weak<LoadedFace>>,
 }
 
 impl CandidateFace {
-	const fn new(source: FaceSource) -> Self {
-		Self { source, cmap: OnceLock::new(), outlines: OnceLock::new() }
+	fn new(source: FaceSource) -> Self {
+		Self { source, cmap: OnceLock::new(), inked: Mutex::default(), shared: Mutex::default() }
 	}
 
 	fn covers(&self, chars: &[char]) -> bool {
@@ -149,16 +218,55 @@ impl CandidateFace {
 			return false;
 		}
 
-		let Some(loaded) = self.outlines.get_or_init(|| self.source.load()).as_ref() else {
-			return false;
-		};
-		let Some(subtable) = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)
-		else {
-			return false;
-		};
-		chars
+		let mut inked = self.inked.lock();
+		let unchecked: HashSet<_> = chars
 			.iter()
-			.all(|&ch| glyph_metrics(&loaded.font, subtable, ch).is_some())
+			.copied()
+			.filter(|ch| !inked.contains_key(ch))
+			.collect();
+		if !unchecked.is_empty() {
+			let Some(loaded) = self.source.load(unchecked) else {
+				return false;
+			};
+			let Some(subtable) = loaded.subtable() else {
+				return false;
+			};
+			inked.extend(
+				loaded
+					.chars
+					.iter()
+					.map(|&ch| (ch, glyph_metrics(&loaded.font, subtable, ch).is_some())),
+			);
+		}
+		chars.iter().all(|ch| inked[ch])
+	}
+
+	/// The face with the outlines of `chars`, shared with a frame now rendering
+	/// when that frame loaded all of them. Frames load one at a time, so they
+	/// never hold more than one copy of the font file.
+	fn loaded(&self, chars: HashSet<char>) -> Option<Arc<LoadedFace>> {
+		let mut shared = self.shared.lock();
+		if let Some(loaded) = shared.upgrade()
+			&& chars.is_subset(&loaded.chars)
+		{
+			return Some(loaded);
+		}
+		let loaded = Arc::new(self.source.load(chars)?);
+		*shared = Arc::downgrade(&loaded);
+		Some(loaded)
+	}
+
+	fn render(&self, text: &str, params: &RenderParams<'_>) -> Result<Latin1String> {
+		let rendered = self
+			.loaded(text.chars().filter(|&ch| needs_glyph(ch)).collect())
+			.ok_or_else(|| Error::from_reason("Snapcompact font can no longer be read"))
+			.and_then(|loaded| render_png_with_face(text, params, &loaded));
+		if rendered.is_err() {
+			// The file may have changed since `covers` read it: check it again
+			// before choosing this face for another transcript.
+			self.inked.lock().clear();
+		}
+		rendered
 	}
 }
 
@@ -242,7 +350,7 @@ static CANDIDATE_FACES: LazyLock<CandidateFaces> = LazyLock::new(|| {
 		faces: installed
 			.into_iter()
 			.map(|face| FaceSource::Installed(face.id))
-			.chain([FaceSource::Bundled])
+			.chain([FaceSource::Embedded(&BUNDLED_FONT)])
 			.map(CandidateFace::new)
 			.collect(),
 		latin_order,
@@ -877,7 +985,7 @@ pub struct SnapcompactRenderOptions {
 /// face when one does, else the bundled `DejaVu Sans Mono` subset.
 ///
 /// Runs on a worker: the first call reads every installed face's `cmap` and
-/// parses covering faces' outlines. The caller supplies distinct scalars,
+/// checks covering faces' outlines. The caller supplies distinct scalars,
 /// without synthetic markers or controls.
 #[napi(ts_return_type = "Promise<number | null>")]
 pub fn resolve_snapcompact_font(chars: String) -> task::Promise<Option<u32>> {
@@ -936,14 +1044,9 @@ fn render_snapcompact_png_sync(
 			"Frame size {size} cannot fit a {target_w}x{target_h} cell grid (repeat {repeat})"
 		)));
 	}
-	let (font, subtable) = CANDIDATE_FACES
+	let face = CANDIDATE_FACES
 		.faces
 		.get(options.font_id as usize)
-		.and_then(|face| {
-			let loaded = face.outlines.get()?.as_ref()?;
-			let subtable = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)?;
-			Some((&loaded.font, subtable))
-		})
 		.ok_or_else(|| {
 			Error::from_reason(format!("Unknown snapcompact font ID {}", options.font_id))
 		})?;
@@ -954,7 +1057,7 @@ fn render_snapcompact_png_sync(
 		black_ink,
 		wide_cells: options.wide_cells.unwrap_or(true),
 	};
-	render_png_with_face(&text, &params, font, subtable)
+	face.render(&text, &params)
 }
 
 struct RenderParams<'a> {
@@ -968,9 +1071,12 @@ struct RenderParams<'a> {
 fn render_png_with_face(
 	text: &str,
 	params: &RenderParams<'_>,
-	font: &Font,
-	subtable: cmap::Subtable<'_>,
+	face: &LoadedFace,
 ) -> Result<Latin1String> {
+	let font = &face.font;
+	let subtable = face
+		.subtable()
+		.ok_or_else(|| Error::from_reason("Snapcompact font has no Unicode cmap"))?;
 	let mut glyphs = HashMap::new();
 	for ch in text.chars().filter(|&ch| needs_glyph(ch)) {
 		if let Entry::Vacant(entry) = glyphs.entry(ch) {
@@ -1113,18 +1219,13 @@ mod tests {
 	#[test]
 	fn bundled_face_draws_transcripts_without_installed_fonts() {
 		// A fontless system's only candidate: the face after every installed one.
-		let face = CandidateFace::new(FaceSource::Bundled);
+		let face = CandidateFace::new(FaceSource::Embedded(&BUNDLED_FONT));
 		let text = "?Az09~éß€αΣЖ→≈≤±×µ°…“”—•─│▒■";
 		assert!(face.covers(&text.chars().collect::<Vec<_>>()));
 		assert!(!face.covers(&['漢']));
 		let loaded = face
-			.outlines
-			.get()
-			.and_then(Option::as_ref)
+			.loaded(text.chars().collect())
 			.expect("covering face loads");
-		let subtable = cmap::Table::parse(&loaded.cmap)
-			.and_then(select_unicode_subtable)
-			.expect("bundled face has a Unicode cmap");
 		let grid = Grid { cols: 16, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
 		let params = RenderParams {
 			size:       128,
@@ -1133,11 +1234,150 @@ mod tests {
 			black_ink:  true,
 			wide_cells: true,
 		};
-		let encoded = render_png_with_face(text, &params, &loaded.font, subtable).expect("render");
+		let encoded = render_png_with_face(text, &params, &loaded).expect("render");
 		let png = image::load_from_memory(&STANDARD.decode(&*encoded).expect("base64 PNG"))
 			.expect("decode PNG")
 			.into_rgb8();
 		assert!((0..16).any(|y| (8..16).any(|x| png.get_pixel(x, y).0 != PALETTE[0])));
+	}
+
+	#[test]
+	fn a_loaded_face_holds_only_requested_outlines_and_draws_them_unchanged() {
+		// Expanding every glyph of a CJK face keeps 60-230 MiB resident.
+		let text = "Az09~éαΣЖ→≈•─│▒";
+		let grid = Grid { cols: 16, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
+		let params = RenderParams {
+			size:       128,
+			grid:       &grid,
+			doc:        false,
+			black_ink:  true,
+			wide_cells: true,
+		};
+		let expanded = |data: &[u8], collection_index| LoadedFace {
+			font:  Font::from_bytes(data, FontSettings {
+				collection_index,
+				load_substitutions: false,
+				..FontSettings::default()
+			})
+			.expect("font parses"),
+			chars: HashSet::new(),
+			cmap:  cmap_table(data, collection_index).expect("font has a cmap"),
+		};
+		let loaded = FaceSource::Embedded(&BUNDLED_FONT)
+			.load(text.chars().collect())
+			.expect("subset loads");
+		assert_eq!(
+			&*render_png_with_face(text, &params, &loaded).expect("subset renders"),
+			&*render_png_with_face(text, &params, &expanded(&BUNDLED_FONT, 0)).expect("full renders"),
+		);
+		let subtable = loaded.subtable().expect("Unicode cmap");
+		assert!(glyph_metrics(&loaded.font, subtable, 'A').is_some());
+		assert!(glyph_metrics(&loaded.font, subtable, 'Q').is_none(), "'Q' was not requested");
+
+		// A collection keeps each face's directory at its own offset.
+		let cmap = fmt12_subtable(&[(0x004d, 0x004d, 2), (0x00b7, 0x00b7, 1)]);
+		let face = build_test_ttf(build_cmap(&[(3, 10, cmap)]));
+		let mut collection = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec();
+		let base = collection.len();
+		collection.extend(&face);
+		for table in 0..usize::from(u16::from_be_bytes([face[4], face[5]])) {
+			let at = base + 12 + 16 * table + 8;
+			let offset = u32::from_be_bytes(collection[at..at + 4].try_into().expect("four bytes"));
+			collection[at..at + 4].copy_from_slice(&(offset + base as u32).to_be_bytes());
+		}
+		assert_eq!(
+			&*render_png_with_face("·", &params, &expanded(&collection, 0)).expect("full renders"),
+			&*render_png_with_face(
+				"·",
+				&params,
+				&LoadedFace::parse(collection, 0, HashSet::from(['·']))
+					.expect("collection subset loads"),
+			)
+			.expect("subset renders"),
+		);
+	}
+
+	#[test]
+	fn a_frame_loads_its_own_characters_whatever_was_checked_before() {
+		let face = CandidateFace::new(FaceSource::Embedded(&BUNDLED_FONT));
+		// Other transcripts asked about these; none of them asked about 'Q'.
+		assert!(face.covers(&['A', 'B']));
+		let has = |loaded: &LoadedFace, ch| {
+			let subtable = loaded.subtable().expect("Unicode cmap");
+			glyph_metrics(&loaded.font, subtable, ch).is_some()
+		};
+
+		let first = face.loaded(HashSet::from(['A'])).expect("face loads");
+		assert!(has(&first, 'A') && !has(&first, 'B'));
+		let shared = face.loaded(HashSet::from(['A'])).expect("face loads");
+		assert!(Arc::ptr_eq(&first, &shared));
+
+		// A disjoint frame starting while the first still draws takes nothing
+		// over.
+		let second = face.loaded(HashSet::from(['Q'])).expect("face loads");
+		assert!(has(&second, 'Q') && !has(&second, 'A'));
+
+		drop((first, shared, second));
+		assert!(face.shared.lock().upgrade().is_none(), "outlines stay resident");
+	}
+
+	#[test]
+	fn coverage_accepts_exactly_the_glyphs_the_renderer_can_paint() {
+		static FONT: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+			let cmap = fmt12_subtable(&[
+				(0x004d, 0x004d, 2),
+				(0x2e3b, 0x2e3b, WIDE_GLYPH),
+				(0x1f600, 0x1f600, BLANK_GLYPH),
+			]);
+			build_test_ttf(build_cmap(&[(3, 10, cmap)])).into_boxed_slice()
+		});
+		let face = CandidateFace::new(FaceSource::Embedded(&FONT));
+		// Its width does not fit the `i16` coordinates it is stored with.
+		assert!(face.covers(&['M', '\u{2e3b}']));
+		assert!(!face.covers(&['M', '😀']), "mapped, but nothing to paint");
+		assert!(!face.covers(&['M', 'A']), "not mapped");
+		// One rejected character does not reject the others.
+		assert!(face.covers(&['M', '\u{2e3b}']));
+	}
+
+	#[test]
+	fn a_face_whose_file_changed_is_checked_again_after_a_failed_render() {
+		static WITHOUT_A: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+			let cmap = fmt12_subtable(&[(0x004d, 0x004d, 2)]);
+			build_test_ttf(build_cmap(&[(3, 10, cmap)])).into_boxed_slice()
+		});
+		static UNREADABLE: LazyLock<Box<[u8]>> = LazyLock::new(Box::default);
+		let grid = Grid { cols: 8, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
+		let params = RenderParams {
+			size:       64,
+			grid:       &grid,
+			doc:        false,
+			black_ink:  true,
+			wide_cells: true,
+		};
+		// What `covers` had recorded while the file still drew 'A'.
+		let before_the_change = |data| {
+			let face = CandidateFace::new(FaceSource::Embedded(data));
+			let cmap = fmt12_subtable(&[(0x0041, 0x0041, 1), (0x004d, 0x004d, 2)]);
+			face
+				.cmap
+				.set(Some(build_cmap(&[(3, 10, cmap)]).into()))
+				.expect("cmap is unset");
+			face.inked.lock().extend([('A', true), ('M', true)]);
+			face
+		};
+
+		let changed = before_the_change(&WITHOUT_A);
+		assert!(changed.covers(&['A']));
+		assert!(changed.render("A", &params).is_err());
+		assert!(!changed.covers(&['A']), "another face must be chosen");
+		assert!(changed.covers(&['M']));
+		assert!(changed.render("M", &params).is_ok());
+
+		let gone = before_the_change(&UNREADABLE);
+		let error = gone.render("A", &params).unwrap_err();
+		assert!(error.reason.contains("can no longer be read"), "{}", error.reason);
+		assert!(!gone.covers(&['A']), "another face must be chosen");
 	}
 
 	#[test]
@@ -1258,39 +1498,58 @@ mod tests {
 		assert_eq!(unicode_glyph_index(chosen, '»'), Some(82));
 	}
 
-	/// Build a minimal valid 3-glyph TrueType font (`.notdef`, small dot glyph
-	/// 1, large box glyph 2) with the caller's `cmap` table, independent of host
-	/// fonts.
+	/// Glyph in [`build_test_ttf`] wider than `i16::MAX` font units.
+	const WIDE_GLYPH: u32 = 3;
+	/// Glyph in [`build_test_ttf`] with no outline.
+	const BLANK_GLYPH: u32 = 4;
+
+	/// Build a minimal valid TrueType font (`.notdef`, small dot glyph 1, large
+	/// box glyph 2, [`WIDE_GLYPH`], [`BLANK_GLYPH`]) with the caller's `cmap`
+	/// table, independent of host fonts.
 	fn build_test_ttf(cmap_table: Vec<u8>) -> Vec<u8> {
-		fn simple_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+		fn polygon_glyph(points: &[(i16, i16)]) -> Vec<u8> {
+			let (xs, ys): (Vec<_>, Vec<_>) = points.iter().copied().unzip();
 			let mut g = Vec::new();
 			g.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
-			g.extend_from_slice(&x0.to_be_bytes());
-			g.extend_from_slice(&y0.to_be_bytes());
-			g.extend_from_slice(&x1.to_be_bytes());
-			g.extend_from_slice(&y1.to_be_bytes());
-			g.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
-			g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
-			g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // 4 on-curve 16-bit deltas
-			// Clockwise rectangle: (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
-			for dx in [x0, 0, x1 - x0, 0] {
-				g.extend_from_slice(&dx.to_be_bytes());
+			for bound in [xs.iter().min(), ys.iter().min(), xs.iter().max(), ys.iter().max()] {
+				g.extend_from_slice(&bound.expect("points").to_be_bytes());
 			}
-			for dy in [y0, y1 - y0, 0, y0 - y1] {
-				g.extend_from_slice(&dy.to_be_bytes());
+			g.extend_from_slice(&(points.len() as u16 - 1).to_be_bytes()); // endPtsOfContours[0]
+			g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+			g.extend(points.iter().map(|_| 0x01)); // on-curve 16-bit deltas
+			for axis in [xs, ys] {
+				let mut previous = 0;
+				for coordinate in axis {
+					g.extend_from_slice(&(coordinate - previous).to_be_bytes());
+					previous = coordinate;
+				}
 			}
 			while g.len() % 4 != 0 {
 				g.push(0);
 			}
 			g
 		}
+		// Clockwise rectangle: (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
+		fn simple_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+			polygon_glyph(&[(x0, y0), (x0, y1), (x1, y1), (x1, y0)])
+		}
 
 		let g0 = simple_rect_glyph(100, 0, 500, 700);
 		let g1 = simple_rect_glyph(250, 300, 350, 400); // small middle dot
 		let g2 = simple_rect_glyph(20, 0, 580, 780); // large box (summation stand-in)
+		let wide = polygon_glyph(&[
+			(-20_000, 0),
+			(-20_000, 700),
+			(0, 700),
+			(20_000, 700),
+			(20_000, 0),
+			(0, 0),
+		]);
+		let blank = Vec::new();
+		let glyphs = [&g0, &g1, &g2, &wide, &blank];
 		let mut glyf = Vec::new();
 		let mut loca = Vec::new();
-		for glyph in [&g0, &g1, &g2] {
+		for glyph in glyphs {
 			loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
 			glyf.extend_from_slice(glyph);
 		}
@@ -1310,16 +1569,16 @@ mod tests {
 		hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
 		hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
 		hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
-		hhea[34..36].copy_from_slice(&3u16.to_be_bytes()); // numberOfHMetrics
+		hhea[34..36].copy_from_slice(&(glyphs.len() as u16).to_be_bytes()); // numberOfHMetrics
 
 		let mut maxp = vec![0u8; 32];
 		maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-		maxp[4..6].copy_from_slice(&3u16.to_be_bytes()); // numGlyphs
-		maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+		maxp[4..6].copy_from_slice(&(glyphs.len() as u16).to_be_bytes()); // numGlyphs
+		maxp[6..8].copy_from_slice(&6u16.to_be_bytes()); // maxPoints
 		maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
 
 		let mut hmtx = Vec::new();
-		for _ in 0..3 {
+		for _ in glyphs {
 			hmtx.extend_from_slice(&600u16.to_be_bytes());
 			hmtx.extend_from_slice(&0i16.to_be_bytes());
 		}
@@ -1384,15 +1643,16 @@ mod tests {
 			(0, 4, fmt12_subtable(&[(0x004d, 0x004d, 2), (0x00b7, 0x00b7, 1), (0x2211, 0x2211, 2)])),
 			(1, 0, fmt6_subtable(0x00b7, &[2])),
 		]);
-		let font_clean =
-			Font::from_bytes(build_test_ttf(unicode_only.clone()), FontSettings::default())
-				.expect("valid Unicode-only TTF");
-		let font_menlo =
-			Font::from_bytes(build_test_ttf(with_mac_roman.clone()), FontSettings::default())
-				.expect("valid Mac Roman colliding TTF");
 		// Confirm fontdue's merged cmap actually exhibits the Mac Roman overwrite
 		// on this fixture.
-		assert_eq!(font_menlo.lookup_glyph_index('·'), 2);
+		let merged =
+			Font::from_bytes(build_test_ttf(with_mac_roman.clone()), FontSettings::default())
+				.expect("valid Mac Roman colliding TTF");
+		assert_eq!(merged.lookup_glyph_index('·'), 2);
+		let clean = LoadedFace::parse(build_test_ttf(unicode_only), 0, "·∑".chars().collect())
+			.expect("valid Unicode-only TTF");
+		let menlo = LoadedFace::parse(build_test_ttf(with_mac_roman), 0, "·∑".chars().collect())
+			.expect("valid Mac Roman colliding TTF");
 
 		let grid = Grid { cols: 8, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
 		let params = RenderParams {
@@ -1402,16 +1662,9 @@ mod tests {
 			black_ink:  true,
 			wide_cells: true,
 		};
-		let sub_clean =
-			select_unicode_subtable(cmap::Table::parse(&unicode_only).expect("cmap")).expect("sub");
-		let sub_menlo =
-			select_unicode_subtable(cmap::Table::parse(&with_mac_roman).expect("cmap")).expect("sub");
-		let dot_clean =
-			render_png_with_face("·", &params, &font_clean, sub_clean).expect("render clean dot");
-		let dot_menlo =
-			render_png_with_face("·", &params, &font_menlo, sub_menlo).expect("render menlo dot");
-		let sum_menlo =
-			render_png_with_face("∑", &params, &font_menlo, sub_menlo).expect("render menlo sum");
+		let dot_clean = render_png_with_face("·", &params, &clean).expect("render clean dot");
+		let dot_menlo = render_png_with_face("·", &params, &menlo).expect("render menlo dot");
+		let sum_menlo = render_png_with_face("∑", &params, &menlo).expect("render menlo sum");
 		assert_eq!(&*dot_menlo, &*dot_clean);
 		assert_ne!(&*dot_menlo, &*sum_menlo);
 	}
