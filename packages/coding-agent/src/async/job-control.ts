@@ -133,9 +133,10 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 		if (ref.kind !== "sub" || ref.status !== "running") continue;
 		if (ref.id === selfId || covered.has(ref.id)) continue;
 		const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
+		const spawnerId = agentOwnerId(ref);
 		out.push({
 			id: ref.id,
-			...(ref.parentId ? { parentId: ref.parentId } : {}),
+			...(spawnerId ? { parentId: spawnerId } : {}),
 			...(ref.activity ? { activity: ref.activity } : {}),
 			ageMs: Math.max(0, now - ref.createdAt),
 			live: registry.isRunning(ref),
