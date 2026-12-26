@@ -1259,8 +1259,16 @@ impl AxBackend for MacAx {
 		let children = walk_children(&mut props, values.get(CHILDREN), max_children, |name| {
 			copy_attribute_result(element, name)
 		});
-		props.actions = copy_strings_from_action_names(element).unwrap_or_default();
 		Ok((props, children))
+	}
+
+	fn read_actions(&mut self, h: &AxHandle, props: &mut AxProps) -> CoreResult<()> {
+		let element = mac_handle(h)?;
+		set_timeout(element)?;
+		props.actions = recover_actions(copy_action_names(element), || {
+			copy_attribute_result(element, NODE_ATTRIBUTES[ROLE])
+		})?;
+		Ok(())
 	}
 
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>> {
@@ -3588,14 +3596,38 @@ fn copy_attribute_names(element: &AXUIElement) -> CoreResult<Vec<CFRetained<CFTy
 	Ok(array.iter().collect())
 }
 
+/// The actions a walk read, none when the element would not say. After a
+/// timeout, `role` tells a slow element from an app that stopped answering,
+/// which every element left would wait out.
+fn recover_actions(
+	actions: Result<Vec<String>, AXError>,
+	role: impl FnOnce() -> Result<Option<CFRetained<CFType>>, AXError>,
+) -> CoreResult<Vec<String>> {
+	if matches!(actions, Err(AXError::CannotComplete)) {
+		control::check()?;
+		if matches!(role(), Err(AXError::CannotComplete)) {
+			return Err(DesktopError::timeout(
+				"the application did not answer the accessibility action read or the AXRole probe",
+			));
+		}
+	}
+	Ok(actions.unwrap_or_default())
+}
+
 fn copy_strings_from_action_names(element: &AXUIElement) -> CoreResult<Vec<String>> {
+	copy_action_names(element).map_err(|error| ax_error(error, "reading AX action names failed"))
+}
+
+fn copy_action_names(element: &AXUIElement) -> Result<Vec<String>, AXError> {
 	let mut output: *const CFArray = ptr::null();
 	let slot = NonNull::from(&mut output);
 	// SAFETY: `slot` is writable and receives a create-rule retained CFArray on
 	// success.
-	ax_result(unsafe { element.copy_action_names(slot) }, "reading AX action names failed")?;
-	let pointer = NonNull::new(output.cast_mut())
-		.ok_or_else(|| DesktopError::ax_failed("AX action names returned a null array"))?;
+	let error = unsafe { element.copy_action_names(slot) };
+	if error != AXError::Success {
+		return Err(error);
+	}
+	let pointer = NonNull::new(output.cast_mut()).ok_or(AXError::Failure)?;
 	// SAFETY: The successful copy call returned this array at +1 retain count.
 	let array: CFRetained<CFArray> = unsafe { CFRetained::from_raw(pointer) };
 	// SAFETY: AXUIElementCopyActionNames returns a CFArray of CFString CFTypes.
@@ -3975,6 +4007,26 @@ mod tests {
 			},
 		);
 		assert_eq!(result.err().map(|error| error.code), Some(ErrorCode::Timeout));
+	}
+
+	#[test]
+	fn only_an_app_that_stopped_answering_fails_an_action_read() {
+		use crate::desktop::control::{CancellationSource, with_token_for_test};
+		let silent =
+			|| super::recover_actions(Err(AXError::CannotComplete), || Err(AXError::CannotComplete));
+		assert_eq!(silent().unwrap_err().code, ErrorCode::Timeout);
+		assert!(
+			super::recover_actions(Err(AXError::CannotComplete), || Ok(None))
+				.unwrap()
+				.is_empty()
+		);
+		let refused =
+			super::recover_actions(Err(AXError::Failure), || unreachable!("the app answered"));
+		assert!(refused.unwrap().is_empty());
+		let source = CancellationSource::default();
+		let token = source.token();
+		source.cancel();
+		assert_eq!(with_token_for_test(&token, silent).unwrap_err().code, ErrorCode::Cancelled);
 	}
 
 	fn table_props() -> super::AxProps {
