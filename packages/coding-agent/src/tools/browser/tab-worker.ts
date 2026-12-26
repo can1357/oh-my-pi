@@ -341,6 +341,7 @@ declare module "devtools-protocol/types/protocol-mapping" {
 		interface Commands {
 			/** The omp relay's own command: the other extensions' frames it hid in the tab, for the worker driving it. */
 			"OMP.takeHiddenFrames": { paramsType: []; returnType: { frames?: unknown } };
+			"OMP.activateLoadedTab": { paramsType: [{ targetId: string }]; returnType: Record<string, never> };
 			/** How the relay draws input from this connection. */
 			"OMP.setCursorAppearance": {
 				paramsType: [NonNullable<SessionSnapshot["cursor"]>];

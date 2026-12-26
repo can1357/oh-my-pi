@@ -79,6 +79,7 @@ export type RelayRpcRequest =
 	| { op: "removeTab"; tabId: number }
 	/** Select the tab in its window, leaving the window's and the app's focus alone. */
 	| { op: "activateTab"; tabId: number }
+	| { op: "activateLoadedTab"; tabId: number }
 	/**
 	 * Navigate a tab with Chrome's tab API, no debugger needed (Chrome keeps it out of PDF viewers and other
 	 * extensions' pages); answers `{ tab: TabSnapshot }` once the tab finished loading, or after `timeoutMs` as it is.

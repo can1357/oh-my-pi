@@ -50,6 +50,9 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 		case "activateTab":
 			await selectTab(request.tabId);
 			return {};
+		case "activateLoadedTab":
+			await selectTab(request.tabId, { loadedOnly: true });
+			return { activated: true };
 		case "navigateTab":
 			return { tab: await navigateTab(request.tabId, request.action, request.url, request.timeoutMs) };
 		case "group":
