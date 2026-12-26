@@ -1925,9 +1925,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let absolutePath = sourceFile;
 		if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
 		const filePath = url ?? formatPathRelativeToCwd(sourceFile, this.session.cwd);
-		const resolvedDisplayPath = parseMediaRange(sel) ? `${filePath}:${sel}` : filePath;
-		let mimeType = videoMimeForPath(absolutePath);
 		const selector = parseVideoSelector(sel);
+		const resolvedDisplayPath = selector?.kind === "range" ? `${filePath}:${sel?.trim()}` : filePath;
+		let mimeType = videoMimeForPath(absolutePath);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
 				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :90-150, :1:30-2:30) for a clip, :transcript for what is said, or read without a selector for a preview grid.`,
@@ -2021,7 +2021,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		// Neither the preview nor the metadata carries the soundtrack.
 		const speech =
-			frame === null && meta.audioCodec !== undefined ? transcriptHint(this.session, resolvedDisplayPath) : "";
+			frame === null && meta.audioCodec !== undefined && (!url || isVideoPath(filePath))
+				? transcriptHint(this.session, resolvedDisplayPath)
+				: "";
 		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
@@ -2984,8 +2986,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
 			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			// Media selectors can start at zero (`:0`, `:0-30`), which the line parser rejects.
-			if (question === undefined && !isVideoPath(literalSplit.path) && !isAudioPath(literalSplit.path)) {
+			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
+			if (question === undefined && !isVideoPath(literalSplit.path)) {
 				const binaryParsed = parseSel(literalSplit.sel);
 				if (!isRawSelector(binaryParsed)) {
 					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
