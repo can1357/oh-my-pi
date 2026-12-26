@@ -125,6 +125,8 @@ On Chromium-backed tabs, a page read, a selector action, `evaluate`, or a wait f
 
 On Chromium tabs, the first `observe()` or `ariaSnapshot()` after an input helper or navigation waits for what the actions since the last look started: the main-frame document, fetch and XHR requests begun since the first of them, then 150 ms without DOM changes in the main document and child frames, including cross-origin frames. The wait is bounded at 3 seconds, or half the call's own budget when that is shorter, and the page is read as it is after that. A look with no action before it does not wait, a request already open before the action is not waited for, and looks issued together share one wait, including actions made while that wait runs. Clearing or overflowing the readable request log does not discard pending settle work. The first look after `browser.open` or `goto` counts the requests the page load started.
 
+Chromium reports a `no-store` response finished only once the page reads its body. When the page leaves it unread, that wait lets the request go 1 second after a body of the size its `content-length` names has arrived, so a page that reads the response later than that can be looked at before it shows the result. A compressed response, or one without a `content-length`, counts only when Chromium reports it finished, so an open stream is waited for up to the bound.
+
 ### `tab.run(fnOrCode, options?)`
 
 A run accepts either a serialized function or a JavaScript function-body string, plus `{ args?, timeout? }`:

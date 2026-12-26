@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import type { Protocol } from "devtools-protocol";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { LocalHtmlCharset } from "./local-html-charset";
@@ -15,6 +16,8 @@ const PASS_THROUGH_INTERCEPT_PRIORITY = 0;
 const REQUEST_RECORD = Symbol("omp.browser.requestRecord");
 /** Request types a look waits for after an action; long-lived streams and subresources are excluded. */
 const SETTLE_RESOURCE_TYPES: Record<string, true> = { document: true, fetch: true, xhr: true };
+/** How long a look still waits for the page to read a reply after its last body byte arrived. */
+const UNREAD_REPLY_HOLD_MS = 1_000;
 
 /** URL pattern accepted by persistent tab routes and request filters. */
 export type NetworkPattern = string | RegExp;
@@ -127,7 +130,20 @@ interface StoredRequest extends NetworkRequestRecord {
 }
 
 interface RequestWithRecord extends HTTPRequest {
+	/** CDP request id, which puppeteer sets but leaves out of its published types. */
+	readonly id?: string;
 	[REQUEST_RECORD]?: StoredRequest;
+}
+
+/** One request a look may wait for, and how much of its response body has arrived. */
+interface PendingRequest {
+	seq: number;
+	/** Body bytes received so far, after content decoding. */
+	received: number;
+	/** When the last of them arrived; when the request was sent, before the first. */
+	receivedAt: number;
+	/** Stop counting `received`. */
+	unsubscribe: () => void;
 }
 
 /** A response body loaded on demand and capped to `RESPONSE_BODY_LIMIT_BYTES`. */
@@ -175,7 +191,7 @@ export class BrowserNetworkManager {
 	readonly #records: StoredRequest[] = [];
 	readonly #recordsById = new Map<string, StoredRequest>();
 	/** In-flight settle work is independent of readable log clearing and eviction. */
-	readonly #pendingRequests = new Map<HTTPRequest, number>();
+	readonly #pendingRequests = new Map<HTTPRequest, PendingRequest>();
 	#nextSeq = 1;
 	#interceptionEnabled = false;
 	#started = false;
@@ -189,7 +205,7 @@ export class BrowserNetworkManager {
 			SETTLE_RESOURCE_TYPES[record.resourceType] === true &&
 			(record.resourceType !== "document" || request.frame() === this.#page.mainFrame())
 		) {
-			this.#pendingRequests.set(request, record.seq);
+			this.#trackPending(request, record.seq);
 		}
 		if (request.isNavigationRequest() && request.frame() === this.#page.mainFrame()) {
 			this.#pendingNavigations.add(request);
@@ -243,7 +259,7 @@ export class BrowserNetworkManager {
 
 	readonly #onRequestFinished = (request: HTTPRequest): void => {
 		this.#pendingNavigations.delete(request);
-		this.#pendingRequests.delete(request);
+		this.#forgetPending(request);
 		const record = (request as RequestWithRecord)[REQUEST_RECORD];
 		if (!record) return;
 		record.durationMs = Math.max(0, Date.now() - record.ts);
@@ -251,7 +267,7 @@ export class BrowserNetworkManager {
 
 	readonly #onRequestFailed = (request: HTTPRequest): void => {
 		this.#pendingNavigations.delete(request);
-		this.#pendingRequests.delete(request);
+		this.#forgetPending(request);
 		const record = (request as RequestWithRecord)[REQUEST_RECORD];
 		if (!record) return;
 		record.failureText ??= request.failure()?.errorText ?? "request failed";
@@ -285,7 +301,7 @@ export class BrowserNetworkManager {
 		this.#page.off("requestfinished", this.#onRequestFinished);
 		this.#page.off("requestfailed", this.#onRequestFailed);
 		this.#pendingNavigations.clear();
-		this.#pendingRequests.clear();
+		for (const request of this.#pendingRequests.keys()) this.#forgetPending(request);
 		if (this.#interceptionEnabled && !this.#page.isClosed()) {
 			await this.#page.setRequestInterception(false).catch(() => undefined);
 		}
@@ -377,12 +393,39 @@ export class BrowserNetworkManager {
 		return this.#nextSeq;
 	}
 
-	/** Whether a main-frame document, fetch, or XHR request at or after `since` is still in flight. */
+	/**
+	 * Whether a main-frame document, fetch, or XHR request at or after `since` is still in flight. One whose whole
+	 * body is here but which the page has left unread for {@link UNREAD_REPLY_HOLD_MS} is not.
+	 */
 	hasPendingRequests(since: number): boolean {
-		for (const seq of this.#pendingRequests.values()) {
-			if (seq >= since) return true;
+		for (const [request, pending] of this.#pendingRequests) {
+			const unreadMs = Date.now() - pending.receivedAt;
+			if (unreadMs >= UNREAD_REPLY_HOLD_MS && bodyArrived(request, pending.received)) this.#forgetPending(request);
+			else if (pending.seq >= since) return true;
 		}
 		return false;
+	}
+
+	#trackPending(request: RequestWithRecord, seq: number): void {
+		const { client, id } = request;
+		const onData = (event: Protocol.Network.DataReceivedEvent): void => {
+			if (event.requestId !== id) return;
+			pending.received += event.dataLength;
+			pending.receivedAt = Date.now();
+		};
+		const pending: PendingRequest = {
+			seq,
+			received: 0,
+			receivedAt: Date.now(),
+			unsubscribe: () => client.off("Network.dataReceived", onData),
+		};
+		this.#pendingRequests.set(request, pending);
+		client.on("Network.dataReceived", onData);
+	}
+
+	#forgetPending(request: HTTPRequest): void {
+		this.#pendingRequests.get(request)?.unsubscribe();
+		this.#pendingRequests.delete(request);
 	}
 
 	/** Begin collecting subsequent request-log entries for a HAR file. */
@@ -850,6 +893,20 @@ export function isTextualContentType(contentType: string): boolean {
 		type === "application/x-www-form-urlencoded" ||
 		type === "image/svg+xml"
 	);
+}
+
+/**
+ * Whether the whole response body is here although Chromium has not reported the request finished: for a
+ * `no-store` response it does that only once the page reads the body, which a page that checks just the
+ * status never does. A compressed body cannot be measured, since `received` counts decoded bytes, and Chromium
+ * ignores the length of a reply that also names a `transfer-encoding`.
+ */
+function bodyArrived(request: RequestWithRecord, received: number): boolean {
+	const headers = request[REQUEST_RECORD]?.responseHeaders;
+	if (!headers || headerValue(headers, "content-encoding") !== undefined) return false;
+	if (headerValue(headers, "transfer-encoding") !== undefined) return false;
+	const length = parseContentLength(headers);
+	return length !== undefined && received >= length;
 }
 
 function parseContentLength(headers: Record<string, string>): number | undefined {

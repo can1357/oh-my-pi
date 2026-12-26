@@ -1,4 +1,7 @@
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { once } from "node:events";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BrowserNetworkManager } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
@@ -342,6 +345,77 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe after an action", () => {
 			await page.close();
 			await releaseBrowser(browser, { kill: true });
 			pages.stop();
+		}
+	}, 45_000);
+
+	it("lets a reply the page never reads go a while after its whole body, not the first part of a compressed one", async () => {
+		const body = "x".repeat(300);
+		const gzipped = Bun.gzipSync("x".repeat(100_000));
+		const { promise: rest, resolve: sendRest } = Promise.withResolvers<void>();
+		const pages = http.createServer(async (request, response) => {
+			if (request.url === "/") {
+				response.setHeader("content-type", "text/html");
+				response.end(
+					`<link rel="icon" href="data:,"><button id="save" onclick="fetch('/save').then(r => r.ok)">Save</button>` +
+						`<button id="read" onclick="fetch('/gzip').then(r => r.text())">Read</button>`,
+				);
+				return;
+			}
+			const [headers, reply] =
+				request.url === "/gzip" ? [{ "content-encoding": "gzip" }, gzipped] : [{}, Buffer.from(body)];
+			response.writeHead(200, { "cache-control": "no-store", "content-length": reply.length, ...headers });
+			response.write(reply.subarray(0, -8));
+			await rest;
+			response.end(reply.subarray(-8));
+		});
+		await once(pages.listen(0, "127.0.0.1"), "listening");
+		const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		if (!("browser" in browser)) throw new Error("Expected a Puppeteer browser");
+		const page = await browser.browser.newPage();
+		const network = new BrowserNetworkManager(page);
+		let now = 1_000;
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			await page.goto(`http://127.0.0.1:${(pages.address() as AddressInfo).port}/`);
+			await network.start();
+			const client = page.mainFrame().client;
+			const bytesArrive = (count: number): Promise<void> => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				let received = 0;
+				client.on("Network.dataReceived", event => {
+					received += event.dataLength;
+					if (received >= count) resolve();
+				});
+				return promise;
+			};
+			const compressed = network.nextRequestSeq;
+			const decoded = bytesArrive(gzipped.length + 1);
+			await page.click("#read");
+			await decoded;
+			now += 5_000;
+			expect(network.hasPendingRequests(compressed)).toBe(true);
+
+			const since = network.nextRequestSeq;
+			const arrived = bytesArrive(body.length);
+			const headers = page.waitForResponse(response => response.url().endsWith("/save"));
+			await page.click("#save");
+			await headers;
+			now += 5_000;
+			expect(network.hasPendingRequests(since)).toBe(true);
+			sendRest();
+			await arrived;
+			now += 600;
+			expect(network.hasPendingRequests(since)).toBe(true);
+			now += 600;
+			expect(network.hasPendingRequests(since)).toBe(false);
+		} finally {
+			clock.mockRestore();
+			sendRest();
+			await network.close();
+			await page.close();
+			await releaseBrowser(browser, { kill: true });
+			pages.closeAllConnections();
+			pages.close();
 		}
 	}, 45_000);
 });
