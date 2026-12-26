@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The `computer` tool's `find()` takes about a third less time in macOS windows with long lists, and `ax()` no longer reports elements in Contacts' rows as unreadable.
+- The `computer` tool's `find()` takes about a third less time in macOS windows with long lists, and `ax()` no longer reports elements in Contacts' rows as unreadable ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
