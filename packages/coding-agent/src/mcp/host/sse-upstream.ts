@@ -11,7 +11,7 @@ import { RequestIdAllocator } from "../request-id";
 import type { MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
 import { mcpFetch } from "./header-policy";
-import { answerServerRequest, settleJsonRpcResponse } from "./stdio-upstream";
+import { answerServerRequest, cancelledParams, settleJsonRpcResponse } from "./stdio-upstream";
 
 interface PendingRequest {
 	resolve(value: unknown): void;
@@ -238,9 +238,11 @@ export class SseUpstream implements MCPTransport {
 		void deferred.promise.catch(() => {});
 		this.#pending.set(id, { resolve: deferred.resolve, reject: deferred.reject, onProgress: options?.onProgress });
 		const onAbort = (): void => {
-			if (this.#pending.delete(id)) {
-				deferred.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-			}
+			if (!this.#pending.delete(id)) return;
+			deferred.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+			if (method === "initialize") return;
+			// The answer travels on the GET stream, so ending the POST tells the server nothing.
+			void this.notify("notifications/cancelled", cancelledParams(id)).catch(() => {});
 		};
 		signal.addEventListener("abort", onAbort, { once: true });
 

@@ -1085,6 +1085,61 @@ describe("handshake-era Streamable HTTP waits", () => {
 		});
 	}
 
+	it("tells the server which call was cancelled, and only about a call it was sent and has not answered", async () => {
+		const hanging = Promise.withResolvers<unknown>();
+		const cancelled = Promise.withResolvers<Seen>();
+		const { url, seen } = serveLegacy(entry => {
+			if (entry.body.method === "notifications/cancelled") {
+				cancelled.resolve(entry);
+				return new Response(null, { status: 202 });
+			}
+			if (entry.body.method !== "tools/call") return json(entry.body.id, {});
+			hanging.resolve(entry.body.id);
+			return never();
+		});
+		const peer = await legacyPeer(url);
+		const answered = new AbortController();
+		await peer.request("tools/list", {}, { signal: answered.signal });
+		answered.abort();
+		await rejectionOf(peer.request("prompts/list", {}, { signal: AbortSignal.abort() }));
+		const caller = new AbortController();
+		const outcome = rejectionOf(peer.request("tools/call", { name: "build" }, { signal: caller.signal }));
+		const id = await hanging.promise;
+
+		caller.abort(new Error("private caller details must not reach the server"));
+
+		await withTimeout(outcome, SETTLE_MS, "the call outlived its caller");
+		const notice = await withTimeout(cancelled.promise, SETTLE_MS, "the server was never told");
+		expect(notice.body).toEqual({
+			jsonrpc: "2.0",
+			method: "notifications/cancelled",
+			params: { requestId: id, reason: "Request cancelled by the client" },
+		});
+		expect(notice.headers.get("Mcp-Session-Id")).toBe("session-1");
+		expect(seen.filter(entry => entry.body.method === "notifications/cancelled")).toHaveLength(1);
+		expect(seen.some(entry => entry.body.method === "prompts/list")).toBe(false);
+	});
+
+	it("never cancels initialize, which the handshake era forbids", async () => {
+		const received = Promise.withResolvers<void>();
+		const { url, seen } = serve(({ body }) => {
+			if (body.method !== "initialize") return new Response(null, { status: 202 });
+			received.resolve();
+			return never();
+		});
+		const upstream = await legacyUpstream(url);
+		const caller = new AbortController();
+		const outcome = rejectionOf(upstream.request("initialize", {}, { signal: caller.signal }));
+		await received.promise;
+
+		caller.abort();
+		await outcome;
+		// Answered behind anything the abort might have sent.
+		await upstream.notify("notifications/initialized");
+
+		expect(seen.map(entry => entry.body.method)).toEqual(["initialize", "notifications/initialized"]);
+	});
+
 	it("observes the rejection of an aborted request its caller abandoned", async () => {
 		const received = Promise.withResolvers<void>();
 		const { url } = serve(() => {
@@ -1244,7 +1299,8 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		caller.abort(reason);
 
 		expect(await withTimeout(outcome, SETTLE_MS, "the resume outlived its caller")).toBe(reason);
-		expect(methodsOf(seen)).toEqual(["POST", "GET"]);
+		const replays = seen.filter(entry => entry.body.method !== "notifications/cancelled");
+		expect(methodsOf(replays)).toEqual(["POST", "GET"]);
 	});
 
 	it("fails an accepted stream that ends with neither an answer nor an event id as not replayable", async () => {

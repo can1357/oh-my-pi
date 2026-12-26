@@ -28,7 +28,7 @@ import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
 import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
-import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
+import { answerServerRequest, cancelledParams, jsonRpcErrorOf } from "./stdio-upstream";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
 export type HttpUpstreamMode = "modern" | "legacy";
@@ -474,6 +474,7 @@ export class HttpUpstream implements MCPTransport {
 		options: MCPRequestOptions | undefined,
 	): Promise<T> {
 		if (!this.#connected) throw notConnected();
+		if (options?.signal?.aborted) throw abortError(options.signal);
 
 		const id = this.#requestIds.next(this.#spec.requestIdFormat);
 		options?.onRequestId?.(id);
@@ -489,12 +490,14 @@ export class HttpUpstream implements MCPTransport {
 		if (this.#mode === "legacy" && options?.signal) {
 			const source = options.signal;
 			const controller = new AbortController();
-			const forwardAbort = (): void => controller.abort(source.reason);
-			if (source.aborted) forwardAbort();
-			else {
-				source.addEventListener("abort", forwardAbort, { once: true });
-				releaseCaller = () => source.removeEventListener("abort", forwardAbort);
-			}
+			const forwardAbort = (): void => {
+				controller.abort(source.reason);
+				if (method === "initialize") return;
+				// A handshake-era server must not read the closed response as a cancellation.
+				void this.notify("notifications/cancelled", cancelledParams(id)).catch(() => {});
+			};
+			source.addEventListener("abort", forwardAbort, { once: true });
+			releaseCaller = () => source.removeEventListener("abort", forwardAbort);
 			callerSignal = controller.signal;
 		}
 		const signal = this.#operationSignal(callerSignal);
