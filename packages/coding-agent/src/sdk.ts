@@ -5075,10 +5075,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						sessionManager,
 					)
 				: undefined;
+			const memoryRecallBlock = memoryBackend?.buildRecallPromptBlock?.(settings, session, taskDepth);
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
-			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
+			// hindsight instructions + active recall) wrapped as shared background
+			// knowledge; the tool-availability caveat lives in the wrapper template.
+			advisorMemoryPrompt = formatAdvisorMemoryPrompt(
+				[memoryInstructions, memoryRecallBlock].filter(Boolean).join("\n\n") || undefined,
+			);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
 			// A fixed string or array in systemPrompt replaces all generated blocks.
@@ -5290,7 +5293,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
-				return defaultPrompt;
+				return memoryRecallBlock
+					? { ...defaultPrompt, systemPrompt: [...defaultPrompt.systemPrompt, memoryRecallBlock] }
+					: defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -5298,7 +5303,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
-				systemPrompt: promptBlocks,
+				systemPrompt: memoryRecallBlock ? [...promptBlocks, memoryRecallBlock] : promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,

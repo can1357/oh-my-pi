@@ -239,13 +239,17 @@ describe("queued user delivery policy", () => {
 		const nextRecall = () => recall(++recalls);
 		const fixture = setup(
 			undefined,
-			async toolNames => ({
-				systemPrompt: [
-					...BASE,
-					`tools:${toolNames.join(",")}`,
-					(await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session)) ?? "",
-				],
-			}),
+			async toolNames => {
+				const recallBlock = backend.buildRecallPromptBlock?.(settings, session);
+				return {
+					systemPrompt: [
+						...BASE,
+						`tools:${toolNames.join(",")}`,
+						(await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session)) ?? "",
+						...(recallBlock ? [recallBlock] : []),
+					],
+				};
+			},
 			{ settings, tools: makeTools(), policy },
 		);
 		if (backendId === "mnemopi") {

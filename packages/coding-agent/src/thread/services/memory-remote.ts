@@ -88,6 +88,7 @@ export class RemoteMnemopiSessionState
 		config: "get",
 		hasRecalledForFirstTurn: "get",
 		lastRecallSnippet: "get",
+		lastRecallOrigin: "get",
 		aliasOf: "get",
 		getScopedRetainTarget: "callSync",
 		getScopedRecallTargets: "callSync",
