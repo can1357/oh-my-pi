@@ -3290,6 +3290,8 @@ export class SessionManager {
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 
+		// An entry recorded while the target loaded opened a writer on the previous file.
+		this.#closeWriterEventually();
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 

@@ -119,6 +119,25 @@ describe("SessionManager JSONL software-crash durability", () => {
 		await resumed.close();
 	});
 
+	it("writes to the opened session's file after an entry was recorded while it loaded", async () => {
+		const target = createFileSession();
+		target.manager.appendMessage(assistant("target"));
+		await target.manager.close();
+		const { manager, sessionFile } = createFileSession();
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+
+		const switched = manager.setSessionFile(target.sessionFile);
+		await Bun.sleep(0);
+		// Still loading.
+		expect(manager.getSessionFile()).toBe(sessionFile);
+		manager.appendMessage(user("late entry of the old session"));
+		await switched;
+		manager.appendMessage(user("after the switch"));
+		expect(readEntries(target.sessionFile).at(-1)?.message?.content).toBe("after the switch");
+		expect(readEntries(sessionFile).at(-1)?.message?.content).toBe("late entry of the old session");
+	});
+
 	it("rejects a corrupt session header without overwriting recoverable transcript bytes", async () => {
 		const { cwd } = createFileSession();
 		const sessionFile = path.join(cwd, "corrupt-session.jsonl");
