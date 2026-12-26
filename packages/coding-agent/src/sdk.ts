@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { AutoThinkingResolver } from "./auto-thinking/resolver";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
@@ -817,6 +818,12 @@ export interface CreateAgentSessionOptions {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); retry-fallback recovery re-clamps to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	/**
+	 * Session-scoped resolvers that customize or short-circuit `auto` thinking classification
+	 * for this session only. Run in array order before active extension resolvers registered
+	 * via `pi.registerAutoThinkingResolver`.
+	 */
+	autoThinkingResolvers?: readonly AutoThinkingResolver[];
 	/** OpenAI service-tier override for this session. `null` omits `service_tier`. */
 	openAIServiceTier?: ServiceTier | null;
 	/**
@@ -6320,6 +6327,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			launchModelPreset: options.modelPreset,
 			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
+			autoThinkingResolvers: options.autoThinkingResolvers,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
 			initialRetryFallback,

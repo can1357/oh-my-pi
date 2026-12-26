@@ -19,6 +19,7 @@ import type {
 import { type KeyId } from "../../config/keybindings/key-id";
 import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import type { AutoThinkingResolver } from "../../auto-thinking/resolver";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
@@ -401,6 +402,24 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			throw new TypeError(`Todo backend "${id}" apply must be a function`);
 		}
 		(this.extension.todoBackends ??= new Map()).set(id, definition);
+	}
+
+	registerAutoThinkingResolver(resolver: AutoThinkingResolver): () => void {
+		if (typeof resolver !== "function") {
+			throw new TypeError(
+				`registerAutoThinkingResolver expects a function, got ${typeof resolver} (extension ${this.extension.path})`,
+			);
+		}
+		const resolvers = (this.extension.autoThinkingResolvers ??= []);
+		const wrapped: AutoThinkingResolver = context => resolver(context);
+		resolvers.push(wrapped);
+		let registered = true;
+		return () => {
+			if (!registered) return;
+			registered = false;
+			const index = resolvers.indexOf(wrapped);
+			if (index >= 0) resolvers.splice(index, 1);
+		};
 	}
 
 	getFlag(name: string): boolean | string | undefined {

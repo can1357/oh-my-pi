@@ -15,19 +15,35 @@
  * the caller falls back to a concrete level and continues the turn.
  */
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { type ChoiceQuestion, Effort, judgeQuestions, type Model, renderQuestion } from "@oh-my-pi/pi-ai";
+import {
+	type ChoiceQuestion,
+	Effort,
+	type JsonValue,
+	type JudgmentState,
+	judgeQuestions,
+	type Model,
+	renderQuestion,
+} from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { type JudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import questionFile from "../prompts/judge/auto-thinking.json" with { type: "json" };
+import { cfgProvidersAutoThinkingMaxEffort } from "../session/settings";
 import { clampAutoThinkingEffort } from "../thinking/levels";
 import { preprocessTinyMessage } from "../tiny/message-preproc";
+import type {
+	AutoThinkingBucket,
+	AutoThinkingInput,
+	AutoThinkingInputKind,
+	AutoThinkingLevel,
+	AutoThinkingResolver,
+	ReadonlyAutoThinkingChoiceQuestion,
+} from "./resolver";
 
-import { cfgProvidersAutoThinkingMaxEffort } from "../session/settings";
-
-type Level = "low" | "medium" | "high" | "xhigh" | "max";
-type Bucket = "trivial" | "moderate" | "hard";
+type Level = AutoThinkingLevel;
+type Bucket = AutoThinkingBucket;
 
 const LEVEL_EFFORT: Record<Level, Effort> = {
 	low: Effort.Low,
@@ -76,26 +92,81 @@ function isLevel(label: string): label is Level {
 	return Object.hasOwn(LEVEL_EFFORT, label);
 }
 
+function isBucket(label: string): label is Bucket {
+	return Object.hasOwn(BUCKET_EFFORT, label);
+}
+
 /** The ladder question narrowed to the levels the target model supports. */
 interface SupportedLevelQuestion {
 	question: ChoiceQuestion;
 	levels: Level[];
 }
 
+interface SupportedBucketQuestion {
+	question: ChoiceQuestion;
+	buckets: Bucket[];
+}
+
 /** Keep the judge's choices aligned with the effort surface the target can use. */
 function filterSupportedLevels(
-	question: ChoiceQuestion<Level> | ChoiceQuestion<Exclude<Level, "max">>,
+	instructions: string,
+	rawCriteria: Readonly<Record<string, string | null | undefined>>,
 	model: Model,
+	ceiling: Effort,
 ): SupportedLevelQuestion {
 	const supported = getSupportedEfforts(model);
 	const criteria: Record<string, string | null> = {};
 	const levels: Level[] = [];
-	for (const [label, rubric] of Object.entries(question.criteria)) {
-		if (!isLevel(label) || !supported.includes(LEVEL_EFFORT[label])) continue;
+	for (const [label, rubric] of Object.entries(rawCriteria)) {
+		if (!isLevel(label) || rubric === undefined) continue;
+		if (label === "max" && ceiling !== Effort.Max) continue;
+		if (!supported.includes(LEVEL_EFFORT[label])) continue;
 		criteria[label] = rubric;
 		levels.push(label);
 	}
-	return { question: { ...question, criteria }, levels };
+	return { question: { type: "choice", instructions, criteria }, levels };
+}
+
+function filterSupportedBuckets(
+	instructions: string,
+	rawCriteria: Readonly<Record<string, string | null | undefined>>,
+): SupportedBucketQuestion {
+	const criteria: Record<string, string | null> = {};
+	const buckets: Bucket[] = [];
+	for (const [label, rubric] of Object.entries(rawCriteria)) {
+		if (!isBucket(label) || rubric === undefined) continue;
+		criteria[label] = rubric;
+		buckets.push(label);
+	}
+	return { question: { type: "choice", instructions, criteria }, buckets };
+}
+
+function cloneAndFreezeJson(value: JsonValue): JsonValue {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return Object.freeze(value.map(cloneAndFreezeJson));
+	const copy: Record<string, JsonValue> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		copy[key] = cloneAndFreezeJson(entry);
+	}
+	return Object.freeze(copy);
+}
+
+function cloneAndFreezeState(state: JudgmentState): JudgmentState {
+	if (typeof state === "string") return state;
+	if (Array.isArray(state)) return Object.freeze(state.map(cloneAndFreezeJson));
+	const copy: Record<string, JsonValue> = {};
+	for (const [key, entry] of Object.entries(state)) {
+		copy[key] = cloneAndFreezeJson(entry);
+	}
+	return Object.freeze(copy);
+}
+
+function freezeQuestion(question: ChoiceQuestion): ReadonlyAutoThinkingChoiceQuestion {
+	return Object.freeze({
+		type: "choice",
+		instructions: question.instructions,
+		criteria: Object.freeze({ ...question.criteria }),
+	});
 }
 
 const REQUEST_QUESTIONS = buildQuestionSet(QUESTIONS.level.instructions, QUESTIONS.bucket.instructions);
@@ -105,15 +176,7 @@ const SOLUTION_SPACE_QUESTIONS = buildQuestionSet(
 );
 
 /** The turn to classify. */
-export interface DifficultyInput {
-	/** The prompt text the agent is about to act on. */
-	request: string;
-	/**
-	 * Delegator's description of how open-ended the subtask is (task `solutionSpace` field).
-	 * When non-blank it replaces `request` as the sole classification input.
-	 */
-	solutionSpace?: string;
-}
+export type DifficultyInput = AutoThinkingInput;
 
 export interface ClassifyDifficultyDeps {
 	settings: Settings;
@@ -124,6 +187,8 @@ export interface ClassifyDifficultyDeps {
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** Session-scoped resolvers applied in order before invoking the judge. */
+	resolvers?: readonly AutoThinkingResolver[];
 }
 
 /**
@@ -148,6 +213,85 @@ export async function classifyDifficulty(
 	input: DifficultyInput,
 	deps: ClassifyDifficultyDeps,
 ): Promise<Effort | undefined> {
+	const solutionSpace = input.solutionSpace?.trim();
+	const inputKind: AutoThinkingInputKind = solutionSpace ? "solutionSpace" : "request";
+	let state: JudgmentState = cloneAndFreezeState(
+		solutionSpace
+			? { solution_space: preprocessTinyMessage(solutionSpace) }
+			: { request: preprocessTinyMessage(input.request) },
+	);
+	const questions = solutionSpace ? SOLUTION_SPACE_QUESTIONS : REQUEST_QUESTIONS;
+	const options = { signal: deps.signal };
+	const ceiling = autoEffortCeiling(deps);
+	const baseLevelQuestion = ceiling === Effort.Max ? questions.levelWithMax : questions.level;
+	let level = filterSupportedLevels(baseLevelQuestion.instructions, baseLevelQuestion.criteria, deps.model, ceiling);
+	let bucket = filterSupportedBuckets(questions.bucket.instructions, questions.bucket.criteria);
+	if (level.levels.length === 0) return clampAutoThinkingEffort(deps.model, Effort.Low, Effort.XHigh);
+	if (level.levels.length === 1 && level.levels[0] !== "max") return LEVEL_EFFORT[level.levels[0]];
+
+	const resolvers = deps.resolvers ? deps.resolvers.slice() : [];
+	if (resolvers.length > 0) {
+		const frozenInput: AutoThinkingInput = Object.freeze({ ...input });
+		for (const resolver of resolvers) {
+			const context = Object.freeze({
+				input: frozenInput,
+				inputKind,
+				model: deps.model,
+				sessionId: deps.sessionId,
+				signal: deps.signal,
+				ceiling,
+				supportedLevels: Object.freeze(level.levels.slice()),
+				supportedBuckets: Object.freeze(bucket.buckets.slice()),
+				state: cloneAndFreezeState(state),
+				levelQuestion: freezeQuestion(level.question),
+				bucketQuestion: freezeQuestion(bucket.question),
+			});
+			const override = await untilAborted(deps.signal, () => Promise.resolve(resolver(context)));
+			if (deps.signal?.aborted) {
+				throw new AbortError(deps.signal);
+			}
+			if (override === undefined) continue;
+			switch (override.kind) {
+				case "effort":
+					return clampAutoThinkingEffort(deps.model, override.effort, ceiling);
+				case "judge": {
+					if (override.state !== undefined) state = cloneAndFreezeState(override.state);
+					if (override.level !== undefined) {
+						level = filterSupportedLevels(
+							override.level.instructions ?? level.question.instructions,
+							override.level.criteria ?? level.question.criteria,
+							deps.model,
+							ceiling,
+						);
+						if (level.levels.length === 0) {
+							throw new Error("auto-thinking: resolver produced no supported levels");
+						}
+					}
+					if (override.bucket !== undefined) {
+						bucket = filterSupportedBuckets(
+							override.bucket.instructions ?? bucket.question.instructions,
+							override.bucket.criteria ?? bucket.question.criteria,
+						);
+						if (bucket.buckets.length === 0) {
+							throw new Error("auto-thinking: resolver produced no supported buckets");
+						}
+					}
+					break;
+				}
+			}
+		}
+	}
+
+	const onlineSingleEffort =
+		level.levels.length === 1 && level.levels[0] !== "max" ? LEVEL_EFFORT[level.levels[0]] : undefined;
+	const localSingleEffort =
+		bucket.buckets.length === 1
+			? clampAutoThinkingEffort(deps.model, BUCKET_EFFORT[bucket.buckets[0]], Effort.XHigh)
+			: undefined;
+	if (onlineSingleEffort !== undefined && localSingleEffort === onlineSingleEffort) {
+		return onlineSingleEffort;
+	}
+
 	const judge = resolveJudge({
 		settings: deps.settings,
 		registry: deps.registry,
@@ -159,31 +303,19 @@ export async function classifyDifficulty(
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
 	});
-	const solutionSpace = input.solutionSpace?.trim();
-	const state: Record<string, string> = solutionSpace
-		? { solution_space: preprocessTinyMessage(solutionSpace) }
-		: { request: preprocessTinyMessage(input.request) };
-	const questions = solutionSpace ? SOLUTION_SPACE_QUESTIONS : REQUEST_QUESTIONS;
-	const options = { signal: deps.signal };
-	const ceiling = autoEffortCeiling(deps);
-	const level = filterSupportedLevels(ceiling === Effort.Max ? questions.levelWithMax : questions.level, deps.model);
-	const [onlyLevel, ...otherLevels] = level.levels;
-	// One eligible tier below Max is the answer every candidate reaches (the local
-	// bucket clamps into the same pool), so it needs no judge and no judge credential.
-	if (onlyLevel !== undefined && otherLevels.length === 0 && onlyLevel !== "max") return LEVEL_EFFORT[onlyLevel];
-	// With no online tier, every candidate lands in the same place: the local
-	// bucket's XHigh-capped pool, which is empty (`["max"]`) or holds only a
-	// sub-Low tier (`["minimal"]`).
-	if (onlyLevel === undefined) return clampAutoThinkingEffort(deps.model, Effort.Low, Effort.XHigh);
 	const classified = await judge.withCandidate(async (candidate, kind) => {
-		// The 3-bucket local question cannot select `max`, so its ceiling stays at
-		// XHigh whatever the setting says — otherwise a sparse ladder would snap its
-		// `hard` bucket up to a tier it never chose.
 		if (kind === "local") {
-			const { answers } = await candidate.judge({ state, questions: { bucket: questions.bucket } }, options);
-			return { effort: BUCKET_EFFORT[answers.bucket.choice], ceiling: Effort.XHigh };
+			if (bucket.buckets.length === 1) {
+				return { effort: BUCKET_EFFORT[bucket.buckets[0]], ceiling: Effort.XHigh };
+			}
+			const { answers } = await candidate.judge({ state, questions: { bucket: bucket.question } }, options);
+			const chosen = bucket.buckets.find(label => label === answers.bucket.choice);
+			if (chosen === undefined) {
+				throw new Error(`auto-thinking: judge chose unsupported bucket "${answers.bucket.choice}"`);
+			}
+			return { effort: BUCKET_EFFORT[chosen], ceiling: Effort.XHigh };
 		}
-		if (otherLevels.length === 0) return { effort: LEVEL_EFFORT[onlyLevel], ceiling };
+		if (level.levels.length === 1) return { effort: LEVEL_EFFORT[level.levels[0]], ceiling };
 		const { answers } = await candidate.judge({ state, questions: { level: level.question } }, options);
 		const chosen = level.levels.find(label => label === answers.level.choice);
 		if (chosen === undefined) {
@@ -191,7 +323,5 @@ export async function classifyDifficulty(
 		}
 		return { effort: LEVEL_EFFORT[chosen], ceiling };
 	}, options);
-	// Local bucket choices are unfiltered and may fall below every supported tier.
-	// Passing the ceiling prevents snapping upward into an excluded tier.
 	return clampAutoThinkingEffort(deps.model, classified.effort, classified.ceiling);
 }

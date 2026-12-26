@@ -52,6 +52,7 @@ import type {
 	ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { AutoThinkingResolver } from "../../auto-thinking/resolver";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
@@ -2494,6 +2495,16 @@ export interface ExtensionAPI {
 	 */
 	registerTodoBackend(definition: TodoBackendDefinition): void;
 
+	/**
+	 * Register a session-scoped resolver that customizes or short-circuits `auto` thinking
+	 * classification for this session (see {@link AutoThinkingResolver}).
+	 *
+	 * Resolvers registered on an extension are isolated to the owning session and are dropped
+	 * automatically when that session is disposed or reloaded. Calling the returned disposer
+	 * removes only this registration idempotently.
+	 */
+	registerAutoThinkingResolver(resolver: AutoThinkingResolver): () => void;
+
 	// =========================================================================
 	// Actions
 	// =========================================================================
@@ -2929,6 +2940,8 @@ export interface Extension {
 	composerShapes: Map<string, ComposerShape>;
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
 	todoBackends?: Map<string, TodoBackendDefinition>;
+	/** Resolvers registered with `registerAutoThinkingResolver`, in registration order; absent until the first one. */
+	autoThinkingResolvers?: AutoThinkingResolver[];
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;
 	shortcuts: Map<KeyId, ExtensionShortcut>;

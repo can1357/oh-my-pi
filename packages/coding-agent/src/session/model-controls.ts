@@ -18,6 +18,7 @@ import { getSupportedEfforts, minimumSupportedEffort } from "@oh-my-pi/pi-catalo
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
+import type { AutoThinkingResolver } from "../auto-thinking/resolver";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -147,6 +148,7 @@ export interface ModelControlsHost {
 	sessionManager: SessionManager;
 	providerSessionState: Map<string, ProviderSessionState>;
 	assertDispatchModel?: (model: Model) => void;
+	autoThinkingResolvers?: () => readonly AutoThinkingResolver[];
 	model(): Model | undefined;
 	sessionId(): string;
 	promptGeneration(): number;
@@ -786,6 +788,7 @@ export class ModelControls {
 							if (entryId) usageOwner.parentId = entryId;
 						},
 						telemetry: this.#host.agent.telemetry,
+						resolvers: this.#host.autoThinkingResolvers?.(),
 					},
 				);
 			} catch (error) {

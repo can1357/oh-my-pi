@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import type { AutoThinkingResolver } from "../auto-thinking/resolver";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -1714,6 +1715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#adoptedResetMarkers = new Map<string, number>();
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
+	readonly #sdkAutoThinkingResolvers: readonly AutoThinkingResolver[];
 	#getEvalPreludes: (() => readonly EvalPreludeDefinition[]) | undefined;
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
 	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
@@ -3066,6 +3068,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#ownedAsyncJobManager = config.ownedAsyncJobManager;
 		this.#asyncJobManager = config.asyncJobManager ?? config.ownedAsyncJobManager;
+		this.#sdkAutoThinkingResolvers = config.autoThinkingResolvers ? [...config.autoThinkingResolvers] : [];
 		const modelControlsHost: ModelControlsHost = {
 			agent: this.agent,
 			settings: this.settings,
@@ -3073,6 +3076,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			providerSessionState: this.#providerSessionState,
 			assertDispatchModel: config.assertDispatchModel,
+			autoThinkingResolvers: () => {
+				const extensionResolvers = this.#extensionRunner?.getAutoThinkingResolvers() ?? [];
+				return this.#sdkAutoThinkingResolvers.length === 0
+					? extensionResolvers
+					: [...this.#sdkAutoThinkingResolvers, ...extensionResolvers];
+			},
 			model: () => this.model,
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
