@@ -78,10 +78,11 @@ export function createHindsightOutbox(options: HindsightOutboxOptions): MemoryOu
 		// untagged global memories never share a request with project-tagged ones.
 		groupKey: event => JSON.stringify(event.tags.toSorted()),
 		prepare: options.ensureBank,
-		isEvent: event =>
+		isEvent: (event): event is OutboxEvent & Record<string, unknown> =>
 			(event.scope === "project" || event.scope === "global") &&
 			Array.isArray(event.tags) &&
 			event.tags.every(tag => typeof tag === "string") &&
+			typeof event.timestamp === "string" &&
 			Number.isFinite(Date.parse(event.timestamp)) &&
 			typeof event.content === "string" &&
 			typeof event.context === "string" &&
@@ -138,7 +139,10 @@ export function hindsightRetainEvents(call: RetainCall, items: RetainInput[], ap
  * One remaining-turn transcript snapshot; it replaces a pending snapshot of the same document, so
  * the newest one supersedes a stale one and a replay addresses the document the direct attempt wrote.
  */
-export function hindsightTranscriptEvent(retain: TranscriptRetain, apiToken: string | null): OutboxEvent {
+export function hindsightTranscriptEvent(
+	retain: TranscriptRetain,
+	apiToken: string | null,
+): OutboxEvent & { documentId: string } {
 	if (!retain.sessionId || !retain.documentId) {
 		throw new Error("Hindsight transcript retain requires a session and document id.");
 	}

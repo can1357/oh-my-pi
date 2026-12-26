@@ -7,7 +7,7 @@ import { hindsightBackend } from "../src/hindsight/backend";
 import { HindsightApi } from "../src/hindsight/client";
 import { loadHindsightConfig } from "../src/hindsight/config";
 import { HindsightOperationTracker } from "../src/hindsight/operations";
-import type { OutboxEvent } from "../src/hindsight/outbox";
+import { createHindsightOutbox, type OutboxEvent } from "../src/hindsight/outbox";
 import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
 import type { ToolSession } from "../src/tools";
@@ -207,18 +207,67 @@ describe("Hindsight retain outbox", () => {
 	it("persists a sanitized private event before acknowledging, without contacting the API", async () => {
 		const { tool } = fixture({ "hindsight.apiToken": "test-sensitive-bearer" });
 		const result = await tool.execute("call-1", {
-			items: [{ content: "A fact\u001b[31m with test-sensitive-bearer", context: "review" }],
+			items: [{ content: "A fact with test-sensi\u001b[31mtive-bearer", context: "review" }],
 		});
 		expect(result.content[0]).toEqual({ type: "text", text: "1 memory queued." });
 		expect(requests).toHaveLength(0);
 		const [file] = await eventFiles();
 		const raw = await Bun.file(file).text();
-		expect(raw).not.toContain("\u001b");
+		expect(JSON.parse(raw).content).not.toContain("\u001b");
 		expect(raw).not.toContain("test-sensitive-bearer");
 		if (process.platform !== "win32") {
 			expect((await fs.stat(path.dirname(file))).mode & 0o777).toBe(0o700);
 			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
 		}
+	});
+
+	it("rejects invalid batches before publishing even the first item", async () => {
+		const { state } = fixture();
+		const box = createHindsightOutbox({
+			agentDir: temp.path(),
+			apiUrl: server.url.origin,
+			bankId: "test",
+			client: state.client,
+			ensureBank: async () => {},
+		});
+		const event: OutboxEvent = {
+			version: 1,
+			id: `omp-retain-${"a".repeat(32)}`,
+			scope: "project",
+			tags: [],
+			timestamp: new Date().toISOString(),
+			content: "first",
+			context: "review",
+			sessionId: "session-a",
+		};
+		await expect(box.enqueue([event, { ...event, id: "plain" }])).rejects.toThrow("Invalid outbox event ID");
+		await expect(box.enqueue([event, { ...event, content: "second" }])).rejects.toThrow("duplicate outbox event ID");
+		await expect(box.enqueueSnapshot({ ...event, documentId: "" })).rejects.toThrow("document ID");
+		expect(await events()).toEqual([]);
+	});
+
+	it("quarantines an array ID even when it stringifies to the filename", async () => {
+		const host = fixture();
+		await host.retain("bad-id", "never send");
+		const [file] = await eventFiles();
+		const [event] = await events();
+		await Bun.write(file, JSON.stringify({ ...event, id: [event.id] }));
+		await host.drain();
+		expect(requests).toEqual([]);
+		expect(await Bun.file(quarantined(event)).exists()).toBe(true);
+	});
+
+	it("quarantines a refused current snapshot without retrying it", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "refused snapshot"));
+		const [event] = await events();
+		status = 422;
+		await host.drain();
+		expect(await Bun.file(quarantined(event)).exists()).toBe(true);
+		status = 202;
+		await host.drain();
+		expect(requests).toHaveLength(1);
+		expect(await events()).toEqual([]);
 	});
 
 	it("keeps a failed delivery and sends it from the next primary session with its document id and time", async () => {
