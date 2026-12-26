@@ -442,6 +442,27 @@ export interface ContextUsage {
 	percent: number;
 }
 
+export type ContextCategoryId = "systemPrompt" | "systemTools" | "systemContext" | "instructionFiles" | "skills" | "messages";
+
+export interface ContextCategory {
+	id: ContextCategoryId;
+	label: string;
+	tokens: number;
+}
+
+/** Estimated context usage by category; the same numbers as `/context`. */
+export interface ContextBreakdown {
+	contextWindow: number;
+	categories: ContextCategory[];
+	usedTokens: number;
+	/** Tokens held back above the auto-compaction threshold. */
+	autoCompactBufferTokens: number;
+	/** `contextWindow - usedTokens - autoCompactBufferTokens`, floored at 0. */
+	freeTokens: number;
+	/** Where auto-compaction fires; absent when compaction is off. */
+	thresholdTokens?: number;
+}
+
 /** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it. */
 export interface QueuedMessagesState {
 	steering: string[];
@@ -609,6 +630,7 @@ export interface SessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
 	contextUsage?: ContextUsage;
+	contextBreakdown?: ContextBreakdown;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
 	/** Loop mode; null when off. `/loop` switches it. */

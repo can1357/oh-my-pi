@@ -129,6 +129,11 @@ _SUBAGENT_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "running"
 _decode_subagent_status = cast("Decoder[SubagentStatus]", literal(_SUBAGENT_STATUS_VALUES))
 
 
+ContextCategoryId: TypeAlias = Literal["systemPrompt", "systemTools", "systemContext", "instructionFiles", "skills", "messages"]
+_CONTEXT_CATEGORY_ID_VALUES: Final[frozenset[str]] = frozenset({"systemPrompt", "systemTools", "systemContext", "instructionFiles", "skills", "messages"})
+_decode_context_category_id = cast("Decoder[ContextCategoryId]", literal(_CONTEXT_CATEGORY_ID_VALUES))
+
+
 SlowModeScope: TypeAlias = Literal["session", "global"]
 """Where `/slow` lives: persisted config shared by every session, or this session's flex tier."""
 _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"})
@@ -605,6 +610,27 @@ class ContextUsage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategory:
+    id: ContextCategoryId
+    label: str
+    tokens: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextBreakdown:
+    """Estimated context usage by category; the same numbers as `/context`."""
+    context_window: int
+    categories: tuple[ContextCategory, ...]
+    used_tokens: int
+    auto_compact_buffer_tokens: int
+    """Tokens held back above the auto-compaction threshold."""
+    free_tokens: int
+    """`contextWindow - usedTokens - autoCompactBufferTokens`, floored at 0."""
+    threshold_tokens: int | None = None
+    """Where auto-compaction fires; absent when compaction is off."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
     """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
@@ -773,6 +799,7 @@ class SessionState:
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
+    context_breakdown: ContextBreakdown | None = None
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
     loop: LoopState | None = None
@@ -2258,6 +2285,27 @@ def parse_context_usage(value: object, path: str = "ContextUsage") -> ContextUsa
     )
 
 
+def parse_context_category(value: object, path: str = "ContextCategory") -> ContextCategory:
+    payload = expect_object(value, path)
+    return ContextCategory(
+        id=required(payload, "id", _decode_context_category_id, path),
+        label=required(payload, "label", decode_str, path),
+        tokens=required(payload, "tokens", decode_int, path),
+    )
+
+
+def parse_context_breakdown(value: object, path: str = "ContextBreakdown") -> ContextBreakdown:
+    payload = expect_object(value, path)
+    return ContextBreakdown(
+        context_window=required(payload, "contextWindow", decode_int, path),
+        categories=required(payload, "categories", array(parse_context_category), path),
+        used_tokens=required(payload, "usedTokens", decode_int, path),
+        auto_compact_buffer_tokens=required(payload, "autoCompactBufferTokens", decode_int, path),
+        free_tokens=required(payload, "freeTokens", decode_int, path),
+        threshold_tokens=optional(payload, "thresholdTokens", decode_int, path),
+    )
+
+
 def parse_queued_messages_state(value: object, path: str = "QueuedMessagesState") -> QueuedMessagesState:
     payload = expect_object(value, path)
     return QueuedMessagesState(
@@ -2419,6 +2467,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+        context_breakdown=optional(payload, "contextBreakdown", parse_context_breakdown, path),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
         loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
     )
@@ -4684,6 +4733,9 @@ __all__ = [
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
+    "ContextBreakdown",
+    "ContextCategory",
+    "ContextCategoryId",
     "ContextUsage",
     "CustomMessage",
     "DeveloperMessage",
@@ -4901,6 +4953,8 @@ __all__ = [
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
+    "parse_context_breakdown",
+    "parse_context_category",
     "parse_context_usage",
     "parse_custom_message",
     "parse_developer_message",

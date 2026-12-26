@@ -118,6 +118,8 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
+import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
+import type { ContextBreakdown as RpcContextBreakdown } from "./wire/rpc-wire.generated";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import {
 	RpcSubagentRegistry,
@@ -1754,6 +1756,19 @@ export interface RpcModeOptions {
 	mcpManager?: MCPManager;
 }
 
+/** Use the session's accounting directly: message count alone cannot identify a branch. */
+export function getRpcContextBreakdown(session: AgentSession): RpcContextBreakdown {
+	const breakdown = computeSessionContextBreakdown(session);
+	return {
+		contextWindow: breakdown.contextWindow,
+		categories: breakdown.categories,
+		usedTokens: breakdown.usedTokens,
+		autoCompactBufferTokens: breakdown.autoCompactBufferTokens,
+		freeTokens: breakdown.freeTokens,
+		...(breakdown.thresholdTokens === undefined ? {} : { thresholdTokens: breakdown.thresholdTokens }),
+	};
+}
+
 /**
  * Run in RPC mode.
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
@@ -2890,6 +2905,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					contextBreakdown: getRpcContextBreakdown(session),
 					goal: session.getGoalModeState() ?? null,
 					loop: loopController.state,
 				};

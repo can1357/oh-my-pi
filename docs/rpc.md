@@ -613,12 +613,30 @@ field is absent outside both stages. No event carries it, so re-read
 		"contextWindow": 200000,
 		"percent": 0.55
 	},
+	"contextBreakdown": {
+		"contextWindow": 200000,
+		"categories": [
+			{ "id": "systemPrompt", "label": "System prompt", "tokens": 350 },
+			{ "id": "systemTools", "label": "System tools", "tokens": 300 },
+			{ "id": "systemContext", "label": "System context", "tokens": 100 },
+			{ "id": "instructionFiles", "label": "Instruction files", "tokens": 50 },
+			{ "id": "skills", "label": "Skills", "tokens": 0 },
+			{ "id": "messages", "label": "Messages", "tokens": 300 }
+		],
+		"usedTokens": 1100,
+		"autoCompactBufferTokens": 50000,
+		"freeTokens": 148900,
+		"thresholdTokens": 150000
+	},
 	"goal": null
 }
 ```
 
 Fields whose values are `undefined` are omitted from JSON, including an unset
 model/thinking level, session name/file, or unavailable `contextUsage`.
+`contextBreakdown` mirrors `/context`'s six token categories plus
+`autoCompactBufferTokens`, `freeTokens`, and `thresholdTokens` (absent when
+compaction is off); its snapcompact savings estimate is left to the UI.
 `dumpTools` may also include each tool's `examples` alongside its schema.
 It lists only the agent's **top-level tool definitions**, not the full mounted
 inventory. With the default `tools.commands: true`, enabled discoverable tools,

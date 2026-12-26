@@ -3073,6 +3073,62 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextCategoryId {
+	#[serde(rename = "systemPrompt")]
+	SystemPrompt,
+	#[serde(rename = "systemTools")]
+	SystemTools,
+	#[serde(rename = "systemContext")]
+	SystemContext,
+	#[serde(rename = "instructionFiles")]
+	InstructionFiles,
+	#[serde(rename = "skills")]
+	Skills,
+	#[serde(rename = "messages")]
+	Messages,
+}
+
+impl ContextCategoryId {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::SystemPrompt => "systemPrompt",
+			Self::SystemTools => "systemTools",
+			Self::SystemContext => "systemContext",
+			Self::InstructionFiles => "instructionFiles",
+			Self::Skills => "skills",
+			Self::Messages => "messages",
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategory {
+	pub id: ContextCategoryId,
+	pub label: String,
+	pub tokens: i64,
+}
+
+/// Estimated context usage by category; the same numbers as `/context`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+	#[serde(rename = "contextWindow")]
+	pub context_window: i64,
+	pub categories: Vec<ContextCategory>,
+	#[serde(rename = "usedTokens")]
+	pub used_tokens: i64,
+	/// Tokens held back above the auto-compaction threshold.
+	#[serde(rename = "autoCompactBufferTokens")]
+	pub auto_compact_buffer_tokens: i64,
+	/// `contextWindow - usedTokens - autoCompactBufferTokens`, floored at 0.
+	#[serde(rename = "freeTokens")]
+	pub free_tokens: i64,
+	/// Where auto-compaction fires; absent when compaction is off.
+	#[serde(rename = "thresholdTokens", default, skip_serializing_if = "Option::is_none")]
+	pub threshold_tokens: Option<i64>,
+}
+
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedMessagesState {
@@ -3419,6 +3475,8 @@ pub struct SessionState {
 	pub dump_tools: Vec<ToolDescriptor>,
 	#[serde(rename = "contextUsage", default, skip_serializing_if = "Option::is_none")]
 	pub context_usage: Option<ContextUsage>,
+	#[serde(rename = "contextBreakdown", default, skip_serializing_if = "Option::is_none")]
+	pub context_breakdown: Option<ContextBreakdown>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,

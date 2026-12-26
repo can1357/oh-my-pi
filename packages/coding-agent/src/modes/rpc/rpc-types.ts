@@ -38,6 +38,7 @@ import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcLoopState } from "./rpc-loop";
 import type { BtwHistoryRecord } from "../../session/btw-history";
+import type { ContextBreakdown as RpcContextBreakdown } from "./wire/rpc-wire.generated";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -265,6 +266,8 @@ export interface RpcSessionState {
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+	/** Estimated context usage by category (same numbers as `/context`). */
+	contextBreakdown?: RpcContextBreakdown;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
 	/** Current loop-mode state; `null` when loop mode is off. */
