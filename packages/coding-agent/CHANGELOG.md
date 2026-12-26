@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
@@ -23,6 +24,7 @@
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed large tool results sent as images being dropped, text and all, to fit an image size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
+- `todo` `append` errors no longer tell the model to use `list`, which only `init` accepts; an `append` with a non-empty `list` is now rejected with the accepted shape instead of dropping those tasks ([#24286](https://github.com/can1357/oh-my-pi/issues/24286)).
 - Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
 - Background job results and `wait` progress no longer show what crosses a job's internal pipes, such as the unfiltered JSON in `echo "$json" | jq .field > /dev/null`; `proc://<id>/streams` still reads it on request ([#24279](https://github.com/can1357/oh-my-pi/issues/24279)).
 - A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
