@@ -66,7 +66,8 @@ behavior {
 	// models (a LiteLLM proxy serving `glm-5.3-flash`), so its rows are barred
 	// from seeding cross-provider bare-id enrichment references (#10932).
 	// Fireworks Nexus's `auto` is a router; another gateway's `auto` is not it.
-	reference-isolated-providers "cline-pass" "fireworks-nexus"
+	// The web provider's standalone search engines are not chat model references.
+	reference-isolated-providers "cline-pass" "fireworks-nexus" "web"
 
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
