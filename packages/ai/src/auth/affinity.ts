@@ -43,6 +43,37 @@ export type SessionCredential = {
 	readonly pinGeneration?: string;
 };
 
+/** Why a session left the OAuth account that was serving it. Written to the log only. */
+export type AccountSwitchReason =
+	/** The account held a usage-limit, policy or auth block. */
+	| "blocked"
+	/** Its token could not be refreshed for now, or it was tried first and could not serve. */
+	| "unavailable"
+	/** Its plan or discovered models are not confirmed to include the requested model. */
+	| "model-unavailable"
+	/** The session sat past the provider's warm window, so the pool re-ranked. */
+	| "idle"
+	/** An `accountPolicies`, allowance or service-tier rule preferred a sibling over a warm pin. */
+	| "service-tier"
+	| "reclaim"
+	| "reserve"
+	| "allowance-spent"
+	/** The provider rejected its token. */
+	| "auth-error"
+	/** The provider refused the account by policy. */
+	| "account-policy"
+	/** `sessions.release` dropped the pin. */
+	| "released"
+	/** A login was added, removed or disabled (its grant died), which drops the provider's pins. */
+	| "accounts-changed"
+	/** Another request moved the session while this one was choosing. */
+	| "concurrent-request"
+	/** The user pinned another account. */
+	| "pinned";
+
+/** The account a session's dropped pin named, kept until the next selection records its replacement. */
+type Departure = { readonly credentialId: number; readonly reason: AccountSwitchReason };
+
 /** One installed restriction: the allowed OAuth identity keys and the lease that lifts it. */
 type SessionRestriction = { readonly allowed: ReadonlySet<string>; readonly lease: SessionRestrictionLease };
 
@@ -59,6 +90,8 @@ export class SessionAffinity implements SessionsApi {
 	#sessionLastCredential: Map<string, LRUCache<string, SessionCredential>> = new Map();
 	/** Persisted sticky rows per provider, keyed by session id, so unchanged re-records skip the write. */
 	#persistedSticky: Map<string, LRUCache<string, PersistedSticky>> = new Map();
+	/** Read only to log the switch; never consulted for routing. */
+	#departures: Map<string, LRUCache<string, Departure>> = new Map();
 	#store: AuthCredentialStore;
 	#pool: CredentialPool;
 	#overrides: KeyOverrides;
@@ -132,8 +165,45 @@ export class SessionAffinity implements SessionsApi {
 		return sessions;
 	}
 
+	/** Remember which OAuth account a dropped pin named, and why it was dropped. */
+	#depart(provider: string, sessionId: string, pin: SessionCredential, reason: AccountSwitchReason): void {
+		if (pin.type !== "oauth" || pin.credentialId === undefined) return;
+		SessionAffinity.#sessionsFor(this.#departures, provider).set(sessionId, {
+			credentialId: pin.credentialId,
+			reason,
+		});
+	}
+
+	/** The OAuth account the session is on, or was on when its pin was dropped. */
+	#lastAccount(provider: string, sessionId: string, pin: SessionCredential | undefined): number | undefined {
+		if (pin === undefined) return this.#departures.get(provider)?.get(sessionId)?.credentialId;
+		return pin.type === "oauth" ? pin.credentialId : undefined;
+	}
+
+	#logSwitch(
+		provider: string,
+		sessionId: string,
+		fromCredentialId: number | undefined,
+		toCredentialId: number | undefined,
+		reason: AccountSwitchReason | undefined,
+		model?: string,
+	): void {
+		if (fromCredentialId === undefined || toCredentialId === undefined || fromCredentialId === toCredentialId) return;
+		logger.info("Session OAuth account switched", {
+			sessionId,
+			provider,
+			model,
+			reason,
+			fromCredentialId,
+			toCredentialId,
+		});
+	}
+
 	/** Drop every pin for a provider, both in memory and in the persisted cache. */
 	clearProvider(provider: string): void {
+		for (const [sessionId, pin] of this.#sessionLastCredential.get(provider)?.entries() ?? []) {
+			this.#depart(provider, sessionId, pin, "accounts-changed");
+		}
 		this.#sessionLastCredential.delete(provider);
 		this.#persistedSticky.delete(provider);
 		const prefix = `${SESSION_STICKY_CACHE_PREFIX}${provider}:`;
@@ -187,6 +257,7 @@ export class SessionAffinity implements SessionsApi {
 			...(pinGeneration === undefined ? {} : { pinGeneration }),
 		};
 		sessionMap.set(sessionId, sessionCredential);
+		this.#departures.get(provider)?.delete(sessionId);
 
 		if (credentialId === undefined) return;
 		const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
@@ -223,6 +294,10 @@ export class SessionAffinity implements SessionsApi {
 	 * pin was installed after the selection read `basis` (the session's
 	 * {@link get} result when it began). Selection awaits usage reports and
 	 * refreshes, so a `/session pin` can land mid-flight; that pin wins.
+	 *
+	 * Logs the move when it takes the session to another OAuth account. `reason`
+	 * is the rule that moved selection off `basis`; a pin dropped since carries
+	 * its own.
 	 */
 	recordSelection(
 		provider: string,
@@ -230,12 +305,25 @@ export class SessionAffinity implements SessionsApi {
 		type: AuthCredential["type"],
 		index: number,
 		basis: SessionCredential | undefined,
+		reason?: AccountSwitchReason,
+		model?: string,
 	): void {
 		if (!sessionId) return;
 		const current = this.get(provider, sessionId);
 		const pinnedSince =
 			current?.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration);
-		if (!pinnedSince) this.record(provider, sessionId, type, index);
+		if (pinnedSince) return;
+		const from = this.#lastAccount(provider, sessionId, current);
+		const cause =
+			current === undefined
+				? (reason ?? this.#departures.get(provider)?.get(sessionId)?.reason)
+				: current.credentialId === basis?.credentialId
+					? reason
+					: "concurrent-request";
+		this.record(provider, sessionId, type, index);
+		if (type === "oauth") {
+			this.#logSwitch(provider, sessionId, from, this.#pool.entries(provider)[index]?.id, cause, model);
+		}
 	}
 
 	/**
@@ -280,6 +368,7 @@ export class SessionAffinity implements SessionsApi {
 			const stored = this.#pool.entries(provider);
 			const actualIndex = stored.findIndex(entry => entry.id === live.credentialId);
 			if (actualIndex === -1 || stored[actualIndex]?.credential.type !== live.type) {
+				this.#depart(provider, sessionId, live, "accounts-changed");
 				this.#sessionLastCredential.get(provider)?.delete(sessionId);
 				return undefined;
 			}
@@ -296,6 +385,7 @@ export class SessionAffinity implements SessionsApi {
 					const stored = this.#pool.entries(provider);
 					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
+						this.#depart(provider, sessionId, val, "accounts-changed");
 						this.#persistedSticky.get(provider)?.delete(sessionId);
 						this.#store.setCache(cacheKey, "", 0);
 						return undefined;
@@ -334,9 +424,11 @@ export class SessionAffinity implements SessionsApi {
 		return undefined;
 	}
 
-	/** Clears the last credential used by a session for a provider. */
-	clear(provider: string, sessionId: string | undefined): void {
+	/** Clears the last credential used by a session for a provider; `reason` is logged with the account that replaces it. */
+	clear(provider: string, sessionId: string | undefined, reason: AccountSwitchReason): void {
 		if (!sessionId) return;
+		const pin = this.get(provider, sessionId);
+		if (pin) this.#depart(provider, sessionId, pin, reason);
 		const sessionMap = this.#sessionLastCredential.get(provider);
 		if (sessionMap) {
 			sessionMap.delete(sessionId);
@@ -410,7 +502,10 @@ export class SessionAffinity implements SessionsApi {
 		const target = stored[index];
 		if (target?.credential.type !== "oauth" || !this.allows(provider, sessionId, target.credential)) return false;
 		const restoredAtMs = options?.restoredAtMs;
+		const from =
+			restoredAtMs === undefined ? this.#lastAccount(provider, sessionId, this.get(provider, sessionId)) : undefined;
 		this.record(provider, sessionId, "oauth", index, restoredAtMs, restoredAtMs === undefined);
+		this.#logSwitch(provider, sessionId, from, credentialId, "pinned");
 		return true;
 	}
 
@@ -455,7 +550,7 @@ export class SessionAffinity implements SessionsApi {
 	 */
 	release(provider: string, sessionId: string): boolean {
 		if (!this.get(provider, sessionId)) return false;
-		this.clear(provider, sessionId);
+		this.clear(provider, sessionId, "released");
 		return true;
 	}
 }

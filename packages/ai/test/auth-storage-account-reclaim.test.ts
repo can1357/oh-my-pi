@@ -4,6 +4,7 @@ import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { parseClaudeUsagePayload } from "@oh-my-pi/pi-ai/usage/claude";
+import { logger } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { oauthCredential } from "./helpers/uai1";
 
@@ -364,5 +365,98 @@ describe("accountPolicies on Anthropic Extra Usage", () => {
 		setUsage(A, "max", 0.1, 0.1);
 		expect(await next(auth, A, "S1")).toBe("max");
 		expect(blocks(auth, "seat")).toEqual([expect.objectContaining({ blockedUntilMs: expect.any(Number) })]);
+	});
+});
+
+describe("account switch log", () => {
+	const A = "anthropic" as const;
+	const model = "claude-sonnet-4-5";
+
+	// "priority" takes the path that records the pin only after an API key could have served the tier.
+	test.each([
+		{
+			cause: "falling into its reserve",
+			reason: "reserve",
+			serviceTier: undefined,
+			leaveA: async (auth: AuthStorage) => {
+				await advance(auth, A, 10 * MIN);
+				setUsage(A, "a", 0.9, 0.5);
+			},
+		},
+		{
+			cause: "a usage limit",
+			reason: "blocked",
+			serviceTier: "priority" as const,
+			leaveA: async (auth: AuthStorage) => {
+				await auth.limits.markReached(A, "S1", { retryAfterMs: HOUR });
+			},
+		},
+		{
+			// An explicit pin goes first without a usage check, so the refusal comes from trying it.
+			cause: "spending a pinned account's quota",
+			reason: "blocked",
+			serviceTier: undefined,
+			leaveA: async (auth: AuthStorage) => {
+				const a = auth.oauth.accounts(A).find(account => account.accountId === "a");
+				if (!a) throw new Error("expected account a");
+				auth.sessions.pin(A, "S1", a.credentialId);
+				await advance(auth, A, 10 * MIN);
+				setUsage(A, "a", 1, 0.5);
+			},
+		},
+		{
+			cause: "two idle hours",
+			reason: "idle",
+			serviceTier: undefined,
+			leaveA: async (auth: AuthStorage) => {
+				await advance(auth, A, 2 * HOUR);
+				setUsage(A, "a", 0.3, 0.9);
+			},
+		},
+		{
+			// The rejected token drops the pin, so selection never sees the account it left.
+			cause: "a rejected token",
+			reason: "auth-error",
+			serviceTier: undefined,
+			leaveA: async (auth: AuthStorage) => {
+				await auth.limits.rotate(A, "S1", {
+					error: Object.assign(new Error("invalid bearer token"), { status: 401 }),
+				});
+			},
+		},
+	])("names $reason once when a session moves after $cause", async ({ reason, serviceTier, leaveA }) => {
+		const auth = await setup(
+			A,
+			[
+				{ provider: A, account: { accountId: "a" }, priority: 10, reservePct: 15 },
+				{ provider: A, account: { accountId: "b" }, priority: 5 },
+			],
+			["a", "b"],
+		);
+		const info = vi.spyOn(logger, "info").mockImplementation(() => {});
+		const switches = () => info.mock.calls.map(([, context]) => context).filter(context => context?.fromCredentialId);
+		const credentialId = (accountId: string) =>
+			auth.oauth.accounts(A).find(account => account.accountId === accountId)?.credentialId;
+		const serve = () => auth.keys.get(A, "S1", { modelId: model, serviceTier });
+		setUsage(A, "a", 0.3, 0.3);
+		setUsage(A, "b", 0.1, 0.1);
+		expect(await serve()).toBe("api-a");
+		await advance(auth, A, 10 * MIN);
+		expect(await serve()).toBe("api-a");
+		expect(switches()).toEqual([]);
+
+		await leaveA(auth);
+		expect(await serve()).toBe("api-b");
+		expect(await serve()).toBe("api-b");
+		expect(switches()).toEqual([
+			{
+				sessionId: "S1",
+				provider: A,
+				model,
+				reason,
+				fromCredentialId: credentialId("a"),
+				toCredentialId: credentialId("b"),
+			},
+		]);
 	});
 });
