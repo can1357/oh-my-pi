@@ -1107,6 +1107,8 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
+	/** The current turn is over: the continuation is for a queued message. Implied by `queuedOnly`. */
+	startsTurn?: boolean;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 };
@@ -1464,8 +1466,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runCheckScheduled = false;
 	/** Handed out by {@link watchTurnEnd} for the current turn; undefined while nobody watches it and once it ended. */
 	#turnEnd: AbortController | undefined;
-	/** The latest turn ended, though its prompt may still be in flight: the next `turn_start` belongs to another turn. */
-	#turnEnded = false;
+	/**
+	 * Where the latest turn stands: its prompt is being prepared, its loop started, or it is over, though its prompt
+	 * may still be in flight. A failed turn stays `running` while it waits for its retry.
+	 */
+	#turnPhase: "preparing" | "running" | "ended" = "ended";
+	/** The loop about to start goes on with the current turn: a scheduled continuation claimed the agent for it. */
+	#continuingTurn = false;
 	/** In-flight settle-callback flushes; the stranded-message drain after each may still start a loop. */
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -2036,7 +2043,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#beginInFlight(): number {
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
-			this.#turnEnded = false;
+			// A turn begun while an abort was finishing may run without a bracket: it stays the current one.
+			if (this.#turnPhase === "ended") this.#turnPhase = "preparing";
 			this.#acquirePowerAssertion();
 			this.#beginComputerTurn();
 		}
@@ -6174,9 +6182,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The previous loop's end lost the race to this start: announce its pause first,
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
-			// The previous loop's end is still routing, so this start may be another turn's: never keep its watch.
-			else if (this.#runActive) this.#endTurn();
 			this.#loopEnd = undefined;
+			// Another turn may start while a failed one waits for its retry; only that retry keeps its watch.
+			if (this.#turnPhase === "running" && !this.#continuingTurn) this.#endTurn();
+			else if (this.#turnPhase === "preparing") this.#turnPhase = "running";
+			this.#continuingTurn = false;
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -6185,7 +6195,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") {
 			this.#streamingEditGuard.reset();
-			this.#turnEnded = false;
+			this.#turnPhase = "running";
 		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
 		// handler. The agent loop's next-turn `getAsideMessages` poll can run
@@ -6972,6 +6982,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop({ continuing: true });
 				return;
 			}
+			// Nothing retries this turn any more: a hook's answer starts another one.
+			this.#endTurn();
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
 			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
 		}
@@ -7108,7 +7120,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (!this.agent.state.isStreaming) {
+						onStart?.();
+						this.#continuingTurn = !request.options.queuedOnly && !request.options.startsTurn;
+					}
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
@@ -7155,6 +7170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			source: options.source,
 			schedulerToken: request.schedulerToken,
 		});
+		if (options.queuedOnly || options.startsTurn) this.#endTurn();
 		this.#pendingAgentContinueCount++;
 		let pendingReleased = false;
 		const releasePending = (flushIfIdle: boolean): void => {
@@ -7242,6 +7258,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.#activeAgentContinue = undefined;
 						}
 						this.#usagePreflightReadyForNextModelCall = false;
+						// A continuation that never reached its loop must not vouch for the next one.
+						this.#continuingTurn = false;
 						this.#endInFlight(inFlightEpoch);
 						void this.#finishTurnObservation(
 							observation,
@@ -7287,6 +7305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleAutoContinuePrompt(generation: number): boolean {
+		this.#endTurn();
 		const continuePrompt = async () => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
@@ -7800,13 +7819,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tell: it stays true after the final answer, while the prompt settles or the next turn's request is prepared.
 	 */
 	watchTurnEnd(): AbortSignal | undefined {
-		if (this.#turnEnded) return undefined;
+		if (this.#turnPhase === "ended") return undefined;
 		this.#turnEnd ??= new AbortController();
 		return this.#turnEnd.signal;
 	}
 
 	#endTurn(): void {
-		this.#turnEnded = true;
+		this.#turnPhase = "ended";
 		const ended = this.#turnEnd;
 		this.#turnEnd = undefined;
 		ended?.abort();

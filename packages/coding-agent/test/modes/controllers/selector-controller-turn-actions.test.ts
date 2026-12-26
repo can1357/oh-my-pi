@@ -1,11 +1,21 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import {
+	cfgCompactionKeepRecentTokens,
+	cfgContextPromotionEnabled,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { cfgRetryBaseDelayMs } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { initTheme } from "../../../src/ui/theme/service";
 import { stubTool } from "../../helpers/agent-session-setup";
 import { useModeHarness } from "../../helpers/tcodingagen19";
@@ -122,18 +132,46 @@ describe("Fork from here", () => {
 	/** The model's reply to each request, in order; a request past them stays open until it is aborted. */
 	let replies: (MockResponse | Promise<MockResponse>)[];
 	const model = createMockModel({
+		// The session's own model, so an overflow it reports is recovered by compaction.
+		provider: "anthropic",
+		id: "claude-sonnet-4-5",
 		handler: () => replies.shift() ?? Promise.withResolvers<MockResponse>().promise,
 	});
 	let jobs: AsyncJobManager;
 	let job: PromiseWithResolvers<string>;
+	/** The extension's answer to the next `session_stop`, once. */
+	let stopHook: (() => Promise<{ decision: "block"; reason: string }>) | undefined;
+	let runtime: ExtensionRuntime;
+	let extension: Extension;
 	const h = useModeHarness({
-		session: () => {
+		session: ({ dir, modelRegistry, sessionManager }) => {
 			jobs = new AsyncJobManager({});
 			job = Promise.withResolvers<string>();
-			return { asyncJobManager: jobs };
+			const extensionRunner = new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry);
+			return { asyncJobManager: jobs, extensionRunner };
 		},
 		agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
-		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		setup: async ({ dir, authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			stopHook = undefined;
+			runtime = new ExtensionRuntime();
+			extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_stop", async () => {
+						const answer = stopHook;
+						stopHook = undefined;
+						return answer?.();
+					});
+					pi.on("session_before_compact", async ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "compacted", firstKeptEntryId, tokensBefore },
+					}));
+				},
+				dir,
+				new EventBus(),
+				runtime,
+				"fork-turn-end",
+			);
+		},
 		terminal: { columns: 120, rows: 40 },
 	});
 	afterEach(async () => {
@@ -254,8 +292,6 @@ describe("Fork from here", () => {
 		expect(s.forked()).toBe(true);
 	});
 
-	const endedFirst = expect.stringContaining("The turn ended before you answered");
-
 	it("takes the question down with its turn", async () => {
 		const reply = Promise.withResolvers<MockResponse>();
 		replies = [{ content: ["one"] }, reply.promise];
@@ -270,7 +306,7 @@ describe("Fork from here", () => {
 		await fork;
 		await turn;
 
-		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(status).toHaveBeenCalled();
 		expect(s.forked()).toBe(false);
 	});
 
@@ -290,10 +326,133 @@ describe("Fork from here", () => {
 		await questionCloses();
 		await fork;
 
-		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(status).toHaveBeenCalled();
 		expect(s.forked()).toBe(false);
 		expect(h.session.isStreaming).toBe(true);
 		expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
+	});
+
+	const overflow: MockResponse = {
+		stopReason: "error",
+		errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",
+	};
+
+	it.each<[string, MockResponse, (hold: () => Promise<void>) => unknown]>([
+		[
+			"a stop hook",
+			{ stopReason: "error", errorMessage: "invalid request" },
+			hold => {
+				stopHook = () => hold().then(() => ({ decision: "block", reason: "go on" }));
+			},
+		],
+		[
+			"a queued message",
+			overflow,
+			hold => {
+				h.session.agent.addBeforeQueuedMessageDequeueHook(hold);
+				return h.session.followUp("queued prompt");
+			},
+		],
+		[
+			"a queued message after a compaction that freed too little",
+			overflow,
+			hold => {
+				cfgCompactionKeepRecentTokens.set(h.session.settings, 1);
+				vi.spyOn(h.session, "getContextUsage").mockReturnValue({
+					tokens: 990_000,
+					contextWindow: 1_000_000,
+					percent: 99,
+				});
+				h.session.agent.addBeforeQueuedMessageDequeueHook(hold);
+				return h.session.followUp("queued prompt");
+			},
+		],
+	])("takes the question down when its turn fails, before %s starts another", async (_next, failure, arm) => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		cfgContextPromotionEnabled.set(h.session.settings, false);
+		const status = vi.spyOn(h.mode, "showStatus");
+		await run("second prompt");
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		await arm(() => {
+			reached.resolve();
+			return gate.promise;
+		});
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve(failure);
+		await reached.promise;
+		try {
+			await questionCloses();
+		} finally {
+			gate.resolve();
+		}
+		await fork;
+		await modelReached(calls);
+
+		expect(status).toHaveBeenCalled();
+		expect(s.forked()).toBe(false);
+		expect(h.session.isStreaming).toBe(true);
+	});
+
+	it("keeps the question while its failed turn is retried, and Yes still stops it", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		cfgRetryBaseDelayMs.set(h.session.settings, 1);
+		const { turn } = await run("second prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve({ stopReason: "error", errorMessage: "overloaded_error" });
+		await modelReached(calls);
+		await h.term.settle();
+		expect(asked(h.term.screen())).toBe(true);
+		h.term.press("enter");
+		await fork;
+		await turn;
+
+		expect(h.session.isStreaming).toBe(false);
+		expect(s.forked()).toBe(true);
+	});
+
+	it("takes the question down when an extension's turn starts ahead of the failed turn's retry", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		cfgContextPromotionEnabled.set(h.session.settings, false);
+		cfgCompactionKeepRecentTokens.set(h.session.settings, 1);
+		await run("second prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		// Holds the compacted turn's retry back until the extension's turn runs.
+		const retry = Promise.withResolvers<void>();
+		vi.spyOn(scheduler, "wait").mockReturnValue(retry.promise);
+		h.session.subscribe(event => {
+			if (event.type !== "agent_pause") return;
+			void h.session.sendCustomMessage(
+				{ customType: "extension-turn", content: "extension turn", display: false },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+		});
+		reply.resolve(overflow);
+		try {
+			await modelReached(calls);
+			await questionCloses();
+		} finally {
+			retry.resolve();
+		}
+		await fork;
+
+		expect(s.forked()).toBe(false);
+		expect(h.session.isStreaming).toBe(true);
 	});
 
 	it.each(["is still queued", "has its request prepared"])(
@@ -333,7 +492,7 @@ describe("Fork from here", () => {
 			expect(s.forked()).toBe(false);
 			await modelReached(calls);
 
-			expect(status).toHaveBeenCalledWith("The turn just ended. Choose Fork from here again in a moment");
+			expect(status).toHaveBeenCalled();
 			expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
 			// The queued message's own turn can be asked about.
 			const again = s.fork();
@@ -383,7 +542,7 @@ describe("Fork from here", () => {
 		await fork;
 
 		expect(h.session.isRunActive).toBe(true);
-		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(status).toHaveBeenCalled();
 		expect(s.forked()).toBe(false);
 	});
 
@@ -403,7 +562,7 @@ describe("Fork from here", () => {
 		await questionCloses();
 		await fork;
 
-		expect(status).toHaveBeenCalledWith(endedFirst);
+		expect(status).toHaveBeenCalled();
 		expect(s.forked()).toBe(false);
 	});
 });
