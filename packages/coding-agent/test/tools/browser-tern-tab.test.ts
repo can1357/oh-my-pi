@@ -230,6 +230,49 @@ describe("TernTab", () => {
 		await tab.goto("https://example.test");
 		expect(tab.url()).toBe("https://example.test/");
 	});
+	it("ends a reload whose commit the host dropped", async () => {
+		let dropped = 0;
+		const log: Record<string, unknown>[] = [...BLANK_LOAD];
+		const fake = await startFakeDaemon((op): FakeAnswer => {
+			if (op.op === "open") return OPEN;
+			if (op.op === "state") return { ok: { url: URL, loading: false, width: 800, height: 600 } };
+			if (op.op === "goto") log.push({ type: "committed", url: URL }, { type: "loaded", url: URL });
+			if (op.op === "nav") {
+				log.push({ type: "committed", url: URL }, { type: "loaded", url: URL });
+				dropped = log.length - 1;
+			}
+			if (op.op !== "events") return { ok: {} };
+			const after = Math.max(Number(op.after ?? 0), dropped);
+			const events = log.map((event, index) => ({ seq: index + 1, ...event })).slice(after);
+			return { ok: { events, next: log.length, dropped: after - Number(op.after ?? 0) } };
+		});
+		daemon = fake;
+		const tab = await openTab(fake, { url: URL, timeoutMs: 1_000 });
+		await tab.goto(URL);
+		expect(opsOf(fake)).toContain("nav");
+	});
+
+	it.each([
+		[
+			"is a download",
+			[
+				{ type: "failed", url: `${URL}a.zip`, message: "a file" },
+				{ type: "requestFailed", id: 2 },
+			],
+		],
+		["never answers", []],
+	])("ends on the page shown when the address its redirect asks for %s", async (_case, end) => {
+		const events = [
+			{ type: "committed", url: URL },
+			{ type: "requestFailed", id: 1 },
+			{ type: "loaded", url: URL },
+			{ type: "request", url: `${URL}a.zip`, id: 2, main: true },
+			...end,
+		];
+		const fake = await startPage({ eventBatches: [[], [], [], [], events] });
+		const tab = await openTab(fake, { url: URL, timeoutMs: 1_000 });
+		expect(tab.url()).toBe(URL);
+	});
 
 	it("does not take the load of the page a goto leaves for the new page's", async () => {
 		// An unfinished frame is cut off as its page is left, so that page loads now, under the new address.

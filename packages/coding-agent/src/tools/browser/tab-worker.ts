@@ -51,6 +51,7 @@ import {
 } from "./aria/aria-snapshot";
 import {
 	clickOpTimeout,
+	REQUESTED_NAVIGATION_WAIT_MS,
 	resolveOpTimeouts,
 	resolveWaitTimeout,
 	untilAbortedOrReleased,
@@ -407,8 +408,6 @@ const MATCH_COUNT_PROBE_TIMEOUT_MS = 1_000;
 const DETACH_REPORT_TIMEOUT_MS = 500;
 /** Bound on the target-list read that tells a closed page from a stale session; past it the page counts as open. */
 const PAGE_CLOSED_PROBE_TIMEOUT_MS = 1_000;
-/** Longest a page call waits for a main-frame navigation the page requested to replace the document. */
-const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 
 /** Options for one tab helper run through `WorkerCore.#runOp`. */
 interface OpOptions {

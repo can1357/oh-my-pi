@@ -65,7 +65,13 @@ import type {
 	NetworkRouteOptions,
 } from "../network";
 import { normalizeAllowedDomains, urlMatcher } from "../network";
-import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import {
+	clickOpTimeout,
+	REQUESTED_NAVIGATION_WAIT_MS,
+	resolveOpTimeouts,
+	resolveWaitTimeout,
+	ZERO_MATCH_FAIL_FAST_MS,
+} from "../op-timeouts";
 import { formatSelectorMatchHint } from "../selector-wait";
 import { PdfConverter } from "../../../markit/converters/pdf";
 import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
@@ -466,16 +472,20 @@ function kitErrorText(error: TernError): string {
 	return (pageErrorText(error).split("\n", 1)[0] ?? "").replace(/^Error: /, "");
 }
 
-/** Whether the page is leaving for another document: its request, which only a host with `network` reports, is in flight. */
-function leavesDocument(events: readonly TernEvent[]): boolean {
-	const asked = events.findLast(event => event.type === "request" && event.main === true);
-	if (!asked) return false;
-	return !events.some(
+/**
+ * The latest request a committed page made for another document, which only a host with `network` reports, and whether
+ * it has ended: that document arrived, or the request finished or failed without one (a download, a 204, a cancel).
+ */
+function nextDocument(ofDocument: readonly TernEvent[]): { seq: number; ended: boolean } | undefined {
+	const asked = ofDocument.findLast(event => event.type === "request" && event.main === true);
+	if (!asked) return undefined;
+	const ended = ofDocument.some(
 		event =>
 			event.seq > asked.seq &&
-			(event.type === "committed" ||
+			(event.type === "failed" ||
 				((event.type === "requestFinished" || event.type === "requestFailed") && event.id === asked.id)),
 	);
+	return { seq: asked.seq, ended };
 }
 
 function numberOr(value: unknown, fallback: number): number {
@@ -557,6 +567,8 @@ export class TernTab implements InProcessRunTab {
 	#shown: boolean | undefined;
 	#viewport: ViewportOptions;
 	#cursor = 0;
+	/** First event read after the host last dropped some; 0 before it ever did. */
+	#lostBefore = 0;
 	readonly #events: TernEvent[] = [];
 	#pulling: Promise<void> | undefined;
 	#runContext: InProcessRunContext | undefined;
@@ -1176,6 +1188,7 @@ export class TernTab implements InProcessRunTab {
 	/** Apply an `events` answer: the events after the cursor, in order. */
 	#ingestEvents(answer: unknown): void {
 		if (!isRecord(answer) || !Array.isArray(answer.events)) return;
+		const read = this.#cursor;
 		for (const raw of answer.events) {
 			if (!isRecord(raw) || typeof raw.seq !== "number" || typeof raw.type !== "string") continue;
 			if (raw.seq <= this.#cursor) continue;
@@ -1194,6 +1207,7 @@ export class TernTab implements InProcessRunTab {
 		if (typeof answer.dropped === "number" && answer.dropped > 0) {
 			logger.debug("Tern dropped browser events before omp read them", { dropped: answer.dropped });
 			this.#network.forgetInflight();
+			this.#lostBefore = this.#events.find(event => event.seq > read)?.seq ?? numberOr(answer.next, read) + 1;
 		}
 	}
 
@@ -1610,8 +1624,11 @@ export class TernTab implements InProcessRunTab {
 		timeoutMs: number,
 		opts: { requireChange: boolean; startUrl: string; leavesBlank: boolean },
 	): Promise<TernRequestEntry | null> {
-		/** When the load of the document committed at `commit` first looked finished, perhaps cut off by a redirect. */
-		let cutOff: { commit: number; at: number } | undefined;
+		/**
+		 * The load of the document committed at `commit` that a redirect may have cut off: when it first looked
+		 * finished, and since when no request for another document has been in flight.
+		 */
+		let cutOff: { commit: number; since: number; quietSince?: number } | undefined;
 		let iteration = 0;
 		let idleSince: number | undefined;
 		let settledByState = false;
@@ -1629,7 +1646,12 @@ export class TernTab implements InProcessRunTab {
 					if (blank) sawBlank = true;
 					return !blank;
 				});
-				const failed = events.find(event => event.type === "failed");
+				// Once its page has arrived, a failure may be of the next address that page asked for, such as a download.
+				const arrival = events.find(event => event.type === "committed");
+				const asked =
+					arrival &&
+					events.find(event => event.seq > arrival.seq && event.type === "request" && event.main === true);
+				const failed = events.find(event => event.type === "failed" && !(asked && event.seq > asked.seq));
 				if (failed) throw new ToolError(`${label} failed: ${stringOr(failed.message, "load failed")}`);
 				const blocked = events.find(event => event.type === "blocked");
 				if (blocked) {
@@ -1640,7 +1662,9 @@ export class TernTab implements InProcessRunTab {
 				// Leaving a page, by this navigation or its own redirect, cuts off its unfinished frames, which ends
 				// its load: that `loaded` comes before the next page's commit, whose own `loaded` follows it.
 				const commitIndex = events.findLastIndex(event => event.type === "committed");
-				const ofDocument = commitIndex < 0 ? [] : events.slice(commitIndex);
+				// A host that dropped events may have dropped the commit: then any `loaded` since has to do.
+				const lost = this.#lostBefore > since;
+				const ofDocument = commitIndex >= 0 ? events.slice(commitIndex) : lost ? events : [];
 				const loadEvent = ofDocument.some(event => event.type === "loaded");
 				let loaded = loadEvent;
 				if (!loaded && iteration % 4 === 0) {
@@ -1660,13 +1684,20 @@ export class TernTab implements InProcessRunTab {
 						settledByState = true;
 					}
 				}
-				if (loaded && leavesDocument(events)) loaded = false;
 				const document = ofDocument[0];
 				// The end of a cut-off load shows just before the redirect's request: in `state` before anything else,
-				// and as `loaded` after the failure of what was cut off.
+				// and as `loaded` after the failure of what was cut off. The next document then gets a while to arrive.
 				if (loaded && document && (!loadEvent || ofDocument.some(event => event.type === "requestFailed"))) {
-					if (cutOff?.commit !== document.seq) cutOff = { commit: document.seq, at: Date.now() };
-					if (Date.now() - cutOff.at < CUT_OFF_LOAD_MS) return undefined;
+					const now = Date.now();
+					if (cutOff?.commit !== document.seq) cutOff = { commit: document.seq, since: now };
+					const next = nextDocument(ofDocument);
+					if (next && !next.ended && next.seq >= this.#lostBefore) {
+						cutOff.quietSince = undefined;
+						loaded = now - cutOff.since >= Math.min(REQUESTED_NAVIGATION_WAIT_MS, timeoutMs / 2);
+					} else {
+						cutOff.quietSince ??= now;
+						loaded = now - cutOff.quietSince >= CUT_OFF_LOAD_MS;
+					}
 				}
 				if (opts.requireChange && !changed && !settledByState) return undefined;
 				if (waitUntil === "domcontentloaded") {
