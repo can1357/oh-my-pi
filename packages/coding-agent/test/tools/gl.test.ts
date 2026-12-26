@@ -649,6 +649,12 @@ describe("GitlabTool CI pipelines & jobs", () => {
 		expect(toGitlabIsoDateBound("12h", "start", now)).toBe("2026-06-15T06:30:00.000Z");
 		expect(toGitlabIsoDateBound("2026-06-15", "end", now)).toBe("2026-06-15T23:59:59.999Z");
 		expect(() => toGitlabIsoDateBound("2026-99-99", "start", now)).toThrow(/Invalid calendar date/);
+		expect(toGitlabIsoDateBound(" 2024-02-29 ", "start", now)).toBe("2024-02-29T00:00:00.000Z");
+		expect(toGitlabIsoDateBound("0099-12-31", "end", now)).toBe("0099-12-31T23:59:59.999Z");
+		expect(toGitlabIsoDateBound("2026-05-01T01:30:00.250+02:00", "end", now)).toBe("2026-04-30T23:30:00.250Z");
+		for (const input of ["2026-02-30", "2026-02-29", "2026-00-01", "2026-01-00", "2026-13-01"]) {
+			expect(() => toGitlabIsoDateBound(input, "end", now)).toThrow(ToolError);
+		}
 		const tool = createTool();
 		await expect(run(tool, { op: "search_mrs", reviewer: ["alice", "bob"] })).rejects.toThrow(/at most one reviewer/);
 

@@ -79,6 +79,16 @@ export function relativeDurationBound(trimmed: string, now: Date): Date | undefi
 	return bound;
 }
 
+/** Leave other formats to the caller, but reject dates that roll into another month. */
+export function isSearchDateOnly(trimmed: string): boolean {
+	if (!ISO_DATE_PATTERN.test(trimmed)) return false;
+	const date = new Date(trimmed);
+	if (Number.isNaN(date.getTime()) || !date.toISOString().startsWith(trimmed)) {
+		throw new ToolError(`Invalid calendar date: ${trimmed}`);
+	}
+	return true;
+}
+
 /**
  * Resolve a search date bound to a GitHub-search-compatible literal. Returns
  * either a `YYYY-MM-DD` date (relative durations and date-only inputs) or a
@@ -96,7 +106,7 @@ export function parseSearchDateBound(raw: string, now: Date = new Date()): strin
 		return relativeBound.toISOString().slice(0, 10);
 	}
 
-	if (ISO_DATE_PATTERN.test(trimmed)) {
+	if (isSearchDateOnly(trimmed)) {
 		return trimmed;
 	}
 

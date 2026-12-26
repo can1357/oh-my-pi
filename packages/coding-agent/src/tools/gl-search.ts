@@ -4,7 +4,7 @@ import { formatShortSha, pushLine } from "./gh-format";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
 import { normalizeOptionalString, normalizeText, requireNonEmpty } from "./gh-common";
-import { parseSearchDateBound, relativeDurationBound, resolveSearchLimit } from "./gh-search";
+import { isSearchDateOnly, parseSearchDateBound, relativeDurationBound, resolveSearchLimit } from "./gh-search";
 import { assertGitlabHostTrustedForEnvToken, resolveDefaultGitlabProjectMemoized } from "./glab-mr";
 import {
 	buildGlTextResult,
@@ -32,7 +32,6 @@ import { ToolAbortError } from "./tool-errors";
 
 const ALLOWED_MR_STATES = new Set(["opened", "closed", "merged", "all"]);
 const ALLOWED_ISSUE_STATES = new Set(["opened", "closed", "all"]);
-const ISO_DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 type SearchScope =
 	| { host: string; scope: "project"; ref: GitlabProjectRef }
@@ -45,15 +44,7 @@ export function toGitlabIsoDateBound(raw: string, boundary: "start" | "end", now
 	if (relativeBound) {
 		return relativeBound.toISOString();
 	}
-	if (ISO_DATE_ONLY_PATTERN.test(trimmed)) {
-		const [yearStr, monthStr, dayStr] = trimmed.split("-");
-		const year = Number(yearStr);
-		const month = Number(monthStr);
-		const day = Number(dayStr);
-		const check = new Date(Date.UTC(year, month - 1, day));
-		if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
-			throw new ToolError(`Invalid calendar date: ${raw}`);
-		}
+	if (isSearchDateOnly(trimmed)) {
 		return boundary === "start" ? `${trimmed}T00:00:00.000Z` : `${trimmed}T23:59:59.999Z`;
 	}
 	const parsedMs = Date.parse(trimmed);
