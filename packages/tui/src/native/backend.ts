@@ -44,7 +44,7 @@ import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
 import "../term/painters";
 import type { NativeClock, TspConnection } from "./connection";
-import { Reconciler, stringifyTspOp } from "./reconcile";
+import { Reconciler, stringifyTspOp, tspOpAges } from "./reconcile";
 
 /** How long the oldest unacknowledged frame may wait before the credits reset. */
 export const STALLED_ACK_MS = 5000;
@@ -62,6 +62,7 @@ export const RESYNC_INTERVAL_MS = 1000;
 interface PendingOps {
 	readonly ops: TspOp[];
 	start: number;
+	/** The op at `start`, encoded for the last frame but too large for it, unless it must be encoded anew. */
 	overflow: { readonly json: string; readonly bytes: number } | undefined;
 }
 
@@ -478,7 +479,7 @@ export class NativeBackend {
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.
 			if (separator && bytes + 1 + size > MAX_FRAME_BYTES) {
-				pending.overflow = { json, bytes: size };
+				pending.overflow = tspOpAges(ops[end]!) ? undefined : { json, bytes: size };
 				break;
 			}
 			pending.overflow = undefined;
@@ -489,11 +490,10 @@ export class NativeBackend {
 		if (end === ops.length) this.#pending = undefined;
 		// Account for the frame before writing: an ack can arrive on the write stack.
 		this.#unacked.push({ s, sentAt: this.#clock!.now() });
-		// Slice before sending: an eviction handled on the write stack compacts `ops`.
-		const onFrame = this.#options.onFrame;
-		const sent = onFrame ? ops.slice(start, end) : undefined;
-		connection.send("f", `${body}]}`);
-		if (sent) onFrame?.({ sf: this.id, s, ops: sent });
+		body += "]}";
+		connection.send("f", body);
+		// The frame as encoded: a queued op's ages are only settled there.
+		this.#options.onFrame?.(JSON.parse(body) as TspFrame);
 	}
 
 	#forget(ids: readonly string[]): void {
