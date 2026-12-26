@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Terminal 429 errors in unrestricted sessions (including fail-fast caps, visible-text turns, and disabled retries) now explain when sibling OAuth accounts were skipped due to an organization policy block and how to retry them with `/login` ([#22195](https://github.com/can1357/oh-my-pi/pull/22195) by [@pedropaulovc](https://github.com/pedropaulovc)).
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
@@ -1143,7 +1144,6 @@
 
 ### Fixed
 
-- Terminal 429 errors in unrestricted sessions (including fail-fast caps, visible-text turns, and disabled retries) now explain when sibling OAuth accounts were skipped due to an organization policy block and how to retry them with `/login` ([#22195](https://github.com/can1357/oh-my-pi/pull/22195) by [@pedropaulovc](https://github.com/pedropaulovc)).
 - Browser number fields accept valid values with surrounding whitespace or a leading plus.
 - Images now work with Refuseless models by being sent inline rather than as remote links.
 - Pasting common code identifiers no longer triggers false secret warnings.
