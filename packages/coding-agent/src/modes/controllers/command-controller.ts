@@ -1028,9 +1028,10 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		const session = this.ctx.session;
 		let usageReports = reports ?? null;
 		if (!usageReports) {
-			const provider = this.ctx.session as {
+			const provider = session as {
 				fetchUsageReports?: () => Promise<UsageReport[] | null>;
 			};
 			if (!provider.fetchUsageReports) {
@@ -1041,8 +1042,8 @@ export class CommandController {
 			}
 			try {
 				usageReports = await requestUsageReports({
-					settings: this.ctx.session.settings,
-					modelRegistry: this.ctx.session.modelRegistry,
+					settings: session.settings,
+					modelRegistry: session.modelRegistry,
 					fetchUsageReports: provider.fetchUsageReports.bind(provider),
 				});
 			} catch (error) {
@@ -1050,6 +1051,7 @@ export class CommandController {
 			}
 		}
 
+		if (usageReports) this.ctx.statusLine.updateUsageReports(session, usageReports);
 		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
 	}
 

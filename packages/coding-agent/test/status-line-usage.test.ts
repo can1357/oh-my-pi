@@ -301,6 +301,19 @@ describe("usage status-line segment", () => {
 			lacks: ["90%"],
 		},
 		{
+			name: "shows usage when the provider reports absolute counters or remaining fraction",
+			reports: [
+				{
+					limits: [
+						{ ...lim("5h", 0), amount: { unit: "credits", used: 240, limit: 1000 } },
+						{ ...lim("7d", 0), amount: { unit: "percent", remainingFraction: 0.75 } },
+					],
+				},
+			],
+			has: ["5h", "24%", "7d", "25%"],
+			lacks: [],
+		},
+		{
 			name: "renders all three OpenCode Go windows including monthly",
 			reports: [
 				{
