@@ -1221,6 +1221,30 @@ export interface TodoUpdatedEvent {
 	phases: TodoPhase[];
 }
 
+/** The reviewer's verdict on one tool call. */
+export interface GuardVerdict {
+	/** `ask` hands the call to a person, or refuses it when nobody can be asked. */
+	outcome: "allow" | "deny" | "ask";
+	/** How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit. */
+	source: "model" | "cache" | "breaker" | "timeout" | "failure";
+	rationale: string;
+	durationMs: number;
+	risk?: "low" | "medium" | "high" | "critical";
+	authorization?: "unknown" | "low" | "medium" | "high";
+	/** `provider/id` of the model that judged. */
+	model?: string;
+}
+
+/** Brackets one guard review of a tool call (`tools.approvalMode: guard`). */
+export interface GuardReviewEvent {
+	type: "guard_review";
+	phase: "start" | "end";
+	toolCallId: string;
+	toolName: string;
+	/** Present on `end`. */
+	verdict?: GuardVerdict;
+}
+
 export interface IrcMessageEvent {
 	type: "irc_message";
 	message: CustomMessage;
@@ -1260,7 +1284,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | GuardReviewEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {

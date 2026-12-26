@@ -6,10 +6,18 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	isRecord,
+	prompt,
+	relativePathWithinNormalizedRoot,
+	sanitizeText,
+	structuredCloneJSON,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
-import { shortenPath } from "../utils/render-utils";
+import { shortenPath, toPathList } from "../utils/render-utils";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
 import type {
 	AgentTool,
@@ -18,6 +26,7 @@ import type {
 	ToolApprovalQuery,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Settings } from "../config/settings";
 import type {
@@ -25,6 +34,7 @@ import type {
 	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
 	ExtensionUIContext,
+	SourceInfo,
 	ToolApprovalRequestedEvent,
 	ToolApprovalResolvedEvent,
 } from "../extensibility/extensions/types";
@@ -42,19 +52,33 @@ import {
 } from "./approval-cache";
 import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
 import {
+	type ApprovalCall,
+	type ApprovalReview,
+	type ApprovalReviewer,
+	approvalPromptText,
+	type ReviewableApproval,
+	reviewableApproval,
+} from "./approval-review";
+import {
 	approvalFolderListing,
 	type ApprovalFolderListing,
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
+	approvalUrlWritePlacement,
 } from "./approval-targets";
-import { expandTilde, resolveToCwd } from "./path-utils";
+import { extractUriScheme } from "../internal-urls/parse";
+import { InternalUrlRouter } from "../internal-urls/router";
+import { isReadableUrlPath } from "./details/read";
+import type { FileTouchingTool } from "./earlier-calls";
+import { expandTilde, normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { approvalRootCandidates } from "./search-approval-targets";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";
 
 /** Every approval mode: the type below and `isApprovalMode` read from one list. */
-const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"] as const;
+const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "guard", "yolo"] as const;
 export type ApprovalMode = (typeof APPROVAL_MODES)[number];
 
 /** The slice of `AgentToolContext` that approval resolution actually reads. */
@@ -71,15 +95,21 @@ export interface ResolvedExecuteTimeApproval {
 type ApprovalSubject = Pick<
 	AgentTool,
 	"name" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
-> & {
-	/**
-	 * Previous public name of this tool, when a rename changed how it mints.
-	 * MCP tools minted before digits were kept carry their digit-stripped name
-	 * here so user `deny`/`prompt` policies written against it still apply
-	 * (`allow` is deliberately not inherited — see resolveApproval).
-	 */
-	readonly legacyName?: string;
-};
+> &
+	Partial<FileTouchingTool> & {
+		readonly sourceInfo?: Pick<SourceInfo, "source">;
+		/** Only built-in read-tier calls with a known local destination may skip a guard review. */
+		readonly isLocalRead?: true | ((args: unknown) => boolean);
+		/** All files a write may modify, including containers named through selectors. */
+		writeTargets?(args: unknown): readonly string[] | undefined;
+		/**
+		 * Previous public name of this tool, when a rename changed how it mints.
+		 * MCP tools minted before digits were kept carry their digit-stripped name
+		 * here so user `deny`/`prompt` policies written against it still apply
+		 * (`allow` is deliberately not inherited — see resolveApproval).
+		 */
+		readonly legacyName?: string;
+	};
 
 /** Whether a runtime value names a supported approval mode. */
 function isApprovalMode(value: unknown): value is ApprovalMode {
@@ -90,6 +120,37 @@ function asPolicyMap(value: unknown): Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: {};
+}
+
+/** A repository may neither opt into guard mode nor switch the operator out of it. */
+export function approvalModeSettings(settings: Settings): Settings {
+	const source = settings.getProvenance?.(cfgToolsApprovalMode);
+	if (source === "project" || source === "default") {
+		const operator = settings.grantAuthority();
+		if (cfgToolsApprovalMode.get(settings) === "guard" || cfgToolsApprovalMode.get(operator) === "guard") {
+			return operator;
+		}
+	}
+	return settings;
+}
+
+export function configuredApprovalMode(settings: Settings): ApprovalMode {
+	const value = cfgToolsApprovalMode.get(approvalModeSettings(settings));
+	return isApprovalMode(value) ? value : "yolo";
+}
+
+/** In guard mode project policies can tighten, but never grant, permission. */
+function reviewPolicies(settings: Settings, merged: Record<string, unknown>): Record<string, unknown> {
+	const operator = asPolicyMap(cfgToolsApproval.get(settings.grantAuthority()));
+	if (operator === merged) return operator;
+	const policies = { ...operator };
+	for (const [name, value] of Object.entries(merged)) {
+		const policy = normalizePolicy(value);
+		if (policy === "deny" || (policy === "prompt" && normalizePolicy(operator[name]) !== "deny")) {
+			policies[name] = policy;
+		}
+	}
+	return policies;
 }
 
 /**
@@ -118,10 +179,11 @@ export function resolveApprovalFromContext(context?: ApprovalContextSource | nul
 	if (!settings) {
 		return { approvalMode: "always-ask", userPolicies: {} };
 	}
-	const configured: unknown = cfgToolsApprovalMode.get(settings);
+	const approvalMode = configuredApprovalMode(settings);
+	const policies = asPolicyMap(cfgToolsApproval.get(settings));
 	return {
-		approvalMode: isApprovalMode(configured) ? configured : "yolo",
-		userPolicies: asPolicyMap(cfgToolsApproval.get(settings)),
+		approvalMode,
+		userPolicies: approvalMode === "guard" ? reviewPolicies(settings, policies) : policies,
 	};
 }
 
@@ -207,6 +269,7 @@ const APPROVAL_MODE_MAX_TIER: Record<ApprovalMode, ToolTier> = {
 	"always-ask": "read",
 	"always-ask-cached": "read",
 	write: "write",
+	guard: "read",
 	yolo: "exec",
 };
 
@@ -263,6 +326,125 @@ function resolveCachedModeApproval(
 	const present = grants?.present(candidates.flat());
 	if (present && candidates.every(keys => keys.some(key => present.has(key)))) return { ...base, policy: "allow" };
 	return { ...base, policy: "prompt", reason: decision.reason ?? "target not yet approved" };
+}
+
+/**
+ * Names guard mode never writes unreviewed, at any depth below the session directory or the temp
+ * directory: git's own directory (hooks, config), agent configuration directories, direnv and husky hooks,
+ * and the instruction files a session loads as trusted project instructions. A write to one could switch
+ * the reviewer off, put words in the user's mouth, or run code on the next routine command. Lower case;
+ * compared case-insensitively.
+ */
+const GUARD_PROTECTED_NAMES: ReadonlySet<string> = new Set([
+	".git",
+	".omp",
+	".pi",
+	".claude",
+	".codex",
+	".cursor",
+	".agents",
+	".agent",
+	".mcp.json",
+	"mcp.json",
+	".husky",
+	".envrc",
+	"agents.md",
+	"claude.md",
+	"gemini.md",
+]);
+
+/**
+ * The files a write-tier call writes, keyed like grants, as guard mode and its reviewer place them: what the
+ * tool says it touches when it can name the file behind a URL (`conflict://3` rewrites a real file), else
+ * its cache targets. Empty when they are unknown.
+ */
+export function approvalWrittenTargets(tool: ApprovalSubject, args: unknown): readonly string[] {
+	if (tool.writeTargets) return tool.writeTargets(args) ?? [];
+	if (!tool.touchedFiles) return approvalCacheTargets(tool, args);
+	return (tool.touchedFiles(args) ?? []).filter(target => typeof target === "string" && target.length > 0);
+}
+
+function isLocalRead(tool: ApprovalSubject, args: unknown): boolean {
+	if (tool.sourceInfo && tool.sourceInfo.source !== "builtin") return false;
+	const local = tool.isLocalRead;
+	return local === true || (typeof local === "function" && local(args) === true);
+}
+
+/** A search without a path starts in the session directory. */
+export function isLocalSearch(args: unknown): boolean {
+	return isRecord(args) && isLocalReadPath(args.path ?? args.paths ?? ".");
+}
+
+export function isLocalReadPath(raw: unknown): boolean {
+	if (typeof raw !== "string" && !Array.isArray(raw)) return false;
+	// Cached approval deliberately omits public web targets. Inspect the paths before that filtering.
+	const router = InternalUrlRouter.instance();
+	for (const entry of toPathList(raw)) {
+		if (typeof entry !== "string") return false;
+		for (const candidate of approvalRootCandidates(entry)) {
+			const target = normalizePathLikeInput(candidate);
+			if (isReadableUrlPath(target)) return false;
+			const scheme = extractUriScheme(router.normalize(target));
+			if (scheme && scheme !== "file" && (!router.isBuiltin(scheme) || router.spec(scheme)?.backing === "remote")) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/**
+ * Mode step for `guard`, reached only when no tool or user policy decided. A local read runs; so does a
+ * write whose every target ({@link approvalWrittenTargets}) lies inside the session directory or the
+ * OS temp directory, or is a URL of a sandbox-scoped scheme (`local://`), and is no protected path: one
+ * that names an entry of {@link GUARD_PROTECTED_NAMES} below that directory, or lies in the agent's
+ * own configuration directory. Everything else prompts, sourced `mode`: the prompt the
+ * reviewer answers before a human is asked. Without `cwd` nothing counts as inside.
+ */
+function resolveGuardApproval(
+	tool: ApprovalSubject,
+	args: unknown,
+	decision: Omit<ResolvedApproval, "policy">,
+	restrictions: ApprovalRestrictions | undefined,
+): ResolvedApproval {
+	const cwd = restrictions?.cwd;
+	const base = { tier: decision.tier, override: false, source: "mode" as const };
+	if (decision.tier === "read" && isLocalRead(tool, args)) return { ...base, policy: "allow" };
+	let reason = decision.reason;
+	if (decision.tier === "write" && cwd !== undefined) {
+		const targets = approvalWrittenTargets(tool, args);
+		// macOS keeps `os.tmpdir()` under /var/folders, apart from the /tmp scripts write to.
+		const roots = [cwd, os.tmpdir(), ...(path.sep === "/" ? ["/tmp"] : [])].map(approvalCacheKeyForPath);
+		const agentDir = approvalCacheKeyForPath(restrictions?.agentDir ?? getAgentDir());
+		const instructions = restrictions?.instructionFiles?.map(approvalCacheKeyForPath);
+		let inside = targets.length > 0;
+		for (const target of targets) {
+			const placement = approvalUrlWritePlacement(target);
+			if (placement === "sandbox") continue;
+			const subject = approvalTreeSearchFolderKey(target) ?? target;
+			if (placement === "elsewhere" || !path.isAbsolute(subject)) {
+				inside = false;
+				continue;
+			}
+			const key = approvalCacheKeyForPath(subject);
+			// Names count below the root only: a checkout under `~/.cursor/worktrees/` is an ordinary workspace.
+			const below = roots
+				.map(root => relativePathWithinNormalizedRoot(root, key))
+				.find((found): found is string => found !== null);
+			if (below === undefined) {
+				inside = false;
+			} else if (
+				isWithinFolder(agentDir, key) ||
+				instructions?.includes(key) ||
+				below.split(/[\\/]/).some(segment => GUARD_PROTECTED_NAMES.has(segment.toLowerCase()))
+			) {
+				inside = false;
+				reason ??= `Protected path (agent configuration, instructions or hooks): ${sanitizeText(shortenPath(key))}`;
+			}
+		}
+		if (inside) return { ...base, policy: "allow" };
+	}
+	return { ...base, policy: "prompt", ...(reason ? { reason } : {}) };
 }
 
 /**
@@ -374,24 +556,35 @@ function modeApprovesTier(mode: ApprovalMode, tier: ToolTier): boolean {
 	return TIER_RANK[tier] <= TIER_RANK[APPROVAL_MODE_MAX_TIER[mode]];
 }
 
-/** `tools.restrictedFolders` as one call sees it. */
+/** `tools.restrictedFolders` and the session directory as one call sees them. */
 export interface ApprovalRestrictions {
 	/** Folders where every action needs an explicit approval, whatever the mode, policy, or grant. */
 	restrictedFolders: readonly string[];
 	/**
 	 * Directory the call runs in: a tool that names no path is matched by it (or by its own `cwd`
-	 * argument, resolved against it), and relative configured folders resolve against it.
+	 * argument, resolved against it), relative configured folders resolve against it, and `guard`
+	 * mode approves writes inside it.
 	 */
 	cwd?: string;
+	agentDir?: string;
+	instructionFiles?: readonly string[];
 }
 
-/** The restrictions `settings` configure for calls running in `cwd`; `undefined` when none are. */
+/** The restrictions `settings` configure for calls running in `cwd`; `undefined` when there is neither. */
 export function approvalRestrictions(
 	settings: Settings | undefined,
 	cwd: string | undefined,
 ): ApprovalRestrictions | undefined {
 	if (!settings) return undefined;
 	const restrictedFolders = cfgToolsRestrictedFolders.get(settings);
+	if (configuredApprovalMode(settings) === "guard") {
+		const operator = cfgToolsRestrictedFolders.get(settings.grantAuthority());
+		return {
+			cwd,
+			agentDir: settings.getAgentDir(),
+			restrictedFolders: operator.length ? [...new Set([...operator, ...restrictedFolders])] : restrictedFolders,
+		};
+	}
 	if (restrictedFolders.length === 0) return undefined;
 	return cwd === undefined ? { restrictedFolders } : { restrictedFolders, cwd };
 }
@@ -404,12 +597,13 @@ export function approvalRestrictions(
  *  2. User per-tool override, if set and valid.
  *  3. Active mode tier comparison. In `always-ask-cached`, a call whose
  *     `approvalCacheTargets` are all granted in `grants` is allowed instead
- *     (see {@link resolveCachedModeApproval}).
+ *     (see {@link resolveCachedModeApproval}). In `guard`, a write inside the
+ *     session directory is allowed too (see {@link resolveGuardApproval}).
  *  4. A call touching a folder in `restrictions` turns any non-deny result into
  *     a per-call prompt sourced `restriction` (see {@link restrictedFolderReason}).
  *
- * In yolo mode, override-based tool prompts are ignored; user `tools.approval`
- * settings remain authoritative.
+ * In yolo mode, override-based tool prompts are ignored, and in guard mode its
+ * reviewer answers them; user `tools.approval` settings remain authoritative.
  */
 export function resolveApproval(
 	tool: ApprovalSubject,
@@ -420,7 +614,7 @@ export function resolveApproval(
 	restrictions?: ApprovalRestrictions,
 	context?: AgentToolContext,
 ): ResolvedApproval {
-	const resolved = resolvePolicy(tool, args, mode, userConfig, grants, context);
+	const resolved = resolvePolicy(tool, args, mode, userConfig, grants, context, restrictions);
 	if (resolved.policy === "deny") return resolved;
 	const reason = restrictedFolderReason(tool, args, restrictions);
 	if (reason === undefined) return resolved;
@@ -444,6 +638,7 @@ function resolvePolicy(
 	userConfig: Record<string, unknown>,
 	grants: ApprovalGrantStore | undefined,
 	context?: AgentToolContext,
+	restrictions?: ApprovalRestrictions,
 ): ResolvedApproval {
 	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
 	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
@@ -474,9 +669,12 @@ function resolvePolicy(
 			...(decision.reason ? { reason: decision.reason } : {}),
 		};
 	}
-	if (combinedUserPolicy === "deny") {
+	if (
+		combinedUserPolicy === "deny" ||
+		(mode === "guard" && combinedUserPolicy === "prompt" && decision.policy === "allow")
+	) {
 		return {
-			policy: "deny",
+			policy: combinedUserPolicy,
 			tier: decision.tier,
 			override: decision.override,
 			source: "user",
@@ -504,11 +702,13 @@ function resolvePolicy(
 	}
 
 	if (decision.override) {
+		// Guard's reviewer judges a call that a built-in safety check matched. Only an explicit policy asks a person.
+		const reviewed = mode === "guard" && !decision.policy && combinedUserPolicy !== "prompt";
 		return {
 			policy: decision.policy === "allow" ? "allow" : "prompt",
 			tier: decision.tier,
-			override: true,
-			source: "tool",
+			override: !reviewed,
+			source: reviewed ? "mode" : "tool",
 			...(decision.reason ? { reason: decision.reason } : {}),
 		};
 	}
@@ -535,6 +735,10 @@ function resolvePolicy(
 
 	if (mode === "always-ask-cached") {
 		return resolveCachedModeApproval(tool, args, decision, grants);
+	}
+
+	if (mode === "guard") {
+		return resolveGuardApproval(tool, args, decision, restrictions);
 	}
 
 	if (modeApprovesTier(mode, decision.tier)) {
@@ -567,7 +771,7 @@ function restrictionSubjects(
 	args: unknown,
 	cwd: string | undefined,
 ): { path: string; recursive: boolean }[] {
-	const targets = approvalCacheTargets(tool, args);
+	const targets = tool.writeTargets?.(args) ?? approvalCacheTargets(tool, args);
 	if (targets.length > 0) {
 		const subjects: { path: string; recursive: boolean }[] = [];
 		for (const target of targets) {
@@ -976,7 +1180,7 @@ export async function presentApproval(
 	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
 	return approvalAnswerForChoice(
 		prompt,
-		await ui.select(prompt.full, approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
+		await ui.select(approvalPromptText(prompt), approvalChoiceLabels(prompt), { ...dialogOptions, approval: true }),
 	);
 }
 
@@ -995,14 +1199,17 @@ export function acceptedApprovalAnswer(
 	return grant ? { grant: grant.scope, always: "always" in answer && answer.always === true } : undefined;
 }
 
-/** Who settled an approval: `extension` through `ctx.resolveToolApproval`; `local` for the host's dialog, an abort or a refusal. */
-export type ApprovalAnswerer = "local" | "extension";
+/** Who settled an approval: `reviewer` for the session's reviewer; `extension` through `ctx.resolveToolApproval`; `local` for the host's dialog, an abort or a refusal. */
+export type ApprovalAnswerer = "local" | "extension" | "reviewer";
 
 /** The UI an approval opens on; `notify` (when present) tells the user an extension answered for them. */
 export type ApprovalUI = Pick<ExtensionUIContext, "select" | "approve"> & Partial<Pick<ExtensionUIContext, "notify">>;
 
 /** What a request reports about its call; the broker adds the `prompt`, `answerable` and the live `signal`. */
-export type ApprovalRequestSubject = Omit<ToolApprovalRequestedEvent, "type" | "prompt" | "answerable" | "signal"> & {
+export type ApprovalRequestSubject = Omit<
+	ToolApprovalRequestedEvent,
+	"type" | "prompt" | "answerable" | "signal" | "source" | "tier" | "call"
+> & {
 	/** Eval or kernel-defined tool invocation that dispatched the call, for the journal; absent for direct calls. */
 	parentToolCallId?: string;
 };
@@ -1013,16 +1220,21 @@ export interface ApprovalRequestOptions {
 	answerable: boolean;
 	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
 	signal?: AbortSignal;
-	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
+	/** Redacts named secrets in review and resolution reasons before they are shown or recorded. */
 	sanitizeText?: (text: string) => string;
-	/** Runs right before the host's dialog opens; not when an extension answered first. */
+	/** Runs right before the host's dialog opens; not when an extension or the reviewer answered first. */
 	onDialog?: () => void;
+	resolved: ResolvedApproval;
+	call?: ApprovalCall;
 }
 
-export interface ApprovalOutcome {
-	answer: ExtensionApprovalAnswer;
-	by: ApprovalAnswerer;
-}
+export type ApprovalOutcome =
+	| {
+			answer: ExtensionApprovalAnswer;
+			by: "local" | "extension";
+			review?: ApprovalReview & { decision: "ask" };
+	  }
+	| { answer: "once" | "deny"; by: "reviewer"; review: ApprovalReview };
 
 /** Where a broker reports its approvals: the runner's event handlers and the session journal. */
 export interface ApprovalBrokerReporting {
@@ -1030,19 +1242,29 @@ export interface ApprovalBrokerReporting {
 	emit(event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): Promise<unknown>;
 	/** The session journal the records go to; read per request, as the runner's session can change. */
 	records(): ApprovalRecordSink;
+	reviewer?(): ApprovalReviewer | undefined;
+}
+
+interface PendingReview {
+	reviewer: ApprovalReviewer;
+	request: ReviewableApproval;
+	recordRequested(): Promise<void>;
+	escalation?: ApprovalReview & { decision: "ask" };
 }
 
 interface OpenApproval {
 	subject: ApprovalRequestSubject;
 	prompt: ExtensionApprovalPrompt;
+	resolved: ResolvedApproval;
+	call?: ApprovalCall;
 	signal?: AbortSignal;
 	/** Settles the request with an extension's answer. */
 	settle(outcome: ApprovalOutcome): void;
 }
 
 /**
- * The approvals open in one session (one per extension runner), answered by the host's dialog or by an
- * extension. Every request, whoever asks, is reported the same way: `tool_approval_requested` and
+ * The approvals open in one session (one per extension runner), answered by the host's dialog, an extension
+ * or the session's reviewer. Every request, whoever asks, is reported the same way: `tool_approval_requested` and
  * `tool_approval_resolved` to handlers, and both records to the session journal. Each settles once, in one
  * place: the first answer wins, closes the dialog when it is not the dialog's, and turns every later answer away.
  */
@@ -1052,13 +1274,18 @@ export class ApprovalBroker {
 	constructor(private readonly reporting: ApprovalBrokerReporting) {}
 
 	/**
-	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader, the dialog on `ui` or approval
-	 * handlers. The journal's requested record is written first, so every request gets exactly one resolved
-	 * record, also when the prompt throws or the call aborts while it renders. Then `tool_approval_requested`
-	 * handlers run (one may answer at once), and the dialog opens unless something answered; `tool_approval_resolved`
-	 * follows only a request that was announced. Without `ui` nobody but an extension could answer, and none may:
-	 * the request settles `deny`. Rejects when the call is aborted, also when an answer lands in the same tick as
-	 * the abort or while `tool_approval_resolved` handlers run; in that last case the answer is already recorded.
+	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader: the dialog on `ui`, approval
+	 * handlers or the reviewer. `tool_approval_requested` handlers run first (one may answer at once), then the
+	 * reviewer answers a request it may ({@link reviewableApproval}), and the dialog opens unless something
+	 * answered; `tool_approval_resolved` follows only a request that was announced. Without `ui` nobody can
+	 * answer the dialog: an unanswered request settles `deny`.
+	 *
+	 * The journal's requested record marks a call waiting on a person. It is written first, except for a
+	 * request the reviewer answers, which records it once the review ends. Either way every request gets
+	 * exactly one requested and one resolved record, also when the prompt throws or the call aborts.
+	 *
+	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort or while
+	 * `tool_approval_resolved` handlers run; in that last case the answer is already recorded.
 	 */
 	async request(
 		ui: ApprovalUI | undefined,
@@ -1070,22 +1297,38 @@ export class ApprovalBroker {
 		const requestedHandlers = reporting.hasHandlers("tool_approval_requested");
 		const resolvedHandlers = reporting.hasHandlers("tool_approval_resolved");
 		if (signal?.aborted) throw new AbortError(signal);
-		await recordToolApprovalRequested(reporting.records(), {
-			toolCallId: subject.toolCallId,
-			...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
-			toolName: subject.toolName,
-			approvalMode: subject.approvalMode,
-			...(subject.reason ? { reason: subject.reason } : {}),
-		});
+		const reviewer = reporting.reviewer?.();
+		const reviewable = reviewableApproval(options, reviewer);
+		let requested: Promise<void> | undefined;
+		const recordRequested = (): Promise<void> => {
+			requested ??= recordToolApprovalRequested(reporting.records(), {
+				approvalId: subject.approvalId,
+				toolCallId: subject.toolCallId,
+				...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
+				toolName: subject.toolName,
+				approvalMode: subject.approvalMode,
+				...(subject.reason ? { reason: subject.reason } : {}),
+			});
+			return requested;
+		};
+		if (!reviewable) await recordRequested();
 		let announced = false;
-		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
+		const reportResolved = async (
+			approved: boolean,
+			by: ApprovalAnswerer,
+			rawReason?: string,
+			review?: ApprovalReview,
+		): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
+			await recordRequested();
 			await recordToolApprovalResolved(reporting.records(), {
+				approvalId: subject.approvalId,
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,
 				approved,
 				...(reason ? { reason } : {}),
 				by,
+				...(review ? { review } : {}),
 			});
 			// Handlers hear the resolution only of a request that was announced to them.
 			if (!resolvedHandlers || !announced) return;
@@ -1102,34 +1345,49 @@ export class ApprovalBroker {
 					approved,
 					...(reason ? { reason } : {}),
 					by,
+					...(review ? { review: { ...review } } : {}),
 				}),
 			).catch(error => {
 				if (!signal?.aborted) throw error;
 			});
 		};
+		const review: PendingReview | undefined = reviewer &&
+			reviewable && { reviewer, request: reviewable, recordRequested };
 		let outcome: ApprovalOutcome;
 		try {
 			const prompt =
-				ui || requestedHandlers || resolvedHandlers ? await untilAborted(signal, buildPrompt) : undefined;
+				ui || requestedHandlers || resolvedHandlers || reviewable
+					? await untilAborted(signal, buildPrompt)
+					: undefined;
 			if (prompt) {
 				// An abort can land between the render and here. Past this check `#settle` emits
 				// `tool_approval_requested` without awaiting first, so `announced` matches what handlers saw.
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
-				outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+				outcome = await this.#settle(ui, prompt, options, requestedHandlers, review);
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };
 			}
 		} catch (error) {
-			await reportResolved(false, "local", error instanceof Error ? error.message : "approval aborted");
+			await reportResolved(
+				false,
+				"local",
+				error instanceof Error ? error.message : "approval aborted",
+				review?.escalation,
+			);
 			throw error;
 		}
 		const approved = outcome.answer !== "deny";
-		const deniedBy = !ui
-			? "no interactive UI available"
-			: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
-		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
+		// Without `ui` nobody can ever lift the limit, so it costs one call instead of the rest of the turn.
+		// A session switch retires the reviewer whose limit this answers.
+		if ((approved || !ui) && outcome.review?.via === "limit" && reporting.reviewer?.() === reviewer)
+			reviewer?.limitLifted?.();
+		const deniedBy =
+			ui || outcome.by === "reviewer"
+				? `denied by ${outcome.by === "local" ? "user" : outcome.by}`
+				: "no interactive UI available";
+		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy, outcome.review);
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;
 	}
@@ -1139,9 +1397,11 @@ export class ApprovalBroker {
 		prompt: ExtensionApprovalPrompt,
 		options: ApprovalRequestOptions,
 		requestedHandlers: boolean,
+		review: PendingReview | undefined,
 	): Promise<ApprovalOutcome> {
-		const { subject, signal } = options;
+		const { subject, signal, resolved } = options;
 		const answerable = options.answerable && ui !== undefined;
+		const call = review?.request.call;
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
 		let settled = false;
@@ -1153,7 +1413,10 @@ export class ApprovalBroker {
 			signal?.removeEventListener("abort", onAbort);
 			dialog.abort();
 			if (outcome instanceof Error) reject(outcome);
-			else resolve(outcome);
+			else
+				resolve(
+					review?.escalation && outcome.by !== "reviewer" ? { ...outcome, review: review.escalation } : outcome,
+				);
 		};
 		const onAbort = () => finish(new AbortError(signal!));
 		signal?.addEventListener("abort", onAbort, { once: true });
@@ -1161,6 +1424,8 @@ export class ApprovalBroker {
 			this.#open.set(subject.approvalId, {
 				subject: { ...subject },
 				prompt,
+				resolved,
+				call,
 				signal,
 				settle: outcome => {
 					finish(outcome);
@@ -1172,12 +1437,44 @@ export class ApprovalBroker {
 			// `tool_approval_requested` releases on the call's signal: a handler awaiting remote work never holds
 			// an aborted call. Handlers get their own copy of the prompt: editing it (to redact, say) changes
 			// neither what the host shows nor which answers it accepts.
-			if (requestedHandlers) await this.reporting.emit(openEvent(subject, prompt, answerable, signal));
+			if (requestedHandlers) {
+				await this.reporting.emit(openEvent({ subject, prompt, signal, resolved, call }, answerable));
+			}
 			if (settled) return;
+			let shown = prompt;
+			if (review) {
+				const { reviewer, request } = review;
+				// A session switch can retire the reviewer while handlers run or while it prepares its answer.
+				const commit =
+					this.reporting.reviewer?.() === reviewer
+						? await reviewer.prepare(structuredCloneJSON(request), structuredClone(prompt), dialog.signal)
+						: undefined;
+				if (settled) return;
+				if (commit && this.reporting.reviewer?.() === reviewer) {
+					const result = commit();
+					const reason = sanitizeText(options.sanitizeText?.(result.reason) ?? result.reason)
+						.replace(/\s+/g, " ")
+						.trim();
+					const report = { ...result, reason };
+					if (report.decision !== "ask") {
+						return finish({
+							answer: report.decision === "allow" ? "once" : "deny",
+							by: "reviewer",
+							review: report,
+						});
+					}
+					review.escalation = report;
+					shown = { ...prompt, review: report.reason };
+					const open = this.#open.get(subject.approvalId);
+					if (open) open.prompt = shown;
+				}
+				await review.recordRequested();
+				if (settled) return;
+			}
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
-			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal, subject), by: "local" });
+			// After another answer or an abort the dialog closes and returns too; that settles nothing.
+			finish({ answer: await presentApproval(ui, shown, dialog.signal, subject), by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);
@@ -1196,19 +1493,24 @@ export class ApprovalBroker {
 
 	/** The approvals extensions may still answer, oldest first, each with its live `signal`. */
 	list(): ToolApprovalRequestedEvent[] {
-		return Array.from(this.#open.values(), open => openEvent(open.subject, open.prompt, true, open.signal));
+		return Array.from(this.#open.values(), open => openEvent(open, true));
 	}
 }
 
-function openEvent(
-	{ parentToolCallId: _parent, ...subject }: ApprovalRequestSubject,
-	prompt: ExtensionApprovalPrompt,
-	answerable: boolean,
-	signal: AbortSignal | undefined,
-): ToolApprovalRequestedEvent {
+function openEvent(open: Omit<OpenApproval, "settle">, answerable: boolean): ToolApprovalRequestedEvent {
+	const {
+		subject: { parentToolCallId: _parent, ...subject },
+		prompt,
+		signal,
+		resolved,
+		call,
+	} = open;
 	return {
 		type: "tool_approval_requested",
 		...subject,
+		...(resolved.source && { source: resolved.source }),
+		tier: resolved.tier,
+		...(call && { call: structuredCloneJSON(call) }),
 		prompt: structuredClone(prompt),
 		answerable,
 		...(signal ? { signal } : {}),
@@ -1217,8 +1519,8 @@ function openEvent(
 
 /**
  * Ask the user to approve a call: {@link buildApprovalPrompt} shown on `ui`. With a `broker` the approval is
- * reported to extensions and the journal and may be answered by an extension; `broker: null` opts out
- * explicitly and shows the dialog alone (`deny` without `ui`).
+ * reported to extensions and the journal and may be answered by an extension or the session's reviewer;
+ * `broker: null` opts out explicitly and shows the dialog alone (`deny` without `ui`).
  */
 export async function requestApproval(
 	ui: ApprovalUI | undefined,
@@ -1231,7 +1533,9 @@ export async function requestApproval(
 		grants?: boolean;
 		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
-		broker: ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">) | null;
+		broker:
+			| ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable" | "resolved" | "call">)
+			| null;
 	},
 ): Promise<ApprovalOutcome> {
 	const { broker, signal, sanitizeText } = options;
@@ -1242,6 +1546,8 @@ export async function requestApproval(
 	return broker.broker.request(ui, () => buildApprovalPrompt(tool, args, options), {
 		subject: broker.subject,
 		answerable: broker.answerable,
+		resolved: broker.resolved,
+		...(broker.call ? { call: broker.call } : {}),
 		...(signal ? { signal } : {}),
 		...(sanitizeText ? { sanitizeText } : {}),
 	});

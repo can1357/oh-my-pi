@@ -12,6 +12,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
+import { GUARD_APPROVAL_MESSAGE_TYPE } from "../../guard/types";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
@@ -35,6 +36,7 @@ import {
 } from "../../session/transcript/messages";
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
+import { GuardApprovalNotice } from "../../ui/transcript/guard";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
 import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
@@ -274,6 +276,9 @@ function customFace(
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
 		return { face: () => <TangentResult details={details} tangents={env.tangents} obfuscator={env.obfuscator} /> };
+	}
+	if (customType === GUARD_APPROVAL_MESSAGE_TYPE) {
+		return { face: () => <GuardApprovalNotice details={message.details} /> };
 	}
 	if (customType === "handoff") {
 		return {

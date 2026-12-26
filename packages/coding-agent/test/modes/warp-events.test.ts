@@ -255,6 +255,7 @@ describe("Warp CLI-agent events", () => {
 			toolCallId: "call",
 			toolName: "bash",
 			approvalMode: "always-ask",
+			tier: "exec",
 			prompt: { full: "Allow tool: bash", compact: "Allow tool: bash" },
 			safetyChecks: false,
 			answerable: true,

@@ -17,6 +17,7 @@ import {
 	type ApprovalOutcome,
 	type ApprovalUI,
 	approvalRestrictions,
+	approvalWrittenTargets,
 	denyError,
 	extensionAnswerable,
 	recordApprovalGrant,
@@ -27,6 +28,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { reviewRefusal } from "../../tools/approval-review";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -74,6 +76,9 @@ function renderOptionsWithTheme<T extends object>(options: T, theme: Theme): T &
  */
 export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	declare name: string;
+	get sourceInfo(): RegisteredTool["sourceInfo"] {
+		return this.registeredTool.sourceInfo;
+	}
 	get description(): string {
 		const description = this.registeredTool.definition.description;
 		const guidance = this.runner.getNativeDelegationGuidance(this.name);
@@ -353,6 +358,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
 				: undefined;
 		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
+		if (approvalMode === "guard" && restrictions) {
+			restrictions.instructionFiles = this.runner.approvalReviewer?.instructionFiles?.();
+		}
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>
@@ -490,7 +498,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// A prompt the approval mode raised can be approved for the rest of the session — unless the call
 		// can be remembered by target instead, which keeps the grant to what it touches.
 		const sessionScope =
-			!privateApproval && pendingSafetyChecks.length === 0 && !cacheTargets
+			approvalMode !== "guard" && !privateApproval && pendingSafetyChecks.length === 0 && !cacheTargets
 				? sessionApprovalScope(resolved, toolName)
 				: undefined;
 		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);
@@ -562,8 +570,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					: undefined;
 			const hasUI = this.runner.hasUI() || acpApprovals !== undefined;
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
-			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
-			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
+			// Named secrets never reach the prompt, an extension, the reviewer or the journal: the prompt renders
+			// the observable arguments and is redacted, `approvalCheck.reason` already is, and so is any
+			// resolution reason.
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
@@ -595,6 +604,19 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								safetyChecks,
 							},
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							resolved,
+							call: {
+								args: observableArgs,
+								cwd: this.runner.cwd,
+								masked: privateApproval,
+								...(approvalMode === "guard" &&
+									resolved.tier !== "read" &&
+									!privateApproval && {
+										targets: approvalWrittenTargets(this.tool, resolvedArgs).map(
+											target => secrets?.sanitizeText(target) ?? target,
+										),
+									}),
+							},
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
 							onDialog: () => {
@@ -628,9 +650,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				releaseApprovalWait?.();
 			}
 
+			const refusal = reviewRefusal(this.tool.name, outcome, hasUI);
+			if (refusal !== undefined) {
+				cancelPreflight();
+				throw new Error(refusal);
+			}
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
-			if (!hasUI) {
+			if (!hasUI && outcome.by !== "reviewer") {
 				cancelPreflight();
 				if (safetyChecks) {
 					throw new Error(
@@ -642,6 +669,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						`Tool "${this.tool.name}" requires approval but no interactive UI available.\n` +
 							`Reason: ${resolved.reason}\n` +
 							`A restricted folder (tools.restrictedFolders) asks in every approval mode.`,
+					);
+				}
+				if (approvalMode === "guard") {
+					throw new Error(
+						`Tool "${this.tool.name}" needs a person's approval even in guard mode, and no interactive UI is available.\n` +
+							(approvalCheck.reason ? `Reason: ${approvalCheck.reason}\n` : "") +
+							`Do not reach the same outcome another way; stop and ask the user to run it or approve it.`,
 					);
 				}
 				throw new Error(

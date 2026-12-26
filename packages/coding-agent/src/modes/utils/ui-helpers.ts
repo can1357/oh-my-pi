@@ -39,6 +39,7 @@ import {
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
+import { guardVerdicts } from "../../ui/transcript/guard";
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
@@ -598,6 +599,7 @@ export class UiHelpers {
 		const toolStarts = toolExecutionStartTimes(entries);
 		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
 		const settledJobs = jobResults(entries);
+		const reviewed = guardVerdicts(entries);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -854,6 +856,7 @@ export class UiHelpers {
 						timestamp: message.timestamp,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
+					pending.call?.setGuardState(reviewed.get(content.id));
 					// A card a repair reuses may hold the run it had live: the replay's own run replaces it.
 					if (renderToolName === "wait") pending.call?.setRun(run);
 					if (errorMessage) {

@@ -12,7 +12,7 @@ import { truncateHead } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import type { ToolSession } from ".";
-import { resolveToolTier } from "./approval";
+import { isLocalReadPath, resolveToolTier } from "./approval";
 import { findHintVisible } from "./jfind";
 import { applyListLimit } from "./list-limit";
 import {
@@ -134,6 +134,7 @@ interface NativePreparedTarget {
 export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	readonly name = "glob";
 	readonly approval = (args: unknown) => searchPathTier({ path: globSearchPath(args) });
+	readonly isLocalRead = (args: unknown) => !this.#customOps && isLocalReadPath(globSearchPath(args) ?? ".");
 	/**
 	 * `always-ask-cached` keys: the folders and files this glob searches, so a
 	 * folder grant recorded by a `read` (or by a grep) covers a search inside it

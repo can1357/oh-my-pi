@@ -54,6 +54,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
@@ -194,6 +195,7 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 }
 
 interface ReviveOwnerOptions {
+	guardDelegation?: AgentSession["guardDelegation"];
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
 	/** The root's `allowRestrictedExtensionTools` policy. */
@@ -209,6 +211,7 @@ interface ReviveOwnerOptions {
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
+		guardDelegation: owner.guardDelegation ?? (() => undefined),
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
@@ -925,6 +928,23 @@ describe("persisted subagent revival", () => {
 		const direct = await childOf("Main", rootModel);
 		expect(direct(rootModel)).toBeUndefined();
 		expect(() => direct(parentModel)).toThrow(/not approved/);
+	});
+
+	const modes = ["always-ask", "always-ask-cached", "write", "guard", "yolo"];
+	it.each(modes)("revives in guard mode only with the user's authority, from a root in %s mode", async mode => {
+		const created = stubCreate();
+		const cwd = makeTempDir();
+		const ref = createRef(await createPersistedSession(cwd));
+		let delegation: ReturnType<AgentSession["guardDelegation"]> = { entries: [], epoch: "when parked" };
+		const settings = Settings.isolated({ "tools.approvalMode": mode });
+		const revive = await reviverFor(cwd, ref, { settings, guardDelegation: () => delegation });
+		delegation = undefined;
+		await revive(ref);
+		expect(cfgToolsApprovalMode.get(revivedSettings(created))).toBe("yolo");
+		delegation = { entries: [], epoch: "when revived" };
+		await revive(ref);
+		expect(cfgToolsApprovalMode.get(revivedSettings(created))).toBe("guard");
+		expect(created.options?.guardDelegation).toBe(delegation);
 	});
 
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {

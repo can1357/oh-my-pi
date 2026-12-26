@@ -41,9 +41,11 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { SessionHeader } from "../../session/session-entries";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import type { ApprovalReviewer } from "../../tools/approval-review";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -667,15 +669,44 @@ export class ExtensionRunner {
 	#ownedUi = new Map<string, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
-	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
-	#sessionApprovals = new Set<string>();
 	/** Set by the owning session while its ACP client can answer permission requests. */
 	acpToolApprovals: AcpToolApprovals | undefined;
-	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
+	#approvalSession?: {
+		header: SessionHeader | null;
+		grants: Set<string>;
+		reviewer?: ApprovalReviewer & { original: ApprovalReviewer };
+	};
+
+	get #approvals() {
+		// Reloading a transcript replaces its header, even when switching back to the same session id.
+		const header = this.sessionManager.getHeader();
+		if (!this.#approvalSession || this.#approvalSession.header !== header) {
+			this.#approvalSession = { header, grants: new Set() };
+		}
+		return this.#approvalSession;
+	}
+
+	get approvalReviewer(): ApprovalReviewer | undefined {
+		return this.#approvals.reviewer?.original;
+	}
+
+	set approvalReviewer(reviewer: ApprovalReviewer | undefined) {
+		// Give the broker a distinct installation to check before committing an in-flight review.
+		this.#approvals.reviewer = reviewer && {
+			original: reviewer,
+			get mode() {
+				return reviewer.mode;
+			},
+			prepare: reviewer.prepare.bind(reviewer),
+			limitLifted: () => reviewer.limitLifted?.(),
+		};
+	}
+	/** Tool approvals open right now, answered by the host's dialog, an extension or the session's reviewer, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({
 		hasHandlers: type => this.hasHandlers(type),
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
+		reviewer: () => this.#approvals.reviewer,
 	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
@@ -1273,11 +1304,11 @@ export class ExtensionRunner {
 
 	/** Whether the user approved `key` for the current session; a new or switched session starts with none. */
 	hasSessionApproval(key: string): boolean {
-		return this.#sessionApprovals.has(`${this.sessionId}\0${key}`);
+		return this.#approvals.grants.has(key);
 	}
 
 	grantSessionApproval(key: string): void {
-		this.#sessionApprovals.add(`${this.sessionId}\0${key}`);
+		this.#approvals.grants.add(key);
 	}
 
 	getUIContext(): ExtensionUIContext {

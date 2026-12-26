@@ -220,6 +220,7 @@ import {
 	PREWALK_INITIAL_TARGET,
 } from "../session/settings";
 import { type AutoPrewalkDecision, classifyAutoPrewalk } from "../auto-prewalk/classifier";
+import type { GuardDelegation } from "../guard/context";
 import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } from "../judgment";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -703,6 +704,8 @@ export interface ExecutorOptions {
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
+	/** User instructions inherited from a parent in `guard` mode. */
+	guardDelegation?: GuardDelegation;
 	/**
 	 * Parent session's live per-family service tiers, the source of truth for a
 	 * subagent whose `tier.subagent` is `"inherit"`. `null` = the parent
@@ -1525,6 +1528,13 @@ export const MEMORY_OFF_SETTINGS: Readonly<Record<string, unknown>> = {
 	"autolearn.enabled": false,
 };
 
+/** A delegated reviewer keeps the child in `guard` even though it has no interactive UI. */
+export function guardSubagentSettings(
+	delegation: GuardDelegation | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+	return delegation ? { "tools.approvalMode": "guard" } : undefined;
+}
+
 export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
 	overrides?: Readonly<Record<string, unknown>>,
@@ -1580,6 +1590,7 @@ export function createSubagentSettings(
 			// Subagents run headless — there is no UI to confirm prompts against, so
 			// the parent task approval is the authorization boundary. Use yolo mode
 			// to preserve unattended subagent execution. User `tools.approval` policies still apply.
+			// A delegated reviewer overrides this through guardSubagentSettings.
 			"tools.approvalMode": "yolo",
 			// Subagents run unadvised by default; runSubprocess opts a spawn back in
 			// per agent (frontmatter `advisor` / `task.agentAdvisor`) via overrides.
@@ -5627,6 +5638,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 			// Isolated runs must not expose roots outside the worktree.
 			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
+			...guardSubagentSettings(options.guardDelegation),
 			...(advisorSelection ? { "advisor.enabled": true } : undefined),
 			...(advisorRolePattern
 				? { modelRoles: { ...settings.getModelRoles(), advisor: advisorRolePattern } }
@@ -6161,6 +6173,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					timedPromotion: options.timedPromotion,
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
+					guardDelegation: options.guardDelegation,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,

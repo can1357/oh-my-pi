@@ -16,7 +16,7 @@ import { ensureGrammar, missingGrammarsNote, rerunWithGrammars } from "../utils/
 import { capParseErrors, formatCodeFrameLine, formatParseErrors, toPathList } from "../utils/render-utils";
 import { singleLine } from "../utils/text-width";
 import type { ToolSession } from ".";
-import { resolveToolTier } from "./approval";
+import { isLocalSearch, resolveToolTier } from "./approval";
 import type { AstGrepToolDetails } from "./details/ast-grep";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
@@ -119,6 +119,7 @@ async function runMultiTargetAstGrep(
 export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolDetails> {
 	readonly name = "ast_grep";
 	readonly approval = searchPathTier;
+	readonly isLocalRead = isLocalSearch;
 	/** `always-ask-cached` keys: the tree (or file) of every root it searches, as `grep` reports them. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined =>
 		searchApprovalCacheTargets(

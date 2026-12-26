@@ -21,6 +21,7 @@ const subject = (approvalId: string): ApprovalRequestSubject => ({
 	approvalMode: "always-ask",
 	safetyChecks: false,
 });
+const resolved = { policy: "prompt", tier: "exec", override: false, source: "mode" } as const;
 /** A broker reporting to no handlers and a throwaway journal. */
 const newBroker = () => {
 	const journal = SessionManager.inMemory();
@@ -78,6 +79,7 @@ function journaledRequest(arrange: (turn: Turn) => Hooks) {
 	const outcome = broker.request(ui, hooks.build ?? buildPrompt, {
 		subject: subject("x"),
 		answerable: true,
+		resolved,
 		signal: controller.signal,
 	});
 	const records = () =>
@@ -207,7 +209,7 @@ describe("ApprovalBroker", () => {
 	it("settles once on the dialog's answer: a later extension answer is refused, not accepted and dropped", async () => {
 		const broker = newBroker();
 		const { ui, opened, answer } = dialog();
-		const outcome = broker.request(ui, buildPrompt, { subject: subject("a"), answerable: true });
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("a"), answerable: true, resolved });
 		await opened;
 		answer.resolve("deny");
 		expect(await outcome).toEqual({ answer: "deny", by: "local" });
@@ -219,7 +221,7 @@ describe("ApprovalBroker", () => {
 	it("an extension answer racing the dialog's is applied exactly when it was accepted", async () => {
 		const broker = newBroker();
 		const { ui, opened, answer } = dialog();
-		const outcome = broker.request(ui, buildPrompt, { subject: subject("b"), answerable: true });
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("b"), answerable: true, resolved });
 		const dialogSignal = await opened;
 		answer.resolve("deny");
 		const accepted = broker.resolve("b", "session");
@@ -236,6 +238,7 @@ describe("ApprovalBroker", () => {
 		const outcome = broker.request(ui, buildPrompt, {
 			subject: subject("c"),
 			answerable: true,
+			resolved,
 			signal: turn.signal,
 		});
 		const dialogSignal = await opened;

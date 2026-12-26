@@ -450,6 +450,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	readonly interruptible = true;
 	readonly handlesToolInterrupt = true;
 	readonly approval = "read";
+	readonly isLocalRead = true;
 	/** Later calls of its batch (reading `proc://`/`agent://` output) wait for it like for a write. */
 	readonly effect = "write";
 	readonly loadMode = "essential";

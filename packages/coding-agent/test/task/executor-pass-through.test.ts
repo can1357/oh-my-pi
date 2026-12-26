@@ -971,6 +971,7 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				if (!ref) throw new Error("Child is not registered");
 				// The reviver a restarted process builds; its live main session is another one, as after a `/new`.
 				const owner = {
+					guardDelegation: () => undefined,
 					sessionManager: {
 						getCwd: () => run.cwd,
 						getArtifactManager: () => undefined,

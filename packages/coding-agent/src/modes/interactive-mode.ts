@@ -1483,6 +1483,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
+	/** The reason guard's reviewer model cannot run, as last warned about. */
+	#guardUnavailable: string | undefined;
 	#planReview: PlanReviewModel | undefined;
 	#planReviewOverlayHandle: OverlayHandle | undefined;
 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
@@ -2757,6 +2759,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
+
+		this.#syncGuardStatus();
+		this.#eventBusUnsubscribers.push(this.session.guard.subscribe(() => this.#syncGuardStatus()));
 
 		this.#eventBusUnsubscribers.push(
 			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
@@ -4593,6 +4598,25 @@ export class InteractiveMode implements InteractiveModeContext {
 	#updatePlanModeStatus(): void {
 		this.statusLine.setModes({ plan: this.planModeEnabled });
 		this.#notifyModeChanged();
+	}
+
+	/**
+	 * The status line's `Guard` badge follows the session's approval mode and its reviewer: the reviews
+	 * in flight, and a reviewer model that cannot run (warned about once each time it turns up).
+	 */
+	#syncGuardStatus(): void {
+		const { approvalMode, guard } = this.session;
+		const status = approvalMode === "guard" ? guard.modelStatus : undefined;
+		const unavailable = status?.kind === "unavailable" ? status.reason : undefined;
+		this.statusLine.setModes({
+			guard:
+				approvalMode === "guard"
+					? { pending: guard.pendingReviews, ...(unavailable !== undefined ? { unavailable } : {}) }
+					: undefined,
+		});
+		if (unavailable !== undefined && unavailable !== this.#guardUnavailable)
+			this.showWarning(`Guard has no reviewer model (${unavailable}). Risky tool calls ask you instead.`);
+		this.#guardUnavailable = unavailable;
 	}
 
 	#updateVibeModeStatus(): void {

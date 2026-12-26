@@ -1077,8 +1077,8 @@ export class Settings {
 	 * A session preset only a project config defines resolves to nothing here, so only the session's own
 	 * role edits on it grant: its preset roles route but never grant.
 	 */
-	#operatorLayers(): RawSettings {
-		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} }, { operator: true });
+	#operatorLayers(overrides = this.#overrides): RawSettings {
+		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {}, overrides }, { operator: true });
 		if (!this.#parent) return own;
 		const inherited = this.#sessionModelPreset ? this.#parent.#presetlessView(true) : this.#parent.#operatorLayers();
 		return this.#deepMerge(inherited, own);
@@ -1305,6 +1305,11 @@ export class Settings {
 	underlyingValue(setting: AnySetting): unknown {
 		const layers = this.#mergeOwnLayers({ ...this.#ownLayers(), overrides: {} });
 		return configuredValue(this.#mergeOverParent(layers), setting, this.#cwd);
+	}
+
+	/** Value beneath this session's overrides, excluding project layers throughout the parent chain. */
+	operatorUnderlyingValue(setting: AnySetting): unknown {
+		return configuredValue(this.#operatorLayers({}), setting, this.#cwd);
 	}
 
 	/**

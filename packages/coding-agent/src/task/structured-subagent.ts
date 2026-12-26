@@ -879,6 +879,7 @@ function buildExecutorOptions(
 		timedPromotion: session.timedPromotion,
 		inheritedSessionAgents: session.getSessionAgents?.(),
 		inheritedNamedSecrets: session.getNamedSecrets?.(),
+		guardDelegation: session.getGuardDelegation?.(),
 		inheritedSecretKeyDir: session.secretKeyDir,
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,

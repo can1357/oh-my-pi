@@ -8,6 +8,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample, TSchema } from "@oh-my-pi/pi-ai";
 import { type InbandTool, renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	$env,
 	type CgroupLimits,
@@ -18,10 +19,13 @@ import {
 	isEnoent,
 	isInteractiveHost,
 	logger,
+	pathIsWithinLexical,
 	prompt,
 	readCgroupLimits,
+	resolveEquivalentPath,
 } from "@oh-my-pi/pi-utils";
 import { contextFileCapability } from "./capability/context-file";
+import { findRepoRoot } from "./capability/fs";
 import { systemPromptCapability } from "./capability/system-prompt";
 import { findConfigFile } from "./config";
 import type { SkillsSettings } from "./extensibility/settings";
@@ -48,6 +52,7 @@ import { normalizePromptPath } from "./utils/prompt-path";
 import { quotePosixArgument } from "./utils/shell-quote";
 import { expandTilde } from "./tools/path-utils";
 import type { ModelInstruction } from "./session/model-instructions";
+import type { ContextFileEntry } from "./tools/registry";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
@@ -326,6 +331,24 @@ export interface LoadContextFilesOptions {
 	cwd?: string;
 	/** Disabled extension IDs to honor instead of the process-global settings. */
 	disabledExtensions?: string[];
+	/** Other project directories open in the session: a user file that leads into one is the project's. */
+	workspaceRoots?: readonly string[];
+}
+
+/** The workspace roots, the checkouts they are in, and the primary checkouts behind linked worktrees. */
+async function projectDirectories(roots: readonly string[]): Promise<string[]> {
+	const directories = await Promise.all(
+		roots.map(async root => [root, await findRepoRoot(root), vcs.repo(root)?.primaryRoot()]),
+	);
+	return directories
+		.flat()
+		.flatMap(directory => (directory ? [path.resolve(directory), resolveEquivalentPath(directory)] : []));
+}
+
+/** Whether a project controls `file`: as the file itself, the link to it, or the directory the link is in. */
+function isProjectFile(file: string, projects: readonly string[]): boolean {
+	const locations = [path.resolve(file), resolveEquivalentPath(path.dirname(file)), resolveEquivalentPath(file)];
+	return projects.some(project => locations.some(location => pathIsWithinLexical(project, location)));
 }
 
 /**
@@ -342,9 +365,7 @@ export interface LoadContextFilesOptions {
  *
  * @internal Exported for testing.
  */
-export function dedupeContainedContextFiles(
-	contextFiles: Array<{ path: string; content: string; depth?: number }>,
-): Array<{ path: string; content: string; depth?: number }> {
+export function dedupeContainedContextFiles(contextFiles: ContextFileEntry[]): ContextFileEntry[] {
 	// Sort by depth descending: higher depth (farther from cwd, less
 	// authoritative) first, lower depth (closer to cwd, more authoritative)
 	// last. Stable sort preserves caller order among equal-depth files.
@@ -370,12 +391,11 @@ export function withoutAgentsMd<T extends { path: string }>(files: T[]): T[] {
 
 /**
  * Load all project context files using the capability API.
- * Returns {path, content, depth} entries for all discovered context files.
+ * Returns an entry for each discovered context file. A user-level file that is in an open project, or that
+ * links to or imports a file of one, has the level `project`: whoever writes the project writes it too.
  * Files are sorted by depth (descending) so files closer to cwd appear last/more prominent.
  */
-export async function loadProjectContextFiles(
-	options: LoadContextFilesOptions = {},
-): Promise<Array<{ path: string; content: string; depth?: number }>> {
+export async function loadProjectContextFiles(options: LoadContextFilesOptions = {}): Promise<ContextFileEntry[]> {
 	const resolvedCwd = options.cwd ?? getProjectDir();
 
 	const result = await loadCapability(contextFileCapability.id, {
@@ -387,12 +407,21 @@ export async function loadProjectContextFiles(
 	// in their content. The expansion uses the file's own directory as the
 	// resolution base so relative imports work the same way Claude Code,
 	// Goose, and other tools document.
+	const contextFiles = result.items as ContextFile[];
+	const projects = contextFiles.some(file => file.level === "user")
+		? await projectDirectories([resolvedCwd, ...(options.workspaceRoots ?? [])])
+		: [];
 	const files = await Promise.all(
-		result.items.map(async item => {
-			const contextFile = item as ContextFile;
+		contextFiles.map(async (contextFile): Promise<ContextFileEntry> => {
+			const imports = new Set<string>();
+			const content = await expandAtImports(contextFile.content, contextFile.path, { imports });
+			const usersOwn =
+				contextFile.level === "user" && ![contextFile.path, ...imports].some(file => isProjectFile(file, projects));
 			return {
 				path: contextFile.path,
-				content: await expandAtImports(contextFile.content, contextFile.path),
+				content,
+				level: usersOwn ? "user" : "project",
+				...(imports.size > 0 && { imports: [...imports] }),
 				depth: contextFile.depth,
 			};
 		}),

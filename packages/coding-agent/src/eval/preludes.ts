@@ -9,6 +9,7 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../tools/approval";
+import { reviewRefusal } from "../tools/approval-review";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -197,8 +198,7 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
+	const subject = { name: definition.name, approval: definition.approval, sourceInfo: { source: "prelude" } };
 	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
 	const resolved = resolveApproval(
 		subject,
@@ -208,16 +208,21 @@ async function approvePreludeInvocation(
 		undefined,
 		approvalRestrictions(settings, context.session.cwd),
 	);
+	const secrets = context.context?.toolSecrets;
+	if (secrets && resolved.reason) resolved.reason = secrets.sanitizeText(resolved.reason);
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
+	// A prelude may take any JSON value, including a bare string, rather than a tool's argument record.
+	const args = secrets ? secrets.sanitizeArguments({ parameters }, definition.name).parameters : parameters;
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
-	const { answer, by } = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, {
+	const outcome = await untilAborted(context.signal, () =>
+		requestApproval(ui, subject, args, {
 			reason: resolved.reason,
+			sanitizeText: secrets?.sanitizeText,
 			signal: context.signal,
 			broker: broker
 				? {
@@ -233,11 +238,21 @@ async function approvePreludeInvocation(
 							safetyChecks: false,
 						},
 						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+						resolved,
+						call: { args, cwd: context.session.cwd, masked: args !== parameters },
 					}
 				: null,
 		}),
 	);
-	if (!ui) {
+	const refusal = reviewRefusal(definition.name, outcome, ui !== undefined);
+	if (refusal !== undefined) throw new Error(refusal);
+	const { answer, by } = outcome;
+	if (!ui && by !== "reviewer") {
+		if (mode === "guard") {
+			throw new Error(
+				`Eval prelude "${definition.name}" needs a person's approval, but no interactive UI is available.`,
+			);
+		}
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,

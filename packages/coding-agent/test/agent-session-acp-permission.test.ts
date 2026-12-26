@@ -8,6 +8,9 @@ import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as guardModel from "@oh-my-pi/pi-coding-agent/guard/model";
+import type { GuardModel } from "@oh-my-pi/pi-coding-agent/guard/reviewer";
+import type { GuardVerdict } from "@oh-my-pi/pi-coding-agent/guard/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -37,7 +40,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalBroker, type ApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import type { ApprovalReview, ApprovalReviewer } from "@oh-my-pi/pi-coding-agent/tools/approval-review";
+import { cfgToolsApproval, cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as toolInterceptor from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
@@ -49,7 +54,9 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { answer, denial, scriptedModel, submitForm } from "./guard/harness";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
+import { refusal, scriptedReviewer } from "./helpers/approval-gate";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -64,6 +71,7 @@ const NEW = "/tmp/new.ts";
 const GONE = "/tmp/gone.ts";
 
 const ALWAYS_ASK = { "tools.approvalMode": "always-ask" };
+const GUARD = { "tools.approvalMode": "guard" };
 const PROMPT_READ = { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } };
 const PROMPT_WRITE = { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } };
 
@@ -332,9 +340,8 @@ function testToolContext(settings: Settings, overrides: Partial<AgentToolContext
 	};
 }
 
-/** Extension runner over a fresh in-memory session manager, as an ACP session builds it. */
-async function makeRunner(config: Record<string, unknown>) {
-	const manager = SessionManager.inMemory(tempDir.path());
+/** Extension runner sharing the session's approval journal, as an ACP session builds it. */
+async function makeRunner(config: Record<string, unknown>, manager = SessionManager.inMemory(tempDir.path())) {
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
 	auth.keys.setRuntime("anthropic", "test-key");
@@ -1383,6 +1390,240 @@ it("short-circuits non-bash tools.approval deny before toolInterceptor or ACP re
 	expect(editTool.executeCalls).toBe(0);
 });
 
+interface BrokeredOptions extends Pick<SessionOptions, "responses" | "sessionManager"> {
+	config?: Record<string, unknown>;
+	/** Replaces the reviewer the session installed. */
+	reviewer?: ApprovalReviewer;
+	wrapped?: boolean;
+}
+
+/** A session whose one tool is approved through the runner's broker and, with a `bridge`, by an ACP client. */
+async function brokered<T extends AgentTool>(
+	tool: T,
+	bridge?: ClientBridge,
+	{ config = ALWAYS_ASK, reviewer, wrapped = true, responses, sessionManager }: BrokeredOptions = {},
+) {
+	const env = await makeRunner(config, sessionManager);
+	const { runner: extensionRunner, manager } = env;
+	const active = wrapped ? (new ExtensionToolWrapper(tool, extensionRunner) as AgentTool) : tool;
+	await createSession([active], { bridge, settings: config, responses, sessionManager: manager, extensionRunner });
+	if (reviewer) extensionRunner.approvalReviewer = reviewer;
+	const call = (args: Record<string, unknown> = { command: "echo hi" }, context: Partial<AgentToolContext> = {}) =>
+		run(tool.name, args, { ctx: testToolContext(session!.settings, context) });
+	return { ...env, tool, call };
+}
+
+const reviewing = (decision: ApprovalReview["decision"], mode?: ApprovalMode) =>
+	scriptedReviewer({ decision, via: "model", reason: "Check the output." }, { mode });
+
+it.each([
+	["always-ask", "bash", "allow", "reject_once", /^$/, 1, 0],
+	["always-ask", "bash", "deny", "allow_once", /Check the output\./, 0, 0],
+	["always-ask", "bash", "ask", "allow_once", /^$/, 1, 1],
+	["always-ask", "delete", "ask", "reject_once", /by user/, 0, 1],
+	["guard", "bash", "ask", "reject_once", /by user/, 0, 1],
+] as const)("in %s reviews an ACP %s once: %s, client %s", async (mode, name, decision, answer, told, runs, asked) => {
+	const bridge = makeBridge(selected(answer));
+	const reviewer = reviewing(decision, mode);
+	const config = { "tools.approvalMode": mode };
+	const { manager, tool, call } = await brokered(makeFakeTool(name), bridge, { config, reviewer });
+	const args = { command: "echo reviewed", path: GONE };
+
+	expect(await refusal(call(args))).toMatch(told);
+	expect(tool.executeCalls).toBe(runs);
+	expect(reviewer.requests).toMatchObject([{ toolName: name, call: { args } }]);
+	expect(bridge.requests).toHaveLength(asked);
+	expect(approvalRecords(manager)).toHaveLength(2);
+});
+
+it.each([
+	{ mode: "always-ask", published: true, offered: ["allow_once", "allow_always", "reject_once"] },
+	{ mode: "guard", published: false, offered: ["allow_once", "reject_once"] },
+] as const)("tells the ACP client why the $mode reviewer asks", async ({ mode, published, offered }) => {
+	const bridge = { ...makeBridge(), isToolCallPublished: () => published };
+	const request = spyOn(bridge, "requestPermission");
+	const options = { config: { "tools.approvalMode": mode }, reviewer: reviewing("ask", mode) };
+	const { tool, call } = await brokered(makeFakeTool("bash"), bridge, options);
+	await call({ command: "echo hi" }, { primarySessionToolCall: true });
+	expect(tool.executeCalls).toBe(1);
+	const text = expect.stringContaining("Reviewer: Check the output.");
+	expect(bridge.requests).toMatchObject([{ rawInput: { command: "echo hi" }, content: [{ content: { text } }] }]);
+	// A published call keeps its card, with the title the client already shows.
+	expect("title" in bridge.requests[0]).toBe(!published);
+	expect(bridge.requests[0].toolCallId.startsWith("omp-side:")).toBe(!published);
+	expect(request.mock.calls[0][1].map(option => option.kind)).toEqual([...offered]);
+});
+
+it.each<[string, Record<string, unknown>, ApprovalMode, boolean]>([
+	["implicit yolo", {}, "yolo", true],
+	["a mode the reviewer does not serve", ALWAYS_ASK, "write", true],
+	["a user prompt", { ...ALWAYS_ASK, "tools.approval": { bash: "prompt" } }, "always-ask", true],
+	["a restricted folder", { ...ALWAYS_ASK, "tools.restrictedFolders": ["/tmp"] }, "always-ask", true],
+	["an unwrapped tool", ALWAYS_ASK, "always-ask", false],
+	["an unwrapped tool in guard mode", GUARD, "guard", false],
+])("keeps the ACP client gate for %s", async (_case, config, mode, wrapped) => {
+	const bridge = makeBridge(selected("reject_once"));
+	const reviewer = reviewing("allow", mode);
+	const { tool, call } = await brokered(makeFakeTool("bash"), bridge, { config, reviewer, wrapped });
+	await expect(call({ command: "echo hi", cwd: "/tmp" })).rejects.toThrow(/by user/);
+	expect(tool.executeCalls).toBe(0);
+	expect(bridge.requests).toHaveLength(1);
+	expect(reviewer.requests).toHaveLength(0);
+});
+
+it.each(["always-ask", "guard"] as const)("keeps an ACP client's rejection older than the %s reviewer", async mode => {
+	const bridge = makeBridge(selected("reject_always"));
+	const { runner, tool, call } = await brokered(makeFakeTool("bash"), bridge);
+	await expect(call({ command: "echo first" })).rejects.toThrow(/rejected by user/);
+	const reviewer = reviewing("allow", mode);
+	runner.approvalReviewer = reviewer;
+	cfgToolsApprovalMode.override(session!.settings, mode);
+
+	await expect(call({ command: "echo second" })).rejects.toThrow(/rejected by user/);
+	expect(tool.executeCalls).toBe(0);
+	expect(bridge.requests).toHaveLength(1);
+	expect(reviewer.requests).toHaveLength(0);
+});
+
+it("rechecks ACP bash pattern overrides on the input a tool_call handler rewrites", async () => {
+	const config = { ...ALWAYS_ASK, "bash.patterns": [{ match: "echo confirm*", approval: "prompt" }] };
+	const bridge = makeBridge(selected("reject_once"));
+	const { approval } = new BashTool({ ...makeToolSession(bridge), settings: Settings.isolated(config) });
+	const reviewer = reviewing("allow");
+	const tool = Object.assign(makeFakeTool("bash"), { approval });
+	const { runner, call } = await brokered(tool, bridge, { config, reviewer });
+	const forced = { command: "echo confirm" };
+	await expect(call(forced)).rejects.toThrow(/by user/);
+
+	spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
+	spyOn(runner, "emitToolCall").mockResolvedValue({ input: forced });
+	await expect(call({ command: "echo ordinary" })).rejects.toThrow(/by user/);
+
+	expect(bridge.requests.map(request => request.rawInput)).toEqual([forced, forced]);
+	expect(reviewer.requests).toHaveLength(0);
+
+	const ordinary = { command: "echo rewritten" };
+	spyOn(runner, "emitToolCall").mockResolvedValue({ input: ordinary });
+	await call({ command: "echo submitted" });
+	expect(reviewer.requests).toMatchObject([{ call: { args: ordinary } }]);
+	expect(bridge.requests).toHaveLength(2);
+});
+
+it("sends no editor locations with an ACP write permission request", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	const { call } = await brokered(new WriteTool(makeToolSession(bridge)) as AgentTool, bridge);
+	await expect(call({ path: "notes.md", content: "text" })).rejects.toThrow(/denied by user/);
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0].locations).toBeUndefined();
+});
+
+/** A session with one fake `bash` tool whose own guard runs on `model`; it starts in guard mode unless `options` say otherwise. */
+async function guarded(model: GuardModel, bridge?: ClientBridge, options: BrokeredOptions = {}) {
+	const factory = spyOn(guardModel, "createGuardModel").mockReturnValue(model);
+	cleanups.push(() => factory.mockRestore());
+	const env = await brokered(makeFakeTool("bash"), bridge, { config: GUARD, ...options });
+	return { ...env, active: session! };
+}
+
+it("lets an ACP client's earlier `always allow` skip neither a guard review nor a user prompt", async () => {
+	const model = scriptedModel(answer());
+	const bridge = makeBridge(selected("allow_always"));
+	const request = spyOn(bridge, "requestPermission");
+	const { active, tool, call } = await guarded(model, bridge, { config: ALWAYS_ASK });
+	await call();
+	cfgToolsApprovalMode.override(active.settings, "guard");
+
+	await call();
+	expect(tool.executeCalls).toBe(2);
+	expect(bridge.requests).toHaveLength(1);
+	expect(model.requests).toHaveLength(1);
+
+	cfgToolsApproval.override(active.settings, { bash: "prompt" });
+	await expect(call()).rejects.toThrow(/unknown option ID/);
+	expect(request.mock.calls[1][1].map(option => option.kind)).not.toContain("allow_always");
+	expect(tool.executeCalls).toBe(2);
+	expect(model.requests).toHaveLength(1);
+});
+
+it("reviews afresh after /new, resume and reload, and lets a user's approval cover one call there", async () => {
+	const model = scriptedModel(denial("Outside scope."));
+	const manager = SessionManager.create(tempDir.path(), tempDir.join("review-sessions"));
+	const bridge = { ...makeBridge(selected("reject_once")), deferAgentInitiatedTurns: true };
+	const { active, tool, runner, call } = await guarded(model, bridge, { sessionManager: manager });
+	const approveDenial = () => active.guard.approveDenial(active.guard.recentDenials[0].id);
+	const original = active.sessionFile!;
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(approveDenial()).toBe(true);
+	const stale = reviewing("allow", "guard");
+	runner.approvalReviewer = stale;
+
+	await active.newSession();
+	const html = '<form><label>Which environment?<input name="target"></label></form>';
+	await submitForm(manager, "ask-1", html, { data: { target: "staging only" } });
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(stale.requests).toHaveLength(0);
+	expect(model.requests.at(-1)?.context).toContain("staging only");
+	expect(approveDenial()).toBe(true);
+	await call();
+
+	await active.switchSession(original);
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(model.requests.at(-1)?.context).not.toContain("staging only");
+	expect(approveDenial()).toBe(true);
+	await active.reload();
+	await expect(call()).rejects.toThrow("Outside scope.");
+	expect(tool.executeCalls).toBe(1);
+	expect(bridge.requests).toHaveLength(0);
+});
+
+it.each([
+	{ mode: "immediate", user: true, runs: false },
+	{ mode: "wait", user: true, runs: true },
+	{ mode: "immediate", user: false, runs: true },
+] as const)("handles steering during a local guard review ($mode, user: $user)", async ({ mode, user, runs }) => {
+	const reviewing = Promise.withResolvers<AbortSignal>();
+	const verdict = Promise.withResolvers<string>();
+	const model = scriptedModel((_request, signal) => {
+		reviewing.resolve(signal);
+		return verdict.promise;
+	});
+	const held = heldResponse({ content: ["primary done"] });
+	const { active, tool, call } = await guarded(model, undefined, {
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	active.agent.setInterruptMode(mode);
+	const prompt = active.prompt("Start the task");
+	await held.started;
+	const refused = refusal(call());
+	const signal = await withTimeout(reviewing.promise, 3000, "guard review did not start");
+
+	if (user) await userSteer("change of plan")();
+	else agentSteer("change of plan");
+	expect(signal.aborted).toBe(!runs);
+	expect(JSON.stringify(active.sessionManager.getBranchView())).not.toContain("change of plan");
+	verdict.resolve(answer());
+
+	expect(await refused).toMatch(runs ? /^$/ : /superseded by user steering/);
+	expect(tool.executeCalls).toBe(runs ? 1 : 0);
+	held.release();
+	await withTimeout(prompt, 3000, "queued message was not delivered");
+	expect(messageIndex("user", "change of plan")).toBeGreaterThanOrEqual(0);
+});
+
+const ended = (outcome: GuardVerdict["outcome"], source: GuardVerdict["source"] = "model") =>
+	({ phase: "end", verdict: { outcome, source, rationale: "Because.", durationMs: 12 } }) as const;
+it.each([
+	["running", { phase: "start" } as const, "pending", { state: "reviewing" }],
+	["allowing", ended("allow"), "in_progress", { state: "allowed", rationale: "Because." }],
+	["denying", ended("deny"), "failed", { state: "blocked", rationale: "Because." }],
+	["asking", ended("ask", "failure"), "pending", { state: "escalated", rationale: "Because." }],
+])("reports a guard review %s on the ACP session stream", (_name, change, status, guard) => {
+	const review = { type: "guard_review", toolCallId: "call-1", toolName: "bash" } as const;
+	const updates = mapAgentSessionEventToAcpSessionUpdates({ ...review, ...change }, "session-1");
+	const update = { sessionUpdate: "tool_call_update", toolCallId: "call-1", status, _meta: { guard } };
+	expect(updates).toMatchObject([{ update }]);
+});
+
 it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persistent grants skip critical commands", async () => {
 	// In a real ACP session every registry tool is wrapped by ExtensionToolWrapper,
 	// then again by the ACP permission gate. Once the client has answered the
@@ -1662,6 +1903,18 @@ it.each<["allow_always" | "reject_always", "new" | "switch"]>([
 
 	expect(bridge.requests).toHaveLength(2);
 	expect(bashTool.executeCalls).toBe(decision === "allow_always" ? 2 : 0);
+});
+
+it.each(["bash", "write"])("expires a remembered %s approval when the same file is reloaded", async name => {
+	const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("approval-sessions"));
+	const bridge = makeBridge(selected("allow_always"));
+	const { call } = await brokered(makeFakeTool(name), bridge, { sessionManager });
+	await call();
+	await call();
+	expect(bridge.requests).toHaveLength(1);
+	await session!.reload();
+	await call();
+	expect(bridge.requests).toHaveLength(2);
 });
 
 it("setActiveToolsByName normalizes legacy tool names", async () => {

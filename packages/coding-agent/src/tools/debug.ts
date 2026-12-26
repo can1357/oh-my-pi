@@ -550,6 +550,7 @@ function resolveDisassemblyReference(
 
 export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDetails> {
 	readonly name = "debug";
+	readonly isLocalRead = true;
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawAction = (args as Partial<DebugParams>).action;
 		const action = typeof rawAction === "string" ? rawAction.toLowerCase() : "";

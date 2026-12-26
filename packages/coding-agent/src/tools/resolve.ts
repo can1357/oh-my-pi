@@ -201,7 +201,7 @@ const proposeSchema = type({
 	"+": "reject",
 });
 
-const COMMAND_TOOL_FLAGS = { strict: true, intent: "omit", approval: "read" } as const;
+const COMMAND_TOOL_FLAGS = { strict: true, intent: "omit", approval: "read", isLocalRead: true } as const;
 const STAGED_ACTION_TOOLS = [
 	{ action: "apply", name: RESOLVE_COMMAND_NAME, label: "Resolve", verb: "Apply", parameters: resolveSchema },
 	{ action: "discard", name: REJECT_COMMAND_NAME, label: "Reject", verb: "Discard", parameters: rejectSchema },

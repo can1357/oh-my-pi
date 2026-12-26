@@ -4,6 +4,7 @@ import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
+import type { GuardDelegation } from "../guard/context";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { NotifyBatch } from "../async/notify";
 import type { Rule } from "../capability/rule";
@@ -125,6 +126,10 @@ export type Tool = AgentTool<any, any, any>;
 export type ContextFileEntry = {
 	path: string;
 	content: string;
+	/** `user` for the user's own file, which can grant permission in guard mode; anything else counts as the project's. */
+	level?: "user" | "project";
+	/** Absolute paths whose contents were included via `@` imports. */
+	imports?: readonly string[];
 	depth?: number;
 };
 
@@ -356,6 +361,7 @@ export interface ToolSession {
 				| "getSessionId"
 				| "getLeafId"
 				| "appendModelUsage"
+				| "appendAskSubmission"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "getStorage"
@@ -434,6 +440,8 @@ export interface ToolSession {
 	getSessionAgents?: () => readonly AgentDefinition[];
 	/** Explicit grants passed into the child registry, never into its task prompt. */
 	getNamedSecrets?: () => readonly NamedSecretEntry[];
+	/** The user's authority inherited by subagents in guard mode. */
+	getGuardDelegation?: () => GuardDelegation | undefined;
 	/** Parent's placeholder key location, when separate from the installation default. */
 	secretKeyDir?: string;
 	/**

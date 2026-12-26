@@ -295,7 +295,42 @@ function loopCondition(condition: NonNullable<NonNullable<StatusFacts["loop"]>["
 	return `${label}: ${command.length > room ? `${command.slice(0, Math.max(0, room - 1))}…` : command}`;
 }
 
+/** The approval mode's `Guard` badge: the reviews in flight, or (warning) that no reviewer model can run. */
+function guardSeg(input: SegInput, guard: NonNullable<StatusFacts["guard"]>): SegView {
+	const unavailable = guard.unavailable !== undefined;
+	const detail = unavailable ? " no reviewer" : guard.pending > 0 ? ` reviewing ${guard.pending}` : "";
+	const detailColor = unavailable ? "warning" : "dim";
+	const spans = [span("Guard", unavailable ? "warning" : nativeAccent(input, "accent"))];
+	const pieces: LookPiece[] = [{ t: "Guard", s: unavailable ? "warning" : lookAccent(input, "accent") }];
+	if (unavailable) pieces.unshift({ icon: "warning", s: "warning" });
+	if (detail) {
+		spans.push(span(detail, detailColor));
+		pieces.push({ t: detail, s: detailColor });
+	}
+	return {
+		...view(input, spans, pieces, unavailable ? "warning" : undefined, unavailable ? "warning" : undefined),
+		title: unavailable
+			? `Guard has no reviewer model: ${sanitizeStatusText(guard.unavailable)}`
+			: "Guard: a second model approves or blocks risky actions",
+	};
+}
+
+/** The work mode (plan, goal, loop, …) and the `Guard` approval badge, side by side when both show. */
 function modeSeg(input: SegInput): SegView | null {
+	const mode = workModeSeg(input);
+	const guard = input.facts.guard ? guardSeg(input, input.facts.guard) : null;
+	if (!mode || !guard) return mode ?? guard;
+	const dot = glyph(input, "sep.dot");
+	return {
+		...mode,
+		spans: [...mode.spans, span(dot, "dim"), ...guard.spans],
+		look: { ...mode.look, pieces: [...mode.look.pieces, { t: dot, s: "dim" }, ...guard.look.pieces] },
+		...(guard.tone ? { tone: guard.tone } : {}),
+		title: guard.title,
+	};
+}
+
+function workModeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
 	if (facts.plan) {

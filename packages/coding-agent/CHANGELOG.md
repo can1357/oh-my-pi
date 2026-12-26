@@ -131,6 +131,8 @@
 
 ### Added
 
+- Added [guard mode](../../docs/approval-mode.md#guard-mode), an approval mode in which a model checks risky tool calls and stops only serious harm you have not accepted. Any everyday chat model can be the reviewer. Use `/permissions` to switch modes for the session and `/guard` to inspect reviews or allow a blocked call once ([#23798](https://github.com/can1357/oh-my-pi/pull/23798) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
+- Sessions can provide a reviewer for tool prompts raised by the approval mode. Extensions can see which rule raised the prompt and whether the reviewer answered it ([#23647](https://github.com/can1357/oh-my-pi/pull/23647) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
 - `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed

@@ -20,6 +20,7 @@ import {
 	isProbablyBinary,
 	isProbablyBinaryHeader,
 	isEnoent,
+	isRecord,
 	logger,
 	parseHeifImageMimeType,
 	parseImageMetadata,
@@ -100,7 +101,7 @@ import {
 	readUrlEntryResult,
 } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
-import { truncateForPrompt } from "./approval";
+import { isLocalReadPath, truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
@@ -1569,6 +1570,7 @@ function isSingleWebUrl(readPath: string): boolean {
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
 	readonly name = "read";
 	readonly readsSkillUris = true;
+	readonly isLocalRead = (args: unknown) => isRecord(args) && isLocalReadPath(args.path);
 	readonly approval = (args: unknown): ToolTier => {
 		let readPath = "";
 		if (args && typeof args === "object" && "path" in args) readPath = String(args.path ?? "");

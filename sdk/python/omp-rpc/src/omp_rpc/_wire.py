@@ -1442,6 +1442,32 @@ class TodoUpdatedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class GuardVerdict:
+    """The reviewer's verdict on one tool call."""
+    outcome: Literal["allow", "deny", "ask"]
+    """`ask` hands the call to a person, or refuses it when nobody can be asked."""
+    source: Literal["model", "cache", "breaker", "timeout", "failure"]
+    """How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit."""
+    rationale: str
+    duration_ms: int
+    risk: Literal["low", "medium", "high", "critical"] | None = None
+    authorization: Literal["unknown", "low", "medium", "high"] | None = None
+    model: str | None = None
+    """`provider/id` of the model that judged."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GuardReviewEvent:
+    """Brackets one guard review of a tool call (`tools.approvalMode: guard`)."""
+    type: Literal["guard_review"] = "guard_review"
+    phase: Literal["start", "end"]
+    tool_call_id: str
+    tool_name: str
+    verdict: GuardVerdict | None = None
+    """Present on `end`."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class IrcMessageEvent:
     type: Literal["irc_message"] = "irc_message"
     message: CustomMessage
@@ -2006,7 +2032,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | GuardReviewEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -3145,6 +3171,30 @@ def parse_todo_updated_event(value: object, path: str = "TodoUpdatedEvent") -> T
     )
 
 
+def parse_guard_verdict(value: object, path: str = "GuardVerdict") -> GuardVerdict:
+    payload = expect_object(value, path)
+    return GuardVerdict(
+        outcome=required(payload, "outcome", cast('Decoder[Literal["allow", "deny", "ask"]]', literal(frozenset({"allow", "deny", "ask"}))), path),
+        source=required(payload, "source", cast('Decoder[Literal["model", "cache", "breaker", "timeout", "failure"]]', literal(frozenset({"model", "cache", "breaker", "timeout", "failure"}))), path),
+        rationale=required(payload, "rationale", decode_str, path),
+        duration_ms=required(payload, "durationMs", decode_int, path),
+        risk=optional(payload, "risk", cast('Decoder[Literal["low", "medium", "high", "critical"]]', literal(frozenset({"low", "medium", "high", "critical"}))), path),
+        authorization=optional(payload, "authorization", cast('Decoder[Literal["unknown", "low", "medium", "high"]]', literal(frozenset({"unknown", "low", "medium", "high"}))), path),
+        model=optional(payload, "model", decode_str, path),
+    )
+
+
+def parse_guard_review_event(value: object, path: str = "GuardReviewEvent") -> GuardReviewEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["guard_review"]]', literal(frozenset({"guard_review"}))), path)
+    return GuardReviewEvent(
+        phase=required(payload, "phase", cast('Decoder[Literal["start", "end"]]', literal(frozenset({"start", "end"}))), path),
+        tool_call_id=required(payload, "toolCallId", decode_str, path),
+        tool_name=required(payload, "toolName", decode_str, path),
+        verdict=optional(payload, "verdict", parse_guard_verdict, path),
+    )
+
+
 def parse_irc_message_event(value: object, path: str = "IrcMessageEvent") -> IrcMessageEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["irc_message"]]', literal(frozenset({"irc_message"}))), path)
@@ -3807,6 +3857,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
         "todo_updated": parse_todo_updated_event,
+        "guard_review": parse_guard_review_event,
         "irc_message": parse_irc_message_event,
         "notice": parse_notice_event,
         "thinking_level_changed": parse_thinking_level_changed_event,
@@ -3871,6 +3922,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
         "todo_updated": parse_rpc_agent_event,
+        "guard_review": parse_rpc_agent_event,
         "irc_message": parse_rpc_agent_event,
         "notice": parse_rpc_agent_event,
         "thinking_level_changed": parse_rpc_agent_event,
@@ -4592,6 +4644,10 @@ class WireClient:
         """Subscribe to `todo_updated`: The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
         return self._listen("todo_updated", listener)
 
+    def on_guard_review(self, listener: Callable[[GuardReviewEvent], None]) -> Callable[[], None]:
+        """Subscribe to `guard_review`: Brackets one guard review of a tool call (`tools.approvalMode: guard`)."""
+        return self._listen("guard_review", listener)
+
     def on_irc_message(self, listener: Callable[[IrcMessageEvent], None]) -> Callable[[], None]:
         """Subscribe to `irc_message` frames."""
         return self._listen("irc_message", listener)
@@ -4708,6 +4764,8 @@ __all__ = [
     "GoalResult",
     "GoalStatus",
     "GoalUpdatedEvent",
+    "GuardReviewEvent",
+    "GuardVerdict",
     "HandoffResult",
     "HookMessage",
     "HostToolDefinition",
@@ -4921,6 +4979,8 @@ __all__ = [
     "parse_goal_mode_state",
     "parse_goal_result",
     "parse_goal_updated_event",
+    "parse_guard_review_event",
+    "parse_guard_verdict",
     "parse_handoff_result",
     "parse_hook_message",
     "parse_host_tool_definition",

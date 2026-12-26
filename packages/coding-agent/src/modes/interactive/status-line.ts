@@ -117,6 +117,7 @@ export interface StatusModes {
 	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
 	subagentTreeAiu?: AiuTotals;
 	vibeWorkerTokenRate?: () => number | null;
+	guard?: StatusFacts["guard"];
 }
 
 interface VcsSnapshot {
@@ -807,6 +808,7 @@ export class SessionStatusLine implements StatusLineModel {
 			now,
 			...(modes.plan ? { plan: true } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
+			...(modes.guard ? { guard: modes.guard } : {}),
 			...(modes.goal
 				? {
 						goal: {

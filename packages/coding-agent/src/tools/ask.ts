@@ -40,7 +40,8 @@ import {
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import type { AskToolDetails } from "./details/ask";
+import type { AskSubmission, AskToolDetails } from "./details/ask";
+import { configuredApprovalMode } from "./approval";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -484,10 +485,20 @@ async function askFieldByField(
 // Tool Class
 // =============================================================================
 
+// A reopened form has no journal until `/tree` commits its new branch.
+const detachedSubmissions = new WeakMap<AgentToolResult<AskToolDetails>, AskSubmission>();
+
+export function takeAskReanswer(result: AgentToolResult<AskToolDetails>): AskSubmission | undefined {
+	const submission = detachedSubmissions.get(result);
+	detachedSubmissions.delete(result);
+	return submission;
+}
+
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
+	readonly isLocalRead = true;
 	/** Touches no file: later edits run while the user answers. */
 	touchedFiles(): readonly string[] {
 		return [];
@@ -573,7 +584,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -725,6 +736,26 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
+		let submission: AskSubmission | undefined;
+		if (!answered.timedOut && !context.autoApprove && configuredApprovalMode(this.session.settings) === "guard") {
+			const mask = this.session.obfuscate ?? (text => text);
+			submission = {
+				toolCallId,
+				answers: details.answers.map(({ name, question, answer }) => ({
+					name: mask(name),
+					question: mask(question),
+					answer: mask(answer),
+				})),
+				notes: details.notes?.map(({ name, question, option, text, unchosen }) => ({
+					name: mask(name),
+					question: mask(question),
+					option: mask(option),
+					text: mask(text),
+					unchosen,
+				})),
+			};
+			this.session.sessionManager?.appendAskSubmission?.(submission);
+		}
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
 			json: JSON.stringify(data, null, 2),
@@ -741,6 +772,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				})),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		return { content: [{ type: "text", text }, ...imageBlocks], details };
+		const result: AgentToolResult<AskToolDetails> = { content: [{ type: "text", text }, ...imageBlocks], details };
+		if (submission && !this.session.sessionManager) detachedSubmissions.set(result, submission);
+		return result;
 	}
 }

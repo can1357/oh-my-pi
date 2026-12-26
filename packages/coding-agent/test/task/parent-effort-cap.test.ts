@@ -84,6 +84,7 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 			const parked = AgentRegistry.global().get(id);
 			if (parked?.status !== "parked") throw new Error(`Expected ${id} parked, got ${parked?.status}`);
 			const owner = {
+				guardDelegation: () => undefined,
 				sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "live" },
 				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 			} as unknown as AgentSession;

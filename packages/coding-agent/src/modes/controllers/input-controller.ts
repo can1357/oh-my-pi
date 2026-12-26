@@ -48,6 +48,7 @@ import {
 	executeInlineBuiltinSlashCommand,
 	lookupBuiltinSlashCommand,
 } from "../../slash-commands/builtin-registry";
+import { cycleApprovalMode } from "../../slash-commands/helpers/guard";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { parseConfiguredThinkingLevel } from "../../thinking/levels";
@@ -889,6 +890,14 @@ export class InputController {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
 			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
+			[
+				"app.approvalMode.cycle",
+				() => {
+					const notice = cycleApprovalMode(this.ctx.session);
+					this.ctx.statusLine.refresh();
+					this.ctx.showStatus(notice, { key: "approval-mode" });
+				},
+			],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],

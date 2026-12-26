@@ -1,6 +1,7 @@
 /**
  * The approval prompt in the terminal: a box titled with the call (and its
- * countdown), up to eight detail rows (accented, segments tinted, a
+ * countdown), an escalated call's guard review reason (wrapped, three rows until
+ * expanded), up to eight detail rows (accented, segments tinted, a
  * scrollbar when they overflow), the choices (`❯` and the choice's tone on
  * the selected one), a rule, and the dim key hints.
  */
@@ -11,6 +12,7 @@ import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
 import { findNode } from "../../node-tree";
+import { REVIEW_NOTE_ROWS } from "../../../modes/view-model/overlays/approval-dialog";
 import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
 
@@ -42,8 +44,15 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
-	const content: string[] = [];
-	if (lines.length === 0) content.push("");
+	const note = findNode(node, child => child.key() === "reviewNote");
+	const content = note ? wrap(theme.fg("warning", propsOf<TspTextProps>(note).text ?? ""), inner) : [];
+	const reasonClips = content.length > REVIEW_NOTE_ROWS;
+	if (reasonClips && !term.expanded) {
+		content.length = REVIEW_NOTE_ROWS;
+		const last = REVIEW_NOTE_ROWS - 1;
+		content[last] = truncate(`${content[last]}${theme.symbols.ellipsis}`, inner, theme.symbols.ellipsis);
+	}
+	if (lines.length === 0 && content.length === 0) content.push("");
 	else if (lines.length <= DETAIL_ROWS)
 		for (const line of lines) content.push(truncate(line, inner, theme.symbols.ellipsis));
 	else {
@@ -84,7 +93,11 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 					approve,
 					deny,
 				];
-	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
+	if (term.expandable || reasonClips) {
+		const expand = `${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`;
+		if (reasonClips) hints.unshift(expand);
+		else hints.push(expand);
+	}
 	// A draft holds the keys: no scrolling, and typing already steers.
 	if (!term.drafting) {
 		if (lines.length > DETAIL_ROWS)

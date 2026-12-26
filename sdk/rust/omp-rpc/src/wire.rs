@@ -4376,6 +4376,38 @@ pub struct TodoUpdatedEvent {
 	pub phases: Vec<TodoPhase>,
 }
 
+/// The reviewer's verdict on one tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardVerdict {
+	/// `ask` hands the call to a person, or refuses it when nobody can be asked.
+	pub outcome: GuardVerdictOutcome,
+	/// How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit.
+	pub source: GuardVerdictSource,
+	pub rationale: String,
+	#[serde(rename = "durationMs")]
+	pub duration_ms: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub risk: Option<GuardVerdictRisk>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub authorization: Option<GuardVerdictAuthorization>,
+	/// `provider/id` of the model that judged.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
+}
+
+/// Brackets one guard review of a tool call (`tools.approvalMode: guard`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardReviewEvent {
+	pub phase: GuardReviewEventPhase,
+	#[serde(rename = "toolCallId")]
+	pub tool_call_id: String,
+	#[serde(rename = "toolName")]
+	pub tool_name: String,
+	/// Present on `end`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub verdict: Option<GuardVerdict>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IrcMessageEvent {
 	pub message: CustomMessage,
@@ -4464,6 +4496,8 @@ pub enum RpcAgentEvent {
 	TodoAutoClear(TodoAutoClearEvent),
 	/// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
 	TodoUpdated(TodoUpdatedEvent),
+	/// Brackets one guard review of a tool call (`tools.approvalMode: guard`).
+	GuardReview(GuardReviewEvent),
 	IrcMessage(IrcMessageEvent),
 	Notice(NoticeEvent),
 	/// The effective thinking level changed.
@@ -4509,6 +4543,7 @@ impl RpcAgentEvent {
 			Some("todo_reminder") => |value| serde_json::from_value(value).map(Self::TodoReminder),
 			Some("todo_auto_clear") => |value| serde_json::from_value(value).map(Self::TodoAutoClear),
 			Some("todo_updated") => |value| serde_json::from_value(value).map(Self::TodoUpdated),
+			Some("guard_review") => |value| serde_json::from_value(value).map(Self::GuardReview),
 			Some("irc_message") => |value| serde_json::from_value(value).map(Self::IrcMessage),
 			Some("notice") => |value| serde_json::from_value(value).map(Self::Notice),
 			Some("thinking_level_changed") => |value| serde_json::from_value(value).map(Self::ThinkingLevelChanged),
@@ -4556,6 +4591,7 @@ impl Serialize for RpcAgentEvent {
 			Self::TodoReminder(member) => serialize_tagged(member, &[("type", "todo_reminder")], serializer),
 			Self::TodoAutoClear(member) => serialize_tagged(member, &[("type", "todo_auto_clear")], serializer),
 			Self::TodoUpdated(member) => serialize_tagged(member, &[("type", "todo_updated")], serializer),
+			Self::GuardReview(member) => serialize_tagged(member, &[("type", "guard_review")], serializer),
 			Self::IrcMessage(member) => serialize_tagged(member, &[("type", "irc_message")], serializer),
 			Self::Notice(member) => serialize_tagged(member, &[("type", "notice")], serializer),
 			Self::ThinkingLevelChanged(member) => serialize_tagged(member, &[("type", "thinking_level_changed")], serializer),
@@ -5646,7 +5682,7 @@ impl RpcNotification {
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
 			Some("loop_updated") => |value| serde_json::from_value(value).map(Self::LoopUpdated),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "guard_review" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5711,7 +5747,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "guard_review" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -6580,6 +6616,120 @@ impl LogoutAccountType {
 		match self {
 			Self::ApiKey => "api_key",
 			Self::Oauth => "oauth",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GuardVerdictOutcome {
+	#[serde(rename = "allow")]
+	Allow,
+	#[serde(rename = "deny")]
+	Deny,
+	#[serde(rename = "ask")]
+	Ask,
+}
+
+impl GuardVerdictOutcome {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Allow => "allow",
+			Self::Deny => "deny",
+			Self::Ask => "ask",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GuardVerdictSource {
+	#[serde(rename = "model")]
+	Model,
+	#[serde(rename = "cache")]
+	Cache,
+	#[serde(rename = "breaker")]
+	Breaker,
+	#[serde(rename = "timeout")]
+	Timeout,
+	#[serde(rename = "failure")]
+	Failure,
+}
+
+impl GuardVerdictSource {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Model => "model",
+			Self::Cache => "cache",
+			Self::Breaker => "breaker",
+			Self::Timeout => "timeout",
+			Self::Failure => "failure",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GuardVerdictRisk {
+	#[serde(rename = "low")]
+	Low,
+	#[serde(rename = "medium")]
+	Medium,
+	#[serde(rename = "high")]
+	High,
+	#[serde(rename = "critical")]
+	Critical,
+}
+
+impl GuardVerdictRisk {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Low => "low",
+			Self::Medium => "medium",
+			Self::High => "high",
+			Self::Critical => "critical",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GuardVerdictAuthorization {
+	#[serde(rename = "unknown")]
+	Unknown,
+	#[serde(rename = "low")]
+	Low,
+	#[serde(rename = "medium")]
+	Medium,
+	#[serde(rename = "high")]
+	High,
+}
+
+impl GuardVerdictAuthorization {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Unknown => "unknown",
+			Self::Low => "low",
+			Self::Medium => "medium",
+			Self::High => "high",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GuardReviewEventPhase {
+	#[serde(rename = "start")]
+	Start,
+	#[serde(rename = "end")]
+	End,
+}
+
+impl GuardReviewEventPhase {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Start => "start",
+			Self::End => "end",
 		}
 	}
 }

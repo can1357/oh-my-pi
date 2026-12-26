@@ -66,6 +66,8 @@ export interface ExpandAtImportsOptions {
 	home?: string;
 	/** Read imported files through a caller-owned discovery cache. */
 	readFile?: (filePath: string) => Promise<string | null>;
+	/** Collect the absolute paths actually included, including nested imports. */
+	imports?: Set<string>;
 }
 
 interface Expansion {
@@ -73,6 +75,7 @@ interface Expansion {
 	home: string;
 	readFile: (filePath: string) => Promise<string | null>;
 	remaining: number;
+	imports?: Set<string>;
 }
 
 /**
@@ -92,6 +95,7 @@ export async function expandAtImports(
 		home: options.home ?? os.homedir(),
 		readFile: options.readFile ?? readFile,
 		remaining: MAX_AT_IMPORT_EXPANSIONS,
+		imports: options.imports,
 	};
 	return await expand(content, path.dirname(source), [source], expansion);
 }
@@ -194,6 +198,7 @@ async function resolveAndExpand(
 	}
 
 	expansion.remaining--;
+	expansion.imports?.add(resolved);
 	return await expand(content, path.dirname(resolved), [...chain, resolved], expansion);
 }
 
