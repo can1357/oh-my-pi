@@ -581,23 +581,23 @@ export function computeProviderWindowStats(reports: UsageReport[]): ProviderWind
 /** Re-login warnings render once remaining grant life drops below this. */
 const RELOGIN_WARN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-/**
- * Re-login line for an account with a {@link loginDeadline}. Silent until the
- * deadline is under a week out — a nudge before the broker auto-disables the
- * row, not a permanent countdown.
- */
+/** Text and JSON warn during the last week and until the broker disables the expired row. */
+function reloginWarning(account: UsageAccountIdentity, nowMs: number) {
+	const deadline = loginDeadline(account);
+	if (!deadline || deadline.endsAtMs - nowMs > RELOGIN_WARN_WINDOW_MS) return undefined;
+	return { ...deadline, reloginRequired: deadline.endsAtMs <= nowMs };
+}
+
 function formatReloginDeadline(
 	account: UsageAccountIdentity,
 	nowMs: number,
 	redaction?: Map<string, string>,
 ): string | undefined {
-	const deadline = loginDeadline(account);
-	if (!deadline) return undefined;
-	const { tokenBound, stated } = deadline;
-	const remaining = deadline.endsAtMs - nowMs;
-	if (remaining > RELOGIN_WARN_WINDOW_MS) return undefined;
+	const warning = reloginWarning(account, nowMs);
+	if (!warning) return undefined;
+	const { tokenBound, stated, endsAtMs } = warning;
 	const label = accountIdentityLabel(account, redaction);
-	if (remaining <= 0) {
+	if (warning.reloginRequired) {
 		const reason = tokenBound
 			? "access token expired"
 			: stated
@@ -610,7 +610,7 @@ function formatReloginDeadline(
 		: stated
 			? "refresh token expires"
 			: "Anthropic expires OAuth grants ~30d after login";
-	return `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — re-login within ${formatDuration(remaining)} (${reason})`)}`;
+	return `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — re-login within ${formatDuration(endsAtMs - nowMs)} (${reason})`)}`;
 }
 
 /**
@@ -1914,10 +1914,25 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 					orgName: maskIdentity(redaction, summary.orgName),
 				}));
 			}
+			// Reports may combine credentials or be absent. Warn once per stored login.
+			const warnings = accounts.flatMap(account => {
+				const warning = reloginWarning(account, nowMs);
+				if (!warning) return [];
+				return [
+					{
+						provider: account.provider,
+						credentialId: account.credentialId,
+						kind: "relogin",
+						expiresAt: warning.endsAtMs,
+						reloginRequired: warning.reloginRequired,
+					},
+				];
+			});
 			const payload = {
 				generatedAt: nowMs,
 				reports: trimmed,
 				accountsWithoutUsage: unreportedAccounts,
+				warnings,
 				disabledCredentials: disabledForJson,
 				capacity,
 				orgPolicyRejectedAccounts:

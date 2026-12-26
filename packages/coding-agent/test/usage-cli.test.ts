@@ -1153,7 +1153,7 @@ describe("omp usage accounts", () => {
 	});
 });
 
-describe("omp usage account policy", () => {
+describe("omp usage account diagnostics", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
@@ -1167,6 +1167,69 @@ describe("omp usage account policy", () => {
 		// The command's ModelRegistry opened `<agentDir>/models.db`; Windows cannot delete it while open.
 		closeModelCache();
 		tempDir.removeSync();
+	});
+
+	it.each([false, true])("reports re-login deadlines in JSON even without usage (redact: %p)", async redact => {
+		const now = Date.now();
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("anthropic", [
+			oauth("secret-soon", { email: "soon@example.test", refreshExpires: now + SEVEN_DAYS }),
+			oauth("secret-ended", { email: "ended@example.test", authorizedAt: now - 31 * DAY, expires: now - 2 * DAY }),
+			oauth("secret-long", { email: "long@example.test", refreshExpires: now - DAY, expires: now + 2 * DAY }),
+			oauth("secret-fresh", { email: "fresh@example.test", refreshExpires: now + 8 * DAY }),
+			{ type: "api_key", key: "secret-key" },
+		]);
+		const accounts = authStorage.oauth.accounts("anthropic");
+		const id = (email: string) => accounts.find(account => account.email === email)!.credentialId;
+		vi.spyOn(authStorage.usage, "reports").mockResolvedValue([
+			makeReport("anthropic", { email: "soon@example.test", credentialId: id("soon@example.test") }),
+		]);
+		useUsageEnv(authStorage);
+		const out = captureOutput();
+		await runUsageCommand({ json: true, redact, noExtensions: true });
+
+		const payload: {
+			warnings: unknown[];
+			accountsWithoutUsage: Array<{ credentialId: number }>;
+		} = JSON.parse(out.stdout);
+		const warning = { provider: "anthropic", kind: "relogin" };
+		expect(payload.warnings).toHaveLength(3);
+		expect(payload.warnings).toContainEqual({
+			...warning,
+			credentialId: id("soon@example.test"),
+			expiresAt: now + SEVEN_DAYS,
+			reloginRequired: false,
+		});
+		expect(payload.warnings).toContainEqual({
+			...warning,
+			credentialId: id("ended@example.test"),
+			expiresAt: now - DAY,
+			reloginRequired: true,
+		});
+		expect(payload.warnings).toContainEqual({
+			...warning,
+			credentialId: id("long@example.test"),
+			expiresAt: now + 2 * DAY,
+			reloginRequired: false,
+		});
+		expect(payload.accountsWithoutUsage.map(account => account.credentialId)).toContain(id("ended@example.test"));
+		expect(out.stdout).not.toContain("secret-");
+		expect(out.stdout.includes("@example.test")).toBe(!redact);
+	});
+
+	it("omits other providers' re-login warnings when only an API key is selected", async () => {
+		const authStorage = memoryAuthStorage();
+		await authStorage.credentials.set("anthropic", oauth("secret-soon", { refreshExpires: Date.now() + DAY }));
+		await authStorage.credentials.set("openai", { type: "api_key", key: "secret-key" });
+		vi.spyOn(authStorage.usage, "reports").mockResolvedValue([]);
+		useUsageEnv(authStorage);
+		const payload = await runUsageJson<{ warnings: unknown[]; accountsWithoutUsage: UsageAccountIdentity[] }>({
+			provider: "openai",
+			redact: true,
+			noExtensions: true,
+		});
+		expect(payload.warnings).toEqual([]);
+		expect(payload.accountsWithoutUsage).toEqual([{ provider: "openai", type: "api_key" }]);
 	});
 
 	it.each([false, true])("matches each account's policy before --redact masks it (redact: %p)", async redact => {

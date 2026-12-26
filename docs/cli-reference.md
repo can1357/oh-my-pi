@@ -386,6 +386,16 @@ Run `omp <command> --help` for each command's own flags and examples.
 > command, and so on). The table lists each as it is registered in
 > `packages/coding-agent/src/cli-commands.ts`.
 
+### OAuth login warnings in `omp usage --json`
+
+The top-level `warnings` array lists OAuth logins that expire within seven days or have already expired, matching the text view. It is empty when no login needs attention. Each warning identifies a stored login by `provider` and `credentialId`, even with `--redact` or when usage data is unavailable.
+
+```json
+{ "kind": "relogin", "provider": "anthropic", "credentialId": 7, "expiresAt": 1798700000000, "reloginRequired": false }
+```
+
+`expiresAt` is the login deadline in Unix milliseconds. It uses the later of the stated or estimated grant expiry and the current access token's expiry. `reloginRequired` becomes `true` at that deadline. Match the ID against `reports[].metadata.credentialId`, `metadata.credentialIds` for merged reports, or `accountsWithoutUsage[].credentialId`.
+
 ### Working-memory benchmark
 
 ```bash
