@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `SentToolDefinitions.withInactiveTools()` takes the request's model as its second argument, before `standby` ([#24370](https://github.com/can1357/oh-my-pi/pull/24370) by [@Xytronix](https://github.com/Xytronix))
+
 ### Added
 
 - `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`
