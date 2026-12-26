@@ -17,7 +17,7 @@ export function formatAllowance(limit: UsageLimit): string | undefined {
 	if (limit.scope.provider === "neuralwatt") {
 		const { used, limit: total, remaining, unit } = limit.amount;
 		if (remaining === undefined) return undefined;
-		const left = formatRemaining(remaining, unit);
+		const left = formatRemaining(remaining, unit, limit.amount.currency);
 		if (used === undefined || total === undefined) return left;
 		const spent =
 			unit === "usd"

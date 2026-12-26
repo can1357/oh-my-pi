@@ -12,7 +12,12 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
+import {
+	currencyCode,
+	formatCurrencyValue,
+	formatRemainingOnlyTotal,
+	isUsedOnlyAbsoluteAmount,
+} from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
@@ -128,9 +133,11 @@ export function absoluteAmount(limits: readonly UsageLimit[]): string | undefine
 	if (!first) return undefined;
 	if (limits.every(isUsedOnlyAbsoluteAmount)) {
 		const unit = first.amount.unit;
-		if (!limits.every(limit => limit.amount.unit === unit)) return undefined;
+		const currency = currencyCode(first.amount);
+		if (!limits.every(limit => limit.amount.unit === unit && currencyCode(limit.amount) === currency))
+			return undefined;
 		const used = Math.max(0, ...limits.map(limit => limit.amount.used ?? 0));
-		if (unit === "usd") return `$${used.toFixed(2)} used`;
+		if (currency) return `${formatCurrencyValue(used, currency)} used`;
 		return `${new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(used)} ${unit} used`;
 	}
 	return formatRemainingOnlyTotal(limits);

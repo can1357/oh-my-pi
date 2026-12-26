@@ -81,7 +81,7 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
-import { formatRemaining } from "../slash-commands/helpers/usage-amounts";
+import { currencyCode, formatCurrencyValue, formatRemaining } from "../slash-commands/helpers/usage-amounts";
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
@@ -264,7 +264,8 @@ function aggregateStatus(limits: UsageLimit[]): LimitStatus {
 	return "unknown";
 }
 
-function formatUnitValue(value: number, unit: UsageUnit): string {
+function formatUnitValue(value: number, unit: UsageUnit, currency?: string): string {
+	if (currency) return formatCurrencyValue(value, currency);
 	if (unit === "usd") return `$${value.toFixed(2)}`;
 	// Metered balances (e.g. Codex spend-cap credits) arrive as fractional floats.
 	return formatNumber(value, 2);
@@ -286,17 +287,19 @@ function describeAmount(limit: UsageLimit): string {
 	const allowance = formatAllowance(limit);
 	if (allowance) return allowance;
 	const amount = limit.amount;
+	const currency = currencyCode(amount);
+	const monetary = currency !== undefined;
 	const parts: string[] = [];
-	const absoluteUnit = amount.unit !== "percent" && amount.unit !== "unknown";
+	const absoluteUnit = amount.unit !== "percent" && (amount.unit !== "unknown" || monetary);
 	const fraction = resolveUsedFraction(limit);
 	if (absoluteUnit && amount.used !== undefined && amount.limit !== undefined) {
 		parts.push(
-			`${formatUnitValue(amount.used, amount.unit)} / ${formatUnitValue(amount.limit, amount.unit)}${UNIT_SUFFIX[amount.unit]}`,
+			`${formatUnitValue(amount.used, amount.unit, currency)} / ${formatUnitValue(amount.limit, amount.unit, currency)}${UNIT_SUFFIX[amount.unit]}`,
 		);
-	} else if (amount.unit === "usd" && amount.remaining !== undefined) {
-		parts.push(formatRemaining(amount.remaining, amount.unit));
+	} else if (monetary && amount.remaining !== undefined) {
+		parts.push(formatRemaining(amount.remaining, amount.unit, currency));
 	} else if (absoluteUnit && amount.remaining !== undefined) {
-		parts.push(`${formatUnitValue(amount.remaining, amount.unit)}${UNIT_SUFFIX[amount.unit]} left`);
+		parts.push(`${formatUnitValue(amount.remaining, amount.unit, currency)}${UNIT_SUFFIX[amount.unit]} left`);
 	} else if (
 		absoluteUnit &&
 		amount.used !== undefined &&
@@ -305,7 +308,7 @@ function describeAmount(limit: UsageLimit): string {
 		amount.remaining === undefined &&
 		fraction === undefined
 	) {
-		parts.push(`${formatUnitValue(amount.used, amount.unit)}${UNIT_SUFFIX[amount.unit]} used`);
+		parts.push(`${formatUnitValue(amount.used, amount.unit, currency)}${UNIT_SUFFIX[amount.unit]} used`);
 	}
 	if (fraction !== undefined) {
 		parts.push(`${(fraction * 100).toFixed(1)}% used`);

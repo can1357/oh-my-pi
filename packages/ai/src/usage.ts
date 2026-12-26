@@ -49,6 +49,12 @@ export interface UsageAmount {
 	remainingFraction?: number;
 	/** Unit for the amounts (percent, tokens, etc.). */
 	unit: UsageUnit;
+	/**
+	 * ISO 4217 currency code for monetary amounts whose unit does not name one
+	 * (for example `unit: "unknown", currency: "CNY"`). Existing `usd` limits
+	 * may omit it; consumers should preserve it as optional.
+	 */
+	currency?: string;
 }
 
 /** Scope metadata describing what the limit applies to. */
@@ -360,6 +366,7 @@ export const usageAmountSchema = type({
 	"usedFraction?": "number",
 	"remainingFraction?": "number",
 	unit: usageUnitSchema,
+	"currency?": "string",
 });
 
 export const usageScopeSchema = type({

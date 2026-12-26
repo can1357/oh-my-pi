@@ -1,4 +1,4 @@
-import { resolveUsedFraction, type UsageLimit } from "@oh-my-pi/pi-ai/usage";
+import { resolveUsedFraction, type UsageAmount, type UsageLimit } from "@oh-my-pi/pi-ai/usage";
 
 /**
  * Formatting for usage limits that carry an absolute amount but no fraction,
@@ -9,8 +9,26 @@ import { resolveUsedFraction, type UsageLimit } from "@oh-my-pi/pi-ai/usage";
  * allowance (`used` only), or a prepaid balance with no total (`remaining`
  * only). Neither can fill a quota bar, so each renders as text instead.
  */
+
+/** ISO 4217 code carried by an amount; legacy `unit: "usd"` implies USD. */
+export function currencyCode(amount: UsageAmount): string | undefined {
+	const currency = amount.currency?.trim().toUpperCase();
+	if (currency) return currency;
+	return amount.unit === "usd" ? "USD" : undefined;
+}
+
+/** `"$9.20"` / `"¥9.20"` / `"7.00 EUR"` for an absolute monetary value. */
+export function formatCurrencyValue(value: number, currency: string): string {
+	const code = currency.trim().toUpperCase();
+	if (code === "USD") return `$${value.toFixed(2)}`;
+	if (code === "CNY") return `¥${value.toFixed(2)}`;
+	return `${value.toFixed(2)} ${code}`;
+}
+
 function isAbsoluteUnit(limit: UsageLimit): boolean {
-	return limit.amount.unit !== "percent" && limit.amount.unit !== "unknown";
+	return (
+		limit.amount.unit !== "percent" && (limit.amount.unit !== "unknown" || currencyCode(limit.amount) !== undefined)
+	);
 }
 
 export function isUsedOnlyAbsoluteAmount(limit: UsageLimit): boolean {
@@ -40,9 +58,13 @@ export function isRemainingOnlyAbsoluteAmount(limit: UsageLimit): boolean {
 const compactAmount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 const fractionalAmount = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
 
-/** `"$9.20 left"`, or `"$1.50 debt"` for an overdrawn dollar balance. */
-export function formatRemaining(value: number, unit: UsageLimit["amount"]["unit"]): string {
-	if (unit === "usd") return value < 0 ? `$${(-value).toFixed(2)} debt` : `$${value.toFixed(2)} left`;
+/** `"$9.20 left"` / `"¥9.20 left"` / `"7.00 EUR left"`, or `"$1.50 debt"` for an overdrawn balance. */
+export function formatRemaining(value: number, unit: UsageLimit["amount"]["unit"], currency?: string): string {
+	const code = currency?.trim().toUpperCase() || (unit === "usd" ? "USD" : undefined);
+	if (code) {
+		const formatted = formatCurrencyValue(Math.abs(value), code);
+		return value < 0 ? `${formatted} debt` : `${formatted} left`;
+	}
 	if (unit === "kwh") return `${formatKwh(value)} left`;
 	const formatted = (Math.abs(value) < 1 ? fractionalAmount : compactAmount).format(value);
 	return `${formatted} ${unit} left`;
@@ -61,16 +83,17 @@ export function formatKwh(value: number): string {
  * collapse to a single value — summing them would claim several times the
  * credits a single request can draw on. Limits without the flag are genuinely
  * per-account and do add up. Returns `undefined` unless every limit is
- * remaining-only and agrees on a unit, so mixed buckets fall through to the
- * caller's own handling.
+ * remaining-only and agrees on a unit and currency, so mixed buckets fall
+ * through to the caller's own handling.
  */
 export function totalRemainingOnly(
 	limits: readonly UsageLimit[],
-): { value: number; unit: UsageLimit["amount"]["unit"] } | undefined {
+): { value: number; unit: UsageLimit["amount"]["unit"]; currency?: string } | undefined {
 	const first = limits[0];
 	if (first === undefined || !limits.every(isRemainingOnlyAbsoluteAmount)) return undefined;
 	const unit = first.amount.unit;
-	if (!limits.every(limit => limit.amount.unit === unit)) return undefined;
+	const currency = currencyCode(first.amount);
+	if (!limits.every(limit => limit.amount.unit === unit && currencyCode(limit.amount) === currency)) return undefined;
 
 	let total = 0;
 	let sharedMax: number | undefined;
@@ -82,11 +105,11 @@ export function totalRemainingOnly(
 		}
 		total += remaining;
 	}
-	return { value: total + (sharedMax ?? 0), unit };
+	return { value: total + (sharedMax ?? 0), unit, ...(currency ? { currency } : {}) };
 }
 
 /** `"100 credits left"` for a bucket of remaining-only limits, else `undefined`. */
 export function formatRemainingOnlyTotal(limits: readonly UsageLimit[]): string | undefined {
 	const total = totalRemainingOnly(limits);
-	return total === undefined ? undefined : formatRemaining(total.value, total.unit);
+	return total === undefined ? undefined : formatRemaining(total.value, total.unit, total.currency);
 }

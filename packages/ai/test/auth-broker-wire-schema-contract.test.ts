@@ -234,6 +234,23 @@ describe("auth-broker public wire schemas", () => {
 		["snapshotEntrySchema", { ...SNAPSHOT_ENTRY, id: 1.5 }],
 		["snapshotStreamEventSchema", { ...STREAM_ENTRY, kind: "snapshot" }],
 		["snapshotStreamEventSchema", { kind: "unknown" }],
+		[
+			"usageResponseSchema",
+			{
+				generatedAt: 2_000,
+				reports: [
+					{
+						...USAGE_REPORT,
+						limits: [
+							{
+								...USAGE_REPORT.limits[0],
+								amount: { ...USAGE_REPORT.limits[0].amount, currency: 1 },
+							},
+						],
+					},
+				],
+			},
+		],
 	])("%s rejects case %#", (name, input) => {
 		expect(wireSchemas[name](input)).toBeInstanceOf(type.errors);
 	});

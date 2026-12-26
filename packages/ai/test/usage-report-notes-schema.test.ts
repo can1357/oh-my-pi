@@ -73,3 +73,12 @@ it("preserves normalized reset eligibility and credit metadata in both schema co
 
 	for (const decoded of decodedReports(report)) expect(decoded?.resetCredits).toEqual(report.resetCredits);
 });
+
+it("preserves optional ISO 4217 currency on usage amounts in both schema copies", () => {
+	const report = reportWithNotes();
+	const limit = report.limits[0];
+	const balance = { ...limit, amount: { remaining: 110, unit: "unknown", currency: "CNY" } };
+	for (const decoded of decodedReports({ ...report, limits: [balance] })) {
+		expect(decoded?.limits[0]?.amount).toEqual({ remaining: 110, unit: "unknown", currency: "CNY" });
+	}
+});

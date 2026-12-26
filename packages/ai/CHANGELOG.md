@@ -4,6 +4,7 @@
 
 ### Added
 
+- `omp usage` shows DeepSeek account balances from `/user/balance` in the reported currencies (CNY and USD), with granted/topped-up breakdown and an optional ISO 4217 `currency` on monetary usage amounts ([#24380](https://github.com/can1357/oh-my-pi/pull/24380) by [@aalexren](https://github.com/aalexren))
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
