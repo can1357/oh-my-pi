@@ -103,7 +103,12 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
-import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
+import {
+	outputMeta,
+	resolveArtifactSpillThreshold,
+	resolveInlineByteCapBudget,
+	resolveOutputMaxColumns,
+} from "./output-meta";
 import {
 	expandPath,
 	formatPathRelativeToCwd,
@@ -1727,6 +1732,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const notice = `Note: interpreted as ${parts.length} paths: ${parts.join(", ")}`;
 		const notes = [notice];
+		// Raw cut notices a part kept out of its verbatim body ride the outer result's meta, so the
+		// wrapper can append them after a spill of the joined text; a bare `:raw:` continuation is
+		// rewritten to name the part it came from, since the list call itself is not that path.
+		const rawNotices: string[] = [];
 		const list: ReadList = { notice, entries: [] };
 		const displayReadTargets: string[] = [];
 		const displayReadTargetLinks: Array<string | null> = [];
@@ -1737,6 +1746,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				const result = await readPart(part);
 				const partDetails: ReadDetailsWithWindow | undefined = result.details;
+				for (const partNotice of partDetails?.meta?.notices ?? []) {
+					rawNotices.push(
+						partNotice.includes("Use :raw:")
+							? partNotice.replace("Use :raw:", `Use ${splitPathAndSel(part).path}:raw:`)
+							: partNotice,
+					);
+				}
 				const nested = partDetails?.[kReadList];
 				list.entries.push(
 					nested
@@ -1772,6 +1788,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 
 		const details: ReadDetailsWithWindow = { notes, displayReadTargets, displayReadTargetLinks, [kReadList]: list };
+		if (rawNotices.length > 0) {
+			const meta = outputMeta().notices(rawNotices).get();
+			if (meta) details.meta = meta;
+		}
 		return toolResult<ReadToolDetails>(details)
 			.content(joinReadList(list, part => part.result).content)
 			.done();
@@ -2263,6 +2283,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		// Bounds notices a raw read cannot name in the body without corrupting the selected bytes.
+		// They ride `details.meta` so the wrapper appends them after any spill, naming the first
+		// omitted source line and its `:raw` continuation; the same text stays in `details.notes`
+		// for the TUI and programmatic consumers.
+		const rawNotices: string[] = [];
 		let skippedRanges = 0;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
@@ -2328,11 +2353,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				endsTerminated =
 					!window.reachedEof || rangeStart + collectedLines.length < totalFileLines || window.hasTrailingNewline;
 				if (spillTarget) spillBytes += window.collectedBytes;
-				// A line larger than the whole budget cannot be continued by line range.
+				// A line larger than the whole budget cannot be continued by line range: naming the
+				// range again would retry the identical selection with no progress. Spill reads share
+				// one budget, and a raw range charges source bytes on either path, so both name the
+				// single-line byte-capped read instead.
 				const limitLine = window.byteLimitLine;
 				if (
-					spillTarget &&
-					!rawSelector &&
+					(spillTarget || rawSelector) &&
 					stoppedInRange &&
 					collectedLines.length === 0 &&
 					limitLine &&
@@ -2345,6 +2372,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const bound = rangeBound(range);
 			if (rangeStart >= totalFileLines) {
 				skippedRanges++;
+				// A skipped range selects nothing; its diagnostic stays in `details.notes`
+				// (and the body when every range misses), never in `meta`.
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
@@ -2352,19 +2381,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const nextLine = range.startLine + collectedLines.length;
 			if (oversizedLine) {
 				const lineNumber = oversizedLine.index + 1;
-				notices.push(
-					`[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
-						readBudget,
-					)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
-				);
+				const oversizedNotice = `[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
+					readBudget,
+				)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`;
+				notices.push(oversizedNotice);
+				if (rawSelector) rawNotices.push(oversizedNotice);
 			} else if (stoppedInRange) {
 				// A spill read's ranges share the budget, so the continuation carries every later range too.
 				budgetSpent = spillTarget !== undefined;
 				const rest = [rangeBound(range, nextLine)];
 				if (budgetSpent) for (const later of ranges.slice(rangeIndex + 1)) rest.push(rangeBound(later));
-				notices.push(
-					`[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(readBudget)} read budget. Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rest.join(",")} to continue]`,
-				);
+				const budgetNotice = `[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(readBudget)} read budget. Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rest.join(",")} to continue]`;
+				notices.push(budgetNotice);
+				if (rawSelector) rawNotices.push(budgetNotice);
 			} else if (
 				(range.endLine === undefined || requestedLength > maxLines) &&
 				collectedLines.length === maxLines &&
@@ -2373,9 +2402,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				const total = scannedToEof
 					? `${totalFileLines} lines total`
 					: `${formatBytes(fileSize)} total; not scanned to EOF`;
-				notices.push(
-					`[Range ${bound} stopped before line ${nextLine} at the ${maxLines}-line limit (${total}). Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rangeBound(range, nextLine)} to continue]`,
-				);
+				const lineLimitNotice = `[Range ${bound} stopped before line ${nextLine} at the ${maxLines}-line limit (${total}). Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rangeBound(range, nextLine)} to continue]`;
+				notices.push(lineLimitNotice);
+				if (rawSelector) rawNotices.push(lineLimitNotice);
 			}
 
 			const displayLines =
@@ -2442,6 +2471,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			rowPrefixes,
 			raw: rawSelector || undefined,
 		};
+		if (rawNotices.length > 0) {
+			const meta = outputMeta().notices(rawNotices).get();
+			if (meta) details.meta = meta;
+		}
 		if (notices.length > 0) {
 			const notice = notices.join("\n");
 			const allRangesSkipped = skippedRanges === ranges.length;
@@ -3392,6 +3425,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath = absolutePath;
 					details = multiResult.details ?? {};
 					cuts.cut = multiResult.columnCut;
+					// Like a single-range page, a multi-range read whose assembled text fits the
+					// inline cap is re-readable with selectors: spilling it would middle-elide a
+					// page that already names its continuations (or duplicate the artifact).
+					pagedSource =
+						Buffer.byteLength(multiResult.outputText, "utf-8") <=
+						resolveInlineByteCapBudget(this.session.settings);
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(sel);

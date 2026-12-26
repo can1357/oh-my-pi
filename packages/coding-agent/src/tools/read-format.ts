@@ -719,6 +719,9 @@ export async function buildInMemoryMultiRangeResult(
 		notices.push(`[Range ${bound} is beyond end of ${options.entityLabel} (${totalLines} lines total); skipped]`);
 	}
 	if (notices.length > 0) {
+		// Skipped ranges stay in `details.notes` (body only when every range misses a
+		// non-empty source); they never ride `details.meta`, which would re-append them
+		// to the body after any spill.
 		const notice = notices.join("\n");
 		const allRangesSkipped = outOfBounds.length === ranges.length;
 		outputText = appendReadBoundsNotice(

@@ -90,7 +90,9 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	done(): AgentToolResult<TDetails> {
 		const meta = this.#meta.get();
-		if (meta) this.#details.meta = meta;
+		// A seed's own meta (a multi-range read's raw cut notices) is a base, not a
+		// replacement: the builder's own fields win, the seed's fill the rest.
+		if (meta) this.#details.meta = { ...this.#details.meta, ...meta };
 		const hasDetails = Object.values(this.#details).some(value => value !== undefined);
 		return {
 			content: this.#content,
