@@ -110,7 +110,6 @@ export interface HindsightSessionStateOptions {
  */
 export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainInput> {
 	readonly #state: HindsightSessionState;
-	#closed = false;
 	#operationTracker?: HindsightOperationTracker;
 	#operationTimer?: NodeJS.Timeout;
 	#operationPollAt = 0;
@@ -165,7 +164,7 @@ export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainI
 	/** Persists async retain handles from a 2xx response and schedules status checks. */
 	async trackRetainResponse(response: RetainResponse): Promise<void> {
 		try {
-			if (!(await this.#getOperationTracker().record(response)) || this.#closed) return;
+			if (!(await this.#getOperationTracker().record(response)) || this.#operationAbort.signal.aborted) return;
 			if (this.#state.aliasOf) return;
 			this.#operationPollDelay = OPERATION_POLL_INITIAL_MS;
 			this.#scheduleOperationPoll(OPERATION_POLL_INITIAL_MS);
@@ -182,13 +181,14 @@ export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainI
 
 	/** Schedules checks for async retains persisted by an earlier session or a subagent alias. */
 	resumeOperationTracking(): void {
-		if (this.#closed || this.#state.aliasOf || this.#operationTimer || this.#operationPolling) return;
+		if (this.#operationAbort.signal.aborted || this.#state.aliasOf || this.#operationTimer || this.#operationPolling)
+			return;
 		this.#scheduleOperationPoll(OPERATION_POLL_INITIAL_MS);
 	}
 
 	#getOperationTracker(): HindsightOperationTracker {
 		this.#operationTracker ??= new HindsightOperationTracker({
-			dir: this.outbox.destinationDir,
+			dir: this.destinationDir,
 			bankId: this.#state.bankId,
 			client: this.#state.client,
 		});
@@ -196,7 +196,7 @@ export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainI
 	}
 
 	#scheduleOperationPoll(delay: number): void {
-		if (this.#closed) return;
+		if (this.#operationAbort.signal.aborted) return;
 		const at = Date.now() + delay;
 		if (this.#operationTimer && at >= this.#operationPollAt) return;
 		clearTimeout(this.#operationTimer);
@@ -264,7 +264,7 @@ export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainI
 			// The store could not be read or updated, so nothing says the operations are settled.
 			pending = true;
 		}
-		if (this.#closed) return;
+		if (this.#operationAbort.signal.aborted) return;
 		if (pending) {
 			this.#operationPollDelay = Math.min(OPERATION_POLL_MAX_MS, this.#operationPollDelay * 2);
 			this.#scheduleOperationPoll(this.#operationPollDelay);
@@ -275,7 +275,6 @@ export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainI
 
 	override dispose(): void {
 		super.dispose();
-		this.#closed = true;
 		this.#operationAbort.abort();
 		if (this.#operationTimer) {
 			clearTimeout(this.#operationTimer);

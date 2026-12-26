@@ -532,9 +532,13 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 	}
 
 	/** Created on first use: queues that never write touch no disk. */
-	protected get outbox(): MemoryOutbox<E> {
+	get #box(): MemoryOutbox<E> {
 		this.#outbox ??= this.#options.createOutbox();
 		return this.#outbox;
+	}
+
+	get destinationDir(): string {
+		return this.#box.destinationDir;
 	}
 
 	/** A delivery is running (started by an enqueue, a flush or the retry timer). */
@@ -547,7 +551,7 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 		if (this.#closed) throw new Error(`${this.#options.label} retain queue is closed.`);
 		// Await first: `#pending += await …` reads the counter before publishing, so an overlapping
 		// enqueue's count would be overwritten and a drain in flight would not drain again for it.
-		const published = await this.outbox.enqueue(this.#options.toEvents(toolCallId, items));
+		const published = await this.#box.enqueue(this.#options.toEvents(toolCallId, items));
 		this.#pending += published;
 		if (this.#pending >= this.#options.flushBatchSize) {
 			void this.flush();
@@ -564,22 +568,22 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 	 * re-drain it alongside that send.
 	 */
 	persistSnapshot(event: E): Promise<SnapshotReceipt> {
-		return this.outbox.enqueueSnapshot(event);
+		return this.#box.enqueueSnapshot(event);
 	}
 
 	/** Drops the durable copy of a snapshot its direct send delivered, unless a newer snapshot replaced it. */
 	discardSnapshot(receipt: SnapshotReceipt): Promise<void> {
-		return this.outbox.discard(receipt);
+		return this.#box.discard(receipt);
 	}
 
 	/** Drops a pending event whatever it holds, e.g. a snapshot a direct send just replaced with the live document. */
 	discardEvent(id: string): Promise<void> {
-		return this.outbox.discardEvent(id);
+		return this.#box.discardEvent(id);
 	}
 
 	/** Runs a direct send that supersedes a pending snapshot apart from this process's drains of the destination. */
 	deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
-		return this.outbox.deliverExclusively(deliver);
+		return this.#box.deliverExclusively(deliver);
 	}
 
 	#schedule(delay: number): void {
@@ -629,7 +633,7 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 		let outbox: MemoryOutbox<E>;
 		let result: DrainResult;
 		try {
-			outbox = this.outbox;
+			outbox = this.#box;
 			result = await outbox.drain();
 		} catch (err) {
 			const errorText = errorMessage(err);
