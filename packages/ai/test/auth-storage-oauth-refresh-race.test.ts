@@ -417,6 +417,19 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe("access-b");
 	});
 
+	test("keeps the request on its account when an earlier login turns out to be revoked", async () => {
+		registerProvider(rejectGrant);
+		const [, pinned] = await seed(
+			expired("access-revoked", "refresh-revoked"),
+			fresh("access-pinned", "refresh-pinned"),
+			fresh("access-other", "refresh-other"),
+		);
+		authStorage.sessions.pin(PROVIDER, "session-revoked-sibling", pinned!);
+
+		expect(await authStorage.keys.get(PROVIDER, "session-revoked-sibling")).toBe("access-pinned");
+		expect(events).toHaveLength(1);
+	});
+
 	test("persists a refreshed token by id when a concurrent disable shifts indices", async () => {
 		const account = (id: string) => ({
 			...expired(`${id}-acc`, `${id}-ref`),
