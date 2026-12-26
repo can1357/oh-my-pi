@@ -215,6 +215,20 @@ describe("polyphonic graph voice bounds", () => {
 		}
 	});
 
+	it("recalls a participant with the same escaped whitespace as the stored name", () => {
+		const engine = new PolyphonicRecallEngine();
+		try {
+			engine.graph.storeGist(engine.graph.extractGist("Ada\nLovelace spoke.", "line"), "line");
+			engine.graph.storeGist(engine.graph.extractGist("Ada\tLovelace spoke.", "tab"), "tab");
+			expect(engine.graphVoice("Ada\nLovelace").map(result => result.memoryId)).toEqual(["line"]);
+			expect(engine.graphVoice("Ada\tLovelace").map(result => result.memoryId)).toEqual(["tab"]);
+			// Longer than SQLite's 50,000-byte LIKE pattern limit.
+			expect(engine.graphVoice(`Ada${"\t".repeat(60_000)}Lovelace`)).toEqual([]);
+		} finally {
+			engine.close();
+		}
+	});
+
 	it("seeds from gists whose participants the query names, in any script and past two words (issue #16723)", () => {
 		const engine = new PolyphonicRecallEngine();
 		try {
