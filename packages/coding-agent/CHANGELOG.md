@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp review --base <ref> [--head <ref>]` runs a headless PR-style review of a local revision range ([#20623](https://github.com/can1357/oh-my-pi/pull/20623) by [@suzmii](https://github.com/suzmii))
+
 ### Fixed
 
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
