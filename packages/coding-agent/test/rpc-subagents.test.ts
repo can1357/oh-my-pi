@@ -191,6 +191,16 @@ describe("RPC subagent registry", () => {
 		expect(frames).toHaveLength(2);
 	});
 
+	test("sends a subagent's fallback switch without the terminal's display labels", () => {
+		const { frames, bus } = tracked("events");
+		const event = { type: "retry_fallback_applied", from: "test/a:high", to: "test/b", role: "default" } as const;
+		bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, {
+			id: "SubagentA",
+			event: { ...event, fromLabel: "test/a · high", toLabel: "test/b · low" },
+		} satisfies SubagentEventPayload);
+		expect(frames).toStrictEqual([{ type: "subagent_event", payload: { id: "SubagentA", event } }]);
+	});
+
 	test("forwards nested subagent frames published on the shared observability bus", () => {
 		const { frames, lifecycle, event } = tracked("events");
 		lifecycle({ id: "Kid", index: 1, parentToolCallId: "call-1", sessionFile: undefined });

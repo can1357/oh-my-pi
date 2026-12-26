@@ -3767,7 +3767,7 @@ export class EventController {
 	async #handleRetryFallbackApplied(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>,
 	): Promise<void> {
-		this.ctx.showWarning(describeFallbackApplied(event));
+		this.ctx.showWarning(describeFallbackApplied(event, this.ctx.session.modelRegistry));
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

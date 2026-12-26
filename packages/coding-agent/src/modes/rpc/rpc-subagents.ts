@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { toWireRetryFallbackApplied } from "../../session/loop-end-wire";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { type AgentProgress } from "../../task/task-details";
@@ -256,7 +257,11 @@ export class RpcSubagentRegistry {
 	handleEvent(payload: SubagentEventPayload): void {
 		if (this.#staleSubagentIds.has(payload.id)) return;
 		if (this.#subscriptionLevel !== "events") return;
-		this.#output({ type: "subagent_event", payload } satisfies RpcSubagentEventFrame);
+		const { id, event } = payload;
+		this.#output({
+			type: "subagent_event",
+			payload: event.type === "retry_fallback_applied" ? { id, event: toWireRetryFallbackApplied(event) } : payload,
+		} satisfies RpcSubagentEventFrame);
 	}
 
 	resolveSessionFile(selector: RpcSubagentTranscriptSelector): string {

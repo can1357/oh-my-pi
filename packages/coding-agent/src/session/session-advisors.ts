@@ -129,6 +129,7 @@ import {
 	parseRetryFallbackSelector,
 	type RetryFallbackSelector,
 	retryFallbackAdmits,
+	retryFallbackSource,
 } from "./retry-fallback-chains";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
@@ -2405,7 +2406,8 @@ export class SessionAdvisors {
 		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
 		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
-		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
+		const source = retryFallbackSource(currentModel, advisor.thinkingLevel);
+		const currentSelector = source.selector;
 
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		// A usage-limit or timed rate-limit error with no sibling credential and no
@@ -2513,7 +2515,9 @@ export class SessionAdvisors {
 				await this.#host.emitSessionEvent({
 					type: "retry_fallback_applied",
 					from: currentSelector,
+					fromLabel: source.label,
 					to: selector.raw,
+					toLabel: retryFallbackSource(candidate, nextThinkingLevel).label,
 					role,
 					reason: `Advisor request failed: ${message}`,
 				});

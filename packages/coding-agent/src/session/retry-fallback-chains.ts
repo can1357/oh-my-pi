@@ -2,7 +2,14 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
+import {
+	formatModelSelectorLabel,
+	formatModelSelectorValue,
+	literalModelIdLookup,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	parseModelString,
+	parseRoutedModelString,
+} from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
@@ -177,9 +184,44 @@ export function formatRetryFallbackSelector(model: Model, thinkingLevel: Thinkin
 	return formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel);
 }
 
+/** A model and effort a fallback leaves or moves to. */
+export interface RetryFallbackSource {
+	/** {@link formatRetryFallbackSelector}: the text lookups, cooldowns and storage use. */
+	selector: string;
+	/** What notices print. Never parsed back from `selector`, whose text can equal another model's id. */
+	label: string;
+}
+
+/** Names a model and effort a fallback leaves or moves to, for lookups and for notices. */
+export function retryFallbackSource(model: Model, thinkingLevel: ThinkingLevel | undefined): RetryFallbackSource {
+	const base = formatModelStringWithRouting(model);
+	return {
+		selector: formatModelSelectorValue(base, thinkingLevel),
+		label: formatModelSelectorLabel(base, thinkingLevel),
+	};
+}
+
 /** Formats the model-only portion of a parsed fallback selector (`provider/id`, no thinking level). */
 export function formatRetryFallbackBaseSelector(selector: RetryFallbackSelector): string {
 	return `${selector.provider}/${selector.id}`;
+}
+
+/**
+ * A configured fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`. It parses like the
+ * `/models` Roles rows (a literal id first, then `@upstream` routing in either authored order), so both
+ * name an entry alike; text that does not parse stays as written.
+ */
+export function formatRetryFallbackSelectorLabel(
+	selector: string,
+	modelLookup?: Pick<RetryFallbackModelLookup, "find">,
+): string {
+	const parsed = parseRoutedModelString(selector, {
+		...MAX_THINKING_SUFFIX_OPTIONS,
+		isLiteralModelId: literalModelIdLookup((provider, id) => modelLookup?.find(provider, id)),
+	});
+	if (!parsed) return selector;
+	const model = `${parsed.provider}/${parsed.id}`;
+	return formatModelSelectorLabel(parsed.upstream ? `${model}@${parsed.upstream}` : model, parsed.thinkingLevel);
 }
 
 /** Whether a provider is registered or configured for discovery. */

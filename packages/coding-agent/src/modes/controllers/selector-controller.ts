@@ -65,6 +65,7 @@ import {
 	persistForeignSession,
 } from "../../session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/foreign-session-store";
+import { formatRetryFallbackSelectorLabel } from "../../session/retry-fallback-chains";
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
 import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
@@ -1406,8 +1407,10 @@ export class SelectorController {
 				try {
 					cfgRetryFallbackChains.setEntry(this.ctx.settings, role, chain.length > 0 ? chain : undefined);
 					const label = roleLabel(role);
+					const registry = this.ctx.session.modelRegistry;
+					const entries = chain.map(entry => formatRetryFallbackSelectorLabel(entry, registry));
 					this.ctx.showStatus(
-						chain.length > 0 ? `${label} fallbacks: ${chain.join(" → ")}` : `${label} fallbacks cleared`,
+						entries.length > 0 ? `${label} fallbacks: ${entries.join(" → ")}` : `${label} fallbacks cleared`,
 						feedback.state,
 					);
 				} catch (error) {

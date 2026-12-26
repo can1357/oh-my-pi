@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
@@ -17,6 +17,7 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -79,10 +80,11 @@ describe("SelectorController model selector writes", () => {
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): { controller: SelectorController; showError: () => unknown } {
+	): { controller: SelectorController; showError: () => unknown; showStatus: Mock<(message: string) => void> } {
 		const live = createSession(settings, initial, scope);
 		session = live;
 		const showError = vi.fn();
+		const showStatus = vi.fn((_message: string) => {});
 		const focused = signal<UiNode | null>(null);
 		const ctx = {
 			session: live,
@@ -99,12 +101,12 @@ describe("SelectorController model selector writes", () => {
 			statusLine: { refresh: () => {} },
 			updateEditorBorderColor: () => {},
 			showModelCycleTrack: () => {},
-			showStatus: () => {},
+			showStatus,
 			showWarning: () => {},
 			showError,
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
-		return { controller, showError };
+		return { controller, showError, showStatus };
 	}
 
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubProps["callbacks"] {
@@ -290,6 +292,19 @@ describe("SelectorController model selector writes", () => {
 		expect(modelChanges()).toHaveLength(1);
 		expect(session!.model?.id).toBe("claude-sonnet-4-5");
 		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("reports an edited fallback chain with each entry's model and effort apart, and saves its selectors", async () => {
+		const settings = await projectSettings();
+		const { controller, showStatus } = start(settings, model("claude-sonnet-4-5"));
+		// The catalog has a model whose own id ends in `:high`: that entry carries no effort.
+		const chain = ["openai/gpt-5.5:off", "nanogpt/nanogpt/coding-router:high", "openai/*"];
+		openModelHub(controller).onFallbackChainChange?.("slow", chain);
+
+		expect(showStatus.mock.lastCall?.[0]).toEndWith(
+			"fallbacks: openai/gpt-5.5 · off → nanogpt/nanogpt/coding-router:high → openai/*",
+		);
+		expect(cfgRetryFallbackChains.get(settings).slow).toEqual(chain);
 	});
 
 	it.each(["fallback chain", "preset"] as const)("saves only the edited %s, not unrelated config", async edit => {

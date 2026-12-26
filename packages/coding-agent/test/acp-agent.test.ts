@@ -37,7 +37,7 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type {
 	AgentSession,
 	AgentSessionEvent,
-	UsageFallbackConfirmation,
+	UsageFallbackConfirmer,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
@@ -179,6 +179,7 @@ class FakeAgentSession {
 	fastMode = false;
 	clientBridge: ClientBridge | undefined;
 	forcedToolChoice: string | undefined;
+	usageFallbackConfirmer: UsageFallbackConfirmer | undefined;
 	promptCalls: string[] = [];
 	steerCalls: QueuedText[] = [];
 	followUpCalls: QueuedText[] = [];
@@ -225,6 +226,7 @@ class FakeAgentSession {
 		getApiKey: (model: Model) => Promise<string>;
 		awaitBackgroundRefresh: () => Promise<void>;
 		getAvailable: () => Model[];
+		find: (provider: string, id: string) => Model | undefined;
 		authStorage?: AuthStorage;
 	} {
 		return {
@@ -233,6 +235,7 @@ class FakeAgentSession {
 				this.#models = [...this.#models, ...this.undiscoveredModels.splice(0)];
 			},
 			getAvailable: () => this.#models,
+			find: (provider, id) => this.#models.find(model => model.provider === provider && model.id === id),
 			...(this.authStorage ? { authStorage: this.authStorage } : {}),
 		};
 	}
@@ -422,7 +425,9 @@ class FakeAgentSession {
 	setForcedToolChoice(toolName: string): void {
 		this.forcedToolChoice = toolName;
 	}
-	setUsageFallbackConfirmer(_confirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined) {}
+	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined) {
+		this.usageFallbackConfirmer = confirmer;
+	}
 	setSlashCommands(_commands: unknown[]): void {}
 	isSpotlightCompactionAvailable(): boolean {
 		return false;
@@ -3459,6 +3464,23 @@ describe("ACP agent", () => {
 			}
 		},
 	);
+
+	it("asks before leaving the usage reserve with each side's model and effort apart", async () => {
+		const messages: string[] = [];
+		const { harness, sessionId, session } = await openSession({
+			elicitationHandler: async request => {
+				messages.push(request.message);
+				return { action: "cancel" };
+			},
+		});
+		await promptText(harness, sessionId, "ping");
+		const confirmation = { from: "a/source:high", fromLabel: "a/source · high", to: "b/target:low" };
+		await session.usageFallbackConfirmer?.({ ...confirmation, remainingPercent: 2 }, new AbortController().signal);
+
+		expect(messages).toEqual([
+			expect.stringContaining("a/source · high has 2.0% remaining. Switch to b/target · low?"),
+		]);
+	});
 
 	it.each([
 		{ clientCapabilities: {}, answer: undefined, asked: [] as string[] },

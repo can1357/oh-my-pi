@@ -88,6 +88,7 @@ import { computeSessionContextBreakdownWithSavings } from "../../session/context
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { describeUsageFallbackConfirmation } from "../../session/retry-fallback-reason";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
@@ -3567,17 +3568,13 @@ export class AcpAgent implements Agent {
 		);
 		if (this.#clientCapabilities?.elicitation?.form != null) {
 			record.setToolUIContext?.(uiContext, true);
-			record.session.setUsageFallbackConfirmer((confirmation, signal) => {
-				const reserve =
-					confirmation.remainingPercent === undefined
-						? "inside the configured reserve margin"
-						: `${confirmation.remainingPercent.toFixed(1)}% remaining`;
-				return uiContext.confirm(
+			record.session.setUsageFallbackConfirmer((confirmation, signal) =>
+				uiContext.confirm(
 					"Coding-plan reserve reached",
-					`${confirmation.from} has ${reserve}. Switch to ${confirmation.to}? Choose No to keep using the current plan.`,
+					describeUsageFallbackConfirmation(confirmation, record.session.modelRegistry),
 					{ signal },
-				);
-			});
+				),
+			);
 		}
 
 		const extensionRunner = record.session.extensionRunner;

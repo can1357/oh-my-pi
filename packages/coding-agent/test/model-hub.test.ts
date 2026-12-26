@@ -16,6 +16,7 @@ import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
@@ -31,7 +32,7 @@ import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
 import { ModelHubState, resetProviderAutoRefreshGuard } from "../src/ui/overlays/pickers/model-hub-state";
 import { prewarmModelPicker } from "../src/ui/overlays/pickers/model-picker";
 import { fuzzyRank } from "../src/utils/fuzzy";
-import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const DOWN = "\x1b[B";
 const UP = "\x1b[A";
@@ -65,8 +66,8 @@ function footer(hub: LayerTerminal, width = 220): string {
 	return frame[frame.length - 2] ?? "";
 }
 
-function rowWith(hub: LayerTerminal, needle: string): string {
-	return lines(hub).find(line => line.includes(needle)) ?? "";
+function rowWith(hub: LayerTerminal, needle: string, width = 220): string {
+	return lines(hub, width).find(line => line.includes(needle)) ?? "";
 }
 
 function expectText(text: string, has: readonly string[], lacks: readonly string[] = []): void {
@@ -929,6 +930,30 @@ describe("ModelHub", () => {
 			return harness;
 		}
 
+		/** A fallback row as the Roles view paints it: `model · effort` (the effort's glyph dropped), or the bare model. */
+		function fallbackRow(hub: LayerTerminal, model = "", width = 220): string {
+			const line = rowWith(hub, `↳ ${model}`, width);
+			const words = line
+				.slice(line.indexOf("↳") + 1)
+				.split("│")[0]!
+				.trim()
+				.split(/\s+/);
+			return words.length > 1 ? `${words[0]} · ${words.at(-1)}` : (words[0] ?? "");
+		}
+
+		function isPicker(node: UiNode | null): node is UiNode<"picker"> {
+			return node?.kind === "picker";
+		}
+
+		/** The props the hub's picker carries, as a native frontend receives them. */
+		function hubPickerProps(hub: LayerTerminal): Readonly<TspPickerProps> {
+			hub.render();
+			const layer = hub.term.surface.layer()[0];
+			const picker = layer ? firstOfKind(layer, "picker") : null;
+			if (!isPicker(picker)) throw new Error("Expected the model picker");
+			return picker.props();
+		}
+
 		test("f on a role opens fallback assignment and Enter appends the picked model", () => {
 			const { hub, onFallbackChainChange, onAssign } = rolesHub([MODEL_A]);
 			press(hub, "f", ENTER); // add a fallback for default; focus already on the sole model row
@@ -1011,27 +1036,118 @@ describe("ModelHub", () => {
 		const glm = [makeModel("openrouter", "z-ai/glm-4.7")];
 		const routed = "openrouter/z-ai/glm-4.7@fireworks";
 		const locked = { getAvailable: () => [MODEL_A], getAll: () => [MODEL_A, makeModel("locked", "model-x")] };
-		// [entry, key, saved, models, registry]: routes (@upstream) survive, a literal @ in the id is
-		// no route, locked entries resolve their ladder from the catalog, case variants save canonically.
+		// [entry, row, key, saved, saved row, models, registry]: a row shows the model with its effort apart;
+		// routes (@upstream) survive, a literal @ in the id is no route, locked entries resolve their ladder
+		// from the catalog, case variants save canonically.
 		test.each([
-			["openai/gpt-5.5", RIGHT, "openai/gpt-5.5:off", [GPT_55], {}],
-			["openai/gpt-5.5:off", LEFT, "openai/gpt-5.5", [GPT_55], {}],
-			[routed, RIGHT, `${routed}:off`, glm, {}],
-			[`${routed}:off`, LEFT, routed, glm, {}],
-			["test/model@default", RIGHT, "test/model@default:off", [makeModel("test", "model@default")], {}],
-			["locked/model-x", RIGHT, "locked/model-x:off", [MODEL_A], locked],
-			["OpenAI/GPT-5.5", RIGHT, "openai/gpt-5.5:off", [GPT_55], {}],
-		] as const)("t on fallback entry %s saves %#", (entry, key, saved, models, registry: RegistryOverrides) => {
-			const { hub, onFallbackChainChange } = rolesHub([...models], { default: [entry] }, registry);
-			press(hub, DOWN); // default → its fallback entry
-			expect(screen(hub)).toContain(`↳ ${entry}`);
-			expect(footer(hub)).toContain("t thinking");
-			press(hub, "t");
-			expectText(footer(hub), ["inherit", "off"], ["auto"]);
-			press(hub, key, ENTER);
-			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [saved]);
-			expect(screen(hub)).toContain(`↳ ${saved}`);
-			if (!saved.endsWith(":off")) expect(screen(hub)).not.toContain(`${saved}:off`);
+			["openai/gpt-5.5", "openai/gpt-5.5", RIGHT, "openai/gpt-5.5:off", "openai/gpt-5.5 · off", [GPT_55], {}],
+			["openai/gpt-5.5:off", "openai/gpt-5.5 · off", LEFT, "openai/gpt-5.5", "openai/gpt-5.5", [GPT_55], {}],
+			[routed, routed, RIGHT, `${routed}:off`, `${routed} · off`, glm, {}],
+			[`${routed}:off`, `${routed} · off`, LEFT, routed, routed, glm, {}],
+			[
+				"test/model@default",
+				"test/model@default",
+				RIGHT,
+				"test/model@default:off",
+				"test/model@default · off",
+				[makeModel("test", "model@default")],
+				{},
+			],
+			["locked/model-x", "locked/model-x", RIGHT, "locked/model-x:off", "locked/model-x · off", [MODEL_A], locked],
+			["OpenAI/GPT-5.5", "OpenAI/GPT-5.5", RIGHT, "openai/gpt-5.5:off", "openai/gpt-5.5 · off", [GPT_55], {}],
+		] as const)(
+			"t on fallback entry %s saves %#",
+			(entry, row, key, saved, savedRow, models, registry: RegistryOverrides) => {
+				const { hub, onFallbackChainChange } = rolesHub([...models], { default: [entry] }, registry);
+				press(hub, DOWN); // default → its fallback entry
+				expect(fallbackRow(hub)).toBe(row);
+				expect(footer(hub)).toContain("t thinking");
+				press(hub, "t");
+				expectText(footer(hub), ["inherit", "off"], ["auto"]);
+				press(hub, key, ENTER);
+				expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [saved]);
+				expect(fallbackRow(hub)).toBe(savedRow);
+			},
+		);
+
+		test("chain entries show their model and effort apart, keeping @upstream routing", () => {
+			const chain = [
+				"test/model-a:high",
+				"openrouter/z-ai/glm-4.7:high@fireworks",
+				"test/model-b",
+				"test/model-c:auto",
+			];
+			const { hub } = rolesHub([MODEL_A, ...glm, MODEL_B, MODEL_C], { default: chain });
+			expect(fallbackRow(hub, "test/model-a")).toBe("test/model-a · high");
+			expect(fallbackRow(hub, routed)).toBe(`${routed} · high`);
+			expect(fallbackRow(hub, "test/model-b")).toBe("test/model-b");
+			expect(fallbackRow(hub, "test/model-c")).toBe("test/model-c · auto");
+			expect(screen(hub)).not.toContain(":high");
+
+			// A native frontend gets the same split: the model as the row, the effort in the Thinking column.
+			const items = (hubPickerProps(hub).items ?? []).filter(item => item.id.startsWith("fallback:default:"));
+			expect(
+				items.map(item => ({ label: item.label, detail: item.detail, thinking: item.facts?.thinking })),
+			).toEqual([
+				{ label: "test/model-a", detail: "fallback 1", thinking: "high" },
+				{ label: routed, detail: "fallback 2", thinking: "high" },
+				{ label: "test/model-b", detail: "fallback 3", thinking: undefined },
+				{ label: "test/model-c", detail: "fallback 4", thinking: "auto" },
+			]);
+		});
+
+		describe.each(["idle", "selected", "hovered"])("a narrow %s fallback row", state => {
+			test.each([
+				["test/model-a:high", "test/model-a"],
+				["openrouter/z-ai/glm-4.7:high@fireworks", routed],
+				["test/a:high", "test/a"],
+				["openai/gpt-5.5:high", "openai/gpt-5.5"],
+			])("shows as much of its model as without an effort: %s", (entry, model) => {
+				const models = [MODEL_A, ...glm, makeModel("test", "a"), GPT_55];
+				const { hub } = rolesHub(models, { default: [entry] });
+				const { hub: bare } = rolesHub(models, { default: [model] });
+				if (state === "selected") press(hub, DOWN);
+				let modelAlone = false;
+				// Below 48 columns the pane itself has no room for a readable model.
+				for (let width = 48; width <= 120; width++) {
+					if (state === "hovered") {
+						const frame = lines(hub, width);
+						const y = frame.findIndex(line => line.includes("DEFAULT")) + 1;
+						press(hub, `\x1b[<35;${width - 4};${y + 1}M`);
+					}
+					const row = rowWith(hub, "↳", width);
+					const [shown = "", ...effort] = row
+						.slice(row.indexOf("↳") + 1)
+						.split("│")[0]!
+						.trim()
+						.split(/\s+/);
+					expect(shown.replace(/…$/, "").length).toBeGreaterThanOrEqual(4);
+					expect(shown).toBe(fallbackRow(bare, "", width));
+					if (effort.length > 0) {
+						expect(effort.at(-1)).toBe("high");
+						expect(shown).toBe(model);
+					} else if (shown === model) modelAlone = true;
+				}
+				// The widths include panes that hold the whole model but not the effort beside it.
+				expect(modelAlone).toBe(true);
+				expect(rowWith(hub, "↳", 120)).toMatch(new RegExp(`↳ ${RegExp.escape(model)}\\s+\\S+ high\\b`));
+			});
+		});
+
+		test("reordering and removing entries writes the untouched ones back as authored", () => {
+			const authored = ["test/model-a:high", "openrouter/z-ai/glm-4.7:high@fireworks", "test/model-b"];
+			const { hub, onFallbackChainChange } = rolesHub([MODEL_A, ...glm, MODEL_B], { default: authored });
+			press(hub, DOWN, "]"); // the first entry (model-a:high) moves later
+			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [
+				"openrouter/z-ai/glm-4.7:high@fireworks",
+				"test/model-a:high",
+				"test/model-b",
+			]);
+			press(hub, "x"); // the cursor followed model-a:high
+			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [
+				"openrouter/z-ai/glm-4.7:high@fireworks",
+				"test/model-b",
+			]);
 		});
 
 		test("wildcard fallback rows hide the thinking hint and ignore t", () => {

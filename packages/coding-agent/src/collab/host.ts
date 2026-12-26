@@ -636,7 +636,11 @@ export class CollabHost {
 			// it. Guests get the same text as a source-less notice, which they draw as the host does. It goes to guests
 			// only: `session.emitNotice` would make the host terminal draw the warning a second time.
 			if (event.type === "retry_fallback_applied" && this.#broadcastAllowed()) {
-				this.#broadcastEvent({ type: "notice", level: "warning", message: describeFallbackApplied(event) });
+				this.#broadcastEvent({
+					type: "notice",
+					level: "warning",
+					message: describeFallbackApplied(event, this.#ctx.session.modelRegistry),
+				});
 			}
 		});
 		// Subagent frames publish on the session tree's observability bus at
