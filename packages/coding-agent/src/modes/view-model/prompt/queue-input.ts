@@ -226,9 +226,13 @@ export function splitQueuedRichText(rich: RichText): readonly (readonly RichText
 	});
 }
 
-/** Serialize only the queue controls; the queued documents remain structured. */
+/**
+ * Serialize only the queue controls; the queued documents remain structured. A lone message that is
+ * itself a sequential list takes the enumerated form: `=> <message>` would read back as its own items
+ * with the markers eaten (#19567).
+ */
 export function formatQueuedRichText(messages: readonly RichText[]): RichText {
-	if (messages.length === 1) return ["=> ", messages[0]!];
+	if (messages.length === 1 && splitQueuedRichText(messages[0]!).length <= 1) return ["=> ", messages[0]!];
 	return [
 		"=>",
 		...messages.flatMap((message, index) => [
