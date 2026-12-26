@@ -869,6 +869,13 @@ export function deduplicateMCPToolsByName<T extends MCPToolOriginSource>(tools: 
 	return deduplicated;
 }
 
+const inputSchemas = new WeakMap<object, unknown>();
+
+/** The server's own `inputSchema` behind an MCP tool's `parameters`, which lose properties beside a `$ref`. */
+export function mcpInputSchemaOf(parameters: object): unknown {
+	return inputSchemas.get(parameters);
+}
+
 /**
  * CustomTool wrapping an MCP tool with an active connection.
  */
@@ -922,6 +929,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		this.label = `${connection.name}/${tool.name}`;
 		this.description = tool.description ?? `MCP tool from ${connection.name}`;
 		this.parameters = normalizeSchemaForMCP(tool.inputSchema) as TSchema;
+		if (isRecord(this.parameters)) inputSchemas.set(this.parameters, tool.inputSchema);
 		this.mcpToolName = tool.name;
 		this.mcpServerName = connection.name;
 		this.mcpReadOnlyHint = tool.annotations?.readOnlyHint;

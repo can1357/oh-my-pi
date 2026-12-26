@@ -412,6 +412,8 @@ async function runSessionTool(
 	if (isRecord(validationArgs) && !intentIsDeclared) delete validationArgs[INTENT_FIELD];
 	let validatedArgs: unknown;
 	try {
+		const stale = options.session.staleCallRefusal?.(tool, validationArgs);
+		if (stale) throw new ToolError(stale);
 		// Script-written args: `__parseError`/`__rawJson` keys are forged, so lenience strips them.
 		validatedArgs = validateAgentToolArguments(
 			tool,

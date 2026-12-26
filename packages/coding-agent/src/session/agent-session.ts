@@ -642,6 +642,7 @@ import {
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
+import { staleCallRefusal } from "./redefined-tools";
 import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
@@ -7398,6 +7399,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * non-loop execution still emit there).
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
+		// The definition may have changed while the reply streamed.
+		const current = this.agent.state.tools.find(tool => tool.name === ctx.tool.name) ?? ctx.tool;
+		const stale = this.staleCallRefusal(current, ctx.toolCall.arguments);
+		if (stale) return { block: true, reason: stale };
 		const runner = this.#extensionRunner;
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
@@ -10045,6 +10050,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
 		return this.#tools.proposeHeadRefresh(commitIf);
+	}
+
+	/** Why a call to `tool` with `args`, as the model sent them, must not run: see {@link staleCallRefusal}. */
+	staleCallRefusal(tool: AgentTool, args: unknown): string | undefined {
+		return staleCallRefusal(this.sessionManager.getBranchView(), tool, args);
 	}
 
 	/** Whether a head change is held for a warm cache, to land at the next fold. */

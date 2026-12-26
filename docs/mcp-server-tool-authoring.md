@@ -211,6 +211,14 @@ Bounded repair rounds reconsider null cleanup when a later normalization,
 such as identifier whitespace trimming, makes a branch viable; an invalid
 candidate is never carried forward solely because it changed.
 
+### Tools redefined during a session
+
+When a server removes a parameter from a tool's `inputSchema`, the model may still send it. Such a call is refused before anything runs, instead of having the field dropped or renamed. The error names the removed fields and lists the current parameters. Earlier definitions are those sent to the model since the session began or was last cleared with `/clear`, and those listed in the error of a rejected call.
+
+Only fields of plain schemas are checked: objects that list their `properties` and arrays with one `items` schema, written with nothing beyond `type`, `required`, `additionalProperties: false`, annotations and simple size limits. Any other keyword, such as `$ref`, `anyOf`, `enum` or `patternProperties`, turns the check off for that object or array and everything in it, and on the root for the whole tool; those calls run as before. A tool whose current schema has empty `properties` is checked only if its root sets `additionalProperties: false`. A removed field sent as `null`, `"null"`, `""`, `{}` or `[]` counts as not sent.
+
+Tools that do not come from an MCP server, and tools reached only as `bash` commands or as `eval` namespace methods, are not checked.
+
 ### Outbound argument normalization
 
 Before either live or deferred tools send `tools/call`, the bridge normalizes

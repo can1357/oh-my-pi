@@ -412,6 +412,8 @@ export interface ToolSession {
 	getAdvertisedEvalToolNames?: () => readonly string[];
 	/** Return whether a built-in tool is active in this turn's tool set. */
 	isToolActive?: (name: string) => boolean;
+	/** Why a call the model wrote must not run: it has fields the tool no longer has. */
+	staleCallRefusal?: (tool: AgentTool, args: unknown) => string | undefined;
 	/** Update the active built-in tool predicate when a session changes tools mid-run. */
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	/** Canonical map containing every registered tool exactly once. */
