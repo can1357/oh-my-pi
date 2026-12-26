@@ -638,10 +638,14 @@ pub fn compose_displays(mut captured: Vec<CapturedDisplay>) -> CoreResult<Deskto
 					.map_err(|_| DesktopError::capture_failed("display x offset overflow"))?;
 				let offset_y = u32::try_from(i64::from(display.y) - min_y)
 					.map_err(|_| DesktopError::capture_failed("display y offset overflow"))?;
+				// Both edges are rounded from the desktop's own, so that a tile
+				// ends where the canvas or the next tile does.
+				let right = scaled_edge(offset_x + display.width, render_scale);
+				let bottom = scaled_edge(offset_y + display.height, render_scale);
 				display.pixel_x = scaled_edge(offset_x, render_scale);
 				display.pixel_y = scaled_edge(offset_y, render_scale);
-				display.pixel_width = scaled_edge(display.width, render_scale).max(1);
-				display.pixel_height = scaled_edge(display.height, render_scale).max(1);
+				display.pixel_width = (right - display.pixel_x).max(1);
+				display.pixel_height = (bottom - display.pixel_y).max(1);
 				let rendered =
 					if image.width() == display.pixel_width && image.height() == display.pixel_height {
 						image
@@ -946,5 +950,37 @@ mod tests {
 		image::imageops::replace(&mut reference, &tile(2, 2, 1), 0, 0);
 		image::imageops::replace(&mut reference, &tile(3, 3, 2), 3, 1);
 		assert_eq!(canvas, reference);
+	}
+
+	/// An offset and a size can each round up where their sum does not. The
+	/// image and its frame must still agree, or every zoom is refused.
+	#[test]
+	fn a_composite_with_fractional_edges_can_be_zoomed() {
+		let captured = |id: &str, x, y, width, height, scale: f64| {
+			let display = DesktopDisplay {
+				id: id.into(),
+				x,
+				y,
+				width,
+				height,
+				pixel_width: scaled_edge(width, scale),
+				pixel_height: scaled_edge(height, scale),
+				..display(scale)
+			};
+			CapturedDisplay {
+				image: RgbaImage::new(display.pixel_width, display.pixel_height),
+				display,
+			}
+		};
+		let DesktopImage { image, frame } = compose_displays(vec![
+			captured("above", 0, 0, 1536, 864, 1.25),
+			captured("below", 202, 864, 1366, 768, 1.0),
+		])
+		.expect("both displays fit one image");
+		assert_eq!(image.dimensions(), frame.dimensions());
+		let corner = CaptureRegion { x: 1900.0, y: 1940.0, width: 60.0, height: 100.0 };
+		frame
+			.crop_region(image, &frame, &corner, &CaptureCaps::default())
+			.expect("the layout is unchanged");
 	}
 }
