@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -105,12 +106,11 @@ describe("AgentSession prompt-cache status", () => {
 		vi.useRealTimers();
 	});
 
-	/** Records a side turn of the conversation that took `duration` ms, then returns when it was sent. */
+	/** Records a side turn of the conversation, sent now. */
 	function recordSideTurn(sideUsage: Usage, overrides: Partial<ModelUsageRecord> = {}): number {
 		const { api, provider, id } = model;
 		const sm = session.sessionManager;
-		const sentAt = Date.now();
-		vi.advanceTimersByTime(2_000);
+		const conversationReadAt = Date.now();
 		sm.appendModelUsage(
 			{
 				purpose: "recap",
@@ -118,20 +118,38 @@ describe("AgentSession prompt-cache status", () => {
 				provider,
 				model: id,
 				usage: sideUsage,
-				duration: 2_000,
 				stopReason: "stop",
+				conversationReadAt,
 				...overrides,
 			},
 			{ sessionId: sm.getSessionId(), parentId: sm.getLeafId() },
 		);
-		return sentAt;
+		return conversationReadAt;
 	}
 
-	it("restarts the lifetime when a side turn reads the whole entry, live and reopened", () => {
+	it("restarts the lifetime when a side turn reads the whole entry, from its send, live and reopened", async () => {
+		// The host sleeps while the recap is in flight, so it settles long after it was sent.
+		session = harness.create({
+			model,
+			settings,
+			cacheWarmer: warmer,
+			sideStreamFn: sideModel => {
+				const stream = new AssistantMessageEventStream();
+				const message = { ...reply(sideModel, usage({ cacheRead: 50_000 })), timestamp: Date.now() };
+				vi.advanceTimersByTime(1_200_000);
+				stream.push({ type: "done", reason: "stop", message });
+				return stream;
+			},
+		}).session;
+		session.setCacheWarmingMode("off");
 		const sentAt = send();
 		append(usage({ cacheWrite: 50_000 }));
 		vi.advanceTimersByTime(200_000);
-		const readAt = recordSideTurn(usage({ cacheRead: 50_000 }));
+		// An output cap can give the request a cache entry of its own.
+		await session.runEphemeralTurn({ promptText: "Summarize", purpose: "extension", maxTokens: 100 });
+		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		const readAt = Date.now();
+		await session.runEphemeralTurn({ promptText: "Recap", purpose: "recap" });
 		for (const inferred of [false, true]) {
 			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred, touchedAt: readAt });
 			expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
@@ -140,20 +158,51 @@ describe("AgentSession prompt-cache status", () => {
 	});
 
 	it.each([
-		{ name: "part of the entry", sideUsage: usage({ cacheRead: 20_000 }) },
+		{ name: "part of the entry", record: () => recordSideTurn(usage({ cacheRead: 45_000 })) },
 		{
 			name: "all a reply reported cached but little of its prompt",
 			replyUsage: { ...usage({ cacheRead: 20_000 }), input: 180_000 },
-			sideUsage: usage({ cacheRead: 20_000 }),
+			record: () => recordSideTurn(usage({ cacheRead: 20_000 })),
 		},
-		{ name: "another conversation's prompt", overrides: { purpose: "completion" } },
-		{ name: "another model's entry", overrides: { model: "claude-other" } },
-		{ name: "an unreported amount", sideUsage: undefined as unknown as Usage },
-	])("keeps the lifetime when a side request reads $name", ({ replyUsage, overrides, ...row }) => {
+		{
+			name: "another conversation's prompt",
+			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { conversationReadAt: undefined }),
+		},
+		{
+			name: "another model's entry",
+			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { model: "claude-other" }),
+		},
+		{
+			name: "another thinking level's entry",
+			record: () => {
+				session.sessionManager.appendThinkingLevelChange("low");
+				recordSideTurn(usage({ cacheRead: 50_000 }));
+			},
+		},
+		{
+			name: "the entry an earlier side turn wrote",
+			record: () => {
+				recordSideTurn(usage({ cacheWrite: 50_000 }));
+				recordSideTurn(usage({ cacheRead: 50_000 }));
+			},
+		},
+		{
+			name: "the served model's entry after a server-side fallback",
+			fallback: true,
+			record: () => recordSideTurn(usage({ cacheRead: 50_000 }), { model: "claude-unlisted-fallback" }),
+		},
+		{ name: "an unreported amount", record: () => recordSideTurn(undefined as unknown as Usage) },
+	])("keeps the lifetime when a side request reads $name", ({ replyUsage, fallback, record }) => {
 		const sentAt = Date.now();
-		append(replyUsage ?? usage({ cacheWrite: 50_000 }));
+		const saved = reply(model, replyUsage ?? usage({ cacheWrite: 50_000 }));
+		if (fallback) {
+			const to = "claude-unlisted-fallback";
+			saved.model = to;
+			saved.content.unshift({ type: "fallback", from: { model: model.id }, to: { model: to } });
+		}
+		session.sessionManager.appendMessage(saved);
 		vi.advanceTimersByTime(200_000);
-		recordSideTurn("sideUsage" in row ? row.sideUsage! : usage({ cacheRead: 50_000 }), overrides);
+		record();
 		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 	});
 
@@ -484,6 +533,9 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "warm", touchedAt: rewrittenAt });
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
+			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+			// Only the next reply shows it cached again.
+			recordSideTurn(usage({ cacheRead: 50_000 }));
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 	});

@@ -224,6 +224,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 							errorMessage: message.errorMessage,
 							duration: message.duration,
 							ttft: message.ttft,
+							conversationReadAt: message.timestamp,
 							// The prompt is a rendered template, so only the reply is kept.
 							completion: completionRecord(undefined, message),
 						},

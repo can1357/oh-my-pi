@@ -1032,6 +1032,8 @@ interface BranchPromptCacheObservation {
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
 	refreshMissed: boolean;
+	/** A model, thinking or speed change, or a side turn that wrote its own entry, means later side turns may read another entry. */
+	switched: boolean;
 	/** A compaction follows the reply. */
 	compacted: boolean;
 }
@@ -1059,28 +1061,20 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
-/** `purpose` of the side turns that replay the live conversation, so their cache reads are reads of its entry. */
-const SIDE_TURN_PURPOSES: ReadonlySet<string> = new Set([
-	"btw",
-	"composer-prediction",
-	"omfg",
-	"recap",
-	"task-completion-probe",
-	"title-fork",
-]);
-
 /** Share of the last prompt a side turn must read: a reply that reports no cache writes understates what it cached. */
 const SIDE_TURN_MIN_PROMPT_SHARE = 0.8;
 
-/** When a side turn that read all `reply` cached was sent; undefined for any other usage. */
-function sideTurnReadAt(entry: ModelUsageEntry, reply: AssistantMessage): number | undefined {
-	if (!SIDE_TURN_PURPOSES.has(entry.purpose) || entry.duration === undefined) return undefined;
-	if (entry.provider !== reply.provider || entry.model !== reply.model) return undefined;
+/** Whether `entry` is a side turn that read all `reply` cached. */
+function readsCachedPrompt(entry: ModelUsageEntry, reply: AssistantMessage): boolean {
+	if (entry.provider !== reply.provider || entry.model !== reply.model) return false;
+	// The reply's entry is the requested model's; the served model's cache says nothing about it.
+	if (reply.content.some(block => block.type === "fallback")) return false;
 	const { cacheRead, cacheWrite } = reply.usage;
-	const needed = Math.max(cacheRead + cacheWrite, promptTokensOf(reply.usage) * SIDE_TURN_MIN_PROMPT_SHARE);
 	// A proxied provider can settle a request without usage.
-	if (!(entry.usage?.cacheRead >= needed)) return undefined;
-	return Date.parse(entry.timestamp) - entry.duration;
+	return (
+		entry.usage?.cacheRead >=
+		Math.max(cacheRead + cacheWrite, promptTokensOf(reply.usage) * SIDE_TURN_MIN_PROMPT_SHARE)
+	);
 }
 
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
@@ -1110,16 +1104,31 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			observation.refreshMissed = !cached;
 			continue;
 		}
-		// A read restarts the entry's lifetime. After a missed refresh only the next reply shows it cached again.
+		// The provider keeps a separate entry per model, thinking level and speed.
+		if (
+			entry.type === "model_change" ||
+			entry.type === "thinking_level_change" ||
+			entry.type === "service_tier_change"
+		) {
+			if (observation) observation.switched = true;
+			continue;
+		}
+		// A read restarts the entry's lifetime.
 		if (entry.type === "model_usage") {
-			const readAt = observation && !observation.refreshMissed && sideTurnReadAt(entry, observation.reply);
-			if (readAt) observation.warmedAt = Math.max(observation.warmedAt, readAt);
+			const readAt = entry.conversationReadAt;
+			if (readAt === undefined || !observation || observation.switched) continue;
+			if (readsCachedPrompt(entry, observation.reply)) {
+				if (readAt > observation.warmedAt) observation.warmedAt = readAt;
+			} else if (entry.usage?.cacheWrite > 0) {
+				// It missed and wrote an entry of its own, which later side turns read instead.
+				observation.switched = true;
+			}
 			continue;
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const reply = entry.message;
 		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
-		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
+		scan.observation = { reply, warmedAt: 0, refreshMissed: false, switched: false, compacted: false };
 		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
 	}
 	scan.scanned = branch.length;
@@ -7951,15 +7960,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
 		const live = confirmed !== undefined && change?.kind !== "history";
-		const entry: ObservedPromptCacheEntry | undefined = live
-			? { ...confirmed, change, inferred: false }
-			: this.#inferredPromptCacheEntry();
-		if (!entry) return undefined;
 		// The warmer sees only its own requests and the conversation's; side turns are read off the branch.
 		const observed = live ? this.#branchPromptCacheObservation() : undefined;
-		if (observed?.reply.provider === entry.model.provider && observed.reply.model === entry.model.id) {
-			entry.touchedAt = Math.max(entry.touchedAt, observed.warmedAt);
-		}
+		const sideReadAt =
+			observed?.reply.provider === confirmed?.model.provider && observed?.reply.model === confirmed?.model.id
+				? (observed?.warmedAt ?? 0)
+				: 0;
+		const entry: ObservedPromptCacheEntry | undefined = live
+			? { ...confirmed, touchedAt: Math.max(confirmed.touchedAt, sideReadAt), change, inferred: false }
+			: this.#inferredPromptCacheEntry();
+		if (!entry) return undefined;
 		return promptCacheStatus(entry, {
 			nowMs,
 			warming: live && !own ? view?.warming : undefined,
@@ -17717,7 +17727,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cacheSessionId = this.sessionId;
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
-			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
+			args.onUsage ??
+			(args.purpose
+				? journalCompletion(this.sessionManager, {
+						purpose: args.purpose,
+						// Without tools, under an output cap or after an earlier side turn it can read an entry of its own.
+						readsConversation: args.tools !== false && args.maxTokens === undefined && !args.history?.length,
+					})
+				: undefined);
 		if (args.readTools && args.tools === false)
 			throw new Error("readTools needs the tool catalog; omit tools: false.");
 		// Only names the factory can build: the reminder never offers a tool that would not run.
