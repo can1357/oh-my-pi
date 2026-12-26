@@ -13,6 +13,7 @@ import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../.
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
+import { settleBackgroundSessionWrites } from "../../session/session-storage";
 import {
 	createSubagentSettings,
 	followMCPTools,
@@ -131,6 +132,8 @@ function tanRunEnd(last: AssistantMessage | undefined): SubagentRunEnd {
 }
 
 async function removeCloneSession(cloneFile: string): Promise<void> {
+	// Its writer is still open: a line written after the removal would publish the clone again.
+	settleBackgroundSessionWrites(cloneFile);
 	await Promise.allSettled([
 		fs.rm(cloneFile, { force: true }),
 		fs.rm(cloneFile.slice(0, -6), { recursive: true, force: true }),

@@ -29,7 +29,14 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
+import {
+	backgroundSessionWritesSettled,
+	customSessionStorage,
+	FileSessionStorage,
+	type SessionStorage,
+	settleBackgroundSessionWrites,
+	settledFileSize,
+} from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
@@ -367,8 +374,9 @@ export async function visitEntriesFromFileStream(
 		// so the next read may overwrite it. Reading stops at the size the file had
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
+		settleBackgroundSessionWrites(filePath);
 		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		let unread = Math.min(maxBytes, settledFileSize(filePath, handle.fd) ?? Number.POSITIVE_INFINITY);
 		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
 		let readSize = STREAM_FIRST_READ_BYTES;
 		while (unread > 0 && !stopped) {
@@ -521,6 +529,8 @@ export async function loadSessionFile(
 	storage: SessionStorage = new FileSessionStorage(),
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
+	// The reads below finish the queued lines themselves, but only on the main thread.
+	if (!Bun.isMainThread) await backgroundSessionWritesSettled(path.resolve(filePath));
 	try {
 		const statSize = storage.statSync(filePath).size;
 		return await loadWithKnownSize(filePath, storage, statSize, options);

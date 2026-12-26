@@ -20,9 +20,10 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { ToolError } from "../tools/tool-errors";
 import { previewLine, shortenPath } from "../utils/render-utils";
-import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { formatCount, isEnoent, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { listStatedSessionFiles, parseSessionFileName } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
+import { backgroundSessionWritesSettled } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { TimeWindow } from "../session/time-window";
 import { parseCallArgs, type TranscriptKind } from "../session/transcript-view";
@@ -126,7 +127,7 @@ export async function archiveCalls(
 	scope: ActivityScope,
 	signal?: AbortSignal,
 ): Promise<ArchiveView<ArchiveCall[]>> {
-	const transcripts = await transcriptsInScope(scope);
+	const transcripts = await transcriptsInScope(scope, signal);
 	const found = await transcriptCalls({ ...transcripts, ...scope.window, filter, flags, limit: scope.limit, signal });
 	const origin = originOf(transcripts, found.headers, scope);
 	const calls = found.calls.map((call): ArchiveCall => ({
@@ -170,7 +171,7 @@ export async function archiveGrep(
 ): Promise<ArchiveView<ArchiveGrepHit[]>> {
 	if (!options.sources.length)
 		return { text: `No matches of ${JSON.stringify(pattern)} ${scopeLabel(scope)}.`, records: [] };
-	const transcripts = await transcriptsInScope(scope);
+	const transcripts = await transcriptsInScope(scope, signal);
 	const found = await transcriptGrep({
 		...transcripts,
 		...scope.window,
@@ -216,7 +217,7 @@ export async function archiveStats(
 	scope: ActivityScope,
 	signal?: AbortSignal,
 ): Promise<ArchiveView<ArchiveStat[]>> {
-	const transcripts = await transcriptsInScope(scope);
+	const transcripts = await transcriptsInScope(scope, signal);
 	const perOrigin = by === "project" || by === "session";
 	const found = await transcriptStats({
 		...transcripts,
@@ -310,6 +311,7 @@ export async function readTranscript(
 	options: TranscriptReadOptions,
 ): Promise<{ file: string; records: TranscriptRecord[] }> {
 	const file = await resolveSessionFile(idOrFile);
+	await untilAborted(options.signal, () => backgroundSessionWritesSettled(file));
 	try {
 		await fs.promises.stat(file);
 	} catch (error) {
@@ -333,7 +335,7 @@ export async function readTranscript(
  * opened and created before it closed, plus, with `subagents`, their subagent transcripts written since it opened.
  * The scanner filters each record by its own time.
  */
-async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
+async function transcriptsInScope(scope: ActivityScope, signal?: AbortSignal): Promise<Transcripts> {
 	const since = scope.window?.since;
 	const until = scope.window?.until;
 	const transcripts: Transcripts = { files: [], origins: [] };
@@ -350,16 +352,20 @@ async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
 		mains.push({ path: file, index });
 	}
 	if (!scope.subagents) return transcripts;
-	const { results } = await mapWithConcurrencyLimitAllSettled(mains, SUBAGENT_LISTING_CONCURRENCY, async main => {
+	const listSubagents = async (main: { path: string }) => {
 		const found: { file: TranscriptFile; agent: string }[] = [];
 		for (const sub of await listSubSessionFiles(main.path)) {
+			await backgroundSessionWritesSettled(sub.file);
 			const stat = await fs.promises.stat(sub.file).catch(() => undefined);
 			if (stat && (since === undefined || stat.mtimeMs >= since)) {
 				found.push({ file: { path: sub.file, newest: stat.mtimeMs }, agent: sub.key });
 			}
 		}
 		return found;
-	});
+	};
+	const { results } = await untilAborted(signal, () =>
+		mapWithConcurrencyLimitAllSettled(mains, SUBAGENT_LISTING_CONCURRENCY, listSubagents, signal),
+	);
 	for (const [index, result] of results.entries()) {
 		if (result?.status !== "fulfilled") {
 			if (result) logger.debug("Subagent transcripts not listed", { error: String(result.reason) });

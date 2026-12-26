@@ -390,6 +390,8 @@ export async function startExtensionAgent(
 					);
 				} else {
 					try {
+						// Without blocking the thread that reads keys, as `flush` does for queued lines.
+						await transcript.pendingSaves();
 						await transcript.flush();
 					} catch (error) {
 						logger.warn("Extension agent transcript flush failed", { id, error: String(error) });

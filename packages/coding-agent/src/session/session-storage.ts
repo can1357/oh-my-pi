@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { getSessionsDir, pathIsWithin, resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
@@ -15,12 +16,19 @@ export {
 	tryAcquireSessionLease,
 	type SessionLeaseReport,
 } from "./lease-client";
+import {
+	type AppendTarget,
+	appendToTarget,
+	type FileIdentity,
+	heldFile,
+	isSameFile,
+	openAppendTarget,
+} from "./session-append";
+import { type AppendOwner, SessionAppendQueue } from "./session-append-queue";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
-/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
-const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
 
 /**
@@ -82,6 +90,16 @@ export interface SessionStorageWriter {
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
 	appendSync?(line: string): void;
+	/**
+	 * Queue `line` behind this writer's other appends and return before it is written, or return
+	 * false, queuing nothing, when this writer only appends in-body. `finished` runs once, with the
+	 * error {@link appendSync} would have thrown; also from inside {@link flushSync}.
+	 */
+	appendQueued?(line: string, finished: (error?: Error) => void): boolean;
+	/** Forget queued appends that have not started, without calling their `finished`. True if there were any. */
+	dropQueued?(): boolean;
+	/** Resolves once every append queued so far has finished; undefined when none is. */
+	pending?(): Promise<void> | undefined;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -288,7 +306,9 @@ export interface SessionStorage {
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
-	 * writes complete in-body; async backends (Redis/SQL via
+	 * writes complete in-body, except appends queued through
+	 * {@link SessionStorageWriter.appendQueued}: await those with the writer's
+	 * `pending()` or `flush()`. Async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
 	 * `writeTextSync` publish is still on the wire.
@@ -303,9 +323,9 @@ interface SessionWriterOptions {
 	managed?: boolean;
 }
 
-const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
+const writerRegistry = new FinalizationRegistry<{ target: AppendTarget; lease?: LeaseHandle }>(({ target, lease }) => {
 	try {
-		fs.closeSync(fd);
+		fs.closeSync(target.fd);
 	} catch {
 		// Ignore - fd may already be closed or invalid
 	}
@@ -316,47 +336,100 @@ const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandl
 	}
 });
 
+let appendQueue: SessionAppendQueue | undefined;
+let queueAppends = false;
+
 /**
- * Identity of the file `filePath` currently names, read through a descriptor.
- * Handle and by-name stat can disagree for the same file (Windows FSLogix
- * profile disks report different dev/ino), so identity checks compare
- * descriptor to descriptor. Returns undefined when the path is missing.
+ * While `on`, managed session writers of this thread append through a worker, so a slow disk cannot
+ * stop its event loop; for a process that reads keys. Turning it off finishes the queued appends
+ * first, and so does process exit, both without a time limit.
  */
-function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
-	let fd: number;
+export function setBackgroundSessionWrites(on: boolean): void {
+	queueAppends = on;
+	if (!on) return appendQueue?.settleSync();
+	if (appendQueue) return;
+	const queue = new SessionAppendQueue();
+	appendQueue = queue;
+	// Off, not only finished: an entry added by a later `exit` listener is then written before its append returns.
+	postmortem.registerExitWriter(() => setBackgroundSessionWrites(false));
+}
+
+/**
+ * Whether a queued append is for `file`: its publish path names it, also when one of them goes through a
+ * symlinked directory or the file is gone, or its writer holds it open since before it was moved there. A
+ * `writer` of `file` stands for it once the path names nothing. Use the result for one lookup only: it
+ * remembers resolved paths.
+ */
+function appendsTo(file: string, writer?: AppendTarget): (owner: AppendOwner) => boolean {
+	const options = { throughMissing: true, cache: new Map<string, string>() };
+	const identity = fileAt(file) ?? (writer && heldFile(writer));
+	return ({ publishPath, target }) =>
+		publishPath === file ||
+		// `path.relative` ignores case on Windows.
+		path.relative(resolveEquivalentPath(file, options), resolveEquivalentPath(publishPath, options)) === "" ||
+		isSameFile(identity, heldFile(target));
+}
+
+let settledOnMainThread: ((file: string) => Promise<void>) | undefined;
+
+/** Worker threads: {@link backgroundSessionWritesSettled} asks the main thread, whose queue it is, through `settled`. */
+export function setMainThreadSessionWrites(settled: (file: string) => Promise<void>): void {
+	settledOnMainThread = settled;
+}
+
+/**
+ * Resolves once the appends queued so far for `file` have finished, without blocking: for a reader that repeats,
+ * for the archive views, and for a reader on a subagent's worker thread.
+ */
+export async function backgroundSessionWritesSettled(file: string): Promise<void> {
+	if (settledOnMainThread) return settledOnMainThread(file);
+	if (!appendQueue || appendQueue.idle) return;
+	await appendQueue.settled(appendsTo(file));
+}
+
+/**
+ * Finish the appends queued for `file` by any writer of this process, blocking: before deleting it, or reading
+ * it other than through {@link FileSessionStorage}, whose reads do this themselves. A writer of `file` passes its
+ * own target, which still knows the file after a move.
+ */
+export function settleBackgroundSessionWrites(file: string, writer?: AppendTarget): void {
+	// Listings ask for every file they stat: resolve paths only while something is queued.
+	if (!appendQueue || appendQueue.idle) return;
+	appendQueue.settleSync(appendsTo(file, writer));
+}
+
+/**
+ * The size of `file`, open at `fd`, with no line of this process half written: {@link settleBackgroundSessionWrites},
+ * then the size before another line can be queued. An asynchronous reader stops there. Undefined for a source
+ * without a size, such as a pipe, which is read to its end.
+ */
+export function settledFileSize(file: string, fd: number): number | undefined {
+	settleBackgroundSessionWrites(file);
+	const stats = fs.fstatSync(fd);
+	return stats.isFile() ? stats.size : undefined;
+}
+
+/**
+ * {@link settleBackgroundSessionWrites} for every file below `dir`: before copying the directory. A writer whose
+ * publish path names nothing any more may hold a file that was moved there, so its appends are finished too.
+ */
+export function settleBackgroundSessionWritesIn(dir: string): void {
+	appendQueue?.settleSync(
+		({ publishPath }) => pathIsWithin(dir, publishPath, { throughMissing: true }) || !fs.existsSync(publishPath),
+	);
+}
+
+/** Identity of the file `file` names; undefined when it is not there or not reachable. */
+function fileAt(file: string): FileIdentity | undefined {
 	try {
-		fd = fs.openSync(filePath, "r");
-	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		throw err;
-	}
-	try {
-		return fs.fstatSync(fd, { bigint: true });
-	} finally {
-		try {
-			fs.closeSync(fd);
-		} catch {
-			// Read-only descriptor; nothing to roll back.
-		}
+		return fs.statSync(file, { bigint: true });
+	} catch {
+		return undefined;
 	}
 }
 
 class FileSessionStorageWriter implements SessionStorageWriter {
-	#fd: number;
-	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
-	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
-	/**
-	 * By-name identity the session path reported when a descriptor-verified check
-	 * last found it naming `#fd`; reset whenever `#fd` changes.
-	 */
-	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
-	/**
-	 * By-name identity of the session's directory when the writer opened, to tell
-	 * a deleted journal from a removed tree. Birth time guards against a
-	 * recreated directory reusing the inode number.
-	 */
-	#dirIdentity: { ino: bigint; dev: bigint; birthtimeNs: bigint };
-	#fpath: string;
+	readonly #target: AppendTarget;
 	readonly #lease: LeaseHandle | undefined;
 	readonly #publishPath: string;
 	readonly #profile: string;
@@ -371,109 +444,14 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		options?: SessionWriterOptions,
 		lease?: LeaseHandle,
 	) {
-		this.#fpath = fpath;
 		this.#publishPath = publishPath;
 		this.#profile = profile;
 		this.#lease = lease;
 		this.#onError = options?.onError;
-		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
-		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
-		}
-		const dirStat = fs.statSync(dir, { bigint: true });
-		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
 		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(
-			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
-		);
+		this.#target = openAppendTarget(fpath, options?.flags ?? "a");
 		// Register for cleanup if abandoned without close()
-		writerRegistry.register(this, { fd: this.#fd, lease }, this);
-	}
-
-	#heldFile(): { ino: bigint; dev: bigint } {
-		if (!this.#heldIdentity) {
-			const held = fs.fstatSync(this.#fd, { bigint: true });
-			this.#heldIdentity = { ino: held.ino, dev: held.dev };
-		}
-		return this.#heldIdentity;
-	}
-
-	/**
-	 * Whether the session path still names `#fd`: `undefined` when the path is
-	 * missing. By-name and handle identity disagree on Windows FSLogix disks, so
-	 * the first check per descriptor compares through a descriptor and records
-	 * the path's by-name identity; later checks compare by name to that record,
-	 * since re-opening a just-written file costs milliseconds on Windows
-	 * (on-access scanning). The by-name read precedes the descriptor check, so a
-	 * replacement between the two is never recorded as ours.
-	 */
-	#pathNamesHeld(): boolean | undefined {
-		let named: fs.BigIntStats;
-		try {
-			named = fs.statSync(this.#fpath, { bigint: true });
-		} catch (err) {
-			if (isEnoent(err)) return undefined;
-			throw err;
-		}
-		const recorded = this.#pathIdentity;
-		if (recorded) return named.ino === recorded.ino && named.dev === recorded.dev;
-		const live = statPathByHandle(this.#fpath);
-		if (!live) return undefined;
-		const held = this.#heldFile();
-		if (live.ino !== held.ino || live.dev !== held.dev) return false;
-		this.#pathIdentity = { ino: named.ino, dev: named.dev };
-		return true;
-	}
-
-	/**
-	 * A publish that renamed a fresh file over the session path leaves this
-	 * writer's descriptor on the orphaned previous inode, where the append would
-	 * be silently lost. Under the publish lock no cooperating replacement can
-	 * interleave, so re-open the live path when its identity changed.
-	 *
-	 * A missing path in the same directory lost just the journal: throws
-	 * {@link SessionFileMissingError} so the caller republishes it. A directory
-	 * that is gone or was recreated by another process was
-	 * removed with the session: a session delete takes its artifacts directory,
-	 * subagent journals included, and that stays removed.
-	 *
-	 * Returns the size of the descriptor the next write appends to (the append
-	 * rollback point).
-	 */
-	#reopenIfReplaced(): number {
-		const namesHeld = this.#pathNamesHeld();
-		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
-		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
-		writerRegistry.unregister(this);
-		try {
-			fs.closeSync(this.#fd);
-		} catch {
-			// Replacing the descriptor abandoned the old one; nothing else to do.
-		}
-		this.#fd = nextFd;
-		this.#heldIdentity = undefined;
-		this.#pathIdentity = undefined;
-		writerRegistry.register(this, { fd: nextFd, lease: this.#lease }, this);
-		const next = fs.fstatSync(nextFd, { bigint: true });
-		this.#heldIdentity = { ino: next.ino, dev: next.dev };
-		return Number(next.size);
-	}
-
-	/** Whether the session's directory is still the one this writer opened in. */
-	#directoryKept(): boolean {
-		let dir: fs.BigIntStats;
-		try {
-			dir = fs.statSync(path.dirname(this.#fpath), { bigint: true });
-		} catch (err) {
-			if (isEnoent(err)) return false;
-			throw err;
-		}
-		const kept = this.#dirIdentity;
-		return dir.ino === kept.ino && dir.dev === kept.dev && dir.birthtimeNs === kept.birthtimeNs;
+		writerRegistry.register(this, { target: this.#target, lease }, this);
 	}
 
 	#recordError(err: unknown): Error {
@@ -483,83 +461,73 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
-	#writeNow(line: string, originalSize: number): void {
-		const buf = Buffer.from(line, "utf-8");
-		let offset = 0;
-		try {
-			while (offset < buf.length) {
-				const written = fs.writeSync(this.#fd, buf, offset, buf.length - offset);
-				if (written === 0) {
-					throw new Error("Short write");
-				}
-				offset += written;
-			}
-		} catch (writeError) {
-			try {
-				fs.ftruncateSync(this.#fd, originalSize);
-			} catch (rollbackError) {
-				// Windows refuses ftruncate on an O_APPEND handle. Reopen without
-				// O_APPEND and verify its identity before rolling back: the path may
-				// now name a different session file after an external replacement.
-				try {
-					const rollbackFd = fs.openSync(this.#fpath, "r+");
-					try {
-						const original = fs.fstatSync(this.#fd);
-						const current = fs.fstatSync(rollbackFd);
-						if (original.dev !== current.dev || original.ino !== current.ino) {
-							throw new Error("Session file was replaced before append rollback");
-						}
-						fs.ftruncateSync(rollbackFd, originalSize);
-					} finally {
-						fs.closeSync(rollbackFd);
-					}
-				} catch (pathRollbackError) {
-					// Keep the write failure visible in the message.
-					throw new AggregateError(
-						[toError(writeError), toError(rollbackError), toError(pathRollbackError)],
-						`Session append failed and its partial bytes could not be rolled back: ${toError(writeError).message}`,
-					);
-				}
-			}
-			throw writeError;
-		}
-	}
-
 	appendSync(line: string): void {
 		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+		this.flushSync();
 		// Write in-body so software crash after the call still sees the entry.
-		// Microtask batching used to leave completed transcript lines only in
-		// memory until the next event-loop turn; process crash then lost every
-		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
+		let appended: boolean;
 		try {
 			if (this.#lease) {
 				// The managed writer holds the publish lease with its descriptor: no
 				// per-line IPC, open or release. A lost daemon connection fails closed.
 				this.#lease.assertHeld();
-				this.#writeNow(line, this.#reopenIfReplaced());
+				appended = appendToTarget(this.#target, line);
 			} else {
-				withPublishLease(this.#profile, this.#publishPath, () => this.#writeNow(line, this.#reopenIfReplaced()));
+				appended = withPublishLease(this.#profile, this.#publishPath, () => appendToTarget(this.#target, line));
 			}
 		} catch (err) {
-			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
-			if (err instanceof SessionFileMissingError) throw err;
 			throw this.#recordError(err);
 		}
+		// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
+		if (!appended) throw new SessionFileMissingError(this.#target.path);
+	}
+
+	appendQueued(line: string, finished: (error?: Error) => void): boolean {
+		const lease = this.#lease;
+		// Only a writer that holds the publish lease keeps other publishers out until the append is done.
+		if (!queueAppends || !appendQueue || !lease) return false;
+		if (this.#closed) throw new Error("Writer closed");
+		if (this.#error) throw this.#error;
+		appendQueue.push(
+			{
+				target: this.#target,
+				publishPath: this.#publishPath,
+				starting: () => {
+					if (this.#error) throw this.#error;
+					lease.assertHeld();
+				},
+				finished: (appended, error) => {
+					if (error) finished(this.#error === error ? error : this.#recordError(error));
+					else finished(appended ? undefined : new SessionFileMissingError(this.#target.path));
+				},
+			},
+			line,
+		);
+		return true;
+	}
+
+	dropQueued(): boolean {
+		return appendQueue?.drop(this.#target) ?? false;
 	}
 
 	async append(line: string): Promise<void> {
 		this.appendSync(line);
 	}
 
+	pending(): Promise<void> | undefined {
+		return appendQueue?.settled(owner => owner.target === this.#target);
+	}
+
 	async flush(): Promise<void> {
+		await this.pending();
 		if (this.#error) throw this.#error;
 	}
 
 	flushSync(): void {
+		// The file's, not only this writer's: another writer's queued lines were recorded first.
+		settleBackgroundSessionWrites(this.#publishPath, this.#target);
 		if (this.#error) throw this.#error;
 	}
 
@@ -570,10 +538,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
+		// The descriptor and the lease stay in use until the last append reported.
+		const pending = this.pending();
+		if (pending) await pending;
 		// Unregister from finalization - we're closing properly
 		writerRegistry.unregister(this);
 		try {
-			fs.closeSync(this.#fd);
+			fs.closeSync(this.#target.fd);
 		} catch {
 			// Ignore close errors
 		}
@@ -722,7 +693,10 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	#withPublishLock<T>(fpath: string, operation: () => T): T {
-		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation);
+		// Writers of one process share the lease, so it does not keep a queued append of another one out.
+		const target = path.resolve(fpath);
+		settleBackgroundSessionWrites(target);
+		return withPublishLease(this.profile ?? getSessionsDir(), target, operation);
 	}
 
 	ensureDirSync(dir: string): void {
@@ -814,6 +788,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	statSync(path: string): SessionStorageStat {
+		settleBackgroundSessionWrites(path);
 		const stats = fs.statSync(path);
 		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime };
 	}
@@ -841,15 +816,32 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	readText(path: string): Promise<string> {
-		return Bun.file(path).text();
+	async readText(path: string): Promise<string> {
+		settleBackgroundSessionWrites(path);
+		const handle = await fsp.open(path, "r");
+		try {
+			const size = settledFileSize(path, handle.fd);
+			if (size === undefined) return utf8Decoder.decode(await handle.readFile());
+			const data = Buffer.allocUnsafe(size);
+			let length = 0;
+			while (length < data.length) {
+				const { bytesRead } = await handle.read(data, length, data.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			return utf8Decoder.decode(data.subarray(0, length));
+		} finally {
+			await handle.close();
+		}
 	}
 
 	readTextSync(path: string): string {
+		settleBackgroundSessionWrites(path);
 		return fs.readFileSync(path, "utf8");
 	}
 
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+		settleBackgroundSessionWrites(path);
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
 			utf8Decoder.decode(tail),
@@ -857,6 +849,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
+		settleBackgroundSessionWrites(path);
 		const fileHandle = await fsp.open(path, "r");
 		try {
 			for await (const line of fileHandle.readLines()) {
@@ -1033,6 +1026,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async rename(path: string, nextPath: string): Promise<void> {
+		settleBackgroundSessionWrites(path);
 		try {
 			await fs.promises.rename(path, nextPath);
 		} catch (err) {
@@ -1040,13 +1034,15 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	unlink(path: string): Promise<void> {
-		return fs.promises.unlink(path);
+	async unlink(path: string): Promise<void> {
+		// A line written after the unlink would find no file and publish the deleted session again.
+		settleBackgroundSessionWrites(path);
+		await fs.promises.unlink(path);
 	}
 
 	drain(): Promise<void> {
-		// File writes complete synchronously in-body via fs.writeFileSync /
-		// fs.renameSync, so there is no queued work to await.
+		// Writes of the storage itself complete in-body. Appends a writer queued are
+		// awaited through that writer's `pending()` or `flush()`.
 		return Promise.resolve();
 	}
 
@@ -1145,6 +1141,7 @@ export class FileSessionStorage implements SessionStorage {
 
 			fs.unlinkSync(sessionPath);
 			const artifactsDir = sessionPath.slice(0, -6);
+			settleBackgroundSessionWritesIn(artifactsDir);
 			try {
 				fs.rmSync(artifactsDir, { recursive: true, force: true });
 			} catch (err) {
@@ -1190,6 +1187,7 @@ export class FileSessionStorage implements SessionStorage {
 
 		// Delete artifacts directory if it exists. Missing directories are fine, but
 		// surface real cleanup failures because the session file is already gone.
+		settleBackgroundSessionWritesIn(artifactsDir);
 		try {
 			await fsp.rm(artifactsDir, { recursive: true, force: true });
 		} catch (err) {

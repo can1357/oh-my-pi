@@ -32,7 +32,7 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
-import { FileSessionStorage } from "../session/session-storage";
+import { FileSessionStorage, settleBackgroundSessionWrites } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
@@ -563,6 +563,8 @@ export class CollabGuestLink {
 		const tempPath = `${replicaPath}.${mintSessionId()}.tmp`;
 		try {
 			await Bun.write(tempPath, `${lines}\n`);
+			// On a resync, a line still queued for the replica would land behind the snapshot that already holds it.
+			settleBackgroundSessionWrites(replicaPath);
 			await fs.rename(tempPath, replicaPath);
 		} catch (err) {
 			await fs.unlink(tempPath).catch(() => {});

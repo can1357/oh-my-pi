@@ -124,6 +124,7 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 					observerCallback = fn;
 				},
 				getToolByName: () => undefined,
+				waitForSaves: () => undefined,
 				trackIrcReply: () => {},
 				subscribe(fn: (event: AgentSessionEvent) => void) {
 					listeners.add(fn);
@@ -151,11 +152,12 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 			const finish = observerCallback!([{ role: "user", content: "wake up", timestamp: Date.now() }]);
 			expect(observers.getSession("WakeAgent")?.status).toBe("active");
 
-			vi.spyOn(streamingOutput, "truncateTail").mockImplementationOnce(() => {
+			const truncateTail = vi.spyOn(streamingOutput, "truncateTail").mockImplementationOnce(() => {
 				throw new Error("finalizeRunResult boom");
 			});
 			await finish(undefined);
 
+			expect(truncateTail).toHaveBeenCalled();
 			expect(lifecyclePayloads.at(-1)?.status).toBe("failed");
 			expect(observers.getActiveSubagentCount()).toBe(0);
 			expect(observers.getSession("WakeAgent")?.status).toBe("failed");

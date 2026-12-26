@@ -439,7 +439,7 @@ describe("history:// protocol", () => {
 		expect(last.content).not.toContain("first ask");
 	});
 
-	it("history://<id> keeps compacted turns, running tool calls, and unmaterialized prompts across bridged handles", async () => {
+	it("history://<id> keeps compacted turns, running tool calls, and unanswered prompts across bridged handles", async () => {
 		using tmp = TempDir.createSync("history-bridged-live-");
 		const firstReplyEntered = Promise.withResolvers<void>();
 		const firstReplyGate = Promise.withResolvers<void>();
@@ -522,10 +522,9 @@ describe("history:// protocol", () => {
 			status: "running",
 		});
 
-		// Phase 1: prompt in flight before the first assistant reply, so the JSONL is not on disk yet.
+		// Phase 1: prompt in flight before the first assistant reply.
 		const firstPrompt = session.prompt("first ask");
 		await firstReplyEntered.promise;
-		expect(await Bun.file(sessionFile).exists()).toBe(false);
 		for (const id of ["MirrorLive", "PeerLive"]) {
 			const res = await InternalUrlRouter.instance().resolve(`history://${id}`);
 			expect(res.content).toContain("1 turn");

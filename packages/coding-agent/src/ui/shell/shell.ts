@@ -51,10 +51,14 @@ function ensureTerminalStylesLoaded(): void {
 	require("../styles");
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { setBackgroundSessionWrites } from "../../session/session-storage";
 import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
 import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
 import { Overlays } from "./overlays";
 import { Transcript } from "./transcript";
+
+/** The hosts of every running Shell: session writes stay in the background until the last one stopped. */
+const runningHosts = new Set<Host>();
 
 /** Configuration of {@link Shell.start}. */
 export interface ShellStartOptions extends Pick<
@@ -253,6 +257,8 @@ export class Shell {
 		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.
 		if (generation !== this.#generation) return this.#handBack(host);
 		this.#host = host;
+		runningHosts.add(host);
+		setBackgroundSessionWrites(true);
 		this.#unwatchMouse = createRoot(dispose => {
 			effect(() => {
 				const inline = this.#inlineMouse();
@@ -325,6 +331,7 @@ export class Shell {
 	/** Stop `host`, recording the hand-back so the next start waits for the terminal. */
 	#handBack(host: Host): Promise<void> {
 		const stopping = host.stop().finally(() => {
+			if (runningHosts.delete(host) && runningHosts.size === 0) setBackgroundSessionWrites(false);
 			if (this.#stopping === stopping) this.#stopping = undefined;
 		});
 		this.#stopping = stopping;

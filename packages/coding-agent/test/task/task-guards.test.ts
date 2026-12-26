@@ -103,6 +103,7 @@ function createFakeSession(config: FakeSessionConfig = {}): FakeSessionHandle {
 		waitForIdle: async () => {
 			await hang;
 		},
+		waitForSaves: () => undefined,
 		sendUserMessage: async (content: string, options?: SteerCall["options"]) => {
 			steerCalls.push({ content: String(content), options });
 		},

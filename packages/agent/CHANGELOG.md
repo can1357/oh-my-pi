@@ -4,6 +4,7 @@
 
 ### Added
 
+- `Agent.setWaitForSaves()` and the `waitForSaves` loop option hold each model request and tool until the host has saved the transcript. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 - Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 

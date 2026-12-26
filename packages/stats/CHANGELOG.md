@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the trace view so it no longer keeps missing a line that was still being written when it was first read. ([#24470](https://github.com/can1357/oh-my-pi/pull/24470) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

@@ -228,6 +228,11 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getRecapJournalPath?(): string | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
 	appendCustomEntry(customType: string, data?: unknown): void;
+	/**
+	 * Resolves once the entries recorded so far are saved or their failure was reported, without blocking; undefined
+	 * when none is pending. Absent on a session homed on a subagent worker, where {@link flush} blocks no other thread.
+	 */
+	pendingSaves?(): Promise<void> | undefined;
 	/** Flush pending writes to disk. */
 	flush(): Promise<void>;
 	/** Materialize the session file on disk. */
