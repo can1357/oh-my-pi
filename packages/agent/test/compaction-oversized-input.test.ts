@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompactionFrom,
+	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	findReadableCompactionIndex,
 	generateSummary,
@@ -13,7 +14,9 @@ import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import { createAssistantMessage } from "./helpers";
+import { makePreparation, sonnet, spyComplete, textReply, userMessage } from "./helpers/tagent2";
+import { toolResult } from "./helpers/uagent2";
 
 const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
 
@@ -188,6 +191,128 @@ describe("summarization input budget", () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("provider exploded"));
 		await expect(generateSummary(turns(12), model(40_000), 16_384, "test-key")).rejects.toThrow("provider exploded");
 		expect(spy).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("split-turn prefix windows", () => {
+	const progress = Array.from({ length: 20 }, (_, i) => `module-${i}`);
+	const prefix = makePreparation({
+		isSplitTurn: true,
+		messagesToSummarize: [],
+		turnPrefixMessages: [
+			userMessage("Review these modules"),
+			...progress.map(id => textReply(id + " work".repeat(2_400))),
+		],
+	});
+
+	test.each([
+		{ window: 40_000, capChars: 170_000, rejectedFirst: false },
+		// The service accepts less than the usual history retry floor.
+		{ window: 400_000, capChars: 45_000, rejectedFirst: true },
+	])(
+		"preserves each result once when a $window-token reader compacts a long turn",
+		async ({ window, capChars, rejectedFirst }) => {
+			let call = 0;
+			const { accepted, rejected } = spyProviderCap(capChars, () => `progress ${++call}`);
+			const result = await compact(prefix, model(window), "key");
+			expect(rejected.length > 0).toBe(rejectedFirst);
+			// The final call produces only the short display summary.
+			const windows = accepted.slice(0, -1);
+			expect(windows.length).toBeGreaterThan(1);
+			expect(windows[0]).toContain("Review these modules");
+			expect(windows.flatMap(text => text.match(/module-\d+/g) ?? [])).toEqual(progress);
+			for (const [index, text] of windows.entries()) {
+				if (index > 0) expect(text).toContain(`<previous-summary>\nprogress ${index}\n</previous-summary>`);
+			}
+			expect(result.summary).toContain(`progress ${windows.length}`);
+		},
+	);
+
+	test("keeps the original request and an early decision in the saved prefix after later windows", async () => {
+		const request = "Review the import path";
+		const decision = "Keep the CSV delimiter";
+		const latest = "Parser tests passed";
+		const windows: string[][] = [];
+		const turnPrefixMessages = [
+			userMessage(request),
+			textReply(decision + " work".repeat(13_000)),
+			textReply(latest + " work".repeat(13_000)),
+		];
+		const result = await compact({ ...prefix, turnPrefixMessages }, model(40_000), "key", undefined, undefined, {
+			completeImpl: async (_model, context) => {
+				// This reader uses prior facts only when the instructions reference the carried block.
+				const [input, instructions] = promptOf(context).split("\n</previous-summary>\n");
+				const [conversation, prior] = input.split("<previous-summary>\n");
+				const facts = [request, decision, latest].filter(fact => conversation.includes(fact));
+				if (facts.length) windows.push([...facts]);
+				if (prior && instructions?.includes("<previous-summary>")) facts.unshift(prior);
+				return textReply(facts.join("\n") || "Display summary");
+			},
+		});
+		expect(windows).toEqual([[request, decision], [latest]]);
+		expect(result.summary).toContain(request);
+		expect(result.summary).toContain(decision);
+		expect(result.summary).toContain(latest);
+	});
+
+	test("omits a discarded tool call even when its result would fall in a later window", async () => {
+		const turnPrefixMessages = [
+			userMessage("Start review" + " work".repeat(13_000)),
+			createAssistantMessage([
+				{
+					type: "toolCall",
+					id: "drop",
+					name: "search",
+					arguments: { query: "discard-me" + " work".repeat(24_000) },
+				},
+				{ type: "toolCall", id: "keep", name: "search", arguments: { query: "keep-me" } },
+			]),
+			toolResult("search", "discarded output", { toolCallId: "drop", useless: true }),
+			toolResult("search", "search failed", { toolCallId: "keep", useless: true, isError: true }),
+			textReply("Completed review" + " work".repeat(13_000)),
+		];
+		const spy = spyComplete();
+		await compact({ ...prefix, turnPrefixMessages }, model(40_000), "key");
+		const sent = promptsOf(spy).slice(0, -1).join("\n");
+		expect(sent).not.toContain("discard-me");
+		expect(sent).not.toContain("discarded output");
+		expect(sent).toContain("keep-me");
+		expect(sent).toContain("search failed");
+	});
+
+	test("leaves room for input when the default reserve exceeds the prefix reader's context", async () => {
+		const contextWindow = 8_192;
+		const reader = model(contextWindow);
+		const tokenizer = new Tokenizer(reader);
+		const result = await compact(prefix, reader, "key", undefined, undefined, {
+			completeImpl: async (_model, context, options) => {
+				const input = tokenizer.countTokens(promptOf(context), "strict");
+				if (input + (options.maxTokens ?? 0) > contextWindow) {
+					throw new Error("Input and reserved output exceed the context window");
+				}
+				return textReply("Progress saved");
+			},
+		});
+		expect(result.summary).toContain("Progress saved");
+	});
+
+	test("keeps a single oversized assistant message intact for fallback if no smaller window is possible", async () => {
+		const big = "BEGIN RESULT" + " work".repeat(45_000) + " END RESULT";
+		const spy = spyComplete()
+			.mockResolvedValueOnce(textReply("first part"))
+			.mockRejectedValueOnce(new Error("400 prompt is too long: 45000 tokens > 40000 maximum"));
+		await expect(
+			compact({ ...prefix, turnPrefixMessages: [userMessage("start"), textReply(big)] }, model(40_000), "key"),
+		).rejects.toThrow("prompt is too long");
+		const prompts = promptsOf(spy);
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1]).toContain(big);
+	});
+
+	test("a blank intermediate prefix cannot erase earlier progress", async () => {
+		const spy = spyComplete(textReply("  \n")).mockResolvedValueOnce(textReply("first part"));
+		await expect(compact(prefix, model(40_000), "key")).rejects.toThrow(/empty summary/i);
+		expect(spy).toHaveBeenCalledTimes(2);
 	});
 });
 

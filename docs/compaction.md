@@ -324,6 +324,10 @@ Split-turn compaction generates two summaries:
 1. History summary (`messagesToSummarize`)
 2. Turn-prefix summary (`turnPrefixMessages`)
 
+The two summaries run in parallel. If the turn prefix is too large for one request, the local summarizer processes it in message order. The first window summarizes the original request and early progress. Later windows use the existing summary-update instructions to preserve earlier decisions and incorporate new work.
+
+Tool calls marked useless by their results are filtered together with those results before windowing. The usual 2,000-character limit on tool-result text still applies. On context overflow, the summarizer retries from the same message with a smaller window. It never further truncates a single serialized prefix message to make it fit. If the model rejects that message, automatic compaction can try the next candidate.
+
 Final stored summary is merged as:
 
 ```markdown
@@ -353,7 +357,7 @@ Prompt selection:
 
 - first compaction: `compaction-summary.md`
 - iterative compaction with prior summary: `compaction-update-summary.md`
-- split-turn second pass: `compaction-turn-prefix.md`
+- split-turn prefix: `compaction-turn-prefix.md` for the first window, `compaction-update-summary.md` for later windows
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
 
