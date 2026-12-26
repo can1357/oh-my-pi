@@ -15,6 +15,7 @@
 - Kimi models no longer stop thinking after a tool call that carried no reasoning: omp sends its `.` filler only to Moonshot and Kimi Code, whose APIs require one, and other hosts get Kimi's real reasoning or nothing ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - Custom chat models such as `deepseek` no longer lose native tool calls or inherit metadata from a bundled search engine with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Fixed Kilo models that omp has no limits for showing no context window, output limit or image input, and new NanoGPT models not accepting images, when the gateway lists them ([#24424](https://github.com/can1357/oh-my-pi/pull/24424) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.14] - 2026-12-24
 
