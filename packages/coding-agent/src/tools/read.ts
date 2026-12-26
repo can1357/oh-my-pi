@@ -185,6 +185,7 @@ import {
 	isRawSelector,
 	type ParsedSelector,
 	parseSel,
+	parseSelSafe,
 	type ResolvedSelector,
 	resolveTailSelector,
 	selToOffsetLimit,
@@ -1082,16 +1083,6 @@ function rangeValueToSelector(value: unknown): string | undefined {
 		if (obj.limit != null) return offsetLimitToSelector(undefined, obj.limit);
 	}
 	return undefined;
-}
-
-/** Parse `parseSel` without throwing on malformed bounds (e.g. `0`, `10-5`), returning `{ kind: "none" }`. */
-function parseSelSafe(sel: string | undefined): ParsedSelector {
-	if (!sel) return { kind: "none" };
-	try {
-		return parseSel(sel);
-	} catch {
-		return { kind: "none" };
-	}
 }
 
 /** Parse `offset`/`limit` into `A-B`, `A-`, or `-N` (when `offset < 0` without `limit`). */
@@ -2894,7 +2885,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
-				return readSqlite(sqlitePath, signal);
+				return readSqlite(this.session, sqlitePath, { signal, programmatic });
 			}
 			const jsonPath = located
 				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
@@ -3289,7 +3280,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
-					return readSqlite({ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution }, signal);
+					return readSqlite(
+						this.session,
+						{ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution },
+						{ signal, programmatic },
+					);
 				}
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
 					.text(
