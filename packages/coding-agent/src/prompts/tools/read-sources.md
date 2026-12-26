@@ -14,7 +14,7 @@
   - Line ranges apply after the view (bin:main:10-40); bin:@x86_64:main analyzes a chosen universal slice.
   - For edits and Python scripting, use eval's `dsm` namespace → help://eval/dsm.
 {% endif %}
-- Audio/video requires ffmpeg/ffprobe: bare sends it to models that take it, else metadata, plus a preview grid for video; :90-150/:1:30-2:30 clip, use for long files. Video also :412 frame, :1h5m42s/:90s/:01:23 time.
+- Audio/video requires ffmpeg/ffprobe: bare sends it to models that take it, else metadata, plus a preview grid for video; :90-150/:1:30-2:30 clip, use for long files. Video also :412 frame, :1h5m42s/:90s/:01:23 time. :transcript or :<start>-<end>:transcript (up to 20 min a read) = timestamped speech of either as text, by a model that takes audio.
 - SVG/SVGZ default text; :img rasterizes an SVG/SVGZ into an image, :raw original.
   - Raster images (PNG, JPEG) need no selector; :img rejects them.
 - Merge conflicts: :conflicts lists one line per unresolved merge block.

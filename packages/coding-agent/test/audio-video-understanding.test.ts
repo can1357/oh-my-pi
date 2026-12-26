@@ -3,7 +3,15 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent, Model, ModelSpec, VideoReferenceContent } from "@oh-my-pi/pi-ai";
+import type {
+	AudioContent,
+	completeSimple,
+	Context,
+	ImageContent,
+	Model,
+	ModelSpec,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -20,7 +28,9 @@ import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { executeVideoRead, probeVideoReadMetadata } from "@oh-my-pi/pi-coding-agent/utils/video-read";
+import { rejectionOf } from "./helpers/rejection";
 import { resultText, toolSession } from "./helpers/Ucodingagen5";
+import { assistantMessage } from "./helpers/ucodingagen14";
 
 const hasFfmpeg = Boolean(findMediaBinary("ffmpeg") && findMediaBinary("ffprobe"));
 const describeMedia = hasFfmpeg ? describe : describe.skip;
@@ -325,6 +335,66 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const videoFallback = await makeTool(nonMediaModel).execute("r4", { path: avVideoPath });
 		expect(videoFallback.content.some(b => b.type === "video")).toBe(false);
 		expect(videoFallback.content.some(b => b.type === "image")).toBe(true);
+	});
+
+	/** A reader on a model that takes no audio, whose side requests are answered with `reply`. */
+	function transcriptReader(available: Model[], reply = "") {
+		const requests: { model: string; context: Context }[] = [];
+		const session = toolSession(tmpDir, {
+			getActiveModel: () => nonMediaModel,
+			getActiveModelString: () => `${nonMediaModel.provider}/${nonMediaModel.id}`,
+			modelRegistry: {
+				getAvailable: () => available,
+				resolver: () => async () => "test-key",
+			} as unknown as ToolSession["modelRegistry"],
+		});
+		const tool = new ReadTool(session, (async (model: Model, context: Context) => {
+			requests.push({ model: model.id, context });
+			return assistantMessage([{ type: "text", text: reply }]);
+		}) as unknown as typeof completeSimple);
+		return { requests, read: (target: string) => tool.execute("t", { path: path.join(tmpDir, target) }) };
+	}
+
+	test("only :transcript asks another model, and a clip's times count from the start of the file", async () => {
+		const reply = "[0:00.5] First.\n**[00:00:01]** Second.\n[1.5s - 1.9s] Third.\nStill third.";
+		const { requests, read } = transcriptReader([nonMediaModel, astraModel], reply);
+
+		expect(resultText(await read("tone.wav"))).toContain("tone.wav:transcript");
+		expect(resultText(await read("clip.mp4"))).toContain("clip.mp4:transcript");
+		expect(requests).toHaveLength(0);
+
+		expect(resultText(await read("clip.mp4:0:01-0:03:transcript"))).toContain(
+			"[00:01.5] First.\n[00:02.0] Second.\n[00:02.5] Third.\nStill third.",
+		);
+		expect(requests.map(request => request.model)).toEqual(["gpt-6.3-astra"]);
+		expect(requests[0]?.context.messages[0]?.content).toContainEqual(
+			expect.objectContaining({ type: "audio", mimeType: "audio/mpeg" }),
+		);
+
+		// Models make up speech for a muted recording, so it is never sent.
+		await runFfmpeg([
+			"-y",
+			"-f",
+			"lavfi",
+			"-i",
+			"anullsrc=r=16000:cl=mono",
+			"-t",
+			"1",
+			path.join(tmpDir, "muted.wav"),
+		]);
+		expect(resultText(await read("muted.wav:transcript"))).toContain("is silent");
+
+		// `-live` leaves the length out of the header, as a browser recording does.
+		const tone = ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1210:sample_rate=8000"];
+		await runFfmpeg([...tone, "-c:a", "flac", "-live", "1", path.join(tmpDir, "long.mkv")]);
+		expect(String(await rejectionOf(read("long.mkv:transcript")))).toContain("exceeding the 20m 0s limit");
+		expect(requests).toHaveLength(1);
+	});
+
+	test("without a model that takes audio, :transcript fails and no read offers it", async () => {
+		const { read } = transcriptReader([nonMediaModel]);
+		expect(resultText(await read("tone.wav"))).not.toContain(":transcript");
+		expect(String(await rejectionOf(read("tone.wav:transcript")))).toContain("does not support audio input");
 	});
 
 	test("convertToLlm projects attached video contact sheets to VideoContent on gpt-6.3-astra and preserves AudioContent", () => {

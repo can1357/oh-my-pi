@@ -166,6 +166,7 @@ import {
 	isInlineVideoMime,
 	type MediaRange,
 	parseMediaRange,
+	parseTranscriptSelector,
 	parseVideoSelector,
 	probeVideo,
 	splitVideoReadTarget,
@@ -175,6 +176,7 @@ import {
 	writeMp4,
 } from "../utils/video";
 import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
+import { resolveTranscriptModel, transcribeRecording, transcriptHint } from "../utils/media-transcript";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import { base64Length, inlineMediaBudget, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -1670,7 +1672,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 	constructor(
 		private readonly session: ToolSession,
-		private readonly completeImageRequest: typeof completeSimple = completeSimple,
+		private readonly completeModelRequest: typeof completeSimple = completeSimple,
 	) {}
 
 	/** Live `read.defaultLimit`, clamped to `[1, DEFAULT_MAX_LINES]`. */
@@ -1832,7 +1834,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				fileSize,
 				suffixResolution,
 			})
-				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)`))
+				.text(
+					applySuffix(
+						`${detailsLine}\n(active model does not support native audio input)${transcriptHint(this.session, resolvedDisplayPath)}`,
+					),
+				)
 				.sourcePath(absolutePath)
 				.done();
 		}
@@ -1862,6 +1868,52 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 	}
 
+	/** Read what is said in an audio file or a video's soundtrack, from one request to a model that takes audio. */
+	async #readTranscript(
+		absolutePath: string,
+		fileSize: number,
+		suffixResolution: { from: string; to: string } | undefined,
+		range: MediaRange | undefined,
+		signal?: AbortSignal,
+		/** Where the file was downloaded from; the file itself is then temporary. */
+		url?: string,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const displayPath = url ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const resolved = resolveTranscriptModel(this.session);
+		let isVideo: boolean;
+		let transcript: string | undefined;
+		try {
+			// Audio-only WebM containers share the `.webm` extension with video.
+			isVideo = isVideoPath(absolutePath) && (await probeVideo(absolutePath, signal)).videoCodec !== undefined;
+			transcript = await transcribeRecording(
+				this.session,
+				resolved,
+				absolutePath,
+				range,
+				signal,
+				this.completeModelRequest,
+			);
+		} catch (error) {
+			if (error instanceof AudioError || error instanceof VideoError) throw new ToolError(error.message);
+			throw error;
+		}
+		const clip = range ? ` from ${range.start}s to ${range.end}s` : "";
+		const frames = isVideo ? `; read ${displayPath}:<time> for the frame at one` : "";
+		const text =
+			transcript === undefined
+				? `The audio of ${displayPath}${clip} is silent, so there is nothing to transcribe.`
+				: `Transcript of ${displayPath}${clip} by ${resolved.model.provider}/${resolved.model.id}. Times are from the start of the file${frames}.\n\n${transcript}`;
+		return toolResult<ReadToolDetails>({
+			resolvedPath: absolutePath,
+			contentType: isVideo ? videoMimeForPath(absolutePath) : audioMimeForPath(absolutePath),
+			fileSize,
+			suffixResolution,
+		})
+			.text(suffixResolution ? prependSuffixResolutionNotice(text, suffixResolution) : text)
+			.sourcePath(absolutePath)
+			.done();
+	}
+
 	async #readVideoFile(
 		sourceFile: string,
 		sel: string | undefined,
@@ -1880,7 +1932,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const selector = parseVideoSelector(sel);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :90-150, :1:30-2:30) for a clip, or read without a selector for a preview grid.`,
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :90-150, :1:30-2:30) for a clip, :transcript for what is said, or read without a selector for a preview grid.`,
 			);
 		}
 		const applySuffix = (text: string): string =>
@@ -1969,10 +2021,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(sourceFile)
 				.done();
 		}
+		// Neither the preview nor the metadata carries the soundtrack.
+		const speech = selector === null && meta.audioCodec !== undefined ? transcriptHint(this.session, filePath) : "";
 		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
-				`${filePath}:<timestamp> (e.g. :0:05) or ${filePath}:<frame> (e.g. :412).`;
+				`${filePath}:<timestamp> (e.g. :0:05) or ${filePath}:<frame> (e.g. :412).${speech}`;
 			return toolResult<ReadToolDetails>({
 				resolvedPath: sourceFile,
 				contentType: mimeType,
@@ -2023,7 +2077,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			);
 		}
 		const text = applySuffix(
-			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}`,
+			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}${speech}`,
 		);
 		return toolResult<ReadToolDetails>({
 			resolvedPath: sourceFile,
@@ -2036,8 +2090,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			.done();
 	}
 
-	/** Audio and video a URL read downloads: what the active model is sent. */
-	#fetchableMedia(): FetchMediaKinds {
+	/** Audio and video a URL read downloads: what the active model is sent, or either for a transcript. */
+	#fetchableMedia(sel?: string): FetchMediaKinds {
+		if (parseTranscriptSelector(sel)) return { audio: true, video: true };
 		const model = this.session.getActiveModel?.();
 		return {
 			audio: model?.input.includes("audio") === true,
@@ -2055,10 +2110,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		using tmp = TempDir.createSync("@pi-fetch-media-");
 		const file = tmp.join(`media${extension}`);
 		await Bun.write(file, bytes);
-		const { content, details } = isVideoPath(file)
-			? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
-			: await this.#readAudioFile(file, bytes.byteLength, undefined, parseMediaRange(sel) ?? undefined, signal, url);
-		const method = content.some(block => block.type === "audio") ? "audio" : "video";
+		const transcript = parseTranscriptSelector(sel);
+		const { content, details } = transcript
+			? await this.#readTranscript(file, bytes.byteLength, undefined, transcript.range, signal, url)
+			: isVideoPath(file)
+				? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
+				: await this.#readAudioFile(
+						file,
+						bytes.byteLength,
+						undefined,
+						parseMediaRange(sel) ?? undefined,
+						signal,
+						url,
+					);
+		const method = details?.contentType?.startsWith("audio/") ? "audio" : "video";
 		return toolResult<ReadToolDetails>({
 			...entry,
 			url,
@@ -2177,7 +2242,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					imageInput,
 					question,
 					signal,
-					this.completeImageRequest,
+					this.completeModelRequest,
 				);
 				return {
 					content: [{ type: "text", text: answer.text }],
@@ -2648,7 +2713,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				return selected();
 			}
 			const entry = await fetchReadUrl(this.session, { path: parsedUrlTarget.path, raw: urlRaw }, signal, {
-				media: this.#fetchableMedia(),
+				media: this.#fetchableMedia(mediaTarget?.sel),
 			});
 			if (entry.media) return this.#readFetchedMedia(entry, entry.media, mediaTarget?.sel, signal);
 			return readUrlEntryResult(this.session, entry);
@@ -2940,9 +3005,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			? { path: pdfImageRead.pdfPath, sel: undefined }
 			: await this.#applyVideoSelectorFallback(literalSplit, readPath);
 		const localReadPath = localTarget.path;
-		// Video frame selectors (`:412`, `:1h5m42s`, `:0:05`) are not line selectors;
-		// keep them out of the line parser so they reach the video reader intact.
+		const transcript =
+			isVideoPath(localTarget.path) || isAudioPath(localTarget.path)
+				? parseTranscriptSelector(localTarget.sel)
+				: null;
+		// Video frame selectors (`:412`, `:1h5m42s`, `:0:05`) and `:transcript` are not line
+		// selectors; keep them out of the line parser so they reach the media readers intact.
 		const parsed =
+			transcript ||
 			(isVideoPath(localTarget.path) &&
 				(localTarget.sel === undefined || parseVideoSelector(localTarget.sel) !== null)) ||
 			(isAudioPath(localTarget.path) && parseMediaRange(localTarget.sel) !== null)
@@ -3175,6 +3245,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			  }
 			| undefined;
 
+		if (transcript) {
+			if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+			return this.#readTranscript(absolutePath, fileSize, suffixResolution, transcript.range, signal);
+		}
 		if (isVideoPath(absolutePath)) {
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
 		}

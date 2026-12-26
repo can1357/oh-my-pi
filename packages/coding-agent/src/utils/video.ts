@@ -67,6 +67,13 @@ export function parseVideoSelector(sel: string | undefined): VideoSelector | nul
 	return seconds === null ? null : { kind: "time", seconds, raw: trimmed };
 }
 
+/** Parse `transcript`, or `<start>-<end>:transcript` for part of a recording. */
+export function parseTranscriptSelector(sel: string | undefined): { range?: MediaRange } | null {
+	if (sel === "transcript") return {};
+	const range = sel?.endsWith(":transcript") ? parseMediaRange(sel.slice(0, -":transcript".length)) : null;
+	return range && { range };
+}
+
 /** Parse a `start-end` clip selector (`90-150`, `1:30-2:30`, `90s-2m`); a bare number is seconds. */
 export function parseMediaRange(value: string | undefined): MediaRange | null {
 	const parts = value?.split("-");
@@ -114,7 +121,8 @@ export function splitVideoReadTarget(rawPath: string): { path: string; sel: stri
 	if (!match) return null;
 	const base = match[1]!;
 	const sel = match[2]!;
-	if ((isVideoPath(base) ? parseVideoSelector(sel) : parseMediaRange(sel)) === null) return null;
+	if ((isVideoPath(base) ? parseVideoSelector(sel) : parseMediaRange(sel)) === null && !parseTranscriptSelector(sel))
+		return null;
 	return { path: base, sel };
 }
 
@@ -644,11 +652,14 @@ const CHANGE_SAMPLE_HEIGHT = 64;
 const CHANGE_PIXEL_DELTA = 16;
 const RECORDING_CONTACT_THUMB_WIDTH = 320;
 
-function formatContactSheetTimestamp(seconds: number): string {
+/** `mm:ss.s`, or `h:mm:ss.s` from an hour on: what frame and clip selectors accept. */
+export function formatMediaTimestamp(seconds: number): string {
 	const tenths = Math.max(0, Math.round(seconds * 10));
-	const minutes = Math.floor(tenths / 600);
+	const hours = Math.floor(tenths / 36_000);
+	const minutes = Math.floor((tenths % 36_000) / 600);
 	const secondsWithinMinute = Math.floor((tenths % 600) / 10);
-	return `${String(minutes).padStart(2, "0")}:${String(secondsWithinMinute).padStart(2, "0")}.${tenths % 10}`;
+	const time = `${String(minutes).padStart(2, "0")}:${String(secondsWithinMinute).padStart(2, "0")}.${tenths % 10}`;
+	return hours > 0 ? `${hours}:${time}` : time;
 }
 
 async function selectChangedFrames(
@@ -734,7 +745,7 @@ export async function buildChangedFrameContactSheetPng(
 		await Promise.all(
 			indexes.map(async (index, i) => {
 				const seconds = index / options.fps;
-				const label = formatContactSheetTimestamp(seconds);
+				const label = formatMediaTimestamp(seconds);
 				try {
 					await runFfmpeg(
 						[

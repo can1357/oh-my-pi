@@ -177,6 +177,13 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 - `:412` selects a frame index; `:1h5m42s`, `:90s`, or `:01:23` selects a timestamp. These are frame selectors, not text line numbers.
 - `?q=` image questions are not supported for video.
 
+### Transcripts
+
+- `talk.mp3:transcript` or `clip.mp4:transcript` returns what is said as `[mm:ss.s] text` lines, whatever the active model takes. `:10:00-12:00:transcript` transcribes part of a recording; its times still count from the start of the file. Requires `ffmpeg`.
+- Each `:transcript` read is one request to a model that takes audio, chosen like the model for `?q=` image questions, with the same `images.questionRouting` and `images.questionTimeoutMs`: set `modelRoles.vision` to a model that takes audio to pick it. No other read makes that request, and a silent recording is reported without one.
+- One read covers up to 20 minutes; read a longer recording in clips.
+- When the active model is not sent the sound, a bare read of an audio file (metadata) or video (metadata or preview) names the model `:transcript` would use, if there is one.
+
 ### Profiler reports
 
 - A whole-file read of a recognized macOS `sample` call-tree file (`*.sample.txt`) or V8 `.cpuprofile` JSON returns a bottleneck summary rather than the raw dump when valid and at most `32 MiB`.
@@ -295,7 +302,7 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 - `parseReadUrlTarget()` accepts `http://`, `https://`, or `www.` targets.
 - Plain URL reads call `fetchReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
-- A link to an audio or video file is downloaded (up to 50 MiB) when the model takes that input, then read like a local file; `:90-150` and `:1:30-2:30` clips work. Otherwise only its type is reported.
+- A link to an audio or video file is downloaded (up to 50 MiB) when the model takes that input, then read like a local file; `:90-150` and `:1:30-2:30` clips work. Otherwise only its type is reported. `:transcript` on a link that ends in an audio or video extension downloads it whatever the model takes.
 - `:raw` returns the response body without a transport header or whitespace normalization; URL, Content-Type, Method, and notes remain in structured details. Plain URL reads prefer rendered/reader-friendly output and keep the transport header below.
 - `:N`, `:A-B`, `:A+C`, and comma-separated multi-ranges do not refetch when cached output is usable. They page over cached output from the prior or current URL render.
 - URL render pipeline in `renderUrl()`:
