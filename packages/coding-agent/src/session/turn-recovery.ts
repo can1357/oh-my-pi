@@ -1129,11 +1129,12 @@ export class TurnRecovery {
 				// sibling probe must never hold the run's terminal event. Bound the
 				// bookkeeping and treat a timeout as "no usage report", so the
 				// retry policy falls back to the retry-after hint.
+				const sessionId = this.#host.sessionId();
 				const bookkeepingTimeout = AbortSignal.timeout(USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS);
 				try {
 					const outcome = await this.#host.modelRegistry.authStorage.limits.markReached(
 						activeModel.provider,
-						this.#host.sessionId(),
+						sessionId,
 						{
 							retryAfterMs,
 							// Provider-stated timing only when the error text parsed;
@@ -1145,6 +1146,16 @@ export class TurnRecovery {
 							signal: bookkeepingTimeout,
 						},
 					);
+					logger.debug("Usage limit recorded for session credential", {
+						sessionId,
+						provider: activeModel.provider,
+						modelId: activeModel.id,
+						retryAfterMs,
+						switched: outcome.switched,
+						blockedUntilMs: outcome.blockedUntilMs,
+						siblingRetryAtMs: outcome.retryAtMs,
+						reportResetAtMs: outcome.reportResetAtMs,
+					});
 					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: outcome.switched,
 						retryAfterMs,
@@ -1158,6 +1169,12 @@ export class TurnRecovery {
 					return recordedOutcome;
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
+					logger.debug("Usage limit bookkeeping timed out", {
+						sessionId,
+						provider: activeModel.provider,
+						modelId: activeModel.id,
+						retryAfterMs,
+					});
 					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: false,
 						retryAfterMs,
@@ -3535,6 +3552,7 @@ export class TurnRecovery {
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
 			let restored = false;
+			let restoredCredentialIds: number[] | undefined;
 			if (!rotated) {
 				const resetAbortController = this.#armRetryWait();
 				const startedAtMs = Date.now();
@@ -3545,6 +3563,7 @@ export class TurnRecovery {
 						resetAbortController.signal.throwIfAborted();
 						if (result.restored) {
 							restored = true;
+							restoredCredentialIds = result.restoredCredentialIds;
 							break;
 						}
 						if (result.retryAfterMs === undefined || attempt >= maxRetries) break;
@@ -3633,6 +3652,16 @@ export class TurnRecovery {
 					delayMs = usageLimitWaitMs;
 				}
 			}
+			logger.debug("Usage limit retry decision", {
+				sessionId: this.#host.sessionId(),
+				retryAttempt: this.#retryAttempt,
+				retryBudgetExhausted,
+				siblingAvailable: recordedUsageLimitOutcome.switchedCredential,
+				rotated,
+				resetRestored: restored,
+				restoredCredentialIds,
+				delayMs,
+			});
 		}
 
 		const currentModel = this.#host.model();
@@ -4039,6 +4068,15 @@ export class TurnRecovery {
 			return false;
 		}
 
+		if (recordedUsageLimitOutcome) {
+			logger.debug("Usage limit retry scheduled", {
+				sessionId: this.#host.sessionId(),
+				retryAttempt: this.#retryAttempt,
+				switchedCredential,
+				switchedModel,
+				delayMs,
+			});
+		}
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
