@@ -986,7 +986,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
 			jobs:              value.jobs.into_iter().map(Into::into).collect(),
-			output_incomplete: false,
+			output_incomplete: value.incomplete,
 		}
 	}
 }
@@ -1053,26 +1053,8 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let cancel_token = match &options.deadline {
-			Some(deadline) => {
-				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), options.signal)
-			},
-			None => task::CancelToken::new(options.timeout_ms, options.signal),
-		};
+		let (run_options, cancel_token) = options.into_core();
 		let inner = Arc::clone(&self.inner);
-		let run_options = CoreShellRunOptions {
-			command:      options.command,
-			cwd:          options.cwd,
-			env:          options.env,
-			timeout_ms:   options.timeout_ms,
-			filesystem:   options.filesystem.map(ShellFilesystem::into_fs),
-			pipe_taps:    options.streams.map(|streams| Arc::clone(&streams.taps)),
-			trace:        options.trace.map(|trace| Arc::clone(&trace.inner)),
-			speech:       options.speech.map(ShellSpeech::into_host),
-			commands:     options.commands.map(ShellCommands::into_commands),
-			observe_jobs: options.observe_jobs.unwrap_or(false),
-			job_limit:    options.job_limit,
-		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
 			let mut result = inner
@@ -1081,6 +1063,42 @@ impl Shell {
 				.map(Into::into)
 				.map_err(|err| Error::from_reason(err.to_string()));
 			await_drain(drain_handle, &mut result).await;
+			result
+		})
+	}
+
+	/// Run in this session with separate raw stdout and stderr buffers.
+	/// Callbacks consume bytes synchronously, in order within each stream.
+	/// Shell redirections apply before capture. Bypasses text minimization.
+	#[napi]
+	pub fn run_streams<'env>(
+		&self,
+		env: &'env Env,
+		options: ShellRunOptions<'env>,
+		#[napi(ts_arg_type = "(error: Error | null, chunk: Buffer) => void")]
+		on_stdout: ThreadsafeFunction<Buffer, UnknownReturnValue>,
+		#[napi(ts_arg_type = "(error: Error | null, chunk: Buffer) => void")]
+		on_stderr: ThreadsafeFunction<Buffer, UnknownReturnValue>,
+	) -> Result<PromiseRaw<'env, ShellRunResult>> {
+		let (run_options, cancel_token) = options.into_core();
+		let inner = Arc::clone(&self.inner);
+		task::future(env, "shell.runStreams", async move {
+			// At most 512 KiB queued per descriptor (eight 64 KiB reads).
+			const BYTE_QUEUE_CHUNKS: usize = 8;
+			let (stdout, out) = flume::bounded(BYTE_QUEUE_CHUNKS);
+			let (stderr, err) = flume::bounded(BYTE_QUEUE_CHUNKS);
+			let streams = omp_shell::StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+			let drain = napi::tokio::spawn(async move {
+				let (out_ok, err_ok) =
+					tokio::join!(pump_bytes(out, on_stdout), pump_bytes(err, on_stderr));
+				out_ok && err_ok
+			});
+			let mut result = inner
+				.run_streams(run_options, streams, cancel_token.into_core())
+				.await
+				.map(Into::into)
+				.map_err(|err| Error::from_reason(err.to_string()));
+			await_drain(Some(drain), &mut result).await;
 			result
 		})
 	}
@@ -1288,6 +1306,52 @@ pub(crate) const BRIDGE_QUEUE_CHUNKS: usize = 64;
 /// background job in bounded time.
 pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+impl ShellRunOptions<'_> {
+	fn into_core(self) -> (CoreShellRunOptions, task::CancelToken) {
+		let cancel_token = match &self.deadline {
+			Some(deadline) => {
+				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), self.signal)
+			},
+			None => task::CancelToken::new(self.timeout_ms, self.signal),
+		};
+		let run_options = CoreShellRunOptions {
+			command:      self.command,
+			cwd:          self.cwd,
+			env:          self.env,
+			timeout_ms:   self.timeout_ms,
+			filesystem:   self.filesystem.map(ShellFilesystem::into_fs),
+			pipe_taps:    self.streams.map(|streams| Arc::clone(&streams.taps)),
+			trace:        self.trace.map(|trace| Arc::clone(&trace.inner)),
+			speech:       self.speech.map(ShellSpeech::into_host),
+			commands:     self.commands.map(ShellCommands::into_commands),
+			observe_jobs: self.observe_jobs.unwrap_or(false),
+			job_limit:    self.job_limit,
+		};
+		(run_options, cancel_token)
+	}
+}
+
+// One bounded queue per descriptor. Await JS consumption before queuing
+// another callback, without ever joining or decoding the byte streams.
+async fn pump_bytes<T: Into<Vec<u8>> + Send>(
+	rx: flume::Receiver<T>,
+	callback: ThreadsafeFunction<Buffer, UnknownReturnValue>,
+) -> bool {
+	while let Ok(chunk) = rx.recv_async().await {
+		let mut data: Vec<u8> = chunk.into();
+		// A short pipe read can retain the full 64 KiB read buffer.
+		data.shrink_to_fit();
+		let forward = callback.call_async(Ok(Buffer::from(data)));
+		if !matches!(napi::tokio::time::timeout(FORWARD_STALL_TIMEOUT, forward).await, Ok(Ok(_))) {
+			// Keep draining so a callback failure cannot turn the writer's exit
+			// status into SIGPIPE or block it on a full pipe.
+			while rx.recv_async().await.is_ok() {}
+			return false;
+		}
+	}
+	true
+}
+
 fn bridge_chunks(
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 ) -> (Option<flume::Sender<String>>, Option<napi::tokio::task::JoinHandle<bool>>) {
@@ -1435,7 +1499,7 @@ async fn await_drain(
 		handle.await.unwrap_or(false)
 	};
 	if let Ok(result) = result {
-		result.output_incomplete = !complete;
+		result.output_incomplete |= !complete;
 	}
 }
 
