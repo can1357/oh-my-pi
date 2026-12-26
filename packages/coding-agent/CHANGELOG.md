@@ -229,6 +229,10 @@
 - `omp usage` and `omp usage --json` now fail with an error when the auth broker's usage fetch fails, instead of exiting 0 with every account listed as having no usage data ([#23725](https://github.com/can1357/oh-my-pi/pull/23725) by [@baekjosh](https://github.com/baekjosh)).
 - `ast_grep` reports when a URL could not be fetched instead of saying no matches were found ([#23428](https://github.com/can1357/oh-my-pi/pull/23428) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Fixed
+
+- Reading an Excel workbook now keeps each value under its own column when a row has blank cells ([#23855](https://github.com/can1357/oh-my-pi/pull/23855) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
