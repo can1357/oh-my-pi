@@ -27,6 +27,8 @@ import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
+import { isAudioPath } from "../utils/audio-preview";
+import { isVideoPath } from "../utils/video-preview";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -84,6 +86,24 @@ const IMAGE_MIME_BY_EXTENSION = new Map([
 	[".gif", "image/gif"],
 	[".webp", "image/webp"],
 ]);
+/** MIME types that say nothing about the body, so its extension decides. */
+const GENERIC_MIMES = new Set(["", "application/octet-stream", "binary/octet-stream", "unknown"]);
+const MEDIA_EXTENSION_BY_MIME = new Map([
+	["video/mp4", ".mp4"],
+	["video/webm", ".webm"],
+	["video/quicktime", ".mov"],
+	["video/x-matroska", ".mkv"],
+	["audio/mpeg", ".mp3"],
+	["audio/mp3", ".mp3"],
+	["audio/wav", ".wav"],
+	["audio/x-wav", ".wav"],
+	["audio/mp4", ".m4a"],
+	["audio/x-m4a", ".m4a"],
+	["audio/ogg", ".ogg"],
+	["audio/flac", ".flac"],
+	["audio/x-flac", ".flac"],
+	["audio/aac", ".aac"],
+]);
 const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
@@ -95,7 +115,20 @@ interface FetchImagePayload {
 	mimeType: string;
 }
 
-type FetchRenderResult = RenderResult & { image?: FetchImagePayload };
+/** Audio or video to download; without it a body of that kind is only named. */
+export interface FetchMediaKinds {
+	audio: boolean;
+	video: boolean;
+}
+
+/** A downloaded audio or video body, for the file reader to handle like a local file. */
+export interface FetchedMedia {
+	bytes: Uint8Array;
+	/** File extension of the container, with the dot. */
+	extension: string;
+}
+
+type FetchRenderResult = RenderResult & { image?: FetchImagePayload; media?: FetchedMedia };
 
 /** The request identity every rendered result carries. */
 type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
@@ -105,6 +138,7 @@ interface RenderContext {
 	raw: boolean;
 	timeout: number;
 	signal: AbortSignal | undefined;
+	media?: FetchMediaKinds;
 }
 
 function result(
@@ -194,19 +228,30 @@ function markitExtension(mime: string, extensionHint: string, bytes: Uint8Array)
 
 function resolveImageMimeType(mime: string, extensionHint: string): string | null {
 	if (mime.startsWith("image/")) return mime;
-	const generic =
-		mime.length === 0 || mime === "application/octet-stream" || mime === "binary/octet-stream" || mime === "unknown";
-	return generic ? (IMAGE_MIME_BY_EXTENSION.get(extensionHint) ?? null) : null;
+	return GENERIC_MIMES.has(mime) ? (IMAGE_MIME_BY_EXTENSION.get(extensionHint) ?? null) : null;
 }
 
 function archiveFormatHint(mime: string, extensionHint: string): ArchiveFormat | undefined {
 	return ARCHIVE_FORMAT_HINTS.find(([, hints]) => hints.includes(extensionHint) || hints.includes(mime))?.[0];
 }
 
-/** Audio and video have no converter; report their MIME without downloading the body. */
-function shouldSkipBodyDownload(contentType: string): boolean {
+/** File extension of an audio or video body `wanted` asks for, by its MIME type, or by its URL when that says little. */
+function mediaExtension(mime: string, extensionHint: string, wanted: FetchMediaKinds | undefined): string | undefined {
+	const labeled = mime.startsWith("audio/") || mime.startsWith("video/");
+	if (!wanted || (!labeled && !GENERIC_MIMES.has(mime))) return undefined;
+	const file = `file${extensionHint}`;
+	const extension =
+		MEDIA_EXTENSION_BY_MIME.get(mime) ?? (isVideoPath(file) || isAudioPath(file) ? extensionHint : undefined);
+	if (!extension) return undefined;
+	const isVideo = labeled ? mime.startsWith("video/") : isVideoPath(file);
+	return (isVideo ? wanted.video : wanted.audio) ? extension : undefined;
+}
+
+/** Audio and video have no converter; one nobody asked for is reported by its MIME type, not downloaded. */
+function shouldSkipBodyDownload(contentType: string, url: string, wanted: FetchMediaKinds | undefined): boolean {
 	const mime = normalizeMime(contentType);
-	return mime.startsWith("audio/") || mime.startsWith("video/");
+	if (!mime.startsWith("audio/") && !mime.startsWith("video/")) return false;
+	return mediaExtension(mime, getExtensionHint(url), wanted) === undefined;
 }
 
 function sampleLooksBinary(text: string): boolean {
@@ -413,7 +458,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: session.fetch,
-		skipBody: shouldSkipBodyDownload,
+		skipBody: contentType => shouldSkipBodyDownload(contentType, url, ctx.media),
 	});
 	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
 	const contentType = output.responseHeaders.find(({ name }) => name.toLowerCase() === "content-type")?.value;
@@ -442,7 +487,7 @@ async function renderBlob(
 	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");
 	const bytes = output.bytes;
-	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime))) {
+	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime, finalUrl, ctx.media))) {
 		const notice = binaryResult(base, mime, "binary", buildBinaryNotice(finalUrl, mime));
 		return { ...notice, truncated: output.truncated ?? false };
 	}
@@ -488,6 +533,11 @@ async function renderBlob(
 			image: { data: resized.data, mimeType: resized.mimeType },
 		};
 	}
+	const extension = mediaExtension(mime, extHint, ctx.media);
+	if (extension) {
+		const notice = buildBinaryNotice(finalUrl, mime, bytes.byteLength);
+		return { ...binaryResult(base, mime, "binary", notice), media: { bytes, extension } };
+	}
 	const markitExt = imageMimeType ? undefined : markitExtension(mime, extHint, bytes);
 	if (imageMimeType) {
 		notes.push(
@@ -515,6 +565,7 @@ export interface ReadUrlEntry {
 	artifactPath?: string;
 	details: ReadUrlToolDetails;
 	image?: FetchImagePayload;
+	media?: FetchedMedia;
 	output: string;
 	content: string;
 }
@@ -534,13 +585,13 @@ export async function fetchReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	options?: { ensureArtifact?: boolean; media?: FetchMediaKinds },
 ): Promise<ReadUrlEntry> {
 	const { path: url, raw = false } = params;
 	const timeout = clampTimeout("fetch", 30, cfgToolsMaxTimeout.get(session.settings));
 	if (signal?.aborted) throw new ToolAbortError();
 
-	const ctx: RenderContext = { session, raw, timeout, signal };
+	const ctx: RenderContext = { session, raw, timeout, signal, media: raw ? undefined : options?.media };
 	let result =
 		(raw ? null : ((await renderUrlArchiveMember(url, ctx)) ?? (await renderUrlJsonQuery(url, ctx)))) ??
 		(await renderUrl(url, ctx));
@@ -571,6 +622,7 @@ export async function fetchReadUrl(
 			notes: result.notes,
 		},
 		image: result.image,
+		media: result.media,
 		output,
 		content: result.content,
 	};
@@ -686,14 +738,6 @@ export async function materializeReadUrlToFile(
 /** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
 export function isFailedReadUrlMethod(method: string): boolean {
 	return method === "failed" || method === "blocked";
-}
-
-export async function executeReadUrl(
-	session: ToolSession,
-	params: { path: string; raw?: boolean },
-	signal?: AbortSignal,
-): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	return readUrlEntryResult(session, await fetchReadUrl(session, params, signal));
 }
 
 /** Render a fetched URL entry as a whole-document read result. */

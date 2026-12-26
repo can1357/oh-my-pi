@@ -1,58 +1,99 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A mid-turn side answer in the transcript (`steeringTarget: aside`): one per message sent while the agent works,
- * drawn like the agent's own output behind an accent rail. A muted head line carries the message and where its
- * request to the agent stands, and folds the card on click; the answer follows as Markdown (never the `<inject>`
- * markup), then that request. Main's transcript does not show it again. Its rail is the accent color, the success color
- * once a request it passed reached main. Folded, it is one line, plus the request when main got one: that line is
- * then the only place the transcript shows it.
+ * Unified transcript card for side answers — both mid-turn `aside` threads (`steeringTarget: aside`) and explicit
+ * `/btw` (`? …`) threads — in Tern and plain terminals alike.
+ *
+ * Drawn behind an accent rail (`omp.btw.aside`), turning `success` once any turn steered the main session.
+ * Folded: a single thin line carrying the badge (`aside` or `btw`), topic question, and any non-redundant steer
+ * summary or delivery status. Expanded: head with hover tools & menu (Tern) or fold hint (terminal), multi-turn
+ * thread body with images, markdown answers, steer blocks/status, and optional terminal key hints.
  *
  * Terminal look: `omp.btw.aside` (`src/ui/styles/messages/btw-aside.ts`); Tern: `btw-aside.css`.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMenuEntry, TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../extensibility/inventory/display-text";
-import { type BtwHistoryTurn, formatBtwInjectText } from "../../session/btw-history-model";
+import { sanitizeErrorLine } from "../../modes/view-model/chrome/error-block";
+import type { BtwInjectState } from "../../modes/view-model/overlays/btw-inject";
+import type { BtwNoteAction, BtwNoteHost } from "../../modes/view-model/overlays/btw-note";
+import {
+	type BtwHistoryRecord,
+	type BtwHistoryTurn,
+	formatBtwInjectText,
+	getBtwCopyText,
+	getBtwLatestTurn,
+	getBtwTurns,
+	resolveBtwInject,
+} from "../../session/btw-history-model";
 import { splitBtwInject } from "../../session/btw-inject";
-import { type SideAnswerSecrets, sideMarkdown, topicSpans } from "../overlays/panels/btw-answer";
+import {
+	BtwAnswerBody,
+	type SideAnswerSecrets,
+	sideMarkdown,
+	SideText,
+	topicSpans,
+} from "../overlays/panels/btw-answer";
+import { type SideFigureOptions, SideFigures } from "../overlays/panels/btw-figures";
+import { BtwImages, btwQuestionText } from "../overlays/panels/btw-question";
 import { providerDisplayText } from "./provider-text";
 import css from "./btw-aside.css" with { type: "text" };
 
 installNativeStylesheet("omp-btw-aside", css);
 
-/** Where the request passed to the agent stands: on its way, delivered, or not passed on. */
+/** Where an auto-steered request stands: on its way, delivered, or not passed on. */
 export type BtwAsideDelivery = "sending" | "sent" | "failed";
 
 /** What became of a message the side answer did not settle: the agent got it as written, or the composer did. */
 export type BtwAsideHandBack = "agent" | "editor";
 
-export interface BtwAsideProps {
-	readonly turn: Accessor<Pick<BtwHistoryTurn, "question" | "answer" | "status" | "error">>;
-	readonly delivery: Accessor<BtwAsideDelivery | undefined>;
-	readonly handBack: Accessor<BtwAsideHandBack | undefined>;
+/** Per-turn runtime state layered onto a {@link BtwHistoryRecord} (mid-turn auto-steer delivery, hand-back, staging). */
+export interface SideTurnMeta {
+	readonly delivery?: BtwAsideDelivery;
+	readonly handBack?: BtwAsideHandBack;
+	/** True while waiting the brief double-Enter direct-steer window before dispatching the side turn. */
+	readonly staging?: boolean;
+	/** The `btw → main` message queued for this turn, if any. */
+	readonly injected?: AgentMessage;
+	/** True when this turn ran in mid-turn auto-steer (`working`) mode rather than ask-first `/btw` mode. */
+	readonly autoSteer?: boolean;
+}
+
+export interface BtwCardProps {
+	/** Badge label: `"aside"` for mid-turn auto-steer threads, `"btw"` for explicit `/btw` threads. */
+	readonly name: "aside" | "btw";
+	readonly record: Accessor<BtwHistoryRecord>;
+	/** Per-turn auto-steer metadata keyed by turn index (`0` = opening turn, `1+` = follow-ups). */
+	readonly turnMeta?: Accessor<ReadonlyMap<number, SideTurnMeta>>;
+	readonly showImages?: Accessor<boolean>;
+	/** How the answers' figures draw; absent: they stay Markdown. */
+	readonly figures?: SideFigureOptions;
 	readonly folded: Accessor<boolean>;
-	/** The key that folds or opens this card, as shown; empty when it acts on another card or is unbound. */
+	/** Key hint for folding/expanding this card (shown on the newest card in plain terminals). */
 	readonly foldKey: Accessor<string>;
-	/** Whether the surface takes clicks on icons (Tern); a terminal shows the key instead. */
-	readonly native: Accessor<boolean>;
-	readonly toggle: () => void;
+	/** True in Tern (native click/hover/menu); defaults to true when omitted. */
+	readonly native?: Accessor<boolean>;
+	/** True when the composer currently targets this card for follow-ups. */
+	readonly active?: Accessor<boolean>;
+	/** Bumped when host state (menu, inject states) changed. */
+	readonly revision?: Accessor<number>;
+	readonly host: BtwNoteHost;
 	readonly obfuscator?: SideAnswerSecrets;
 }
 
-/** What the head and the folded line of a side answer (a mid-turn aside or a /btw note) share. */
+/** What the head and the folded line of a side answer share. */
 export interface SideAnswerLineProps {
 	readonly name: "aside" | "btw";
 	readonly question: string;
 	readonly running: boolean;
-	/** Whether the surface takes clicks on icons (Tern); a terminal shows the key instead. */
 	readonly native: boolean;
-	/** The key that folds or opens it, as shown; empty when it has none. */
+	/** Key hint for folding/expanding this card; empty when none applies. */
 	readonly foldKey: string;
-	/** The action that folds it (head) or opens it (folded line). */
-	readonly toggle: string;
 	readonly menu?: readonly TspMenuEntry[];
+	/** Action id emitted when the user clicks to fold or expand. */
+	readonly toggle: string;
 	readonly obfuscator?: SideAnswerSecrets;
 }
 
@@ -80,15 +121,14 @@ export interface SideAnswerContent {
 	readonly foldedSummary?: readonly TspSpan[];
 	readonly foldedStatus?: TspSpan;
 	readonly headClick?: string;
-	/** Where the answer stands, at the end of the open head. */
 	readonly headStatus?: TspSpan;
 	readonly headTools?: JSXNode;
-	readonly body?: JSXNode;
+	readonly body: JSXNode;
 }
 
 /**
- * Shared frame for mid-turn asides and `/btw` notes: a stable accented/success rail `<col>` that swaps
- * between a thin single-line folded row and an expanded head + body without remounting the outer node.
+ * Shared frame for side answers: a stable accented/success rail `<col>` that swaps between a thin
+ * single-line folded row and an expanded head + body without remounting the outer node.
  */
 export function SideAnswerShell(props: {
 	readonly folded: Accessor<boolean>;
@@ -228,6 +268,31 @@ const DELIVERY_NOTE: Readonly<Record<BtwAsideDelivery, TspSpan>> = {
 	failed: { s: "warning", t: "Not passed to the agent" },
 };
 
+const STAGING_NOTE: TspSpan = { s: "dim", t: "Enter again to steer" };
+
+const FAILED: TspSpan = { s: "error", t: "Failed" };
+
+const TURN_STATUS: Partial<Record<BtwHistoryTurn["status"], TspSpan>> = {
+	error: FAILED,
+	interrupted: { s: "warning", t: "Interrupted" },
+	cancelled: { s: "warning", t: "Cancelled" },
+};
+
+const NOTE_ACTIONS: Readonly<Record<BtwNoteAction, true>> = {
+	"btw-focus": true,
+	"btw-blur": true,
+	"btw-expand": true,
+	"btw-reply": true,
+	"btw-fold": true,
+	"btw-copy": true,
+	"btw-copy-conversation": true,
+	"btw-inject": true,
+	"btw-steer": true,
+	"btw-branch": true,
+	"btw-stop": true,
+	"btw-history": true,
+};
+
 /**
  * A request a side answer passed to the agent (`BTW_INJECT_MESSAGE_TYPE`), as the transcript shows it: a
  * `btw → main` head over its text, behind the same rail as the side answer, never as a user bubble.
@@ -246,112 +311,331 @@ export function BtwToMain(props: {
 	);
 }
 
-/** `btw → main` messages an aside card shows, each with whether that card is on screen now. */
+/** `btw → main` messages a side card shows, each with whether the transcript has that card or puts it back. */
 const asideCards = new WeakMap<object, () => boolean>();
 
-/** Records that `message` (a queued `btw → main` request) shows in an aside card while `onScreen` holds. */
-export function showInAsideCard(message: object, onScreen: () => boolean): void {
-	asideCards.set(message, onScreen);
+/** Records that `message` (a queued `btw → main` request) shows in a side card while `shown` holds. */
+export function showInAsideCard(message: object, shown: () => boolean): void {
+	asideCards.set(message, shown);
 }
 
-/** Whether an aside card on screen already shows `message`: main's transcript then draws nothing for it. */
+/** Whether a side card already shows `message`: main's transcript then draws nothing for it. */
 export function shownInAsideCard(message: object): boolean {
 	return asideCards.get(message)?.() ?? false;
 }
 
 /**
- * The answer's prose (the `<inject>` block taken out) and the block's text, while it streams too. `last` is the part
- * the answer ends in: the only one whose end may still be cut off mid-stream.
+ * Auto-steer answer parts: prose without `<inject>` markup, plus a non-verbatim steer request when the
+ * model extracted a narrower slice or added side-thread context (verbatim `<inject/>` steers omit the echo).
  */
-function answerParts(answer: string): { prose: string; request?: string; last?: "prose" | "request" } {
+function autoSteerParts(
+	answer: string,
+	question: string,
+): { prose: string; request?: string; last?: "prose" | "request" } {
 	const parts = splitBtwInject(answer);
 	if (!parts) return { prose: answer.trim(), last: "prose" };
-	const request = formatBtwInjectText(parts.inject);
+	const prose = `${parts.before}${parts.after}`.trim();
+	if (parts.closed) {
+		const resolved = resolveBtwInject(answer, question);
+		return {
+			prose,
+			...(resolved && !resolved.verbatim ? { request: resolved.text } : {}),
+			last: parts.after.trim() ? "prose" : undefined,
+		};
+	}
+	const streaming = formatBtwInjectText(parts.inject);
 	return {
-		prose: `${parts.before}${parts.after}`.trim(),
-		...(request ? { request } : {}),
-		last: !parts.closed ? "request" : parts.after.trim() ? "prose" : undefined,
+		prose,
+		...(streaming ? { request: streaming } : {}),
+		last: "request",
 	};
 }
 
-export function BtwAside(props: BtwAsideProps): JSXNode {
-	// Its rail turns `success` once the request it passed reached main.
-	const tone = (): "success" | undefined =>
-		props.delivery() === "sent" && answerParts(props.turn().answer).request !== undefined ? "success" : undefined;
+function metaStatusSpan(meta: SideTurnMeta | undefined, turn: BtwHistoryTurn): TspSpan | undefined {
+	if (!meta) return undefined;
+	if (meta.staging) return STAGING_NOTE;
+	if (meta.handBack) return { s: "dim", t: HAND_BACK_NOTE[meta.handBack] };
+	if (meta.delivery && (resolveBtwInject(turn.answer, turn.question) !== undefined || meta.delivery === "failed")) {
+		return DELIVERY_NOTE[meta.delivery];
+	}
+	return undefined;
+}
+
+function turnSteeredMain(
+	record: BtwHistoryRecord,
+	turn: BtwHistoryTurn,
+	index: number,
+	meta: SideTurnMeta | undefined,
+	host: BtwNoteHost,
+): string | undefined {
+	if (meta?.delivery === "sent" && !meta.handBack) {
+		return resolveBtwInject(turn.answer, turn.question)?.text;
+	}
+	if (host.injectState(record, index) === "sent") {
+		return resolveBtwInject(turn.answer, turn.question)?.text;
+	}
+	return undefined;
+}
+
+function AutoSteerTurnBody(props: {
+	readonly turn: BtwHistoryTurn;
+	readonly meta: SideTurnMeta | undefined;
+	readonly retryAction?: string;
+	readonly retryKey?: string;
+	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope: string;
+}): JSXNode {
+	const { turn, meta } = props;
+	const running = turn.status === "running";
+	const { prose, request, last } = autoSteerParts(turn.answer, turn.question);
+	const out: JSXNode[] = [];
+	if (prose) {
+		out.push(
+			<SideText
+				nodeKey="answer"
+				role="omp.btw.aside.answer"
+				text={prose}
+				growing={running && last === "prose"}
+				stream={running}
+				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
+			/>,
+		);
+	}
+	if (request !== undefined && !meta?.handBack) {
+		out.push(
+			<text
+				key="request"
+				role="omp.btw.aside.request"
+				wrap="word"
+				spans={[
+					{ s: "accent", t: "→ " },
+					{
+						s: "muted",
+						t: providerDisplayText(request, props.obfuscator?.(), running && last === "request"),
+					},
+				]}
+			/>,
+		);
+	}
+	if (meta?.delivery === "failed" && !meta.handBack && props.retryAction) {
+		const spans: TspSpan[] = [
+			{ s: "customMessageLabel", t: "Retry steer" },
+			...(props.retryKey ? [{ s: "dim", t: `  ${props.retryKey}` } as TspSpan] : []),
+		];
+		out.push(
+			<text
+				key="retry"
+				role="omp.btw.inject.action"
+				title={`Retry steer${props.retryKey ? `  ${props.retryKey}` : ""}`}
+				actions={{ click: props.retryAction }}
+				spans={spans}
+			/>,
+		);
+	}
+	if (turn.status === "error") {
+		out.push(<SideAnswerError text={turn.error ? sanitizeErrorLine(turn.error) : "Failed"} />);
+	}
+	return out;
+}
+
+function AskFirstTurnBody(props: {
+	readonly turn: BtwHistoryTurn;
+	readonly inject: BtwInjectState | undefined;
+	readonly sendAction?: string;
+	readonly sendKey?: string;
+	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope: string;
+}): JSXNode {
+	const { turn } = props;
+	const running = turn.status === "running";
+	const hasAnswer = turn.answer.trim().length > 0;
+	const out: JSXNode[] = [];
+	if (hasAnswer) {
+		out.push(
+			<BtwAnswerBody
+				role="omp.btw.aside.answer"
+				answer={turn.answer}
+				fallbackInjectText={btwQuestionText(turn)}
+				inject={props.inject}
+				stream={running}
+				sendAction={props.sendAction}
+				sendKey={props.sendKey}
+				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
+			/>,
+		);
+	}
+	if (turn.status === "error") {
+		out.push(<SideAnswerError text={turn.error ? sanitizeErrorLine(turn.error) : "Failed"} />);
+	} else if (!hasAnswer && !running) {
+		out.push(<text role="omp.btw.pending" spans={[{ s: "dim", t: "No answer text." }]} />);
+	}
+	return out;
+}
+
+export function BtwCard(props: BtwCardProps): JSXNode {
+	const figures = props.figures && new SideFigures(props.figures);
+	const run = (action: string): void => {
+		if (Object.hasOwn(NOTE_ACTIONS, action)) props.host.run(props.record(), action as BtwNoteAction);
+	};
+	const latestSentSteerOf = (
+		record: BtwHistoryRecord,
+		metaMap: ReadonlyMap<number, SideTurnMeta> | undefined,
+	): string | undefined => {
+		const turns = getBtwTurns(record);
+		for (let i = turns.length - 1; i >= 0; i--) {
+			const sent = turnSteeredMain(record, turns[i]!, i, metaMap?.get(i), props.host);
+			if (sent !== undefined) return sent;
+		}
+		return undefined;
+	};
 	return (
 		<SideAnswerShell
 			folded={props.folded}
-			tone={tone}
-			onAction={action => {
-				if (action === "aside-toggle") props.toggle();
+			tone={() => {
+				props.revision?.();
+				return latestSentSteerOf(props.record(), props.turnMeta?.()) !== undefined ? "success" : undefined;
 			}}
+			outsideAction={() => (props.active?.() ? "btw-blur" : undefined)}
+			onAction={run}
 			render={() => {
-				const turn = props.turn();
+				const record = props.record();
+				const metaMap = props.turnMeta?.();
 				const folded = props.folded();
-				const handBack = props.handBack();
-				const rawDelivery = props.delivery();
-				const native = props.native();
 				const foldKey = props.foldKey();
+				const native = props.native?.() ?? true;
+				const active = props.active?.() ?? false;
+				props.revision?.();
+				figures?.track();
 				return untrack(() => {
-					const { prose, request, last } = answerParts(turn.answer);
-					const running = turn.status === "running";
-					const delivery = request === undefined ? undefined : rawDelivery;
-					const sent = delivery === "sent" && !handBack;
-					const note: TspSpan | undefined = handBack
-						? { s: "dim", t: HAND_BACK_NOTE[handBack] }
-						: delivery
-							? DELIVERY_NOTE[delivery]
+					const menu = props.host.menu(record, folded);
+					const turns = getBtwTurns(record);
+					const latest = getBtwLatestTurn(record);
+					const latestIndex = turns.length - 1;
+					const latestMeta = metaMap?.get(latestIndex);
+					const firstMeta = metaMap?.get(0);
+					const headQuestion = record.title ?? btwQuestionText(record);
+					const sentSteer = latestSentSteerOf(record, metaMap);
+					const canInject = props.host.canInject?.(record) ?? false;
+					const latestStatus = TURN_STATUS[latest.status];
+					const latestMetaNote = metaStatusSpan(latestMeta, latest);
+					const firstMetaNote = metaStatusSpan(firstMeta, turns[0]!);
+					const sameAsHead =
+						sentSteer !== undefined && formatBtwInjectText(sentSteer) === formatBtwInjectText(headQuestion);
+					const foldedSummary =
+						sentSteer !== undefined && !sameAsHead && !latestMeta?.handBack && !latestMeta?.staging
+							? steerSummarySpans(sentSteer, props.obfuscator)
 							: undefined;
+					const foldedStatus: TspSpan | undefined =
+						foldedSummary !== undefined
+							? undefined
+							: (latestMetaNote ??
+								(sentSteer !== undefined && sameAsHead
+									? { s: "success", t: props.name === "aside" ? "Passed to the agent" : "Sent to main" }
+									: undefined) ??
+								latestStatus ??
+								(canInject ? { s: "accent", t: "Steer ready" } : undefined));
 					const line: SideAnswerLineProps = {
-						name: "aside",
-						question: turn.question,
-						running,
+						name: props.name,
+						question: headQuestion,
+						running: latest.status === "running",
 						native,
 						foldKey,
-						toggle: "aside-toggle",
+						menu: native ? menu : undefined,
+						toggle: folded ? "btw-expand" : "btw-fold",
 						obfuscator: props.obfuscator,
 					};
+					const tool = (key: string, iconName: string, title: string) => (
+						<icon
+							key={key}
+							role="omp.btw.aside.tool"
+							name={iconName}
+							title={title}
+							actions={{ click: `btw-${key}` }}
+						/>
+					);
+					const headStatus =
+						turns.length === 1
+							? (firstMetaNote ?? (latestStatus === FAILED ? undefined : latestStatus))
+							: firstMetaNote;
 					return {
 						line,
 						folded,
-						foldedSummary:
-							sent && request !== undefined ? steerSummarySpans(request, props.obfuscator) : undefined,
-						foldedStatus: sent
-							? undefined
-							: (note ?? (turn.status === "error" ? { s: "error", t: "Failed" } : undefined)),
-						headClick: "aside-toggle",
-						headStatus: note,
+						foldedSummary,
+						foldedStatus,
+						headClick: native ? "btw-focus" : undefined,
+						headStatus,
+						headTools: [
+							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this thread"),
+							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
+							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
+						],
 						body: folded
 							? undefined
 							: [
-									prose && (
-										<md
-											key="answer"
-											role="omp.btw.aside.answer"
-											{...sideMarkdown(prose, props.obfuscator, running && last === "prose")}
-											stream={running ? true : undefined}
-										/>
-									),
-									request !== undefined && (
+									...turns.map((turn, index) => {
+										const meta = metaMap?.get(index);
+										const inject = props.host.injectState(record, index);
+										const isAutoSteer = meta?.autoSteer ?? (props.name === "aside" && inject === undefined);
+										// Nothing to show under the head yet: an empty column would still take a gap.
+										if (
+											index === 0 &&
+											turn.status === "running" &&
+											!turn.answer.trim() &&
+											!turn.images?.length
+										) {
+											return null;
+										}
+										const isLatest = index === latestIndex;
+										const turnNote = index > 0 ? metaStatusSpan(meta, turn) : undefined;
+										const questionSpans: TspSpan[] =
+											index > 0
+												? [
+														...sideQuestionSpans(btwQuestionText(turn), props.obfuscator),
+														...(turnNote ? [{ s: "dim", t: "  " } as TspSpan, turnNote] : []),
+													]
+												: [];
+										return (
+											<col key={`turn-${index}`} role="omp.btw.aside.turn" gap="sm">
+												{index > 0 && (
+													<text role="omp.btw.aside.question" wrap="word" spans={questionSpans} />
+												)}
+												<BtwImages images={turn.images} showImages={props.showImages} />
+												{isAutoSteer ? (
+													<AutoSteerTurnBody
+														turn={turn}
+														meta={meta}
+														retryAction={isLatest && canInject ? "btw-inject" : undefined}
+														retryKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
+														obfuscator={props.obfuscator}
+														figures={figures}
+														scope={`${index}`}
+													/>
+												) : (
+													<AskFirstTurnBody
+														turn={turn}
+														inject={inject}
+														sendAction={isLatest && canInject ? "btw-inject" : undefined}
+														sendKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
+														obfuscator={props.obfuscator}
+														figures={figures}
+														scope={`${index}`}
+													/>
+												)}
+											</col>
+										);
+									}),
+									active && (
 										<text
-											key="request"
-											role="omp.btw.aside.request"
-											wrap="word"
-											spans={[
-												{ s: "accent", t: "→ " },
-												{
-													s: "muted",
-													t: providerDisplayText(
-														request,
-														props.obfuscator?.(),
-														running && last === "request",
-													),
-												},
-											]}
+											key="active"
+											role="omp.btw.aside.note"
+											spans={[{ s: "dim", t: "Your next message goes to this side chat" }]}
 										/>
-									),
-									turn.status === "error" && turn.error && (
-										<SideAnswerError text={sanitizeDisplayText(turn.error)} />
 									),
 								],
 					};

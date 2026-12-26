@@ -100,6 +100,7 @@ import type {
 	ChatCompletionContentPartImage,
 	ChatCompletionContentPartInputAudio,
 	ChatCompletionContentPartText,
+	ChatCompletionContentPartVideoUrl,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
 	ChatCompletionMistralThinkingPart,
@@ -173,8 +174,10 @@ import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
 	flattenFallbackMediaBlocks,
+	type InlineVideo,
 	NON_AUDIO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsVideoInputOnWire,
 } from "./vision-guard";
 import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
@@ -476,6 +479,67 @@ type OpenAICompletionsAssistantMessageParam = ChatCompletionAssistantMessagePara
 		reasoning_opaque?: string;
 		thinking_blocks?: LiteLLMThinkingBlock[];
 	};
+
+/** Identity of a signed or encrypted thinking entry across requests; undefined for unsigned entries. */
+function thinkingReplayKey(entry: unknown): string | undefined {
+	if (!isRecord(entry)) return undefined;
+	if (typeof entry.signature === "string" && entry.signature.length > 0) return `thinking:${entry.signature}`;
+	if (typeof entry.data === "string" && entry.data.length > 0) return `redacted:${entry.data}`;
+	return undefined;
+}
+
+/** Replay keys of the signed thinking `messages` carry. */
+function thinkingReplayKeys(messages: readonly ChatCompletionMessageParam[]): string[] {
+	const keys: string[] = [];
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		const assistant: OpenAICompletionsAssistantMessageParam = message;
+		for (const entries of [assistant.reasoning_details, assistant.thinking_blocks]) {
+			for (const entry of entries ?? []) {
+				const key = thinkingReplayKey(entry);
+				if (key !== undefined) keys.push(key);
+			}
+		}
+	}
+	return keys;
+}
+
+/**
+ * The wire message a prefix-binding 400 names, or 0 when it cannot be placed. The error counts Anthropic
+ * messages: system messages are not among them, and tool results and user messages in a row are one.
+ */
+function refusedMessageIndex(messages: readonly ChatCompletionMessageParam[], error: string): number {
+	const named = Number(/messages\.(\d+)\.content/.exec(error)?.[1] ?? Number.NaN);
+	let count = -1;
+	let fromAssistant: boolean | undefined;
+	for (const [index, message] of messages.entries()) {
+		if (message.role === "system" || message.role === "developer") continue;
+		const assistant = message.role === "assistant";
+		if (assistant !== fromAssistant) count++;
+		fromAssistant = assistant;
+		if (count === named) return assistant && thinkingReplayKeys([message]).length > 0 ? index : 0;
+	}
+	return 0;
+}
+
+/** The entries not in `dropped`, as a new list since stored turns share the old one; undefined when none remain. */
+function withoutDropped<T>(entries: readonly T[] | undefined, dropped: ReadonlySet<string>): T[] | undefined {
+	const kept = entries?.filter(entry => {
+		const key = thinkingReplayKey(entry);
+		return key === undefined || !dropped.has(key);
+	});
+	return kept?.length ? kept : undefined;
+}
+
+/** Removes the thinking entries in `dropped` from a request's own messages. */
+function stripDroppedThinking(messages: readonly ChatCompletionMessageParam[], dropped: ReadonlySet<string>): void {
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		const assistant: OpenAICompletionsAssistantMessageParam = message;
+		assistant.reasoning_details = withoutDropped(assistant.reasoning_details, dropped);
+		assistant.thinking_blocks = withoutDropped(assistant.thinking_blocks, dropped);
+	}
+}
 
 type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
 	name?: string;
@@ -852,7 +916,14 @@ const OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX = "openai-completions:";
 
 type OpenAICompletionsProviderSessionState = ProviderSessionState &
 	OpenAIStrictToolsState &
-	OpenAIReasoningEffortFallbackState;
+	OpenAIReasoningEffortFallbackState & {
+		/**
+		 * Replay keys of signed thinking a prefix-binding rejection made us strip, per routing session: later
+		 * requests omit it up front. Side requests share this state but replay the main transcript after
+		 * another prefix, so what they strip can still be valid on the main session.
+		 */
+		prefixDroppedThinkingBlocks: Map<string, Set<string>>;
+	};
 
 function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProviderSessionState {
 	const strictToolsState = createOpenAIStrictToolsState();
@@ -860,9 +931,14 @@ function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProvide
 	const state: OpenAICompletionsProviderSessionState = {
 		...strictToolsState,
 		...reasoningEffortFallbackState,
+		prefixDroppedThinkingBlocks: new Map(),
+		releaseSession: sessionId => {
+			state.prefixDroppedThinkingBlocks.delete(sessionId);
+		},
 		close: () => {
 			clearOpenAIStrictToolsState(state);
 			clearOpenAIReasoningEffortFallbackState(state);
+			state.prefixDroppedThinkingBlocks.clear();
 		},
 	};
 	return state;
@@ -1022,7 +1098,13 @@ const streamOpenAICompletionsOnce = (
 			const completionsUrl = query
 				? `${trimmedBaseUrl}/chat/completions?${new URLSearchParams(query)}`
 				: `${trimmedBaseUrl}/chat/completions`;
-			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
+			const droppedThinkingScope = options?.sessionId ?? "";
+			const sessionDrops = providerSessionState?.prefixDroppedThinkingBlocks;
+			// Under "error" the caller wants the gateway's report, so the signed history goes out whole.
+			const recoversPrefixMismatch = options?.anthropicPrefixMismatchBehavior !== "error";
+			let droppedThinking = recoversPrefixMismatch ? sessionDrops?.get(droppedThinkingScope) : undefined;
+			let prefixRejections = 0;
+			const sendCompletionsRequest = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
 				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
 				appliedStrictTools = builtParams.strictToolsApplied;
@@ -1046,6 +1128,8 @@ const streamOpenAICompletionsOnce = (
 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
+				// After the hook, whose replacement body can carry signed history too.
+				if (droppedThinking) stripDroppedThinking(params.messages, droppedThinking);
 				if (model.provider === "stencil") stripStencilBodySpeed(params);
 				activeRequestParams = params;
 				rawRequestDump = {
@@ -1104,6 +1188,43 @@ const streamOpenAICompletionsOnce = (
 					// Headers arrived (or the request failed); from here the
 					// first-event deadline is enforced by `iterateWithIdleTimeout`.
 					clearTimeout(requestTimeout);
+				}
+			};
+			// Wraps every send, so the reasoning-effort and strict-tools fallbacks below recover too.
+			const createCompletionsStream = async (
+				toolStrictModeOverride?: ToolStrictModeOverride,
+			): Promise<AsyncIterable<ChatCompletionChunk>> => {
+				try {
+					return await sendCompletionsRequest(toolStrictModeOverride);
+				} catch (error) {
+					if (
+						!recoversPrefixMismatch ||
+						requestSignal.aborted ||
+						!(error instanceof OpenAIHttpError && error.status === 400) ||
+						!AIError.isThinkingPrefixBindingError(error.message)
+					) {
+						throw error;
+					}
+					// Removing a block invalidates every later one, but earlier ones stay valid and cached: strip from
+					// the refused message on. A second refusal means the gateway numbers messages another way.
+					const sent = activeRequestParams?.messages ?? [];
+					const refused = prefixRejections++ === 0 ? refusedMessageIndex(sent, error.message) : 0;
+					const keys = thinkingReplayKeys(sent.slice(refused));
+					if (keys.length === 0) throw error;
+					// Read again: a concurrent request of this session may have recorded drops since.
+					droppedThinking = sessionDrops?.get(droppedThinkingScope) ?? droppedThinking ?? new Set();
+					const known = droppedThinking.size;
+					for (const key of keys) droppedThinking.add(key);
+					sessionDrops?.set(droppedThinkingScope, droppedThinking);
+					if (sessionDrops && droppedThinking.size > known) {
+						reportProviderLatch(options, model, "thinking-prefix-drop");
+					}
+					logger.warn("openai-completions: thinking prefix changed, stripping bound thinking and retrying", {
+						provider: model.provider,
+						model: model.id,
+						baseUrl,
+					});
+					return await createCompletionsStream(toolStrictModeOverride);
 				}
 			};
 			// Cache-read details can arrive on the `fireworks-cached-prompt-tokens`
@@ -2757,6 +2878,10 @@ function convertCompletionsAudio(
 	}
 }
 
+function convertCompletionsVideo(video: InlineVideo): ChatCompletionContentPartVideoUrl {
+	return { type: "video_url", video_url: { url: `data:${video.mimeType};base64,${video.data}` } };
+}
+
 export function convertMessages(
 	model: Model<"openai-completions">,
 	context: Context,
@@ -2767,6 +2892,7 @@ export function convertMessages(
 	const reasoningPlaceholder = toolReasoningPlaceholder(compat);
 	const supportsImages = isOpenAICompletionsVisionSupported(model);
 	const supportsAudio = model.input.includes("audio");
+	const supportsVideo = sendsVideoInputOnWire(model);
 
 	const maxNormalizedToolCallIdLength = compat.requiresMistralToolIds
 		? 9
@@ -2872,7 +2998,7 @@ export function convertMessages(
 			} else {
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content, true)) {
+				for (const item of flattenFallbackMediaBlocks(msg.content, { audio: true, video: supportsVideo })) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
@@ -2882,6 +3008,8 @@ export function convertMessages(
 						} satisfies ChatCompletionContentPartText);
 					} else if (item.type === "audio") {
 						content.push(convertCompletionsAudio(item, supportsAudio));
+					} else if (item.type === "video") {
+						content.push(convertCompletionsVideo(item));
 					} else if (supportsImages) {
 						if (isUnresolvedBlobRef(item.data) && !item.url) {
 							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
@@ -3217,26 +3345,30 @@ export function convertMessages(
 		} else if (msg.role === "toolResult") {
 			// Tool messages only carry text. Hoist media after the contiguous batch.
 			const mediaBlocks: ChatCompletionContentPart[] = [];
-			let hasAudioAttachments = false;
+			let hasClips = false;
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
 				const textBlocks: string[] = [];
 				let hasImages = false;
-				for (const block of toolMsg.content) {
+				for (const block of flattenFallbackMediaBlocks(toolMsg.content, { audio: true, video: supportsVideo })) {
 					if (block.type === "text") {
 						textBlocks.push(block.text);
+					} else if (block.type === "video") {
+						hasClips = true;
+						mediaBlocks.push(convertCompletionsVideo(block));
+						textBlocks.push("(video attached in following user message)");
 					} else if (block.type === "audio") {
 						const part = convertCompletionsAudio(block, supportsAudio);
 						if (part.type === "input_audio") {
-							hasAudioAttachments = true;
+							hasClips = true;
 							mediaBlocks.push(part);
 							textBlocks.push("(audio attached in following user message)");
 						} else {
 							textBlocks.push(part.text);
 						}
-					} else if (block.type === "image") {
+					} else {
 						hasImages = true;
 						if (!supportsImages) continue;
 						if (isUnresolvedBlobRef(block.data) && !block.url) {
@@ -3293,9 +3425,7 @@ export function convertMessages(
 					content: [
 						{
 							type: "text",
-							text: hasAudioAttachments
-								? "Attached media from tool result:"
-								: "Attached image(s) from tool result:",
+							text: hasClips ? "Attached media from tool result:" : "Attached image(s) from tool result:",
 						},
 						...mediaBlocks,
 					],
