@@ -630,11 +630,11 @@ export class RpcClient {
 	 * Subscribe to agent events.
 	 */
 	onEvent(listener: RpcEventListener): () => void {
-		this.#eventListeners.push(listener);
+		this.#eventListeners = [...this.#eventListeners, listener];
 		return () => {
 			const index = this.#eventListeners.indexOf(listener);
 			if (index !== -1) {
-				this.#eventListeners.splice(index, 1);
+				this.#eventListeners = this.#eventListeners.toSpliced(index, 1);
 			}
 		};
 	}
@@ -643,11 +643,11 @@ export class RpcClient {
 	 * Subscribe to all top-level session events, including non-core session state events.
 	 */
 	onSessionEvent(listener: RpcSessionEventListener): () => void {
-		this.#sessionEventListeners.push(listener);
+		this.#sessionEventListeners = [...this.#sessionEventListeners, listener];
 		return () => {
 			const index = this.#sessionEventListeners.indexOf(listener);
 			if (index !== -1) {
-				this.#sessionEventListeners.splice(index, 1);
+				this.#sessionEventListeners = this.#sessionEventListeners.toSpliced(index, 1);
 			}
 		};
 	}
