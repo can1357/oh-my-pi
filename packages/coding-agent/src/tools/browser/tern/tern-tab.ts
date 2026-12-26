@@ -1639,8 +1639,8 @@ export class TernTab implements InProcessRunTab {
 				const changed = committed || events.some(event => event.type === "url");
 				// Leaving a page, by this navigation or its own redirect, cuts off its unfinished frames, which ends
 				// its load: that `loaded` comes before the next page's commit, whose own `loaded` follows it.
-				const commit = events.findLastIndex(event => event.type === "committed");
-				const ofDocument = commit < 0 ? [] : events.slice(commit);
+				const commitIndex = events.findLastIndex(event => event.type === "committed");
+				const ofDocument = commitIndex < 0 ? [] : events.slice(commitIndex);
 				const loadEvent = ofDocument.some(event => event.type === "loaded");
 				let loaded = loadEvent;
 				if (!loaded && iteration % 4 === 0) {
