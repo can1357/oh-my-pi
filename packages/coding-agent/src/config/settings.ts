@@ -3497,6 +3497,10 @@ export class Settings {
 		delete raw["inspect_image.mode"];
 		delete raw["inspect_image.timeoutMs"];
 
+		// Legacy images.questionRouting and images.describeForTextModels stay on
+		// their own keys. Routing resolves them independently so an attachment
+		// opt-in cannot override active-only reads, and a read-only auto opt-in
+		// cannot authorize attachment uploads.
 		const taskObj = raw.task as Record<string, unknown> | undefined;
 		const isolationObj = taskObj?.isolation as Record<string, unknown> | undefined;
 

@@ -1162,7 +1162,7 @@ export const cfgImagesQuestionRouting = register({
 		group: "Execution",
 		label: "Image Question Routing",
 		description:
-			"Which model answers read's ?q= image questions. Auto tries the vision role, the default role and the active model, then any available vision model, possibly on another provider. Active only uses the active model and fails if it cannot read images.",
+			"Legacy control for read's ?q= image questions. Prefer images.fallbackRouting. Auto maps to catalog search for ?q= when fallbackRouting is unset. Active only uses the active model and fails if it cannot read images. Attachment descriptions ignore this key.",
 		options: [
 			{
 				value: "auto",

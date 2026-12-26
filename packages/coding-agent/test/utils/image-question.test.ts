@@ -31,9 +31,14 @@ function makeProxyModel(id: string, compat?: ModelSpec["compat"]): Model<Api> {
 	} as ModelSpec);
 }
 
-function makeSession(active: Model<Api>, available: Model<Api>[], settings = Settings.isolated()): ToolSession {
+function makeSession(
+	active: Model<Api>,
+	available: Model<Api>[],
+	settings = Settings.isolated({ "images.fallbackRouting": "auto" }),
+): ToolSession {
 	return {
 		settings,
+		hasUI: false,
 		modelRegistry: {
 			getAvailable: () => {
 				if (cfgOffline.get(settings)) throw new Error("Offline mode read every provider's catalog");
@@ -49,11 +54,11 @@ function makeSession(active: Model<Api>, available: Model<Api>[], settings = Set
 }
 
 describe("resolveImageQuestionModel wire truth (#9697)", () => {
-	it("skips a wire-stripped model that declares image input, throwing when nothing else can see", () => {
+	it("skips a wire-stripped model that declares image input, throwing when nothing else can see", async () => {
 		const stripped = makeProxyModel("deepseek-v4-flash", { stripImageInput: true });
 		const vision = makeProxyModel("qwen-vl", { stripImageInput: false });
-		expect(resolveImageQuestionModel(makeSession(stripped, [stripped, vision])).model.id).toBe("qwen-vl");
-		expect(() => resolveImageQuestionModel(makeSession(stripped, [stripped]))).toThrow(
+		expect((await resolveImageQuestionModel(makeSession(stripped, [stripped, vision]))).model.id).toBe("qwen-vl");
+		await expect(resolveImageQuestionModel(makeSession(stripped, [stripped]))).rejects.toThrow(
 			"Resolved model myproxy/deepseek-v4-flash does not support image input.",
 		);
 	});
@@ -63,26 +68,34 @@ describe("resolveImageQuestionModel offline mode", () => {
 	const textOnly = makeProxyModel("deepseek-v4-flash", { stripImageInput: true });
 	const elsewhere = { ...makeProxyModel("elsewhere-vl"), provider: "elsewhere" };
 
-	it("keeps the question on the active model's provider, over the vision role", () => {
+	it("keeps the question on the active model's provider, over the vision role", async () => {
 		const sameProvider = makeProxyModel("qwen-vl");
-		const settings = Settings.isolated({ "models.offline": true, modelRoles: { vision: "elsewhere/elsewhere-vl" } });
-		const resolved = resolveImageQuestionModel(makeSession(textOnly, [textOnly, elsewhere, sameProvider], settings));
+		const settings = Settings.isolated({
+			"models.offline": true,
+			"images.fallbackRouting": "auto",
+			modelRoles: { vision: "elsewhere/elsewhere-vl" },
+		});
+		const resolved = await resolveImageQuestionModel(
+			makeSession(textOnly, [textOnly, elsewhere, sameProvider], settings),
+		);
 		expect(`${resolved.model.provider}/${resolved.model.id}`).toBe("myproxy/qwen-vl");
 	});
 
-	it("refuses with the offline error when only another provider can see images", () => {
-		const settings = Settings.isolated({ "models.offline": true });
-		expect(() => resolveImageQuestionModel(makeSession(textOnly, [textOnly, elsewhere], settings))).toThrow(
+	it("refuses with the offline error when only another provider can see images", async () => {
+		const settings = Settings.isolated({ "models.offline": true, "images.fallbackRouting": "auto" });
+		await expect(resolveImageQuestionModel(makeSession(textOnly, [textOnly, elsewhere], settings))).rejects.toThrow(
 			/models\.offline/,
 		);
 		// An aggregator lists the active model under its own provider; its name still matches the active model string.
 		const active = { ...makeProxyModel("claude-v"), provider: "anthropic" };
 		const aggregated = { ...makeProxyModel("anthropic/claude-v"), provider: "openrouter" };
-		expect(() => resolveImageQuestionModel(makeSession(active, [aggregated], settings))).toThrow(/models\.offline/);
+		await expect(resolveImageQuestionModel(makeSession(active, [aggregated], settings))).rejects.toThrow(
+			/models\.offline/,
+		);
 		// No active model and nothing available: still the offline error, not the generic empty-catalog one.
 		const empty = makeSession(textOnly, [], settings);
 		empty.getActiveModel = () => undefined;
-		expect(() => resolveImageQuestionModel(empty)).toThrow(/models\.offline/);
+		await expect(resolveImageQuestionModel(empty)).rejects.toThrow(/models\.offline/);
 	});
 });
 

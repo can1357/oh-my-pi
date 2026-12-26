@@ -28,6 +28,8 @@
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
 - On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
+- `read <image>?q=` now picks the cheapest allowed vision model in `auto` mode, matching attachment descriptions, instead of the first catalog row ([#23759](https://github.com/can1357/oh-my-pi/issues/23759), [#24238](https://github.com/can1357/oh-my-pi/pull/24238) by [@GrampHoang](https://github.com/GrampHoang)).
+
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
@@ -56,6 +58,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- Image attachments and `read <image>?q=` now stay on the models you chose unless you set `images.fallbackRouting` to `auto`; unchosen vision models are no longer billed by default ([#23759](https://github.com/can1357/oh-my-pi/issues/23759), [#24238](https://github.com/can1357/oh-my-pi/pull/24238) by [@GrampHoang](https://github.com/GrampHoang)).
 
 ## [19.8.14] - 2026-12-24
 

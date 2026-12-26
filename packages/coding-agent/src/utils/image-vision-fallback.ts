@@ -22,7 +22,6 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
-import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { extractTextContent } from "../commit/utils";
@@ -40,6 +39,11 @@ import { cfgImagesBlockImages } from "../modes/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { cfgImagesDescribeForTextModels } from "../session/settings";
+import {
+	resolveImageFallbackModels,
+	resolveImagesFallbackRouting,
+	selectCheapestVisionModel,
+} from "./image-fallback-routing";
 import describeUserPrompt from "../prompts/tools/image-attachment-describe.md" with { type: "text" };
 import describeSystemPrompt from "../prompts/tools/image-attachment-describe-system.md" with { type: "text" };
 import offlineNoVisionTemplate from "../prompts/tools/image-attachment-offline.md" with { type: "text" };
@@ -48,7 +52,7 @@ import offlineNoVisionTemplate from "../prompts/tools/image-attachment-offline.m
 const ONESHOT_KIND = "image_attachment_describe";
 
 const NO_VISION_MODEL_NOTE =
-	"[No vision-capable model is configured, so this image could not be described automatically. " +
+	"[None of the models you chose have vision capabilities, so this image could not be described automatically. " +
 	"The image was saved; configure a vision model role (modelRoles.vision) and read the saved image with ?q=<question> to analyze it.]";
 
 const DESCRIPTION_UNAVAILABLE_NOTE =
@@ -131,15 +135,21 @@ function formatImageBlock(localUrl: string, description: string): string {
 	return `<image path="${localUrl}">\n${description}\n</image>`;
 }
 
+function descriptionCachePath(localRoot: string, image: ImageContent): string {
+	return path.join(localRoot, `${imageFileName(image)}.description.md`);
+}
+
 /**
  * Resolve a vision-capable model, honoring explicit roles and the active model
- * before choosing the least expensive priced vision model as a last resort.
- * Offline mode (`models.offline`) keeps every candidate on the active model's provider.
+ * before a routing-controlled catalog fallback. Default `configured` never
+ * bills an unchosen model. Offline mode (`models.offline`) keeps every
+ * candidate on the active model's provider. `enabledModels` scopes the pool.
  */
-function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | undefined {
-	const available = cfgOffline.get(deps.settings)
-		? deps.modelRegistry.getAvailableForProviders(new Set([deps.activeModel.provider]))
-		: deps.modelRegistry.getAvailable();
+async function resolveVisionModel(deps: DescribeAttachedImagesDeps): Promise<Model<Api> | undefined> {
+	const available = await resolveImageFallbackModels(deps.modelRegistry, deps.settings, {
+		offline: cfgOffline.get(deps.settings),
+		activeProvider: deps.activeModel.provider,
+	});
 	if (available.length === 0) return undefined;
 	const preferences = getModelMatchPreferences(deps.settings);
 	const resolvePattern = (pattern: string | undefined): Model<Api> | undefined => {
@@ -151,22 +161,8 @@ function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | unde
 	const preferred = resolvePattern("@vision") ?? resolvePattern("@default") ?? resolvePattern(deps.activeModelString);
 	if (preferred) return preferred;
 
-	let cheapest: Model<Api> | undefined;
-	let cheapestPrice = Number.POSITIVE_INFINITY;
-	let firstImageModel: Model<Api> | undefined;
-	for (const model of available) {
-		if (!sendsImageInputOnWire(model)) continue;
-		firstImageModel ??= model;
-		// Rows without a rate card rank last; a declared free row prices at 0.
-		if (getModelPricingStatus(model) === "unknown") continue;
-		const cost = getEffectiveTokenCost(model.cost);
-		const price = cost.input + cost.output;
-		if (price < cheapestPrice) {
-			cheapest = model;
-			cheapestPrice = price;
-		}
-	}
-	return cheapest ?? firstImageModel;
+	if (resolveImagesFallbackRouting(deps.settings) !== "auto") return undefined;
+	return selectCheapestVisionModel(available);
 }
 
 /** Run one vision-description round-trip; returns trimmed text or `null` on any failure. */
@@ -232,29 +228,36 @@ interface ImageDescription {
 /** Describes images for one text-only model: resolves the vision model once, then each image on demand. */
 interface ImageDescriber {
 	/** Whether a vision request can be made now. */
-	canRequest(): boolean;
+	canRequest(): Promise<boolean>;
 	describe(image: ImageContent, signal?: AbortSignal): Promise<ImageDescription>;
 }
 
 async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<ImageDescriber> {
 	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
-	const visionModel = resolveVisionModel(deps);
-	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
-	const canRequest = () => Boolean(visionModel && apiKey) && !deps.costGate?.check();
+	let visionModel: Promise<Model<Api> | undefined> | undefined;
+	let apiKey: Promise<string | undefined> | undefined;
+	const getVisionModel = () => (visionModel ??= resolveVisionModel(deps));
+	const getApiKey = (model: Model<Api>) => (apiKey ??= deps.modelRegistry.getApiKey(model, deps.sessionId));
+	const canRequest = async () => {
+		const model = await getVisionModel();
+		return Boolean(model && (await getApiKey(model))) && !deps.costGate?.check();
+	};
 	const describe = async (image: ImageContent, signal?: AbortSignal): Promise<ImageDescription> => {
 		const localUrl = await saveImage(image, localRoot);
 		// Kept beside the saved image, so a resumed session does not pay for the description again.
-		const saved = path.join(localRoot, `${imageFileName(image)}.description.md`);
+		const saved = descriptionCachePath(localRoot, image);
 		try {
 			const description = (await Bun.file(saved).text()).trim();
 			if (description) return { text: formatImageBlock(localUrl, description), outcome: "described" };
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
-		if (!visionModel || !apiKey) {
+		const model = await getVisionModel();
+		const key = model ? await getApiKey(model) : undefined;
+		if (!model || !key) {
 			const note =
-				!visionModel && cfgOffline.get(deps.settings)
+				!model && cfgOffline.get(deps.settings)
 					? prompt.render(offlineNoVisionTemplate, { provider: deps.activeModel.provider }).trim()
 					: NO_VISION_MODEL_NOTE;
 			return { text: formatImageBlock(localUrl, note), outcome: "unrequested" };
@@ -262,8 +265,10 @@ async function createImageDescriber(deps: DescribeAttachedImagesDeps): Promise<I
 		if (deps.costGate?.check()) {
 			return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "unrequested" };
 		}
-		const description = await describeImage(image, visionModel, deps, telemetry, signal);
-		if (!description) return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "failed" };
+		const description = await describeImage(image, model, deps, telemetry, signal);
+		if (!description) {
+			return { text: formatImageBlock(localUrl, DESCRIPTION_UNAVAILABLE_NOTE), outcome: "failed" };
+		}
 		// Losing the saved copy only costs a resumed session another request; keep the paid-for description.
 		await Bun.write(saved, description).catch(err =>
 			logger.warn("could not save image description", { error: toError(err).message }),

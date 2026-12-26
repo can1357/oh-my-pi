@@ -17,9 +17,14 @@ import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort 
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import type { LoadedImageInput } from "./image-loading";
+import {
+	resolveImageFallbackModels,
+	resolveImageQuestionRouting,
+	selectCheapestVisionModel,
+} from "./image-fallback-routing";
 
 import { cfgImagesBlockImages } from "../modes/settings";
-import { cfgImagesQuestionRouting, cfgImagesQuestionTimeoutMs } from "../tools/settings";
+import { cfgImagesQuestionTimeoutMs } from "../tools/settings";
 
 /** Vision-capable model selected for an explicit image question. */
 export interface ResolvedImageQuestionModel {
@@ -36,12 +41,15 @@ export interface ImageQuestionResult {
 
 /**
  * Resolve the vision model used by `read <image>?q=<question>`. Offline mode
- * (`models.offline`) keeps every candidate on the active model's provider;
- * `images.questionRouting: active` allows only the active model.
+ * (`models.offline`) keeps every candidate on the active model's provider.
+ * Default `images.fallbackRouting: configured` uses only `@vision`, `@default`,
+ * and the active model. Legacy `images.questionRouting: active` still allows
+ * only the active model.
  */
-export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQuestionModel {
+export async function resolveImageQuestionModel(session: ToolSession): Promise<ResolvedImageQuestionModel> {
 	const activeModelPattern = session.getActiveModelString?.() ?? session.getModelString?.();
-	if (cfgImagesQuestionRouting.get(session.settings) === "active") {
+	const routing = resolveImageQuestionRouting(session.settings);
+	if (routing === "active") {
 		const active = session.getActiveModel?.();
 		if (!active) {
 			throw new ToolError(
@@ -66,12 +74,15 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	const offlineProvider = offline ? session.getActiveModel?.()?.provider : undefined;
 	let availableModels: Model<Api>[] = [];
 	if (!offline) {
-		availableModels = modelRegistry.getAvailable();
+		availableModels = await resolveImageFallbackModels(modelRegistry, session.settings, { offline: false });
 		if (availableModels.length === 0) {
 			throw new ToolError("No models available for image questions.");
 		}
 	} else if (offlineProvider) {
-		availableModels = modelRegistry.getAvailableForProviders(new Set([offlineProvider]));
+		availableModels = await resolveImageFallbackModels(modelRegistry, session.settings, {
+			offline: true,
+			activeProvider: offlineProvider,
+		});
 	}
 
 	const matchPreferences = getModelMatchPreferences(session.settings);
@@ -92,11 +103,10 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 		}
 	}
 
-	const activeProvider = resolvePattern(activeModelPattern)?.provider;
-	model ??= availableModels.find(
-		candidate => candidate.provider === activeProvider && sendsImageInputOnWire(candidate),
-	);
-	model ??= availableModels.find(candidate => sendsImageInputOnWire(candidate));
+	if (!model && routing === "auto") {
+		model = selectCheapestVisionModel(availableModels);
+	}
+
 	if (!model && offline) {
 		throw new ToolError(
 			offlineProvider
@@ -106,6 +116,13 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	}
 	if (!model) {
 		const textOnly = resolvePattern("@vision") ?? resolvePattern("@default") ?? resolvePattern(activeModelPattern);
+		if (routing === "configured") {
+			throw new ToolError(
+				textOnly
+					? `None of the models you chose have vision capabilities (${textOnly.provider}/${textOnly.id} cannot see images). Set modelRoles.vision to a vision-capable model, or set images.fallbackRouting to auto.`
+					: "None of the models you chose have vision capabilities. Set modelRoles.vision to a vision-capable model, or set images.fallbackRouting to auto.",
+			);
+		}
 		if (!textOnly) throw new ToolError("Unable to resolve a model for image questions.");
 		throw new ToolError(
 			`Resolved model ${textOnly.provider}/${textOnly.id} does not support image input. Configure a vision-capable model for modelRoles.vision.`,
@@ -131,7 +148,7 @@ export async function askImageQuestion(
 	}
 
 	const { model, selectedPattern } = resolved;
-	const useSessionKey = cfgImagesQuestionRouting.get(session.settings) === "active" && session.getApiKey;
+	const useSessionKey = resolveImageQuestionRouting(session.settings) === "active" && session.getApiKey;
 	if (!useSessionKey && !session.modelRegistry) {
 		throw new ToolError("Model registry is unavailable for image questions.");
 	}

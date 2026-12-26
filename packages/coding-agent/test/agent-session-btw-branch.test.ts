@@ -62,7 +62,7 @@ interface BtwOptions {
 /** A seeded session (persisted unless `inMemory`) whose text-only requests get images described as "A red square.". */
 async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
 	const registry = createTestRegistry();
-	const settings = Settings.isolated({ "compaction.enabled": false });
+	const settings = Settings.isolated({ "compaction.enabled": false, "images.fallbackRouting": "auto" });
 	const descriptions = createTestImageDescriptions({
 		...registry,
 		settings,

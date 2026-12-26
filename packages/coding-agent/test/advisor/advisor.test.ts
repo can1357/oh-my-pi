@@ -861,7 +861,7 @@ describe("advisor", () => {
 					getApiKey: async () => "test-key",
 					resolver: () => async () => "test-key",
 				} as unknown as ImageDescriptionDeps["modelRegistry"],
-				settings: Settings.isolated(),
+				settings: Settings.isolated({ "images.fallbackRouting": "auto" }),
 				localProtocolOptions: { getArtifactsDir: () => artifactsDir, getSessionId: () => "advisor-image" },
 				completeImpl: (async () => assistant("a single red pixel")) as unknown as typeof completeSimple,
 			}));
