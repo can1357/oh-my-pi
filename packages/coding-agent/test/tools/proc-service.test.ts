@@ -601,25 +601,33 @@ describe("bash services via proc://", () => {
 	});
 
 	it.each([
-		{ when: "failed before readiness", unit: { state: "failed", exitCode: 7 }, log: "missing config", isError: true },
+		{
+			when: "failed before readiness",
+			unit: { state: "failed", exitCode: 7 },
+			ready: { log: "READY" },
+			log: "missing config",
+			isError: true,
+		},
 		{
 			when: "failed after readiness",
 			unit: { state: "failed", exitCode: 7, readyAt: 1 },
+			ready: { log: "READY" },
 			log: "READY",
 			isError: false,
 		},
 		{
 			when: "exited cleanly before readiness",
 			unit: { state: "exited", exitCode: 0 },
+			ready: { log: "READY" },
 			log: "forked",
 			isError: false,
 		},
 		{
 			when: "failed with no ready check",
 			unit: { state: "failed" },
+			ready: undefined,
 			log: "spawn failed",
 			isError: false,
-			probe: false,
 		},
 	] as const)("reports a service that $when with isError $isError", async row => {
 		const unit = serviceUnit("brief", row.unit);
@@ -633,7 +641,7 @@ describe("bash services via proc://", () => {
 			const result = await new BashTool(toolSession()).execute("brief", {
 				name: "brief",
 				command: "./serve",
-				ready: "probe" in row ? undefined : { log: "READY" },
+				ready: row.ready,
 			});
 			expect(result.isError === true).toBe(row.isError);
 			expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain(row.log);
