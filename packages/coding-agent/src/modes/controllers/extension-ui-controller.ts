@@ -2039,6 +2039,11 @@ export class ExtensionUiController {
 		return promise;
 	}
 
+	/** Whether a dialog is presented, so that one asked for now would wait unshown behind it; see `#presentDialog`. */
+	get dialogPresented(): boolean {
+		return this.#dialogActive;
+	}
+
 	#advanceDialogQueue(): void {
 		this.#dialogQueue.shift()?.();
 	}

@@ -5,7 +5,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { cfgEditStreamingAbort } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { Extension, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -287,6 +287,77 @@ describe("Fork from here", () => {
 
 		expect(h.session.isStreaming).toBe(false);
 		expect(s.forked()).toBe(true);
+	});
+
+	it.each<[string, string, string, (ui: ExtensionUIContext, signal?: AbortSignal) => Promise<unknown> | undefined]>([
+		[
+			"a tool approval",
+			"Allow probe",
+			"escape",
+			(ui, signal) => ui.approve?.({ full: "Allow probe", compact: "Allow probe" }, { signal }),
+		],
+		[
+			"an ask",
+			"Which way?",
+			"enter",
+			(ui, signal) =>
+				ui.askDialog?.([{ id: "way", question: "Which way?", options: [{ label: "Left" }, { label: "Right" }] }], {
+					signal,
+				}),
+		],
+	])("says at once that %s has to be answered first, and asks once it is", async (_dialog, title, key, open) => {
+		replies = [{ content: ["one"] }, { content: [{ type: "toolCall", name: "probe", arguments: {} }] }];
+		const s = await start();
+		const probe = stubTool("probe", async (_id, _params, signal) => {
+			await open(h.mode.getToolUIContext()!, signal);
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+		h.session.agent.setTools([probe]);
+		const { turn } = await run("second prompt");
+		const shown = (screen: string[]) => screen.some(row => row.includes(title));
+		await h.term.waitFor(shown, 2000);
+		const status = vi.spyOn(h.mode, "showStatus");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await h.term.settle();
+		expect(status).toHaveBeenCalledTimes(1);
+		await fork;
+		expect(shown(h.term.screen())).toBe(true);
+		expect(h.session.isStreaming).toBe(true);
+		expect(s.forked()).toBe(false);
+
+		// Nothing was left waiting behind the dialog, and the same turn can be asked about after it.
+		h.term.press(key);
+		await modelReached(calls);
+		await h.term.settle();
+		expect(asked(h.term.screen())).toBe(false);
+		const again = s.fork();
+		await questionOpens();
+		h.term.press("enter");
+		await again;
+		await turn;
+		expect(s.forked()).toBe(true);
+	});
+
+	it("asks once when the action is chosen again while its question is open", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		await run("second prompt");
+		const status = vi.spyOn(h.mode, "showStatus");
+
+		const fork = s.fork();
+		await questionOpens();
+		const again = s.fork();
+		await h.term.settle();
+		expect(status).toHaveBeenCalledTimes(1);
+		h.term.press("escape");
+		await Promise.all([fork, again]);
+		await h.term.settle();
+
+		expect(asked(h.term.screen())).toBe(false);
+		expect(h.session.isStreaming).toBe(true);
+		expect(s.forked()).toBe(false);
 	});
 
 	it("takes the question down with its turn", async () => {

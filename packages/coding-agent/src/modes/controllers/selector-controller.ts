@@ -2023,6 +2023,11 @@ export class SelectorController {
 				this.ctx.showStatus("Nothing to stop yet. Choose Fork from here again in a moment");
 				return;
 			}
+			// The question would wait unseen behind an open dialog, or take a picker's place.
+			if (this.ctx.isDialogPresented || this.ctx.editorAreaDialogOpen()) {
+				this.ctx.showStatus("Answer or close the open prompt first, then choose Fork from here again");
+				return;
+			}
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork from here?",
 				"This stops the running turn.",
