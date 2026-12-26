@@ -164,6 +164,7 @@ globals.chrome = {
 		onStartup: event("runtimeOnStartup"),
 		onConnect: event("runtimeOnConnect"),
 		onMessage: event("runtimeOnMessage"),
+		onMessageExternal: event("runtimeOnMessageExternal"),
 	},
 	action: {
 		onClicked: event("actionClicked"),

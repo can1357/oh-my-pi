@@ -11,6 +11,7 @@ import { onForeignFramesHidden } from "../foreign-frames";
 import { attachmentEnded } from "./attachments";
 import { broadcastRelayEvent } from "./relay";
 import { snapshot } from "./tabs";
+import { forgetYielded } from "./yielded-tabs";
 
 /** Pairs the downloads driven tabs' pages report with Chrome's download items. */
 const downloads = new DownloadPairing();
@@ -283,6 +284,6 @@ export function installRelayEvents(): void {
 	});
 
 	chrome.tabs.onRemoved.addListener(tabId => {
-		broadcastRelayEvent({ t: "tabRemoved", tabId });
+		if (!forgetYielded(tabId)) broadcastRelayEvent({ t: "tabRemoved", tabId });
 	});
 }

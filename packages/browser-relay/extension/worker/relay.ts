@@ -34,6 +34,7 @@ import {
 import { RelayCalls } from "./calls";
 import { ensureBrowserSession, ensureInstanceId } from "./identity";
 import { snapshot } from "./tabs";
+import { isYielded, yieldedTabsLoaded } from "./yielded-tabs";
 
 /**
  * The omp version that installed this script, declared by the line the installer puts above it
@@ -150,11 +151,15 @@ async function setBadge(connected: boolean): Promise<void> {
 	}
 }
 
-/** The hello `origin` opens with; it adopts the attachments it reports (`adoptOrphans`). */
-async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
+/**
+ * Prepare the hello `origin` opens with. Call the result right before sending: it leaves out the tabs yielded by then
+ * and adopts the attachments it reports (`adoptOrphans`).
+ */
+async function prepareHello(origin: Link): Promise<() => ExtToRelayMessage> {
 	const [tabs, targets] = await Promise.all([
 		chrome.tabs.query({}),
 		chrome.debugger.getTargets(),
+		yieldedTabsLoaded(),
 	]);
 	const snapshots: TabSnapshot[] = [];
 	for (const tab of tabs) {
@@ -166,10 +171,12 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 		chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"),
 	);
 	const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
-	return {
+	const instanceId = await ensureInstanceId();
+	const browserSession = await ensureBrowserSession();
+	return () => ({
 		t: "hello",
-		instanceId: await ensureInstanceId(),
-		browserSession: await ensureBrowserSession(),
+		instanceId,
+		browserSession,
 		userAgent: navigator.userAgent,
 		browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
 		discardedTabsProtocol: 1, // Keep in sync with the relay protocol version.
@@ -184,10 +191,13 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 			chrome.downloads === undefined ? undefined : DOWNLOADS_PROTOCOL_VERSION,
 		overlayProtocol: OVERLAY_PROTOCOL_VERSION,
 		panelProtocol: PANEL_PROTOCOL_VERSION,
-		tabs: snapshots,
-		// Last, right before the hello goes out: another link may have taken a tab meanwhile.
-		attachedTabIds: adoptOrphans(owned, origin),
-	};
+		tabs: snapshots.filter(snap => !isYielded(snap.tabId)),
+		// Another link may have taken a tab meanwhile.
+		attachedTabIds: adoptOrphans(
+			owned.filter(tabId => !isYielded(tabId)),
+			origin,
+		),
+	});
 }
 
 function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRelayMessage) => void): void {
@@ -238,8 +248,10 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 
 const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
 
-/** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
+/** Forward browser lifecycle events to each bridge tracking this Chrome profile, except those of yielded tabs. */
 export function broadcastRelayEvent(message: ExtToRelayMessage): void {
+	const tabId = "tab" in message ? message.tab.tabId : "tabId" in message ? message.tabId : undefined;
+	if (tabId !== undefined && isYielded(tabId)) return;
 	post(message);
 	for (const send of chatLinks) send(message);
 }
@@ -259,10 +271,10 @@ export function connectChatRelay(port: chrome.runtime.Port): { receive(line: str
 		origin.close("chat relay disconnected");
 		chatLinks.delete(send);
 	};
-	void buildHello(origin).then(hello => {
+	void prepareHello(origin).then(hello => {
 		if (!origin.open) return;
 		chatLinks.add(send);
-		send(hello);
+		send(hello());
 	}).catch(() => port.disconnect());
 	return { receive: line => handleRelayLine(line, origin, send), close };
 }
@@ -276,8 +288,8 @@ function linked(): void {
 	const epoch = new Link();
 	link = epoch;
 	void setBadge(true);
-	void buildHello(epoch).then((hello) => {
-		if (link !== epoch || !post(hello)) return;
+	void prepareHello(epoch).then((hello) => {
+		if (link !== epoch || !post(hello())) return;
 		// A new link starts idle; tell the relay right away when it isn't.
 		if (busyReasons.size > 0) post({ t: "busy", busy: true });
 	});
