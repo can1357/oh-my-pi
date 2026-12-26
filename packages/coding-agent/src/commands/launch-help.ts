@@ -197,6 +197,10 @@ export const launchHelp = {
 			description:
 				"Stop sending model requests once the session's spend reaches this many USD; requests already in flight can finish past it (print mode exits 3)",
 		}),
+		"max-tool-calls": Flags.string({
+			description:
+				"Stop the session once cumulative tool calls (including batched, eval-bridged, and MCP calls) reach this count",
+		}),
 		"auto-approve": Flags.boolean({
 			aliases: ["yolo"],
 			description: "Auto-approve all tool calls (skip approval prompts)",

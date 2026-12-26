@@ -98,6 +98,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		createToolCommandHandler({
 			session,
 			toolCallId,
+			budgetParentToolCallId: options.parentToolCallId,
 			signal,
 			context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
 			onDispatch: dispatch => {

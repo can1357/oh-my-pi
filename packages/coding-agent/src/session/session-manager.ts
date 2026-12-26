@@ -594,7 +594,7 @@ function inheritedMarkerWithin(
  * copied entries). Derived sessions carry the result as their header marker, so the prefix survives a
  * branch that drops the boundary itself.
  */
-function inheritedPrefixEnd(marker: string | undefined, entries: readonly SessionEntry[]): string | undefined {
+export function inheritedPrefixEnd(marker: string | undefined, entries: readonly SessionEntry[]): string | undefined {
 	if (marker !== undefined) return marker;
 	let previous: string | undefined;
 	let end: string | undefined;

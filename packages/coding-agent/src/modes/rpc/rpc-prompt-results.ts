@@ -18,8 +18,9 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { toError } from "@oh-my-pi/pi-utils";
-import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
+import { type AgentSessionEvent, PromptDroppedError, type SessionCapRefusal } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
+import type { ToolCallBudgetRefusal } from "../../session/tool-call-budget";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
@@ -53,6 +54,8 @@ interface OpenPrompt {
 	ownRunStarted: boolean;
 	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
 	refusalAtBegin: CostCapRefusal | undefined;
+	/** The tool-call budget's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
+	budgetRefusalAtBegin: ToolCallBudgetRefusal | undefined;
 }
 
 /**
@@ -80,10 +83,12 @@ export class RpcPromptResults {
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
+	readonly #toolCallBudgetRefusal: (() => ToolCallBudgetRefusal | undefined) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
 	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
 	#refusalAtRunStart: CostCapRefusal | undefined;
+	#budgetRefusalAtRunStart: ToolCallBudgetRefusal | undefined;
 
 	/**
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
@@ -103,6 +108,7 @@ export class RpcPromptResults {
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
+			toolCallBudgetRefusal?: () => ToolCallBudgetRefusal | undefined;
 			isQueued?: (message: AgentMessage) => boolean;
 			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
@@ -112,6 +118,7 @@ export class RpcPromptResults {
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
+		this.#toolCallBudgetRefusal = hooks?.toolCallBudgetRefusal;
 		this.#isQueued = hooks?.isQueued;
 		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
@@ -123,6 +130,7 @@ export class RpcPromptResults {
 		this.#open.set(ticket, {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
+			budgetRefusalAtBegin: this.#toolCallBudgetRefusal?.(),
 			waiting: false,
 			ownRunStarted: false,
 		});
@@ -167,22 +175,27 @@ export class RpcPromptResults {
 			open.waiting = true;
 			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
 		} else {
-			// Idle with no run since acceptance: the cost gate refused the work, or an
+			// Idle with no run since acceptance: a session cap refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
 			// own drop goes through `dropped()` instead.
-			this.#report(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
+			this.#report(
+				ticket,
+				true,
+				this.#costCapOutcome(open.refusalAtBegin) ??
+					this.#toolCallBudgetOutcome(open.budgetRefusalAtBegin) ?? { status: "aborted" },
+			);
 			this.#settledWithoutRun?.();
 		}
 	}
 
 	/**
-	 * The prompt was dropped before it reached the agent: `aborted`, or `cost_cap`
-	 * when the cost gate refused its own dispatch. No run carries it, so a run
-	 * that starts or yields later is not its outcome.
+	 * The prompt was dropped before it reached the agent: `aborted`, or an error
+	 * outcome when the cost gate or tool-call budget refused its own dispatch.
+	 * No run carries it, so a run that starts or yields later is not its outcome.
 	 */
-	dropped(ticket: RpcPromptTicket, refusal?: CostCapRefusal): void {
+	dropped(ticket: RpcPromptTicket, refusal?: SessionCapRefusal): void {
 		if (!this.#open.has(ticket)) return;
-		this.#report(ticket, true, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
+		this.#report(ticket, true, refusal === undefined ? { status: "aborted" } : sessionCapOutcome(refusal));
 		this.#settledWithoutRun?.();
 	}
 
@@ -240,12 +253,16 @@ export class RpcPromptResults {
 		if (event.type === "agent_start") {
 			this.#agentStarts++;
 			this.#refusalAtRunStart = this.#costCapRefusal?.();
+			this.#budgetRefusalAtRunStart = this.#toolCallBudgetRefusal?.();
 			return;
 		}
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
-		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		// A request a session cap refused during this run is its outcome, whatever message ended it.
+		const outcome =
+			this.#costCapOutcome(this.#refusalAtRunStart) ??
+			this.#toolCallBudgetOutcome(this.#budgetRefusalAtRunStart) ??
+			runOutcome(event.messages);
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -277,6 +294,13 @@ export class RpcPromptResults {
 		return costCapOutcome(refusal);
 	}
 
+	/** The error outcome when the tool-call budget stopped the session after `since`. */
+	#toolCallBudgetOutcome(since: ToolCallBudgetRefusal | undefined): RunOutcome | undefined {
+		const refusal = this.#toolCallBudgetRefusal?.();
+		if (refusal === undefined || refusal === since) return undefined;
+		return toolCallBudgetOutcome(refusal);
+	}
+
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
 		if (!this.#open.delete(ticket)) return;
 		// A prompt command's response is written after the handler's remaining
@@ -299,6 +323,14 @@ export class RpcPromptResults {
 
 function costCapOutcome(refusal: CostCapRefusal): RunOutcome {
 	return { status: "error", error: { message: refusal.message, retryable: false, code: "cost_cap" } };
+}
+
+function toolCallBudgetOutcome(refusal: ToolCallBudgetRefusal): RunOutcome {
+	return { status: "error", error: { message: refusal.message, retryable: false } };
+}
+
+function sessionCapOutcome(refusal: SessionCapRefusal): RunOutcome {
+	return "spent" in refusal ? costCapOutcome(refusal) : toolCallBudgetOutcome(refusal);
 }
 
 /** Outcome of a run, read from its final assistant message. */

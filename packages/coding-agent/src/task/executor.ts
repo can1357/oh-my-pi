@@ -112,6 +112,7 @@ import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
+import { ToolCallBudgetError, type ToolCallBudgetRefusal } from "../session/tool-call-budget";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
@@ -3146,7 +3147,7 @@ class PromptDispatchError extends Error {}
 
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
-	return err instanceof PromptDispatchError || err instanceof CostCapError;
+	return err instanceof PromptDispatchError || err instanceof CostCapError || err instanceof ToolCallBudgetError;
 }
 
 /**
@@ -3203,11 +3204,16 @@ async function driveSessionToResult(
 	let error: string | undefined;
 	let aborted = false;
 	let abortReasonText: string | undefined;
-	// Cost-cap refusals are terminal: no retry or reminder can be sent until the cap is raised.
+	// Cost-cap and tool-call-budget refusals are terminal: no retry or reminder can be sent until the cap is raised.
 	const refusalBefore = session.costCapRefusal;
 	const costCapRefusal = (): CostCapRefusal | undefined => {
 		const refusal = session.costCapRefusal;
 		return refusal !== refusalBefore ? refusal : undefined;
+	};
+	const toolCallBudgetBefore = session.toolCallBudgetRefusal;
+	const toolCallBudgetRefusal = (): ToolCallBudgetRefusal | undefined => {
+		const refusal = session.toolCallBudgetRefusal;
+		return refusal !== toolCallBudgetBefore ? refusal : undefined;
 	};
 	const checkAbort = () => {
 		if (abortSignal.aborted) {
@@ -3243,6 +3249,8 @@ async function driveSessionToResult(
 			}
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
+			const budgetRefusal = toolCallBudgetRefusal();
+			if (budgetRefusal) throw new ToolCallBudgetError(budgetRefusal);
 			if (forceFinalYield) session.forcedFinalYield = false;
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
@@ -3308,7 +3316,8 @@ async function driveSessionToResult(
 				session,
 				structured,
 				yielded: () => monitor.yieldCalled(),
-				stopped: () => abortSignal.aborted,
+				stopped: () =>
+					abortSignal.aborted || costCapRefusal() !== undefined || toolCallBudgetRefusal() !== undefined,
 				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
 				send: async (reminder, promptOptions, final) => {
 					try {
@@ -3547,9 +3556,9 @@ async function driveSessionToResult(
 			exitCode = 1;
 		}
 
-		// The cap refused a request mid-run (the loop stops before the model call
+		// A session cap refused a request mid-run (the loop stops before the model call
 		// without throwing): its message is why the run produced no result.
-		const refusal = costCapRefusal();
+		const refusal = costCapRefusal() ?? toolCallBudgetRefusal();
 		if (!delivered && refusal && !aborted) {
 			exitCode = 1;
 			error ??= refusal.message;
@@ -3572,9 +3581,9 @@ async function driveSessionToResult(
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
+				// A cost-cap or tool-call-budget refusal is a reason for the parent, not a crash to diagnose.
 				error =
-					err instanceof CostCapError
+					err instanceof CostCapError || err instanceof ToolCallBudgetError
 						? err.message
 						: err instanceof Error
 							? err.stack || err.message

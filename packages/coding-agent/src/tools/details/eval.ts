@@ -60,6 +60,8 @@ export interface EvalCellResult {
 	statusEvents?: EvalStatusEvent[];
 	/** Evictable events dropped from the front of `statusEvents` (see {@link recordStatusEvent}). */
 	statusEventsElided?: number;
+	/** Number of eval-bridged tool calls admitted while this cell ran, for resume budget accounting. */
+	bridgedToolCalls?: number;
 }
 
 /** Tool result detail object surfaced to the UI/transcript. */

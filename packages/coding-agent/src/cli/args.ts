@@ -34,6 +34,7 @@ export interface Args extends TableFlagFields {
 	maxTime?: number;
 	warnCost?: number;
 	maxCost?: number;
+	maxToolCalls?: number;
 	thinking?: ConfiguredThinkingLevel;
 	serviceTier?: ServiceTierOpenAISettingValue;
 	resume?: string | true;

@@ -1926,3 +1926,21 @@ export const cfgSessionMaxCost = register({
 	default: undefined,
 	validate: validateCostThreshold("session.maxCost"),
 });
+
+/** Rejects a tool-call cap that is not a positive safe integer. */
+function validatePositiveInt(id: string): (raw: unknown) => void {
+	return raw => {
+		if (raw === undefined || raw === null || (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0)) {
+			return;
+		}
+		throw new Error(`Invalid ${id}: expected a positive integer tool-call count, got ${Bun.inspect(raw)}.`);
+	};
+}
+
+/** Cumulative tool calls at which omp stops the session; `--max-tool-calls` overrides it for one run. */
+export const cfgSessionMaxToolCalls = register({
+	id: "session.maxToolCalls",
+	type: "number",
+	default: undefined,
+	validate: validatePositiveInt("session.maxToolCalls"),
+});
