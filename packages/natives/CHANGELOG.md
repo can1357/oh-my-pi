@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed Windows takeover input that opens another window or dialog of the app (Ctrl+N in File Explorer), or closes the window you are in (Alt+F4), being reported as failed after it had worked ([#24489](https://github.com/can1357/oh-my-pi/pull/24489) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
 

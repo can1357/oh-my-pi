@@ -578,6 +578,43 @@ pub(super) fn process_id(hwnd: HWND) -> Option<u32> {
 	(pid != 0).then_some(pid)
 }
 
+/// An application's process and its visible top-level windows, minimized ones
+/// included, at one moment: those someone could switch to.
+pub(super) struct AppWindows {
+	process: u32,
+	shown:   Vec<HWND>,
+}
+
+impl AppWindows {
+	/// Those of the application that owns `window`, or `None` when it is gone
+	/// or the windows cannot be listed.
+	pub(super) fn of(window: HWND) -> Option<Self> {
+		unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
+			// SAFETY: `state` is the exposed address of the list owned by the
+			// enclosing call, which outlives this synchronous enumeration.
+			let app = unsafe { &mut *with_exposed_provenance_mut::<AppWindows>(state as usize) };
+			// SAFETY: IsWindowVisible validates the handle.
+			if process_id(window) == Some(app.process) && unsafe { IsWindowVisible(window) } != 0 {
+				app.shown.push(window);
+			}
+			1
+		}
+
+		let mut app = Self { process: process_id(window)?, shown: Vec::new() };
+		// SAFETY: `visit` runs only during this synchronous call and receives
+		// the address of `app`, which outlives it.
+		let listed =
+			unsafe { EnumWindows(Some(visit), (&raw mut app).expose_provenance() as LPARAM) };
+		(listed != 0).then_some(app)
+	}
+
+	/// Whether `window` is the application's and was not visible then, so
+	/// nobody could have switched to it.
+	pub(super) fn opened_since(&self, window: HWND) -> bool {
+		process_id(window) == Some(self.process) && !self.shown.contains(&window)
+	}
+}
+
 /// Refuses higher-integrity targets and unreadable tokens. An OS enqueue
 /// result is not evidence that a higher-integrity application consumed input.
 pub(super) fn uipi_block(hwnd: HWND) -> Option<String> {
@@ -1541,6 +1578,32 @@ pub(super) mod tests {
 		};
 		assert!(!hwnd.is_null());
 		hwnd
+	}
+
+	#[test]
+	fn only_a_window_shown_since_counts_as_opened() {
+		use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+		let show = |window| {
+			let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+			// SAFETY: this thread owns the window.
+			assert_ne!(unsafe { SetWindowPos(window, null_mut(), 0, 0, 0, 0, flags) }, 0);
+		};
+		let (open, hidden) = (popup(null_mut(), 0), popup(null_mut(), 0));
+		show(open);
+		let app = AppWindows::of(open).unwrap();
+		show(hidden);
+		let created = popup(null_mut(), 0);
+		assert!(!app.opened_since(open));
+		assert!(app.opened_since(hidden));
+		assert!(app.opened_since(created));
+		// SAFETY: GetDesktopWindow has no preconditions; the desktop is another
+		// process's window.
+		assert!(!app.opened_since(unsafe { GetDesktopWindow() }));
+		for window in [open, hidden, created] {
+			// SAFETY: this thread owns the window.
+			unsafe { DestroyWindow(window) };
+		}
 	}
 
 	#[test]
