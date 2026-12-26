@@ -44,7 +44,7 @@ Local credentials live in the active auth store (default: `~/.omp/agent/agent.db
 
 ### Credential storage
 
-Credentials in `agent.db` can be encrypted (AES-256-GCM, a fresh salt per credential) under a master key kept in the OS credential vault: macOS Keychain, Windows Credential Manager, or a Secret Service keyring on Linux. By default a store keeps its mode: an existing unencrypted store stays unencrypted, an encrypted one keeps encrypting, and a fresh store encrypts when the vault answers without prompting. Headless hosts (SSH sessions, CI, Linux without a display) never use the vault on their own. Set `auth.encrypt: true` in `config.yml` (or `OMP_AUTH_ENCRYPT=1`) to encrypt new credentials, or `false` to stop: the next start decrypts the credentials already encrypted (one last vault read), after which omp no longer touches the vault. Copying `agent.db` to another machine leaves its encrypted credentials unreadable there unless that machine gets the same key: `omp auth key` prints it, and `omp auth key -` reads one from stdin, stores it in the vault, and re-encrypts the machine's credentials under it (`omp auth key | ssh host omp auth key -`). In broker mode, the broker host encrypts its own store.
+Credentials in `agent.db` can be encrypted (AES-256-GCM, a fresh salt per credential) under a master key kept in the OS credential vault: macOS Keychain, Windows Credential Manager, or a Secret Service keyring on Linux. By default a store keeps its mode: an existing unencrypted store stays unencrypted, an encrypted one keeps encrypting, and a fresh store encrypts when the vault answers without prompting. Headless hosts (SSH sessions, CI, Linux without a display) never use the vault on their own. A session that starts while the vault is locked asks for the key again when a request needs an encrypted login, so unlocking the vault (on macOS, `security unlock-keychain` in that terminal) is enough; no restart is needed. Set `auth.encrypt: true` in `config.yml` (or `OMP_AUTH_ENCRYPT=1`) to encrypt new credentials, or `false` to stop: the next start decrypts the credentials already encrypted (one last vault read), after which omp no longer touches the vault. Copying `agent.db` to another machine leaves its encrypted credentials unreadable there unless that machine gets the same key: `omp auth key` prints it, and `omp auth key -` reads one from stdin, stores it in the vault, and re-encrypts the machine's credentials under it (`omp auth key | ssh host omp auth key -`). In broker mode, the broker host encrypts its own store.
 
 ### OAuth vs API key, and provider-scoped logins
 
@@ -122,6 +122,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | -------------------------------- | ----------------------------------------------------------------------------------- |
 | `abliteration`                   | `ABLITERATION_API_KEY`, then `ABLIT_KEY`                                            |
 | `arkanecloud`                    | `ARKANECLOUD_API_KEY`                                                               |
+| `neuralwatt`                     | `NEURALWATT_API_KEY`, then `NW_API_KEY`                                             |
 | `aiand`                          | `AIAND_API_KEY`                                                                     |
 | `cerebras`                       | `CEREBRAS_API_KEY`                                                                  |
 | `alibaba-token-plan`             | `ALIBABA_TOKEN_PLAN_API_KEY`, then `BAILIAN_TOKEN_PLAN_API_KEY`                     |
@@ -189,6 +190,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `cline-pass`                     | `CLINE_API_KEY`                                                                     |
 | `stencil`                        | `STENCIL_API_KEY` (`sk-omp-…`) or `/login stencil`; optional `STENCIL_CLOUD_URL`    |
 | `firepass`                       | `FIREPASS_API_KEY`                                                                  |
+| `fireworks-nexus`                | `FIREWORKS_NEXUS_API_KEY`, or `/login fireworks-nexus` (browser sign-in)            |
 | `wafer-serverless`               | `WAFER_SERVERLESS_API_KEY`                                                          |
 | `xiaomi`                         | `XIAOMI_API_KEY`                                                                    |
 | `xiaomi-token-plan-ams`          | `XIAOMI_TOKEN_PLAN_AMS_API_KEY`                                                     |

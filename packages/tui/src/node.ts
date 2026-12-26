@@ -189,6 +189,11 @@ export class UiNode<K extends UiKind = UiKind> {
 	readonly key: Accessor<string | undefined>;
 	readonly reveal: Accessor<RevealAt | Reveal | undefined>;
 	readonly scroll: Accessor<ScrollRequest | undefined>;
+	/**
+	 * While focused, this container handles its keys itself: Tern shows no caret in a text field under it. Unset,
+	 * a focused container edits the first field under it, so that field shows the caret. Set before focusing.
+	 */
+	ownsKeys = false;
 	#disposers: (() => void)[] | null = null;
 	#disposed = false;
 

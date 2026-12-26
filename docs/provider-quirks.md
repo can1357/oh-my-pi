@@ -50,7 +50,7 @@ The OpenAI Chat Completions provider implements HTTP POST JSON body streaming ov
 
 ### Catalog model handling
 
-- **Provider entry (`openai`)**: `packages/catalog/src/compat/rules/providers/openai.kdl` declares default model `gpt-5.5`. Environment keys: `OPENAI_API_KEY`.
+- **Provider entry (`openai`)**: `packages/catalog/src/compat/rules/providers/openai.kdl` declares default model `gpt-6.1-sol`. Environment keys: `OPENAI_API_KEY`.
 - **Authored seeds**: `daybreak-blue-latest`, `daybreak-red-latest`, `gpt-5.6-cyber`, `gpt-transcribe`, `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, `gpt-6-luna-decisions`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. `gpt-6-luna-decisions` is a `judge` row on the `openai-decisions` API that requests wire id `gpt-6-luna`; until a regenerated bundle carries it, `openaiModelManagerOptions` appends it to successful discovery.
 - **Model Resolvers & Managers**: `createOpenAICompatibleModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` constructs model managers for `openai-completions` providers. It combines static/curated model definitions, bundled reference specs (`getBundledModels`), and live models fetched from remote catalog endpoints.
 - **Catalog Discovery**: `fetchOpenAICompatibleModels` in `packages/catalog/src/discovery/openai-compatible.ts` queries provider `/models` endpoints. It safely parses envelopes (`data`, `models`, `result`, `items`), enforces request timeouts using `withOpenAICompatibleDiscoveryTimeout`, validates model record schemas (`openAICompatibleModelRecordSchema`), applies custom mappers/filters, and deduplicates models by ID.
@@ -82,7 +82,7 @@ The OpenAI Responses provider (`packages/ai/src/providers/openai-responses.ts`) 
 
 ### Catalog model handling
 
-- **Provider entry (`openai`)**: `packages/catalog/src/compat/rules/providers/openai.kdl` declares default model `gpt-5.5`. Environment keys: `OPENAI_API_KEY`.
+- **Provider entry (`openai`)**: `packages/catalog/src/compat/rules/providers/openai.kdl` declares default model `gpt-6.1-sol`. Environment keys: `OPENAI_API_KEY`.
 - **Authored seeds**: `daybreak-blue-latest`, `daybreak-red-latest`, `gpt-5.6-cyber`, `gpt-transcribe`, `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, `gpt-6-luna-decisions`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. `gpt-6-luna-decisions` is a `judge` row on the `openai-decisions` API that requests wire id `gpt-6-luna`; until a regenerated bundle carries it, `openaiModelManagerOptions` appends it to successful discovery.
 
 ## OpenAI Codex
@@ -129,7 +129,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 
 ### Catalog model handling
 
-- **Provider entry (`openai-codex`)**: `packages/catalog/src/compat/rules/providers/openai-codex.kdl` declares default model `gpt-5.5`. Environment keys: `OPENAI_CODEX_OAUTH_TOKEN`.
+- **Provider entry (`openai-codex`)**: `packages/catalog/src/compat/rules/providers/openai-codex.kdl` declares default model `gpt-6.1-sol`. Environment keys: `OPENAI_CODEX_OAUTH_TOKEN`.
 - **Authored seeds**: `gpt-image-2`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - **Dynamic discovery**: `fetchCodexModels` in `packages/catalog/src/discovery/codex.ts` queries `/codex/models` or `/models` with `v2StreamingEnabled: true`, parsing `reasoning_presets` (`effort`, `summary`) into `ModelSpec<"openai-codex-responses">`.
 - **Pricing fallback**: `applyCodexPricingFallback` in `packages/catalog/scripts/generate-models.ts` copies billable costs from `openai` provider entries with matching model IDs when Codex discovery models lack explicit cost metadata.
@@ -184,6 +184,9 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 - **Paused replies**: `pause_turn` ends the current turn; `max_tokens` and `server_timeout` return a truncated reply. omp keeps the partial output without sending a continuation request. This is separate from continuing a message thread when the user sends another prompt.
 - **Cache keepalive** (`anthropic-cache-keepalive.ts`, `providers.anthropic.cacheKeepalive`, on by default): with a session id and the 1h OAuth cache, agent-loop requests add `cache-keepalive-2026-09-03`. A response with `anthropic-cache-keepalive: active` arms a sender that `POST`s `/v1/messages/cache_touch {request_id}` every 30 s while the session saw activity (requests, typing via `noteClaudeCacheActivity`) within the hour; records lapse about 5 minutes after their last renewal. 400/403 disables it for the process, three straight failures for an hour. The cache warmer reads the live record (`claudeCacheKeepaliveHeldUntil`): the entry counts as warm until the record would lapse, and the warmer holds its own refreshes off until a minute before then.
 - **Progress-update display**: `thinkingProgressUpdates` sends `thinking.display: "updates"` with `thinking-display-updates-2026-08-18` on models KDL marks `supports-thinking-display-updates` (Fable 5+, Mythos 5.1+, Opus 5.5, Sonnet 5.5); elsewhere `"summarized"`. `hideThinkingSummary` wins.
+- **Thinking titles**: `thinkingTitles` sends `thinking.display: "titles"` with `thinking-display-titles-2026-12-01` on models KDL marks `supports-thinking-display-titles` (Claude 4+ on the Anthropic API and Cloudflare AI Gateway); elsewhere `"summarized"`. It wins over `thinkingProgressUpdates`; `hideThinkingSummary` wins over both.
+- **Silent thinking**: Claude 5.6 returns each summary only after its reasoning ends and sends empty `thinking_delta` events meanwhile. Models KDL marks `sends-thinking-heartbeat` count those as stream progress for up to an hour.
+- **Schema enforcement failures**: Claude 5.6 can end a strict-tool response with `schema_enforcement_failed`. The turn becomes an error, runs no tools, and is discarded and resent at most three times. If its text was already shown, the turn stays and a reminder asks for the calls again, under the same cap.
 - **System-Prompt Injection**: `buildAnthropicSystemBlocks` (`packages/ai/src/providers/anthropic.ts`) automatically prepends `claudeCodeSystemInstruction` ("You are Claude Code, Anthropic's official CLI for Claude.") as `system[0]` for OAuth credentials. Mid-conversation system messages in turn history are enabled for Opus 4.8+ / Sonnet 5+ via `mid-conversation-system-2026-04-07`.
 - **Thinking Signatures & Redacted Thinking**: Replaying modified or unsigned thinking blocks causes Anthropic API errors (`invalid signature in thinking block`). `convertAnthropicMessages` converts `ThinkingContent` and `RedactedThinkingContent` (`type: "redacted_thinking"`, `data`). `maybeAddReplayUnsignedThinkingHint` attaches recovery hints on signature errors, while `unwrapAnthropicThinkingEnvelope` strips legacy `<thinking>` XML wrappers.
 - **Tool Use Replay & Prefixes**: `encodeAnthropicToolName` / `decodeAnthropicToolName` (`packages/ai/src/providers/anthropic.ts`) prefixes custom tool names with `_` (`claudeToolPrefix`) when using OAuth to prevent collisions with built-in tools (`web_search`, `code_execution`, `text_editor`, `computer`). Server-executed web searches and tool searches (`AnthropicServerToolHistoryBlockParam` in `anthropic-wire.ts`) are detected via `isAnthropicServerToolHistoryBlock` for turn replay. Empty tool errors are filled by `ensureErrorToolResultWireContent`.
@@ -201,14 +204,14 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 
 ### Auth & usage
 
-- **OAuth authentication**: `packages/catalog/src/compat/rules/auth/anthropic.kdl` declares PKCE authorization and token exchange, executed by the generic OAuth-code engine. Identity is resolved by `anthropicIdentityHook` and `fetchAnthropicBootstrapIdentity` in `packages/ai/src/registry/oauth/anthropic.ts`. The grant TTL is 30 days (`ANTHROPIC_OAUTH_GRANT_TTL_MS` in `anthropic-constants.ts`), independent of refresh-token rotation.
+- **OAuth authentication**: `packages/catalog/src/compat/rules/auth/anthropic.kdl` declares PKCE authorization and token exchange, executed by the generic OAuth-code engine. Identity is resolved by `anthropicIdentityHook` and `fetchAnthropicBootstrapIdentity` in `packages/ai/src/registry/oauth/anthropic.ts`. The grant TTL is 30 days (`grant-ttl-ms` in the same file), independent of refresh-token rotation.
 - **1-year login**: `packages/catalog/src/compat/rules/auth/anthropic-long-lived.kdl` runs the same PKCE flow with scopes `user:inference user:profile` and `expires_in: 31536000` in the token request; the server grants 365 days with account/organization identity, and `/api/oauth/profile`, `/usage` and `/api/claude_cli/bootstrap` answer it. The full Claude Code scope set with `expires_in` is refused (`400 invalid_request`). The row stores no refresh token (`refresh literal=""`), and the `anthropic` refresh rule's `require "refresh"` fails it locally, so it never refreshes. Both logins record the granted `scope`; `resolveProviderFileCredential` (`packages/coding-agent/src/blob-broker/provider-files.ts`) keeps a grant without `user:file_upload` off the Files API, while regular OAuth tokens upload with a Bearer header. Rows are stored as `anthropic` (`store-as`), so either login replaces the other's row for the same account and org. `omp usage` dates the re-login warning by whichever lasts longer, the ~30d grant or the access token.
 - **Quota Tracking & Account Rotation**: `packages/ai/src/usage/claude.ts` polls `https://api.anthropic.com/api/oauth/usage` to track rolling `five_hour`, `seven_day`, `limits[]` (`weekly_scoped`), and `anthropic-ratelimit-unified-*` headers. Errors matching `isUsageLimitOutcome` (`packages/ai/src/error/rate-limit.ts`) and `parseRateLimitReason` (`QUOTA_EXHAUSTED`) trigger automatic credential rotation.
 - **Error Classification**: HTTP errors are categorized by `parseRateLimitReason` (`packages/ai/src/error/rate-limit.ts`) into `QUOTA_EXHAUSTED` (30m backoff / rotation), `RATE_LIMIT_EXCEEDED` (30s backoff), `CONCURRENT_LIMIT` (5s backoff), and `MODEL_CAPACITY_EXHAUSTED` (45s ± 15s backoff). Transient HTTP 408/409/429/5xx errors are retried by `AnthropicMessagesClient` (`packages/ai/src/providers/anthropic-client.ts`), respecting `retry-after-ms` / `retry-after` headers.
 
 ### Catalog model handling
 
-- **Provider entry (`anthropic`)**: `packages/catalog/src/compat/rules/providers/anthropic.kdl` declares default model `claude-opus-5-5`. Environment keys: `ANTHROPIC_API_KEY`.
+- **Provider entry (`anthropic`)**: `packages/catalog/src/compat/rules/providers/anthropic.kdl` declares default model `claude-opus-5-6`. Environment keys: `ANTHROPIC_API_KEY`.
 - **Authored seeds**: `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-fable-5`, `claude-mythos-5`, `claude-fable-5-1`, `claude-mythos-5-1`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - **Pricing & Multipliers**: `COPILOT_PREMIUM_MULTIPLIERS` in `packages/catalog/scripts/generate-models.ts` assigns premium multipliers for GitHub Copilot Anthropic models (e.g. `claude-opus-4.6`: 3x, `claude-haiku-4.5`: 0.33x) during model catalog generation.
 
@@ -234,11 +237,12 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/goog
 - **`streamGenerateContent` SSE protocol**: Streams are consumed via `readSseJson<GenerateContentResponse>` in `streamGoogleGenAI`.
 - **Thought parts & signature retention**: `isThinkingPart` identifies reasoning text when `part.thought === true`. `GoogleTextBlocks` folds streamed text and thought parts into blocks and keeps each `part.thoughtSignature` on the block whose part carried it, including the empty text part Gemini sends after a text reply's last chunk to sign the reply. In `convertMessages`, thought signatures are retained only when message provider/model match the target (`msg.provider === model.provider && msg.model === model.id`) and pass `isValidThoughtSignature` (base64 check); that model's own thinking replays as a `thought: true` part, signed or not, while other models' thinking arrives already demoted to text by `transformMessages`. For Gemini 3 tool calls lacking a valid signature, the public Gemini API emits the `skip_thought_signature_validator` bypass sentinel on every unsigned call. Vertex AI emits it only when the first call of a turn is unsigned; signed-first parallel turns omit it from unsigned secondary calls (#9638, #10602).
 - **Empty response retry loop**: `streamGoogleGenAI` guards against Gemini returning `finishReason: STOP` with blank content without calling tools. `hasMeaningfulGoogleContent` validates output; if empty, `streamGoogleGenAI` retries up to `MAX_EMPTY_STREAM_RETRIES` (2 retries, 3 total attempts) with exponential backoff (`EMPTY_STREAM_BASE_DELAY_MS * 2^attempt`) after resetting stream output via `resetGoogleStreamOutputForRetry`.
-- **Thinking loop guard**: Implemented in `packages/ai/src/utils/thinking-loop.ts` (`ThinkingLoopDetector`). The `thinking-loop-guard` catalog axis sets the level per model line (`loopGuardLevel`): Gemini, DeepSeek, and Grok are `semantic` (all shapes below), Claude is `off`, and every other model gets shape 1 only:
+- **Thinking loop guard**: Implemented in `packages/ai/src/utils/thinking-loop.ts` (`ThinkingLoopDetector`). The `thinking-loop-guard` catalog axis sets the level per model line (`loopGuardLevel`): Gemini, DeepSeek, and Grok are `semantic` (all shapes below), Claude is `off`, and every other model gets shapes 1 and 5:
    1. _Verbatim tail repetition_ (`EXACT_TAIL_WINDOW = 4096`, >= 180 repeated chars; >= 1024 when the cycle is long or spans a line break, since summarizers repeat status lines).
    2. _Near-duplicate segments_ (trigram Jaccard similarity >= 0.8 across last 16 segments).
    3. _Progress-lexicon stall_ (novelty <= 0.2 without new concrete reference anchors over 8 consecutive segments).
    4. _Planning-header runaway_ (Gemini only, `loopGuard.toolCallReminder`): `GEMINI_HEADER_RUNAWAY_THRESHOLD = 64` consecutive titled reasoning summaries with no tool call. Its follow-up keeps all the reasoning and asks for a tool call instead. A trip of shapes 1–3 cuts the attempt where the repetition began and continues the turn once: a follow-up request with the same options appends the earlier output as the model's own reply plus a notice to act now, and streams on behind a restart `start`. A follow-up that loops too ends the stream with a synthetic retryable `error` tagged with `AIError.Flag.ThinkingLoop`.
+   5. _Repeated tool calls_ (`RepeatedToolCallDetector`, `TOOL_CALL_REPEAT_LIMIT = 16`, every level except `off`). One reply makes the same tool call 16 times in a row. The attempt is cut and continued like shapes 1 to 3, and the follow-up keeps all the text or reasoning written before the flood. A reply that holds a call Cursor already ran is never cut, because a cut would strand that call's buffered output.
 - **Finish reason mapping & incomplete streams**: `candidate.finishReason` is mapped via `mapStopReason`; `stop`/`length` reasons upgrade to `toolUse` if output contains tool calls. Drops without `finishReason` throw `ProviderResponseError` with `kind: "incomplete-stream"`.
 - **UsageMetadata accounting**: Attached to trailing chunks in `consumeGoogleStream`. `input` is calculated as `promptTokenCount - (cachedContentTokenCount || 0)`; `output` as `candidatesTokenCount + (thoughtsTokenCount || 0)`; `cacheRead` as `cachedContentTokenCount || 0`; and `reasoningTokens` as `thoughtsTokenCount`. Token costs are computed via `calculateCost(model, output.usage)`.
 
@@ -458,6 +462,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/olla
 - Provider defaults: `thinking.mode="effort"`.
 
 - **Transport Routing**: Local `ollama` defaults to OpenAI-compatible paths (`openai-responses` / `openai-completions`), while `ollama-cloud` uses the native `ollama-chat` protocol.
+- **Decision models (judges)**: models with the `/api/show` `decision` capability (Clef, Nimble) become `kind: judge` rows on `ollama-systemone` (`ollamaJudgeSpec` in `packages/catalog/src/provider-models/ollama.ts`) on both providers: the System One body at `POST {server root}/v1/systemone`, with images as bare base64 strings in a top-level `images` array. Requests take 64 questions; Ollama Cloud, including `:cloud` tags behind a local server, also takes at most 4 images of 4 MiB and 16 MP each, 8 MiB in total.
 - **Tool Choice Emulation**: `selectToolsForToolChoice` in `packages/ai/src/providers/ollama.ts` manually filters `context.tools` down to the target tool when a specific named tool choice is requested (`{ type: "function", function: { name } }` or `{ name }`). Map `toolChoice` maps `"none"` to `"none"`, `"required"`/`"any"`/named object to `"required"`, and `"auto"` to `undefined`.
 - **Developer Role & History Sanitization**: Developer system prompts stay on Ollama's `system` role if they are initial system prompts or agent-attributed, but user-attributed developer turns demote to `user` for stable prefix caching. If no `user` role exists, `convertMessages` demotes the last system turn to `user` to prevent Ollama from emitting `done_reason: "load"` without generating output. For `ollama-cloud`, `thinking` fields are stripped from assistant history messages (`convertMessages`) because Ollama Cloud rejects incoming history carrying `thinking` with HTTP 400.
 - **Schema Sanitization**: Tool schemas pass through `sanitizeSchemaForOllama(toolWireSchema(tool))` to ensure compatibility.
@@ -557,7 +562,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 
 ### Catalog model handling
 
-- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
+- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-6`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
 - **Cache Provider ID (`packages/catalog/src/provider-models/cache-provider-id.ts`)**:
    - Returns `"cursor:max-mode-v3"` to ensure context window cache invalidation.
 - **Model Discovery (`packages/catalog/src/discovery/cursor.ts`)**:
@@ -696,7 +701,7 @@ Pi Native is a lossless internal server/client transport protocol used when a pi
 - **Idle & First-Event Watchdogs**: Client wraps SSE streams with `iterateWithIdleTimeout` using `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and `PI_STREAM_IDLE_TIMEOUT_MS`. `isPiNativeProgressEvent` in `packages/ai/src/providers/pi-native-client.ts` ignores `type: "start"` events so initial setup does not reset the idle timeout.
 - **Missing terminal event**: If pi-native SSE closes without `done` or `error`, a caller abort produces a synthetic aborted error. Otherwise `streamPiNative` fails with `AIError.ProviderResponseError`, `kind: "incomplete-stream"`, rather than inventing a successful completion.
 - **Server Iterator Exception Fallback**: If the server's `encodeStream` event iterator throws, it enqueues `data: {"type":"error","reason":"error","errorMessage":"..."}\n\n` followed by `data: [DONE]\n\n` so client iterators resolve instead of hanging.
-- **Thinking loop guard**: `packages/ai/src/stream.ts` `streamSimple` wraps every request, `streamPiNative` included, in `withThinkingLoopGuard`, so a Gemini, DeepSeek, or Grok runaway is cut and continued once, and fails with an empty-content retryable error only if the continuation loops too.
+- **Thinking loop guard**: `packages/ai/src/stream.ts` `streamSimple` wraps every request, `streamPiNative` included, in `withThinkingLoopGuard`, so a Gemini, DeepSeek, or Grok runaway is cut and continued once, and fails with an empty-content retryable error only if the continuation loops too. A reply that repeats one tool call is cut the same way on every guarded model.
 
 ### Auth & usage
 
@@ -835,7 +840,7 @@ Baseten provides high-performance infrastructure for hosting open-weight LLMs (i
 
 ### Catalog model handling
 
-- **Provider entry (`baseten`)**: `packages/catalog/src/compat/rules/providers/baseten.kdl` declares default model `moonshotai/Kimi-K2.7-Code`. Environment keys: `BASETEN_API_KEY`.
+- **Provider entry (`baseten`)**: `packages/catalog/src/compat/rules/providers/baseten.kdl` declares default model `moonshotai/Kimi-K3`. Environment keys: `BASETEN_API_KEY`.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Model Manager Options**: `basetenModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` configures model resolution with `defaultBaseUrl: "https://inference.baseten.co/v1"` and `requireApiKey: true`.
 - **Dynamic Model Discovery & Pricing**: `fetchDynamicModels` queries `https://inference.baseten.co/v1/models`. `mapModel` parses raw record metadata including `supported_features`, `input_modalities` (`image` for vision capability), context and completion token bounds (`context_length`, `max_completion_tokens`), and per-million token pricing (`prompt`, `completion`, `input_cache_read`).
@@ -954,7 +959,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/deep
 - Provider defaults: `extraBody={"thinking":{"type":"enabled"}}`, `supportsReasoningEffort=true`.
 
 - **Reasoning Content Invariants**: Replays exact prior `reasoning_content` on follow-up turns (`requiresReasoningContentForToolCalls` and `requiresReasoningContentForAllAssistantTurns`), rejecting synthetic `"."` placeholders (`allowsSyntheticReasoningContentForToolCalls: false`). Empty assistant content on tool turns is promoted to `"."` (`requiresAssistantContentForToolCalls: true`).
-- **Chat Template Tokens & Text Tool Calls**: one scanner (`MarkupHealingScanner`, pattern `"dsml"`) reads every DeepSeek-class reply. It drops chat-template tokens from the visible text (`<｜User｜>`, `<｜Assistant｜>`, and any other `<｜…｜>` token outside a code span) and parses DSML tool blocks (`<｜DSML｜tool_calls>`). Whether a parsed call runs is the request's (`replyCallGrammar` in `packages/ai/src/utils/stream-markup-healing.ts`): it runs unless `tools.textToolCalls` is off (`StreamOptions.textToolCalls`), in which case it becomes a failed call that tells the model to use the tool-calling interface, unless the turn also made a real call, in which case the text copy is dropped. Running it is not sound: a call the model repeats from a file or an image cannot always be told from one it meant. A malformed envelope (missing `<｜DSML｜tool_calls>`/`<｜DSML｜invoke>` openers) cannot run on any host: its markup stays visible and it is reported as a failed call naming the tool. DSML inside code fences or inline code is left untouched. On the way out, the same tokens are broken with a zero-width space in message text, call arguments and replayed reasoning (`packages/ai/src/utils/tool-markup-defuse.ts`), which DeepSeek's encoder requires, and restored in what the model copies back.
+- **Chat Template Tokens & Text Tool Calls**: one scanner (`MarkupHealingScanner`, pattern `"dsml"`) reads every DeepSeek-class reply. It drops chat-template tokens from the visible text (`<｜User｜>`, `<｜Assistant｜>`, and any other `<｜…｜>` token outside a code span) and parses DSML tool blocks (`<｜DSML｜tool_calls>`). Whether a parsed call runs is the request's (`replyCallGrammar` in `packages/ai/src/utils/stream-markup-healing.ts`): it runs only when `tools.textToolCalls` is on (`StreamOptions.textToolCalls`, off by default). Otherwise it becomes a failed call that tells the model nothing ran, unless the turn also made a real call, in which case the text copy is dropped. Running it is dangerous: a call the model repeats from a file or an image, or was talked into spelling out, cannot be told from one it meant. A malformed envelope (missing `<｜DSML｜tool_calls>`/`<｜DSML｜invoke>` openers) cannot run on any host: its markup stays visible and it is reported as a failed call naming the tool. DSML inside code fences or inline code is left untouched. On the way out, the same tokens are broken with a zero-width space in message text, call arguments and replayed reasoning (`packages/ai/src/utils/tool-markup-defuse.ts`), which DeepSeek's encoder requires, and restored in what the model copies back.
 
 ### Auth & usage
 
@@ -1238,7 +1243,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/kilo
 
 ### Catalog model handling
 
-- **Provider entry (`kilo`)**: `packages/catalog/src/compat/rules/providers/kilo.kdl` declares default model `anthropic/claude-opus-5`. Environment keys: `KILO_API_KEY`.
+- **Provider entry (`kilo`)**: `packages/catalog/src/compat/rules/providers/kilo.kdl` declares default model `anthropic/claude-opus-5.6`. Environment keys: `KILO_API_KEY`.
 - **Model Manager & Wire Descriptor**: `kiloModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` maps `providerId: "kilo"` to base URL `https://api.kilo.ai/api/gateway` and delegates dynamic model discovery to `fetchOpenAICompatibleModels`. Associated with `openAiCompletionsDescriptor("kilo", "kilo", "https://api.kilo.ai/api/gateway")`.
 
 ## Kimi Code (`kimi-code`, `kimi-code-global`)
@@ -1291,7 +1296,7 @@ LiteLLM is an open-source AI proxy and gateway that unifies access to multiple L
 
 ### Catalog model handling
 
-- **Provider entry (`litellm`)**: `packages/catalog/src/compat/rules/providers/litellm.kdl` declares default model `claude-opus-5-5`. Environment keys: `LITELLM_API_KEY`.
+- **Provider entry (`litellm`)**: `packages/catalog/src/compat/rules/providers/litellm.kdl` declares default model `claude-opus-5-6`. Environment keys: `LITELLM_API_KEY`.
 - **Rich management endpoint discovery (`packages/catalog/src/provider-models/openai-compat.ts`)**: `fetchLiteLLMRichModels` probes `/model_group/info`, `/v2/model/info`, `/model/info`, and `/v1/model/info`. It filters sentinel placeholder IDs (`all-team-models`, `all-proxy-models`, `no-default-models`) and known task-specific modes (`audio_speech`, `audio_transcription`, `batch`, `embedding`, `guardrail`, `image_edit`, `image_generation`, `moderation`, `ocr`, `rerank`, `search`, `vector_store`, `video_generation`), while retaining null, missing, malformed, and unknown modes. It parses context limits (`max_input_tokens`), output limits (`max_output_tokens`), `supports_vision`, `supports_reasoning`, `supported_openai_params` (mapping `reasoning_effort`), and per-token pricing (`input_cost_per_token`, `output_cost_per_token`, cache read/write costs mapped to $/million tokens).
 - **Fallback discovery & display names (`packages/catalog/src/provider-models/openai-compat.ts`)**: If rich endpoints fail, discovery falls back to `/v1/models` (`fetchOpenAICompatibleModels`), applies the same mode filtering, and resolves specs against `models.dev` references. Strips reseller multiplier suffixes (e.g., `(1.5x usage)`) from display names.
 - **Compatibility overrides (`packages/catalog/src/provider-models/openai-compat.ts`)**: Hardcodes `compat.supportsStore: false` and `compat.supportsDeveloperRole: false` for all resolved models.
@@ -1536,11 +1541,11 @@ Novita AI is an AI cloud platform offering serverless OpenAI-compatible LLM infe
 ### Auth & usage
 
 - **Authentication**: Declared in `packages/catalog/src/compat/rules/auth/novita.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`) using standard API key prompt (`sk_...`) linking to `https://novita.ai/settings/key-management`. Environment variable `NOVITA_API_KEY` is checked via catalog descriptors (`packages/catalog/src/compat/rules/providers/novita.kdl`).
-- **Inference-based key validation**: Validates keys in `packages/catalog/src/compat/rules/auth/novita.kdl` by sending a request to `/chat/completions` using `moonshotai/kimi-k2.7-code` (`validate "chat-completions"`). Novita's Developer and Basic team roles lack permission for `/openapi/v1/billing/balance/detail`, so inference validation avoids rejecting valid developer keys.
+- **Inference-based key validation**: Validates keys in `packages/catalog/src/compat/rules/auth/novita.kdl` by sending a request to `/chat/completions` using `deepseek/deepseek-v4.1-flash` (`validate "chat-completions"`). Novita's Developer and Basic team roles lack permission for `/openapi/v1/billing/balance/detail`, so inference validation avoids rejecting valid developer keys.
 
 ### Catalog model handling
 
-- **Provider entry (`novita`)**: `packages/catalog/src/compat/rules/providers/novita.kdl` declares default model `moonshotai/kimi-k2.7-code`. Environment keys: `NOVITA_API_KEY`.
+- **Provider entry (`novita`)**: `packages/catalog/src/compat/rules/providers/novita.kdl` declares default model `moonshotai/kimi-k3.1-pro`. Environment keys: `NOVITA_API_KEY`.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Model discovery**: Configured via `novitaModelManagerOptions` (`packages/catalog/src/provider-models/openai-compat.ts`) with `defaultBaseUrl: "https://api.novita.ai/openai/v1"` and `dynamicModelsAuthoritative: true`.
 - **Unauthenticated discovery**: Descriptor sets `catalogDiscovery.allowUnauthenticated: true` (`packages/catalog/src/compat/rules/providers/novita.kdl`), allowing public catalog retrieval from `/openai/v1/models` without an API key.
@@ -1717,12 +1722,12 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 
 ### Catalog model handling
 
-- **Provider entry (`opencode-zen`)**: `packages/catalog/src/compat/rules/providers/opencode-zen.kdl` declares default model `claude-opus-5`. Environment keys: `OPENCODE_API_KEY`.
+- **Provider entry (`opencode-zen`)**: `packages/catalog/src/compat/rules/providers/opencode-zen.kdl` declares default model `claude-opus-5-6`. Environment keys: `OPENCODE_API_KEY`.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Dynamic Discovery & Base URL Normalization**: `opencodeZenModelManagerOptions` invokes `openCodeModelManagerOptions("opencode-zen", config)`, fetching dynamic OpenAI-compatible models from `https://opencode.ai/inference/v1/models` (`discoveryBaseUrl`). Models are mapped to positive `contextWindow` (`context_length`) and `maxTokens` (`max_completion_tokens`), with base URLs normalized per API type (`openCodeBaseUrlForApi` / `normalizeOpenCodeBasePath`).
 - **Zen vs Go Differences**:
    - **Base URL Root**: Console uses base path `https://opencode.ai/inference` (completions at `/inference/v1`), whereas OpenCode Go (`opencode-go`) targets `https://opencode.ai/inference/go` (completions at `/inference/go/v1`).
-   - **Default Models**: Zen defaults to `claude-opus-5`; Go defaults to `kimi-k2.7-code`.
+   - **Default Models**: Zen defaults to `claude-opus-5-6`; Go defaults to `kimi-k2.7-code`.
    - **API Resolution Overrides**: Zen (`OPENCODE_ZEN_API_RESOLUTION`) overrides `"minimax-m3"` and `"minimax-m3-free"` to `"openai-completions"`. Go (`OPENCODE_GO_API_RESOLUTION`) overrides `"minimax-m2.7"`, `"minimax-m3"`, `"minimax-m3-free"`, `"qwen3.5-plus"`, and `"qwen3.6-plus"` to `"openai-completions"` to prevent gateway 404s or XML markup leaks (#887, #1617).
    - **Model Aliasing**: Zen includes the `big-pickle` alias (DeepSeek reasoning), which is uniquely detected through the reviewed taxonomy override for DeepSeek compat policy application.
 
@@ -2467,7 +2472,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 ### Catalog model handling
 
-- **Provider entry (`commandcode`)**: `packages/catalog/src/compat/rules/providers/commandcode.kdl` declares default model `claude-sonnet-5`. Environment keys: `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`. Model management permits unauthenticated access.
+- **Provider entry (`commandcode`)**: `packages/catalog/src/compat/rules/providers/commandcode.kdl` declares default model `claude-sonnet-5-6`. Environment keys: `COMMAND_CODE_API_KEY`, `COMMANDCODE_API_KEY`. Model management permits unauthenticated access.
 - **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
 - **Authored seeds**: `typesafe/jev`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
 - Runtime manager: `commandCodeModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.

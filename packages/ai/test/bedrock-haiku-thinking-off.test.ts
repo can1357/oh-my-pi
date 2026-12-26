@@ -28,6 +28,21 @@ async function captureSimple(options: SimpleStreamOptions, context: Context = BE
 	return seen.body as RequestBody;
 }
 
+describe("Bedrock Claude 5.6 thinking Off", () => {
+	// 5.6 always thinks and rejects `disabled`; without an effort it would think at `medium`.
+	it.each(["us.anthropic.claude-opus-5-6", "us.anthropic.claude-sonnet-5-6"])("pins low effort on %s", async id => {
+		const seen: BedrockCapture = {};
+		await withSkippedBedrockAuth(async () => {
+			await streamBedrock(bedrockTestModel({ id, name: id, reasoning: true }), BEDROCK_TEST_CONTEXT, {
+				fetch: capturingBedrockFetch(seen),
+			}).result();
+		});
+		const fields = (seen.body as RequestBody).additionalModelRequestFields;
+		expect(fields?.output_config).toEqual({ effort: "low" });
+		expect(fields?.thinking).not.toMatchObject({ type: "disabled" });
+	});
+});
+
 describe("Bedrock Claude Haiku 5.5 thinking Off", () => {
 	// Omitted thinking is adaptive on Haiku 5.5, and prefix binding must not re-add it.
 	it("sends disabled thinking without binding controls when no effort is requested", async () => {

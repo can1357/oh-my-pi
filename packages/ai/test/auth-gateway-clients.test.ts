@@ -5,6 +5,7 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -217,6 +218,21 @@ describe("auth-gateway scoped clients", () => {
 		expect(scoped.frames).toEqual(unscoped.frames);
 	});
 
+	it.each([
+		{ caller: "scoped", token: CI_TOKEN, textVerbosity: "low" },
+		{ caller: "ordinary", token: GATEWAY_TOKEN, textVerbosity: "high" },
+	] as const)("forwards pi-native textVerbosity for a $caller caller", async ({ token, textVerbosity }) => {
+		const granted = createMockModel({ provider: "mock", id: "granted", handler: { content: ["ok"] } });
+		const { url } = await boot([granted], [CI_CLIENT]);
+		const result = await streamPiNative(
+			{ ...granted, baseUrl: url },
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{ apiKey: token, textVerbosity },
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(granted.calls[0]?.options?.textVerbosity).toBe(textVerbosity);
+	});
+
 	it("keeps a scoped caller's model options on /v1/pi/stream and drops its attribution and billing options", async () => {
 		const granted = createMockModel({ provider: "mock", id: "granted", handler: { content: ["ok"] } });
 		await boot([granted], [CI_CLIENT]);
@@ -247,6 +263,53 @@ describe("auth-gateway scoped clients", () => {
 			callerOptions,
 		]);
 	});
+
+	it.each(["/v1/pi/stream", "/v1/chat/completions"])(
+		"does not let a scoped caller's service tier choose a credential on %s",
+		async route => {
+			const callerToken = "unbound-token";
+			const granted = Object.assign(
+				createMockModel({
+					provider: "mock",
+					id: "granted",
+					handler: (_context, options) => ({ content: [`served:${options?.apiKey}`] }),
+				}),
+				{
+					accountAccess: {
+						"acc-a": { serviceTiers: [] },
+						"acc-b": { serviceTiers: [] },
+					},
+				},
+			);
+			await boot(
+				[granted],
+				[{ name: "unbound", tokenSha256: hashAuthGatewayToken(callerToken), models: ["mock/granted"] }],
+			);
+			const body = (token: string) =>
+				route === "/v1/pi/stream"
+					? {
+							modelId: "mock/granted",
+							context: { messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+							options: { serviceTier: "priority", sessionId: token },
+							stream: false,
+						}
+					: {
+							model: "mock/granted",
+							messages: [{ role: "user", content: "hi" }],
+							service_tier: "priority",
+							prompt_cache_key: token,
+							stream: false,
+						};
+
+			const scoped = await send(callerToken, route, body(callerToken));
+			expect(scoped.status).toBe(200);
+			expect(granted.calls.at(-1)?.options?.apiKey).toMatch(/^access-/);
+
+			const unscoped = await send(GATEWAY_TOKEN, route, body(GATEWAY_TOKEN));
+			expect(unscoped.status).toBe(200);
+			expect(granted.calls.at(-1)?.options?.apiKey).toBe("stored-key");
+		},
+	);
 
 	it("serves a client only from its bound account, never a sibling account or API key", async () => {
 		let accountBExhausted = false;

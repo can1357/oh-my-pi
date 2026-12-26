@@ -40,6 +40,19 @@ describe("wireGrammarDefinition", () => {
 });
 
 describe("customToolInput", () => {
+	it("rechecks trailer ownership when a tool changes its grammar or syntax", () => {
+		const format: CustomToolFormat = { syntax: "lark", definition: 'start: "ok" // End Patch' };
+		const input = "ok\n*** End Patch\n";
+		expect(customToolInput(format, input)).toBe("ok\n");
+		format.syntax = "regex";
+		expect(customToolInput(format, input)).toBe(input);
+		format.syntax = "lark";
+		format.definition = OWNED.definition;
+		expect(customToolInput(format, input)).toBe(input);
+		format.definition = FREE.definition;
+		expect(customToolInput(format, input)).toBe("ok\n");
+	});
+
 	it.each([
 		["a bare closer", `${EDIT}*** End Patch`],
 		["a closer with trailing blank and fence rows", `${EDIT}*** End Patch\n\n\`\`\`\n`],

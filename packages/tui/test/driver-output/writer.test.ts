@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { anchoredRows, dropCutImages } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { duplicated, lines, Vt } from "./vt";
 
@@ -89,6 +89,58 @@ describe("viewport", () => {
 });
 
 describe("images", () => {
+	it("withholds an anchor cut by an oversized viewport without moving its dock", () => {
+		const vt = new Vt({ rows: 4 });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		const image = anchoredRows(sixel, 3);
+		const viewport = [...image, "draft", "status"];
+		vt.present({ viewport, cursor: { row: 3, col: 2 } });
+		expect(vt.writes.join("")).not.toContain(sixel);
+		expect(vt.screen()).toEqual(["", "", "draft", "status"]);
+		expect(vt.term.cursor).toMatchObject({ x: 2, y: 2 });
+		expect(vt.writer.viewportRow(2)).toBe(3);
+		const mark = vt.writes.length;
+		vt.present({ viewport: [...image, "draft"], cursor: null });
+		expect(vt.since(mark)).toContain(sixel);
+	});
+
+	it("deduplicates a clipped anchor row pushed into scrollback by a height shrink", async () => {
+		const vt = new Vt({ rows: 4, resizeScrollback: "preserve" });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		const image = anchoredRows(sixel, 3);
+		// Row 0 of the clipped viewport is reserved, row 1 is the cut draw row (normalized to blank).
+		vt.present({ viewport: [...image, "draft", "status"], cursor: null });
+		vt.resize(vt.term.columns, 2);
+		await vt.settle();
+		expect(vt.scrollback()).toEqual(["", ""]);
+		// Retiring the two pushed rows must deduplicate against what the shrink already pushed.
+		const cut = image.slice(1);
+		dropCutImages(cut, 0);
+		vt.present({
+			history: { id: 1, rows: cut, originalRows: image.slice(1) },
+			viewport: ["draft", "status"],
+			cursor: null,
+		});
+		expect(vt.scrollback()).toEqual(["", ""]);
+		expect(vt.screen()).toEqual(["draft", "status"]);
+	});
+
+	it("never borrows image rows from normal-screen history on the resize screen", () => {
+		const vt = new Vt({ rows: 6 });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		const image = anchoredRows(sixel, 3);
+		const frame = { viewport: [...image.slice(1), "dock"], cursor: null };
+		vt.present({ ...frame, history: { id: 1, rows: image.slice(0, 1) } });
+		expect(vt.writes.join("")).toContain(sixel);
+		vt.resize(21, 6);
+		const mark = vt.writes.length;
+		vt.present(frame);
+		expect(vt.term.isMainScreen).toBe(false);
+		expect(vt.since(mark)).not.toContain(sixel);
+		vt.present({ viewport: [...image, "dock"], cursor: null });
+		expect(vt.since(mark)).toContain(sixel);
+	});
+
 	it("streams image data ahead of the frame's synchronized update and places before its rows, once", () => {
 		let queued = { uploads: "\x1b_Ga=t,i=7;AAAA\x1b\\", commands: "\x1b_Ga=p,U=1,i=7\x1b\\" };
 		const vt = new Vt({

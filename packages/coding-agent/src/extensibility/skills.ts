@@ -92,6 +92,11 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
 }
 
+/** `skills` as a session hands them to its subagents: those an extension hid from its listing stay hidden (still loadable). */
+export function inheritableSkills(skills: readonly Skill[], hidden: ReadonlySet<string> | undefined): Skill[] {
+	return skills.map(skill => (hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+}
+
 /**
  * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
  * but never edit the records `skill://` and the provenance checks resolve.
@@ -271,7 +276,8 @@ export function resetActiveSkillsForTests(): void {
 }
 
 /**
- * Whether `name` is already claimed by an active authored (non-managed) skill.
+ * Whether `name` is already claimed by an authored (non-managed) skill of `skills`: the calling
+ * session's, or the process-wide list for a caller without one.
  *
  * Managed (auto-learn) skills resolve dead-last in discovery, so an authored
  * skill of the same name always wins (see `loadSkills`) and a managed skill
@@ -279,10 +285,8 @@ export function resetActiveSkillsForTests(): void {
  * `manage_skill` create consults this to refuse the write up front instead of
  * reporting a false "Created" for a skill that can never appear.
  */
-export function isNameClaimedByAuthoredSkill(name: string): boolean {
-	return getActiveSkills().some(
-		skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID,
-	);
+export function isNameClaimedByAuthoredSkill(name: string, skills: readonly Skill[] = getActiveSkills()): boolean {
+	return skills.some(skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID);
 }
 
 /**

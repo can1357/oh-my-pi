@@ -574,11 +574,13 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 		if (!extensionRunner.hasHandlers("session_shutdown")) return false;
 		await extensionRunner.emit({
 			type: "session_shutdown",
+			reason: "shutdown",
 		});
 		return true;
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		for (const extension of extensionRunner.getLoadedExtensions()) extension.disposeEvents?.();
 		await extensionRunner.closeExtensionAgents();
 	}
 }
@@ -592,6 +594,7 @@ interface ToolRegistrationScope {
 	signal?: AbortSignal;
 	closed: boolean;
 }
+type ToolRegistrationObserver = (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>;
 
 /** One extension's place in its delivery queue for one {@link ExtensionRunner.emit} call. */
 interface DeliveryTurn {
@@ -645,6 +648,19 @@ export interface ExtensionHostUIContext extends ExtensionUIContext {
 	/** Set an editor widget attributed to a resolved extension entry path. */
 	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 }
+
+export interface ExtensionReloadResult {
+	loaded: number;
+	errors: Array<{ path: string; error: string }>;
+}
+
+/**
+ * Imports what a reload will run and returns the step that binds it. Only the returned step may touch
+ * the running extensions: they shut down between the two.
+ */
+type ExtensionReloader = () => Promise<
+	() => Promise<{ extensions: Extension[]; errors: ExtensionReloadResult["errors"] }>
+>;
 
 export class ExtensionRunner {
 	#uiContext: ExtensionHostUIContext;
@@ -719,6 +735,8 @@ export class ExtensionRunner {
 	 * unchanged across requests, so that message is not per-call.
 	 */
 	#contextProjections = new WeakMap<AgentMessage, number | bigint | null>();
+	/** History messages the `context` hooks left out of the previous {@link emitContext} pass. */
+	#contextWithheld = new WeakSet<AgentMessage>();
 	/** Latest `session_start` broadcast, replayed to extensions added afterwards. */
 	#sessionStartEvent: RunnerEmitEvent | undefined;
 	/** The newest todo list not yet handed to its backend; see {@link syncTodoBackend}. */
@@ -1112,12 +1130,10 @@ export class ExtensionRunner {
 		this.#mode = mode;
 		this.#initialized = true;
 
-		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
-		// accumulate duplicate global registrations — drop the prior generation before
-		// installing this one's trampolines.
+		// Reinitialize without duplicating process-wide registrations. Keep
+		// suspended extensions' fallbacks installed so they can resume in place.
 		this.disposeFileFallbacks();
-		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
-		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
+		for (const extension of this.getLoadedExtensions()) this.#installFileFallbacks(extension);
 
 		// Drain events buffered by emitCredentialDisabled() before initialize ran. The
 		// spread adds the `type` discriminator — `event` is the pi-ai shape (no `type`).
@@ -1457,6 +1473,61 @@ export class ExtensionRunner {
 		return { suspended, resumed };
 	}
 
+	#extensionReloader?: ExtensionReloader;
+	#removeReloadedTools?: (names: string[]) => Promise<void>;
+	#extensionReload?: Promise<ExtensionReloadResult>;
+
+	setExtensionReloader(reloader: ExtensionReloader, removeTools?: (names: string[]) => Promise<void>): void {
+		this.#extensionReloader = reloader;
+		this.#removeReloadedTools = removeTools;
+	}
+
+	/**
+	 * Restart the extension instances while retaining the session and its runtime. The new code is
+	 * imported first, so nothing stops when that fails; an extension that does not load keeps running
+	 * its previous version.
+	 */
+	async reloadExtensions(beforeStart?: () => void): Promise<ExtensionReloadResult | null> {
+		const reloader = this.#extensionReloader;
+		if (!this.#initialized || !reloader) return null;
+		return (this.#extensionReload ??= this.#reloadExtensions(reloader, beforeStart).finally(() => {
+			this.#extensionReload = undefined;
+		}));
+	}
+
+	async #reloadExtensions(reloader: ExtensionReloader, beforeStart?: () => void): Promise<ExtensionReloadResult> {
+		const bind = await reloader();
+		const previous = this.getLoadedExtensions();
+		const hadPresenters = previous.some(extension => extension.transcriptPresenters.length > 0);
+		try {
+			await this.#emitTo(previous, { type: "session_shutdown", reason: "reload" });
+		} finally {
+			this.clearManagedTimers();
+			this.disposeFileFallbacks();
+			for (const extension of previous) {
+				extension.disposeEvents?.();
+				extension.toolRegistrationListeners?.clear();
+			}
+			await this.closeExtensionAgents();
+		}
+
+		const previousToolNames = new Set(this.getAllRegisteredTools().map(tool => tool.definition.name));
+		const result = await bind();
+		for (const { path, error } of result.errors) logger.error("Failed to reload extension", { path, error });
+		this.#loadOrder = undefined;
+		this.#suspendedExtensions.clear();
+		this.extensions.length = 0;
+		beforeStart?.();
+		await this.addExtensions(result.extensions);
+		if (!this.#sessionStartEvent) await this.emit({ type: "session_start" });
+		if (hadPresenters && !result.extensions.some(extension => extension.transcriptPresenters.length > 0)) {
+			notifyTranscriptPresentersChanged();
+		}
+		for (const listener of this.#suspensionListeners) listener();
+		await this.#removeReloadedTools?.([...previousToolNames].filter(name => !this.getRegisteredTool(name)));
+		return { loaded: result.extensions.length, errors: result.errors };
+	}
+
 	/**
 	 * Call `listener` whenever {@link setSuspendedExtensions} suspends or resumes an extension, so
 	 * a UI can redraw what their renderers and link schemes drew. Returns the unsubscribe.
@@ -1491,8 +1562,8 @@ export class ExtensionRunner {
 	 * promises are drained before the lifecycle handler that registered them
 	 * completes, keeping the model tool snapshot and system prompt coherent.
 	 */
-	onToolRegistered(listener: (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>): () => void {
-		const subscriptions: Array<{ extension: Extension; listener: ToolRegistrationListener }> = [];
+	onToolRegistered(listener: ToolRegistrationObserver): () => void {
+		const subscriptions = new WeakMap<Extension, ToolRegistrationListener>();
 		const attach = (extension: Extension): ToolRegistrationListener => {
 			const trackRegistration = (pending: Promise<void>): void => {
 				const registrationBarrier = pending.then(
@@ -1536,15 +1607,16 @@ export class ExtensionRunner {
 			};
 			extension.toolRegistrationListeners ??= new Set();
 			extension.toolRegistrationListeners.add(wrapped);
-			subscriptions.push({ extension, listener: wrapped });
+			subscriptions.set(extension, wrapped);
 			return wrapped;
 		};
-		for (const extension of this.extensions) attach(extension);
+		for (const extension of this.getLoadedExtensions()) attach(extension);
 		this.#toolRegistrationSubscribers.add(attach);
 		return () => {
 			this.#toolRegistrationSubscribers.delete(attach);
-			for (const subscription of subscriptions) {
-				subscription.extension.toolRegistrationListeners?.delete(subscription.listener);
+			for (const extension of this.getLoadedExtensions()) {
+				const subscription = subscriptions.get(extension);
+				if (subscription) extension.toolRegistrationListeners?.delete(subscription);
 			}
 		};
 	}
@@ -2957,8 +3029,9 @@ export class ExtensionRunner {
 
 	/**
 	 * Runs the `context` hooks over the request's messages. `onRewrite` hears, with the paths of the
-	 * extensions whose handlers returned messages, when a history message now carries different
-	 * bytes than it did on the previous pass: an extension rewrote what an earlier request sent.
+	 * extensions whose handlers returned messages, when a history message ahead of a stable one now
+	 * carries different bytes than it did on the previous pass, is left out, or is back after being
+	 * left out: an extension rewrote what an earlier request sent.
 	 */
 	async emitContext(
 		messages: AgentMessage[],
@@ -3033,9 +3106,36 @@ export class ExtensionRunner {
 			}
 		}
 
+		// An aborted handler is skipped and its input kept unchanged. Never hand that
+		// untransformed (possibly unredacted) context back to a caller as if every hook ran,
+		// nor compare the next pass with it: it is never sent.
+		if (signal?.aborted) {
+			for (const message of messages) clearContextHistoryIndex(message);
+			signal.throwIfAborted();
+		}
+
+		const carried = new Set<number>();
+		for (const message of currentMessages) {
+			const historyIndex = getContextHistoryIndex(message);
+			if (historyIndex !== undefined) carried.add(historyIndex);
+		}
+		// History index of the first message the previous pass sent and this one leaves out.
+		let firstDropped = Number.POSITIVE_INFINITY;
+		for (let index = 0; index < messages.length; index++) {
+			if (carried.has(index)) continue;
+			const message = messages[index]!;
+			if (this.#contextProjections.has(message) && !this.#contextWithheld.has(message)) {
+				firstDropped = Math.min(firstDropped, index);
+			}
+			this.#contextWithheld.add(message);
+		}
+
 		// A changed projection rewrites the cached prefix only when a stable message follows it; a
 		// changed tail (a hook decorating the newest message each call) is per-call, not a rewrite.
 		let changedBefore = false;
+		// A message that is back after being left out moves only what the previous pass sent behind it;
+		// ahead of messages that were not sent either, it is an append.
+		let restoredBefore = false;
 		let rewrote = false;
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index]!;
@@ -3045,6 +3145,11 @@ export class ExtensionRunner {
 			const unchanged = historyMessage !== undefined && Bun.deepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
+			const restored = historyMessage !== undefined && this.#contextWithheld.delete(historyMessage);
+			const sentBefore = historyMessage !== undefined && !restored && this.#contextProjections.has(historyMessage);
+			if (historyIndex !== undefined && historyIndex > firstDropped) changedBefore = true;
+			const moved = changedBefore || (restoredBefore && sentBefore);
+			if (restored) restoredBefore = true;
 			if (unchanged) {
 				// A hook that stops rewriting a message it rewrote before moves the sent bytes back:
 				// a change like any other.
@@ -3053,20 +3158,17 @@ export class ExtensionRunner {
 				// Hand back the original: `structuredClone` drops symbol-keyed provenance (per-call
 				// context, side-turn boundaries), and conversion caches key on message identity.
 				currentMessages[index] = historyMessage;
-				if (changedBefore) rewrote = true;
-				if (reverted) changedBefore = true;
+				if (moved) rewrote = true;
+				if (reverted && !restored) changedBefore = true;
 				continue;
 			}
 			const projection = historyMessage ? this.#projectionChange(historyMessage, message) : "new";
 			if (projection !== "same") markPerCallContextMessage(message);
-			if (projection === "same" && changedBefore) rewrote = true;
-			if (projection === "changed") changedBefore = true;
+			if (projection === "same" && moved) rewrote = true;
+			if (projection === "changed" && !restored) changedBefore = true;
 		}
 		for (const message of messages) clearContextHistoryIndex(message);
 		if (rewrote) onRewrite?.(rewriters);
-		// An aborted handler is skipped and its input kept unchanged. Never hand that
-		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
-		signal?.throwIfAborted();
 		return currentMessages;
 	}
 
@@ -3146,6 +3248,7 @@ export class ExtensionRunner {
 					headers: response.headers,
 					requestId: response.requestId,
 					metadata: response.metadata,
+					credentialId: response.credentialId,
 				};
 				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs, undefined, signal);
 			}

@@ -2,9 +2,10 @@
 /**
  * The realtime-call panel: the call's voice as a wave, the user's streaming
  * transcript, then the phase (a spinner while the model works) beside the
- * Mic / Speaker pickers and Mute / End call buttons. Escape, Ctrl+C and the
- * configured stop chords end the call; Space toggles mute; I and O open the
- * microphone and speaker pickers.
+ * voice model, the Mic / Speaker pickers and Mute / End call buttons.
+ * Escape, Ctrl+C and the configured stop chords end the call; Space toggles
+ * mute; M opens the voice model picker, I and O the microphone and speaker
+ * pickers.
  *
  * The terminal draws a rounded box with a two-row spectrum animated by the
  * call's frame counter (the `omp.app.live` look); natively the host animates
@@ -13,7 +14,7 @@
 import type { JSXNode, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatTooltipKey } from "../../keys/hints";
-import { ActionButton, IconButton } from "../../overlays/panels/common";
+import { ActionButton, IconButton, QuietButton } from "../../overlays/panels/common";
 import "../../styles/apps/live-visualizer/look";
 import {
 	callEnergy,
@@ -31,6 +32,8 @@ export interface LiveVisualizerProps {
 	onToggleMute(): void;
 	/** Open the microphone (`input`) or speaker (`output`) picker. */
 	onPickDevice(kind: "input" | "output"): void;
+	/** Open the voice model picker. */
+	onPickModel(): void;
 	/** Configured chords (`app.live.toggle`, Ctrl+L by default) that also end the call. */
 	readonly stopKeys?: readonly string[];
 }
@@ -40,6 +43,7 @@ export interface LiveCardTerm {
 	readonly phase: string;
 	readonly frame: number;
 	readonly energy: number;
+	readonly model: string;
 }
 
 export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
@@ -58,6 +62,10 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			props.onPickDevice(key.id === "i" ? "input" : "output");
 			return true;
 		}
+		if (key.id === "m") {
+			props.onPickModel();
+			return true;
+		}
 		return false;
 	};
 	const onAction = (act: string): void => {
@@ -65,6 +73,7 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 		else if (act === "end") props.onStop();
 		else if (act === "mic") props.onPickDevice("input");
 		else if (act === "speaker") props.onPickDevice("output");
+		else if (act === "model") props.onPickModel();
 	};
 	const deviceTitle = (name: string, kind: "input" | "output", key: string): string => {
 		const devices = model.devices();
@@ -88,7 +97,14 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 		<card
 			role="omp.app.live"
 			tone={() => PHASE_TONES[model.phase()]}
-			term={() => ({ phase: model.phase(), frame: model.frame(), energy: energy() }) satisfies LiveCardTerm}
+			term={() =>
+				({
+					phase: model.phase(),
+					frame: model.frame(),
+					energy: energy(),
+					model: model.voiceModel(),
+				}) satisfies LiveCardTerm
+			}
 			onKey={onKey}
 			onAction={onAction}
 		>
@@ -111,27 +127,40 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			<row key="actions" role="omp.actions" gap="sm" align="center">
 				{status}
 				<spacer grow={1} />
-				<IconButton
-					nodeKey="mic"
-					name={LIVE_DEVICE_ICONS.input}
-					act="mic"
-					aria="Choose microphone"
-					title={() => deviceTitle("Microphone", "input", "i")}
-				/>
-				<IconButton
-					nodeKey="speaker"
-					name={LIVE_DEVICE_ICONS.output}
-					act="speaker"
-					aria="Choose speaker"
-					title={() => deviceTitle("Speaker", "output", "o")}
-				/>
-				<ActionButton
-					id="mute"
-					label={() => (model.phase() === "muted" ? "Unmute" : "Mute")}
-					title={() => `${model.phase() === "muted" ? "Unmute" : "Mute"}  ${formatTooltipKey("space")}`}
-					keys={["space"]}
-				/>
-				<ActionButton id="end" label="End call" title="End call  esc" tone="error" keys={["escape"]} />
+				{() =>
+					model.voiceModel() ? (
+						<QuietButton
+							act="model"
+							icon="model"
+							label={model.voiceModel()}
+							title={`Switch voice model  ${formatTooltipKey("m")}`}
+						/>
+					) : undefined
+				}
+				{/* One item of the row, so a narrow pane wraps the call's controls together. */}
+				<row key="controls" role="omp.app.live.controls" gap="sm" align="center">
+					<IconButton
+						nodeKey="mic"
+						name={LIVE_DEVICE_ICONS.input}
+						act="mic"
+						aria="Choose microphone"
+						title={() => deviceTitle("Microphone", "input", "i")}
+					/>
+					<IconButton
+						nodeKey="speaker"
+						name={LIVE_DEVICE_ICONS.output}
+						act="speaker"
+						aria="Choose speaker"
+						title={() => deviceTitle("Speaker", "output", "o")}
+					/>
+					<ActionButton
+						id="mute"
+						label={() => (model.phase() === "muted" ? "Unmute" : "Mute")}
+						title={() => `${model.phase() === "muted" ? "Unmute" : "Mute"}  ${formatTooltipKey("space")}`}
+						keys={["space"]}
+					/>
+					<ActionButton id="end" label="End call" title="End call  esc" tone="error" keys={["escape"]} />
+				</row>
 			</row>
 		</card>
 	);

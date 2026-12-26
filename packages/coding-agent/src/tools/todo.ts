@@ -60,15 +60,13 @@ const InitListEntry = type({
 
 const todoSchema = type({
 	op: TodoOp,
-	"list?": InitListEntry.array().describe("phases for init"),
-	"task?": type("string | string[]").describe(
-		"exact task text, never an index or ID; array targets several (not start)",
-	),
+	"list?": InitListEntry.array(),
+	"task?": type("string | string[]"),
 	"phase?": type("string"),
 	// No `atLeastLength(1)` here: `items` is only meaningful for `init`/`append`,
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
-	"items?": type("string").array().describe("tasks for flat init or append"),
+	"items?": type("string").array(),
 });
 
 type TodoParams = TodoSchema;

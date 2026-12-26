@@ -72,6 +72,22 @@ function quotaRows(lines: string[], label: string): string[] {
 	return lines.slice(header + 1, header + 3);
 }
 
+describe("renderUsageReports past a limit", () => {
+	it("labels each window with how far it is used, in red, beside a bar no wider than a full one", () => {
+		const text = renderUsageReports([acct("a@example.test", 1.2, 1.07)], currentTheme(), Date.now(), 92);
+		expect(text).toContain(currentTheme().fg("error", "120% used"));
+		expect(text).toContain(currentTheme().fg("error", "107% used"));
+		const bar = (reports: UsageReport[]) => quotaRows(rows(reports, 92), "5h limit")[1]!.match(/█+/)?.[0].length;
+		expect(bar([acct("a@example.test", 0, 1.07)])).toBe(bar([acct("a@example.test", 0, 1)]));
+	});
+
+	it("keeps an exhausted window at 0% free and never charges one account's overage to another", () => {
+		expect(quotaRows(rows([acct("a@example.test", 0, 1)], 92), "5h limit")[1]).toContain("0% free");
+		const pooled = rows([acct("a@example.test", 0, 1.2), acct("b@example.test", 0, 0.5)], 92);
+		expect(quotaRows(pooled, "5h limit")[1]).toContain(" 25% free");
+	});
+});
+
 describe("renderUsageReports multi-account column alignment (#6067)", () => {
 	it("keeps account columns in the same order across every window row", () => {
 		// Account A: weekly exhausted, 5h free. Account B: weekly light, 5h exhausted.

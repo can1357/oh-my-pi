@@ -30,7 +30,9 @@ const LIVE_FREE_MODEL_IDS = [
 ] as const;
 const LIVE_PAID_MODEL_IDS = ["claude-opus-4-8", "gpt-5.5"] as const;
 /** Zen's System One rows, appended to every successful discovery. */
-const ZEN_SEED_IDS = seedModels("opencode-zen").map(model => model.id);
+const ZEN_SEED_IDS = seedModels("opencode-zen")
+	.filter(model => model.api === "typesafe")
+	.map(model => model.id);
 const GO_V1 = "https://opencode.ai/inference/go/v1";
 const ZEN = "https://opencode.ai/inference";
 const ZEN_V1 = `${ZEN}/v1`;
@@ -609,7 +611,7 @@ describe("OpenCode provider discovery", () => {
 			const { result, fetches } = await upgrade();
 			const upgraded = result.models.find(model => model.id === flash.id);
 			expect(fetches).toBe(1);
-			expect(upgraded?.input).toEqual(["text", "image"]);
+			expect(upgraded?.input).toEqual(["text", "image", "video"]);
 			expect(upgraded?.thinking).toEqual({
 				mode: "effort",
 				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
@@ -788,7 +790,7 @@ describe("OpenCode provider discovery", () => {
 				api: "google-generative-ai",
 				baseUrl: GO_V1,
 				reasoning: true,
-				input: ["text", "image"],
+				input: ["text", "image", "audio", "video"],
 				contextWindow: 1_048_576,
 				maxTokens: 65_536,
 				thinking: { mode: "google-level", efforts: [Effort.Low, Effort.Medium, Effort.High], requiresEffort: true },

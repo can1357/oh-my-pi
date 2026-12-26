@@ -395,6 +395,10 @@ mod platform {
 		use super::*;
 		use crate::power::PowerAssertion;
 
+		/// Held by each test that installs a fake [`SYSTEM_BUS`]: libtest runs
+		/// tests on parallel threads that share the static.
+		static FAKE_SYSTEM_BUS: Mutex<()> = Mutex::new(());
+
 		/// Serve a bus that answers `Hello` and hands every other call to
 		/// `respond`, replying with the descriptor it returns; `None` swallows
 		/// the call, like a `systemd-logind` stuck in uninterruptible sleep.
@@ -440,6 +444,7 @@ mod platform {
 
 		#[test]
 		fn an_unanswered_login1_inhibit_fails_as_unresponsive_and_drops_the_bus() {
+			let _guard = FAKE_SYSTEM_BUS.lock();
 			*SYSTEM_BUS.lock() = Some(connect(Builder::address(fake_bus(|_| None).as_str())).unwrap());
 			let (sender, receiver) = mpsc::channel();
 			thread::spawn(move || {
@@ -461,6 +466,7 @@ mod platform {
 		/// assertion must inhibit only `sleep`.
 		#[test]
 		fn the_default_assertion_inhibits_only_sleep() {
+			let _guard = FAKE_SYSTEM_BUS.lock();
 			let (sender, receiver) = mpsc::channel();
 			let address = fake_bus(move |message| {
 				let (what, ..): (String, String, String, String) =

@@ -19,6 +19,7 @@ import {
 } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_WORKER_ARG,
 	type DaemonCompletionEvent,
 	type DaemonResults,
 	GLOBAL_SCOPE,
@@ -484,6 +485,42 @@ describe("daemon client", () => {
 		expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
 		expect(daemonLockHeld()).toBe(false);
 		expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
+	});
+
+	// `BUN_OPTIONS=--preload <path>` cannot quote a path with whitespace.
+	const launchHangs = it.skipIf(/\s/.test(os.tmpdir()));
+	launchHangs("launches no second daemon until a hung one thaws, then joins that one", async () => {
+		const pidLog = path.join(harness.dir, "hung-pids");
+		const thaw = path.join(harness.dir, "thaw");
+		const preload = path.join(harness.dir, "hang.ts");
+		await Bun.write(
+			preload,
+			`import * as fs from "node:fs";
+if (process.argv.includes(${JSON.stringify(DAEMON_WORKER_ARG)})) {
+	fs.appendFileSync(${JSON.stringify(pidLog)}, process.pid + "\\n");
+	while (!fs.existsSync(${JSON.stringify(thaw)})) Bun.sleepSync(25);
+}
+`,
+		);
+		const previousOptions = process.env.BUN_OPTIONS;
+		process.env.BUN_OPTIONS = `--preload ${preload.replaceAll("\\", "/")}`;
+		try {
+			const failed = await daemonClient().then(
+				() => undefined,
+				(error: Error) => error.message,
+			);
+			const [hung, ...extra] = (await fs.readFile(pidLog, "utf8")).trim().split("\n").map(Number);
+			harness.track(hung, ...extra);
+			expect(extra).toEqual([]);
+			expect(failed).toContain(`Process ${hung} was launched but has not started`);
+
+			await Bun.write(thaw, "");
+			expect((await daemonClient()).welcome.daemon.pid).toBe(hung);
+			expect((await fs.readFile(pidLog, "utf8")).trim()).toBe(String(hung));
+		} finally {
+			if (previousOptions === undefined) delete process.env.BUN_OPTIONS;
+			else process.env.BUN_OPTIONS = previousOptions;
+		}
 	});
 
 	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {

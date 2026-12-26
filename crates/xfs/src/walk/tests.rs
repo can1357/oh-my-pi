@@ -9,9 +9,9 @@ use std::{
 };
 
 use futures::StreamExt;
+use omp_vfs::testing::MemFs;
 
 use super::*;
-use crate::testing::MemFs;
 
 /// A unique, canonical temporary directory removed on drop.
 struct TempDir(PathBuf);

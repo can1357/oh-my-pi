@@ -71,9 +71,17 @@ function lentId(provider: string, key: string): number {
 	return LENT_ID_BASE + Number(BigInt(Bun.hash(`${provider}\0${key}`)) & LENT_ID_MASK);
 }
 
-/** The row a source's credential becomes, or `undefined` when it carries no usable token. */
+/** Optional text fields that identity matching and usage reports read as strings. */
+const LENT_TEXT_FIELDS = ["accountId", "email", "orgId", "orgName", "projectId", "enterpriseUrl"] as const;
+
+/** The row a source's credential becomes, or `undefined` when it carries no usable token or a text field of another type. */
 function lend(credential: SourcedOAuthCredential): OAuthCredential | undefined {
-	if (!credential.access || !Number.isFinite(credential.expires)) return undefined;
+	const { access, expires } = credential;
+	if (typeof access !== "string" || !access || !Number.isFinite(expires)) return undefined;
+	// Such a field throws in every pool reload, which would freeze the logins of all providers.
+	if (LENT_TEXT_FIELDS.some(field => credential[field] != null && typeof credential[field] !== "string")) {
+		return undefined;
+	}
 	return { ...credential, type: "oauth", refresh: REMOTE_REFRESH_SENTINEL };
 }
 
@@ -364,9 +372,9 @@ export class CredentialSources {
 	/** List `lender`'s source once at a time; a failed listing keeps the logins it lent before. */
 	#list(lender: Lender): Promise<void> {
 		lender.listing ??= (async () => {
-			let listed: SourcedCredential[];
 			try {
-				listed = await lender.source.list(lender.abort.signal);
+				const listed = await lender.source.list(lender.abort.signal);
+				if (this.#lenders.get(lender.provider) === lender && this.#merge(lender, listed)) this.#emit();
 			} catch (error) {
 				if (!lender.abort.signal.aborted) {
 					logger.warn("Credential source listing failed; keeping the logins it lent", {
@@ -374,9 +382,7 @@ export class CredentialSources {
 						error: String(error),
 					});
 				}
-				return;
 			}
-			if (this.#lenders.get(lender.provider) === lender && this.#merge(lender, listed)) this.#emit();
 		})().finally(() => {
 			lender.listing = undefined;
 		});
@@ -385,28 +391,32 @@ export class CredentialSources {
 
 	/** Adopt a listing into `lender`'s rows; true when anything the pool sees changed. */
 	#merge(lender: Lender, listed: readonly SourcedCredential[]): boolean {
+		// Read every entry before changing a row: a malformed one throws, and a failed listing must change nothing.
+		const entries = [...listed].map(({ key, credential }) => ({ key, credential: lend(credential) }));
 		const seen = new Set<string>();
 		let changed = false;
-		for (const entry of listed) {
-			const credential = lend(entry.credential);
-			if (!credential || !entry.key) {
-				logger.warn("Credential source lent a login without a key or token; skipping it", {
-					provider: lender.provider,
-				});
+		for (const { key, credential } of entries) {
+			if (!credential || !key) {
+				logger.warn(
+					"Credential source lent a login without a key or token, or with a malformed field; skipping it",
+					{
+						provider: lender.provider,
+					},
+				);
 				continue;
 			}
-			seen.add(entry.key);
-			const row = lender.rows.get(entry.key);
+			seen.add(key);
+			const row = lender.rows.get(key);
 			if (!row) {
-				const id = lentId(lender.provider, entry.key);
+				const id = lentId(lender.provider, key);
 				if (this.#rows.has(id)) {
 					logger.error("Lent login id collides with another lent login; skipping it", {
 						provider: lender.provider,
 					});
 					continue;
 				}
-				const added: LentRow = { id, provider: lender.provider, key: entry.key, credential, retired: undefined };
-				lender.rows.set(entry.key, added);
+				const added: LentRow = { id, provider: lender.provider, key, credential, retired: undefined };
+				lender.rows.set(key, added);
 				this.#rows.set(id, added);
 				changed = true;
 				continue;
@@ -452,9 +462,12 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 
 	readonly pollExternalChanges?: CredentialRowStore["pollExternalChanges"];
 	readonly acknowledgeLocalChanges?: CredentialRowStore["acknowledgeLocalChanges"];
+	readonly unlockSealedCredentials?: CredentialRowStore["unlockSealedCredentials"];
+	readonly hasSealedCredentials?: CredentialRowStore["hasSealedCredentials"];
 	readonly listDisabledCredentials?: CredentialRowStore["listDisabledCredentials"];
 	readonly tryUpdateAuthCredentialIfMatches?: CredentialRowStore["tryUpdateAuthCredentialIfMatches"];
 	readonly deleteCachePrefix?: CredentialCacheStore["deleteCachePrefix"];
+	readonly listCacheKeys?: CredentialCacheStore["listCacheKeys"];
 
 	readonly getCredentialBlock?: CredentialBlockStore["getCredentialBlock"];
 	readonly getCredentialBlockScopes?: CredentialBlockStore["getCredentialBlockScopes"];
@@ -496,10 +509,19 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		// Hooks lent rows never reach pass straight through.
 		if (has(base, "pollExternalChanges")) this.pollExternalChanges = () => base.pollExternalChanges();
 		if (has(base, "acknowledgeLocalChanges")) this.acknowledgeLocalChanges = () => base.acknowledgeLocalChanges();
+		if (has(base, "unlockSealedCredentials")) {
+			this.unlockSealedCredentials = provider => base.unlockSealedCredentials(provider);
+		}
+		if (has(base, "hasSealedCredentials")) {
+			this.hasSealedCredentials = provider => base.hasSealedCredentials(provider);
+		}
 		if (has(base, "listDisabledCredentials")) {
 			this.listDisabledCredentials = (...args) => base.listDisabledCredentials(...args);
 		}
-		if (has(base, "deleteCachePrefix")) this.deleteCachePrefix = prefix => base.deleteCachePrefix(prefix);
+		if (has(base, "deleteCachePrefix")) {
+			this.deleteCachePrefix = (prefix, except) => base.deleteCachePrefix(prefix, except);
+		}
+		if (has(base, "listCacheKeys")) this.listCacheKeys = prefix => base.listCacheKeys(prefix);
 		if (has(base, "recordUsageSnapshots")) this.recordUsageSnapshots = entries => base.recordUsageSnapshots(entries);
 		if (has(base, "listUsageHistory")) this.listUsageHistory = query => base.listUsageHistory(query);
 		if (has(base, "recordObservedUsage")) {
