@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageFetchParams } from "@oh-my-pi/pi-ai/usage";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness();
@@ -12,7 +13,10 @@ const DISCOVERED_BASE_URL = "https://new.invalid/v1";
 test.each(["before", "during"])("session usage honors a resolver installed %s refresh", async timing => {
 	const auth = await AuthStorage.create(":memory:", { usageProviderResolver: () => undefined });
 	h.defer(() => auth.close());
-	const registry = new ModelRegistry(auth, h.dir.join("models.yml"));
+	// The registry adds LiteLLM independently of usageProviderResolver. Don't probe an ambient gateway.
+	const registry = new ModelRegistry(auth, h.dir.join("models.yml"), {
+		settings: Settings.isolated({ disabledProviders: ["litellm"] }),
+	});
 	const { session } = h.create({ modelRegistry: registry });
 	const seen: UsageFetchParams[] = [];
 	// Resolving the first adapter's key yields before the gateway is visited.
