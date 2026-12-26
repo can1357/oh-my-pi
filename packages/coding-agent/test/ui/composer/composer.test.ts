@@ -511,6 +511,46 @@ test("a paste ending in an @ token closes the popup and Enter sends it; typing a
 	expect(sent).toEqual(["please reply to @alice"]);
 });
 
+test("a pasted Tern chat link is a chip at once, with nothing typed after it, and sends as session://", () => {
+	const { composer, type, sent } = make({});
+	composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	const file = encodeURIComponent("/s/2026-12-24T07-53-39-622Z_01a2a70a-9a26.jsonl");
+	sendPaste(composer.node, composer.field, `[Old title](tern://omp?v=1&pane=3&session=${file})`);
+	expect(composer.richText()).toMatchObject([{ type: "mention", label: "Auth debug" }]);
+	type("\r");
+	expect(sent).toEqual(["session://01a2a70a-9a26"]);
+});
+
+test("a Tern chat link typed by hand stays text until it ends; the same link pasted is a chip", () => {
+	const link = `tern://omp?session=${encodeURIComponent("/s/2026-12-24T07-53-39-622Z_01a2a70a-9a26.jsonl")}`;
+	const { composer, type } = make({});
+	composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	for (const key of `[Old](${link}&pane=3`) type(key);
+	expect(composer.richText()).toEqual([`[Old](${link}&pane=3`]);
+	type(")");
+	expect(composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=3` }]);
+
+	// Text on the next line does not end it either; a space does.
+	const above = make({});
+	above.composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	above.composer.setText("\nbelow");
+	above.composer.setCursor(0);
+	for (const key of `[Old](${link}&pane=3)`) above.type(key);
+	expect(above.composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=3` }, "\nbelow"]);
+	above.composer.setText("\nbelow");
+	above.composer.setCursor(0);
+	for (const key of `${link}&pane=4 `) above.type(key);
+	expect(above.composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=4` }, " \nbelow"]);
+
+	const pasted = make({});
+	pasted.composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	pasted.composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "s", wordCompletionFeedback() {} });
+	sendPaste(pasted.composer.node, pasted.composer.field, link);
+	expect(pasted.composer.richText()).toMatchObject([{ type: "mention", link }]);
+	pasted.type("\t");
+	expect(pasted.composer.richText()).toMatchObject([{ type: "mention", link }]);
+});
+
 describe("the completion popup's items", () => {
 	const items: AutocompleteItem[] = [
 		{

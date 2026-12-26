@@ -3,6 +3,7 @@ import { escapeXmlAttribute, escapeXmlText } from "@oh-my-pi/pi-utils";
 import { parseHtmlFragment, type TurndownNode } from "@oh-my-pi/pi-utils/turndown";
 import { flattenRichText, type RichText, type RichTextNode, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "./format";
+import { ternChatSessionUrl } from "./parse";
 import { stripAtomRefs } from "./transform";
 
 export const OMP_RICHTEXT_MIME = "application/x-omp-richtext";
@@ -15,6 +16,7 @@ const ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const REF_RE = /^(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?$/;
 const AGENT_RE = /^[^\s"'`()<>/\x00-\x1f\x7f]+$/u;
 const MENTION_RE = /^(?:agent|session|git|pr|issue|mcp|ssh):\/\/[^\s"'`()<>\x00-\x1f\x7f]+$/u;
+const TERN_CHAT_LINK_RE = /^tern:\/\/omp\?[^\s"'`()<>\x00-\x1f\x7f]+$/u;
 const MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const DROPPED_HTML = new Set(["HEAD", "TITLE", "META", "LINK", "STYLE", "SCRIPT", "NOSCRIPT", "TEMPLATE"]);
@@ -49,6 +51,11 @@ function optional<T>(value: unknown, guard: (value: unknown) => value is T): val
 
 function boolean(value: unknown): value is boolean {
 	return typeof value === "boolean";
+}
+
+/** The `session://` URL a `tern://omp` chat link stands for. */
+function ternChatSession(value: unknown): string | undefined {
+	return matches(value, TERN_CHAT_LINK_RE) ? ternChatSessionUrl(value) : undefined;
 }
 
 function matches(value: unknown, re: RegExp): value is string {
@@ -105,12 +112,13 @@ function isNode(value: unknown, depth: number): value is RichTextNode {
 			);
 		case "mention":
 			return (
-				keys(value, "type", "url", "category", "label", "fallbackLabel", "agent") &&
-				matches(value.url, MENTION_RE) &&
+				keys(value, "type", "url", "category", "label", "fallbackLabel", "agent", "link") &&
+				(matches(value.url, MENTION_RE) || ternChatSession(value.url) !== undefined) &&
 				token(value.category) &&
 				inline(value.label) &&
 				optional(value.fallbackLabel, inline) &&
-				(value.agent === undefined || (matches(value.agent, AGENT_RE) && value.url === `agent://${value.agent}`))
+				(value.agent === undefined || (matches(value.agent, AGENT_RE) && value.url === `agent://${value.agent}`)) &&
+				(value.link === undefined || ternChatSession(value.link) === value.url)
 			);
 		default:
 			return false;

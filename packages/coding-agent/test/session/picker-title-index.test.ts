@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { parseSessionFileName, resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { parseSessionFileName } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
+import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
 import { listPanelPastSessions } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/panel-sessions";
