@@ -222,7 +222,23 @@ describe("undecided asides return to the prompt once", () => {
 		await h.term.settle();
 	}
 
-	describe.each(["", "my draft"])("with the draft %p", draft => {
+	it("behind a prompt dropped in its setup, when /new finds the composer empty", async () => {
+		const setup = heldSetup();
+		const prompted = h.session.prompt("Next task").catch(() => {});
+		await setup.entered();
+		await ask("");
+		const abort = vi.spyOn(h.session, "abort");
+		const leaving = h.mode.handleNewCommand();
+		await h.term.waitFor(() => abort.mock.calls.length > 0);
+		setup.answer(undefined);
+		await prompted;
+		await leaving;
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("Next task", "first aside", "second aside"));
+	});
+
+	describe("in front of the draft", () => {
+		const draft = "my draft";
 		const returned = joined("first aside", "second aside", draft);
 
 		it.each(["/new", "/fork", "resume"])("on %s", async how => {
@@ -323,8 +339,8 @@ describe("undecided asides return to the prompt once", () => {
 			await stopped;
 			await prompted;
 			await h.term.settle();
-			// The dropped prompt itself returns only to an empty prompt.
-			expect(h.mode.composer.text()).toBe(joined(draft ? "" : "Long task", returned));
+			// The dropped prompt itself returns only to an empty composer.
+			expect(h.mode.composer.text()).toBe(returned);
 		});
 
 		it.each(["/new", "/fork", "a fork from a message"])("when %s drops the turn being prepared", async how => {
@@ -351,8 +367,8 @@ describe("undecided asides return to the prompt once", () => {
 			await leaving;
 			await h.term.settle();
 			expect(h.session.sessionManager.getSessionId()).not.toBe(left);
-			// The dropped prompt itself returns only to an empty prompt.
-			expect(h.mode.composer.text()).toBe(joined(draft ? "" : "Next task", returned));
+			// The dropped prompt itself returns only to an empty composer.
+			expect(h.mode.composer.text()).toBe(returned);
 		});
 
 		it.each(["stopped", "refused"])("when the skill turn being prepared is %s", async how => {
