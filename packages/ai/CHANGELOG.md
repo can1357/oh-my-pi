@@ -19,7 +19,7 @@
 - A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
 - A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
-- Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked
+- Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
