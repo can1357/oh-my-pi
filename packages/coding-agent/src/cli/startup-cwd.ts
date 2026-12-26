@@ -4,7 +4,7 @@ import { directoryExists, getProjectDir, normalizePathForComparison, setProjectD
 import type { Args } from "./args";
 
 async function maybeAutoChdir(parsed: Args): Promise<void> {
-	if (parsed.allowHome || parsed.cwd) {
+	if (parsed.allowHome) {
 		return;
 	}
 
@@ -45,8 +45,17 @@ async function maybeAutoChdir(parsed: Args): Promise<void> {
 	}
 }
 
+/**
+ * Enter the `--cwd` directory, or leave the home directory for a scratch one when the flag is absent.
+ *
+ * Throws when `--cwd` is empty or names a directory that cannot be entered.
+ */
 export async function applyStartupCwd(parsed: Args): Promise<void> {
-	if (parsed.cwd) {
+	if (parsed.cwd !== undefined) {
+		// `path.resolve("")` is the launch cwd, so an unset shell variable would pass silently.
+		if (parsed.cwd === "") {
+			throw new Error("Cannot change working directory: --cwd is empty.");
+		}
 		try {
 			setProjectDir(parsed.cwd);
 		} catch (error) {

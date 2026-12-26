@@ -71,6 +71,10 @@ describe("parseArgs — --cwd flag", () => {
 		},
 	);
 
+	it.each([[["--cwd", ""]], [["--cwd="]]])("rejects an empty value from %j instead of staying put", async options => {
+		await expect(applyStartupCwd(parseArgs(options))).rejects.toThrow("--cwd is empty");
+	});
+
 	it("uses the system temporary directory for Windows home launches", async () => {
 		const home = String.raw`C:\Users\reporter`;
 		const fallback = String.raw`C:\Users\reporter\AppData\Local\Temp`;
