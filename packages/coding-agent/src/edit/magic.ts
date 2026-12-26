@@ -49,7 +49,7 @@ import { type FileView, fileViews } from "./magic-view";
 import { normalizeToLF, stripBom } from "./normalize";
 import type { ReplaceBatchParams } from "./schemas";
 import { cfgEditMagicModel } from "./settings";
-import { cfgToolsTextToolCalls } from "../session/context-settings";
+import { textToolCallsAllowed } from "../session/text-tool-call-consent";
 
 /** Maximum model turns for one file's edit session. */
 const MAX_TURNS = 12;
@@ -338,6 +338,7 @@ interface SectionSession {
 /** The model that drives the apply tools, and one completion turn of a section's provider session. */
 interface Applier {
 	model: Model<Api>;
+	textToolCalls: boolean;
 	complete(messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage>;
 }
 
@@ -396,6 +397,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
+	const textToolCalls = textToolCallsAllowed(session.settings, model);
 	const complete = async (messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage> => {
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "magic-edit",
@@ -421,6 +423,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						maxTokens: ceiling,
 						reasoning,
 						disableReasoning: reasoning === undefined,
+						textToolCalls,
 						signal: combined,
 					},
 				);
@@ -443,7 +446,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		}
 		return response;
 	};
-	return { model, complete };
+	return { model, textToolCalls, complete };
 }
 
 /**
@@ -488,7 +491,7 @@ async function applySection(options: {
 			change,
 			content,
 			views: fileViews(content, change, limit),
-			textToolCalls: cfgToolsTextToolCalls.get(session.settings.grantAuthority()),
+			textToolCalls: applier.textToolCalls,
 			complete: (messages, tools) => applier.complete(messages, tools, section),
 			apply: edits => options.apply(edits, raw),
 		});
