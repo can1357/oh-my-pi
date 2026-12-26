@@ -2411,7 +2411,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 										if (state) {
 											// RPC mode wires no tools-changed callback; refresh the
 											// session binding so later prompts see the recovered tools.
-											await session.refreshMCPTools(manager.getTools());
+											await session.refreshMCPTools(manager.getTools(), { userServers: [mcpName] });
 										}
 										return state;
 									}

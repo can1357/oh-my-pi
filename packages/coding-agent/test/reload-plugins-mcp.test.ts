@@ -45,7 +45,7 @@ async function reloadPlugins(
 		extensionRunner: reloadExtensions ? { reloadExtensions } : undefined,
 		getEvalPreludes: () => [],
 		getActiveToolNames: () => [],
-		refreshMCPTools: vi.fn(async (_tools: unknown) => {}),
+		refreshMCPTools: vi.fn(async (_tools: unknown, _options?: { userServers?: readonly string[] }) => {}),
 		setMCPPromptCommands: vi.fn((_commands: unknown) => {}),
 		refreshSkillsAndCommands: async () => {},
 		reloadSources: AgentSession.prototype.reloadSources,
@@ -91,7 +91,7 @@ describe("/reload keep runtime refresh", () => {
 
 		expect(mcpManager.disconnectAll).toHaveBeenCalledTimes(1);
 		expect(mcpManager.discoverAndConnect).toHaveBeenCalledTimes(1);
-		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools]]);
+		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools, { userServers: [] }]]);
 		expect(session.setMCPPromptCommands.mock.calls).toEqual([[[]]]);
 		expect(showStatus).toHaveBeenCalledTimes(1);
 		const status = showStatus.mock.calls[0]?.[0];
@@ -110,7 +110,7 @@ describe("/reload keep runtime refresh", () => {
 			return null;
 		});
 		const { refreshSlashCommandState, session, mcpTools } = await reloadPlugins(projectDir, {}, reloadExtensions);
-		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools]]);
+		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools, { userServers: [] }]]);
 		expect(steps).toEqual(["released title", "started extensions"]);
 		expect(release).toHaveBeenCalledTimes(1);
 		expect(refreshSlashCommandState.mock.invocationCallOrder[0]).toBeGreaterThan(

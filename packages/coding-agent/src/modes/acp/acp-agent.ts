@@ -424,6 +424,7 @@ type ManagedSessionRecord = {
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
 	// refresh can never land after a newer configuration's tools.
 	mcpRefreshChain: Promise<void> | undefined;
+	readonly reauthenticating: Set<string>;
 	// MCP startup failures recorded during `#registerPreparedSession` (before
 	// the newSession/loadSession response has told the client the session id).
 	// Drained by `#emitBootstrapUpdates` behind the bootstrap race guard so
@@ -1527,7 +1528,10 @@ export class AcpAgent implements Agent {
 			// pending automatic attempt superseded, and a name-collision with a
 			// config file entry left alone) via the shared engine helper.
 			reconnectMcpServer: async (name, selected) => {
-				const state = await reconnectMcpManagerServer(record.mcpManager, name, selected);
+				record.reauthenticating.add(name);
+				const state = await reconnectMcpManagerServer(record.mcpManager, name, selected).finally(() => {
+					record.reauthenticating.delete(name);
+				});
 				// The tools-changed callback that fired during the reconnect only
 				// *enqueued* the session refresh onto `record.mcpRefreshChain` —
 				// resolving here without awaiting it would let the reauth prompt
@@ -2151,6 +2155,7 @@ export class AcpAgent implements Agent {
 			setToolUIContext,
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
+			reauthenticating: new Set(),
 			pendingMcpStartupChunks: [],
 			prePlanModel: undefined,
 			planModelSync: undefined,
@@ -3725,9 +3730,10 @@ export class AcpAgent implements Agent {
 		// chain never rejects. Connection failures do NOT fail setup — see
 		// below: the record keeps the manager so `/mcp reauth` can recover.
 		const enqueueMcpToolsRefresh = (): Promise<void> => {
+			const userServers = [...record.reauthenticating];
 			const run = (record.mcpRefreshChain ?? Promise.resolve()).then(async () => {
 				if (record.mcpManager !== manager) return;
-				await record.session.refreshMCPTools(manager.getTools());
+				await record.session.refreshMCPTools(manager.getTools(), { userServers });
 			});
 			record.mcpRefreshChain = run.catch(error => {
 				logger.warn("ACP MCP tool refresh failed", {

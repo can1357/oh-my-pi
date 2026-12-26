@@ -18,7 +18,7 @@ export interface MCPToggleManager {
 }
 
 export interface MCPToggleSession {
-	refreshMCPTools(tools: CustomTool[]): Promise<void> | void;
+	refreshMCPTools(tools: CustomTool[], options?: { userServers?: readonly string[] }): Promise<void> | void;
 }
 
 export interface ApplyMcpToggleRuntimeOptions {
@@ -49,7 +49,7 @@ export async function applyMcpToggleRuntime(options: ApplyMcpToggleRuntimeOption
 	}
 
 	if (manager.getConnectionStatus(name) !== "disconnected") {
-		await session?.refreshMCPTools(manager.getTools());
+		await session?.refreshMCPTools(manager.getTools(), { userServers: [name] });
 		return;
 	}
 
@@ -62,5 +62,5 @@ export async function applyMcpToggleRuntime(options: ApplyMcpToggleRuntimeOption
 	}
 	const source = sources[name];
 	await manager.connectServers({ [name]: config }, source ? { [name]: source } : {}, onStatus);
-	await session?.refreshMCPTools(manager.getTools());
+	await session?.refreshMCPTools(manager.getTools(), { userServers: [name] });
 }

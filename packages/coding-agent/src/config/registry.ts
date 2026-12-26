@@ -25,7 +25,7 @@
  */
 import { logger, parseFlag } from "@oh-my-pi/pi-utils";
 import type { AnyUiMetadata, SubmenuOption, UiBase } from "./settings-defs";
-import type { SettingProvenance, Settings } from "./settings";
+import type { SettingChangeOrigin, SettingProvenance, Settings } from "./settings";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Definitions
@@ -315,12 +315,15 @@ export abstract class Derived<T> {
 	 * ({@link SettingsScope.addDisposer}, e.g. an `AgentSession`), the listener is removed with it.
 	 * Errors and rejections are logged, never thrown. Returns an unsubscribe function.
 	 */
-	listen(scope: ScopeLike, onChange: (value: T, previous: T) => void | Promise<void>): () => void {
+	listen(
+		scope: ScopeLike,
+		onChange: (value: T, previous: T, origin: SettingChangeOrigin) => void | Promise<void>,
+	): () => void {
 		const settings = settingsOf(scope);
 		const sources = this.sources;
-		const run = (next: T, previous: T) => {
+		const run = (next: T, previous: T, origin: SettingChangeOrigin) => {
 			try {
-				const result = onChange(next, previous);
+				const result = onChange(next, previous, origin);
 				if (result instanceof Promise) result.catch(error => reportListenerError(sources, error));
 			} catch (error) {
 				reportListenerError(sources, error);
@@ -329,18 +332,22 @@ export abstract class Derived<T> {
 		let current = this.get(settings);
 		let queued = false;
 		let active = true;
+		let origin: SettingChangeOrigin = "reload";
 		const stop = settings.onEffectiveChange(sources, () => {
+			if (settings.changeOrigin === "write") origin = "write";
 			if (queued) return;
 			queued = true;
 			// One recompute per microtask, however many inputs a bulk reload touched.
 			queueMicrotask(() => {
 				queued = false;
+				const from = origin;
+				origin = "reload";
 				if (!active) return;
 				const next = this.get(settings);
 				if (settingValuesEqual(next, current)) return;
 				const previous = current;
 				current = next;
-				run(next, previous);
+				run(next, previous, from);
 			});
 		});
 		const unsubscribe = () => {

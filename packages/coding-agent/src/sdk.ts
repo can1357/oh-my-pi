@@ -6573,7 +6573,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Tool-gating settings add or remove the tools they gate and refresh the
 		// prompt once per coalesced change. Restricted (structured) sessions keep the
 		// exact host-provided tool list they were built with.
-		const reconcileGatedTools = async (options?: { refreshPrompt?: boolean }): Promise<void> => {
+		const reconcileGatedTools = async (options?: {
+			refreshPrompt?: boolean;
+			userInitiated?: boolean;
+		}): Promise<void> => {
 			try {
 				await session.reconcileBuiltinTools(options);
 			} catch (error) {
@@ -6599,7 +6602,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		});
 		if (!restrictToolNames) {
-			cfgSessionToolGates.listen(session, () => reconcileGatedTools());
+			cfgSessionToolGates.listen(session, (_gates, _previous, origin) =>
+				reconcileGatedTools({ userInitiated: origin === "write" && !isSubagentSession }),
+			);
 			// `find.enabled: auto` follows the judge role; a role change only touches
 			// the prompt when it actually adds or removes `find`.
 			cfgModelRoles.listen(session, () => reconcileGatedTools({ refreshPrompt: false }));
