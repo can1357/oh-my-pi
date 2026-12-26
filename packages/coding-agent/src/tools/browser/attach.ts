@@ -283,6 +283,9 @@ export function ownedChromiumProfile(exe: string, appArgs: string[]): string | n
  */
 export const KEPT_PROFILE_CACHE_ARG = `--disk-cache-size=${100 * 1024 * 1024}`;
 
+/** A caller's own cache size or folder, in any switch prefix Chromium accepts (`/` on Windows). */
+const CALLER_CACHE_ARG = /^(?:--?|\/)disk-cache-(?:size|dir)(?:=|$)/;
+
 /** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
 export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 	const launchArgs = [...appArgs];
@@ -296,9 +299,7 @@ export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 	}
 	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
 	// `--disk-cache-dir` moves both caches to a folder of the caller's, which is not omp's to trim.
-	if (!appArgs.some(arg => arg.startsWith("--disk-cache-size") || arg.startsWith("--disk-cache-dir"))) {
-		launchArgs.push(KEPT_PROFILE_CACHE_ARG);
-	}
+	if (!appArgs.some(arg => CALLER_CACHE_ARG.test(arg))) launchArgs.push(KEPT_PROFILE_CACHE_ARG);
 	launchArgs.push(`--user-data-dir=${owned}`);
 	return launchArgs;
 }
