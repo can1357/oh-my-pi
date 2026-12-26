@@ -721,6 +721,26 @@ mod background {
 			}
 		}
 
+		/// [`Self::emit`] for a key released [`KEY_GAP`] after its press.
+		fn tap(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
+			let sent = self.emit(key, direction);
+			match direction {
+				KeyDirection::Press => sent,
+				KeyDirection::Release => self.closed_by_press(sent),
+			}
+		}
+
+		/// Lets the key-up of a tap fail because its window is gone: so soon
+		/// after, the press most likely closed it, as Return does a dialog, and
+		/// no window is left holding the key.
+		fn closed_by_press(&self, released: CoreResult<()>) -> CoreResult<()> {
+			// SAFETY: IsWindow validates the handle.
+			if released.is_err() && unsafe { IsWindow(self.hwnd) } == 0 {
+				return Ok(());
+			}
+			released
+		}
+
 		fn key(&self, key: KeyName, down: bool) -> CoreResult<()> {
 			self.transition(virtual_key(key, self.layout)?.0, down)
 		}
@@ -791,7 +811,7 @@ mod background {
 	/// windows, when given). A shortcut fires on its last press, so the gap
 	/// before the releases settles: a cancel then stops the next call.
 	pub(super) fn key_chord(id: &str, keys: &[KeyName], element: Option<HWND>) -> CoreResult<()> {
-		with_window_keys(id, keys, element, || {
+		with_window_keys(id, keys, element, KeyEmitter::tap, || {
 			control::settle(KEY_GAP);
 			Ok(())
 		})
@@ -805,13 +825,14 @@ mod background {
 		duration: Duration,
 		element: Option<HWND>,
 	) -> CoreResult<()> {
-		with_window_keys(id, keys, element, || control::wait(duration))
+		with_window_keys(id, keys, element, KeyEmitter::emit, || control::wait(duration))
 	}
 
 	fn with_window_keys(
 		id: &str,
 		keys: &[KeyName],
 		element: Option<HWND>,
+		emit_transition: fn(&mut KeyEmitter, KeyName, KeyDirection) -> CoreResult<()>,
 		held: impl FnOnce() -> CoreResult<()>,
 	) -> CoreResult<()> {
 		control::check()?;
@@ -829,7 +850,7 @@ mod background {
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
-			KeyEmitter::emit,
+			emit_transition,
 			|_| held(),
 			super::completed,
 		)
@@ -856,7 +877,8 @@ mod background {
 					TextUnit::Enter => {
 						emitter.transition(VK_RETURN, true)?;
 						let result = control::sent_gap_wait(KEY_GAP, sent);
-						let release = control::cleanup(|| emitter.transition(VK_RETURN, false));
+						let release = emitter
+							.closed_by_press(control::cleanup(|| emitter.transition(VK_RETURN, false)));
 						super::completed(result, release)?;
 						control::sent_gap_wait(KEY_GAP + ENTER_SETTLE, sent)?;
 					},
@@ -903,6 +925,19 @@ mod background {
 				count:     1,
 				modifiers: Modifiers::default(),
 			}
+		}
+
+		#[test]
+		fn only_a_tapped_key_may_lose_its_window_before_the_release() {
+			let hwnd = button_parent();
+			let mut emitter = KeyEmitter { hwnd, layout: std::ptr::null_mut() };
+			emitter.tap(KeyName::Enter, KeyDirection::Press).unwrap();
+			// SAFETY: this thread owns the window.
+			unsafe { DestroyWindow(hwnd) };
+			emitter.tap(KeyName::Enter, KeyDirection::Release).unwrap();
+			// A held key's release still says the hold lost its window.
+			assert!(emitter.emit(KeyName::Enter, KeyDirection::Release).is_err());
+			assert!(emitter.tap(KeyName::Enter, KeyDirection::Press).is_err());
 		}
 
 		#[test]
