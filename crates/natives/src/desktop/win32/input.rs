@@ -613,26 +613,28 @@ mod background {
 			KeyName::F22 => (VK_F22, 0),
 			KeyName::F23 => (VK_F23, 0),
 			KeyName::F24 => (VK_F24, 0),
-			KeyName::Char(character) => {
-				let mut units = [0; char::MAX_LEN_UTF16];
-				let encoded = character.encode_utf16(&mut units);
-				if encoded.len() != 1 {
-					return Err(DesktopError::input_failed(format!(
-						"{character:?} has no Win32 virtual key"
-					)));
-				}
-				// SAFETY: VkKeyScanExW is a scalar lookup on this layout.
-				let mapped = unsafe { VkKeyScanExW(units[0], layout) };
-				if mapped == -1 {
-					return Err(DesktopError::input_failed(format!(
-						"{character:?} is absent from the receiving keyboard layout"
-					)));
-				}
-				let bytes = mapped.to_ne_bytes();
-				(u16::from(bytes[0]), bytes[1])
-			},
+			KeyName::Char(character) => layout_key(character, layout)?,
 		};
 		Ok(value)
+	}
+
+	/// The virtual key `layout` types `character` with, and the modifiers it
+	/// needs (`VkKeyScanExW`'s high byte).
+	pub(super) fn layout_key(character: char, layout: super::HKL) -> CoreResult<(u16, u8)> {
+		let mut units = [0; char::MAX_LEN_UTF16];
+		let encoded = character.encode_utf16(&mut units);
+		if encoded.len() != 1 {
+			return Err(DesktopError::input_failed(format!("{character:?} has no Win32 virtual key")));
+		}
+		// SAFETY: VkKeyScanExW is a scalar lookup on this layout.
+		let mapped = unsafe { VkKeyScanExW(units[0], layout) };
+		if mapped == -1 {
+			return Err(DesktopError::input_failed(format!(
+				"{character:?} is absent from the receiving keyboard layout"
+			)));
+		}
+		let bytes = mapped.to_ne_bytes();
+		Ok((u16::from(bytes[0]), bytes[1]))
 	}
 
 	/// Keys whose hardware scan code carries the `E0` extended prefix.
@@ -727,8 +729,9 @@ mod background {
 	}
 
 	/// Refuses background input holding a modifier before anything is posted:
-	/// see [`super::super::keyboard::posted_keys_dropped`]. Every key was
-	/// already resolved.
+	/// see [`super::super::keyboard::posted_keys_dropped`]. Runs before the keys
+	/// are resolved, so a shortcut whose letter the layout lacks still reaches
+	/// takeover.
 	fn ensure_unmodified(
 		hwnd: HWND,
 		layout: super::HKL,
@@ -755,9 +758,6 @@ mod background {
 		operation: impl FnOnce() -> CoreResult<()>,
 	) -> CoreResult<()> {
 		let mut emitter = KeyEmitter { hwnd, layout: super::keyboard_layout(Some(hwnd)) };
-		for &key in keys {
-			virtual_key(key, emitter.layout)?;
-		}
 		if !keys.is_empty() {
 			let class = window::class_name(hwnd);
 			let kind = if keys.len() > 1 || keys.iter().any(|key| key.is_modifier()) {
@@ -775,6 +775,9 @@ mod background {
 			}
 		}
 		ensure_unmodified(hwnd, emitter.layout, keys.iter().copied())?;
+		for &key in keys {
+			virtual_key(key, emitter.layout)?;
+		}
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
@@ -822,10 +825,10 @@ mod background {
 			EventKind::Keystroke
 		};
 		let mut emitter = KeyEmitter::to(id, root, element, kind)?;
+		ensure_unmodified(emitter.hwnd, emitter.layout, keys.iter().copied())?;
 		for &key in keys {
 			virtual_key(key, emitter.layout)?;
 		}
-		ensure_unmodified(emitter.hwnd, emitter.layout, keys.iter().copied())?;
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
@@ -1672,9 +1675,19 @@ mod foreground {
 		let receiver = window::focused_descendant(receiver).unwrap_or(receiver);
 		let layout = super::keyboard_layout(Some(receiver));
 		let mut virtual_keys = Vec::with_capacity(keys.len().saturating_mul(2));
+		let shortcut = keys
+			.iter()
+			.any(|key| matches!(key, KeyName::Ctrl | KeyName::Alt | KeyName::Meta));
 		for &key in keys {
 			control::check()?;
-			let (vk, implicit) = background::virtual_key(key, layout)?;
+			let (vk, implicit) = match key {
+				KeyName::Char(character) if shortcut => {
+					super::super::keyboard::shortcut_key(character, |character| {
+						background::layout_key(character, layout)
+					})?
+				},
+				_ => background::virtual_key(key, layout)?,
+			};
 			if implicit & 1 != 0 {
 				virtual_keys.push(background::virtual_key(KeyName::Shift, layout)?.0);
 			}
