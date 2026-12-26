@@ -98,6 +98,24 @@ describe("inline audio and video on the wire", () => {
 		]);
 	});
 
+	it("a Responses model or route that takes no inline video gets the contact sheet of a loaded clip", () => {
+		for (const target of [
+			model("openrouter", ["text", "image"]),
+			model("openai-responses", ["text", "image", "video"]),
+			model("openai-codex-responses", ["text", "image", "video"]),
+		]) {
+			const sent = buildResponsesInput({
+				model: target,
+				context: context(target, [VIDEO]),
+				strictResponsesPairing: true,
+				supportsImageDetailOriginal: false,
+			});
+			// Once from the user's message, once from the tool result.
+			expect(JSON.stringify(sent).split("U0hFRVQ=")).toHaveLength(3);
+			expect(JSON.stringify(sent)).not.toContain("VklERU8=");
+		}
+	});
+
 	it("a model without audio or video gets the contact sheet and a note, never the bytes", () => {
 		for (const api of ["google-generative-ai", "openai-completions"] as const) {
 			const target = model(api, ["text", "image"]);
