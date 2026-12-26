@@ -164,6 +164,8 @@ export interface BashExecutorOptions {
 	allocateArtifact?: ArtifactAllocator;
 	/** Mask captured output before previews or spill files expose it. */
 	sanitizeOutput?: (text: string) => string;
+	/** Makes the sink mask its input; see `OutputSinkOptions.sanitizeHoldback`. */
+	sanitizeHoldback?: (text: string, from: number) => number;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -968,6 +970,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
 		sanitizeOutput: options?.sanitizeOutput,
+		sanitizeHoldback: options?.sanitizeHoldback,
 		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),

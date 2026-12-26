@@ -11,6 +11,7 @@ import {
 } from "../eval/py/executor";
 import { defaultEvalSessionId } from "../eval/session-id";
 import type { ExtensionRunner } from "../extensibility/extensions";
+import type { HiddenExecution } from "../secrets/local-command";
 import type { ToolSession } from "../tools";
 import { outputMeta } from "../tools/output-meta";
 import type { PythonExecutionMessage } from "./messages";
@@ -31,6 +32,8 @@ export interface EvalRunnerHost {
 
 export interface PythonExecuteOptions {
 	excludeFromContext?: boolean;
+	/** Set when the code carries hidden values: what to record instead, and how to mask the output. */
+	hidden?: HiddenExecution;
 	/** Receives the `pythonExecution` message the cell is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: PythonExecutionMessage) => void;
 }
@@ -59,6 +62,8 @@ export class EvalRunner {
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
 		const excludeFromContext = options?.excludeFromContext === true;
+		const hidden = options?.hidden;
+		const recorded = hidden?.recorded ?? code;
 		const cwd = this.#host.sessionManager.getCwd();
 		this.assertExecutionAllowed();
 		const abortController = new AbortController();
@@ -73,8 +78,11 @@ export class EvalRunner {
 				});
 				this.assertExecutionAllowed();
 				if (hookResult?.result) {
-					this.recordPythonResult(code, hookResult.result, options);
-					return hookResult.result;
+					const supplied = hidden
+						? { ...hookResult.result, output: hidden.mask(hookResult.result.output) }
+						: hookResult.result;
+					this.recordPythonResult(recorded, supplied, options);
+					return supplied;
 				}
 			}
 			const result = await executePythonCommand(code, {
@@ -85,10 +93,12 @@ export class EvalRunner {
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
 				settings: this.#host.settings,
 				onChunk,
+				sanitizeOutput: hidden?.mask,
+				sanitizeHoldback: hidden?.holdback,
 				signal: abortController.signal,
 				toolSession: this.#host.evalToolSession,
 			});
-			this.recordPythonResult(code, result, options);
+			this.recordPythonResult(recorded, result, options);
 			return result;
 		})();
 		return await this.trackExecution(execution, abortController);

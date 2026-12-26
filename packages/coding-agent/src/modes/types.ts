@@ -86,6 +86,7 @@ import type {
 } from "../ui/shell";
 import type { StatusFacts, StatusLineSettings } from "../ui/status/facts";
 import type { ExecRun } from "../ui/transcript/exec-run";
+import type { HiddenExecution } from "../secrets/local-command";
 import type { AssistantMessageModel, ToolResultMedia } from "../ui/transcript/messages/assistant-message";
 import type { ReadGroup } from "../ui/transcript/read-group";
 import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
@@ -1068,8 +1069,8 @@ export interface InteractiveModeContext {
 	handleResetContextCommand(): Promise<void>;
 	handleDeleteCommand(): Promise<void>;
 	handleForkCommand(placement?: "pane" | "window"): Promise<void>;
-	handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void>;
-	handlePythonCommand(code: string, excludeFromContext?: boolean): Promise<void>;
+	handleBashCommand(command: string, excludeFromContext?: boolean, hidden?: HiddenExecution): Promise<void>;
+	handlePythonCommand(code: string, excludeFromContext?: boolean, hidden?: HiddenExecution): Promise<void>;
 	handleMCPCommand(text: string): Promise<void>;
 	handleSSHCommand(text: string): Promise<void>;
 	handleCompactCommand(

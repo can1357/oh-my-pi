@@ -524,6 +524,7 @@ import {
 	within,
 } from "../ui/shell";
 import type { ExecRun } from "../ui/transcript/exec-run";
+import type { HiddenExecution } from "../secrets/local-command";
 import { StartupChangelog } from "../ui/transcript/messages/changelog";
 import { NoticeLine } from "../ui/transcript/messages/notices";
 import { applyFileLinkSetting } from "../utils/file-links";
@@ -8019,12 +8020,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
 	}
 
-	handleBashCommand(command: string, excludeFromContext?: boolean): Promise<void> {
-		return this.#commandController.handleBashCommand(command, excludeFromContext);
+	handleBashCommand(command: string, excludeFromContext?: boolean, hidden?: HiddenExecution): Promise<void> {
+		return this.#commandController.handleBashCommand(command, excludeFromContext, hidden);
 	}
 
-	handlePythonCommand(code: string, excludeFromContext?: boolean): Promise<void> {
-		return this.#commandController.handlePythonCommand(code, excludeFromContext);
+	handlePythonCommand(code: string, excludeFromContext?: boolean, hidden?: HiddenExecution): Promise<void> {
+		return this.#commandController.handlePythonCommand(code, excludeFromContext, hidden);
 	}
 
 	async handleMCPCommand(text: string): Promise<void> {

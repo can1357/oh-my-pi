@@ -24,6 +24,7 @@ import {
 import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName, secretEnds } from "../../secrets/detect";
 import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
 import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
+import { commandSkeleton, hasSecretChips, type LocalDraft, resolveLocalDraft } from "../../secrets/local-command";
 import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/autocomplete";
 import { expandEmoticons } from "../../autocomplete/emoji";
 import { createModelMentionSource } from "../../autocomplete/model-mention";
@@ -1679,6 +1680,8 @@ export class InputController {
 				text = expandEmoticons(text);
 				richText = [text];
 			}
+			// Still this text at the `!`/`$` branches: nothing rewrote the draft, so `document` is what was sent.
+			const typedText = text;
 			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
 			const btwQuestion = parseBtwShortcutInput(text);
 			if (btwQuestion) text = `/btw ${btwQuestion}`;
@@ -1964,21 +1967,49 @@ export class InputController {
 				}
 			}
 
-			// Handle bash command (! for normal, !! for excluded from context)
+			// A `!`/`$` run is local: hidden values go into what runs and stay out of what is kept.
 			const pastedSigil = opensWithPaste(richText);
-			if (text.startsWith("!") && !pastedSigil) {
-				const isExcluded = text.startsWith("!!");
-				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
+			let local: LocalDraft = { kind: "plain" };
+			if (!pastedSigil && (text.startsWith("!") || text.startsWith("$"))) {
+				const rewritten = text !== typedText;
+				const source = rewritten ? (richText ?? text) : document;
+				if (isCommandDraft(commandSkeleton(source), undefined)) {
+					local =
+						rewritten && hasSecretChips(document)
+							? {
+									kind: "refused",
+									reason: "Nothing ran: the command was rewritten and its hidden values would be lost.",
+								}
+							: await resolveLocalDraft(source, this.ctx.session);
+				}
+			}
+			if (local.kind === "refused") {
+				restoreDetachedDraft(this.ctx.composer, document, inputImages, inputImageLinks);
+				this.ctx.showError(local.reason);
+				return;
+			}
+			const hidden = local.kind === "hidden" ? local : undefined;
+			const commandText = hidden?.text ?? text;
+			const keepDraft = () => {
+				if (hidden) restoreDetachedDraft(this.ctx.composer, document, inputImages, inputImageLinks);
+				else this.ctx.composer.setText(text);
+			};
+
+			// Handle bash command (! for normal, !! for excluded from context)
+			if (commandText.startsWith("!") && !pastedSigil) {
+				const isExcluded = commandText.startsWith("!!");
+				const command = isExcluded ? commandText.slice(2).trim() : commandText.slice(1).trim();
 				if (command) {
 					if (this.ctx.session.isBashRunning) {
 						this.ctx.showWarning(
 							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
-						this.ctx.composer.setText(text);
+						keepDraft();
 						return;
 					}
-					this.ctx.composer.addToHistory(text);
-					await this.ctx.handleBashCommand(command, isExcluded);
+					this.ctx.composer.addToHistory(hidden ? hidden.mask(commandText) : text);
+					if (hidden) await this.ctx.handleBashCommand(command, isExcluded, hidden.hide(command));
+					else await this.ctx.handleBashCommand(command, isExcluded);
 					this.ctx.isBashMode = false;
 					this.ctx.updateEditorBorderColor();
 					return;
@@ -1987,7 +2018,7 @@ export class InputController {
 
 			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
 			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
-			const pythonCommand = pastedSigil ? undefined : parsePythonCommandInput(text);
+			const pythonCommand = pastedSigil ? undefined : parsePythonCommandInput(commandText);
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
@@ -1995,11 +2026,12 @@ export class InputController {
 						this.ctx.showWarning(
 							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
-						this.ctx.composer.setText(text);
+						keepDraft();
 						return;
 					}
-					this.ctx.composer.addToHistory(text);
-					await this.ctx.handlePythonCommand(code, isExcluded);
+					this.ctx.composer.addToHistory(hidden ? hidden.mask(commandText) : text);
+					if (hidden) await this.ctx.handlePythonCommand(code, isExcluded, hidden.hide(code));
+					else await this.ctx.handlePythonCommand(code, isExcluded);
 					this.ctx.isPythonMode = false;
 					this.ctx.updateEditorBorderColor();
 					return;

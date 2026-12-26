@@ -45,6 +45,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- `!` and `$` commands containing a hidden secret now run with its real value and keep it masked in history, transcript and output, instead of running with the value silently removed ([#22836](https://github.com/can1357/oh-my-pi/issues/22836), [#24121](https://github.com/can1357/oh-my-pi/pull/24121) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
