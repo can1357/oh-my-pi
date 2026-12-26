@@ -1960,8 +1960,11 @@ export class SessionTools {
 		const model = this.#host.model();
 		const immediate =
 			cfgApplyToolChangesImmediately.get(this.#host.settings) === true && !(model && this.#carries(model));
-		const reshaped = this.#reshapedTools(tools).length > 0;
-		const fold = (force || changed || reshaped) && (this.#headFoldAllowed(force) || immediate);
+		const reshaped = this.#reshapedTools(tools);
+		// A schema the provider can redefine is carried after the prefix; any other one needs a fold.
+		const redefines = this.#redefines(model);
+		const fold =
+			(force || changed || reshaped.some(name => !redefines(name))) && (this.#headFoldAllowed(force) || immediate);
 		// A new model's first head reuses the rendered prompt when nothing it renders from changed.
 		const reusePrompt =
 			foldCause === "model" && !changed && candidate.modelPrompt === this.#promptSurface.modelPrompt;
@@ -2002,7 +2005,7 @@ export class SessionTools {
 			this.#headSignature = signature;
 			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
 			this.#commitHead(undefined, foldCause ?? "roster");
-		} else if (changed || reshaped || replaced) {
+		} else if (changed || reshaped.length > 0 || replaced) {
 			this.#commitHead(undefined, "tool-change", true);
 			// A schema the carry redefined is applied; one it could not redefine waits for a fold.
 			if (changed || this.#reshapedTools(tools).length > 0) this.#headDrift = true;
@@ -2140,9 +2143,7 @@ export class SessionTools {
 			// A model change not yet reconciled: the current head takes the live tools if its model comes back.
 			this.#carryDue = previous === undefined || previous.modelKey !== this.#headModelKey;
 			if (!model || !previous || this.#carryDue || !this.#carries(model)) return;
-			const redefines = this.#redefinitionRefused.has(`${model.provider}\0${model.id}`)
-				? () => false
-				: redefinableTools(model, this.#host.agent.state.messages);
+			const redefines = this.#redefines(model);
 			const wire = this.#host.agent.carryWireTools(redefines);
 			const { toolsHash } = headHashes(previous.systemPrompt, wire);
 			if (toolsHash === previous.toolsHash) return;
@@ -3408,6 +3409,14 @@ export class SessionTools {
 		// An owned in-band dialect renders the tools into the system prompt: a tool change rewrites it. Pruned
 		// descriptions ride the system prompt's catalogue too: a carried tool would arrive undescribed.
 		return wire?.dialect === undefined && wire?.pruned !== true;
+	}
+
+	/** Which declared tools a change on `model` can redefine after the cached prefix; the others wait for a fold. */
+	#redefines(model: Model | undefined): (name: string) => boolean {
+		if (!model || !this.#carries(model) || this.#redefinitionRefused.has(`${model.provider}\0${model.id}`)) {
+			return () => false;
+		}
+		return redefinableTools(model, this.#host.agent.state.messages);
 	}
 
 	/**

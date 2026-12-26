@@ -1197,6 +1197,17 @@ describe("tool roster changes against a warm prompt cache", () => {
 			},
 		);
 
+		it("declares the change at once where it cannot be carried and tool changes apply immediately", async () => {
+			const harness = await firstTurn({ readParameters: parameters(PATH_FIRST) });
+			cfgApplyToolChangesImmediately.set(harness.session.settings, true);
+			harness.reshape("read", parameters({ url: { type: "string" } }));
+			await roster(harness, READ);
+			await harness.session.prompt("second");
+
+			expect(harness.wireSchemas[1]?.read).toMatchObject({ properties: { url: { type: "string" } } });
+			expect(notices(harness)).toHaveLength(0);
+		});
+
 		it("declares the change at once to a model whose cache never expires", async () => {
 			const harness = await firstTurn({ model: PERSISTENT_MODEL, readParameters: parameters(PATH_FIRST) });
 			harness.reshape("read", parameters({ url: { type: "string" } }));

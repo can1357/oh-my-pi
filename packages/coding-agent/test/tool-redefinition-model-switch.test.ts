@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -232,6 +233,105 @@ describe("tool definitions on the wire across model switches", () => {
 		const [first, second] = requests.map(sent);
 		expect(definitions(requests[1])).toHaveLength(2);
 		expect({ ...second, messages: second.messages.slice(0, first.messages.length) }).toEqual(first);
+	});
+
+	it.each([
+		["by default", false],
+		["when tool changes apply immediately", true],
+	])(
+		"only appends to Claude's request when parameters change during a transcript's first (%s)",
+		async (_label, now) => {
+			let changed = false;
+			const { session, requests } = await open({
+				beforeReply: async () => {
+					if (changed) return;
+					changed = true;
+					await session.refreshMCPTools([mcpTool({ ...V1, properties: { key: { type: "string" } } })]);
+				},
+			});
+			cfgApplyToolChangesImmediately.set(session.settings, now);
+			await session.refreshMCPTools([mcpTool(V1)]);
+			await session.prompt("changed during this request");
+			await session.prompt("next");
+			await session.prompt("after that");
+
+			const [first, second, third] = requests.map(sent);
+			expect(first.tools).toMatchObject([{ name: TOOL, input_schema: { properties: V1.properties } }]);
+			for (const request of [second, third]) {
+				expect({ ...request, messages: request.messages.slice(0, first.messages.length) }).toEqual(first);
+			}
+			for (const request of requests.slice(1)) {
+				expect(definitions(request).map(({ input_schema }) => Object.keys(input_schema.properties))).toEqual([
+					["id"],
+					["key"],
+				]);
+			}
+			expect(session.headChangeHeld).toBe(false);
+			expect(notices(session)).toHaveLength(0);
+
+			// A forced fold declares the live parameters.
+			await session.forceHeadFold();
+			await session.prompt("folded");
+			expect(requests[3].tools).toMatchObject([{ name: TOOL, input_schema: { properties: { key: {} } } }]);
+		},
+	);
+
+	it("declares only the live parameters when they change before the first request", async () => {
+		const { session, requests } = await open();
+		await session.refreshMCPTools([mcpTool(V1)]);
+		await session.refreshMCPTools([mcpTool({ ...V1, properties: { key: { type: "string" } } })]);
+		await session.prompt("first");
+
+		expect(definitions(requests[0]).map(({ input_schema }) => Object.keys(input_schema.properties))).toEqual([
+			["key"],
+		]);
+	});
+
+	it("declares parameters that change during a transcript's first request once Claude refused redefinitions", async () => {
+		let changed = false;
+		const { session, requests } = await open({
+			beforeReply: async () => {
+				if (changed) return;
+				changed = true;
+				await session.refreshMCPTools([mcpTool({ ...V1, properties: { key: { type: "string" } } })]);
+			},
+		});
+		session.noteProviderLatch({ provider: A.provider, api: A.api, modelId: A.id, name: "inline-tools" });
+		await session.refreshMCPTools([mcpTool(V1)]);
+		await session.prompt("changed during this request");
+		await session.prompt("next");
+
+		expect(definitions(requests[1]).map(({ input_schema }) => Object.keys(input_schema.properties))).toEqual([
+			["key"],
+		]);
+		expect(notices(session)).toHaveLength(0);
+	});
+
+	it("redefines only the added one of two GPT tools that change, and gives both as they are once the cache is cold", async () => {
+		const v2 = { ...V1, properties: { key: { type: "string" } } };
+		const ADDED = "mcp__tracker_added";
+		const { session, requests } = await open({ model: GPT });
+		await session.refreshMCPTools([mcpTool(V1)]);
+		await session.prompt("first");
+		await session.refreshMCPTools([mcpTool(V1), mcpTool(V1, ADDED)]);
+		await session.prompt("added");
+		await session.refreshMCPTools([mcpTool(v2), mcpTool(v2, ADDED)]);
+		await session.prompt("changed");
+
+		expect(requests[2].tools).toEqual(requests[0].tools);
+		const items = requests[2].input?.filter(item => item.type === "additional_tools");
+		expect(items).toMatchObject([
+			{ tools: [{ name: ADDED, parameters: { required: ["id"] } }] },
+			{ tools: [{ name: ADDED, parameters: { required: ["key"] } }] },
+		]);
+		expect(notices(session)).toMatchObject([{ details: { added: [], removed: [], changed: [TOOL] } }]);
+
+		setSystemTime(new Date(Date.now() + 48 * 60 * 60_000));
+		await session.prompt("once the cache is cold");
+		// The added tool stays in its item, which now gives the live definition.
+		expect(requests[3].tools).toMatchObject([{ name: TOOL, parameters: { required: ["key"] } }]);
+		expect(requests[3].tools).toHaveLength(1);
+		expect(JSON.stringify(requests[3])).not.toContain('"required":["id"]');
 	});
 
 	it.each([
