@@ -83,12 +83,15 @@ describe("quarantine salvages stored credentials", () => {
 	test("credentials survive a store whose header page count is torn", async () => {
 		await seedStore();
 		tearHeader(dbPath);
-		using probe = new Database(dbPath);
+		// Every handle a test opens is closed before recovery: Windows cannot replace an open database.
 		let thrown: unknown;
-		try {
-			probe.query("SELECT count(*) FROM auth_credentials").get();
-		} catch (error) {
-			thrown = error;
+		{
+			using probe = new Database(dbPath);
+			try {
+				probe.query("SELECT count(*) FROM auth_credentials").get();
+			} catch (error) {
+				thrown = error;
+			}
 		}
 		expect(isSqliteCorruptionError(thrown)).toBe(true);
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -119,6 +122,7 @@ describe("quarantine salvages stored credentials", () => {
 				disabled,
 			]);
 		}
+		db.close();
 		tearHeader(dbPath);
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
@@ -142,6 +146,7 @@ describe("quarantine salvages stored credentials", () => {
 		db.run("INSERT INTO auth_credentials VALUES (2, 'revoked', 'api_key', ?, X'01')", [
 			JSON.stringify({ key: "sk-revoked" }),
 		]);
+		db.close();
 		tearHeader(dbPath);
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		try {
@@ -162,6 +167,7 @@ describe("quarantine salvages stored credentials", () => {
 			[JSON.stringify({ type: "api_key", key: "sk-sapi-fixture" })],
 		);
 		seeded.run("PRAGMA wal_checkpoint(TRUNCATE)");
+		seeded.close();
 		tearHeader(dbPath);
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const store = await SqliteAuthCredentialStore.open(dbPath);
