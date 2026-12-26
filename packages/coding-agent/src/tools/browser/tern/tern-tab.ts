@@ -473,8 +473,8 @@ function kitErrorText(error: TernError): string {
 }
 
 /**
- * The latest request a committed page made for another document, which only a host with `network` reports, and whether
- * it has ended: that document arrived, or the request finished or failed without one (a download, a 204, a cancel).
+ * The latest request for a document among the events since the last commit, which only a host with `network` reports,
+ * and whether it has ended without one: a download, a 204, a cancel.
  */
 function nextDocument(ofDocument: readonly TernEvent[]): { seq: number; ended: boolean } | undefined {
 	const asked = ofDocument.findLast(event => event.type === "request" && event.main === true);
@@ -1624,6 +1624,9 @@ export class TernTab implements InProcessRunTab {
 		timeoutMs: number,
 		opts: { requireChange: boolean; startUrl: string; leavesBlank: boolean },
 	): Promise<TernRequestEntry | null> {
+		const deadline = Date.now() + timeoutMs;
+		/** The host's id of the response the document shown came with. */
+		let arrivedId: unknown;
 		/**
 		 * The load of the document committed at `commit` that a redirect may have cut off: when it first looked
 		 * finished, and since when no request for another document has been in flight.
@@ -1665,6 +1668,12 @@ export class TernTab implements InProcessRunTab {
 				// A host that dropped events may have dropped the commit: then any `loaded` since has to do.
 				const lost = this.#lostBefore > since;
 				const ofDocument = commitIndex >= 0 ? events.slice(commitIndex) : lost ? events : [];
+				const next = nextDocument(commitIndex >= 0 ? ofDocument : events);
+				const leaving = next !== undefined && !next.ended && next.seq >= this.#lostBefore;
+				if (commitIndex >= 0) {
+					const answered = (event: TernEvent): boolean => event.type === "response" && event.main === true;
+					arrivedId = events.slice(0, commitIndex).findLast(answered)?.id;
+				}
 				const loadEvent = ofDocument.some(event => event.type === "loaded");
 				let loaded = loadEvent;
 				if (!loaded && iteration % 4 === 0) {
@@ -1678,6 +1687,8 @@ export class TernTab implements InProcessRunTab {
 					if (
 						state.loading === false &&
 						arrived &&
+						// Without a commit, a request in flight is the goto's own: the end is that of the page it leaves.
+						(commitIndex >= 0 || !leaving) &&
 						(changed || (!opts.requireChange && this.#url !== opts.startUrl))
 					) {
 						loaded = true;
@@ -1690,13 +1701,15 @@ export class TernTab implements InProcessRunTab {
 				if (loaded && document && (!loadEvent || ofDocument.some(event => event.type === "requestFailed"))) {
 					const now = Date.now();
 					if (cutOff?.commit !== document.seq) cutOff = { commit: document.seq, since: now };
-					const next = nextDocument(ofDocument);
-					if (next && !next.ended && next.seq >= this.#lostBefore) {
+					// At most half of what is left, so that a page which has arrived never runs into the timeout.
+					const bounded = (start: number, ms: number): boolean =>
+						now - start >= Math.min(ms, (deadline - start) / 2);
+					if (leaving) {
 						cutOff.quietSince = undefined;
-						loaded = now - cutOff.since >= Math.min(REQUESTED_NAVIGATION_WAIT_MS, timeoutMs / 2);
+						loaded = bounded(cutOff.since, REQUESTED_NAVIGATION_WAIT_MS);
 					} else {
 						cutOff.quietSince ??= now;
-						loaded = now - cutOff.quietSince >= CUT_OFF_LOAD_MS;
+						loaded = bounded(cutOff.quietSince, CUT_OFF_LOAD_MS);
 					}
 				}
 				if (opts.requireChange && !changed && !settledByState) return undefined;
@@ -1742,7 +1755,11 @@ export class TernTab implements InProcessRunTab {
 		const mainResponses = this.#network
 			.settledAfter(0)
 			.filter(record => record.resourceType === "document" && record.status !== undefined);
-		const response = mainResponses.at(-1) ?? null;
+		// Not one of a later address the page asked for that never became a page.
+		const response =
+			mainResponses.findLast(record => arrivedId !== undefined && record.nativeId === arrivedId) ??
+			mainResponses.at(-1) ??
+			null;
 		await this.#refreshState().catch(() => undefined);
 		return response;
 	}
