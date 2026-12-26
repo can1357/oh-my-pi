@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added StepFun China pay-as-you-go (`stepfun-cn`) and global/China Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers with `/login` API-key flows, live model discovery, and video input metadata ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332))
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
