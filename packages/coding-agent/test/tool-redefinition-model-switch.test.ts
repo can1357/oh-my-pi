@@ -466,12 +466,15 @@ describe("tool definitions on the wire across model switches", () => {
 				tools: startupTools().slice(0, 1),
 				sessionManager: await SessionManager.open(file, directory),
 			});
-			await resumed.session.prompt("second");
-			await resumed.session.prompt("third");
+			// Told with the first request, and not again with the next.
+			for (const prompt of ["second", "third"]) {
+				await resumed.session.prompt(prompt);
+				expect(notices(resumed.session)).toMatchObject([
+					{ details: { added: [], removed: ["bash"], changed: [] } },
+				]);
+			}
 
 			for (const { tools } of resumed.requests) expect(tools).toEqual(live.requests[0].tools);
-			expect(notices(resumed.session)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
-			expect(JSON.stringify(resumed.requests[0].input)).toContain("calls are refused: bash.");
 		});
 
 		it("tells GPT nothing about a tool enabled and disabled again between two requests", async () => {

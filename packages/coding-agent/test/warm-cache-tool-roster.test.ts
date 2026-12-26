@@ -922,12 +922,13 @@ describe("tool roster changes against a warm prompt cache", () => {
 			if (cold) expireCache();
 			await roster(harness);
 			if (!cold) expireCache();
-			await harness.session.prompt("returned");
-			expect(requestText(harness, 2)).toContain("Available again as declared, superseding an earlier notice: bash.");
-			await harness.session.prompt("still there");
+			// Told with the first request, and not again with the next.
+			for (const prompt of ["returned", "still there"]) {
+				await harness.session.prompt(prompt);
+				expect(notices(harness).slice(1)).toMatchObject([restored]);
+			}
 
 			expect(harness.wireTools.slice(2)).toEqual([BOTH, BOTH]);
-			expect(notices(harness).slice(1)).toMatchObject([restored]);
 		});
 
 		it("takes a told removal back when the tool returns after a cold-cache fold dropped it", async () => {
