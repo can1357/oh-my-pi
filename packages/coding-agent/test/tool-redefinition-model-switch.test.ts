@@ -219,7 +219,7 @@ describe("tool definitions on the wire across model switches", () => {
 		// The next request only appends to what the switch back sent.
 		const [back, still] = requests.slice(3).map(sent);
 		expect({ ...still, messages: still.messages.slice(0, back.messages.length) }).toEqual(back);
-		expect(JSON.stringify(requests[4].messages)).not.toContain("Tool availability changed.");
+		expect(notices(session)).toHaveLength(0);
 	});
 
 	it("only appends to the cached request when a tool changes on the one model in use", async () => {
