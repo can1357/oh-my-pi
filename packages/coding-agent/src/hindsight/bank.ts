@@ -26,6 +26,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { HindsightClientApi } from "./client";
 import type { HindsightConfig } from "./config";
 
+/** Strategy name Hindsight's coding-agents bank template defines for chat transcripts. */
+const CONVERSATION_STRATEGY = "conversation";
 const DEFAULT_BANK_NAME = "omp";
 const PROJECT_TAG_PREFIX = "project:";
 const UNKNOWN_PROJECT = "unknown";
@@ -164,5 +166,29 @@ export async function ensureBankExists(
 		// API may reject the call. Either way, downstream retain/recall calls
 		// will surface a clearer error if the bank really is missing.
 		logger.debug("Hindsight: ensureBankExists failed", { bankId, error: String(err) });
+	}
+}
+
+/**
+ * Strategy to name when retaining a session transcript, or `undefined` to leave the bank's default.
+ *
+ * A bank set up by Hindsight's coding-agents integration defaults to its `git` strategy, which reads
+ * the content as a commit diff, and defines `conversation` for chats. The name is sent only when the
+ * bank defines it: for an unknown name the server also skips the bank's own default strategy.
+ *
+ * Read for every send rather than cached, since the integration may configure the bank mid-session.
+ */
+export async function resolveTranscriptStrategy(
+	client: HindsightClientApi,
+	bankId: string,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	try {
+		const { config } = await client.getBankConfig(bankId, { signal });
+		return Object.hasOwn(config.retain_strategies ?? {}, CONVERSATION_STRATEGY) ? CONVERSATION_STRATEGY : undefined;
+	} catch (err) {
+		// Servers may lack or disable the config endpoint; the bank's default still stores the transcript.
+		logger.debug("Hindsight: could not read bank strategies", { bankId, error: String(err) });
+		return undefined;
 	}
 }

@@ -20,6 +20,7 @@ interface WireItem {
 	tags?: string[];
 	timestamp: string;
 	update_mode: string;
+	strategy?: string;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -29,6 +30,7 @@ let requests: WireItem[][];
 let accepted: WireItem[];
 let status: number | ((items: WireItem[]) => number);
 let gate: Promise<void> | undefined;
+let bankConfig: Record<string, unknown> | undefined;
 let onRequest: (() => void) | undefined;
 let operationId: string | undefined;
 let operationStatus: { status: string; error_message?: string } | undefined;
@@ -42,6 +44,7 @@ beforeEach(() => {
 	accepted = [];
 	status = 202;
 	gate = undefined;
+	bankConfig = {};
 	onRequest = undefined;
 	operationId = undefined;
 	operationStatus = undefined;
@@ -56,6 +59,10 @@ beforeEach(() => {
 				const checked = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf("/") + 1));
 				operationChecks.push(checked);
 				return Response.json({ operation_id: checked, ...(operationStatus ?? { status: "completed" }) });
+			}
+			if (request.method === "GET") {
+				if (!bankConfig) return Response.json({ detail: "disabled" }, { status: 404 });
+				return Response.json({ bank_id: "test", config: bankConfig, overrides: {} });
 			}
 			const body = (await request.json()) as { items: WireItem[] };
 			requests.push(body.items);
@@ -336,6 +343,44 @@ describe("Hindsight retain outbox", () => {
 		expect(accepted.map(item => item.content)).toEqual(["first range", "second range"]);
 		expect(accepted.map(item => item.document_id)).toEqual(["session-a-1-1", "session-a-1-2"]);
 		expect(await events()).toEqual([]);
+	});
+
+	it("names the conversation strategy on transcripts, not tool memories, when the bank defines it", async () => {
+		bankConfig = { retain_default_strategy: "git", retain_strategies: { git: {}, conversation: {} } };
+		const host = fixture({ "hindsight.autoRetain": true }, "session-a", [
+			{ type: "message", timestamp: "2026-01-02T03:04:05Z", message: { role: "user", content: "live question" } },
+		]);
+		await host.state.retainQueue.persistTranscript(snapshot("session-b", "pending snapshot"));
+		await host.retain("call-1", "tool memory");
+		await host.drain();
+		await host.state.forceRetainCurrentSession();
+
+		const strategies = Object.fromEntries(accepted.map(item => [item.document_id, item.strategy]));
+		const toolDocument = accepted.find(item => item.content === "tool memory")!.document_id;
+		expect(strategies).toEqual({
+			"session-a": "conversation",
+			"session-b": "conversation",
+			[toolDocument]: undefined,
+		});
+	});
+
+	it.each([
+		["defines only its own strategies", { retain_default_strategy: "chats", retain_strategies: { chats: {} } }],
+		["has no strategies", { retain_strategies: null }],
+		["does not expose its config", undefined],
+	])("leaves transcripts on the bank default when the bank %s", async (_case, config) => {
+		bankConfig = config;
+		const host = fixture({ "hindsight.autoRetain": true }, "session-a", [
+			{ type: "message", timestamp: "2026-01-02T03:04:05Z", message: { role: "user", content: "live question" } },
+		]);
+		await host.state.retainQueue.persistTranscript(snapshot("session-b", "pending snapshot"));
+		await host.drain();
+		await host.state.forceRetainCurrentSession();
+
+		expect(accepted.map(item => [item.document_id, item.strategy])).toEqual([
+			["session-b", undefined],
+			["session-a", undefined],
+		]);
 	});
 
 	it("replaces a pending stale snapshot with a newer one for the same document", async () => {
