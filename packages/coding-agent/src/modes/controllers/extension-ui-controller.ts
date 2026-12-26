@@ -213,6 +213,8 @@ export class ExtensionUiController {
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
+	/** Resolved once no dialog is open or queued; see `#dialogsAnswered`. */
+	#dialogsDone: PromiseWithResolvers<void> | undefined;
 	/** The last dialog that waited for an answer in the composer's place; see `refusePickerOverDialog`. */
 	#editorAreaDialog: OverlayHandle | undefined;
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
@@ -1539,6 +1541,10 @@ export class ExtensionUiController {
 		return this.#editorAreaDialog;
 	}
 
+	#editorAreaDialogOpen(): boolean {
+		return this.#editorAreaDialog?.closed === false;
+	}
+
 	/**
 	 * Whether a dialog here holds the composer's place, which a picker must then leave alone (the user is told
 	 * why): taking it would drop the dialog unanswered, and every later dialog and approval would wait unseen
@@ -1546,7 +1552,7 @@ export class ExtensionUiController {
 	 * behind a `ctx.ui.custom` view, so a picker may replace one.
 	 */
 	refusePickerOverDialog(): boolean {
-		if (!this.#editorAreaDialog || this.#editorAreaDialog.closed) return false;
+		if (!this.#editorAreaDialogOpen()) return false;
 		this.ctx.showStatus("Answer or cancel the open dialog first");
 		return true;
 	}
@@ -1744,6 +1750,10 @@ export class ExtensionUiController {
 	 * receives keys and pastes) with keyboard focus, in the composer's place or, with
 	 * `options.overlay`, as an overlay (the whole screen with `fullscreen`). `done` closes it and
 	 * resolves; an abort of `options.signal` closes it and rejects.
+	 *
+	 * The factory runs at once, but its view does not take the composer's place from a dialog open
+	 * there: it shows after that dialog and the ones queued behind it. No dialog waits for a view, so
+	 * a view (or its factory) may await a dialog.
 	 */
 	async showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
@@ -1772,9 +1782,16 @@ export class ExtensionUiController {
 		options?.signal?.addEventListener("abort", onAbort, { once: true });
 
 		Promise.try(() => factory(this.#uiHost(revision), extensionTheme(currentTheme()), this.ctx.keybindings, done))
-			.then(output => {
+			.then(async output => {
+				if (!options?.overlay && this.#editorAreaDialogOpen()) {
+					const settled = promise.then(
+						() => {},
+						() => {},
+					);
+					while (!closed && this.#dialogActive) await Promise.race([this.#dialogsAnswered(), settled]);
+				}
 				if (closed) {
-					// Settled while the factory ran: the view never mounts, but its rows still get disposed.
+					// Settled while the factory ran or the view waited: it never mounts, but its rows still get disposed.
 					if (output && typeof output === "object" && "dispose" in output) output.dispose?.();
 					return;
 				}
@@ -2014,6 +2031,10 @@ export class ExtensionUiController {
 		const handOff = (): void => {
 			this.#dialogActive = false;
 			this.#advanceDialogQueue();
+			if (!this.#dialogActive) {
+				this.#dialogsDone?.resolve();
+				this.#dialogsDone = undefined;
+			}
 			release?.();
 		};
 		const settle = (value: T | undefined): void => {
@@ -2057,5 +2078,15 @@ export class ExtensionUiController {
 
 	#advanceDialogQueue(): void {
 		this.#dialogQueue.shift()?.();
+	}
+
+	/**
+	 * Resolves after the open dialog and the queued ones are answered. The asker gets its answer first
+	 * and may open its next dialog then, so check `#dialogActive` again.
+	 */
+	async #dialogsAnswered(): Promise<void> {
+		this.#dialogsDone ??= Promise.withResolvers<void>();
+		await this.#dialogsDone.promise;
+		await Bun.sleep(0);
 	}
 }

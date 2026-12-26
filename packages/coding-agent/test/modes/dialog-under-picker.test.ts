@@ -188,6 +188,86 @@ describe("a picker opened over a waiting dialog", () => {
 		await live.stop();
 	});
 
+	it("a custom view waits for the open dialog and the ones queued behind it, then shows", async () => {
+		collect(ui!.input("Release name"));
+		collect(ui!.confirm("Tag the release?", "It is public."));
+		let pair: (phone: string) => void = () => {};
+		collect(
+			ui!.custom<string>((_ui, _theme, _keys, done) => {
+				pair = done;
+				return new UiNode("text", { text: "Pairing code 1234" });
+			}),
+		);
+		await onScreen("Release name");
+		await h.term.settle();
+		expect(screen()).toContain("Release name");
+		expect(screen()).not.toContain("Pairing code 1234");
+
+		h.term.type("v2");
+		h.term.press("enter");
+		await onScreen("Tag the release?");
+		await h.term.settle();
+		expect(screen()).not.toContain("Pairing code 1234");
+		h.term.press("escape");
+		await onScreen("Pairing code 1234");
+		expect(answers).toEqual(["v2", false]);
+
+		pair("phone");
+		await h.term.waitFor(() => answers.length > 2);
+		expect(answers).toEqual(["v2", false, "phone"]);
+		expect(h.mode.editorAreaDialogOpen()).toBe(false);
+	});
+
+	it("a custom view waiting for a dialog also waits for the dialog the extension asks next", async () => {
+		const asked = (async () => [await ui!.input("Release name"), await ui!.input("Release notes")])();
+		collect(
+			ui!.custom<string>((_ui, _theme, _keys, done) => ({
+				render: () => ["Pairing code 1234"],
+				handleInput: done,
+			})),
+		);
+		await onScreen("Release name");
+		h.term.type("v2");
+		h.term.press("enter");
+		await onScreen("Release notes");
+		h.term.type("fixes");
+		h.term.press("enter");
+		expect(await asked).toEqual(["v2", "fixes"]);
+
+		await onScreen("Pairing code 1234");
+		h.term.type("q");
+		await h.term.waitFor(() => answers.length > 0);
+		expect(answers).toEqual(["q"]);
+	});
+
+	it("a custom view aborted while it waits rejects at once and never shows; the dialog stays", async () => {
+		collect(ui!.input("Release name"));
+		collect(ui!.confirm("Tag the release?", "It is public."));
+		await onScreen("Release name");
+		const abort = new AbortController();
+		const dispose = vi.fn();
+		const view = ui!.custom<void>(() => ({ render: () => ["Pairing code 1234"], dispose }), {
+			signal: abort.signal,
+		});
+		await h.term.settle();
+		abort.abort(new Error("phone gone"));
+		await expect(view).rejects.toThrow("phone gone");
+		await h.term.settle();
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(screen()).toContain("Release name");
+		expect(answers).toEqual([]);
+
+		h.term.type("v2");
+		h.term.press("enter");
+		await onScreen("Tag the release?");
+		h.term.press("escape");
+		await h.term.waitFor(() => answers.length > 1);
+		await h.term.settle();
+		expect(answers).toEqual(["v2", false]);
+		expect(screen()).not.toContain("Pairing code 1234");
+		expect(h.mode.editorAreaDialogOpen()).toBe(false);
+	});
+
 	it.each(["/effort", "/tree", "/login anthropic", "/mcp add", "/live"])(
 		"in Tern, %s sent from the composer leaves the dialog and the ones queued behind it in order",
 		async command => {

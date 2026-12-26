@@ -559,7 +559,8 @@ export interface ExtensionUIContext {
 	/**
 	 * Show a custom view with keyboard focus until `done` is called: pi-tui nodes (one root node,
 	 * which takes focus: handle keys with its `onKey`) or a rows object (keys arrive at its
-	 * `handleInput` as raw input).
+	 * `handleInput` as raw input). Unless it is an overlay, the view shows after a `select`, `confirm`,
+	 * `input` or `editor` dialog or an ask's answer editor that is open, and the dialogs queued behind it.
 	 */
 	custom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T>;
 

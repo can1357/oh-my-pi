@@ -1190,6 +1190,9 @@ to remove a widget; setting a key again replaces it in place. Widgets and
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).
+The factory runs at once, but while a `select`, `confirm`, `input` or `editor` dialog
+or an ask's answer editor is open, the view shows only after that dialog and those
+queued behind it are answered or cancelled. An overlay does not wait.
 `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the
 alternate screen; `onHandle` receives `{ closed, close(), isFocused() }`
 (`isFocused()` is true while keyboard focus is on the overlay or a node inside it). The factory's `ui`
