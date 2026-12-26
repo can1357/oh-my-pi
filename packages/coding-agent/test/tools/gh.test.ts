@@ -717,6 +717,17 @@ describe("github tool", () => {
 		});
 	});
 
+	it("clamps relative GitHub search dates to the last valid day of the target month", () => {
+		for (const [date, duration, expected] of [
+			["2024-03-31", "1mo", "2024-02-29"],
+			["2025-03-31", "1mo", "2025-02-28"],
+			["2024-02-29", "1y", "2023-02-28"],
+			["2025-01-31", "2mo", "2024-11-30"],
+		]) {
+			expect(parseSearchDateBound(duration, new Date(`${date}T15:30:45.123Z`))).toBe(expected);
+		}
+	});
+
 	it("parseSearchDateBound: walks relative durations back from `now`, normalizes ISO input, rejects junk", () => {
 		const now = new Date("2026-05-12T15:00:00Z");
 		for (const [input, expected] of [
