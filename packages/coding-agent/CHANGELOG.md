@@ -5,6 +5,7 @@
 ### Added
 
 - Extensions can read the effective session approval mode with `ctx.getApprovalMode()` without waiting for a prompt ([#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
+
 ### Changed
 
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
