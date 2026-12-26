@@ -1244,7 +1244,9 @@ async fn native_window(
 		.get_connection_unix_process_id(frame.name()?.clone().into())
 		.await
 		.ok()?;
-	native_window_for_frame(&native.windows().ok()?, pid, &title).ok()
+	native_window_for_frame(connection, frame, &native.windows().ok()?, pid, &title, REPLY_TIMEOUT)
+		.await
+		.ok()
 }
 
 fn atspi_window_id(frame: &ObjectRefOwned) -> String {
@@ -1638,19 +1640,153 @@ async fn numeric_value(
 	value.is_finite().then(|| bounded_number(value))
 }
 
-fn native_window_for_frame(windows: &[DesktopWindow], pid: u32, title: &str) -> CoreResult<String> {
-	let mut matches = windows.iter().filter(|window| {
-		!window.id.starts_with("atspi:") && window.pid == Some(pid) && window.title == title
-	});
-	let first = matches.next().ok_or_else(|| {
-		DesktopError::window_not_found("AT-SPI frame has no matching native window")
-	})?;
-	if matches.next().is_some() {
+/// How an AT-SPI frame title and a native window title relate: `Exact` when
+/// they are equal, `Suffixed` when the frame appends ` - <suffix>` to the
+/// native title. Chromium with more than one profile names its frames this
+/// way (the profile name) while leaving the X11 title untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleMatch {
+	Exact,
+	Suffixed,
+}
+
+fn title_match(frame_title: &str, window_title: &str) -> Option<TitleMatch> {
+	if frame_title == window_title {
+		return Some(TitleMatch::Exact);
+	}
+	frame_title
+		.strip_prefix(window_title)
+		.and_then(|rest| rest.strip_prefix(" - "))
+		.filter(|suffix| !suffix.trim().is_empty())
+		.map(|_| TitleMatch::Suffixed)
+}
+
+// Keep only the best candidate. A later exact match supersedes even
+// multiple suffix matches, but a second exact match settles ambiguity.
+struct Candidates<T> {
+	best:      Option<(TitleMatch, T)>,
+	ambiguous: bool,
+}
+
+impl<T> Candidates<T> {
+	fn new() -> Self {
+		Self { best: None, ambiguous: false }
+	}
+
+	fn add(&mut self, kind: TitleMatch, value: T) -> bool {
+		match self.best.as_ref().map(|(k, _)| *k) {
+			Some(old) if old == kind => self.ambiguous = true,
+			Some(TitleMatch::Exact) => return false,
+			_ => {
+				self.best = Some((kind, value));
+				self.ambiguous = false;
+			},
+		}
+		self.ambiguous && kind == TitleMatch::Exact
+	}
+
+	fn unique(self) -> Option<T> {
+		if self.ambiguous {
+			return None;
+		}
+		self.best.map(|(_, value)| value)
+	}
+}
+
+fn native_candidate<'a>(
+	windows: &'a [DesktopWindow],
+	pid: u32,
+	title: &str,
+) -> CoreResult<&'a DesktopWindow> {
+	let mut matches = Candidates::new();
+	for window in windows {
+		if window.id.starts_with("atspi:") || window.pid != Some(pid) {
+			continue;
+		}
+		if let Some(kind) = title_match(title, &window.title)
+			&& matches.add(kind, window)
+		{
+			break;
+		}
+	}
+	if matches.ambiguous {
 		return Err(DesktopError::ax_failed(
 			"AT-SPI frame matches multiple native windows; refusing ambiguous input ownership",
 		));
 	}
-	Ok(first.id.clone())
+	matches
+		.unique()
+		.ok_or_else(|| DesktopError::window_not_found("AT-SPI frame has no matching native window"))
+}
+
+// Both directions must choose the same pair. Do not use geometry to break ties.
+async fn frame_candidate(
+	connection: &Connection,
+	app: &ObjectRefOwned,
+	win: &DesktopWindow,
+	timeout: Duration,
+) -> CoreResult<(ObjectRefOwned, String)> {
+	let failed = |err: zbus::Error| DesktopError::ax_failed(format!("AT-SPI frame lookup: {err}"));
+	let proxy = answered("the application", timeout, app.as_accessible_proxy(connection))
+		.await?
+		.map_err(|err| DesktopError::ax_failed(err.to_string()))?;
+	let children = answered("the application", timeout, proxy.get_children())
+		.await?
+		.map_err(failed)?;
+	let mut matches = Candidates::new();
+	for frame in children {
+		let proxy = answered("the application", timeout, frame.as_accessible_proxy(connection))
+			.await?
+			.map_err(|err| DesktopError::ax_failed(err.to_string()))?;
+		let role = answered("the application", timeout, proxy.get_role())
+			.await?
+			.map_err(failed)?;
+		if !top_level_role(role, true, false) {
+			continue;
+		}
+		let title = answered("the application", timeout, proxy.name())
+			.await?
+			.map_err(failed)?;
+		drop(proxy);
+		if let Some(kind) = title_match(&title, &win.title)
+			&& matches.add(kind, (frame, title))
+		{
+			break;
+		}
+	}
+	matches.unique().ok_or_else(|| {
+		DesktopError::ax_failed(format!(
+			"AT-SPI window root: window '{}' has no unique matching AT-SPI frame",
+			win.title
+		))
+	})
+}
+
+async fn native_window_for_frame(
+	connection: &Connection,
+	frame: &ObjectRefOwned,
+	windows: &[DesktopWindow],
+	pid: u32,
+	title: &str,
+	timeout: Duration,
+) -> CoreResult<String> {
+	let win = native_candidate(windows, pid, title)?;
+	let proxy = frame
+		.as_accessible_proxy(connection)
+		.await
+		.map_err(|err| DesktopError::ax_failed(err.to_string()))?;
+	let app = proxy
+		.parent()
+		.await
+		.map_err(|err| DesktopError::ax_failed(err.to_string()))?;
+	if !AtSpiAx::is_application(connection, &app, timeout).await? {
+		return Err(DesktopError::ax_failed("AT-SPI frame is not an application child"));
+	}
+	let (chosen, name) = frame_candidate(connection, &app, win, timeout).await?;
+	if &chosen != frame || name != title {
+		return Err(DesktopError::ax_failed("AT-SPI frame does not uniquely own this native window"));
+	}
+	Ok(win.id.clone())
 }
 
 /// Whether `role` marks a top-level window: `Frame`, `Dialog` and `Window`
@@ -1763,39 +1899,25 @@ impl AxBackend for AtSpiAx {
 		self
 			.run(async {
 				let app = self.app_for_window(win).await?;
-				let frames =
-					Self::frames(&self.connection, &app, self.reply_timeout, self.alert_windows).await?;
-				let mut matches = Vec::new();
-				for frame in frames {
-					let id = atspi_window_id(&frame);
-					if win.id.starts_with("atspi:") {
-						if id == win.id {
-							return Ok(frame);
-						}
-						continue;
-					}
-					let proxy = self
-						.reply(frame.as_accessible_proxy(&self.connection))
+				if win.id.starts_with("atspi:") {
+					return Self::frames(&self.connection, &app, self.reply_timeout, self.alert_windows)
 						.await?
-						.map_err(|err| failed(err.to_string()))?;
-					if self
-						.reply(proxy.name())
-						.await?
-						.map_err(|err| failed(err.to_string()))?
-						== win.title
-					{
-						matches.push(frame);
+						.into_iter()
+						.find(|frame| atspi_window_id(frame) == win.id)
+						.ok_or_else(|| failed("frame id not found".into()));
+				}
+				let (frame, title) =
+					frame_candidate(&self.connection, &app, win, self.reply_timeout).await?;
+				// Without a native provider, preserve only the original exact-title
+				// path.
+				if let (Some(native), Some(pid)) = (&self.native, win.pid) {
+					if native_candidate(&native.windows()?, pid, &title)?.id != win.id {
+						return Err(failed("frame belongs to another native window".into()));
 					}
+				} else if title != win.title {
+					return Err(failed("cannot verify suffixed frame ownership".into()));
 				}
-				if matches.len() == 1 {
-					Ok(matches.remove(0))
-				} else {
-					Err(failed(format!(
-						"window '{}' has {} matching AT-SPI frames",
-						win.title,
-						matches.len()
-					)))
-				}
+				Ok(frame)
 			})?
 			.map(AxHandle::AtSpi)
 	}
@@ -1830,7 +1952,8 @@ impl AxBackend for AtSpiAx {
 					.name()
 					.await
 					.map_err(|err| DesktopError::ax_failed(format!("AT-SPI window title: {err}")))?;
-				native_window_for_frame(windows, pid, &title)
+				native_window_for_frame(connection, &object, windows, pid, &title, self.reply_timeout)
+					.await
 			})
 			.await?
 		})?
@@ -3024,10 +3147,68 @@ mod tests {
 			focused: false,
 		};
 		let mut windows = vec![window("1", 10), window("2", 20)];
-		assert_eq!(native_window_for_frame(&windows, 20, "Document").unwrap(), "2");
-		assert!(native_window_for_frame(&windows, 30, "Document").is_err());
+		assert_eq!(native_candidate(&windows, 20, "Document").unwrap().id, "2");
+		assert!(native_candidate(&windows, 30, "Document").is_err());
 		windows.push(window("3", 20));
-		assert!(native_window_for_frame(&windows, 20, "Document").is_err());
+		assert!(native_candidate(&windows, 20, "Document").is_err());
+	}
+
+	#[test]
+	fn title_match_accepts_one_chromium_profile_suffix() {
+		assert_eq!(title_match("Doc - Alex", "Doc"), Some(TitleMatch::Suffixed));
+		assert_eq!(title_match("Doc", "Doc"), Some(TitleMatch::Exact));
+		// A bare prefix or an empty suffix is not a profile suffix.
+		assert_eq!(title_match("Document", "Doc"), None);
+		assert_eq!(title_match("Doc - ", "Doc"), None);
+		assert_eq!(title_match("Doc", "Other"), None);
+	}
+
+	#[test]
+	fn a_chromium_profile_suffixed_frame_matches_its_window() {
+		let window = |id: &str, pid: u32, title: &str| DesktopWindow {
+			id:      id.to_owned(),
+			pid:     Some(pid),
+			title:   title.into(),
+			app:     "Google Chrome".into(),
+			x:       0,
+			y:       0,
+			width:   100,
+			height:  100,
+			focused: false,
+		};
+		// Two Chrome windows of the same process; the frame's name carries
+		// the profile suffix the X11 title does not.
+		let windows = vec![
+			window("1", 20, "Search - Google Chrome"),
+			window("2", 20, "Amazon DCV - Google Chrome"),
+		];
+		assert_eq!(
+			native_candidate(&windows, 20, "Amazon DCV - Google Chrome - Alex")
+				.unwrap()
+				.id,
+			"2"
+		);
+		assert_eq!(
+			native_candidate(&windows, 20, "Search - Google Chrome - Work")
+				.unwrap()
+				.id,
+			"1"
+		);
+		let duplicate =
+			[window("1", 20, "Search - Google Chrome"), window("2", 20, "Search - Google Chrome")];
+		let err = native_candidate(&duplicate, 20, "Search - Google Chrome - Alex")
+			.err()
+			.expect("ambiguous suffix");
+		assert!(err.message.contains("multiple native windows"));
+		// An exact match still wins over a suffixed one.
+		let mut windows = windows;
+		windows.push(window("3", 20, "Amazon DCV - Google Chrome - Alex"));
+		assert_eq!(
+			native_candidate(&windows, 20, "Amazon DCV - Google Chrome - Alex")
+				.unwrap()
+				.id,
+			"3"
+		);
 	}
 
 	#[test]
@@ -3697,13 +3878,22 @@ mod tests {
 
 	/// A fake `org.a11y.atspi.Accessible` with its role, name and parent.
 	struct Node {
-		role:   Role,
-		name:   &'static str,
-		parent: &'static str,
+		role:     Role,
+		name:     &'static str,
+		parent:   &'static str,
+		children: Vec<&'static str>,
 	}
 
 	#[atspi::zbus::interface(name = "org.a11y.atspi.Accessible")]
 	impl Node {
+		fn get_children(&self) -> Vec<(String, atspi::zbus::zvariant::OwnedObjectPath)> {
+			self
+				.children
+				.iter()
+				.map(|&path| (PEER.to_owned(), object_path(path)))
+				.collect()
+		}
+
 		fn get_role(&self) -> u32 {
 			self.role as u32
 		}
@@ -3868,7 +4058,12 @@ mod tests {
 			.p2p()
 			.serve_at("/org/freedesktop/DBus", Bus { pid: 7 })
 			.unwrap();
-		for (path, node, extents) in tree {
+		let mut children = HashMap::<_, Vec<_>>::new();
+		for (path, node, _) in &tree {
+			children.entry(node.parent).or_default().push(*path);
+		}
+		for (path, mut node, extents) in tree {
+			node.children = children.remove(path).unwrap_or_default();
 			server = server.serve_at(path, node).unwrap();
 			if let Some(extents) = extents {
 				server = server.serve_at(path, extents).unwrap();
@@ -3879,7 +4074,7 @@ mod tests {
 	}
 
 	fn node(role: Role, name: &'static str, parent: &'static str) -> Node {
-		Node { role, name, parent }
+		Node { role, name, parent, children: Vec::new() }
 	}
 
 	fn object(path: &'static str) -> ObjectRefOwned {
@@ -3894,6 +4089,27 @@ mod tests {
 	) -> Option<(f64, f64, f64, f64)> {
 		let bounds = cache.screen_bounds(client, native, &object(path)).await?;
 		Some((bounds.x, bounds.y, bounds.width, bounds.height))
+	}
+
+	#[test]
+	fn reverse_lookup_refuses_a_sibling_of_the_exact_frame() {
+		let rt = Builder::new_current_thread().enable_all().build().unwrap();
+		rt.block_on(async {
+			let (_server, client) = serve(vec![
+				("/app", node(Role::Application, "app", "/null"), None),
+				("/review", node(Role::Frame, "Doc - Review", "/app"), None),
+				("/doc", node(Role::Frame, "Doc", "/app"), None),
+			])
+			.await;
+			let native = Native::new(&[("1", "Doc", 0, 0)]);
+			assert_eq!(native_window(&client, &native, &object("/review")).await, None);
+			assert_eq!(
+				native_window(&client, &native, &object("/doc"))
+					.await
+					.as_deref(),
+				Some("1")
+			);
+		});
 	}
 
 	#[test]
@@ -4560,6 +4776,23 @@ mod tests {
 					.serve_at("/yes", node(Role::Button, "Yes", "/alert", vec![]))
 					.unwrap()
 			})
+		}
+
+		#[test]
+		fn profile_suffix_requires_mutual_ownership() {
+			let (ax, _server) = app_with_message_dialog("Doc - Review");
+			let doc = window("1", "Doc", 0, 0);
+			let review = window("2", "Doc - Review", 0, 0);
+			let mut ax = ax.with_native_windows(Box::new(Native::new(&[
+				("1", "Doc", 0, 0),
+				("2", "Doc - Review", 0, 0),
+			])));
+			assert!(ax.window_root(&doc).is_err());
+			let root = ax.window_root(&review).unwrap();
+			assert_eq!(ax.window_id(&root, &[doc.clone(), review]).unwrap(), "2");
+			let mut ax = ax.with_native_windows(Box::new(Native::new(&[("1", "Doc", 0, 0)])));
+			let root = ax.window_root(&doc).unwrap();
+			assert_eq!(ax.window_id(&root, &[doc]).unwrap(), "1");
 		}
 
 		#[test]
