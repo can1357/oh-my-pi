@@ -124,11 +124,13 @@ import { DEFAULT_USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	cutsTurnOff,
 	type DroppedPrompt,
 	type PromptFollowUp,
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
+import { INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import {
 	type AgentSessionHandle,
 	type AgentViewSession,
@@ -2541,8 +2543,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Signals and uncaught exceptions share Ctrl+C's promise-memoized teardown: save the draft, dispose the
 		// session (session_shutdown, async jobs, kernels) instead of orphaning processes (#4080).
 		this.#signalTeardown = createSessionTeardown({
-			getDraftText: () => {
-				this.#btwController.leaveSession({ quit: true });
+			getDraftText: reason => {
+				this.#returnAsidesForQuit(reason);
 				return richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator));
 			},
 			beginDispose: () => {
@@ -7048,6 +7050,18 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
+	 * Puts the asides the agent has not recorded back in the composer, whose draft is saved. A run that had taken one
+	 * for its next request stops at once, for `reason`: dispose aborts it only later, and it could still go on.
+	 */
+	#returnAsidesForQuit(reason: postmortem.Reason | undefined): void {
+		const { agent } = this.session;
+		const taken = agent.peekUndeliveredQueuedMessages().length;
+		this.#btwController.leaveSession({ quit: true });
+		if (agent.peekUndeliveredQueuedMessages().length < taken)
+			agent.abort(cutsTurnOff(reason) ? INTERRUPTED_TURN_ERROR : undefined);
+	}
+
+	/**
 	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
 	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
 	 */
@@ -7068,8 +7082,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#recorder = undefined;
 			await this.collabController.shutdown("host exited");
 			await this.#liveCommandController.stop();
-			// Ahead of the flush, so the side turn it stops is saved as stopped.
-			this.#btwController.leaveSession({ quit: true });
+			// Ahead of the flush, so the side turn it stops is saved as stopped. A failed flush abandons the quit, so
+			// what is on its way to the agent stays there until the draft is saved.
+			this.returnAsides();
+			this.#btwController.returnClosing();
 			await this.#disposeSideRequests();
 			this.#focusController.dispose();
 

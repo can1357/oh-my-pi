@@ -14627,13 +14627,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.withdrawQueuedMessage(message)) return true;
 		if (!options?.aborting || !this.agent.peekUndeliveredQueuedMessages().includes(message)) return false;
-		// The agent gives them up only together: the others go back on their queues, as the abort would put them.
+		this.#requeueUndelivered();
+		return this.withdrawQueuedMessage(message);
+	}
+
+	/**
+	 * Put the input the run took for its next request, or live-steered, back in front of its queue, as the abort that
+	 * follows would. The agent gives it up only together.
+	 */
+	#requeueUndelivered(): void {
 		const { steering, followUp } = this.agent.withdrawUndeliveredQueuedMessages();
+		for (const message of steering) if (message.role === "user") delete message.liveSteered;
 		this.agent.replaceQueues(
 			[...steering, ...this.agent.peekSteeringQueue()],
 			[...followUp, ...this.agent.peekFollowUpQueue()],
 		);
-		return this.withdrawQueuedMessage(message);
 	}
 
 	/** Hold `messages`, just taken out of the agent queues, until {@link #releaseHeldQueuedMessages}. */

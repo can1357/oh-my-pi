@@ -1371,6 +1371,10 @@ export class Agent {
 				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
 			}
 		}
+		this.#cancelQueuedMessageClaim(queue, restore);
+	}
+
+	#cancelQueuedMessageClaim(queue: QueuedMessageQueue, restore = false): void {
 		const claim = this.#queuedMessageClaims[queue];
 		if (!claim) return;
 		delete this.#queuedMessageClaims[queue];
@@ -1693,17 +1697,18 @@ export class Agent {
 	 * The caller's snapshot comes from {@link peekSteeringQueue} /
 	 * {@link peekFollowUpQueue}, which prepend the live claimed batch. Installing
 	 * it while that claim is still live would commit a removed message anyway and
-	 * deliver the surviving claimed prefix twice, so the claim and its pending
-	 * delivery are dropped here exactly as {@link replaceQueues} does.
+	 * deliver the surviving claimed prefix twice, so the claim is dropped here.
+	 * Unlike {@link replaceQueues}, input the run already took for its next request
+	 * stays with it, and an abort still puts it back: the snapshot never held it.
 	 */
 	replaceQueue(queue: "steering" | "followUp", messages: readonly AgentMessage[]): void {
 		if (queue === "steering") {
 			this.#steeringQueue = messages.slice();
-			this.#cancelQueuedMessagePreparation("steering");
+			this.#cancelQueuedMessageClaim("steering");
 			this.#notifySteeringWaiters();
 		} else {
 			this.#followUpQueue = messages.slice();
-			this.#cancelQueuedMessagePreparation("followUp");
+			this.#cancelQueuedMessageClaim("followUp");
 		}
 		this.#emitQueueChanged();
 	}

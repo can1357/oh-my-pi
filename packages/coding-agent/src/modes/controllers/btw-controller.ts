@@ -923,8 +923,8 @@ export class BtwController {
 	}
 
 	/**
-	 * A session switch is being prepared, which makes a side turn still starting give up. Takes back those of a run
-	 * that ended: they would go to the session about to be left, and no run holds them should the switch be cancelled.
+	 * A session switch or a quit is being prepared, which makes a side turn still starting give up. Takes back those of
+	 * a run that ended: they would go to the session about to be left, and no run holds them should it be cancelled.
 	 */
 	returnClosing(): void {
 		this.#restore(this.#takeClosing());

@@ -42,6 +42,8 @@ describe("undecided asides return to the prompt once", () => {
 	/** The next side turn's answer, for a test that needs one. */
 	let sideReply: Promise<MockResponse> | undefined;
 	let jobs: AsyncJobManager;
+	/** The messages of each of main's requests, as JSON. */
+	let mainRequests: string[];
 
 	beforeAll(() => initTheme());
 
@@ -59,6 +61,7 @@ describe("undecided asides return to the prompt once", () => {
 		teardown = undefined;
 		mainReply = undefined;
 		sideReply = undefined;
+		mainRequests = [];
 		const register = postmortem.register;
 		vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
 			if (id === "session-teardown") teardown = callback;
@@ -67,6 +70,7 @@ describe("undecided asides return to the prompt once", () => {
 		jobs = new AsyncJobManager({});
 		const live = createMockModel({
 			handler: (context, options) => {
+				mainRequests.push(JSON.stringify(context.messages));
 				const reply = mainReply;
 				mainReply = undefined;
 				return reply ?? hang(context, options);
@@ -1137,6 +1141,130 @@ describe("undecided asides return to the prompt once", () => {
 		h.mode.composer.setText("my draft");
 		expect(sideCalls).toBe(0);
 		expect(await leave(how)).toBe(joined("held note", "my draft"));
+	});
+
+	/** Holds main's second model call, with what the run took for it, until `release` or an abort. */
+	function heldSecondCall(first?: () => Promise<void>) {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let calls = 0;
+		h.session.agent.addBeforeModelCallHook(async () => {
+			if (++calls === 1) await first?.();
+			else if (calls === 2) {
+				entered.resolve();
+				await gate.promise;
+			}
+		});
+		const abort = h.session.agent.abort.bind(h.session.agent);
+		vi.spyOn(h.session.agent, "abort").mockImplementation((...args) => {
+			abort(...args);
+			gate.resolve();
+		});
+		return { entered: entered.promise, release: gate.resolve };
+	}
+
+	/** Steers "held note" from aside mode with a second Enter. */
+	async function steerAside(): Promise<void> {
+		const { sent } = await hold();
+		await h.mode.composer.onSubmit?.("", []);
+		await sent;
+		await h.term.waitFor(queuedNote);
+	}
+
+	/** The run took "held note", steered from aside mode, for its second model call. */
+	async function takenAside(): Promise<{ release: () => void }> {
+		const { entered, release } = heldSecondCall();
+		const { finish } = await working();
+		await steerAside();
+		finish();
+		await entered;
+		expect(h.session.agent.hasQueuedMessages()).toBe(false);
+		expect(h.session.agent.peekUndeliveredQueuedMessages()).toHaveLength(1);
+		h.mode.composer.setText("my draft");
+		return { release };
+	}
+
+	it.each(["a steer", "a follow-up"])("on Esc, in front of %s the run took for its next request", async kind => {
+		const { entered } = heldSecondCall(() =>
+			kind === "a steer" ? h.session.steer("taken note") : h.session.followUp("taken note"),
+		);
+		mainReply = Promise.resolve({ content: ["Working."] });
+		void h.session.prompt("Long task").catch(() => {});
+		await entered;
+		await steerAside();
+		h.mode.composer.setText("my draft");
+		new InputController(h.mode).restoreQueuedMessagesToEditor({ abort: true });
+		await idle();
+		expect(h.mode.composer.text()).toBe(joined("held note", "taken note", "my draft"));
+		expect(JSON.stringify(h.session.messages)).not.toContain("note");
+		expect(mainRequests).toHaveLength(1);
+	});
+
+	it("on quit, for one the run took for its next request, which it no longer sends", async () => {
+		const { release } = await takenAside();
+		const saved = Promise.withResolvers<void>();
+		const save = vi.spyOn(h.session.sessionManager, "saveDraft").mockImplementation(() => saved.promise);
+		const quitting = teardown!(postmortem.Reason.SIGTERM);
+		// The request would go ahead while the quit still writes the draft.
+		release();
+		await h.term.settle();
+		saved.resolve();
+		await quitting;
+		expect(save.mock.calls).toEqual([[joined("held note", "my draft")]]);
+		expect(mainRequests).toHaveLength(1);
+	});
+
+	it("but not one the run took when a quit fails to save the side conversation: the agent gets it", async () => {
+		const { release } = await takenAside();
+		await ask("my draft", ["first aside"]);
+		const saving = Promise.withResolvers<void>();
+		const upsert = vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(() => saving.promise);
+		vi.spyOn(postmortem, "quit").mockResolvedValue();
+		const quitting = h.mode.shutdown();
+		await h.term.waitFor(() => upsert.mock.calls.length > 0);
+		saving.reject(new Error("disk full"));
+		await quitting;
+		expect(h.session.isDisposed).toBe(false);
+		release();
+		await h.term.waitFor(() => mainRequests.length === 2);
+		expect(mainRequests[1]).toContain("held note");
+		expect(h.mode.composer.text()).toBe(joined("first aside", "my draft"));
+	});
+
+	describe("but not other input of the user's, which a quit leaves out of the draft", () => {
+		it.each(["a queued steer", "a queued follow-up", "a prompt in its setup"])("%s", async kind => {
+			const setup = kind === "a prompt in its setup" ? heldSetup() : undefined;
+			let sent: Promise<unknown> | undefined;
+			if (setup) {
+				sent = h.session.prompt("plain note").catch(() => {});
+				await setup.entered();
+			} else {
+				await working();
+				if (kind === "a queued steer") await h.session.steer("plain note");
+				else await h.session.followUp("plain note");
+			}
+			h.mode.composer.setText("my draft");
+			expect(await leave("quit")).toBe("my draft");
+			setup?.answer(undefined);
+			await sent;
+		});
+
+		it("one the run took for its next request, which may still go", async () => {
+			const { entered, release } = heldSecondCall(() => h.session.steer("plain note"));
+			mainReply = Promise.resolve({ content: ["Working."] });
+			void h.session.prompt("Long task").catch(() => {});
+			await entered;
+			h.mode.composer.setText("my draft");
+			const saved = Promise.withResolvers<void>();
+			const save = vi.spyOn(h.session.sessionManager, "saveDraft").mockImplementation(() => saved.promise);
+			const quitting = teardown!(postmortem.Reason.SIGTERM);
+			release();
+			await h.term.waitFor(() => mainRequests.length === 2);
+			expect(mainRequests[1]).toContain("plain note");
+			saved.resolve();
+			await quitting;
+			expect(save.mock.calls).toEqual([["my draft"]]);
+		});
 	});
 
 	describe.each(["aside", "steer"])("in the order they were sent, with the %s first", first => {

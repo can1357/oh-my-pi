@@ -13,8 +13,8 @@ import { logger, type postmortem } from "@oh-my-pi/pi-utils";
 
 /** Dependencies the teardown captures at construction time. */
 export interface SessionTeardownDeps {
-	/** Snapshot the current editor text; called once, before disposal touches session state. */
-	getDraftText: () => string;
+	/** Snapshot the current editor text; called once, with the teardown's reason, before disposal touches session state. */
+	getDraftText: (reason?: postmortem.Reason) => string;
 	/**
 	 * Synchronously mark the session as disposing before any awaited teardown
 	 * work. This closes the async gap where deferred jobs could otherwise start
@@ -66,7 +66,7 @@ export type SessionTeardown = (reason?: postmortem.Reason) => Promise<void>;
 export function createSessionTeardown(deps: SessionTeardownDeps): SessionTeardown {
 	let pending: Promise<void> | undefined;
 	const run = async (reason?: postmortem.Reason): Promise<void> => {
-		const draftText = deps.getDraftText();
+		const draftText = deps.getDraftText(reason);
 		deps.beginDispose();
 		try {
 			await deps.saveDraft(draftText);
