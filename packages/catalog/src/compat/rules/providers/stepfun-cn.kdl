@@ -5,6 +5,7 @@
 provider "stepfun-cn" {
 	default-model "step-5"
 	env "STEPFUN_CN_API_KEY"
+	base-url "https://api.stepfun.com/v1"
 	// A successful `/v1/models` snapshot is the deployment truth, so it replaces
 	// the bundled seed rather than merging: StepFun retiring an id must remove
 	// it from the picker instead of leaving a dead seed row selectable.
@@ -105,6 +106,10 @@ provider "stepfun-cn" {
 	// hours are Monday–Friday 01:00–04:00 and 06:00–10:00 UTC (excluding Chinese
 	// public holidays, which the catalog cannot encode).
 	models "deepseek-v4.1-flash" {
+		// The live StepFun roster misreports this SKU as non-reasoning
+		// (`enable_reason: false`); its documented low/high/max ladder is the
+		// reviewed exception to the live capability flag.
+		thinking-upgrade-neutral #true
 		time-based-cost {
 			off-peak-multiplier 0.5
 			peak-windows {
