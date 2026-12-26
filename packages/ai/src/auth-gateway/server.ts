@@ -73,6 +73,7 @@ import {
 	resolveClientIdentity,
 	withCors,
 } from "./http";
+import { responseFormatUnsupported, structuredResponseFormat, withResponseFormat } from "./response-format";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -198,28 +199,6 @@ function normalizeGatewayThinking(model: Model<Api>, options: SimpleStreamOption
 	}
 }
 
-/**
- * The client's `response_format` when it asks for structured output
- * (`json_object` / `json_schema`), or `undefined` when absent or `{type:"text"}`
- * (the default every API already serves).
- */
-function structuredResponseFormat(responseFormat: unknown): unknown {
-	if (responseFormat === undefined) return undefined;
-	if (typeof responseFormat === "object" && responseFormat !== null && "type" in responseFormat) {
-		if (responseFormat.type === "text") return undefined;
-	}
-	return responseFormat;
-}
-
-/**
- * Structured output is forwarded only to Chat Completions upstreams, which take
- * `response_format` verbatim. Any other wire would return unconstrained text as
- * a 200, so the request is rejected and the caller can fall back on purpose.
- */
-function responseFormatUnsupported(model: Model<Api>): string {
-	return `response_format (structured output) is not supported by ${model.provider}/${model.id} (${model.api}); put the schema in the prompt or force a tool call instead`;
-}
-
 function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, signal: AbortSignal): SimpleStreamOptions {
 	const opts: SimpleStreamOptions = { signal, cursorExternalToolExecutor: true };
 	const { options } = parsed;
@@ -291,14 +270,13 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	}
 	const responseFormat = structuredResponseFormat(options.responseFormat);
 	if (responseFormat !== undefined) {
-		// The route already rejected non-Chat-Completions models; a provider
-		// shim can still re-route the wire (Kimi / Cloudflare to Anthropic), so
-		// check the model the payload is actually built for.
+		// The route already rejected models whose API has no structured output; a
+		// provider shim can still re-route the wire (Kimi / Cloudflare to
+		// Anthropic), so check the model the payload is actually built for.
 		opts.onPayload = (payload, payloadModel = model) => {
-			if (payloadModel.api !== "openai-completions") {
-				throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
-			}
-			return { ...(payload as Record<string, unknown>), response_format: responseFormat };
+			const replacement = withResponseFormat(payloadModel.api, payload, responseFormat);
+			if (!replacement) throw new AIError.ValidationError(responseFormatUnsupported(payloadModel));
+			return replacement;
 		};
 	}
 	// Fields that don't yet have a matching pi-ai `SimpleStreamOptions` slot.
@@ -548,7 +526,8 @@ async function handleFormatEndpoint(
 		}
 		parsed.options.serviceTier = tier;
 	}
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+	const responseFormat = structuredResponseFormat(parsed.options.responseFormat);
+	if (responseFormat !== undefined && !withResponseFormat(model.api, {}, responseFormat)) {
 		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
 	}
 
