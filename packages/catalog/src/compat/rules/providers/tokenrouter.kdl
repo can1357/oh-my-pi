@@ -1,0 +1,25 @@
+// Provider-wire compat and catalog entry for "tokenrouter": an OpenAI-compatible
+// multi-model gateway at https://api.tokenrouter.com/v1.
+// Docs: https://www.tokenrouter.com/docs
+// Public pricing: https://api.tokenrouter.com/api/pricing
+
+provider "tokenrouter" {
+	default-model "openai/gpt-6-sol"
+	env "TOKENROUTER_API_KEY"
+	base-url "https://api.tokenrouter.com/v1"
+	dynamic-models-authoritative #true
+	discovery label="TokenRouter"
+
+	// Curated default fallback row; runtime discovery is credential-scoped and
+	// authoritative per API key (TokenRouter supports per-key model allowlists).
+	// Rates from https://api.tokenrouter.com/api/pricing (`model_ratio=1`,
+	// `completion_ratio=5`, `cache_ratio=0.1`, `create_cache_ratio=1.25`).
+	seed api="openai-completions" base-url="https://api.tokenrouter.com/v1" bundle="always" precedence="seed" {
+		model "openai/gpt-6-sol" name="GPT-6 Sol" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.2 cache-write=2.5
+			limits context=1050000 max-tokens=128000
+		}
+	}
+}

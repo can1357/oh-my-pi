@@ -6388,3 +6388,147 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 		},
 	});
 }
+
+// ---------------------------------------------------------------------------
+// TokenRouter
+// ---------------------------------------------------------------------------
+
+const TOKENROUTER_USD_PER_MILLION_RATIO = 2;
+
+function roundTokenRouterRate(value: number): number {
+	return Number(value.toFixed(8));
+}
+
+function stripAsciiControls(value: string): string {
+	let result = "";
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code >= 32 && code !== 127) result += value[i];
+	}
+	return result;
+}
+
+function hasTokenRouterTextTag(tags: unknown): boolean {
+	if (typeof tags !== "string") return false;
+	return tags.split(",").some(tag => stripAsciiControls(tag).trim().toLowerCase() === "text");
+}
+
+function isTokenRouterOpenAIChatEntry(entry: Record<string, unknown>): boolean {
+	const endpoints = entry.supported_endpoint_types;
+	if (!Array.isArray(endpoints) || !endpoints.includes("openai")) return false;
+	return hasTokenRouterTextTag(entry.tags);
+}
+
+function resolveTokenRouterGroupRatio(row: Record<string, unknown>, groupRatios: Record<string, number>): number {
+	const enabledGroups = Array.isArray(row.enable_groups)
+		? row.enable_groups.filter((group): group is string => typeof group === "string")
+		: [];
+	const candidates = enabledGroups.length > 0 ? enabledGroups : ["default"];
+	if (candidates.includes("default") && groupRatios.default !== undefined) {
+		return groupRatios.default;
+	}
+	for (const group of candidates) {
+		const ratio = groupRatios[group];
+		if (ratio !== undefined) return ratio;
+	}
+	return 1;
+}
+
+function parseTokenRouterPricingRow(row: unknown, groupRatios: Record<string, number>): TokenCost | undefined {
+	if (!isRecord(row) || row.quota_type !== 0) return undefined;
+	const modelRatio = toNumber(row.model_ratio);
+	if (modelRatio === undefined || modelRatio < 0) return undefined;
+	const groupRatio = resolveTokenRouterGroupRatio(row, groupRatios);
+	const input = roundTokenRouterRate(modelRatio * groupRatio * TOKENROUTER_USD_PER_MILLION_RATIO);
+	const rawCompletionRatio = toNumber(row.completion_ratio);
+	const completionRatio = rawCompletionRatio !== undefined && rawCompletionRatio >= 0 ? rawCompletionRatio : 1;
+	const output = roundTokenRouterRate(input * completionRatio);
+	const rawCacheRatio = toNumber(row.cache_ratio);
+	const cacheRatio = rawCacheRatio !== undefined && rawCacheRatio >= 0 ? rawCacheRatio : 0;
+	const rawCreateCacheRatio = toNumber(row.create_cache_ratio);
+	const createCacheRatio = rawCreateCacheRatio !== undefined && rawCreateCacheRatio >= 0 ? rawCreateCacheRatio : 0;
+	return {
+		input,
+		output,
+		cacheRead: roundTokenRouterRate(input * cacheRatio),
+		cacheWrite: roundTokenRouterRate(input * createCacheRatio),
+	};
+}
+
+function parseTokenRouterGroupRatios(raw: unknown): Record<string, number> {
+	const ratios: Record<string, number> = {};
+	if (!isRecord(raw)) return ratios;
+	for (const [group, value] of Object.entries(raw)) {
+		const parsed = toNumber(value);
+		if (parsed !== undefined && parsed >= 0) ratios[group] = parsed;
+	}
+	return ratios;
+}
+
+async function fetchTokenRouterPricing(baseUrl: string, fetchImpl?: FetchImpl): Promise<Map<string, TokenCost>> {
+	const prices = new Map<string, TokenCost>();
+	try {
+		const response = await discoveryFetch(fetchImpl)(`${withoutV1Suffix(baseUrl)}/api/pricing`, {
+			headers: { Accept: "application/json" },
+		});
+		if (!response.ok) return prices;
+		const payload: unknown = await response.json();
+		if (!isRecord(payload) || !Array.isArray(payload.data)) return prices;
+		const groupRatios = parseTokenRouterGroupRatios(payload.group_ratio);
+		for (const row of payload.data) {
+			if (!isRecord(row) || typeof row.model_name !== "string") continue;
+			const cost = parseTokenRouterPricingRow(row, groupRatios);
+			if (cost) prices.set(row.model_name, cost);
+		}
+	} catch {
+		// Pricing enrichment is best-effort; fall back to bundled reference costs when unreachable.
+	}
+	return prices;
+}
+
+/**
+ * TokenRouter model manager: OpenAI-compatible chat completions at
+ * `https://api.tokenrouter.com/v1`. `/v1/models` requires Bearer auth, honors
+ * per-key model allowlists, and returns `supported_endpoint_types` and `tags`
+ * per model; require both `"openai"` endpoint support and a `"Text"` tag so
+ * image, video, and unlabelled rows never enter the chat roster. Token rates
+ * come from TokenRouter's public `/api/pricing` endpoint (`quota_type: 0`,
+ * `model_ratio * $2/M` input).
+ */
+export function tokenRouterModelManagerOptions(
+	config?: SimpleProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("tokenrouter")!;
+	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
+	const base = createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "tokenrouter",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("tokenrouter", {
+			apiKey: config?.apiKey,
+			baseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) => isTokenRouterOpenAIChatEntry(entry) && !isExcludedModel("tokenrouter", model.id),
+		mapModel: mapWithBundledReference,
+	});
+	const fetchBaseModels = base.fetchDynamicModels;
+	if (!fetchBaseModels) return base;
+	return {
+		...base,
+		fetchDynamicModels: async () => {
+			const [models, prices] = await Promise.all([
+				fetchBaseModels(),
+				fetchTokenRouterPricing(baseUrl, config?.fetch),
+			]);
+			if (!models) return null;
+			if (prices.size === 0) return models;
+			return models.map(model => {
+				const cost = prices.get(model.id);
+				return cost ? { ...model, cost } : model;
+			});
+		},
+	};
+}

@@ -1,0 +1,11 @@
+auth "tokenrouter" {
+	name "TokenRouter"
+	login "api-key" {
+		auth-url "https://www.tokenrouter.com/"
+		instructions "Create or copy an API key from your TokenRouter dashboard and paste it here"
+		prompt "Paste your TokenRouter API key" placeholder="sk-..."
+		normalize "strip-bearer"
+		// `/v1/models` rejects missing or invalid keys with 401, so validation spends no tokens.
+		validate "models-endpoint" label="TokenRouter" url="https://api.tokenrouter.com/v1/models"
+	}
+}
