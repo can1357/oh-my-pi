@@ -52,6 +52,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	HeadReload,
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
@@ -434,7 +435,7 @@ export type SessionHostProtocol = {
 	waitForIrcReplies: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
-	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
+	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -532,7 +533,7 @@ export type SessionBridgeProtocol = {
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
-	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
+	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], HeadReload>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 
