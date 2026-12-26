@@ -52,10 +52,12 @@ describe("write refuses read-selector misfires", () => {
 		expect(await Bun.file(path.join(dir, literal)).text()).toBe("hi");
 	});
 
-	posixIt("keeps an existing literal colon filename writable with empty content", async () => {
+	posixIt("refuses to empty an existing literal colon filename and keeps its bytes", async () => {
 		await Bun.write(path.join(dir, "log:1-5"), "old");
-		await write.execute("c", { path: "log:1-5", content: "" });
-		expect(await Bun.file(path.join(dir, "log:1-5")).text()).toBe("");
+		await expect(write.execute("c", { path: "log:1-5", content: "" })).rejects.toThrow(
+			/Refusing to overwrite 'log:1-5' with empty content/,
+		);
+		expect(await Bun.file(path.join(dir, "log:1-5")).text()).toBe("old");
 	});
 
 	it("still allows ordinary empty-file creation without a read-shaped suffix", async () => {
