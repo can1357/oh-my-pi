@@ -15,7 +15,6 @@ import type {
 	CreateMentalModelResponse,
 	DocumentResponse,
 	GetMentalModelOptions,
-	HindsightRequestOptions,
 	HindsightClientApi,
 	HindsightRequestOptions,
 	ListDocumentsOptions,
