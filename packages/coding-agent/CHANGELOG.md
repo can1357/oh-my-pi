@@ -7,6 +7,7 @@
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
+- Advisor nits and concerns raised mid-run now reach the agent at its next step instead of after its final answer (`advisor.wipDelivery: defer` restores the old behaviour) ([#14279](https://github.com/can1357/oh-my-pi/pull/14279) by [@LaansDole](https://github.com/LaansDole))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - A prompt that fails because a stored login cannot be decrypted, as with a locked macOS keychain, now says so and how to unlock it instead of reporting a missing API key ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
@@ -26,6 +27,8 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added experimental `advisor.judgeGate` (`off` / `auto` / `on`): the `judge` model role screens each in-progress advisor update, and low-risk updates wait for the next review instead of costing a full advisor turn. `auto` gates only when the judge role is TypeSafe Jev, and asks Jev 1.16 when it is available, which its cutoff was fit on; `on` gates with any judge ([#14279](https://github.com/can1357/oh-my-pi/pull/14279) by [@LaansDole](https://github.com/LaansDole))
+- Added `advisor.judgeGateMaxHolds` (default 3) and `advisor.judgeGateMaxHoldMs` (default 120000, `0` disables) so the judge gate force-reviews held in-progress updates mid-session instead of leaving advice until the final review ([#14279](https://github.com/can1357/oh-my-pi/pull/14279) by [@LaansDole](https://github.com/LaansDole))
 
 ### Changed
 
