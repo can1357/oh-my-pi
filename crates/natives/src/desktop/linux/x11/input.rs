@@ -139,6 +139,15 @@ impl Keys<'_> {
 			Self::Chord(keys) | Self::Hold(keys, _) => keymap.plan_chord(keys),
 		}
 	}
+
+	/// The layout group [`Self::plan`] reads characters in, `None` when there
+	/// are none.
+	fn group(self, keymap: &Keymap) -> Option<u8> {
+		match self {
+			Self::Text(_) => Some(0),
+			Self::Chord(keys) | Self::Hold(keys, _) => keymap.chord_group(keys),
+		}
+	}
 }
 
 impl X11Input {
@@ -712,7 +721,7 @@ impl X11Input {
 			self.text_mapping.hide(&mut self.keymap)?;
 		}
 		let codes = self.keymap.held_keycodes(keys)?;
-		let mut state = 0u16;
+		let mut state = group_state(self.keymap.chord_group(keys));
 		keymap::with_held_codes(
 			&codes,
 			|step| {
@@ -819,7 +828,9 @@ impl X11Input {
 			},
 		};
 		let mut modifier_keycodes = self.keymap.modifier_keycodes(modifiers)?;
+		let mut group = None;
 		if let PointerEvent::Hold { keys, .. } | PointerEvent::Drag { keys, .. } = event {
+			group = self.keymap.chord_group(keys);
 			for code in self.keymap.held_keycodes(keys)? {
 				if !modifier_keycodes.contains(&code) {
 					modifier_keycodes.push(code);
@@ -827,6 +838,7 @@ impl X11Input {
 			}
 		}
 		self.check_released_keys(modifier_keycodes.iter().copied())?;
+		let neutral = self.neutral_keyboard(group)?;
 		let mut pressed = Vec::with_capacity(modifier_keycodes.len());
 		let mut result = Ok(());
 		for &keycode in &modifier_keycodes {
@@ -850,7 +862,8 @@ impl X11Input {
 			}
 		}
 		let flushed = self.conn.flush().map_err(input_failed);
-		result.and(flushed)
+		let restored = neutral.map_or(Ok(()), NeutralKeyboard::restore);
+		result.and(flushed).and(restored)
 	}
 
 	fn xtest_gesture(&self, event: &PointerEvent) -> CoreResult<()> {
@@ -935,15 +948,14 @@ impl X11Input {
 	}
 
 	fn send_keys(&mut self, window: Window, keys: Keys<'_>) -> CoreResult<()> {
-		self.with_planned_keys(keys, |this, steps| {
-			this.send_key_steps(window, &steps, keys.duration())
-		})
+		self.with_planned_keys(keys, |this, steps| this.send_key_steps(window, &steps, keys))
 	}
 
-	/// Sends `steps` through `XTest`. A `text` run is typed through a
-	/// [`NeutralKeyboard`], so the user's locks, latches and layout group do not
-	/// change the characters; chords and holds keep them, so a Caps Lock or
-	/// layout-switch chord still toggles them.
+	/// Sends `steps` through `XTest`. Text, and a chord or hold with a
+	/// character, goes through a [`NeutralKeyboard`], so the user's locks,
+	/// latches and layout group do not change the characters; other chords and
+	/// holds keep them, so a Caps Lock or layout-switch chord still toggles
+	/// them.
 	fn xtest_steps(&self, steps: &[KeyStep], keys: Keys<'_>) -> CoreResult<()> {
 		self.check_released_keys(
 			steps
@@ -951,9 +963,7 @@ impl X11Input {
 				.filter(|step| step.press)
 				.map(|step| step.keycode),
 		)?;
-		let neutral = (matches!(keys, Keys::Text(_)) && self.xkb)
-			.then(|| NeutralKeyboard::clear(&self.conn, self.keymap.num_lock_mask()))
-			.transpose()?;
+		let neutral = self.neutral_keyboard(keys.group(&self.keymap))?;
 		let sent = keymap::run_steps_with_hold(steps, keys.duration(), |step| {
 			self.xtest_key(step.keycode, step.press)
 		})
@@ -964,6 +974,15 @@ impl X11Input {
 		// Put back whether or not the keys went out.
 		let restored = neutral.restore();
 		sent.and(restored)
+	}
+
+	/// The core keyboard cleared for keys planned on layout `group`; `None` for
+	/// keys no layout moves, and on a server without XKB.
+	fn neutral_keyboard(&self, group: Option<u8>) -> CoreResult<Option<NeutralKeyboard<'_>>> {
+		group
+			.filter(|_| self.xkb)
+			.map(|group| NeutralKeyboard::clear(&self.conn, self.keymap.num_lock_mask(), group))
+			.transpose()
 	}
 
 	/// Fails, with nothing sent, while a keyboard grab that is not `target`'s
@@ -1024,14 +1043,9 @@ impl X11Input {
 
 	/// Synthetic key events carrying the core modifier state each transition
 	/// would have produced, so `ctrl+a` arrives as Control-qualified `a`.
-	fn send_key_steps(
-		&self,
-		window: Window,
-		steps: &[KeyStep],
-		duration: Duration,
-	) -> CoreResult<()> {
-		let mut state = 0u16;
-		keymap::run_steps_with_hold(steps, duration, |step| {
+	fn send_key_steps(&self, window: Window, steps: &[KeyStep], keys: Keys<'_>) -> CoreResult<()> {
+		let mut state = group_state(keys.group(&self.keymap));
+		keymap::run_steps_with_hold(steps, keys.duration(), |step| {
 			self.send_key(window, step.keycode, step.press, KeyButMask::from(state))?;
 			let mask = self.keymap.modifier_mask(step.keycode);
 			if step.press {
@@ -1592,6 +1606,11 @@ const fn button_mask(detail: u8) -> Option<KeyButMask> {
 	}
 }
 
+/// Core event state for layout `group`, which XKB keeps in bits 13 and 14.
+fn group_state(group: Option<u8>) -> u16 {
+	u16::from(group.unwrap_or(0)) << 13
+}
+
 fn modifier_mask(modifiers: Modifiers) -> KeyButMask {
 	let mut mask = KeyButMask::default();
 	if modifiers.shift {
@@ -2147,11 +2166,14 @@ mod tests {
 		// Connected first: Xvfb resets the keymap when its last client leaves,
 		// which would undo `setxkbmap` as soon as it exits.
 		let (conn, screen) = x11rb::connect(Some(&display)).expect("connect to Xvfb");
-		let layouts = Command::new("setxkbmap")
-			.args(["-display", &display, "-layout", "us,ru"])
-			.status()
-			.expect("setxkbmap runs");
-		assert!(layouts.success(), "setxkbmap us,ru");
+		let set_layouts = |layouts: &str| {
+			let status = Command::new("setxkbmap")
+				.args(["-display", &display, "-layout", layouts])
+				.status()
+				.expect("setxkbmap runs");
+			assert!(status.success(), "setxkbmap {layouts}");
+		};
+		set_layouts("us,ru");
 		let root = conn.setup().roots[screen].root;
 		assert!(
 			conn
@@ -2202,7 +2224,7 @@ mod tests {
 			.unwrap();
 
 		let (input_conn, _) = x11rb::connect(Some(&display)).expect("connect to Xvfb");
-		let mut input = X11Input::new(Arc::new(input_conn), root, Some(display)).unwrap();
+		let mut input = X11Input::new(Arc::new(input_conn), root, Some(display.clone())).unwrap();
 		input
 			.type_text(&Target::Desktop, "AbC", DeliveryMode::Foreground)
 			.unwrap();
@@ -2233,6 +2255,22 @@ mod tests {
 		let after = state();
 		assert_eq!(after.locked_mods & user, user, "the user's locks are back");
 		assert_eq!(after.locked_group, xkb::Group::M2, "the user's layout group is back");
+
+		// A shortcut goes out in the Latin layout too: the active Russian one
+		// types `.` with the US `/` key.
+		input
+			.key_chord(
+				&Target::Desktop,
+				&[KeyName::Ctrl, KeyName::Char('/')],
+				DeliveryMode::Foreground,
+			)
+			.unwrap();
+		let states = key_states();
+		assert_eq!(states.len(), 2, "Control, slash: {states:x?}");
+		for state in states {
+			assert_eq!((state >> 13) & 3, 0, "layout group in {state:#x}");
+		}
+		assert_eq!(state().locked_group, xkb::Group::M2, "the user's layout group is back");
 
 		// A latched group (a one-shot layout switch) is cleared, not put back.
 		conn
@@ -2277,6 +2315,38 @@ mod tests {
 			.key_chord(&Target::Desktop, &[KeyName::CapsLock], DeliveryMode::Foreground)
 			.unwrap();
 		assert_eq!(state().locked_mods & ModMask::LOCK, ModMask::from(0u16), "Caps Lock is off");
+		key_states();
+
+		// With Russian first and active, a shortcut goes out in the second
+		// layout.
+		set_layouts("ru,us");
+		conn
+			.xkb_latch_lock_state(
+				xkb::ID::USE_CORE_KBD.into(),
+				ModMask::from(0u16),
+				ModMask::from(0u16),
+				true,
+				xkb::Group::M1,
+				ModMask::from(0u16),
+				false,
+				0,
+			)
+			.unwrap()
+			.check()
+			.unwrap();
+		input
+			.key_chord(
+				&Target::Desktop,
+				&[KeyName::Ctrl, KeyName::Char('c')],
+				DeliveryMode::Foreground,
+			)
+			.unwrap();
+		let states = key_states();
+		assert_eq!(states.len(), 2, "Control, c: {states:x?}");
+		for state in states {
+			assert_eq!((state >> 13) & 3, 1, "layout group in {state:#x}");
+		}
+		assert_eq!(state().locked_group, xkb::Group::M1, "the user's layout group is back");
 	}
 
 	/// Takeover keys refuse while a menu of another application grabs the
