@@ -5618,7 +5618,7 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 const ARRIVAL_SETTLE: Duration = Duration::from_millis(12);
 
 /// Tells the target the pointer is at `point`, with `flags` held. A warp
-/// generates no pointer event, and an app that places a press where it last
+/// generates no mouse move, and an app that places a press where it last
 /// saw the pointer move, such as Blender, would press somewhere else; a
 /// modified press also extends the existing selection only after a move with
 /// the modifiers down.
@@ -9603,6 +9603,15 @@ mod tests {
 		let error = global_click(2, row_press_check(|| lands.get()), arrive, press).unwrap_err();
 		assert_eq!(error.code, crate::desktop::error::ErrorCode::InputFailed);
 		assert_eq!(*posted.borrow(), [("arrive", 0), ("press", 1), ("release", 1)]);
+		// The move can shift the rows, so the first press is checked after it.
+		lands.set(true);
+		let shift = || {
+			lands.set(false);
+			Ok(())
+		};
+		let press = |_: bool, _: i64| -> CoreResult<()> { panic!("pressed another row") };
+		let error = global_click(1, row_press_check(|| lands.get()), shift, press).unwrap_err();
+		assert_eq!(error.code, crate::desktop::error::ErrorCode::StaleRef);
 	}
 
 	#[test]
