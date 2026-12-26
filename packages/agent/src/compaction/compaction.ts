@@ -2182,7 +2182,13 @@ export async function compact(
 				const responsesLite = liveCodex?.responsesLite ?? compactionUsesResponsesLite(model);
 				const codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
+					{
+						systemPrompt,
+						messages,
+						tools: requestTools,
+						inactiveTools: live?.inactiveTools,
+						supersededTools: live?.supersededTools,
+					},
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
 						forceReasoningOff:
@@ -2239,7 +2245,13 @@ export async function compact(
 			};
 			const turnBody = await buildCompactionV2TurnBody(
 				model,
-				{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
+				{
+					systemPrompt,
+					messages,
+					tools: requestTools,
+					inactiveTools: live?.inactiveTools,
+					supersededTools: live?.supersededTools,
+				},
 				turnOptions,
 				summaryOptions.providerSessionState,
 			);

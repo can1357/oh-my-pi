@@ -25,6 +25,24 @@ export function authPolicyFor(provider: string): CompiledAuthProvider | undefine
 }
 
 /**
+ * The `/login` id that mints a credential stored under `provider` with these
+ * granted scopes (space-separated): a `store-as` sibling whose login requests
+ * exactly them, else `provider` itself.
+ */
+export function loginIdForScope(provider: string, scope: string | undefined): string {
+	if (scope === undefined) return provider;
+	const granted = new Set(scope.split(" "));
+	const sibling = providers.find(
+		({ storeAs, login }) =>
+			storeAs === provider &&
+			login?.kind === "oauth-code" &&
+			login.scopes.length === granted.size &&
+			login.scopes.every(requested => granted.has(requested)),
+	);
+	return sibling?.id ?? provider;
+}
+
+/**
  * Why `provider` is turned off (`disabled "<reason>"`): it offers no login and no credential reaches it.
  * A `from=` instant still ahead of `now` leaves it on.
  */
