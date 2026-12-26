@@ -488,6 +488,56 @@ describe("GitlabTool mr_checkout & mr_push", () => {
 });
 
 describe("GitlabTool CI pipelines & jobs", () => {
+	it.each([
+		["state", "failed"],
+		["ref", "main"],
+		["since", "2026-06-01"],
+		["until", "2026-06-15"],
+	])("rejects pipeline_list with mr and %s before project lookup", async (filter, value) => {
+		const lookup = spyEndpoints(() => undefined);
+		const result = run(createTool(), { op: "pipeline_list", repo: undefined, mr: "7", [filter]: value });
+		await expect(result).rejects.toThrow(ToolError);
+		await expect(result).rejects.toThrow(new RegExp(`${filter}.*mr`));
+		expect(lookup).not.toHaveBeenCalled();
+	});
+
+	it("lists MR pipelines with the requested limit and ignores whitespace-only filters", async () => {
+		spyEndpoints((endpoint, args) => {
+			if (endpoint !== `${PROJECT}/merge_requests/7/pipelines`) return;
+			expect(args).toContain("per_page=3");
+			expect(args.some(arg => /^(status|ref|updated_after|updated_before)=/.test(arg))).toBe(false);
+			return [{ id: 505, status: "success" }];
+		});
+		const result = await run(createTool(), {
+			op: "pipeline_list",
+			mr: "7",
+			limit: 3,
+			state: " ",
+			ref: "\t",
+			since: "  ",
+			until: "\n",
+		});
+		expect(result.text).toContain("#505 [success]");
+	});
+
+	it("filters project pipelines by status, ref and inclusive UTC date bounds", async () => {
+		spyEndpoints((endpoint, args) => {
+			if (endpoint !== `${PROJECT}/pipelines`) return;
+			expect(args).toContain("status=failed");
+			expect(args).toContain("ref=feat/ci");
+			expect(args).toContain("updated_after=2026-06-01T00:00:00.000Z");
+			expect(args).toContain("updated_before=2026-06-15T23:59:59.999Z");
+			return [];
+		});
+		await run(createTool(), {
+			op: "pipeline_list",
+			state: " failed ",
+			ref: " feat/ci ",
+			since: " 2026-06-01 ",
+			until: " 2026-06-15 ",
+		});
+	});
+
 	it("prefers current branch open MR head pipeline over branch push pipeline", async () => {
 		const repoDir = path.join(tempDir, "ci-repo");
 		git(tempDir, "init", repoDir);
