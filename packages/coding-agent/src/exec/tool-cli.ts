@@ -384,6 +384,11 @@ function schemaLeaves(schema: JsonObject): SchemaLeaf[] {
 		.map(entry => entry.leaf);
 }
 
+function cliSpellings(leaf: SchemaLeaf): string[] {
+	const flag = flagName(leaf.path);
+	return !leaf.repeatable && leaf.kind === "boolean" && !leaf.values ? [flag, `no-${flag}`] : [flag];
+}
+
 function unambiguousCliLeaves(leaves: SchemaLeaf[]): { leaves: SchemaLeaf[]; ambiguousFields: string[] } {
 	const ownersBySpelling = new Map<string, Set<SchemaLeaf>>();
 	const addOwner = (spelling: string, leaf: SchemaLeaf): void => {
@@ -392,9 +397,7 @@ function unambiguousCliLeaves(leaves: SchemaLeaf[]): { leaves: SchemaLeaf[]; amb
 		ownersBySpelling.set(spelling, owners);
 	};
 	for (const leaf of leaves) {
-		const flag = flagName(leaf.path);
-		addOwner(flag, leaf);
-		if (!leaf.repeatable && leaf.kind === "boolean" && !leaf.values) addOwner(`no-${flag}`, leaf);
+		for (const spelling of cliSpellings(leaf)) addOwner(spelling, leaf);
 	}
 	const ambiguousLeaves = new Set<SchemaLeaf>();
 	for (const owners of ownersBySpelling.values()) {
@@ -409,6 +412,28 @@ function unambiguousCliLeaves(leaves: SchemaLeaf[]): { leaves: SchemaLeaf[]; amb
 		return false;
 	});
 	return { leaves: filtered, ambiguousFields };
+}
+
+function compileCliLeaves(schema: JsonObject) {
+	const all = schemaLeaves(schema);
+	// Before empty properties were exposed as flags, these leaves supplied all
+	// spellings. Reserve even previously ambiguous spellings from new owners.
+	const legacy = all.filter(leaf => !isRecord(leaf.schema.properties));
+	const introduced = all.filter(leaf => isRecord(leaf.schema.properties));
+	const prior = unambiguousCliLeaves(legacy).leaves;
+	const occupied = new Set(legacy.flatMap(cliSpellings));
+	const proposed = introduced.filter(leaf => cliSpellings(leaf).every(flag => !occupied.has(flag)));
+	const available = new Set([...prior, ...unambiguousCliLeaves(proposed).leaves]);
+	const leaves = all.filter(leaf => available.has(leaf));
+	const ambiguousFields = all
+		.filter(leaf => !available.has(leaf))
+		.map(leaf => leaf.path.map(field => JSON.stringify(field)).join("."));
+	return {
+		leaves,
+		ambiguousFields,
+		legacy: prior,
+		current: unambiguousCliLeaves(all).leaves,
+	};
 }
 
 function flagName(propertyPath: string[]): string {
@@ -468,7 +493,7 @@ function objectFieldsHelp(schema: JsonObject, prefix: string, required: boolean)
 /** Render complete command help directly from the live JSON schema. */
 export function renderToolHelp(definition: ToolCliDefinition): string {
 	const normalized = normalizeToolCliSchema(definition.schema);
-	const cli = unambiguousCliLeaves(schemaLeaves(normalized));
+	const cli = compileCliLeaves(normalized);
 	const leaves = cli.leaves;
 	const flagNames = new Set(leaves.map(leaf => flagName(leaf.path)));
 	const reservedFields = ["help", "json"].filter(
@@ -582,10 +607,12 @@ async function readBoundedSource(absolutePath: string, signal?: AbortSignal): Pr
 	return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-async function readArgumentSource(
-	argument: string,
-	options: ToolCliParseOptions,
-): Promise<{ origin: string; text: string } | undefined> {
+interface ArgumentSource {
+	origin: string;
+	text: string;
+}
+
+async function readArgumentSource(argument: string, options: ToolCliParseOptions): Promise<ArgumentSource | undefined> {
 	if (argument === "-") {
 		if (Buffer.byteLength(options.stdin) > TOOL_CLI_INPUT_LIMIT_BYTES) {
 			throw new ToolCliUsageError(`argument source exceeds ${TOOL_CLI_INPUT_LIMIT_BYTES}-byte limit`);
@@ -677,6 +704,7 @@ function bindLiteral(
 
 function bindSource(
 	leaves: SchemaLeaf[],
+	target: SchemaLeaf | undefined,
 	output: JsonObject,
 	overrides: JsonObject,
 	text: string,
@@ -689,7 +717,6 @@ function bindSource(
 		parsed = undefined;
 	}
 	if (isRecord(parsed)) {
-		const target = soleObjectTarget(leaves);
 		if (
 			target &&
 			!Object.hasOwn(output, target.path[0]!) &&
@@ -725,14 +752,12 @@ function validateRequired(schema: JsonObject, value: unknown, propertyPath: stri
 	}
 }
 
-/** Bind shell arguments entirely from a JSON schema; no tool-specific parser is involved. */
-export async function parseToolArgs(
-	schema: unknown,
+function* bindToolArgs(
+	leaves: SchemaLeaf[],
+	positionals: SchemaLeaf[],
+	target: SchemaLeaf | undefined,
 	argv: string[],
-	options: ToolCliParseOptions,
-): Promise<Record<string, unknown>> {
-	const normalized = normalizeToolCliSchema(schema);
-	const leaves = unambiguousCliLeaves(schemaLeaves(normalized)).leaves;
+): Generator<string, JsonObject, ArgumentSource | undefined> {
 	const output = createJsonObject();
 	const overrides = createJsonObject();
 	let optionsEnded = false;
@@ -745,7 +770,7 @@ export async function parseToolArgs(
 	for (let index = 0; index < argv.length; index += 1) {
 		const argument = argv[index]!;
 		if (optionsEnded) {
-			bindLiteral(leaves, output, overrides, argument, argument);
+			bindLiteral(positionals, output, overrides, argument, argument);
 			continue;
 		}
 		if (argument === "--") {
@@ -755,15 +780,15 @@ export async function parseToolArgs(
 		}
 		if (argument === "-" || (argument.startsWith("@") && argument.length > 1)) {
 			activeArrayLeaf = undefined;
-			const source = await readArgumentSource(argument, options);
-			bindSource(leaves, output, overrides, source!.text, source!.origin);
+			const source = yield argument;
+			bindSource(positionals, target, output, overrides, source!.text, source!.origin);
 			continue;
 		}
 		if (argument === "-j" || argument === "--json" || argument.startsWith("--json=")) {
 			activeArrayLeaf = undefined;
 			const raw = argument.startsWith("--json=") ? argument.slice("--json=".length) : argv[++index];
 			if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-			const source = await readArgumentSource(raw, options);
+			const source = yield raw;
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(source?.text ?? raw);
@@ -783,7 +808,7 @@ export async function parseToolArgs(
 				insertValue(overrides, activeArrayLeaf.path, coerce(activeArrayLeaf, argument, argument), true);
 				continue;
 			}
-			bindLiteral(leaves, output, overrides, argument, argument);
+			bindLiteral(positionals, output, overrides, argument, argument);
 			continue;
 		}
 		const equals = argument.indexOf("=");
@@ -817,7 +842,7 @@ export async function parseToolArgs(
 		if (negative) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
 		const raw = inline ?? argv[++index];
 		if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-		const source = await readArgumentSource(raw, options);
+		const source = yield raw;
 		insertValue(
 			overrides,
 			leaf.path,
@@ -830,10 +855,69 @@ export async function parseToolArgs(
 		const value = valueAt(overrides, leaf.path);
 		if (value !== undefined) insertValue(output, leaf.path, value, false);
 	}
-	validateRequired(normalized, output);
-	const materialized = materializeJsonValue(output);
-	if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
-	return materialized;
+	return output;
+}
+
+/** Bind shell arguments entirely from a JSON schema; no tool-specific parser is involved. */
+export async function parseToolArgs(
+	schema: unknown,
+	argv: string[],
+	options: ToolCliParseOptions,
+): Promise<Record<string, unknown>> {
+	const normalized = normalizeToolCliSchema(schema);
+	const cli = compileCliLeaves(normalized);
+	const primary = soleObjectTarget(cli.current);
+	const legacy = soleObjectTarget(cli.legacy);
+	const restored = bindToolArgs(cli.leaves, cli.leaves, primary, argv);
+	// A late JSON merge can make both orders valid but leave different values.
+	// Prefer the command that already worked, even in that case.
+	const positionals = cli.leaves.filter(leaf => leaf.positional);
+	const displaced = positionals.length !== cli.current.filter(leaf => leaf.positional).length;
+	const bindings = new Set(displaced ? [bindToolArgs(cli.current, cli.current, primary, argv), restored] : [restored]);
+	// Before maps became flags, a bare object could be wrapped under the sole
+	// required object or merged at the root, even for non-positional collisions.
+	if (legacy !== primary) bindings.add(bindToolArgs(cli.leaves, positionals, legacy, argv));
+	// A scalar with empty properties may now precede an older positional.
+	if (cli.legacy.some(leaf => leaf.positional) && positionals.some(leaf => isRecord(leaf.schema.properties))) {
+		bindings.add(bindToolArgs(cli.leaves, cli.legacy, legacy, argv));
+	}
+
+	// The current flags are a subset of the restored flags. A missing flag
+	// eliminates that binding; all surviving bindings consume the same argv
+	// occurrences. Feed them one source at a time instead of caching file bodies.
+	let source: ArgumentSource | undefined;
+	// The restored spellings are the ones a person was told about, so their error is reported.
+	let diagnostic: ToolCliUsageError | undefined;
+	while (bindings.size > 0) {
+		let raw: string | undefined;
+		for (const binding of bindings) {
+			try {
+				const step = binding.next(source);
+				if (!step.done) {
+					raw = step.value;
+					continue;
+				}
+				validateRequired(normalized, step.value);
+				const materialized = materializeJsonValue(step.value);
+				if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
+				return materialized;
+			} catch (error) {
+				if (!(error instanceof ToolCliUsageError)) throw error;
+				if (binding === restored) diagnostic = error;
+				bindings.delete(binding);
+			}
+		}
+		if (raw === undefined) break;
+		try {
+			source = await readArgumentSource(raw, options);
+		} catch (error) {
+			// Every surviving binding needs this source, so its failure is the
+			// command's own, not one order's.
+			options.signal?.throwIfAborted();
+			throw error;
+		}
+	}
+	throw diagnostic;
 }
 
 function errorResult(name: string, message: string, exitCode: number): ToolCliResult {
