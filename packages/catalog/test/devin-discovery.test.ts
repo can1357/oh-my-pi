@@ -650,16 +650,12 @@ describe("devin catalog pricing", () => {
 		try {
 			// Each family's logical id and a raw effort uid that arrives without family metadata.
 			for (const [ids, promoEnds, promo, list] of [
-				[
-					["swe-2-flash", "swe-2-flash-max"],
-					Date.parse("2026-11-18T18:00:00Z"),
-					card(0.075, 0.375, 0.0075, 0.09375),
-					card(0.1, 0.5, 0.01, 0.125),
-				],
 				[["swe-2", "swe-2-high"], PROMO_ENDS, card(0.5, 2.5, 0.05), card(3, 15, 0.3)],
 				[["swe-2-1", "swe-2-1-xhigh"], Date.parse("2027-01-31T08:00:00Z"), card(0.5, 2.5, 0.05), card(2, 10, 0.2)],
 				// No dated card: Devin publishes no end date or list price for SWE-2 Fast.
 				[["swe-2-fast", "swe-2-high-lightning"], PROMO_ENDS, card(1, 5, 0.1), card(1, 5, 0.1)],
+				// Its promo ended 2026-11-18, leaving the list price.
+				[["swe-2-flash", "swe-2-flash-max"], PROMO_ENDS, card(0.1, 0.5, 0.01, 0.125), card(0.1, 0.5, 0.01, 0.125)],
 			] as const) {
 				for (const id of ids) {
 					const { cost } = build(id);
