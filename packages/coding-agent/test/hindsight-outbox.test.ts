@@ -350,7 +350,8 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
-	it("keeps a newer snapshot that replaced the one a drain was delivering, for the next drain", async () => {
+	it.each([202, 422])("keeps a newer snapshot when the in-flight one receives HTTP %d", async response => {
+		status = response;
 		const host = fixture();
 		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
 
@@ -366,12 +367,13 @@ describe("Hindsight retain outbox", () => {
 		gate = undefined;
 		await flushing;
 
-		// Acknowledging the stale send must not delete its replacement.
-		expect(accepted.map(item => item.content)).toEqual(["stale snapshot"]);
+		// Neither acknowledging nor quarantining the stale send may remove its replacement.
 		expect((await events()).map(event => event.content)).toEqual(["newer snapshot"]);
 
+		status = 202;
 		await host.drain();
-		expect(accepted.map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
+		expect(requests.flat().map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
+		expect(accepted.at(-1)?.content).toBe("newer snapshot");
 		expect(await events()).toEqual([]);
 	});
 
