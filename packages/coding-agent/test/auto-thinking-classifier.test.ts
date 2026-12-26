@@ -4,9 +4,20 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { classifyDifficulty } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
+import { registerAutoThinkingResolver as rootRegisterAutoThinkingResolver } from "@oh-my-pi/pi-coding-agent";
+import {
+	classifyDifficulty,
+	registerAutoThinkingResolver as subpathRegisterAutoThinkingResolver,
+} from "@oh-my-pi/pi-coding-agent/auto-thinking";
+import { registerAutoThinkingResolver } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { mockResponsesWire, muse, openMockSession } from "./helpers/Ucodingagen10";
 import {
 	AUTO_THINKING,
 	clampAutoThinkingEffort,
@@ -68,13 +79,14 @@ function createRegistry(models: Model[], keys: Record<string, string> = {}): Mod
 /** Local judge fixture; `complete` answers `answer` and records the options/prompt it saw. */
 function localFixture(judgeKey: TinyMemoryLocalModelKey, answer = "moderate", extraSettings = {}) {
 	const seen: { prompt?: string; maxTokens?: number } = {};
-	vi.spyOn(tinyModelClient, "complete").mockImplementation(async (_modelKey, prompt, options) => {
+	const completeSpy = vi.spyOn(tinyModelClient, "complete").mockImplementation(async (_modelKey, prompt, options) => {
 		seen.prompt = prompt;
 		seen.maxTokens = options?.maxTokens;
 		return answer;
 	});
 	return {
 		seen,
+		completeSpy,
 		deps: {
 			settings: Settings.isolated({ modelRoles: { judge: `local/${judgeKey}` }, ...extraSettings }),
 			registry: createRegistry([getBundledModel("local", judgeKey)!]),
@@ -108,8 +120,19 @@ function onlineFixture(targetModel: Model, answer: string, maxEffort: "xhigh" | 
 }
 
 describe("auto thinking classifier helpers", () => {
+	const disposers: Array<() => void> = [];
+
+	function registerResolver(...args: Parameters<typeof registerAutoThinkingResolver>): () => void {
+		const dispose = registerAutoThinkingResolver(...args);
+		disposers.push(dispose);
+		return dispose;
+	}
+
 	afterEach(() => {
+		for (const dispose of disposers.splice(0)) dispose();
 		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
 	});
 
 	it("parses thinking selectors without widening provider-facing ones", () => {
@@ -315,5 +338,239 @@ describe("auto thinking classifier helpers", () => {
 		// No model at all → full canonical range.
 		expect(resolveTaskEffortLevel(undefined, "lo")).toBe(Effort.Minimal);
 		expect(resolveTaskEffortLevel(undefined, "hi")).toBe(Effort.Max);
+	});
+
+	it("exports the same auto-thinking resolver registry from package root and subpath", () => {
+		expect(rootRegisterAutoThinkingResolver).toBe(registerAutoThinkingResolver);
+		expect(subpathRegisterAutoThinkingResolver).toBe(registerAutoThinkingResolver);
+	});
+
+	it("lets a registered resolver override online judge instructions, criteria, and state per model while falling back to native when returning undefined", async () => {
+		const targetA = ladder(XHIGH_LADDER);
+		const targetB = ladder([Effort.Low, Effort.Medium, Effort.High]);
+		const seenContexts: Array<{ modelId: string; inputKind: string; supportedLevels: readonly string[] }> = [];
+
+		registerResolver(ctx => {
+			seenContexts.push({
+				modelId: ctx.model.id,
+				inputKind: ctx.inputKind,
+				supportedLevels: ctx.supportedLevels,
+			});
+			if (ctx.model.id !== targetA.id) return undefined;
+			return {
+				kind: "judge",
+				state: { custom_request: ctx.input.request, policy: "prefer-high" },
+				level: {
+					instructions: "Bias toward high unless clearly mechanical.",
+					criteria: {
+						low: "Trivial mechanical edit only.",
+						high: "Default for any non-trivial change.",
+					},
+				},
+			};
+		});
+
+		const fixtureA = onlineFixture(targetA, "high");
+		expect(await classifyDifficulty({ request: "adjust retry jitter" }, fixtureA.deps)).toBe(Effort.High);
+		const promptA = JSON.stringify(fixtureA.completeSimpleMock.mock.calls[0]?.[1]);
+		expect(promptA).toContain("Bias toward high unless clearly mechanical.");
+		expect(promptA).toContain("Default for any non-trivial change.");
+		expect(promptA).toContain("prefer-high");
+		expect(promptA).not.toContain("medium");
+		expect(promptA).not.toContain("xhigh");
+
+		fixtureA.completeSimpleMock.mockClear();
+		const fixtureB = onlineFixture(targetB, "low");
+		expect(await classifyDifficulty({ request: "rename local variable" }, fixtureB.deps)).toBe(Effort.Low);
+		const promptB = JSON.stringify(fixtureB.completeSimpleMock.mock.calls[0]?.[1]);
+		expect(promptB).not.toContain("Bias toward high unless clearly mechanical.");
+		expect(promptB).toContain("rename local variable");
+
+		expect(seenContexts).toEqual([
+			{ modelId: targetA.id, inputKind: "request", supportedLevels: ["low", "medium", "high", "xhigh"] },
+			{ modelId: targetB.id, inputKind: "request", supportedLevels: ["low", "medium", "high"] },
+		]);
+	});
+
+	it("filters overridden online criteria against model support and ceiling, and rejects empty intersections", async () => {
+		const sparseModel = ladder([Effort.Low, Effort.High, Effort.Max]);
+		registerResolver(() => ({
+			kind: "judge",
+			level: {
+				criteria: {
+					high: "Only valid tier under xhigh ceiling.",
+					xhigh: "Not supported by sparseModel.",
+					max: "Above xhigh ceiling.",
+				},
+			},
+		}));
+
+		const fixture = onlineFixture(sparseModel, "low", "xhigh");
+		const keyless = { ...fixture.deps, registry: createRegistry([sonnet]) };
+		expect(await classifyDifficulty({ request }, keyless)).toBe(Effort.High);
+		expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+
+		for (const dispose of disposers.splice(0)) dispose();
+		registerResolver(() => ({
+			kind: "judge",
+			level: {
+				criteria: {
+					xhigh: "Not supported by sparseModel.",
+					max: "Above xhigh ceiling.",
+				},
+			},
+		}));
+
+		await expect(classifyDifficulty({ request }, keyless)).rejects.toThrow(
+			"auto-thinking: resolver produced no supported levels",
+		);
+	});
+
+	it("supports local bucket overrides, single-bucket short-circuit, and empty-bucket rejection", async () => {
+		registerResolver(() => ({
+			kind: "judge",
+			state: { task: "custom-local-state" },
+			bucket: {
+				instructions: "Local model bias toward hard.",
+				criteria: {
+					moderate: "Routine task.",
+					hard: "Prefer hard for subtle work.",
+				},
+			},
+		}));
+
+		const fixture = localFixture("qwen3-1.7b", "hard");
+		expect(
+			await classifyDifficulty(
+				{ request: "audit cache invalidation" },
+				{ ...fixture.deps, model: ladder(XHIGH_LADDER) },
+			),
+		).toBe(Effort.XHigh);
+		expect(fixture.seen.prompt).toContain("Local model bias toward hard.");
+		expect(fixture.seen.prompt).toContain("Prefer hard for subtle work.");
+		expect(fixture.seen.prompt).toContain("custom-local-state");
+		expect(fixture.seen.prompt).not.toContain("trivial");
+
+		for (const dispose of disposers.splice(0)) dispose();
+		registerResolver(() => ({
+			kind: "judge",
+			bucket: {
+				criteria: {
+					hard: "Always hard.",
+				},
+			},
+		}));
+		const shortCircuitFixture = localFixture("qwen3-1.7b", "trivial");
+		shortCircuitFixture.completeSpy.mockClear();
+		expect(await classifyDifficulty({ request }, { ...shortCircuitFixture.deps, model: ladder(XHIGH_LADDER) })).toBe(
+			Effort.XHigh,
+		);
+		expect(shortCircuitFixture.completeSpy).not.toHaveBeenCalled();
+
+		for (const dispose of disposers.splice(0)) dispose();
+		registerResolver(() => ({
+			kind: "judge",
+			bucket: {
+				criteria: {},
+			},
+		}));
+		await expect(
+			classifyDifficulty({ request }, { ...shortCircuitFixture.deps, model: ladder(XHIGH_LADDER) }),
+		).rejects.toThrow("auto-thinking: resolver produced no supported buckets");
+	});
+
+	it("lets an async resolver short-circuit directly to a clamped effort without invoking a judge", async () => {
+		registerResolver(async ctx => {
+			await Promise.resolve();
+			return { kind: "effort", effort: ctx.inputKind === "solutionSpace" ? Effort.Max : Effort.Minimal };
+		});
+
+		const xhighFixture = onlineFixture(ladder(MAX_LADDER), "low", "xhigh");
+		const keylessXhigh = { ...xhighFixture.deps, registry: createRegistry([sonnet]) };
+		expect(await classifyDifficulty({ request, solutionSpace: "open race condition" }, keylessXhigh)).toBe(
+			Effort.XHigh,
+		);
+		expect(await classifyDifficulty({ request: "simple edit" }, keylessXhigh)).toBe(Effort.Low);
+		expect(xhighFixture.completeSimpleMock).not.toHaveBeenCalled();
+
+		const maxFixture = onlineFixture(ladder(MAX_LADDER), "low", "max");
+		const keylessMax = { ...maxFixture.deps, registry: createRegistry([sonnet]) };
+		expect(await classifyDifficulty({ request, solutionSpace: "live cutover" }, keylessMax)).toBe(Effort.Max);
+		expect(maxFixture.completeSimpleMock).not.toHaveBeenCalled();
+	});
+
+	it("chains resolvers in order and keeps disposers idempotent", async () => {
+		const disposeFirst = registerResolver(() => ({
+			kind: "judge",
+			state: { chained: "from-first" },
+		}));
+		const disposeSecond = registerResolver(ctx => ({
+			kind: "judge",
+			level: {
+				instructions: `second saw ${JSON.stringify(ctx.state)}`,
+			},
+		}));
+
+		const fixture = onlineFixture(ladder(XHIGH_LADDER), "medium");
+		expect(await classifyDifficulty({ request }, fixture.deps)).toBe(Effort.Medium);
+		const firstPrompt = JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1]);
+		expect(firstPrompt).toContain("from-first");
+		expect(firstPrompt).toContain("second saw");
+
+		disposeFirst();
+		disposeFirst();
+		fixture.completeSimpleMock.mockClear();
+		expect(await classifyDifficulty({ request }, fixture.deps)).toBe(Effort.Medium);
+		const secondPrompt = JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1]);
+		expect(secondPrompt).not.toContain("from-first");
+		expect(secondPrompt).toContain("second saw");
+
+		disposeSecond();
+		fixture.completeSimpleMock.mockClear();
+		expect(await classifyDifficulty({ request }, fixture.deps)).toBe(Effort.Medium);
+		const nativePrompt = JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1]);
+		expect(nativePrompt).not.toContain("second saw");
+	});
+
+	it("preserves auto mode and inherited fork promptCacheKey when a resolver steers an AgentSession turn", async () => {
+		const dir = TempDir.createSync("omp-auto-thinking-resolver-");
+		const auth = await AuthStorage.create(dir.join("auth.db"));
+		auth.keys.setRuntime("muse-code", "test-key");
+		const wireObserved: Array<{ key: unknown; reasoning: unknown }> = [];
+		mockResponsesWire("Done.", ({ key, options }) => {
+			wireObserved.push({ key, reasoning: options?.reasoning });
+		});
+
+		registerResolver(ctx => {
+			if (ctx.model.id !== muse.id) return undefined;
+			return { kind: "effort", effort: Effort.Low };
+		});
+
+		const settings = Settings.isolated({
+			defaultThinkingLevel: "auto",
+			"marketplace.autoUpdate": "off",
+			"compaction.enabled": false,
+			"task.enableLsp": false,
+		});
+		const session = await openMockSession(dir, auth, {
+			settings,
+			model: muse,
+			sessionManager: SessionManager.create(dir.path(), dir.join("fork")),
+			systemPrompt: ["Review the code."],
+			providerPromptCacheKey: "parent-fork-cache",
+			providerPromptCacheKeySource: "fork",
+		});
+		try {
+			await session.prompt("Inspect the diff.");
+			expect(session.isAutoThinking).toBe(true);
+			expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(session.agent.promptCacheKey).toBe("parent-fork-cache");
+			expect(wireObserved).toEqual([{ key: "parent-fork-cache", reasoning: Effort.Low }]);
+		} finally {
+			await session.dispose();
+			auth.close();
+			dir[Symbol.dispose]();
+		}
 	});
 });
