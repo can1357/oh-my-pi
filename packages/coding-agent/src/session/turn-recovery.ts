@@ -86,6 +86,7 @@ import {
 	isUserAuthoredMessage,
 	operatorTitleText,
 } from "./messages";
+import type { ContextFitsModelOptions } from "./session-maintenance";
 import {
 	type ActiveRetryFallbackState,
 	calculateRetryBackoffDelayMs,
@@ -354,7 +355,11 @@ export interface TurnRecoveryHost {
 	 * selection judges the request that will actually be sent. See
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
+	contextFitsModel(
+		model: Model,
+		excludedMessage?: AssistantMessage,
+		pendingOrOptions?: readonly AgentMessage[] | ContextFitsModelOptions,
+	): boolean;
 	textOutput(): TextOutputSink;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
@@ -1072,8 +1077,11 @@ export class TurnRecovery {
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary(signal);
+	maybeRestoreRetryFallbackPrimary(
+		signal?: AbortSignal,
+		pendingOrOptions?: readonly AgentMessage[] | ContextFitsModelOptions,
+	): Promise<boolean> {
+		return this.#maybeRestoreRetryFallbackPrimary(signal, pendingOrOptions);
 	}
 
 	/**
@@ -2716,7 +2724,8 @@ export class TurnRecovery {
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
 				// Skip a candidate whose window cannot hold the live context so we
 				// never switch onto an oversized request (issue #8065).
-				if (!this.#host.contextFitsModel(candidateModel)) continue;
+				const candidateThinking = candidate.thinkingLevel ?? this.#host.configuredThinkingLevel();
+				if (!this.#host.contextFitsModel(candidateModel, undefined, { thinkingLevel: candidateThinking })) continue;
 				try {
 					const candidateHealth = await this.#modelUsageHealth(candidateModel, signal);
 					if (stale()) return undefined;
@@ -3036,7 +3045,9 @@ export class TurnRecovery {
 				// Skip a candidate whose window cannot hold the retry context. The
 				// failed assistant is excluded only when retry removes it; preserved
 				// unexecuted-tool turns remain part of the request (issue #8065).
-				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
+				const excludedForFit = options?.preserveFailedTurn ? undefined : failedMessage;
+				const candidateThinking = selector.thinkingLevel ?? this.#host.configuredThinkingLevel();
+				if (!this.#host.contextFitsModel(candidate, excludedForFit, { thinkingLevel: candidateThinking })) {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
 				}
@@ -3050,6 +3061,13 @@ export class TurnRecovery {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
 				if (!apiKey) continue;
+				if (
+					candidate.api === "antigravity-acp" &&
+					!this.#host.contextFitsModel(candidate, excludedForFit, { thinkingLevel: candidateThinking })
+				) {
+					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
+					continue;
+				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
@@ -3243,7 +3261,10 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+	async #maybeRestoreRetryFallbackPrimary(
+		signal?: AbortSignal,
+		pendingOrOptions?: readonly AgentMessage[] | ContextFitsModelOptions,
+	): Promise<boolean> {
 		const active = this.#activeRetryFallback;
 		if (!active || !this.#canRestorePrimary(active)) return false;
 
@@ -3297,17 +3318,27 @@ export class TurnRecovery {
 				return false;
 			}
 		}
-		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
-		if (!apiKey) return false;
-		// The lookup awaited: an abort, or an explicit model choice since then wins.
-		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
-			return false;
-		}
-
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
 		const thinkingToApply =
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
+		const fitOptions: ContextFitsModelOptions = Array.isArray(pendingOrOptions)
+			? { pendingMessages: pendingOrOptions, thinkingLevel: thinkingToApply }
+			: { ...(pendingOrOptions as ContextFitsModelOptions | undefined), thinkingLevel: thinkingToApply };
+		if (primaryModel.api === "antigravity-acp" && !this.#host.contextFitsModel(primaryModel, undefined, fitOptions)) {
+			return false;
+		}
+		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
+		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
+		if (!apiKey) return false;
+		// The lookup awaited: an abort, an explicit model choice, or history outgrowing the primary's replay limit wins.
+		if (
+			signal?.aborted ||
+			this.#activeRetryFallback !== active ||
+			this.#host.model() !== currentModel ||
+			(primaryModel.api === "antigravity-acp" && !this.#host.contextFitsModel(primaryModel, undefined, fitOptions))
+		) {
+			return false;
+		}
 		const primarySelector = formatModelStringWithRouting(primaryModel);
 		// Clear before the swap: `setModelWithProviderSessionReset` and
 		// `setThinkingLevel` both notify subscribers, and an observer reading

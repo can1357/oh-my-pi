@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added `antigravityCliReplayFits` to check whether a conversation can resume, restore a saved checkpoint, or replay within Antigravity CLI's 150 KB prompt limit before switching models ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 

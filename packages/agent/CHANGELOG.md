@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `Agent.normalizedTools` now accepts an optional target model so callers can inspect the tool declarations a candidate model would receive ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat)).
 ### Added
 
 - `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`

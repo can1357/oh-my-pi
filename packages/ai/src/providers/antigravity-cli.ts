@@ -5,15 +5,22 @@
  * agy credential directory; inference always runs through the official CLI.
  */
 import * as path from "node:path";
-import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import type { Effort, StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
+import { standardEffort } from "../stream";
+import type { Context, Message, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { sweepConversations } from "./antigravity-cli/conversation-store";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
-import { AgyHost } from "./antigravity-cli/host";
+import {
+	AgyHost,
+	type AgyReplayFitContext,
+	type AgyReplayFitOptions,
+	unattachedReplayFits,
+} from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
 
 /** Per-request settings supported by the ACP transport. */
@@ -48,6 +55,61 @@ export function antigravityCliReplayedDigests(
 	if (model?.api !== "antigravity-acp") return undefined;
 	const state = sessions.get(sessionKey(sessionId));
 	return state instanceof AgyHost ? state.replayedDigests() : undefined;
+}
+
+/** Optional request inputs used when judging whether a live or persisted Antigravity CLI conversation can be reused. */
+export interface AntigravityCliReplayFitOptions {
+	cwd?: string;
+	reasoning?: Effort;
+	disableReasoning?: boolean;
+	forceReasoningOff?: boolean;
+	geminiDir?: string;
+}
+
+function isMessageList(input: AgyReplayFitContext | readonly Message[]): input is readonly Message[] {
+	return Array.isArray(input);
+}
+
+function findImplicitHost(messages: readonly Message[], sessionId: string | undefined): AgyHost | undefined {
+	if (sessionId) {
+		const bySession = implicitSessions.get(sessionKey(sessionId));
+		if (bySession) return bySession.host;
+	}
+	const latest = messages.findLast(message => message.role === "assistant");
+	const payload = latest?.role === "assistant" ? latest.providerPayload : undefined;
+	if (payload?.type !== "antigravityCli") return undefined;
+	for (const entry of implicitSessions.values()) {
+		if (entry.host.conversationId === payload.conversationId) return entry.host;
+	}
+	return undefined;
+}
+
+/**
+ * Whether `input` can run on `model` without exceeding Antigravity CLI's
+ * replay text limit, accounting for this session's live conversation ledger
+ * and usable on-disk conversation checkpoints.
+ */
+export function antigravityCliReplayFits(
+	model: Model | undefined,
+	input: AgyReplayFitContext | readonly Message[],
+	sessions?: ReadonlyMap<string, ProviderSessionState>,
+	sessionId = "default",
+	options?: AntigravityCliReplayFitOptions,
+): boolean {
+	if (model?.api !== "antigravity-acp") return true;
+	const context: AgyReplayFitContext = isMessageList(input) ? { messages: input } : input;
+	const clampedEffort =
+		options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && model.reasoning
+			? clampThinkingLevelForModel(model, options.reasoning)
+			: undefined;
+	const fitOptions: AgyReplayFitOptions = {
+		cwd: options?.cwd,
+		geminiDir: options?.geminiDir,
+		reasoning: clampedEffort ? standardEffort(clampedEffort) : undefined,
+	};
+	const state = sessions ? sessions.get(sessionKey(sessionId)) : findImplicitHost(context.messages, sessionId);
+	if (state instanceof AgyHost) return state.replayFits(model, context, fitOptions);
+	return unattachedReplayFits(model, context, fitOptions);
 }
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */

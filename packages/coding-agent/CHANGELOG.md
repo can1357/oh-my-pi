@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Model fallback and primary-model restoration after cooldown (including for advisors) now account for Antigravity CLI's 150 KB conversation replay limit instead of switching to an Antigravity CLI model whose replay would fail ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat))
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start

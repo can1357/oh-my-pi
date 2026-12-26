@@ -4,6 +4,8 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import { existsSync } from "node:fs";
+import * as path from "node:path";
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type {
 	ContentBlock,
@@ -34,12 +36,14 @@ import {
 	writeAgentDefinition,
 } from "./acp";
 import agentDefinition from "./agent.md" with { type: "text" };
-import { resolveAgyBinary } from "./binary";
+import { agyGeminiDir, resolveAgyBinary } from "./binary";
 import {
 	appendLedger,
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	hasConversationCheckpoint,
+	hasConversationStore,
 	isConversationAtCheckpoint,
 	locateConversation,
 	readConversationCheckpoint,
@@ -52,8 +56,10 @@ import {
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
+	ledgerHoldsMessages,
 	planTurn,
 	replayPrompt,
+	replayPromptFits,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
@@ -77,6 +83,20 @@ const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
+
+/** Read-only request context evaluated by {@link AgyHost.replayFits} and {@link unattachedReplayFits}. */
+export interface AgyReplayFitContext {
+	readonly messages: readonly Message[];
+	readonly systemPrompt?: readonly string[];
+	readonly tools?: readonly Tool[];
+}
+
+/** Request shape evaluated by {@link AgyHost.replayFits} and {@link unattachedReplayFits}. */
+export interface AgyReplayFitOptions {
+	geminiDir?: string;
+	cwd?: string;
+	reasoning?: string;
+}
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -290,6 +310,75 @@ export class AgyHost implements ProviderSessionState {
 		const digests = new Set<string>();
 		for (const entry of this.#ledger.entries) digests.add(entry.turnDigest ?? entry.digest);
 		return digests;
+	}
+
+	/** Whether `context` resumes this host's conversation or replays within `REPLAY_TEXT_LIMIT`. */
+	replayFits(model: Model, context: AgyReplayFitContext, options: AgyReplayFitOptions = {}): boolean {
+		const messages = context.messages;
+		const geminiDir = options.geminiDir || this.#geminiDir;
+		const cwd = options.cwd ?? process.cwd();
+		const tools = (context.tools ?? []).map(toMcpTool);
+		const toolsKey = stableStringifyJson(tools);
+		const systemKey = (context.systemPrompt ?? []).join("\n\n");
+		const agy = this.#process;
+		const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+		const recordedLedger = (id: string): Ledger | undefined => {
+			try {
+				const from = resolveConversationDir(geminiDir, id);
+				return from && hasConversationStore(from, id) ? readLedger(from, id) : undefined;
+			} catch {
+				// Unreadable store falls through to checkpoint or fresh planning.
+				return undefined;
+			}
+		};
+
+		let ledger = this.#ledger;
+		let conversation = this.#conversation;
+		let reattached = false;
+		if (!ledger) {
+			const id = latestConversationId(messages);
+			if (id && !(conversation?.loaded && conversation.id !== id)) {
+				const diskLedger = recordedLedger(id);
+				if (diskLedger) {
+					ledger = diskLedger;
+					if (conversation?.id !== id) conversation = { id, systemKey: "", loaded: false };
+					reattached = true;
+				}
+			}
+		}
+
+		const parkedTurnMoves =
+			this.#pending?.state !== "detached" &&
+			this.#pending !== undefined &&
+			(processMoves ||
+				conversation?.systemKey !== systemKey ||
+				conversation.model !== model.id ||
+				conversation.requestedEffort !== options.reasoning);
+
+		if (ledger && ledgerHoldsMessages(messages, ledger)) {
+			const missingIdleParkedCall =
+				ledger.pendingToolCallId !== undefined && !this.#pending && conversation?.loaded === true;
+			if (conversation && !parkedTurnMoves && !missingIdleParkedCall) return true;
+		}
+
+		let plan = planTurn(messages, ledger, recordedLedger);
+		if (reattached && plan.kind === "resume") {
+			const exact = planTurn(messages, undefined, recordedLedger);
+			if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
+				plan = exact;
+			}
+		}
+		if (
+			plan.kind === "resume" &&
+			(!conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && conversation.loaded))
+		) {
+			plan = planTurn(messages, undefined, recordedLedger);
+		}
+		if (plan.kind === "resume") return true;
+		if (plan.kind === "restore" && canRestoreCheckpoint(geminiDir, plan.conversationId, plan)) {
+			return replayPromptFits(plan.replay);
+		}
+		return replayPromptFits(messages);
 	}
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
@@ -1325,6 +1414,31 @@ export function describeToolArguments(
 function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {
 	const timer = setTimeout(callback, delayMs);
 	return { cancel: () => clearTimeout(timer) };
+}
+
+function resolveConversationDir(geminiDir: string, id: string): string | undefined {
+	if (geminiDir) return locateConversation(geminiDir, id);
+	const root = agyGeminiDir();
+	if (existsSync(conversationStorePath(root, id))) return root;
+	return locateConversation(path.join(root, "_"), id);
+}
+
+function canRestoreCheckpoint(
+	geminiDir: string,
+	conversationId: string,
+	at: { checkpoint: AntigravityCliCheckpoint; digest: string },
+): boolean {
+	const from = resolveConversationDir(geminiDir, conversationId);
+	return from !== undefined && hasConversationCheckpoint(from, conversationId, at);
+}
+
+/** Whether `context` reattaches to a saved ledger, restores a usable saved checkpoint, or replays within `REPLAY_TEXT_LIMIT`. */
+export function unattachedReplayFits(
+	model: Model,
+	context: AgyReplayFitContext,
+	options: AgyReplayFitOptions = {},
+): boolean {
+	return new AgyHost().replayFits(model, context, options);
 }
 
 async function withTimeout<T>(operation: Promise<T>, ms: number, message: string, schedule: AgyScheduler): Promise<T> {
