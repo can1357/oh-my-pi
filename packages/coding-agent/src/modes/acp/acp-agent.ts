@@ -111,7 +111,7 @@ import {
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
 import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
-import { ToolError } from "../../tools/tool-errors";
+import { ToolError, throwIfAborted } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
 	DEFAULT_TTS_VOICE,
@@ -2839,7 +2839,7 @@ export class AcpAgent implements Agent {
 			// handler that consumes `propose` submissions from plan mode. Without
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
-			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+			session.setPlanProposalHandler?.((title, signal) => this.#handleAcpPlanProposal(record, title, signal));
 			if (previous?.enabled) return;
 			session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			await this.#syncPlanModel(record);
@@ -2967,8 +2967,13 @@ export class AcpAgent implements Agent {
 	 * Mirrors `InteractiveMode.#handlePlanProposal` for the parts the agent sees
 	 * (same `PlanApprovalDetails` shape). Clients without form-mode elicitation
 	 * cannot approve, so the plan is refused and plan mode stays on (#11686).
+	 * Once `signal` aborts with the proposing call, a late answer changes nothing.
 	 */
-	async #handleAcpPlanProposal(record: ManagedSessionRecord, title: string): Promise<AgentToolResult<unknown>> {
+	async #handleAcpPlanProposal(
+		record: ManagedSessionRecord,
+		title: string,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<unknown>> {
 		const session = record.session;
 		const state = session.getPlanModeState();
 		if (!state?.enabled) {
@@ -2991,7 +2996,14 @@ export class AcpAgent implements Agent {
 			readPlan: url => readPlanFile(url, planFileOptions),
 			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		const approved = await this.#requestAcpPlanApprovalChoice(
+			record.protocolSessionId,
+			resolvedTitle,
+			planContent,
+			signal,
+		);
+		// Stopped while the form was open: neither answer was given, so plan state stays as it was.
+		throwIfAborted(signal);
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
@@ -3071,7 +3083,12 @@ export class AcpAgent implements Agent {
 	 * confirmation surface exists and silence must never read as approval (#11686);
 	 * the caller tells the agent how to proceed.
 	 */
-	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
+	async #requestAcpPlanApprovalChoice(
+		sessionId: string,
+		title: string,
+		planContent: string,
+		signal: AbortSignal | undefined,
+	): Promise<boolean> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
 		if (!supportsForm) return false;
 		// Include a short preview of the plan so the user has context in the
@@ -3086,7 +3103,7 @@ export class AcpAgent implements Agent {
 			"select",
 			message,
 			{ type: "string", enum: [APPROVE_OPTION, REFINE_OPTION] },
-			undefined,
+			{ signal },
 		);
 		// Approve ONLY on the explicit approve selection. Dismissal, cancel,
 		// timeout, or any other non-approve response falls through to refine
