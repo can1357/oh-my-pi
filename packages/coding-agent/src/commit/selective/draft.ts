@@ -795,6 +795,9 @@ export class Draft {
 	/** Characters of file text the draft holds (each changed file's HEAD and worktree content); the `commit` prelude budgets its kept drafts by it. */
 	readonly textChars: number;
 	#files: FileChange[];
+	/** Paths the caller explicitly excluded from this commit via `only()` or `drop()`; their pending
+	 *  review rewrites are an intentional leave-out, not a silent drop, so the commit guard skips them. */
+	#excludedPaths = new Set<string>();
 
 	constructor(init: DraftInit) {
 		this.root = init.root;
@@ -882,9 +885,17 @@ export class Draft {
 		}
 		let dropped = 0;
 		for (const file of this.#files) {
-			if (keep.has(file) || (file.selected.size === 0 && !file.wholeSelected)) continue;
+			if (keep.has(file)) {
+				this.#excludedPaths.delete(file.path);
+				continue;
+			}
+			if (file.selected.size === 0 && !file.wholeSelected) {
+				this.#excludedPaths.add(file.path);
+				continue;
+			}
 			file.selected.clear();
 			file.wholeSelected = false;
+			this.#excludedPaths.add(file.path);
 			dropped++;
 		}
 		const report = `Deselected ${dropped} path(s) outside ${globs.join(", ")}.`;
@@ -923,13 +934,27 @@ export class Draft {
 			if (ops === "whole") {
 				if (file.wholeSelected !== take) touched++;
 				file.wholeSelected = take;
+				if (take) this.#excludedPaths.delete(file.path);
 				continue;
 			}
 			for (const op of ops) {
 				if (file.selected.has(op.id) === take) continue;
-				if (take) file.selected.add(op.id);
-				else file.selected.delete(op.id);
+				if (take) {
+					file.selected.add(op.id);
+					this.#excludedPaths.delete(file.path);
+				} else {
+					file.selected.delete(op.id);
+				}
 				touched++;
+			}
+		}
+		if (!take) {
+			for (const { file, ops } of plans) {
+				if (ops === "whole") {
+					if (!file.wholeSelected) this.#excludedPaths.add(file.path);
+					continue;
+				}
+				if (file.selected.size === 0) this.#excludedPaths.add(file.path);
 			}
 		}
 		if (pattern && touched === 0 && !plans.some(plan => plan.ops !== "whole")) {
@@ -1018,6 +1043,40 @@ export class Draft {
 			throw new Error(`"${target}" is ambiguous: ${suffix.map(file => file.path).join(", ")}`);
 		}
 		return suffix;
+	}
+
+	/** Paths holding unselected review ops that rewrite in-scope lines; committing now would silently drop those lines. */
+	unreviewedRewrites(): string[] {
+		return this.#pendingRewrites().map(entry => entry.path);
+	}
+
+	/** Pending rewrites with the actors that made them: drives the commit refusal's guidance. */
+	unreviewedRewriteDetails(): Array<{ path: string; actors: string[]; oneActorInScope: boolean }> {
+		return this.#pendingRewrites();
+	}
+
+	#pendingRewrites(): Array<{ path: string; actors: string[]; oneActorInScope: boolean }> {
+		const pending: Array<{ path: string; actors: string[]; oneActorInScope: boolean }> = [];
+		for (const file of this.#files) {
+			if (file.whole || !file.classification) continue;
+			if (this.#excludedPaths.has(file.path)) continue;
+			const { status, reasons } = file.classification;
+			const actors = new Set<string>();
+			let pendingOp = false;
+			for (const [id, reason] of reasons) {
+				if (reason.kind !== "rewritten" || status[id] !== "review" || file.selected.has(id)) continue;
+				pendingOp = true;
+				actors.add(reason.by);
+			}
+			if (!pendingOp) continue;
+			const names = [...actors];
+			pending.push({
+				path: file.path,
+				actors: names,
+				oneActorInScope: names.length === 1 && this.scope.has(names[0] ?? ""),
+			});
+		}
+		return pending;
 	}
 
 	/** Summary of the selection, review items, and what stays out; shown on draft creation and in `/commit`. */

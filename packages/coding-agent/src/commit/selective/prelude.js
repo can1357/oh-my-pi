@@ -98,10 +98,10 @@
 			const [[subject, body], options] = parse(
 				"commit",
 				args,
-				["body", "fixes", "amend", "noVerify", "allowEmpty", "silent"],
+				["body", "fixes", "amend", "noVerify", "allowEmpty", "allowReview", "silent"],
 				2,
 			);
-			const { fixes, amend, noVerify, allowEmpty, silent } = options;
+			const { fixes, amend, noVerify, allowEmpty, allowReview, silent } = options;
 			const { details } = await this.#run(
 				"commit",
 				{
@@ -111,6 +111,7 @@
 					amend: amend || undefined,
 					noVerify: noVerify || undefined,
 					allowEmpty: allowEmpty || undefined,
+					allowReview: allowReview || undefined,
 				},
 				silent,
 			);

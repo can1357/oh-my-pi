@@ -87,6 +87,7 @@ def _make_commit():
             amend=False,
             no_verify=False,
             allow_empty=False,
+            allow_review=False,
             silent=False,
         ):
             if isinstance(fixes, (int, str)):
@@ -100,6 +101,7 @@ def _make_commit():
                     "amend": amend or None,
                     "noVerify": no_verify or None,
                     "allowEmpty": allow_empty or None,
+                    "allowReview": allow_review or None,
                 },
                 silent,
             )
