@@ -310,6 +310,11 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const audioRes = await makeTool(astraModel).execute("r1", { path: wavAudioPath });
 		expect(audioRes.content.some(b => b.type === "audio" && b.mimeType === "audio/wav")).toBe(true);
 
+		const clip = await makeTool(astraModel).execute("clip", { path: `${wavAudioPath}:0-1` });
+		expect(clip.content.find(b => b.type === "audio")?.durationSeconds).toBe(1);
+		const firstFrame = await makeTool(astraModel).execute("frame", { path: `${avVideoPath}:0:00` });
+		expect(firstFrame.content.some(b => b.type === "image")).toBe(true);
+
 		const audioFallback = await makeTool(nonMediaModel).execute("r2", { path: wavAudioPath });
 		expect(audioFallback.content.some(b => b.type === "audio")).toBe(false);
 		expect(audioFallback.content[0]?.type === "text" && audioFallback.content[0].text).toContain(
