@@ -10,6 +10,7 @@
 ### Fixed
 
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Claude on the omp pass (`stencil`) now keeps its 5-minute prompt cache warm while a session sits idle, as direct Anthropic does (`providers.cacheWarming`) ([#24479](https://github.com/can1357/oh-my-pi/pull/24479) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.14] - 2026-12-24
 
