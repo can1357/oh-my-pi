@@ -1377,6 +1377,7 @@ const streamOpenAIResponsesOnce = (
 
 				/** Stream-processing options shared by the live attempt and a resumed response; `onCompleted` marks its terminal event. */
 				const processOptions = (onCompleted: () => void): ProcessResponsesStreamOptions => ({
+					history: context.messages,
 					onFirstToken: () => {
 						if (!firstTokenTime) firstTokenTime = performance.now();
 					},

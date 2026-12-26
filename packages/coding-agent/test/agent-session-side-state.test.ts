@@ -335,6 +335,31 @@ describe("one-shot side request state", () => {
 		expect(warnings).toMatchObject([{ context: { sessionId: child.sessionId, transformations: [removed] } }]);
 	});
 
+	it("suppresses repeated removals only on consecutive replies from the same model", async () => {
+		const removed = { type: "remove", id: "rs_shared", reason: "prefix_mismatch" };
+		const { main } = rig(n => response(`resp_${n}`, [removed]));
+		const warnings: logger.LogEvent[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.level === "warn" && event.message.includes("API removed reasoning items")) warnings.push(event);
+		});
+		try {
+			const question = userMessage("First");
+			const first = await main([question]);
+			const replay = await main([question, first, userMessage("Next")]);
+			expect(replay.inputTransformations).toEqual([removed]);
+			const { inputTransformations: _, ...unfinished } = replay;
+			for (const stopReason of ["aborted", "error"] as const) {
+				await main([question, first, userMessage("Next"), { ...unfinished, stopReason }, userMessage("Again")]);
+			}
+			expect(warnings).toHaveLength(1);
+			await main([question, { ...first, model: "other-model" }, userMessage("Switched model")]);
+			await main([userMessage("Separate history")]);
+			expect(warnings).toHaveLength(3);
+		} finally {
+			unregister();
+		}
+	});
+
 	it("releases completed one-shot histories while preserving main and reusable side response chains", async () => {
 		const { session, bodies, main, chains } = rig();
 		const mainQuestion = session.messages as Message[];

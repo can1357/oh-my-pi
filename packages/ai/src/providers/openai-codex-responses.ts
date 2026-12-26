@@ -2274,6 +2274,7 @@ class CodexStreamProcessor {
 	startTime: number;
 	/** The request's tools: a custom tool call's input is read through its format ({@link customToolInput}). */
 	tools: readonly Tool[] | undefined;
+	history: Context["messages"];
 	firstTokenTime?: number;
 	/** Submits caller steering to the response currently streaming. */
 	#steerPump?: CodexSteerPump;
@@ -2292,6 +2293,7 @@ class CodexStreamProcessor {
 		requestContext: CodexRequestContext;
 		startTime: number;
 		tools: readonly Tool[] | undefined;
+		history: Context["messages"];
 	}) {
 		this.runtime = init.runtime;
 		this.model = init.model;
@@ -2302,6 +2304,7 @@ class CodexStreamProcessor {
 		this.requestContext = init.requestContext;
 		this.startTime = init.startTime;
 		this.tools = init.tools;
+		this.history = init.history;
 	}
 
 	/**
@@ -2848,7 +2851,7 @@ class CodexStreamProcessor {
 
 		populateResponsesUsageFromResponse(output, usage);
 		if (response && "input_transformations" in response) {
-			recordResponsesInputTransformations(output, response.input_transformations);
+			recordResponsesInputTransformations(output, response.input_transformations, this.history);
 		}
 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
 		if (responseId) {
@@ -3495,6 +3498,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				requestContext,
 				startTime,
 				tools: context.tools,
+				history: context.messages,
 			});
 
 			const completion = await processingContext.process();

@@ -4056,7 +4056,11 @@ export function finalizeCustomToolCallInputDone(
  * GPT-6.2 the API removes reasoning items that follow an edited or inserted
  * prefix and reports each removal with reason `prefix_mismatch`.
  */
-export function recordResponsesInputTransformations(output: AssistantMessage, value: unknown): void {
+export function recordResponsesInputTransformations(
+	output: AssistantMessage,
+	value: unknown,
+	history?: readonly Message[],
+): void {
 	if (!Array.isArray(value)) return;
 	const transformations: ProviderInputTransformation[] = [];
 	for (const entry of value) {
@@ -4065,7 +4069,19 @@ export function recordResponsesInputTransformations(output: AssistantMessage, va
 	}
 	if (transformations.length === 0) return;
 	output.inputTransformations = transformations;
-	const removed = transformations.filter(transformation => transformation.reason === "prefix_mismatch");
+	// The server repeats its removals on every replay; warn only about those the
+	// previous finished reply from this model did not already report.
+	const previous = history?.findLast(
+		(message): message is AssistantMessage =>
+			message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error",
+	);
+	const reported = new Set<unknown>();
+	if (previous?.api === output.api && previous.provider === output.provider && previous.model === output.model) {
+		for (const old of previous.inputTransformations ?? []) {
+			if (old.reason === "prefix_mismatch" && typeof old.id === "string" && old.id) reported.add(old.id);
+		}
+	}
+	const removed = transformations.filter(change => change.reason === "prefix_mismatch" && !reported.has(change.id));
 	if (removed.length === 0) return;
 	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
 		model: output.model,
@@ -4086,6 +4102,8 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
 }
 
 export interface ProcessResponsesStreamOptions {
+	/** Prior replies let repeated prefix removals stay in the response without warning again. */
+	history?: readonly Message[];
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem) => void;
 	/**
@@ -4796,7 +4814,7 @@ export async function processResponsesStream<TApi extends Api>(
 				// terminal event, a sibling of `response`.
 				applyCopilotUsageFrame(output.usage, terminalEvent);
 			}
-			recordResponsesInputTransformations(output, response?.input_transformations);
+			recordResponsesInputTransformations(output, response?.input_transformations, options?.history);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
 			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;

@@ -31,7 +31,7 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -549,6 +549,33 @@ describe("openai-codex streaming", () => {
 			expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(false);
 			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(30_000);
 		});
+	});
+
+	it("keeps every reported removal but warns only for new reasoning IDs on replay", async () => {
+		const first = { type: "remove", reason: "prefix_mismatch", id: "rs_first" };
+		const second = { ...first, id: "rs_second" };
+		const unknown = { type: "remove", reason: "prefix_mismatch" };
+		const warnings: logger.LogEvent[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.level === "warn" && event.message.includes("API removed reasoning items")) warnings.push(event);
+		});
+		try {
+			let context = createCodexTestContext();
+			for (const changes of [[first], [first], [second, first, unknown], [unknown, first, second]]) {
+				const { result } = await runCodexSseEvents(
+					[
+						itemDone(message("msg_1", "completed", [{ type: "output_text", text: "OK" }])),
+						completed({ input_transformations: changes }),
+					],
+					context,
+				);
+				expect(result.inputTransformations).toEqual(changes);
+				context = nextTurn(context, result, "Continue");
+			}
+		} finally {
+			unregister();
+		}
+		expect(warnings.map(event => event.context?.transformations)).toEqual([[first], [second, unknown], [unknown]]);
 	});
 
 	it("surfaces result-bearing native images with stale generating status", async () => {
