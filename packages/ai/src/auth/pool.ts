@@ -228,10 +228,15 @@ export class CredentialPool implements CredentialsApi {
 	 * OAuth selection, and the two public usage-limit entry points — and is
 	 * idempotent, so a rotation reached through `markUsageLimitReached` costs
 	 * one extra `data_version` read and no second reload.
+	 *
+	 * `unlockProvider` names the provider a request needs: logins of it that a
+	 * peer encrypted under a key this process could not load are unlocked first.
 	 */
-	async adoptExternalChanges(): Promise<void> {
+	async adoptExternalChanges(unlockProvider?: string): Promise<void> {
 		if (this.#closed || this.#store.pollExternalChanges === undefined) return;
 		try {
+			if (unlockProvider !== undefined) await this.#store.unlockSealedCredentials?.(unlockProvider);
+			if (this.#closed) return;
 			await this.poll();
 		} catch (error) {
 			// A failed poll must not fail credential resolution: the in-memory
@@ -495,6 +500,18 @@ export class CredentialPool implements CredentialsApi {
 			this.reset(provider);
 		}
 		return kept.reverse();
+	}
+
+	/** Whether `provider` has a stored login this process cannot decrypt; see {@link CredentialsApi.isSealed}. */
+	isSealed(provider: string): boolean {
+		if (this.#closed || providerPauseReason(provider) !== undefined) return false;
+		try {
+			return this.#store.hasSealedCredentials?.(provider) ?? false;
+		} catch (error) {
+			// Only explains a missing key: a failed read must not fail the lookup.
+			logger.debug("Sealed credential check failed", { provider, error: String(error) });
+			return false;
+		}
 	}
 
 	/** Returns all credentials for a provider as an array. */
