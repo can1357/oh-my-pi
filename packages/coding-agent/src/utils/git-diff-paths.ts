@@ -225,3 +225,12 @@ export function patchSectionPaths(section: string): string[] {
 export function splitPatchSections(patch: string): string[] {
 	return patch.split(/^(?=diff --git )/m);
 }
+
+/** Unique repo-relative paths in first-seen order, including both sides of renames. */
+export function patchTouchedFiles(patch: string): string[] {
+	const files = new Set<string>();
+	for (const section of splitPatchSections(patch)) {
+		for (const file of patchSectionPaths(section)) files.add(file);
+	}
+	return [...files];
+}

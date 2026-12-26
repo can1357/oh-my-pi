@@ -35,7 +35,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { readSnapshot } from "../commit/selective/journal";
 import type { FileChangeReport, ToolSession } from "../tools";
 import { generateCommitMessage } from "../utils/commit-message-generator";
-import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
+import { patchTouchedFiles } from "../utils/git-diff-paths";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ExecutorOptions } from "./executor";
@@ -785,15 +785,6 @@ export interface IsolationMergeOptions {
 	parentAgentId?: string;
 }
 
-/** Repo-relative paths a git patch touches (both sides of each `diff --git` header). */
-function patchPaths(patch: string): string[] {
-	const paths = new Set<string>();
-	for (const section of splitPatchSections(patch)) {
-		for (const file of patchSectionPaths(section)) paths.add(file);
-	}
-	return [...paths];
-}
-
 export interface IsolationMergeOutcome {
 	/** Trailing summary appended to the subagent's result text. May be empty. */
 	summary: string;
@@ -900,7 +891,7 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 				const normalized = patchText.endsWith("\n") ? patchText : `${patchText}\n`;
 				const touched = opts.recordFileChange
 					? await Promise.all(
-							patchPaths(normalized).map(async file => {
+							patchTouchedFiles(normalized).map(async file => {
 								const absolute = path.join(repoRoot, file);
 								return { absolute, before: await readSnapshot(absolute) };
 							}),
