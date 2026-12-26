@@ -1723,8 +1723,7 @@ pub(super) fn query(
 	let title = query.title.as_deref().map(str::to_lowercase);
 	let value = query.value.as_deref().map(str::to_lowercase);
 	let limit = query.limit.unwrap_or(100).min(5_000) as usize;
-	let mut result = Vec::new();
-	let mut focus = AppFocus::default();
+	let mut matched = Vec::new();
 	let mut stack = vec![tree];
 	while let Some(node) = stack.pop() {
 		stack.extend(node.children.into_iter().rev());
@@ -1737,18 +1736,25 @@ pub(super) fn query(
 		}) && contains(label(&node.props), title.as_ref())
 			&& contains(node.props.value.as_deref(), value.as_ref())
 		{
-			let mut props = node.props;
-			control::check()?;
-			backend.read_actions(&node.handle, &mut props)?;
-			props.focused = !matches!(window.state, RootState::Minimized)
-				&& focus.holds(backend, &node.handle, &props);
-			let reference =
-				identities.register(backend, registry, target, generation, node.handle, &props);
-			result.push(node_to_napi(reference, props));
-			if result.len() >= limit {
+			matched.push((node.handle, node.props));
+			if matched.len() >= limit {
 				break;
 			}
 		}
+	}
+	// As in a walk, a match's actions are read after those of the matches
+	// inside it, which the app may replace in answering.
+	for (handle, props) in matched.iter_mut().rev() {
+		control::check()?;
+		backend.read_actions(handle, props)?;
+	}
+	let mut focus = AppFocus::default();
+	let mut result = Vec::with_capacity(matched.len());
+	for (handle, mut props) in matched {
+		props.focused =
+			!matches!(window.state, RootState::Minimized) && focus.holds(backend, &handle, &props);
+		let reference = identities.register(backend, registry, target, generation, handle, &props);
+		result.push(node_to_napi(reference, props));
 	}
 	registry.remember_root(window);
 	found.nodes = result;
@@ -3159,6 +3165,18 @@ mod tests {
 		.unwrap();
 		assert_eq!(found[0].actions.as_deref(), Some(["AXPress".to_string()].as_slice()));
 		assert_eq!(m.action_reads, Some(vec![3]));
+	}
+
+	#[test]
+	fn find_returns_the_actions_of_a_match_inside_another() {
+		let mut m = app_replacing_children();
+		let found =
+			query(&mut m, &mut AxRegistry::default(), &window(), &AxQuery::default()).unwrap();
+		let read: Vec<_> = found
+			.iter()
+			.map(|node| (node.role.as_str(), node.actions.as_deref().map_or(0, <[_]>::len)))
+			.collect();
+		assert_eq!(read, [("window", 0), ("row", 1), ("button", 1)]);
 	}
 
 	#[test]
