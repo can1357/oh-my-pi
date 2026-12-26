@@ -206,6 +206,7 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Fixed OTLP metrics from concurrent `omp` processes landing on the same series: each process exports its own `service.instance.id`, and usage metrics no longer carry the per-spawn `omp.gen_ai.agent.id` label ([#10840](https://github.com/can1357/oh-my-pi/issues/10840), [#19961](https://github.com/can1357/oh-my-pi/pull/19961) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
