@@ -504,13 +504,14 @@ export class Transcript {
 		return this.#host?.contentInHistory(block.node) ?? false;
 	}
 
-	/** Remove `block`; scrollback is rebuilt when it had rows there. */
-	remove(block: TranscriptBlock): void {
+	/** A cancelled preview may belong to the parked prefix. Remove it there before unpark can republish it. */
+	remove(block: TranscriptBlock, options?: { includeParked?: boolean }): void {
 		if (this.staged && this.#blocks.remove(block)) return;
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
 		this.#nativeRuns.checkOrder = true;
-		const removed = (this.staged && this.#parked.remove(block)) || this.#shown.remove(block);
+		const removed =
+			((this.staged || options?.includeParked) && this.#parked.remove(block)) || this.#shown.remove(block);
 		if (removed && retired) this.#host?.replayHistory();
 	}
 
