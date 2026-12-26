@@ -456,7 +456,8 @@ interface TrackedCacheEntry {
 	tier: PromptCacheTier;
 	touchedAt: number;
 	change: () => PromptCacheChange | undefined;
-	refreshMissed?: boolean;
+	/** Send time of the latest refresh that missed; a later touch supersedes it. */
+	missedAt?: number;
 	promptTokens?: number;
 	/** What the latest response read from or wrote to the cache: the prefix the entry holds. */
 	cachedTokens?: number;
@@ -637,7 +638,7 @@ export class CacheWarmer {
 			ttlMs: promptCacheTtlMs(entry.model, entry.tier),
 			...(heldUntil !== undefined ? { keptAliveUntil: heldUntil } : {}),
 			change,
-			refreshMissed: entry.refreshMissed === true,
+			refreshMissed: entry.missedAt !== undefined && entry.missedAt > entry.touchedAt,
 			promptTokens: entry.promptTokens ?? 0,
 		};
 	}
@@ -756,16 +757,14 @@ export class CacheWarmer {
 	}
 
 	/**
-	 * A side turn (recap, composer prediction, `/btw`) on `model` replayed the live conversation. One that read all
-	 * `model`'s entry holds shows it cached and restarts its lifetime from the send, as a refresh hit does. A shorter
-	 * read says nothing: a side turn can miss for reasons of its own.
+	 * A side turn (recap, composer prediction, `/btw`) on `model`, sent at `sentAt`, replayed the live conversation.
+	 * One that read all `model`'s entry holds shows it cached and restarts its lifetime from the send, as a refresh hit
+	 * does. A shorter read says nothing: a side turn can miss for reasons of its own.
 	 */
-	onSideTurn(model: Model<Api>, message: AssistantMessage): CacheRefreshOutcome | undefined {
+	onSideTurn(model: Model<Api>, usage: Usage, sentAt: number): CacheRefreshOutcome | undefined {
 		const entry = this.#entries.get(wireModelKey(model));
-		if (entry?.cachedTokens === undefined || message.usage.cacheRead < entry.cachedTokens) return undefined;
-		const sentAt = message.timestamp;
+		if (entry?.cachedTokens === undefined || usage.cacheRead < entry.cachedTokens) return undefined;
 		entry.touchedAt = Math.max(entry.touchedAt, sentAt);
-		entry.refreshMissed = false;
 		return { sentAt, hit: true };
 	}
 
@@ -1045,7 +1044,7 @@ export class CacheWarmer {
 				outcome = "miss";
 				// What it wrote, though, the next request reads: a new lifetime from the refresh's send.
 				if (message.usage.cacheWrite > 0) this.#touch(run, sentAt, message.usage);
-				else if (run.entry.touchedAt <= sentAt) run.entry.refreshMissed = true;
+				else run.entry.missedAt = sentAt;
 				this.#stop("refresh missed the cache");
 				return;
 			}

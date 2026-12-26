@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -51,13 +52,16 @@ describe("AgentSession prompt-cache status", () => {
 
 	/** What a side turn's request reports. */
 	let sideUsage: Usage;
+	/** Holds a side turn before it is sent, and its response after. */
+	let sideGate: Promise<void> | undefined;
+	let sideResponseGate: Promise<void> | undefined;
 
-	function createSession(sessionModel: Model): void {
+	function createSession(sessionModel: Model, sessionManager?: SessionManager): void {
 		warmer?.cancel();
 		model = sessionModel;
 		refreshUsage = usage({ cacheRead: 100_000 });
 		refreshStopReason = "stop";
-		refreshGate = responseGate = undefined;
+		refreshGate = responseGate = sideGate = sideResponseGate = undefined;
 		settings = Settings.isolated();
 		warmer = new CacheWarmer({
 			getMode: () => cfgProvidersCacheWarming.get(settings),
@@ -75,17 +79,23 @@ describe("AgentSession prompt-cache status", () => {
 				};
 			},
 		});
-		const sideStreamFn: StreamFn = sideModel => {
+		const sideStreamFn: StreamFn = (sideModel, _context, options) => {
 			const stream = new AssistantMessageEventStream();
-			stream.push({
-				type: "done",
-				reason: "stop",
-				message: { ...reply(sideModel, sideUsage), timestamp: Date.now() },
-			});
+			const message = { ...reply(sideModel, sideUsage), timestamp: Date.now() };
+			const [sendGate, answerGate] = [sideGate, sideResponseGate];
+			void (async () => {
+				await sendGate;
+				await options?.onPayload?.({}, sideModel);
+				await answerGate;
+				stream.push({ type: "done", reason: "stop", message });
+			})();
 			return stream;
 		};
-		session = harness.create({ model, settings, cacheWarmer: warmer, sideStreamFn }).session;
+		session = harness.create({ model, settings, cacheWarmer: warmer, sideStreamFn, sessionManager }).session;
 	}
+
+	/** A new process's session on the same transcript. */
+	const reopen = () => createSession(model, session.sessionManager);
 
 	/** One main-loop request to `model` whose response wrote the prompt cache. */
 	function send(): number {
@@ -105,7 +115,8 @@ describe("AgentSession prompt-cache status", () => {
 
 	/** Advances fake time and lets any warm refresh it fired run to its end. */
 	async function tick(ms = REFRESH_DELAY_MS): Promise<void> {
-		vi.advanceTimersByTime(ms);
+		// Advancing by 0 still moves the clock 1 ms.
+		if (ms > 0) vi.advanceTimersByTime(ms);
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 	}
 
@@ -226,6 +237,55 @@ describe("AgentSession prompt-cache status", () => {
 			// Without the warmer's entry the branch answers.
 			warmer.cancel();
 			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
+		});
+
+		it("keeps a refresh miss when a side turn sent before it settles after it", async () => {
+			session.setCacheWarmingMode("idle");
+			const sentAt = send();
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(REFRESH_DELAY_MS - 1_000);
+			const response = Promise.withResolvers<void>();
+			sideResponseGate = response.promise;
+			const side = recap(50_000);
+			await tick(0);
+			refreshUsage = usage({});
+			await tick(1_000);
+			response.resolve();
+			await side;
+			const missed = { state: "cold", reason: { kind: "refresh-missed" } };
+			expectStatus(Date.now(), missed);
+
+			reopen();
+			expectStatus(sentAt + REFRESH_DELAY_MS, missed);
+		});
+
+		it("counts overlapping side turns, the later settling off the branch, once the session is reopened", async () => {
+			const sentAt = send();
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(200_000);
+			const response = Promise.withResolvers<void>();
+			sideResponseGate = response.promise;
+			const full = recap(50_000);
+			await tick(0);
+			sideResponseGate = undefined;
+			await recap(20_000);
+			response.resolve();
+			const readAt = await full;
+
+			reopen();
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
+		});
+
+		it("counts a side turn's lifetime from its dispatch, past a slot wait", async () => {
+			send();
+			const slot = Promise.withResolvers<void>();
+			sideGate = slot.promise;
+			const side = recap(50_000);
+			await tick(0);
+			await tick(30_000);
+			slot.resolve();
+			await side;
+			expectStatus(Date.now(), { state: "warm", touchedAt: Date.now() });
 		});
 
 		it("records no refresh outcome for a failed refresh or one the conversation moved on from", async () => {
@@ -479,6 +539,33 @@ describe("AgentSession prompt-cache status", () => {
 
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+		});
+
+		it("counts a side turn sent before the first main request", async () => {
+			const sentAt = Date.now();
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(200_000);
+			await recap(20_000);
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+			const readAt = await recap(50_000);
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
+		});
+
+		it("applies a refresh to the newest reply when a server-side fallback served it", async () => {
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(10_000);
+			const sentAt = Date.now();
+			session.sessionManager.appendMessage({
+				...reply(model, usage({ cacheRead: 50_000 })),
+				model: "claude-unlisted-fallback",
+				content: [
+					{ type: "fallback", from: { model: model.id }, to: { model: "claude-unlisted-fallback" } },
+					{ type: "text", text: "done" },
+				],
+			});
+			vi.advanceTimersByTime(200_000);
+			const readAt = await recap(50_000);
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", touchedAt: readAt });
 		});
 	});
 });

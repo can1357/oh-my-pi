@@ -88,6 +88,7 @@ import type {
 	ToolCall,
 	ToolChoice,
 	ToolResultMessage,
+	Usage,
 	UsageReport,
 	UsageResetCredit,
 } from "@oh-my-pi/pi-ai";
@@ -1029,6 +1030,8 @@ interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
 	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
+	/** Send time of the latest warm refresh or side turn with an outcome after the reply, hit or miss; 0 without one. */
+	outcomeAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
 	refreshMissed: boolean;
 	/** A compaction follows the reply. */
@@ -1058,43 +1061,65 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 }
 
-/** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
-function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
+/** The model a reply was requested from: a server-side fallback retags it with the served one, but the cache entry is the requested one's. */
+function requestedModelId(reply: AssistantMessage): string {
+	const fallback = reply.content.find(block => block.type === "fallback");
+	return fallback?.type === "fallback" ? fallback.from.model : reply.model;
+}
+
+/** Applies one recorded outcome. Overlapping requests land out of send order, so an older outcome never replaces a newer one. */
+function applyCacheRefresh(observed: BranchPromptCacheObservation, refresh: CacheRefreshOutcome, usage: Usage): void {
+	if (refresh.sentAt < observed.outcomeAt) return;
+	// A refresh that wrote the prefix again left it cached from its send, as a hit does.
+	const cached = refresh.hit || usage.cacheWrite > 0;
+	observed.outcomeAt = refresh.sentAt;
+	observed.warmedAt = cached ? refresh.sentAt : 0;
+	observed.refreshMissed = !cached;
+}
+
+/**
+ * Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left.
+ * A side turn's usage hangs off the leaf it read, so one that settled after the leaf moved on sits beside the branch;
+ * `childrenOf` finds it, and its outcome counts from the entry it read up to.
+ */
+function scanBranchPromptCache(
+	scan: BranchPromptCacheScan,
+	childrenOf: (entryId: string) => readonly SessionEntry[],
+): void {
 	const { branch } = scan;
 	for (let index = scan.scanned; index < branch.length; index++) {
 		const entry = branch[index]!;
-		const observation = scan.observation;
-		// History rewrites: no earlier cached prefix is a prefix of the next request, for any model.
-		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
-			for (const observed of scan.byModel.values()) observed.compacted = true;
-			continue;
+		foldBranchPromptCacheEntry(scan, entry);
+		for (const child of childrenOf(entry.id)) {
+			if (child.type === "model_usage" && child !== branch[index + 1]) foldBranchPromptCacheEntry(scan, child);
 		}
-		// `/clear` starts a new transcript: nothing before the boundary is a prefix of the next request.
-		if (entry.type === "reset_boundary") {
-			scan.observation = undefined;
-			scan.byModel.clear();
-			continue;
-		}
-		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
-		if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
-			const observed = scan.byModel.get(cacheModelKey(entry.provider, entry.model)) ?? observation;
-			if (!observed) continue;
-			const { sentAt, hit } = entry.cacheRefresh;
-			// Recorded once complete: a refresh and a side turn that overlap can land out of send order.
-			if (sentAt < observed.warmedAt) continue;
-			// A refresh that wrote the prefix again left it cached from its send, as a hit does.
-			const cached = hit || entry.usage.cacheWrite > 0;
-			observed.warmedAt = cached ? sentAt : 0;
-			observed.refreshMissed = !cached;
-			continue;
-		}
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const reply = entry.message;
-		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
-		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
-		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
 	}
 	scan.scanned = branch.length;
+}
+
+function foldBranchPromptCacheEntry(scan: BranchPromptCacheScan, entry: SessionEntry): void {
+	// History rewrites: no earlier cached prefix is a prefix of the next request, for any model.
+	if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)) {
+		for (const observed of scan.byModel.values()) observed.compacted = true;
+		return;
+	}
+	// `/clear` starts a new transcript: nothing before the boundary is a prefix of the next request.
+	if (entry.type === "reset_boundary") {
+		scan.observation = undefined;
+		scan.byModel.clear();
+		return;
+	}
+	// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
+	if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
+		const observed = scan.byModel.get(cacheModelKey(entry.provider, entry.model)) ?? scan.observation;
+		if (observed) applyCacheRefresh(observed, entry.cacheRefresh, entry.usage);
+		return;
+	}
+	if (entry.type !== "message" || entry.message.role !== "assistant") return;
+	const reply = entry.message;
+	if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) return;
+	scan.observation = { reply, warmedAt: 0, outcomeAt: 0, refreshMissed: false, compacted: false };
+	scan.byModel.set(cacheModelKey(reply.provider, requestedModelId(reply)), scan.observation);
 }
 
 type AgentContinueSkipReason =
@@ -7946,12 +7971,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const observed = this.#branchPromptCacheObservation();
 		if (!observed) return undefined;
 		const { reply } = observed;
-		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
-		const fallback = reply.content.find(block => block.type === "fallback");
-		const model = this.#modelRegistry.find(
-			reply.provider,
-			fallback?.type === "fallback" ? fallback.from.model : reply.model,
-		);
+		const model = this.#modelRegistry.find(reply.provider, requestedModelId(reply));
 		if (!model) return undefined;
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const requestedTier = resolvePromptCacheTier(
@@ -7988,6 +8008,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/**
+	 * What a side turn on `model`, sent at `sentAt`, says about the conversation's cache entry: a hit when `model`
+	 * itself served it and it read all the entry holds, else nothing. Before this process sends the conversation
+	 * (a reopened session), the branch's saved reply says what the entry holds.
+	 */
+	#sideTurnCacheRefresh(model: Model, message: AssistantMessage, sentAt: number): CacheRefreshOutcome | undefined {
+		if (message.model !== model.id) return undefined;
+		if (this.#promptCacheArmSessionId === this.sessionManager.getSessionId()) {
+			return this.#cacheWarmer?.onSideTurn(model, message.usage, sentAt);
+		}
+		const observed = this.#branchPromptCacheScanned().byModel.get(cacheModelKey(model.provider, model.id));
+		if (!observed || observed.compacted) return undefined;
+		const saved = observed.reply.usage;
+		return message.usage.cacheRead >= saved.cacheRead + saved.cacheWrite ? { sentAt, hit: true } : undefined;
+	}
+
 	/** How the live head differs from the head the branch last sent `model`, read off its persisted entry. */
 	#headChangeSinceSent(model: Model): ObservedPromptCacheEntry["change"] {
 		const sent = this.#persistedHeadFor(model);
@@ -8014,7 +8050,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scan = { branch, scanned: 0, observation: undefined, byModel: new Map() };
 			this.#branchPromptCacheScan = scan;
 		}
-		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
+		if (scan.scanned < branch.length) {
+			scanBranchPromptCache(scan, id => this.sessionManager.getChildren(id));
+		}
 		return scan;
 	}
 
@@ -17767,11 +17805,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let providerReplyText = "";
 		let emittedReplyText = "";
 		let assistantMessage: AssistantMessage | undefined;
+		// When the provider sent the round's request, past any wait for a slot (see `markPromptCacheDispatched`).
+		let sentAt: number | undefined;
+		const onPayload = options.onPayload;
+		options.onPayload = (payload, payloadModel) => {
+			sentAt = Date.now();
+			return onPayload?.(payload, payloadModel);
+		};
 		// Reported where the provider settles the request, before any later step can throw it away.
 		const reportUsage = (message: AssistantMessage) => {
 			// The prefix it read is the live conversation's, unless that was replaced while it ran.
 			const cacheRefresh =
-				this.#sessionGeneration === sessionGeneration ? this.#cacheWarmer?.onSideTurn(model, message) : undefined;
+				this.#sessionGeneration === sessionGeneration
+					? this.#sideTurnCacheRefresh(model, message, sentAt ?? message.timestamp)
+					: undefined;
 			try {
 				usageReporter?.(message, cacheRefresh);
 			} catch (error) {
@@ -17790,6 +17837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
 				let roundMessage: AssistantMessage | undefined;
+				sentAt = undefined;
 				const source = await this.#sideStreamFn(model, context, options);
 				const stream = obfuscateProviderStream(this.#obfuscator, source);
 				for await (const event of stream) {
