@@ -90,6 +90,20 @@ afterEach(async () => {
 	await fs.rm(cwd, { recursive: true, force: true });
 });
 
+it("drops only the targeted PR refilled while a background close is running", async () => {
+	const pending = Promise.withResolvers<BashResult>();
+	vi.spyOn(bashExecutor, "executeBash").mockReturnValue(pending.promise);
+	const result = await bash().execute("close", { command: `gh pr close 7 -R ${REPO}`, timeout: 1 });
+	expect(result.details?.async?.state).toBe("running");
+	expect(cached(REPO)).toBeUndefined();
+	seed(REPO);
+	expect(cached(REPO)).toBe("head A");
+	pending.resolve(exited(0));
+	await manager.waitForAll();
+	expect(cached(REPO)).toBeUndefined();
+	expect(cached(FORK)).toBe("head A");
+});
+
 describe("bash git push cache invalidation", () => {
 	it("drops the pushed repo's PR rows for every credential so the next diff read fetches the new head", async () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");

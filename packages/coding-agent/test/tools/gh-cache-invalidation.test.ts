@@ -14,6 +14,7 @@ import {
 import {
 	clearAll,
 	getCached,
+	getOrFetchView,
 	putCached,
 	resetForTests as resetCacheForTests,
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
@@ -173,5 +174,27 @@ describe("GitLab bash invalidation", () => {
 		} finally {
 			await removeWithRetries(dir);
 		}
+	});
+});
+
+describe("forge mutation completion", () => {
+	const issue = { repo: REPO, kind: "issue", number: 12, includeComments: true } as const;
+	const open = { payload: { state: "OPEN" }, rendered: "OPEN", sourceUrl: undefined };
+
+	it("prevents a late GitLab fetch from repopulating the cache after completion", async () => {
+		const close = `glab mr close 12 -R ${GL_PROJECT}`;
+		invalidateGithubCacheForBashCommand(close);
+		const pending = Promise.withResolvers<typeof open>();
+		const read = getOrFetchView({ ...issue, repo: GL_PROJECT, kind: "mr", fetchFresh: () => pending.promise });
+		await invalidateGithubCacheForBashResult(close, ".", { exitCode: 0 });
+		pending.resolve(open);
+		expect((await read).rendered).toBe("OPEN");
+		expect(cached(["mr", 12, GL_PROJECT])).toBeNull();
+	});
+
+	it("keeps the cached issue after a read-only command", async () => {
+		putCached({ ...issue, ...open });
+		await invalidateGithubCacheForBashResult(`gh issue view 12 -R ${REPO}`, ".", { exitCode: 0 });
+		expect(cached(["issue", 12])?.rendered).toBe("OPEN");
 	});
 });
