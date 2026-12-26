@@ -303,30 +303,27 @@ mod background {
 	}
 
 	fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> CoreResult<()> {
-		if post_if_open(hwnd, message, wparam, lparam)? {
-			Ok(())
-		} else {
-			Err(DesktopError::input_failed(format!(
-				"PostMessageW failed with Win32 error {ERROR_INVALID_WINDOW_HANDLE}"
-			)))
-		}
+		control::check()?;
+		try_post(hwnd, message, wparam, lparam).map_err(post_failed)
 	}
 
-	/// Posts a message, or returns `false` when `hwnd` no longer exists.
-	fn post_if_open(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> CoreResult<bool> {
-		control::check()?;
+	/// Posts a message, or returns the Win32 error that refused it.
+	fn try_post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), u32> {
 		// SAFETY: Win32 copies these scalar message parameters into the validated
 		// target's queue and retains no borrowed memory.
 		if unsafe { PostMessageW(hwnd, message, wparam, lparam) } != 0 {
-			return Ok(true);
+			return Ok(());
 		}
 		// SAFETY: GetLastError has no preconditions and is read immediately.
-		let error = unsafe { GetLastError() };
+		Err(unsafe { GetLastError() })
+	}
+
+	fn post_failed(error: u32) -> DesktopError {
 		let message = format!("PostMessageW failed with Win32 error {error}");
-		match error {
-			ERROR_INVALID_WINDOW_HANDLE => Ok(false),
-			ERROR_ACCESS_DENIED => Err(DesktopError::permission_denied(message)),
-			_ => Err(DesktopError::input_failed(message)),
+		if error == ERROR_ACCESS_DENIED {
+			DesktopError::permission_denied(message)
+		} else {
+			DesktopError::input_failed(message)
 		}
 	}
 
@@ -718,7 +715,10 @@ mod background {
 		/// left holding the key.
 		fn release_tap(&self, vk: u16) -> CoreResult<()> {
 			let (message, lparam) = self.message(vk, false);
-			control::cleanup(|| post_if_open(self.hwnd, message, usize::from(vk), lparam)).map(drop)
+			match try_post(self.hwnd, message, usize::from(vk), lparam) {
+				Err(ERROR_INVALID_WINDOW_HANDLE) => Ok(()),
+				posted => posted.map_err(post_failed),
+			}
 		}
 
 		fn message(&self, vk: u16, down: bool) -> (u32, LPARAM) {
