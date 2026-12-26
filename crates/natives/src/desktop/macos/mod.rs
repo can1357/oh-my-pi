@@ -132,10 +132,6 @@ impl Backend for MacosBackend {
 		self.capture.displays()
 	}
 
-	fn captured_layout(&mut self) -> CoreResult<Vec<DesktopDisplay>> {
-		self.capture.layout()
-	}
-
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>> {
 		self.capture.windows()
 	}

@@ -261,7 +261,8 @@ impl CaptureClient {
 					unreachable!()
 				};
 				return Err(match code.as_str() {
-					"PermissionDenied" => permission::denied(permission::screen_recording_pane()),
+					"NotGranted" => permission::denied(permission::screen_recording_pane()),
+					"PermissionDenied" => DesktopError::permission_denied(error),
 					"WindowNotFound" => DesktopError::window_not_found(error),
 					"WindowUnavailable" => DesktopError::window_unavailable(error),
 					"InvalidTarget" => DesktopError::invalid_target(error),
