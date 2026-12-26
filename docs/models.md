@@ -716,7 +716,8 @@ explicitly select `long`. Claude on native Amazon Bedrock Converse has a 5 min T
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
 request support; an explicit `long` request falls back to `short` when unsupported. GPT-5.6 and
-later on the direct `openai` and `stencil` providers last 30 min for either tier. A tier
+later on the `openai` and `stencil` providers, a custom `baseUrl` included, last 30 min for either
+tier; set `promptCache` for a proxy that evicts sooner. A tier
 without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
 compaction on a cold resume count from it.
 

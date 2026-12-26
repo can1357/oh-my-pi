@@ -267,6 +267,10 @@ provider "openai" {
 	// residue: the bare Daybreak rolling aliases pin the documented 5.6-gen
 	// wire restrictions without carrying the gpt- prefix identity.
 	models "daybreak-blue-latest" "daybreak-red-latest" {
+		prompt-cache {
+			short 1800
+			long 1800
+		}
 		prompt-cache-breakpoint-ttl "30m"
 		supports-prompt-cache-breakpoints #true
 		supports-sampling-params #false
