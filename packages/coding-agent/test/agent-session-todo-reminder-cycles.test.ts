@@ -180,4 +180,70 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		await session.waitForIdle();
 		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
 	});
+
+	it("keeps queued user opt-outs and synthetic attribution messages from re-arming", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled test model to exist");
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: (async function* () {
+				entered.resolve();
+				await gate.promise;
+				yield { content: [BLOCKED] };
+				yield { content: [BLOCKED] };
+				yield { content: [BLOCKED] };
+				yield { content: [BLOCKED] };
+			})(),
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": true,
+			"todo.reminders": true,
+			"todo.remindersMax": 3,
+			"tools.commands": false,
+		});
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		const todo = new TodoTool({
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings,
+			getTodoPhases: () => session?.getTodoPhases() ?? [],
+			setTodoPhases: phases => session?.setTodoPhases(phases),
+		});
+		const agent = new Agent({
+			getApiKey: agentModel => `${agentModel.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [todo], messages: [] },
+			streamFn: (streamModel, context, options) => mock.stream(streamModel, context, options),
+			convertToLlm,
+		});
+		const active = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		session = active;
+		const reminders: number[] = [];
+		active.subscribe(event => {
+			if (event.type === "todo_reminder") reminders.push(event.attempt);
+		});
+		try {
+			active.setTodoPhases([{ name: "Ship", tasks: [{ content: "Release", status: "pending" }] }]);
+			const run = active.prompt("Ship the release");
+			await entered.promise;
+			await active.prompt("scripted follow-up", { streamingBehavior: "followUp", userInitiated: false });
+			await active.prompt("synthetic follow-up", {
+				streamingBehavior: "followUp",
+				synthetic: true,
+				attribution: "user",
+			});
+			gate.resolve();
+			await run;
+			await active.waitForIdle();
+			expect(reminders).toEqual([1]);
+		} finally {
+			gate.resolve();
+			await active.dispose();
+			session = undefined;
+		}
+	});
 });

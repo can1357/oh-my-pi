@@ -1295,10 +1295,13 @@ function isEvalActivity(message: AgentMessage): boolean {
 
 /** True for a delivered owner turn: user-authored, not agent-attributed, not a synthetic user message. */
 function isDeliveredUserTurn(message: AgentMessage): boolean {
+	if ("userInitiated" in message) {
+		if (message.userInitiated === true) return true;
+		if (message.userInitiated === false) return false;
+	}
 	return (
 		isUserAuthoredMessage(message) &&
 		!("attribution" in message && message.attribution === "agent") &&
-		!("userInitiated" in message && message.userInitiated === false) &&
 		!(message.role === "user" && message.synthetic === true)
 	);
 }
@@ -11863,6 +11866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				userInitiated: options?.userInitiated,
+				synthetic: options?.synthetic,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11945,6 +11949,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				userInitiated: options?.userInitiated,
+				synthetic: options?.synthetic,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11979,7 +11984,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
-					...(options?.userInitiated === false ? { userInitiated: false } : {}),
+					...(options?.userInitiated !== undefined ? { userInitiated: options.userInitiated } : {}),
 					timestamp: submittedAt,
 				};
 
@@ -13354,6 +13359,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution?: MessageAttribution;
 			/** Explicit prompt cycle classification; queued turns carry it to `message_start`. */
 			userInitiated?: boolean;
+			/** Synthetic prompts stay out of user-turn handling when they are delivered from a queue. */
+			synthetic?: boolean;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13481,7 +13488,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				content,
 				...(richText && { richText }),
 				attribution,
-				...(options?.userInitiated === false ? { userInitiated: false } : {}),
+				...(options?.userInitiated !== undefined ? { userInitiated: options.userInitiated } : {}),
+				...(options?.synthetic ? { synthetic: true } : {}),
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -13507,6 +13515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			richText,
 			options?.userInitiated,
+			options?.synthetic,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13532,6 +13541,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		rawText: string,
 		richText?: readonly RichTextPart[],
 		userInitiated?: boolean,
+		synthetic?: boolean,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -13540,7 +13550,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
 			attribution,
-			...(userInitiated === false ? { userInitiated: false } : {}),
+			...(userInitiated !== undefined ? { userInitiated } : {}),
+			...(synthetic ? { synthetic: true } : {}),
 			timestamp,
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
