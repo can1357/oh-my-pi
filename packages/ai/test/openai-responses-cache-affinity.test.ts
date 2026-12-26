@@ -372,7 +372,7 @@ describe("GPT-5.6+ prompt cache head", () => {
 			buildParams(
 				variant("stencil", id, "https://cloud.stencil.so/v1"),
 				spawnContext,
-				{ sessionId: "session-1" },
+				{ sessionId: "session-1", cacheRetention: "short" },
 				undefined,
 			).params;
 

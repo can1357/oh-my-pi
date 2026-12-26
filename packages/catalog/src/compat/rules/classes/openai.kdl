@@ -81,8 +81,8 @@ class "openai" {
 	revision ">=6.2" {
 		uncached-instructions #true
 	}
-	// Cloud forwards cache breakpoints to OpenAI, as the direct host takes them.
-	// The marked system prompt head is then shared by sessions and subagents,
+	// Cloud honors cache breakpoints. The marked system prompt head is then
+	// shared by sessions and subagents,
 	// which a per-session `prompt_cache_key` keeps apart. Older GPTs send the
 	// system prompt as `instructions` there, which cannot carry a breakpoint.
 	on "stencil" {
