@@ -1,9 +1,8 @@
 import { type } from "@oh-my-pi/omptype";
-import { errorMessage, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { formatMemories } from "../hindsight/content";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import type { SupermemoryForgetResult } from "../supermemory/client";
@@ -28,9 +27,8 @@ function forgetOutcome(
 }
 
 const memoryEditSchema = type({
-	op: type("'update' | 'forget' | 'invalidate' | 'preview_forget'").describe("memory edit operation"),
-	"id?": type("string").describe("memory id from recall output; required except for preview_forget"),
-	"query?": type("string").describe("what to forget, in natural language; preview_forget only"),
+	op: type("'update' | 'forget' | 'invalidate'").describe("memory edit operation"),
+	id: type("string").describe("memory id from recall output"),
 	"content?": type("string").describe("replacement content for update"),
 	"importance?": type("number").describe("replacement importance for update (0–1)"),
 	"replacement_id?": type("string").describe("replacement memory id for invalidate"),
@@ -43,14 +41,16 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	readonly approval = "read" as const;
 	readonly label = "Memory Edit";
 	get description(): string {
-		return prompt.render(memoryEditDescription, {
-			supermemory: cfgMemoryBackend.get(this.session.settings) === "supermemory",
-		});
+		return prompt.render(memoryEditDescription);
 	}
 	readonly parameters = memoryEditSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly summary = "Update, forget, or invalidate long-term memories; preview a forget by meaning";
+	get summary(): string {
+		return cfgMemoryBackend.get(this.session.settings) === "supermemory"
+			? "Update, forget, or invalidate Supermemory memories"
+			: "Update, forget, or invalidate Mnemopi memories";
+	}
 
 	constructor(private readonly session: ToolSession) {}
 
@@ -62,12 +62,6 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 
 	async execute(_id: string, params: MemoryEditParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		if (cfgMemoryBackend.get(this.session.settings) === "supermemory") return this.#editSupermemory(params, signal);
-		if (params.op === "preview_forget") {
-			throw new Error(
-				"memory_edit preview_forget is only available with Supermemory. Use `recall` to find the memories, then `memory_edit` op `forget` with each id.",
-			);
-		}
-		if (!params.id) throw new Error(`memory_edit ${params.op} requires id.`);
 		const state = requireMnemopi(this.session);
 		const { op, id, content, importance } = params;
 		if (op === "update" && content === undefined && importance === undefined) {
@@ -92,35 +86,14 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	 * forgotten memory counts as done. Supermemory has no memory update, hard delete, importance, or
 	 * forget reason: `update` stores the corrected text as a document with instant processing first,
 	 * then forgets the old memory; Supermemory forms the new memory from the document asynchronously.
-	 * `preview_forget` only lists what a semantic forget would match; the model forgets reviewed ids.
+	 * Any other op is rejected before a request, so an unknown op can never forget anything.
 	 */
 	async #editSupermemory(params: MemoryEditParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		const state = requireSupermemory(this.session);
 		const { namespace } = state;
 		const location = `in namespace ${namespace}`;
-		if (params.op === "preview_forget") {
-			const query = params.query?.trim();
-			if (!query) throw new Error("memory_edit preview_forget requires query.");
-			const matches = await state.previewForget(query, signal);
-			if (matches.length === 0) {
-				return {
-					content: [{ type: "text", text: `No memories ${location} match; nothing changed.` }],
-					details: { status: "previewed", namespace, matches },
-					useless: true,
-				};
-			}
-			const listed = formatMemories(
-				matches.map(match => ({ text: sanitizeText(`${match.memory} (id: ${match.id})`) })),
-			);
-			return {
-				content: [
-					{
-						type: "text",
-						text: `Preview only, nothing was forgotten. ${matches.length} ${matches.length === 1 ? "memory" : "memories"} ${location} match:\n\n${listed}\n\nForget the ones you are sure about with \`memory_edit\` op \`forget\`, one call per id.`,
-					},
-				],
-				details: { status: "previewed", namespace, matches },
-			};
+		if (params.op !== "update" && params.op !== "forget" && params.op !== "invalidate") {
+			throw new Error(`memory_edit does not support op ${String(params.op)}.`);
 		}
 		if (!params.id) throw new Error(`memory_edit ${params.op} requires id.`);
 		if (params.op === "update" && !params.content) {

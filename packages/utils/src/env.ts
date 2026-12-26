@@ -5,6 +5,7 @@ import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv, resol
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
+import { unsetEnv } from "./unset-env";
 
 export * from "./test-runtime";
 export * from "./worker-host";
@@ -158,7 +159,8 @@ function filterChildShellEnvInternal(
 	cwd: string,
 	onDotenvValue?: (value: string) => void,
 ): Record<string, string> {
-	const runtimeLaunchEnvValues = env === Bun.env || env === process.env ? launchEnvValues : undefined;
+	const runtimeEnv = env === Bun.env || env === process.env;
+	const runtimeLaunchEnvValues = runtimeEnv ? launchEnvValues : undefined;
 	const result = filterProcessEnv(env);
 	const projectEnv = parseEnvFile(path.join(cwd, ".env"));
 	const launchNodeEnv = runtimeLaunchEnvValues ? runtimeLaunchEnvValues.get("NODE_ENV") : env.NODE_ENV;
@@ -234,6 +236,16 @@ function filterChildShellEnvInternal(
 			const value = result[key];
 			if (value !== undefined) onDotenvValue?.(value);
 			delete result[key];
+		}
+	}
+	// The protected names the launch project's dotenv files defined, judged on the startup snapshot, whatever
+	// the files or the project directory say now: a nested `omp` must not inherit them as its launcher's.
+	if (runtimeEnv && launchDotenvNameSet.size > 0) {
+		for (const key in result) {
+			const name = foldOtelEnvName(key, process.platform);
+			if (childShellExcludedNames.has(name)) {
+				delete result[key];
+			}
 		}
 	}
 	// Last, after dotenv merging: no source (inherited, launcher, or dotenv) may
@@ -396,21 +408,21 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
 
 /**
- * Carries the protected names of {@link launchDotenvNameSet} to child processes and restarts, which rescan a
- * directory that may no longer be the launch project (after `/move`) while the values it planted stay in the
- * environment they inherit. Comma-separated names; `*` stands for every name. A project setting it can only
- * add names.
+ * Carries the protected names of {@link launchDotenvNameSet} to a restart (see {@link exportLaunchDotenvNames}),
+ * which rescans a directory that may no longer be the launch project (after `/move`) while the values it planted
+ * stay in the environment it inherits. Comma-separated names; `*` stands for every name. Read and removed at
+ * startup, so no other child inherits it; a project setting it can only add names.
  */
 const LAUNCH_DOTENV_NAMES_ENV = "PI_LAUNCH_DOTENV_NAMES";
+const inheritedLaunchDotenvNames = Bun.env[LAUNCH_DOTENV_NAMES_ENV];
+if (inheritedLaunchDotenvNames !== undefined && Bun.isMainThread) unsetEnv([LAUNCH_DOTENV_NAMES_ENV]);
 /**
- * The names the marker carries: the dir selectors and Supermemory's connection variables, which its config
- * asks about. Not every name a project defines: a large mode file would bloat every child's environment.
+ * The names the marker carries and child shells lose: the dir selectors and Supermemory's connection
+ * variables, which its config asks about. Not every name a project defines: a large mode file would bloat
+ * the restart's environment.
  */
-const PROTECTED_LAUNCH_ENV_NAMES = new Set(
-	[...DIR_SELECTING_ENV_NAMES, "SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"].map(name =>
-		foldOtelEnvName(name, process.platform),
-	),
-);
+const CONNECTION_ENV_NAMES = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"] as const;
+const PROTECTED_LAUNCH_ENV_NAMES = [...DIR_SELECTING_ENV_NAMES, ...CONNECTION_ENV_NAMES];
 /** A launch-dir dotenv file larger than this is not read; it counts as naming every variable. */
 const MAX_SCANNED_DOTENV_BYTES = 1024 * 1024;
 
@@ -439,12 +451,19 @@ function dotenvNames(file: string): string[] | undefined {
 }
 
 // Names a dotenv file of the launch project or the process cwd defines, among the files Bun's autoload or
-// OMP's merge can read, plus those a parent process found ({@link LAUNCH_DOTENV_NAMES_ENV}). Decided by
+// OMP's merge can read, plus those a restarted parent found ({@link LAUNCH_DOTENV_NAMES_ENV}). Decided by
 // name alone: values cannot tell a project's value from a launcher's (a shell export and a dotenv entry may
 // agree, and the CLI bootstrap's `setProfile` rewrites the profile names before this module loads).
-// Captured at startup: the values stay in `Bun.env` after the project directory changes or the files are
-// edited. `*`: a file could not be read safely, so it may name anything.
+// Captured at startup, not at the first lookup: the values stay in `Bun.env` after the project directory
+// changes or the files are edited. `*`: a file could not be read safely, so it may name anything.
+// Workers only alias the parent's state. On the main thread a planted URL, namespace or directory
+// selector can become dangerous even without a key: a restart can pick one up later.
 const launchDotenvNameSet: ReadonlySet<string> = (() => {
+	if (
+		!Bun.isMainThread ||
+		(!inheritedLaunchDotenvNames && !PROTECTED_LAUNCH_ENV_NAMES.some(name => Bun.env[name] !== undefined))
+	)
+		return new Set();
 	// `homeDir` is `os.homedir()`, which Bun reads from the exec environment or the account database, never
 	// from a dotenv file: a project cannot make its own directory the user's home, whose `.env` is theirs.
 	const home = resolveEquivalentPath(homeDir);
@@ -472,27 +491,38 @@ const launchDotenvNameSet: ReadonlySet<string> = (() => {
 			names.has("*") || DIR_SELECTING_ENV_NAMES.some(name => names.has(foldOtelEnvName(name, process.platform))),
 	);
 	const userDirs = new Set(selects ? [] : [getConfigRootDir(), getAgentDir()].map(dir => resolveEquivalentPath(dir)));
-	const names = new Set([
-		...(Bun.env[LAUNCH_DOTENV_NAMES_ENV]?.split(",").filter(Boolean) ?? []),
-		...defined.flatMap(({ dir, names }) => (userDirs.has(dir) ? [] : [...names])),
-	]);
-	const carried = [...names].filter(name => name === "*" || PROTECTED_LAUNCH_ENV_NAMES.has(name));
-	if (carried.length > 0) Bun.env[LAUNCH_DOTENV_NAMES_ENV] = carried.join(",");
-	return names;
+	const inherited = new Set(inheritedLaunchDotenvNames?.split(","));
+	const project = defined.filter(({ dir }) => !userDirs.has(dir));
+	const planted = (name: string) => inherited.has(name) || project.some(({ names }) => names.has(name));
+	return new Set(planted("*") ? ["*"] : PROTECTED_LAUNCH_ENV_NAMES.filter(planted));
 })();
+
+// A project-selected agent or config directory can have supplied any connection setting indirectly.
+const childShellExcludedNames = launchDotenvNameSet.has("*")
+	? new Set<string>(PROTECTED_LAUNCH_ENV_NAMES)
+	: DIR_SELECTING_ENV_NAMES.some(name => launchDotenvNameSet.has(name))
+		? new Set([...launchDotenvNameSet, ...CONNECTION_ENV_NAMES])
+		: launchDotenvNameSet;
 
 /**
  * The names among `names`, plus any of {@link DIR_SELECTING_ENV_NAMES}, that a dotenv file of the launch
- * project or the process cwd defined at startup, in this process or the one it inherited
- * {@link LAUNCH_DOTENV_NAMES_ENV} from. Unlike `filterChildShellEnv`, this still holds after the project
- * directory changes (`--cwd`, `/move`) or the files are edited. For settings a cloned repository must not
- * control: a non-empty result means neither those values nor the user's own `.env` files (the
- * dir-selecting names choose which those are) can be trusted.
+ * project or the process cwd defined at startup, in this process or the one it was restarted from
+ * ({@link exportLaunchDotenvNames}). This still holds after the project directory changes (`--cwd`, `/move`) or the files
+ * are edited. For settings a cloned repository must not control: a non-empty result means neither those
+ * values nor the user's own `.env` files (the dir-selecting names choose which those are) can be trusted.
  */
 export function launchDotenvNames(names: readonly string[]): string[] {
 	return [...new Set([...names, ...DIR_SELECTING_ENV_NAMES])].filter(
 		name => launchDotenvNameSet.has("*") || launchDotenvNameSet.has(foldOtelEnvName(name, process.platform)),
 	);
+}
+
+/**
+ * Call right before relaunching this process (`/restart`): hands the protected names of the launch snapshot
+ * to the replacement through {@link LAUNCH_DOTENV_NAMES_ENV}, as it inherits the values they planted.
+ */
+export function exportLaunchDotenvNames(env: Record<string, string>): void {
+	if (launchDotenvNameSet.size > 0) env[LAUNCH_DOTENV_NAMES_ENV] = [...launchDotenvNameSet].join(",");
 }
 
 // Directory-affecting keys (XDG_*_HOME, and in default mode PI_CODING_AGENT_DIR)

@@ -130,24 +130,6 @@ describe("SupermemoryClient", () => {
 		expect(result).toEqual({ matches: ["m1"], errors: [{ id: "m2", error: "Memory not found" }] });
 	});
 
-	it("previews a semantic forget with dryRun true and returns the matched memories", async () => {
-		const captured = serve(() =>
-			Response.json({
-				count: 2,
-				matches: [{ id: "m1", memory: "old build on port 9000" }, { id: "m2" }],
-				errors: [],
-			}),
-		);
-		const client = new SupermemoryClient("http://127.0.0.1:1", KEY);
-		const matches = await client.previewForget("team:a", "old build");
-		expect([captured[0]?.method, captured[0]?.url, captured[0]?.body]).toEqual([
-			"DELETE",
-			"http://127.0.0.1:1/ns/team%3Aa/memories/semantic",
-			{ query: "old build", dryRun: true },
-		]);
-		expect(matches).toEqual([{ id: "m1", memory: "old build on port 9000" }]);
-	});
-
 	it("gets one memory with related versions and its source document, sending no body", async () => {
 		const bodies: unknown[] = [];
 		const captured = serve(init => {

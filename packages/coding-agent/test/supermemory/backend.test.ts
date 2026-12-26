@@ -1944,10 +1944,10 @@ describe("supermemoryBackend", () => {
 		expect(docs[0]?.content).toContain("two");
 	});
 
-	it("retries a session's very first window on resume when it failed before exit", async () => {
+	it.each([404, 410, 503])("retries the first window on resume after HTTP %d", async status => {
 		const create = vi
 			.spyOn(SupermemoryClient.prototype, "addDocument")
-			.mockRejectedValueOnce(new Error("Supermemory request failed with HTTP 503."))
+			.mockRejectedValueOnce(new SupermemoryHttpError(status))
 			.mockResolvedValue({ id: "d", status: "queued" });
 		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 1 } });
 		await start(session);
@@ -1968,7 +1968,7 @@ describe("supermemoryBackend", () => {
 		expect(docs[0]?.id).toBe(failed?.id);
 	});
 
-	it.each([422, 410, 404])(
+	it.each([400, 413, 422])(
 		"skips a window the server refuses for good (HTTP %d), keeps retaining later ones, and never retries it",
 		async status => {
 			const create = vi
@@ -2389,7 +2389,6 @@ describe("supermemoryBackend", () => {
 	it("a disposed state refuses new saves and edits instead of writing to its old namespace", async () => {
 		const create = vi.spyOn(SupermemoryClient.prototype, "addDocument");
 		const forget = vi.spyOn(SupermemoryClient.prototype, "forgetMemories");
-		const preview = vi.spyOn(SupermemoryClient.prototype, "previewForget");
 		const read = vi.spyOn(SupermemoryClient.prototype, "getMemory");
 		const session = makeSession();
 		await start(session);
@@ -2397,9 +2396,8 @@ describe("supermemoryBackend", () => {
 		await state?.dispose();
 		await expect(state!.save("x", { source: "t" })).rejects.toThrow("memory NOT stored");
 		await expect(state!.forgetMemory("m1")).rejects.toThrow("memory NOT stored");
-		await expect(state!.previewForget("old")).rejects.toThrow("state is closed");
 		await expect(state!.getMemory("m1")).rejects.toThrow("nothing read");
-		expect([create, forget, preview, read].map(spy => spy.mock.calls.length)).toEqual([0, 0, 0, 0]);
+		expect([create, forget, read].map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
 	});
 
 	it("repeated /memory enqueue tails re-send one open window instead of adding documents", async () => {
@@ -2464,17 +2462,12 @@ describe("supermemoryBackend", () => {
 		expect(output).not.toContain("c1");
 	});
 
-	it("recall, the first-turn block and preview_forget strip terminal controls from server text", async () => {
+	it("recall and the first-turn block strip terminal controls from server text", async () => {
 		const evil = "uses \x1b[31mbun\x1b[0m\x07";
-		serve(
-			[200, { results: [{ id: "m1", memory: evil }] }],
-			[200, { count: 1, matches: [{ id: "m9", memory: evil }], errors: [] }],
-		);
-		const { recall, edit } = await startedTools();
+		serve([200, { results: [{ id: "m1", memory: evil }] }]);
+		const { recall } = await startedTools();
 		const recalled = text(await recall.execute("call", { query: "bun" }));
-		const previewed = text(await edit.execute("call", { op: "preview_forget", query: "bun" }));
 		expect(recalled).toContain("- uses bun (id: m1)");
-		expect(previewed).toContain("- uses bun (id: m9)");
 
 		vi.restoreAllMocks();
 		vi.spyOn(SupermemoryClient.prototype, "profile").mockResolvedValue({
@@ -2487,33 +2480,7 @@ describe("supermemoryBackend", () => {
 		const context = (await supermemoryBackend.beforeAgentStartPrompt!(session as never, "first", undefined))?.context;
 		expect(context).toContain("- uses bun (id: s1)");
 		expect(context).toContain("- uses bun (id: m1)");
-		for (const output of [recalled, previewed, context]) expect(output).not.toMatch(/[\x07\x1b]/);
-	});
-
-	it("memory_edit preview_forget lists matches from a redacted dry run and forgets nothing", async () => {
-		const requests = serve([
-			200,
-			{ count: 1, matches: [{ id: "m9", memory: "old build on port 9000" }], errors: [] },
-		]);
-		const { edit, tag } = await startedTools();
-		const query = `old build key sm-synthetic-key ${"x".repeat(3_000)}`;
-		const result = await edit.execute("call", { op: "preview_forget", query });
-		const output = text(result);
-		expect(requests).toHaveLength(1);
-		const [request] = requests;
-		expect([request.method, request.url]).toEqual(["DELETE", `http://127.0.0.1:1/ns/${tag}/memories/semantic`]);
-		const body = request.body as { query: string; dryRun: boolean };
-		expect(body.dryRun).toBe(true);
-		expect(body.query.startsWith("old build key [REDACTED] ")).toBe(true);
-		expect(body.query).toHaveLength(2_000);
-		expect(output).toContain("Preview only, nothing was forgotten.");
-		expect(output).toContain("- old build on port 9000 (id: m9)");
-		expect(output).toContain("op `forget`, one call per id");
-		expect(result.details).toEqual({
-			status: "previewed",
-			namespace: tag,
-			matches: [{ id: "m9", memory: "old build on port 9000" }],
-		});
+		for (const output of [recalled, context]) expect(output).not.toMatch(/[\x07\x1b]/);
 	});
 
 	it("memory_edit update stores the redacted text as an instant-processing document first, then forgets the old memory", async () => {
@@ -2564,15 +2531,19 @@ describe("supermemoryBackend", () => {
 
 		// A subagent aliasing its parent's state needs no key of its own.
 		delete Bun.env.SUPERMEMORY_API_KEY;
-		const child = { ...makeSession(), taskDepth: 1, hasParentSupermemoryState: true };
+		const context = { taskDepth: 1, parentMemoryBackend: "supermemory" } as const;
+		const child = { ...makeSession(), ...context };
 		expect(MemoryRecallTool.createIf(child as never)).not.toBeNull();
 		expect(MemoryEditTool.createIf(child as never)).not.toBeNull();
 		const settings = child.settings;
 		expect(
-			await supermemoryBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined, 1, undefined, true),
+			await supermemoryBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined, context),
 		).toBeString();
 		expect(
-			await supermemoryBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined, 1),
+			await supermemoryBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, undefined, {
+				taskDepth: 1,
+				parentMemoryBackend: "mnemopi",
+			}),
 		).toBeUndefined();
 	});
 
@@ -2658,11 +2629,16 @@ describe("supermemoryBackend", () => {
 		);
 	});
 
-	it("memory_edit rejects id-less edits and update without content before any request", async () => {
+	it("memory_edit rejects unknown ops, empty ids and update without content before any request", async () => {
 		const { edit } = await startedTools();
 		const fetchSpy = denyNetwork();
+		await expect(edit.execute("call", { op: "preview_forget" as never, id: "m1" })).rejects.toThrow(
+			"memory_edit does not support op preview_forget.",
+		);
 		for (const op of ["forget", "invalidate", "update"] as const) {
-			await expect(edit.execute("call", { op, content: "x" })).rejects.toThrow(`memory_edit ${op} requires id.`);
+			await expect(edit.execute("call", { op, id: "", content: "x" })).rejects.toThrow(
+				`memory_edit ${op} requires id.`,
+			);
 		}
 		await expect(edit.execute("call", { op: "update", id: "m1" })).rejects.toThrow(
 			"memory_edit update requires content.",

@@ -108,7 +108,6 @@ const serveSupermemoryState: RpcServe<SupermemorySessionState, SupermemorySessio
 	enqueueRetain: (state, toolCallId, items) => state.enqueueRetain(toolCallId, items),
 	save: (state, content, metadata, id, dreaming) => state.save(content, metadata, id, dreaming),
 	forgetMemory: (state, id, signal) => state.forgetMemory(id, signal),
-	previewForget: (state, query, signal) => state.previewForget(query, signal),
 	getMemory: (state, id, signal) => state.getMemory(id, signal),
 };
 

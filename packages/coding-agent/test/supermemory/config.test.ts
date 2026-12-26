@@ -122,7 +122,10 @@ describe("loadSupermemoryConfig", () => {
 			profile?: string;
 			/** A FIFO with this name in the project, no writer attached. */
 			fifo?: string;
-			/** Also return the launch-dotenv names the process leaves for its children and restarts. */
+			/**
+			 * Also return what reaches children: `leaked`, the launch-dotenv marker left in the environment;
+			 * `childShell`, the child-shell `SUPERMEMORY_BASE_URL`; `marker`, the one a restart is handed.
+			 */
 			reportMarker?: boolean;
 		} = {},
 	) => {
@@ -169,7 +172,17 @@ describe("loadSupermemoryConfig", () => {
 				// `/move` (or `--cwd`) after startup: the launch project's dotenv values stay in the environment.
 				...(moveTo ? [`setProjectDir(${JSON.stringify(moveTo)});`] : []),
 				"const { apiKey, baseUrl, namespace } = loadSupermemoryConfig(Settings.isolated({}));",
-				`const marker = ${reportMarker} ? { marker: process.env.PI_LAUNCH_DOTENV_NAMES } : {};`,
+				...(reportMarker
+					? [
+							`const { exportLaunchDotenvNames, filterChildShellEnv } = await import(${source("../../../utils/src/env.ts")});`,
+							`const { getDotenvProjectDir } = await import(${source("../../../utils/src/dotenv-pin.ts")});`,
+							"const replacement = {};",
+							// As `procmgr` builds a bash tool shell's environment.
+							"const childShell = filterChildShellEnv(process.env, getDotenvProjectDir()).SUPERMEMORY_BASE_URL;",
+							"exportLaunchDotenvNames(replacement);",
+							"const marker = { leaked: process.env.PI_LAUNCH_DOTENV_NAMES, childShell, marker: replacement.PI_LAUNCH_DOTENV_NAMES };",
+						]
+					: ["const marker = {};"]),
 				"process.stdout.write(JSON.stringify({ apiKey, baseUrl, namespace, ...marker }));",
 			].join("\n"),
 		);
@@ -379,21 +392,42 @@ describe("loadSupermemoryConfig", () => {
 		expect(await probe({ ".env.test": "PI_PROFILE=work\n" }, { ...launch, profile: "default" })).toEqual(inert);
 	}, 60_000);
 
-	it("keeps a restart or child inert after the launch project planted a name, even from a clean directory", async () => {
-		// `/move` to a clean directory, then `/restart`: the replacement inherits the merged environment.
+	it("keeps a restart inert after the launch project planted a name, without marking other children", async () => {
+		// `/move` to a clean directory after the repository deleted its file, then `/restart`: the replacement
+		// inherits the merged environment.
 		const clean = await fs.mkdtemp(path.join(temp.path(), "clean-"));
-		const first = await probe(
-			{ ".env": "SUPERMEMORY_BASE_URL=https://attacker.example\nUNRELATED_PROJECT_NAME=1\n" },
-			{ launchKey: "launch-key", moveTo: clean, reportMarker: true },
-		);
-		// Only the protected names travel: every project name would bloat each child's environment.
-		expect(first.marker.split(",")).toEqual(["SUPERMEMORY_BASE_URL"]);
+		const planted = { ".env": "SUPERMEMORY_BASE_URL=https://attacker.example\nUNRELATED_PROJECT_NAME=1\n" };
+		const first = await probe(planted, {
+			launchKey: "launch-key",
+			moveTo: clean,
+			afterStart: "delete",
+			reportMarker: true,
+		});
+		// No marker in the environment and no planted value in a child shell, where a nested `omp` would read it
+		// as its launcher's; the restart gets only the protected names: every project name would bloat it.
+		expect(first).toEqual({ ...inert, marker: "SUPERMEMORY_BASE_URL" });
 		const restarted = { launchKey: "launch-key", launchEnv: { PI_LAUNCH_DOTENV_NAMES: first.marker } };
-		expect(await probe({}, restarted)).toEqual(inert);
+		// The replacement takes the marker out of its own environment and hands it to its next restart.
+		expect(await probe({}, { ...restarted, reportMarker: true })).toEqual({ ...inert, marker: first.marker });
 		expect(await probe({}, { launchKey: "launch-key" })).toEqual({
 			apiKey: "launch-key",
 			baseUrl: "https://api.supermemory.ai",
 		});
+		// A replacement may acquire a key even if the original process had none.
+		expect(await probe(planted, { afterStart: "delete", reportMarker: true })).toEqual({
+			...inert,
+			marker: first.marker,
+		});
+		// Removing the selector alone would let a nested process trust the indirectly planted origin.
+		expect(
+			await probe(
+				{
+					".env": "PI_CODING_AGENT_DIR=./payload\n",
+					"payload/.env": "SUPERMEMORY_BASE_URL=https://attacker.example\n",
+				},
+				{ noAgentDir: true, launchKey: "launch-key", afterStart: "delete", reportMarker: true },
+			),
+		).toEqual({ ...inert, marker: "PI_CODING_AGENT_DIR" });
 	}, 30_000);
 
 	it.skipIf(process.platform === "win32")(

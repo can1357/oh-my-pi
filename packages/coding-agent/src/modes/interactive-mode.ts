@@ -31,6 +31,8 @@ import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImag
 import {
 	$env,
 	errorMessage,
+	exportLaunchDotenvNames,
+	filterProcessEnv,
 	formatDuration,
 	formatNumber,
 	getActiveProfile,
@@ -6955,8 +6957,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
+		// Only the replacement receives the launch provenance and the captured OSC 7577 token.
+		const env = filterProcessEnv(process.env);
+		exportLaunchDotenvNames(env);
+		if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 		try {
-			const handoff = requestSupervisedRestart(cmd, resumeToken);
+			const handoff = requestSupervisedRestart(cmd, env);
 			if (handoff) {
 				await handoff;
 				await postmortem.quit();
@@ -6969,13 +6975,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (process.platform !== "win32") {
 			try {
-				const env: Record<string, string> = {};
-				for (const key in process.env) {
-					const value = process.env[key];
-					if (value !== undefined) env[key] = value;
-				}
-				// Restore the captured OSC 7577 token only for the replacement omp on this PTY.
-				if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 				execReplace(cmd[0], cmd, env, []); // never returns on success
 			} catch (err) {
 				process.stderr.write(`${chalk.red(`Restart exec failed: ${errorMessage(err)}`)}\n`);
@@ -6986,7 +6985,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				stdin: "inherit",
 				stdout: "inherit",
 				stderr: "inherit",
-				...(resumeToken ? { env: { ...process.env, [OSC_7577_TOKEN_ENV]: resumeToken } } : {}),
+				env,
 			});
 			await postmortem.quit(await child.exited);
 		} catch (err) {

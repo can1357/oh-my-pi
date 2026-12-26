@@ -25,7 +25,6 @@ import {
 	type SupermemoryForgetResult,
 	SupermemoryHttpError,
 	type SupermemoryMemory,
-	type SupermemoryMemoryMatch,
 	type SupermemorySearchItem,
 } from "./client";
 import type { ConfiguredSupermemoryConfig } from "./config";
@@ -34,8 +33,6 @@ import type { ConfiguredSupermemoryConfig } from "./config";
 const SUPERMEMORY_NOTICE_SOURCE = "Supermemory";
 
 const MAX_RECALL_QUERY_CHARS = 1_000;
-/** Semantic forget queries are limited to 2,000 chars server-side. */
-const MAX_FORGET_QUERY_CHARS = 2_000;
 const MAX_RECALL_ITEM_CHARS = 1_000;
 /** Budget for the escaped lines of one recall block, split evenly between profile and search results. */
 const MAX_RECALL_CHARS = 8_000;
@@ -108,15 +105,9 @@ function closedError(outcome = "memory NOT stored"): Error {
 	return new Error(`Supermemory state is closed after a settings change; ${outcome}. Restart the subagent.`);
 }
 
-/**
- * Outcome of a failed write. On the v5 write routes a namespace needs no prior creation, so 404
- * means the route itself is gone, and 410 Gone says so outright: both are as permanent as a
- * refused body, so they quarantine instead of retrying for days. Mapped here, not in the shared
- * `sendFailure`, which Hindsight also uses.
- */
+/** A missing route (404/410) can be a proxy misconfiguration, not a refusal of the document. */
 function writeFailure(error: unknown): OutboxSendOutcome {
-	const status = error instanceof SupermemoryHttpError ? error.status : undefined;
-	return status === 404 || status === 410 ? "rejected" : sendFailure(error, status);
+	return sendFailure(error, error instanceof SupermemoryHttpError ? error.status : undefined);
 }
 
 /** The run marker (a start or a stop) `entry` holds, if it is one. */
@@ -188,7 +179,6 @@ export interface SupermemorySessionStateApi {
 		dreaming?: SupermemoryDocumentInput["dreaming"],
 	): Promise<SupermemoryDocument>;
 	forgetMemory(id: string, signal?: AbortSignal): Promise<SupermemoryForgetResult>;
-	previewForget(query: string, signal?: AbortSignal): Promise<SupermemoryMemoryMatch[]>;
 	getMemory(id: string, signal?: AbortSignal): Promise<SupermemoryMemory>;
 }
 
@@ -563,15 +553,6 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		if (this.aliasOf) return this.aliasOf.forgetMemory(id, signal);
 		if (this.#disposed) return Promise.reject(closedError());
 		return this.#track(this.#local().client.forgetMemories(this.namespace, [id], signal));
-	}
-
-	/** `memory_edit preview_forget`: memories a semantic forget of `query` would match; changes nothing, so untracked. */
-	previewForget(query: string, signal?: AbortSignal): Promise<SupermemoryMemoryMatch[]> {
-		if (this.aliasOf) return this.aliasOf.previewForget(query, signal);
-		if (this.#disposed) return Promise.reject(closedError("nothing previewed"));
-		// Redact before cutting: a cut inside a token defeats the redactor.
-		const sent = this.#redact(query).slice(0, MAX_FORGET_QUERY_CHARS);
-		return this.#local().client.previewForget(this.namespace, sent, signal);
 	}
 
 	/** `memory://<id>`: one memory with its versions, links and source document. */

@@ -110,6 +110,14 @@ export interface MemoryPromptPreparation {
 	commit(): boolean;
 }
 
+/** Available on the first prompt build, before the backend has started or a session exists. */
+export interface MemoryInstructionOptions {
+	taskDepth?: number;
+	sessionManager?: SessionManager;
+	/** Backend whose state the subagent can alias, if any. */
+	parentMemoryBackend?: MemoryBackendId;
+}
+
 export interface MemoryBackend {
 	readonly id: MemoryBackendId;
 
@@ -131,16 +139,13 @@ export interface MemoryBackend {
 	 * differ for a subagent reads it here, not from its own session state.
 	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
 	 * backend that records per-session state can resume it from the session file.
-	 * `hasParentSupermemoryState` marks a subagent started with a parent Supermemory state to alias.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
 		cwd: string,
 		settings: Settings,
 		session?: AgentSession,
-		taskDepth?: number,
-		sessionManager?: SessionManager,
-		hasParentSupermemoryState?: boolean,
+		options?: MemoryInstructionOptions,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */

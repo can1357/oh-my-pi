@@ -16,8 +16,8 @@ import {
 	loadSupermemoryConfig,
 	resolveSupermemoryNamespace,
 	untrustedSupermemoryEnv,
+	willHaveSupermemoryState,
 } from "./config";
-import { willHaveSupermemoryState } from "../tools/memory-tool-support";
 import { SupermemorySessionState } from "./state";
 
 const NOT_INITIALISED = "Supermemory backend is not initialised for this session.";
@@ -82,17 +82,8 @@ export const supermemoryBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(
-		_agentDir,
-		_cwd,
-		settings,
-		session,
-		taskDepth,
-		_sessionManager,
-		hasParentSupermemoryState,
-	): Promise<string | undefined> {
-		// The instructions accompany the tools: only a session that will hold a state gets them.
-		if (!willHaveSupermemoryState(settings, taskDepth ?? 0, hasParentSupermemoryState === true)) return undefined;
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, options = {}): Promise<string | undefined> {
+		if (!willHaveSupermemoryState(settings, options)) return undefined;
 		const parts = [prompt.render(supermemoryInstructions)];
 		// Only the session's own recall: a subagent does its own `recall` instead of inheriting the parent's.
 		const snippet = session?.getSupermemorySessionState()?.lastRecallSnippet;

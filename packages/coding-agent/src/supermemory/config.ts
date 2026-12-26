@@ -13,9 +13,10 @@
  * Tuning fields read the `supermemory.*` setting handles.
  */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { $env, clamp, launchDotenvNames } from "@oh-my-pi/pi-utils";
+import { $env, launchDotenvNames } from "@oh-my-pi/pi-utils";
 import { resolveEquivalentPath } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { MemoryInstructionOptions } from "../memory-backend/types";
 import {
 	cfgSupermemoryAutoRecall,
 	cfgSupermemoryAutoRetain,
@@ -92,12 +93,21 @@ export function loadSupermemoryConfig(settings: Settings): SupermemoryConfig {
 		scoping: cfgSupermemoryScoping.get(settings),
 		autoRecall: cfgSupermemoryAutoRecall.get(settings),
 		autoRetain: cfgSupermemoryAutoRetain.get(settings),
-		retainEveryNTurns: Math.floor(clamp(cfgSupermemoryRetainEveryNTurns.get(settings), 1, 100)),
-		recallLimit: Math.floor(clamp(cfgSupermemoryRecallLimit.get(settings), 1, 50)),
-		threshold: clamp(cfgSupermemoryThreshold.get(settings), 0, 1),
+		retainEveryNTurns: Math.max(1, Math.min(100, Math.floor(cfgSupermemoryRetainEveryNTurns.get(settings)))),
+		recallLimit: Math.max(1, Math.min(50, Math.floor(cfgSupermemoryRecallLimit.get(settings)))),
+		threshold: Math.max(0, Math.min(1, cfgSupermemoryThreshold.get(settings))),
 		searchMode: cfgSupermemorySearchMode.get(settings),
-		recallTimeoutMs: Math.floor(clamp(cfgSupermemoryRecallTimeoutMs.get(settings), 500, 60_000)),
+		recallTimeoutMs: Math.max(500, Math.min(60_000, Math.floor(cfgSupermemoryRecallTimeoutMs.get(settings)))),
 	};
+}
+
+/** Workers must alias a parent state: only the main thread can trust launch-time configuration. */
+export function willHaveSupermemoryState(
+	settings: Settings,
+	context: Pick<MemoryInstructionOptions, "taskDepth" | "parentMemoryBackend">,
+): boolean {
+	if ((context.taskDepth ?? 0) > 0 && context.parentMemoryBackend === "supermemory") return true;
+	return Bun.isMainThread && isSupermemoryConfigured(loadSupermemoryConfig(settings));
 }
 
 /** Whether there is an API key, an accepted base URL to send it to, and no rejected namespace override. */

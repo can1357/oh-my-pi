@@ -115,7 +115,6 @@ export class RemoteSupermemorySessionState
 		enqueueRetain: "call",
 		save: "call",
 		forgetMemory: "call",
-		previewForget: "call",
 		getMemory: "call",
 	})
 	implements SupermemorySessionStateApi {}

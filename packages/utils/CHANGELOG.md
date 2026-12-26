@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-
 ### Added
 
+- Added `launchDotenvNames` and `exportLaunchDotenvNames` to keep project-defined Supermemory settings untrusted across directory changes and restarts ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24

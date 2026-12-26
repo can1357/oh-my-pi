@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
@@ -1159,6 +1160,12 @@ describe("Mnemopi backend lifecycle", () => {
 });
 
 describe("Mnemopi recall, reflect, and edit", () => {
+	it("rejects id-less edits and semantic deletion at schema validation", () => {
+		const { parameters } = MemoryEditTool.createIf(mnemopiSession())!;
+		expect(parameters({ op: "forget" })).toBeInstanceOf(type.errors);
+		expect(parameters({ op: "preview_forget", id: "m1", query: "old facts" })).toBeInstanceOf(type.errors);
+	});
+
 	it("tolerates a failing scoped recall target but surfaces the failure when every target fails", async () => {
 		const [project, shared] = registerMnemopiState(taggedConfig()).getScopedRecallTargets();
 		const failure = new TypeError("mmrRerankIndices is not a function");
@@ -1256,26 +1263,4 @@ describe("Mnemopi recall, reflect, and edit", () => {
 			expect(textOf(missing)).toContain("not found");
 		},
 	);
-
-	it("memory_edit rejects id-less forget, invalidate and update before touching the banks", async () => {
-		const edit = vi.spyOn(registerMnemopiState(), "editScopedMemory");
-		const tool = MemoryEditTool.createIf(mnemopiSession())!;
-		for (const op of ["forget", "invalidate", "update"] as const) {
-			await expect(tool.execute("call", { op, content: "x" })).rejects.toThrow(`memory_edit ${op} requires id.`);
-		}
-		expect(edit).not.toHaveBeenCalled();
-	});
-
-	it("memory_edit rejects preview_forget, naming recall then forget by id, and changes nothing", async () => {
-		const state = registerMnemopiState();
-		const session = mnemopiSession();
-		await retain(session, [{ content: "old build server runs on port 9000" }]);
-
-		await expect(
-			MemoryEditTool.createIf(session)!.execute("call", { op: "preview_forget", query: "old build server" }),
-		).rejects.toThrow("preview_forget is only available with Supermemory. Use `recall` to find the memories");
-		expect((await state.recallResultsScoped("build server")).map(memory => memory.content)).toContain(
-			"old build server runs on port 9000",
-		);
-	});
 });

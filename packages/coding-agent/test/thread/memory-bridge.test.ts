@@ -157,7 +157,7 @@ describe("memory thread service", () => {
 		}
 	});
 
-	it("lands a worker Supermemory alias's retain in main's outbox, maps a remote per-id forget error, and previews and reads through main", async () => {
+	it("lands a worker Supermemory alias's retain in main's outbox, maps a remote per-id forget error, and reads through main", async () => {
 		const requests: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
 		using server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -168,9 +168,6 @@ describe("memory thread service", () => {
 				requests.push({ method: request.method, path: pathname, body });
 				// Documents stay undelivered so the write is observable in the outbox; forgets find nothing.
 				if (pathname.endsWith("/document")) return Response.json({}, { status: 503 });
-				if (pathname.endsWith("/memories/semantic")) {
-					return Response.json({ count: 1, matches: [{ id: "mem-9", memory: "old build on 9000" }], errors: [] });
-				}
 				if (pathname.endsWith("/memories/mem-1")) {
 					return Response.json({
 						id: "mem-1",
@@ -226,7 +223,6 @@ describe("memory thread service", () => {
 				namespace: "omp-global",
 				retained: "1 memory queued.",
 				editError: "Memory missing was not found in namespace omp-global.",
-				previewed: expect.stringContaining("- old build on 9000 (id: mem-9)"),
 				updated: expect.stringContaining("HTTP 503"),
 				memoryRead: "build on 9100 <- mem-0",
 				missingStatus: 404,
@@ -238,7 +234,6 @@ describe("memory thread service", () => {
 			const once = requests.filter(request => !delivered.includes(request));
 			expect(once.map(request => `${request.method} ${request.path}`).sort()).toEqual([
 				"DELETE /ns/omp-global/memories",
-				"DELETE /ns/omp-global/memories/semantic",
 				"GET /ns/omp-global/memories/mem-1",
 				"GET /ns/omp-global/memories/missing",
 			]);
@@ -246,10 +241,6 @@ describe("memory thread service", () => {
 			expect(
 				once.filter(request => request.path === "/ns/omp-global/memories").map(request => request.body),
 			).toEqual([{ ids: ["missing"] }]);
-			expect(requests.find(request => request.path.endsWith("/semantic"))?.body).toEqual({
-				query: "old build",
-				dryRun: true,
-			});
 			expect(requests.find(request => request.body.content === "worker fact")?.body).toMatchObject({
 				content: "worker fact",
 				metadata: { source: "coding-agent-retain" },

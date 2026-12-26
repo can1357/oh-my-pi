@@ -3,7 +3,7 @@
  * the bearer token never follows one. Error messages carry only the endpoint outcome (HTTP status,
  * timeout, cancellation) — never the API key, request body, or response body.
  */
-import { asRecord, nonEmptyString } from "@oh-my-pi/pi-utils";
+import { asRecord, stringProperty } from "@oh-my-pi/pi-utils";
 import { withTimeoutSignal } from "../utils/fetch-timeout";
 import type { SupermemorySearchMode } from "./config";
 
@@ -32,12 +32,6 @@ export interface SupermemoryProfileFact {
 export interface SupermemoryProfile {
 	static: SupermemoryProfileFact[];
 	dynamic: SupermemoryProfileFact[];
-}
-
-/** A memory matched by a semantic forget preview. */
-export interface SupermemoryMemoryMatch {
-	id: string;
-	memory: string;
 }
 
 /** An earlier/later version or linked memory of a {@link SupermemoryMemory}. */
@@ -122,7 +116,7 @@ function relatedMemories(value: unknown): SupermemoryRelatedMemory[] {
 	return value.flatMap(raw => {
 		const item = asRecord(raw);
 		if (!item || typeof item.id !== "string" || typeof item.memory !== "string") return [];
-		return [{ id: item.id, memory: item.memory, relation: nonEmptyString(item.relation) }];
+		return [{ id: item.id, memory: item.memory, relation: stringProperty(item, "relation") || undefined }];
 	});
 }
 
@@ -208,22 +202,6 @@ export class SupermemoryClient {
 		return { matches, errors };
 	}
 
-	/**
-	 * Previews a semantic forget (`dryRun: true`, at most 100 matches): changes nothing. A real
-	 * forget goes through {@link forgetMemories} with reviewed ids, so the set cannot drift.
-	 */
-	async previewForget(namespace: string, query: string, signal?: AbortSignal): Promise<SupermemoryMemoryMatch[]> {
-		const body = { query, dryRun: true };
-		const matches = asRecord(await this.#request("DELETE", namespace, "memories/semantic", body, signal))?.matches;
-		if (!Array.isArray(matches)) throw new Error("Supermemory returned an invalid forget preview response.");
-		return matches.flatMap(raw => {
-			const item = asRecord(raw);
-			return item && typeof item.id === "string" && typeof item.memory === "string"
-				? [{ id: item.id, memory: item.memory }]
-				: [];
-		});
-	}
-
 	/** One memory with its versions, links and source document; HTTP 404 when it does not exist. */
 	async getMemory(namespace: string, id: string, signal?: AbortSignal): Promise<SupermemoryMemory> {
 		const resource = `memories/${encodeURIComponent(id)}?include=related,documents&relatedLimit=10`;
@@ -231,7 +209,7 @@ export class SupermemoryClient {
 		if (!object || typeof object.id !== "string" || typeof object.memory !== "string") {
 			throw new Error("Supermemory returned an invalid memory response.");
 		}
-		const system = asRecord(object.system);
+		const system = asRecord(object.system) ?? {};
 		const included = asRecord(object.included);
 		const related = asRecord(included?.related);
 		const document = asRecord(included?.document);
@@ -244,14 +222,18 @@ export class SupermemoryClient {
 			isLatest: object.isLatest === true,
 			isForgotten: object.isForgotten === true,
 			version: typeof object.version === "number" ? object.version : undefined,
-			createdAt: nonEmptyString(system?.createdAt),
-			updatedAt: nonEmptyString(system?.updatedAt),
+			createdAt: stringProperty(system, "createdAt") || undefined,
+			updatedAt: stringProperty(system, "updatedAt") || undefined,
 			parents: relatedMemories(related?.parents),
 			children: relatedMemories(related?.children),
 			siblings: relatedMemories(related?.siblings),
 			document:
 				document && typeof document.id === "string"
-					? { id: document.id, title: nonEmptyString(document.title), summary: nonEmptyString(document.summary) }
+					? {
+							id: document.id,
+							title: stringProperty(document, "title") || undefined,
+							summary: stringProperty(document, "summary") || undefined,
+						}
 					: undefined,
 		};
 	}

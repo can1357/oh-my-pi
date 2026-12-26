@@ -56,7 +56,6 @@ import type {
 	SupermemoryDocumentInput,
 	SupermemoryForgetResult,
 	SupermemoryMemory,
-	SupermemoryMemoryMatch,
 	SupermemorySearchItem,
 } from "../../supermemory/client";
 import type { SupermemoryRetainInput, SupermemorySessionStateApi } from "../../supermemory/state";
@@ -162,6 +161,5 @@ export type SupermemorySessionStateProtocol = {
 		SupermemoryDocument
 	>;
 	forgetMemory: RpcMethod<[id: string, signal?: AbortSignal], SupermemoryForgetResult>;
-	previewForget: RpcMethod<[query: string, signal?: AbortSignal], SupermemoryMemoryMatch[]>;
 	getMemory: RpcMethod<[id: string, signal?: AbortSignal], SupermemoryMemory>;
 };

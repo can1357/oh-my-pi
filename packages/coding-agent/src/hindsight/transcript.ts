@@ -135,21 +135,6 @@ function extractAssistantText(msg: AssistantMessage): string {
 	return parts.join("\n");
 }
 
-/** Reduce arbitrary AgentMessages (e.g. the messages a compaction summarizes) into the flat-text shape. */
-export function flattenMessagesForRecall(messages: AgentMessage[]): HindsightMessage[] {
-	const out: HindsightMessage[] = [];
-	for (const msg of messages) {
-		if (msg.role === "user") {
-			const content = extractUserText(msg);
-			if (hasSubstantiveContent(content)) out.push({ role: "user", content });
-		} else if (msg.role === "assistant") {
-			const content = extractAssistantText(msg);
-			if (hasSubstantiveContent(content)) out.push({ role: "assistant", content });
-		}
-	}
-	return out;
-}
-
 /** Text of the latest substantive user turn in `messages`, counting a user-invoked `/skill:` or collab prompt. */
 export function latestUserTurnText(messages: readonly AgentMessage[]): string | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {

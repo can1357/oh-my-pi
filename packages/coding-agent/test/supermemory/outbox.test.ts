@@ -111,36 +111,39 @@ async function eventFiles(): Promise<string[]> {
 }
 
 describe("Supermemory retain outbox", () => {
-	it("keeps a memory through a failing server and delivers it once, under one document id, from a later session", async () => {
-		status = 503;
-		const first = await startSession();
-		const args = { items: [{ content: `durable fact with ${API_KEY}`, context: "review" }] };
-		const result = await first.tool.execute("call-1", args);
-		expect(result.content[0]).toEqual({ type: "text", text: "1 memory queued." });
-		await first.state.drainOutbox();
-		const [file] = await eventFiles();
-		expect(await Bun.file(file).text()).not.toContain(API_KEY);
-		// A retried tool call queues nothing new.
-		await first.tool.execute("call-1", args);
-		expect(await eventFiles()).toHaveLength(1);
-		expect(first.notices.join(" ")).toContain("1 memory kept in the Supermemory outbox");
-		await first.state.dispose();
+	it.each([404, 410, 503])(
+		"keeps a memory after HTTP %d and delivers it under the same id from a later session",
+		async failure => {
+			status = failure;
+			const first = await startSession();
+			const args = { items: [{ content: `durable fact with ${API_KEY}`, context: "review" }] };
+			const result = await first.tool.execute("call-1", args);
+			expect(result.content[0]).toEqual({ type: "text", text: "1 memory queued." });
+			await first.state.drainOutbox();
+			expect(first.notices.join(" ")).toContain("1 memory kept in the Supermemory outbox");
+			const [file] = await eventFiles();
+			expect(await Bun.file(file).text()).not.toContain(API_KEY);
+			// A retried tool call queues nothing new.
+			await first.tool.execute("call-1", args);
+			expect(await eventFiles()).toHaveLength(1);
+			await first.state.dispose();
 
-		status = 200;
-		const next = await startSession();
-		// Startup's own delivery, not a drain the test starts.
-		await next.state.flush();
-		expect(await eventFiles()).toEqual([]);
-		const delivered = requests.at(-1)!;
-		expect(new Set(requests.map(request => request.id))).toEqual(new Set([delivered.id]));
-		expect(delivered.id).toBe(path.basename(file, ".json"));
-		expect(delivered.path).toBe("/ns/omp-outbox-test/document");
-		expect(delivered.content).not.toContain(API_KEY);
-		expect(delivered.metadata).toMatchObject({ source: "coding-agent-retain", context: "review" });
-		const sent = requests.length;
-		await next.state.drainOutbox();
-		expect(requests).toHaveLength(sent);
-	});
+			status = 200;
+			const next = await startSession();
+			// Startup's own delivery, not a drain the test starts.
+			await next.state.flush();
+			expect(await eventFiles()).toEqual([]);
+			const delivered = requests.at(-1)!;
+			expect(new Set(requests.map(request => request.id))).toEqual(new Set([delivered.id]));
+			expect(delivered.id).toBe(path.basename(file, ".json"));
+			expect(delivered.path).toBe("/ns/omp-outbox-test/document");
+			expect(delivered.content).not.toContain(API_KEY);
+			expect(delivered.metadata).toMatchObject({ source: "coding-agent-retain", context: "review" });
+			const sent = requests.length;
+			await next.state.drainOutbox();
+			expect(requests).toHaveLength(sent);
+		},
+	);
 
 	it("stores no copy of the API key that only appears once terminal styling is stripped", async () => {
 		status = 503;
@@ -154,7 +157,7 @@ describe("Supermemory retain outbox", () => {
 		expect(JSON.parse(stored).content).toBe("copied [REDACTED] from a terminal");
 	});
 
-	it.each([422, 410, 404])("quarantines a memory the server refuses (HTTP %d) and never resends it", async refused => {
+	it.each([400, 413, 422])("quarantines a memory the server refuses (HTTP %d) and never resends it", async refused => {
 		status = refused;
 		const { tool, state, notices } = await startSession();
 		await tool.execute("refused", { items: [{ content: "invalid server input" }] });

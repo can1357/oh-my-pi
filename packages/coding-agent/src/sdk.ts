@@ -3119,7 +3119,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
-			hasParentSupermemoryState: options.parentSupermemorySessionState !== undefined,
+			parentMemoryBackend: options.parentSupermemorySessionState
+				? "supermemory"
+				: options.parentMnemopiSessionState
+					? "mnemopi"
+					: options.parentHindsightSessionState
+						? "hindsight"
+						: undefined,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
@@ -5066,15 +5072,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const memoryInstructions = memoryBackend
-				? await memoryBackend.buildDeveloperInstructions(
-						agentDir,
-						sessionManager.getCwd(),
-						settings,
-						session,
+				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
 						taskDepth,
 						sessionManager,
-						toolSession.hasParentSupermemoryState,
-					)
+						parentMemoryBackend: toolSession.parentMemoryBackend,
+					})
 				: undefined;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
