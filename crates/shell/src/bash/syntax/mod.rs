@@ -47,6 +47,7 @@
 mod ast;
 mod features;
 mod json;
+mod literal;
 mod parser;
 mod print;
 mod span;
@@ -70,6 +71,7 @@ pub use crate::bash::syntax::{
 	},
 };
 pub(crate) use crate::bash::syntax::{
+	literal::{command_value, literal},
 	parser::{MAX_NESTING, RESERVED_WORDS},
 	print::zsh_text,
 	util::ansi_decode_all,

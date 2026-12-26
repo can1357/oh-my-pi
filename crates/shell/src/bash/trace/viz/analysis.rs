@@ -79,29 +79,8 @@ pub struct Variable {
 	pub setter: Option<NodeKey>,
 }
 
-/// Quote removal only: expansions, translations and unquoted tilde are not
-/// literals.
-pub fn literal(word: Word<'_>) -> Option<String> {
-	let mut out = Vec::new();
-	append_literal(word.parts(), false, &mut out)?;
-	String::from_utf8(out).ok()
-}
-
-fn append_literal(parts: Seq<'_, WordPart<'_>>, quoted: bool, out: &mut Vec<u8>) -> Option<()> {
-	for part in parts {
-		match part.get() {
-			Part::Lit(bytes) if quoted || !bytes.contains(&b'~') => out.extend_from_slice(bytes),
-			Part::Escaped(bytes) | Part::SQuote(bytes) => out.extend_from_slice(bytes),
-			Part::DQuote(parts) => append_literal(parts, true, out)?,
-			Part::AnsiC(bytes) if !quoted => {
-				let decoded = crate::bash::syntax::ansi_decode_all(bytes);
-				out.extend_from_slice(decoded.split(|b| *b == 0).next().unwrap_or_default());
-			},
-			_ => return None,
-		}
-	}
-	Some(())
-}
+// The shared quote-removal helper; `append_tail` below reads the same parts.
+pub(crate) use crate::bash::syntax::literal;
 
 /// The literal text `word` ends with (`"$dir/main.rs"` → `/main.rs`): enough
 /// to tell a file's extension when the rest expands at run time.

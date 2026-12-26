@@ -76,16 +76,20 @@ struct DecodedWord {
 	has_unquoted_glob: bool,
 }
 
-const fn dialect_features(dialect: ApprovalDialect) -> Features {
-	match dialect {
-		ApprovalDialect::Bash => Features::NONE,
-		ApprovalDialect::Zsh => Features::from_bits(
-			Features::ZSH.bits()
-				| Features::ZSH_SHORT_LOOPS.bits()
-				| Features::ZSH_SHORT_REPEAT.bits()
-				| Features::ZSH_MULTI_FUNC_DEF.bits()
-				| Features::ZSH_INTERACTIVE_COMMENTS.bits(),
-		),
+impl ApprovalDialect {
+	/// The parser features of this dialect, for every native command walk that
+	/// must read a script the way the configured shell does.
+	pub const fn features(self) -> Features {
+		match self {
+			Self::Bash => Features::NONE,
+			Self::Zsh => Features::from_bits(
+				Features::ZSH.bits()
+					| Features::ZSH_SHORT_LOOPS.bits()
+					| Features::ZSH_SHORT_REPEAT.bits()
+					| Features::ZSH_MULTI_FUNC_DEF.bits()
+					| Features::ZSH_INTERACTIVE_COMMENTS.bits(),
+			),
+		}
 	}
 }
 
@@ -927,98 +931,34 @@ impl SegmentCollector {
 			self.incomplete = true;
 			return;
 		}
-		let bytes = word_src.as_bytes();
-		let mut i = 0usize;
-		let mut quotes = QuoteState::new(in_heredoc);
-
-		while i < bytes.len() {
-			if quotes.advance(bytes, &mut i) {
-				continue;
-			}
-			let b = bytes[i];
-			if b == b'`' {
-				let start = i + 1;
-				let mut j = start;
-				while j < bytes.len() {
-					if bytes[j] == b'\\' && j + 1 < bytes.len() {
-						j += 2;
-						continue;
-					}
-					if bytes[j] == b'`' {
-						break;
-					}
-					j += 1;
-				}
-				if j < bytes.len() {
-					let unescaped = unescape_backtick(&bytes[start..j], quotes.in_dquote);
-					if let Ok(inner) = core::str::from_utf8(&unescaped) {
-						self.parse_nested_sub(inner, depth);
-					} else {
-						self.incomplete = true;
-					}
-					i = j + 1;
-					continue;
-				}
-				self.incomplete = true;
-				return;
-			}
-			let is_paren_sub = bytes.get(i + 1) == Some(&b'(')
-				&& (b == b'$' || (!in_heredoc && !quotes.in_dquote && matches!(b, b'<' | b'>' | b'=')));
-			if is_paren_sub {
-				let start = i + 2;
-				let Some(mut end) = find_matching_delim(bytes, start, b'(', b')') else {
+		scan_zsh_nested_subs(word_src.as_bytes(), self.features, in_heredoc, &mut |sub| match sub {
+			ZshNestedSub::Parsed { program, slice, .. } => {
+				if let Ok(inner) = core::str::from_utf8(slice) {
+					self.collect_program(&program, inner, depth);
+				} else {
 					self.incomplete = true;
-					return;
-				};
-				if b == b'$'
-					&& bytes.get(start) == Some(&b'(')
-					&& end > start + 1
-					&& bytes.get(end - 1) == Some(&b')')
-					&& find_matching_delim(bytes, start + 1, b'(', b')') == Some(end - 1)
-				{
-					if let Ok(inner_arith) = core::str::from_utf8(&bytes[start + 1..end - 1]) {
-						self.collect_nested_subs(inner_arith, depth + 1, false);
-					}
-					i = end + 1;
-					continue;
 				}
-				let mut parsed = false;
-				for _ in 0..8 {
-					if let Ok(inner) = core::str::from_utf8(&bytes[start..end])
-						&& let Ok(sub_prog) = parse_all(inner.as_bytes(), self.features)
-					{
-						self.collect_program(&sub_prog, inner, depth);
-						parsed = true;
-						break;
-					}
-					let Some(next_end) = find_matching_delim(bytes, end + 1, b'(', b')') else {
-						break;
-					};
-					end = next_end;
+			},
+			ZshNestedSub::Slice { slice, .. } => {
+				if let Ok(inner) = core::str::from_utf8(slice) {
+					self.parse_nested_sub(inner, depth);
 				}
-				if !parsed {
-					self.record_unparsed(&bytes[start..end]);
+			},
+			ZshNestedSub::Backtick { unescaped, .. } => {
+				if let Ok(inner) = core::str::from_utf8(&unescaped) {
+					self.parse_nested_sub(inner, depth);
+				} else {
+					self.incomplete = true;
 				}
-				i = end + 1;
-				continue;
-			}
-			if b == b'$'
-				&& bytes.get(i + 1) == Some(&b'{')
-				&& bytes.get(i + 2).is_some_and(u8::is_ascii_whitespace)
-			{
-				let start = i + 3;
-				if let Some(end) = find_matching_delim(bytes, start, b'{', b'}') {
-					if let Ok(inner) = core::str::from_utf8(&bytes[start..end]) {
-						self.parse_nested_sub(inner, depth);
-					}
-					i = end + 1;
-					continue;
+			},
+			ZshNestedSub::Arith { slice, .. } => {
+				if let Ok(inner_arith) = core::str::from_utf8(slice) {
+					self.collect_nested_subs(inner_arith, depth + 1, false);
 				}
-				self.incomplete = true;
-				return;
-			}
-			i += 1;
-		}
+			},
+			ZshNestedSub::Unparsed(slice) => self.record_unparsed(slice),
+			ZshNestedSub::Incomplete => self.incomplete = true,
+		});
 	}
 
 	fn parse_nested_sub(&mut self, inner: &str, depth: usize) {
@@ -1040,13 +980,17 @@ impl SegmentCollector {
 	}
 }
 
+const fn is_backtick_escape(next: u8, in_dquote: bool) -> bool {
+	matches!(next, b'$' | b'`' | b'\\') || (in_dquote && next == b'"')
+}
+
 fn unescape_backtick(bytes: &[u8], in_dquote: bool) -> Vec<u8> {
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut i = 0usize;
 	while i < bytes.len() {
 		if bytes[i] == b'\\'
 			&& let Some(&next) = bytes.get(i + 1)
-			&& (matches!(next, b'$' | b'`' | b'\\') || (in_dquote && next == b'"'))
+			&& is_backtick_escape(next, in_dquote)
 		{
 			out.push(next);
 			i += 2;
@@ -1056,6 +1000,26 @@ fn unescape_backtick(bytes: &[u8], in_dquote: bool) -> Vec<u8> {
 		i += 1;
 	}
 	out
+}
+
+/// Source byte offset inside `bytes` for each byte produced by
+/// [`unescape_backtick`].
+pub(crate) fn backtick_unescape_offsets(bytes: &[u8], in_dquote: bool) -> Vec<u32> {
+	let mut offsets = Vec::with_capacity(bytes.len() + 1);
+	let mut i = 0usize;
+	while i < bytes.len() {
+		offsets.push(i as u32);
+		if bytes[i] == b'\\'
+			&& let Some(&next) = bytes.get(i + 1)
+			&& is_backtick_escape(next, in_dquote)
+		{
+			i += 2;
+			continue;
+		}
+		i += 1;
+	}
+	offsets.push(bytes.len() as u32);
+	offsets
 }
 
 struct QuoteState {
@@ -1117,7 +1081,7 @@ impl QuoteState {
 	}
 }
 
-const fn zsh_has_nested_sub(bytes: &[u8]) -> bool {
+pub(crate) const fn zsh_has_nested_sub(bytes: &[u8]) -> bool {
 	let mut i = 0usize;
 	while i < bytes.len() {
 		let c = bytes[i];
@@ -1140,6 +1104,114 @@ const fn zsh_has_nested_sub(bytes: &[u8]) -> bool {
 		i += 1;
 	}
 	false
+}
+
+pub(crate) enum ZshNestedSub<'a> {
+	Parsed { offset: usize, slice: &'a [u8], program: Program },
+	Slice { offset: usize, slice: &'a [u8] },
+	Backtick { offset: usize, raw: &'a [u8], unescaped: Vec<u8>, in_dquote: bool },
+	Arith { offset: usize, slice: &'a [u8] },
+	Unparsed(&'a [u8]),
+	Incomplete,
+}
+
+/// Scans top-level nested substitutions (`$(…)`, `<(…)`, `>(…)`, `=(…)`,
+/// `${ … }`, `` `…` ``, and nested `$((…))`) inside zsh source bytes, shared by
+/// approval analysis and launcher word walking.
+pub(crate) fn scan_zsh_nested_subs<'a>(
+	bytes: &'a [u8],
+	features: Features,
+	in_heredoc: bool,
+	visit: &mut impl FnMut(ZshNestedSub<'a>),
+) {
+	let mut i = 0usize;
+	let mut quotes = QuoteState::new(in_heredoc);
+
+	while i < bytes.len() {
+		if quotes.advance(bytes, &mut i) {
+			continue;
+		}
+		let b = bytes[i];
+		if b == b'`' {
+			let start = i + 1;
+			let mut j = start;
+			while j < bytes.len() {
+				if bytes[j] == b'\\' && j + 1 < bytes.len() {
+					j += 2;
+					continue;
+				}
+				if bytes[j] == b'`' {
+					break;
+				}
+				j += 1;
+			}
+			if j < bytes.len() {
+				let raw = &bytes[start..j];
+				let unescaped = unescape_backtick(raw, quotes.in_dquote);
+				visit(ZshNestedSub::Backtick {
+					offset: start,
+					raw,
+					unescaped,
+					in_dquote: quotes.in_dquote,
+				});
+				i = j + 1;
+				continue;
+			}
+			visit(ZshNestedSub::Incomplete);
+			return;
+		}
+		let is_paren_sub = bytes.get(i + 1) == Some(&b'(')
+			&& (b == b'$' || (!in_heredoc && !quotes.in_dquote && matches!(b, b'<' | b'>' | b'=')));
+		if is_paren_sub {
+			let start = i + 2;
+			let Some(mut end) = find_matching_delim(bytes, start, b'(', b')') else {
+				visit(ZshNestedSub::Incomplete);
+				return;
+			};
+			if b == b'$'
+				&& bytes.get(start) == Some(&b'(')
+				&& end > start + 1
+				&& bytes.get(end - 1) == Some(&b')')
+				&& find_matching_delim(bytes, start + 1, b'(', b')') == Some(end - 1)
+			{
+				visit(ZshNestedSub::Arith { offset: start + 1, slice: &bytes[start + 1..end - 1] });
+				i = end + 1;
+				continue;
+			}
+			let mut parsed = false;
+			for _ in 0..8 {
+				let slice = &bytes[start..end];
+				if let Ok(program) = parse_all(slice, features) {
+					visit(ZshNestedSub::Parsed { offset: start, slice, program });
+					parsed = true;
+					break;
+				}
+				let Some(next_end) = find_matching_delim(bytes, end + 1, b'(', b')') else {
+					break;
+				};
+				end = next_end;
+			}
+			if !parsed {
+				visit(ZshNestedSub::Unparsed(&bytes[start..end]));
+			}
+			i = end + 1;
+			continue;
+		}
+		if b == b'$'
+			&& bytes.get(i + 1) == Some(&b'{')
+			&& bytes.get(i + 2).is_some_and(u8::is_ascii_whitespace)
+		{
+			let start = i + 3;
+			if let Some(end) = find_matching_delim(bytes, start, b'{', b'}') {
+				visit(ZshNestedSub::Slice { offset: start, slice: &bytes[start..end] });
+				i = end + 1;
+				continue;
+			}
+			visit(ZshNestedSub::Incomplete);
+			return;
+		}
+		i += 1;
+	}
 }
 
 const fn find_matching_delim(bytes: &[u8], mut i: usize, open: u8, close: u8) -> Option<usize> {
@@ -1167,7 +1239,7 @@ const fn find_matching_delim(bytes: &[u8], mut i: usize, open: u8, close: u8) ->
 #[must_use]
 pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApprovalAnalysis {
 	let has_control_chars = command.bytes().any(is_control_byte);
-	let features = dialect_features(dialect);
+	let features = dialect.features();
 	let Ok(program) = parse_all(command.as_bytes(), features) else {
 		return BashApprovalAnalysis {
 			valid: false,
