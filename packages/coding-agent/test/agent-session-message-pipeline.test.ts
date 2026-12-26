@@ -1020,7 +1020,7 @@ describe("AgentSession message pipeline", () => {
 			description: "A red square.",
 		});
 		const session = makeSession({
-			model: testModel({ api: "anthropic", input: [...input] }),
+			model: testModel({ api: "anthropic", input: [...input], contextWindow: 200_000 }),
 			agentOptions: { transformProviderContext: descriptions.transform },
 			settings,
 			modelRegistry,

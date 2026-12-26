@@ -132,23 +132,24 @@ function toolFragments(tools: readonly Tool[]): string[] {
 	return fragments;
 }
 
-function withMargin(localTokens: number): number {
+/** A local count padded for tokenizer error ({@link PROMPT_ESTIMATE_MARGIN_DIVISOR}). */
+export function withEstimateMargin(localTokens: number): number {
 	return localTokens + Math.ceil(localTokens / PROMPT_ESTIMATE_MARGIN_DIVISOR);
 }
 
 /** Provider-anchored prompt size; falls back to a full local count when nothing anchors. */
-function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
+export function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
 	const { messages } = context;
 	const anchor = findRequestUsageAnchor(messages);
 	if (!anchor) {
-		return withMargin(countContextTokens(context, tokenizer)) + messages.length * MESSAGE_FRAMING_TOKENS;
+		return withEstimateMargin(countContextTokens(context, tokenizer)) + messages.length * MESSAGE_FRAMING_TOKENS;
 	}
 	const tailStart = usageTailStart(messages, anchor.index);
 	let tail = 0;
 	for (let index = tailStart; index < messages.length; index++) {
 		tail += tokenizer.countMessage(messages[index]);
 	}
-	return anchor.tokens + withMargin(tail) + (messages.length - tailStart) * MESSAGE_FRAMING_TOKENS;
+	return anchor.tokens + withEstimateMargin(tail) + (messages.length - tailStart) * MESSAGE_FRAMING_TOKENS;
 }
 
 function countContextTokens(context: Context, tokenizer: Tokenizer): number {
