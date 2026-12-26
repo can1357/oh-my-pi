@@ -538,6 +538,7 @@ export class Agent {
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#onModelCallDispatch?: () => void;
+	#waitForSaves?: AgentLoopConfig["waitForSaves"];
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1517,6 +1518,11 @@ export class Agent {
 		this.#onModelCallDispatch = fn;
 	}
 
+	/** Install the wait for saved history before model requests and tool runs; see {@link AgentLoopConfig.waitForSaves}. */
+	setWaitForSaves(fn: AgentLoopConfig["waitForSaves"]): void {
+		this.#waitForSaves = fn;
+	}
+
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
@@ -2425,6 +2431,7 @@ export class Agent {
 				this.#noteDispatchedContext(context);
 				this.#onModelCallDispatch?.();
 			},
+			waitForSaves: this.#waitForSaves,
 			getWireTools: requested => {
 				if (!requestWire) return this.#wireToolsFor(requested);
 				const wire = requestWire.wire;

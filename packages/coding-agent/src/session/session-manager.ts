@@ -74,6 +74,7 @@ import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
+	COMMITTED_HEAD_CUSTOM_TYPE,
 	type CompactionEntry,
 	type CredentialPinEntry,
 	CURRENT_SESSION_VERSION,
@@ -693,6 +694,8 @@ export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
 	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
+	/** Ids of the `committed-head` entries another one names in `withdraws`, on any branch. */
+	#withdrawnHeads = new Set<string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
@@ -732,6 +735,7 @@ export class SessionEntryIndex {
 		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
+		this.#withdrawnHeads.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
@@ -783,6 +787,13 @@ export class SessionEntryIndex {
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
 			else this.#labels.delete(entry.targetId);
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === COMMITTED_HEAD_CUSTOM_TYPE &&
+			isRecord(entry.data) &&
+			typeof entry.data.withdraws === "string"
+		) {
+			this.#withdrawnHeads.add(entry.data.withdraws);
 		}
 
 		const usage = entryUsage(entry);
@@ -810,6 +821,10 @@ export class SessionEntryIndex {
 
 	get(id: string): SessionEntry | undefined {
 		return this.#entriesById.get(id);
+	}
+
+	isWithdrawnHead(id: string): boolean {
+		return this.#withdrawnHeads.has(id);
 	}
 
 	/**
@@ -1426,6 +1441,8 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
+	/** The newest title change until its entry is saved or its failure was reported; never rejects. */
+	#titleSave: Promise<void> | undefined;
 	/** Observer notifications withheld until their entries are proven durable. */
 	#pendingDurabilityNotifications: SessionEntry[] = [];
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
@@ -2358,13 +2375,14 @@ export class SessionManager {
 	 * cannot open a fresh writer that the pending replacement would then detach
 	 * from the current JSONL path. A `commitGuard` also prevents a superseding
 	 * synchronous rewrite from being overwritten by the stale body serialized
-	 * before it ran.
+	 * before it ran. Returns whether this call published the body.
 	 */
-	async #rewriteAtomically(): Promise<void> {
-		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#released) return;
+	async #rewriteAtomically(): Promise<boolean> {
+		if (!this.#persist || !this.#sessionFile) return false;
+		if (this.#released) return false;
 
 		const startEpoch = this.#diskEpoch;
+		let published = false;
 		await this.#scheduleDiskWork(
 			async () => {
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
@@ -2372,10 +2390,12 @@ export class SessionManager {
 					this.#materializeBreadcrumb();
 					this.#rewriteRequired = false;
 					this.#hasTitleSlot = true;
+					published = true;
 				}
 			},
 			{ epoch: startEpoch },
 		);
+		return published;
 	}
 
 	/**
@@ -2530,8 +2550,8 @@ export class SessionManager {
 		}
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
-		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// message or someone forces creation, as the first model request does, so
+		// sessions that never ask a model never create a file.
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
@@ -3270,6 +3290,8 @@ export class SessionManager {
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 
+		// An entry recorded while the target loaded opened a writer on the previous file.
+		this.#closeWriterEventually();
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
@@ -3886,7 +3908,10 @@ export class SessionManager {
 				batch.collecting = false;
 			}
 			if (batch.appendOnly) await this.flush();
-			else await this.#rewriteAtomically();
+			else {
+				// An entry recorded after the last pass read the journal, while the batch is still open, needs another.
+				while ((await this.#rewriteAtomically()) && this.#atomicRewriteDirty);
+			}
 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -3915,7 +3940,9 @@ export class SessionManager {
 						}
 					}
 				}
-				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				// As above: an entry can be recorded between the repair's last pass and the end of the batch.
+				do await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				while (this.#atomicRewriteDirty && !this.#released);
 			} catch (repairError) {
 				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 				this.#pendingDurabilityNotifications.push(...retainedNotifications);
@@ -3946,6 +3973,36 @@ export class SessionManager {
 			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			this.#notifyDurableEntries();
 		});
+	}
+
+	/**
+	 * Resolves once every entry recorded so far is in the store, or its failure was reported;
+	 * `undefined` when nothing can be pending. A store that defers its publishes (`defersSyncPublish`)
+	 * has only queued an entry when its append returns. A file store has written it, except for a title
+	 * change and for an entry recorded while an atomic batch replaces the file: that one is in memory
+	 * until the batch, or the repair after it failed, writes it. Nothing under the atomic persistence
+	 * lock or in the disk queue may await this.
+	 */
+	pendingSaves(): Promise<void> | undefined {
+		if (!this.#persist || !this.#sessionFile) return undefined;
+		if (this.#storage.defersSyncPublish) return this.#deferredPublishesSettled();
+		if (this.#atomicEntryBatch && !this.#atomicEntryBatch.appendOnly) {
+			return this.#atomicPersistenceTail.then(() => this.#titleSave);
+		}
+		return this.#titleSave;
+	}
+
+	async #deferredPublishesSettled(): Promise<void> {
+		let generation: number;
+		do {
+			generation = this.#deferredPublishGen;
+			// A repair replaces `#diskTail` and publishes outside it.
+			await this.#atomicPersistenceTail;
+			await this.#diskTail;
+			// The publish that failed reports it (`#noteDiskFailure`).
+			if (this.#sessionFile) await this.#storage.confirmWrites?.(this.#sessionFile).catch(() => {});
+			// Entries that raced a full rewrite go out in another one, issued when the first is confirmed.
+		} while (generation !== this.#deferredPublishGen);
 	}
 
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
@@ -4393,8 +4450,8 @@ export class SessionManager {
 	 * storage (the JSONL exists on disk / in the active storage backend).
 	 *
 	 * Session persistence is lazy: the file is only written once the history
-	 * contains an assistant message (or an explicit {@link ensureOnDisk}
-	 * caller forces it). Until then {@link getSessionFile} returns an allocated
+	 * contains an assistant message or an {@link ensureOnDisk} caller forces it,
+	 * as the first model request does. Until then {@link getSessionFile} returns an allocated
 	 * path that leads nowhere, so a `--resume <id>` hint built from it would
 	 * always fail. Consumers that advertise a resume command must gate on this
 	 * (issue #8860).
@@ -4623,7 +4680,14 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		const persisted = this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		// A repair supersedes the queued title and writes its entry itself.
+		const saved = persisted.catch(() => {}).then(() => this.#atomicPersistenceTail);
+		this.#titleSave = saved;
+		void saved.then(() => {
+			if (this.#titleSave === saved) this.#titleSave = undefined;
+		});
+		await persisted;
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
@@ -5251,6 +5315,12 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
+
+	/** Whether `entryId` holds a request head that was never sent; the entry saying so may be on another branch. */
+	isWithdrawnHead(entryId: string): boolean {
+		return this.#index.isWithdrawnHead(entryId);
+	}
+
 	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
 	getModelBranch(): SessionEntry[] {
 		return this.getModelBranchView().slice();
@@ -5501,6 +5571,11 @@ export class SessionManager {
 		const entriesToKeep: SessionEntry[] = [];
 		for (const entry of branchPath) {
 			if (entry.type === "label") continue;
+			// The entry that withdraws a head may stay behind, so the copy of that head keeps only its place.
+			if (entry.type === "custom" && this.#index.isWithdrawnHead(entry.id)) {
+				entriesToKeep.push({ ...entry, activeLeafId: undefined, data: undefined });
+				continue;
+			}
 			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));

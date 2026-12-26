@@ -564,57 +564,57 @@ function encodeCursorResult<T extends object>(result: T, onEncoded: () => void):
 function createCursorExecHandlersCodec(handlers: CursorExecHandlers, onEncoded: () => void): CursorExecHandlers {
 	const sourcePiRead = handlers.piRead;
 	const piRead: CursorExecHandlers["piRead"] = sourcePiRead
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiRead.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiRead.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;
 	const sourcePiBash = handlers.piBash;
 	const piBash: CursorExecHandlers["piBash"] = sourcePiBash
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiBash.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiBash.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;
 	const sourcePiEdit = handlers.piEdit;
 	const piEdit: CursorExecHandlers["piEdit"] = sourcePiEdit
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiEdit.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiEdit.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;
 	const sourcePiWrite = handlers.piWrite;
 	const piWrite: CursorExecHandlers["piWrite"] = sourcePiWrite
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiWrite.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiWrite.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;
 	const sourcePiGrep = handlers.piGrep;
 	const piGrep: CursorExecHandlers["piGrep"] = sourcePiGrep
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiGrep.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiGrep.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;
 	const sourcePiFind = handlers.piFind;
 	const piFind: CursorExecHandlers["piFind"] = sourcePiFind
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiFind.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiFind.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;
 	const sourcePiLs = handlers.piLs;
 	const piLs: CursorExecHandlers["piLs"] = sourcePiLs
-		? async call => {
+		? async (call, frame) => {
 				const args = decodeCursorArgs(call.args);
-				const result = await sourcePiLs.call(handlers, args === call.args ? call : { ...call, args });
+				const result = await sourcePiLs.call(handlers, args === call.args ? call : { ...call, args }, frame);
 				return encodeCursorResult(result, onEncoded);
 			}
 		: undefined;

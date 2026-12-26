@@ -4,6 +4,8 @@
 
 ### Added
 
+- `EventStream.delivered()` resolves once the consumer has handled every event pushed so far. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
+- Every Cursor tool handler now receives the request's abort signal in its frame context; before, only `delete` and `readMcpResource` did. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed

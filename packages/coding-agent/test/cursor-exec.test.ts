@@ -45,7 +45,7 @@ import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { TruncationMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { removeWithRetries, spillFileName, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, spillFileName, spillUrl, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 
@@ -219,7 +219,7 @@ function newBlockState(): BlockState {
 }
 
 /** Drives the real provider dispatch, capturing wire frames and tool results. */
-function dispatcher(handlers: CursorExecHandlers | undefined) {
+function dispatcher(handlers: CursorExecHandlers | undefined, signal?: AbortSignal) {
 	const state = newBlockState();
 	const written: Buffer[] = [];
 	const results: ToolResultMessage[] = [];
@@ -243,6 +243,10 @@ function dispatcher(handlers: CursorExecHandlers | undefined) {
 			},
 			{ sawTokenDelta: false },
 			[],
+			undefined,
+			undefined,
+			undefined,
+			signal,
 		);
 	const resultText = (toolCallId: string): string => {
 		const result = results.find(entry => entry.toolCallId === toolCallId);
@@ -1514,5 +1518,70 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 		} finally {
 			await removeWithRetries(workspace);
 		}
+	});
+});
+
+describe("CursorExecHandlers wait for the session to be saved", () => {
+	/** A bridge whose saves are held, and the three ways it starts work: a tool, a streamed shell, a native delete. */
+	async function heldBridge(signal?: AbortSignal) {
+		const save = Promise.withResolvers<void>();
+		const target = await writeFixture("victim.txt", "x");
+		const events: string[] = [];
+		const ran: string[] = [];
+		const tool = (name: string, parameters: AgentTool["parameters"]) =>
+			stubTool(
+				name,
+				async id => {
+					ran.push(id);
+					return { content: [{ type: "text", text: "done" }] };
+				},
+				parameters,
+			);
+		const handlers = bridge({
+			tools: { read: tool("read", type({ path: "string" })), bash: tool("bash", type({ command: "string" })) },
+			getToolContext: yolo,
+			emitEvent: event => void (event.type === "tool_execution_start" && events.push(event.toolCallId)),
+			waitForSaves: ended => untilAborted(ended, save.promise).catch(() => {}),
+		});
+		// One dispatcher each: frames of the same turn would also wait for each other.
+		const turns = [
+			readFrame("read-1", target),
+			execFrame("exec-shell", {
+				case: "shellStreamArgs",
+				value: create(ShellArgsSchema, { command: "true", toolCallId: "shell-1" }),
+			}),
+			execFrame("exec-delete", {
+				case: "deleteArgs",
+				value: create(DeleteArgsSchema, { path: target, toolCallId: "delete-1" }),
+			}),
+		].map(frame => {
+			const { dispatch, results } = dispatcher(handlers, signal);
+			return dispatch(frame).then(() => results);
+		});
+		const run = Promise.all(turns).then(results => results.flat());
+		await Bun.sleep(30);
+		return { save, run, events, ran, deleted: async () => !(await Bun.file(target).exists()) };
+	}
+
+	it("starts no tool, streamed shell or delete before its start is saved", async () => {
+		const held = await heldBridge();
+		expect(held.events.sort()).toEqual(["delete-1", "read-1", "shell-1"]);
+		expect(held.ran).toEqual([]);
+		expect(await held.deleted()).toBe(false);
+		held.save.resolve();
+		await held.run;
+		expect(held.ran.sort()).toEqual(["read-1", "shell-1"]);
+		expect(await held.deleted()).toBe(true);
+	});
+
+	it("runs nothing once the turn is cancelled during the wait", async () => {
+		const cancel = new AbortController();
+		const held = await heldBridge(cancel.signal);
+		cancel.abort();
+		const results = await held.run;
+		held.save.resolve();
+		expect(held.ran).toEqual([]);
+		expect(await held.deleted()).toBe(false);
+		expect(results.map(result => result.isError)).toEqual([true, true, true]);
 	});
 });

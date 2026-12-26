@@ -569,7 +569,12 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** The entry of a head whose request was stopped before it went out, never adopted again; this one was sent last. */
+	readonly withdraws?: string;
 }
+
+/** What a `committed-head` entry holds instead when the head it withdraws was the model's first: no head was sent. */
+export type HeadWithdrawal = Required<Pick<PersistedHeadData, "withdraws">>;
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
 export interface PersistedHead extends PersistedHeadData {
@@ -577,7 +582,7 @@ export interface PersistedHead extends PersistedHeadData {
 	readonly toolsHash: string;
 }
 
-/** The head a `committed-head` session entry carries, or undefined when its data is malformed. */
+/** The head a `committed-head` session entry carries, or undefined when it only withdraws one or its data is malformed. */
 export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	if (!isRecord(data) || typeof data.modelKey !== "string" || !Array.isArray(data.systemPrompt)) return undefined;
 	const systemPrompt = data.systemPrompt.filter((block): block is string => typeof block === "string");

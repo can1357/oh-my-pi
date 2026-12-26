@@ -92,7 +92,7 @@ import {
 	freeAgentIdForSpawn,
 	releaseLaunchAfter,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -1664,6 +1664,8 @@ interface SubagentRunMonitor {
 	readonly progress: AgentProgress;
 	/** Fires when the run was asked to stop (caller signal, timeout, budget, terminate). */
 	readonly abortSignal: AbortSignal;
+	/** When the runtime limit ends the run, in epoch ms; undefined without a limit. */
+	readonly deadlineAt: number | undefined;
 	readonly accumulatedUsage: Usage;
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
@@ -1733,6 +1735,8 @@ interface SubagentRunMonitor {
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
+	/** Stop the runtime limit: the run's outcome is decided, and what is left (cleanup, saving) must not change it. */
+	clearRuntimeLimit(): void;
 	/** Stop processing events and clear listeners/timers. Call once the run settled. */
 	finish(): void;
 }
@@ -2022,6 +2026,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// `isOpenAICompletionsProgressChunk`). Disabled by default; set
 	// `task.maxRuntimeMs > 0` to cap each subagent's lifetime.
 	let runtimeTimeoutId: NodeJS.Timeout | undefined;
+	const deadlineAt = maxRuntimeMs > 0 ? Date.now() + maxRuntimeMs : undefined;
+	const clearRuntimeLimit = () => {
+		clearTimeout(runtimeTimeoutId);
+		runtimeTimeoutId = undefined;
+	};
 	if (maxRuntimeMs > 0) {
 		runtimeTimeoutId = setTimeout(() => {
 			if (!resolved) {
@@ -2963,6 +2972,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	return {
 		progress,
 		abortSignal,
+		deadlineAt,
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
@@ -3063,14 +3073,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		hasUnansweredToolResult: () => !yieldCalled && awaitingToolReply && reportTurnText() === undefined,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
+		clearRuntimeLimit,
 		finish: () => {
 			resolved = true;
 			turnStopListeners.clear();
 			listenerController.abort();
-			if (runtimeTimeoutId !== undefined) {
-				clearTimeout(runtimeTimeoutId);
-				runtimeTimeoutId = undefined;
-			}
+			clearRuntimeLimit();
 			if (progressTimeoutId) {
 				clearTimeout(progressTimeoutId);
 				progressTimeoutId = null;
@@ -3494,7 +3502,21 @@ async function driveSessionToResult(
 			}
 			if (stepReports) {
 				const report = stepReport(monitor, structured, stepYieldStart);
-				if (report?.trim()) await awaitAbortable(sendStepReport(stepReports, report));
+				if (report?.trim()) {
+					const saves = session.waitForSaves();
+					await waitForSubagentSaves(stepReports.from, saves, monitor.deadlineAt, abortSignal);
+					// The step is done: a runtime limit that passed during its save ends the run, not its report.
+					if (!monitor.runtimeLimitExceeded()) checkAbort();
+					const sent = sendStepReport(stepReports, report);
+					sent.catch(() => {});
+					await awaitAbortable(sent);
+					// A message can start a turn during the wait; its `yield` must not count for the next step,
+					// and a stop that fell in it ends the chain.
+					if (saves) {
+						await settle();
+						if (abortSignal.aborted || monitor.budgetStopRequested()) break;
+					}
+				}
 			}
 			stepYieldStart = recordedYields(monitor.progress).length;
 			monitor.holdForSteps(next + 1 < steps.prompts.length);
@@ -3970,7 +3992,8 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 async function relayWakeTurnOutput(args: {
 	id: string;
 	records: AgentMessage[];
-	turnStartTime: number;
+	/** The agents the turn sent a message itself. */
+	messaged: ReadonlySet<string | undefined>;
 	yielded: boolean;
 	result: SingleResult | undefined;
 	turnText: string;
@@ -3996,7 +4019,7 @@ async function relayWakeTurnOutput(args: {
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
+		const alreadyMessaged = args.messaged.has(source.from);
 		// A completed turn's answer would duplicate what the agent already sent
 		// this waker, so dedup stays. A failed/cancelled turn is a distinct
 		// lifecycle fact: `sentSince` cannot tell "already answered you" from
@@ -4095,6 +4118,37 @@ function extractIrcRecordText(content: string | ReadonlyArray<{ type: string; te
 		.filter(part => part.type === "text")
 		.map(part => part.text ?? "")
 		.join("\n");
+}
+
+/**
+ * Hold a subagent's result, or a step's report, back until `saves` is done, the caller cancels, the agent
+ * is killed or its runtime limit passes. For a result it is the last step before the parent gets it: the
+ * run has settled and handed its session to the wake monitor, so a turn that starts meanwhile is a run of
+ * its own.
+ */
+async function waitForSubagentSaves(
+	id: string,
+	saves: Promise<void> | undefined,
+	deadlineAt: number | undefined,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const remainingMs = deadlineAt === undefined ? undefined : deadlineAt - Date.now();
+	if (!saves || (remainingMs !== undefined && remainingMs <= 0)) return;
+	const cutOff = new AbortController();
+	const registry = AgentRegistry.global();
+	const ref = registry.get(id);
+	const endOnKill = () => {
+		if (ref?.status === "aborted") cutOff.abort();
+	};
+	const unsubscribe = registry.onChange(endOnKill);
+	const limit = remainingMs === undefined ? undefined : setTimeout(() => cutOff.abort(), remainingMs);
+	try {
+		endOnKill();
+		await untilAborted(signal ? AbortSignal.any([signal, cutOff.signal]) : cutOff.signal, saves).catch(() => {});
+	} finally {
+		clearTimeout(limit);
+		unsubscribe();
+	}
 }
 
 /**
@@ -4259,6 +4313,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
+	/** The newest turn, until it settles. A turn can start before the one it supersedes has settled. */
+	let openTurn: StartedSubagentLifecycle | undefined;
 	session.setIrcWakeTurnObserver(records => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
@@ -4380,6 +4436,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		});
 
 		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+		openTurn = lifecycle;
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4432,6 +4489,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				settledError ??
 				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
 			turnMonitor.finish();
+			const saves = aborted ? undefined : session.waitForSaves();
 			if (yielded) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
@@ -4490,6 +4548,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				});
 				lifecycle.emitFallbackSettled(aborted ? "aborted" : "failed", turnMonitor.progress.description);
 			} finally {
+				// Writing the result can take longer than the next turn's start, whose frame this turn's then hid.
+				if (openTurn === lifecycle) openTurn = undefined;
+				else openTurn?.republishStarted();
+				// Read before the wait: a turn that starts meanwhile can message the same agents.
+				const messaged = new Set(
+					[ownerId, ...wakeSources(records, id).map(source => source.from)].filter(
+						to => to !== undefined && IrcBus.global().sentSince(id, to, turnStartTime),
+					),
+				);
+				await waitForSubagentSaves(id, saves, turnMonitor.deadlineAt, jobCancel.signal);
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
@@ -4538,7 +4606,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
+						alreadyMessaged: messaged.has(ownerId),
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
@@ -4560,7 +4628,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					await relayWakeTurnOutput({
 						id,
 						records,
-						turnStartTime,
+						messaged,
 						yielded,
 						result,
 						turnText,
@@ -4836,6 +4904,23 @@ function attachDrivingMonitor(monitor: SubagentRunMonitor, session: AgentSession
 	};
 }
 
+/**
+ * Aborts `monitor`'s run when the agent `ref` is killed. A kill (Agent Hub, a cancelled job) bypasses the run's
+ * caller signal, or reaches it only once the session is closed: lifecycle.release() detaches the session and
+ * publishes an `aborted` tombstone directly. Bridging that exact registry generation into the monitor settles the
+ * prompt race and the owning async task job promptly. Returns the unsubscribe.
+ */
+function abortRunOnKill(monitor: SubagentRunMonitor, ref: AgentRef): () => void {
+	const unsubscribe = AgentRegistry.global().onChange(event => {
+		if (event.type === "status_changed" && event.ref === ref && ref.status === "aborted") {
+			monitor.requestAbort("signal");
+		}
+	});
+	// Close the subscribe-after-read race with a kill that landed before this.
+	if (ref.status === "aborted") monitor.requestAbort("signal");
+	return unsubscribe;
+}
+
 /** The follow-up turn itself, on `live`, the subagent's revived local session. */
 async function driveFollowUpTurn(
 	options: FollowUpTurnOptions,
@@ -4921,8 +5006,10 @@ async function driveFollowUpTurn(
 	let releaseIrcWakes: (() => void) | undefined;
 	try {
 		let attemptUnsubscribe: (() => void) | undefined;
+		let killUnsubscribe: (() => void) | undefined;
 		try {
 			monitor.setActiveSession(session);
+			if (ref) killUnsubscribe = abortRunOnKill(monitor, ref);
 			// The batch monitor attaches per attempt; the hook below detaches before each
 			// backoff and reattaches for the retry, so the teardown always releases the
 			// current attempt — including when the drive rejects and no winning attempt
@@ -4975,11 +5062,13 @@ async function driveFollowUpTurn(
 			} catch {
 				// Ignore abort cleanup timeouts; the session stays adopted either way.
 			}
+			killUnsubscribe?.();
 			attemptUnsubscribe?.();
 			const active = monitor.takeActiveSession();
 			if (active) monitor.captureSalvage(active);
 			monitor.finish();
 		}
+		const saves = outcome.aborted ? undefined : session.waitForSaves();
 
 		const result = await finalizeRunResult({
 			monitor,
@@ -5004,6 +5093,7 @@ async function driveFollowUpTurn(
 			startTime,
 		});
 		lifecycle.markSettled();
+		await waitForSubagentSaves(id, saves, monitor.deadlineAt, signal);
 		return result;
 	} finally {
 		const fallbackStatus: SubagentRunEnd =
@@ -5731,6 +5821,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	});
 	const progress = monitor.progress;
 	let unsubscribe: (() => void) | null = null;
+	/** The save of the finished run's transcript, asked for before its session is disposed. */
+	let saves: Promise<void> | undefined;
 	// Until the run's result is final, an IRC message waits for its own wake
 	// turn instead of one this run's monitor would take as the result.
 	let releaseIrcWakes: (() => void) | undefined;
@@ -6359,20 +6451,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const bus = IrcBus.existing();
 			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
 			const runRef = registry.get(id);
-			if (runRef) {
-				// Agent Hub kills bypass this run's caller signal: lifecycle.release()
-				// detaches the session and publishes an `aborted` tombstone directly.
-				// Bridge that exact registry generation back into the monitor so the
-				// prompt race and owning async task job settle promptly.
-				registryAbortUnsubscribe = registry.onChange(event => {
-					if (event.type === "status_changed" && event.ref === runRef && event.ref.status === "aborted") {
-						monitor.requestAbort("signal");
-					}
-				});
-				// Close the subscribe-after-read race with a kill that landed while
-				// createAgentSession was returning.
-				if (runRef.status === "aborted") monitor.requestAbort("signal");
-			}
+			if (runRef) registryAbortUnsubscribe = abortRunOnKill(monitor, runRef);
 			// Todos are parent-owned bookkeeping and stripped from subagents —
 			// except under prewalk, whose plan nudge + todo gate require the
 			// subagent to commit its own todo list before the hand-off.
@@ -6533,6 +6612,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,
 			});
+			// The cleanup below can wait for the store too, when it closes the session.
+			monitor.clearRuntimeLimit();
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
 			// `running` before the (possibly slow) cleanup below.
@@ -6645,6 +6726,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			const session = monitor.takeActiveSession();
 			if (session) {
+				if (!aborted) saves = session.waitForSaves();
 				monitor.captureSalvage(session);
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
@@ -6764,6 +6846,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		lifecycle?.markSettled();
 		// A launch that never held its id records nothing on the agent that holds it.
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		await waitForSubagentSaves(id, saves, monitor.deadlineAt, signal);
 		return result;
 	} finally {
 		driver.publishing = false;
