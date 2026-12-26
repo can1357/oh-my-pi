@@ -385,8 +385,9 @@ fn smoke_scripted_model() {
 
 fn prompt(message: &str) -> PromptCommand {
 	PromptCommand {
-		message:            message.to_owned(),
-		images:             None,
-		streaming_behavior: None,
+		message:                    message.to_owned(),
+		images:                     None,
+		streaming_behavior:         None,
+		accept_terminal_empty_stop: None,
 	}
 }

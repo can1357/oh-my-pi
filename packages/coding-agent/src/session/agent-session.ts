@@ -7559,6 +7559,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#openRun();
 		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
 		this.#loopEnd = end;
+		if (end.yielded) this.#recovery.setAcceptTerminalEmptyStop(false);
 		if (options?.continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
 	}
@@ -12044,7 +12045,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			| "streamingBehavior"
+			| "toolChoice"
+			| "onPromptAdmitted"
+			| "followUps"
+			| "throwOnDrop"
+			| "acceptTerminalEmptyStop"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -12058,7 +12064,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: Pick<
 			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			| "streamingBehavior"
+			| "toolChoice"
+			| "onPromptAdmitted"
+			| "followUps"
+			| "throwOnDrop"
+			| "acceptTerminalEmptyStop"
 		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
@@ -12116,7 +12127,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+					| "streamingBehavior"
+					| "toolChoice"
+					| "onPromptAdmitted"
+					| "followUps"
+					| "throwOnDrop"
+					| "acceptTerminalEmptyStop"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
@@ -12311,6 +12327,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				// This work did not opt in, even if the run started with an informational prompt.
+				this.#recovery.setAcceptTerminalEmptyStop(false);
 				this.#models.applyChillax(promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
@@ -12512,11 +12530,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "acceptTerminalEmptyStop"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
-			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
@@ -12569,7 +12591,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
 			// Validate model
 			const model = this.model;
@@ -12848,6 +12869,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
+					this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when this run
 					// goes live (never on a busy-retry that waits behind an

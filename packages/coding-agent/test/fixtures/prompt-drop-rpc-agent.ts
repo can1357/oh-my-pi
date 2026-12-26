@@ -1,5 +1,6 @@
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -94,17 +95,42 @@ const extension = await loadExtensionFromFactory(
 const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
 const held: MockResponse = { content: ["Held"], delayMs: 600_000 };
 const reply: MockResponse = { content: ["Done"] };
+const checkTool: AgentTool = {
+	name: "check",
+	label: "Check",
+	description: "Check for changes",
+	parameters: type({}),
+	async execute() {
+		return { content: [{ type: "text", text: "No changes" }], details: {} };
+	},
+};
+const quietAttempts = new Set<string>();
 const mock = createMockModel({
 	handler: context => {
 		const content = context.messages.findLast(message => message.role === "user")?.content;
 		const text =
 			typeof content === "string" ? content : content?.map(part => (part.type === "text" ? part.text : "")).join("");
+		if (text === "quiet: tool" && !context.messages.some(message => message.role === "toolResult")) {
+			return { content: [{ type: "toolCall", name: "check", arguments: {} }] };
+		}
+		if (text === "quiet: delayed") return { ...reply, delayMs: 1_000 };
+		if (text === "quiet: error") return { stopReason: "error", errorMessage: "Mock provider failed" };
+		if (text?.startsWith("quiet: ") && !quietAttempts.has(text)) {
+			quietAttempts.add(text);
+			return text.includes("thinking")
+				? { content: [{ type: "thinking", thinking: "Checking", thinkingSignature: "mock-signature" }] }
+				: { content: [] };
+		}
 		return text?.includes("long turn") ? held : reply;
 	},
 });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: {
+		model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
+		systemPrompt: ["Test"],
+		tools: [checkTool],
+	},
 	streamFn: mock.stream,
 });
 const session = new AgentSession({

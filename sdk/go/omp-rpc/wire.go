@@ -8690,6 +8690,8 @@ type PromptCommand struct {
 	// Images attached to the message.
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
+	// Allow a fresh turn to complete without an assistant reply. Incompatible with streamingBehavior.
+	AcceptTerminalEmptyStop *bool `json:"acceptTerminalEmptyStop,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.

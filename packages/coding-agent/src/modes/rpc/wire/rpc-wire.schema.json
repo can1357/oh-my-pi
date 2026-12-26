@@ -6926,6 +6926,10 @@
 				},
 				"streamingBehavior": {
 					"$ref": "#/$defs/StreamingBehavior"
+				},
+				"acceptTerminalEmptyStop": {
+					"type": "boolean",
+					"description": "Allow a fresh turn to complete without an assistant reply. Incompatible with streamingBehavior."
 				}
 			},
 			"required": [

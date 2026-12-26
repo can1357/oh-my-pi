@@ -1109,6 +1109,7 @@ class RpcClient(WireClient):
         *,
         images: Sequence[ImageContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
+        accept_terminal_empty_stop: bool | None = None,
     ) -> str:
         """Submit a prompt and return its request id once accepted.
 
@@ -1121,6 +1122,7 @@ class RpcClient(WireClient):
             message=message,
             images=cast(JsonValue, list(images)) if images is not None else None,
             streamingBehavior=streaming_behavior,
+            acceptTerminalEmptyStop=accept_terminal_empty_stop,
         )
         return request_id
 
@@ -1143,6 +1145,7 @@ class RpcClient(WireClient):
         *,
         images: Sequence[ImageContent] | None = None,
         streaming_behavior: StreamingBehavior | None = None,
+        accept_terminal_empty_stop: bool | None = None,
         timeout: float | None = None,
     ) -> PromptTurn:
         """Submit a prompt and wait for its own `prompt_result`, i.e. the agent's yield.
@@ -1167,6 +1170,7 @@ class RpcClient(WireClient):
                 message=message,
                 images=cast(JsonValue, list(images)) if images is not None else None,
                 streamingBehavior=streaming_behavior,
+                acceptTerminalEmptyStop=accept_terminal_empty_stop,
             )
             if not agent_invoked:
                 with self._event_condition:

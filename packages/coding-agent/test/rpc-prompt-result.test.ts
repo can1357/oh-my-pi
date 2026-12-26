@@ -201,6 +201,89 @@ function expectWireResult(frames: WireFrame[], id: string, status: RpcPromptStat
 	expect(results[0]).toMatchObject({ status, agentInvoked: true });
 }
 
+describe("RPC prompt with acceptTerminalEmptyStop", () => {
+	test.each(["empty", "thinking"])(
+		"completes silently after a successful %s stop without relaxing the next prompt",
+		async kind => {
+			await withRawRpc(async rpc => {
+				await rpc.send({ type: "prompt", id: "quiet", message: `quiet: ${kind}`, acceptTerminalEmptyStop: true });
+				await rpc.response("quiet");
+				await rpc.until("quiet prompt settled", () => rpc.seen.some(frame => frame.type === "session_settled"));
+				expectWireResult(rpc.seen, "quiet", "completed");
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+				await rpc.send({ type: "get_messages", id: "history" });
+				await rpc.response("history");
+				const history = rpc.seen.find(frame => frame.type === "response" && frame.id === "history");
+				const roles = (history?.data as { messages: AgentMessage[] } | undefined)?.messages.map(
+					message => message.role,
+				);
+				expect(roles).toContain("user");
+				expect(roles).not.toContain("assistant");
+
+				await rpc.send({ type: "prompt", id: "ordinary", message: `quiet: ${kind} without opt-in` });
+				await rpc.finish("quiet", "ordinary");
+				expectWireResult(rpc.seen, "ordinary", "completed");
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(3);
+			});
+		},
+		45_000,
+	);
+
+	test("can finish silently after a tool call", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "quiet", message: "quiet: tool", acceptTerminalEmptyStop: true });
+			await rpc.finish("quiet");
+			expectWireResult(rpc.seen, "quiet", "completed");
+			expect(rpc.seen.filter(frame => frame.type === "tool_execution_end")).toHaveLength(1);
+			expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+		});
+	}, 45_000);
+
+	test("does not relax recovery for a follow-up that joins the run", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "quiet", message: "quiet: delayed", acceptTerminalEmptyStop: true });
+			await rpc.until("quiet turn started", () => rpc.seen.some(frame => frame.type === "agent_start"));
+			await rpc.send({
+				type: "prompt",
+				id: "follow",
+				message: "quiet: empty follow-up",
+				streamingBehavior: "followUp",
+			});
+			await rpc.response("follow");
+			await rpc.finish("quiet", "follow");
+			expectWireResult(rpc.seen, "follow", "completed");
+			expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(2);
+		});
+	}, 45_000);
+
+	test("rejects opt-in on a prompt that may be queued", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({
+				type: "prompt",
+				id: "quiet",
+				message: "quiet: empty",
+				streamingBehavior: "steer",
+				acceptTerminalEmptyStop: true,
+			});
+			await rpc.until("prompt rejected", () =>
+				rpc.seen.some(frame => frame.type === "response" && frame.id === "quiet"),
+			);
+			expect(rpc.seen.find(frame => frame.type === "response" && frame.id === "quiet")).toMatchObject({
+				success: false,
+				error: "acceptTerminalEmptyStop cannot be combined with streamingBehavior",
+			});
+		});
+	}, 45_000);
+
+	test("still reports provider errors", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "quiet", message: "quiet: error", acceptTerminalEmptyStop: true });
+			await rpc.finish("quiet");
+			expectWireResult(rpc.seen, "quiet", "error");
+		});
+	}, 45_000);
+});
+
 describe("RPC prompt_result for a dropped prompt", () => {
 	test.each([
 		{

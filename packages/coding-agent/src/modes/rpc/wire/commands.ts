@@ -41,7 +41,15 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "prompt",
 		doc: "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
-		params: { message: "string", "images?": IMAGES, "streamingBehavior?": "StreamingBehavior" },
+		params: {
+			message: "string",
+			"images?": IMAGES,
+			"streamingBehavior?": "StreamingBehavior",
+			"acceptTerminalEmptyStop?": doc(
+				"boolean",
+				"Allow a fresh turn to complete without an assistant reply. Incompatible with streamingBehavior.",
+			),
+		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},

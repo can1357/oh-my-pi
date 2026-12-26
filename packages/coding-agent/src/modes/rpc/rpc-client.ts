@@ -764,8 +764,19 @@ export class RpcClient {
 	 * use onEvent() to receive streaming events and onPromptResult() to observe its
 	 * completion under that id.
 	 */
-	async prompt(message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp"): Promise<string> {
-		const response = await this.#send({ type: "prompt", message, images, streamingBehavior });
+	async prompt(
+		message: string,
+		images?: ImageContent[],
+		streamingBehavior?: "steer" | "followUp",
+		acceptTerminalEmptyStop?: boolean,
+	): Promise<string> {
+		const response = await this.#send({
+			type: "prompt",
+			message,
+			images,
+			streamingBehavior,
+			acceptTerminalEmptyStop,
+		});
 		this.#getData(response);
 		return response.id ?? "";
 	}
@@ -1602,7 +1613,12 @@ export class RpcClient {
 	 * streamed meanwhile. A local-only prompt answered synchronously resolves with
 	 * the events seen so far.
 	 */
-	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<AgentEvent[]> {
+	async promptAndWait(
+		message: string,
+		images?: ImageContent[],
+		timeout = 60000,
+		acceptTerminalEmptyStop?: boolean,
+	): Promise<AgentEvent[]> {
 		const id = `req_${++this.#requestId}`;
 		const events: AgentEvent[] = [];
 		const { promise, resolve, reject } = Promise.withResolvers<AgentEvent[]>();
@@ -1617,7 +1633,7 @@ export class RpcClient {
 		this.#promptErrorWaiters.set(id, reject);
 		let timeoutId: NodeJS.Timeout | undefined;
 		try {
-			const response = await this.#send({ type: "prompt", message, images }, 30_000, id);
+			const response = await this.#send({ type: "prompt", message, images, acceptTerminalEmptyStop }, 30_000, id);
 			const data = this.#getData<{ agentInvoked?: boolean } | undefined>(response);
 			if (data?.agentInvoked === false) return events;
 			timeoutId = this.#startTimeout(timeout, () => {

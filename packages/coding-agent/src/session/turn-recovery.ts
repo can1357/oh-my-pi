@@ -1419,9 +1419,7 @@ export class TurnRecovery {
 			return undefined;
 		}
 
-		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
-			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+		if (this.#acceptTerminalEmptyStop(assistantMessage)) {
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -1510,7 +1508,28 @@ export class TurnRecovery {
 			maxRetries: EMPTY_STOP_MAX_RETRIES,
 		});
 	}
+	#acceptTerminalEmptyStop(assistantMessage: AssistantMessage): boolean {
+		if (!this.#acceptTerminalEmptyStopForPrompt || assistantMessage.stopReason !== "stop") return false;
+		this.#acceptTerminalEmptyStopForPrompt = false;
+		this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+		return true;
+	}
+
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {
+		// Signed reasoning is valid provider history, so a thinking-only stop can bypass the empty-stop guard.
+		if (
+			this.#acceptTerminalEmptyStopForPrompt &&
+			assistantMessage.content.every(
+				block =>
+					block.type === "thinking" ||
+					block.type === "redactedThinking" ||
+					(block.type === "text" && !hasNonWhitespace(block.text)),
+			) &&
+			this.#acceptTerminalEmptyStop(assistantMessage)
+		) {
+			this.#unexpectedStopRetryCount = 0;
+			return false;
+		}
 		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
 		if (mode === "none") {
 			return false;
