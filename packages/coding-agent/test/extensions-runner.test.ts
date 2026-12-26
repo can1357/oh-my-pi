@@ -56,6 +56,7 @@ import {
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -1697,6 +1698,102 @@ describe("ExtensionRunner", () => {
 			await run("call-job-granted", noPrompt);
 			expect(select).toHaveBeenCalledTimes(1);
 		});
+
+		it("cancels before interception or prompting if preflight moved the session", async () => {
+			const runner = bareRunner();
+			const executed: unknown[] = [];
+			const select = vi.fn(async () => "Approve");
+			selectWith(runner, select);
+			const cancel = vi.fn();
+			runner.setToolCallPreflight({
+				before: async () => {
+					await sessionManager.moveTo(tempDir.path());
+					return undefined;
+				},
+				cancel,
+			});
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"toolInterceptor.enabled": true,
+				"toolInterceptor.rules": [
+					{ tools: ["prompt_tool"], whenPolicy: "prompt", pattern: "echo", message: "Intercepted stale call" },
+				],
+			});
+			const context = toolContext("always-ask", { settings, toolNames: ["prompt_tool"] });
+			await expect(exec(promptTool(executed), runner, { command: "echo test" }, context)).rejects.toThrow(
+				"changed while awaiting tool approval",
+			);
+			expect(select).not.toHaveBeenCalled();
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(executed).toEqual([]);
+		});
+
+		it("does not announce or journal approval if the session switches while preparing the request", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			const select = vi.fn(async () => "Approve");
+			selectWith(runner, select);
+			vi.spyOn(sessionManager, "ensureOnDisk").mockImplementationOnce(async () => {
+				await sessionManager.newSession();
+			});
+			await expect(exec(approvalTool, runner, {}, toolContext())).rejects.toThrow(
+				"changed while awaiting tool approval",
+			);
+			expect(rec).toEqual([]);
+			expect(select).not.toHaveBeenCalled();
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toEqual([]);
+		});
+
+		it("skips resolution without reopening the old journal after a direct session switch", async () => {
+			const manager = SessionManager.create(tempDir.path(), tempDir.join("approval-switch"));
+			const open = vi.spyOn(SessionManager, "open");
+			try {
+				const { runner } = await setup({}, { sessionManager: manager });
+				const original = manager.getSessionFile()!;
+				selectWith(runner, async () => {
+					await manager.newSession();
+					return "Approve";
+				});
+				const context = toolContext("always-ask", { sessionManager: manager });
+				await expect(exec(approvalTool, runner, {}, context)).rejects.toThrow(
+					"changed while awaiting tool approval",
+				);
+				const records = async (file: string) =>
+					(await loadEntriesFromFile(file, undefined, { throwIfMissing: true })).filter(
+						entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"),
+					);
+				expect(open).not.toHaveBeenCalled();
+				expect(await records(manager.getSessionFile()!)).toEqual([]);
+				expect(await records(original)).toMatchObject([
+					{ customType: "tool_approval_requested", data: { toolCallId: "call" } },
+				]);
+			} finally {
+				open.mockRestore();
+				await manager.close();
+			}
+		});
+
+		for (const change of ["session", "working directory"]) {
+			it(`discards a pending session grant after a change of ${change}`, async () => {
+				const runner = bareRunner();
+				const executed: unknown[] = [];
+				const tool = promptTool(executed);
+				const run = (id: string) =>
+					wrap(tool, runner).execute(id, { command: "echo test" }, undefined, undefined, toolContext());
+				let prompts = 0;
+				selectWith(runner, async (_title: string, options: string[]) => {
+					if (++prompts > 1) return "Approve";
+					if (change === "session") await sessionManager.newSession();
+					else await sessionManager.moveTo(tempDir.path());
+					return options[1];
+				});
+
+				await expect(run("pending")).rejects.toThrow("changed while awaiting tool approval");
+				expect(executed).toEqual([]);
+				await run("retry");
+				expect(prompts).toBe(2);
+				expect(executed).toEqual([{ command: "echo test" }]);
+			});
+		}
 
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();

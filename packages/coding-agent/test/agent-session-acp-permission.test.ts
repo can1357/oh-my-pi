@@ -1632,6 +1632,85 @@ it.each<[string, ClientBridgePermissionOutcome, RegExp]>([
 	expect(bashTool.executeCalls).toBe(0);
 });
 
+const staleApproval = "Session or working directory changed while awaiting tool approval";
+
+it.each(["allow_always", "reject_always"] as const)(
+	"discards an ACP %s answer from the previous session and prompts again",
+	async decision => {
+		const tool = makeFakeTool("bash");
+		const dialogs = dialogBridge();
+		const { manager, settings } = await gate([tool], dialogs.bridge, ALWAYS_ASK, { extensionRunner: true });
+		const call = () => run("bash", { command: "echo boundary" }, { ctx: testToolContext(settings) });
+
+		const pending = call();
+		await dialogs.opened();
+		await manager.newSession();
+		dialogs.answer(selected(decision));
+		await expect(pending).rejects.toThrow(staleApproval);
+		expect(tool.executeCalls).toBe(0);
+		expect(approvalRecords(manager)).toEqual([]);
+
+		const retry = call();
+		await dialogs.opened(2);
+		dialogs.answer();
+		await retry;
+		expect(tool.executeCalls).toBe(1);
+	},
+);
+
+it("does not cache or execute an ACP approval if the cwd changes while recording the answer", async () => {
+	const tool = makeFakeTool("bash");
+	const bridge = makeBridge(selected("allow_always"));
+	const { manager } = await gate([tool], bridge);
+	const flush = manager.flush.bind(manager);
+	spyOn(manager, "flush")
+		.mockImplementationOnce(flush)
+		.mockImplementationOnce(async () => {
+			await flush();
+			manager.setCwdWithoutRelocation(tempDir.join("moved"));
+		});
+
+	const call = () => run("bash", { command: "echo boundary" });
+	await expect(call()).rejects.toThrow(staleApproval);
+	expect(tool.executeCalls).toBe(0);
+	await call();
+	expect(bridge.requests).toHaveLength(2);
+	expect(tool.executeCalls).toBe(1);
+});
+
+it("does not prompt or execute when the cwd changes during ACP interception", async () => {
+	const tool = makeFakeTool("bash");
+	const bridge = makeBridge();
+	const { manager } = await gate([tool], bridge, { "toolInterceptor.enabled": true });
+	const preflight = parkPreflights();
+	const pending = run("bash", { command: "echo boundary" });
+	await preflight.reached();
+	manager.setCwdWithoutRelocation(tempDir.join("moved"));
+	preflight.release();
+	await expect(pending).rejects.toThrow(staleApproval);
+	expect(approvalRecords(manager)).toEqual([]);
+	expect(bridge.requests).toEqual([]);
+	expect(tool.executeCalls).toBe(0);
+});
+
+it("does not announce or open an ACP request if the session changes during persistence", async () => {
+	const tool = makeFakeTool("bash");
+	const bridge = makeBridge();
+	const { manager, runner } = await gate([tool], bridge, ALWAYS_ASK, { extensionRunner: true });
+	spyOn(runner, "hasHandlers").mockImplementation(type => type === "tool_approval_requested");
+	const emit = spyOn(runner, "emit");
+	const flush = manager.flush.bind(manager);
+	spyOn(manager, "flush").mockImplementationOnce(async () => {
+		await flush();
+		await manager.newSession();
+	});
+
+	await expect(run("bash", { command: "echo boundary" })).rejects.toThrow(staleApproval);
+	expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: "tool_approval_requested" }));
+	expect(bridge.requests).toEqual([]);
+	expect(tool.executeCalls).toBe(0);
+});
+
 it.each<["allow_always" | "reject_always", "new" | "switch"]>([
 	["allow_always", "new"],
 	["allow_always", "switch"],
