@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS, prompt, toError, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -173,11 +173,14 @@ function normalizeSpeech(text: string): string {
 		.trim();
 }
 
-/** Shortens `text` to `max` characters, keeping its start and end. */
+/** Shortens `text` to at most `max` characters, keeping its start and end without cutting a surrogate pair. */
 function clipText(text: string, max: number): string {
 	if (text.length <= max) return text;
 	const half = Math.floor((max - 3) / 2);
-	return `${text.slice(0, half)} … ${text.slice(text.length - half)}`;
+	let tail = text.length - half;
+	const unit = text.charCodeAt(tail);
+	if (unit >= 0xdc00 && unit <= 0xdfff) tail += 1;
+	return `${truncate(text, half, "")} … ${text.slice(tail)}`;
 }
 
 /** The newest turns within `maxTurns` and `maxChars` (each clipped to `turnChars`), oldest first. */
