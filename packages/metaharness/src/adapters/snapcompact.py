@@ -37,26 +37,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RESEARCH = HERE.parents[2] / "snapcompact" / "research"
-
-
-def find_agent_prompts() -> Path:
-    for parent in HERE.parents:
-        for candidate in (
-            parent / "packages" / "agent" / "src" / "compaction" / "prompts",
-            parent / "agent" / "src" / "compaction" / "prompts",
-        ):
-            if candidate.exists():
-                return candidate
-    raise FileNotFoundError("Could not find agent compaction prompts")
-
-
 sys.path.insert(0, str(RESEARCH))
 
 import squad  # noqa: E402
 from anthropic_api import complete, image_block, load_api_key  # noqa: E402
 from bdf import VARIANTS, FontCfg, capacity, render  # noqa: E402
+from run import agent_prompt  # noqa: E402
 
-AGENT_PROMPTS = find_agent_prompts()
 CACHE = RESEARCH / ".cache"
 QA_CACHE = CACHE / "qa"
 RESULTS = RESEARCH / "results"
@@ -103,12 +90,6 @@ def sha8(*parts: str) -> str:
 
 def load_prompt(name: str) -> str:
     return (RESEARCH / "prompts" / name).read_text()
-
-
-def agent_prompt(name: str) -> str:
-    text = (AGENT_PROMPTS / name).read_text()
-    # Drop unused Handlebars conditionals (no custom focus in this eval).
-    return re.sub(r"\{\{#if .*?\{\{/if\}\}\n?", "", text, flags=re.DOTALL)
 
 
 def cached_complete(
