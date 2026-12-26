@@ -1981,22 +1981,8 @@ pub(super) fn make_key_in_background(
 	still_behind_user(pid, wid, visit)?;
 	let is_key =
 		|| key_without_press(wid, ax::focused_window_id(pid), || ax::window_content(pid, window));
-	let location = std::cell::LazyCell::new(|| activating_press(window));
 	let press = |event_type: CGEventType, number: i64| -> CoreResult<()> {
-		let (location, local) = *location;
-		let event = mouse_event(source, event_type, location, CGMouseButton::Left)?;
-		skylight::set_fields(&event, &[
-			(FIELD_MOUSE_EVENT_NUMBER, number),
-			(FIELD_CLICK_STATE, 1),
-			(FIELD_PRESSURE, 255),
-			(FIELD_BUTTON_NUMBER, 0),
-			(FIELD_SUBTYPE, SUBTYPE_TOUCH),
-			(FIELD_WINDOW_NUMBER, i64::from(wid)),
-			(FIELD_WINDOW_CONTEXT, context),
-			(FIELD_WINDOW_UNDER_POINTER, i64::from(wid)),
-			(FIELD_WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, i64::from(wid)),
-		])?;
-		skylight::set_window_location(&event, local)?;
+		let event = activating_press(source, wid, window, context, event_type, number)?;
 		skylight::post_activation(pid, &event)
 	};
 	activating_presses(purpose, focus_in_overlay, is_key, press)?;
@@ -2153,11 +2139,32 @@ const fn left_background(front: Option<libc::pid_t>, pid: libc::pid_t) -> bool {
 /// next press's location, or replayed the press to the view the input reached.
 const OUTSIDE_WINDOW: CGPoint = CGPoint::new(-10_000.0, -10_000.0);
 
-/// Global and window-local points of the press that makes a window key: one
+/// The press (`event_type` down) or release that makes window `wid` key: one
 /// point beyond its top-left corner on the screen, stamped clear of its
 /// resize edge.
-fn activating_press(window: &DesktopWindow) -> (CGPoint, CGPoint) {
-	(CGPoint::new(f64::from(window.x) - 1.0, f64::from(window.y) - 1.0), OUTSIDE_WINDOW)
+fn activating_press(
+	source: &CGEventSource,
+	wid: u32,
+	window: &DesktopWindow,
+	context: i64,
+	event_type: CGEventType,
+	number: i64,
+) -> CoreResult<CFRetained<CGEvent>> {
+	let location = CGPoint::new(f64::from(window.x) - 1.0, f64::from(window.y) - 1.0);
+	let event = mouse_event(source, event_type, location, CGMouseButton::Left)?;
+	skylight::set_fields(&event, &[
+		(FIELD_MOUSE_EVENT_NUMBER, number),
+		(FIELD_CLICK_STATE, 1),
+		(FIELD_PRESSURE, 255),
+		(FIELD_BUTTON_NUMBER, 0),
+		(FIELD_SUBTYPE, SUBTYPE_TOUCH),
+		(FIELD_WINDOW_NUMBER, i64::from(wid)),
+		(FIELD_WINDOW_CONTEXT, context),
+		(FIELD_WINDOW_UNDER_POINTER, i64::from(wid)),
+		(FIELD_WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, i64::from(wid)),
+	])?;
+	skylight::set_window_location(&event, OUTSIDE_WINDOW)?;
+	Ok(event)
 }
 
 /// Waits until `pid` reports `wid` as its focused window; the application
@@ -8712,13 +8719,24 @@ mod tests {
 	}
 
 	#[test]
-	fn a_background_left_click_keeps_its_first_press_off_the_window_edge() {
-		// On the resize edge, macOS 27 replays the press to the clicked view.
+	fn presses_sent_outside_a_window_stay_off_its_resize_edge() {
+		// On the resize edge, macOS 27 resizes the window or replays the press.
 		type GetWindowLocation = unsafe extern "C" fn(*mut CGEvent) -> CGPoint;
 		let window_location: GetWindowLocation =
 			super::super::route::symbol(c"CGEventGetWindowLocation").expect("window location getter");
+		let stamp = |event: &CGEvent| {
+			// SAFETY: `event` is a live CGEvent.
+			unsafe { window_location(std::ptr::from_ref::<CGEvent>(event).cast_mut()) }
+		};
 		let source = source().expect("event source");
 		let window = background_window("Electron");
+		let activating = [(CGEventType::LeftMouseDown, 1), (CGEventType::LeftMouseUp, 2)].map(
+			|(event_type, number)| {
+				let event = activating_press(&source, 42, &window, 0, event_type, number);
+				stamp(&event.expect("activating press"))
+			},
+		);
+		assert!(activating.iter().all(|at| at.x < -100.0 && at.y < -100.0), "{activating:?}");
 		let presses = std::cell::RefCell::new(Vec::new());
 		background_left_click(
 			&source,
@@ -8729,21 +8747,15 @@ mod tests {
 			CGEventFlags::empty(),
 			|_| Ok(()),
 			|_, event: &CGEvent| {
-				if CGEvent::r#type(Some(event)) == CGEventType::LeftMouseDown {
-					// SAFETY: `event` is a live CGEvent.
-					let stamp =
-						unsafe { window_location(std::ptr::from_ref::<CGEvent>(event).cast_mut()) };
-					presses.borrow_mut().push(stamp);
+				if CGEvent::r#type(Some(event)) != CGEventType::MouseMoved {
+					presses.borrow_mut().push(stamp(event));
 				}
 				Ok(())
 			},
 		)
 		.expect("click");
-		let presses = presses.into_inner();
-		assert_eq!(presses.len(), 2);
-		assert!(presses[0].x < -100.0 && presses[0].y < -100.0, "{:?}", presses[0]);
-		assert_eq!(activating_press(&window).1, presses[0]);
-		assert_eq!(presses[1], window_local(&window, 10.0, 10.0));
+		let target = window_local(&window, 10.0, 10.0);
+		assert_eq!(*presses.borrow(), [activating[0], activating[1], target, target]);
 	}
 
 	#[test]
