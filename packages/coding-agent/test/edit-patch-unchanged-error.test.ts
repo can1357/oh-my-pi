@@ -106,8 +106,14 @@ describe("EditTool patch post-write verification", () => {
 		expect(result.isError).not.toBe(true);
 		expect(await file.text()).toBe(original);
 		expect(result.details?.newText).toBe(original);
-		if (expires) expect(result.details?.diagnostics).toBeUndefined();
-		else expect(result.details?.diagnostics).toMatchObject({ formatter: lsp.FileFormatResult.FORMATTED });
+		const diagnostics = result.details?.diagnostics;
+		expect(diagnostics?.messages).toContainEqual(expect.stringContaining("reformatted on write"));
+		if (expires) {
+			expect(diagnostics?.server).toBe("patch");
+			expect(diagnostics?.formatter).toBeUndefined();
+		} else {
+			expect(diagnostics?.formatter).toBe(lsp.FileFormatResult.FORMATTED);
+		}
 	});
 
 	test("scopes formatter outcomes per file when flushing an LSP batch", async () => {
