@@ -1138,11 +1138,12 @@ describe("spawned app arguments", () => {
 		]);
 	});
 
-	test("caps the page caches of an omp-owned Chromium profile unless the caller sizes them", () => {
+	test("caps the page caches of an omp-owned Chromium profile unless the caller sizes or moves them", () => {
 		const sizes = (appArgs: string[]) =>
 			buildSpawnArgs("/usr/bin/google-chrome-stable", appArgs).filter(arg => arg.startsWith("--disk-cache-size="));
 		expect(sizes([])).toEqual(["--disk-cache-size=104857600"]);
 		expect(sizes(["--disk-cache-size=1"])).toEqual(["--disk-cache-size=1"]);
+		expect(sizes(["--disk-cache-dir=/home/me/cache"])).toEqual([]);
 	});
 
 	test("bypasses the OS keystore only for omp-owned Chromium profiles", () => {

@@ -43,6 +43,7 @@
 - On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
 - In the bash tool, `bash script.sh`, `sh script.sh` and `zsh -o pathscript script.sh` now find a script that is only on `PATH` ([#24514](https://github.com/can1357/oh-my-pi/issues/24514)).
 - The browser profile omp keeps for each project no longer grows toward a gigabyte: its two page caches stop at 100 MB each, an existing one shrinks as you next browse with it, and logins stay
+- The browser profiles omp keeps for each project and each `app` browser no longer grow toward a gigabyte: their two page caches stop at 100 MB each, and logins stay
 ### Added
 
 - Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).

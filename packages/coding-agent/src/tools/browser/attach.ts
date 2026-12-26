@@ -278,8 +278,8 @@ export function ownedChromiumProfile(exe: string, appArgs: string[]): string | n
 
 /**
  * Caps Chromium's HTTP cache and its compiled-script cache at 100 MB each, in a profile omp keeps between launches.
- * Chromium otherwise sizes them from the free disk space, and every project has a profile of its own. Cookies and site
- * storage are not caches and stay as they are.
+ * Chromium otherwise sizes them from the free disk space, and omp keeps one profile per project and per `app` browser.
+ * Cookies and site storage are not caches and stay as they are.
  */
 export const KEPT_PROFILE_CACHE_ARG = `--disk-cache-size=${100 * 1024 * 1024}`;
 
@@ -295,7 +295,10 @@ export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 		if (!appArgs.includes(flag)) launchArgs.push(flag);
 	}
 	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
-	if (!appArgs.some(arg => arg.startsWith("--disk-cache-size"))) launchArgs.push(KEPT_PROFILE_CACHE_ARG);
+	// `--disk-cache-dir` moves both caches to a folder of the caller's, which is not omp's to trim.
+	if (!appArgs.some(arg => arg.startsWith("--disk-cache-size") || arg.startsWith("--disk-cache-dir"))) {
+		launchArgs.push(KEPT_PROFILE_CACHE_ARG);
+	}
 	launchArgs.push(`--user-data-dir=${owned}`);
 	return launchArgs;
 }
