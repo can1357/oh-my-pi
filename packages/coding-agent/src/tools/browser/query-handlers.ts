@@ -102,6 +102,56 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
 	);
 }
 
+/** A page node as {@link queryByShownText} reads it; a document or shadow root has only the first three members. */
+interface ShownNode {
+	nodeType: number;
+	firstElementChild: ShownNode | null;
+	textContent: string | null;
+	nextElementSibling: ShownNode | null;
+	shadowRoot: ShownNode | null;
+	/** Absent on SVG and MathML elements. */
+	innerText?: string;
+	checkVisibility(): boolean;
+	ownerDocument: {
+		createRange(): { selectNodeContents(node: ShownNode): void; getClientRects(): { length: number } };
+	};
+}
+
+/**
+ * The `text/` match on Chromium when no element's DOM text contains the query: the deepest elements that show it, read
+ * from `innerText` (`text-transform` applied, hidden text left out) with each run of spaces, no-break spaces included,
+ * as one space. Line breaks stay, so a query never spans two blocks.
+ */
+function queryByShownText(node: QueryNode, selector: string): QueryNode[] {
+	const wanted = selector.replace(/\s+/g, " ");
+	const result: QueryNode[] = [];
+	if (!wanted.trim()) return result;
+	const shows = (element: ShownNode): boolean => {
+		const text = element.innerText ?? element.textContent ?? "";
+		if (!text.replace(/[^\S\n\t]+/g, " ").includes(wanted)) return false;
+		if (element.checkVisibility()) return true;
+		// Either `display: contents`, whose text has boxes, or not rendered, where `innerText` is the raw DOM text.
+		const range = element.ownerDocument.createRange();
+		range.selectNodeContents(element);
+		return range.getClientRects().length > 0;
+	};
+	// `innerText` stops at shadow roots, so every element is visited for its own; text is read only below a match.
+	const visit = (root: ShownNode, within: boolean): boolean => {
+		const isElement = root.nodeType === 1;
+		const shown = !isElement || (within && shows(root));
+		let found = false;
+		for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
+			if (visit(child, shown)) found = true;
+		}
+		if (root.shadowRoot && visit(root.shadowRoot, true)) found = true;
+		if (found || !isElement || !shown) return found;
+		result.push(root as unknown as QueryNode);
+		return true;
+	};
+	visit(node as unknown as ShownNode, true);
+	return result;
+}
+
 /** The Tern kit's role and accessible-name rules, from {@link roleRules}. */
 export interface RoleRules {
 	/** The element's explicit role (its first token; `presentation` as `none`), else its implicit one. */
@@ -899,9 +949,18 @@ interface QueryHandlerRegistry {
 	get(name: string): object | undefined;
 }
 
+/** What the page-side `PuppeteerUtil` (`@internal` upstream) gives the `text/` handler. */
+interface PageTextQueries {
+	textQuerySelectorAll(node: QueryNode, selector: string): Iterable<QueryNode>;
+	customQuerySelectors: {
+		get(name: "text"): { querySelectorAll(node: QueryNode, selector: string): Iterable<QueryNode> };
+	};
+}
+
 /**
  * Register the browser tool's semantic selector prefixes on a worker-local Puppeteer instance. `role/` resolves in
  * Node through Chrome's accessibility tree ({@link queryRoleInAXTree}); {@link roleRules} serves only the Tern kit.
+ * `text/` keeps Puppeteer's own matches and takes {@link queryByShownText} when there are none.
  */
 export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstance): void {
 	const Puppeteer = puppeteer.constructor as typeof PuppeteerClass;
@@ -909,6 +968,22 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 	for (const name in SEMANTIC_QUERY_HANDLERS) {
 		const queryAll = SEMANTIC_QUERY_HANDLERS[name as keyof typeof SEMANTIC_QUERY_HANDLERS];
 		if (!registered.has(name)) Puppeteer.registerCustomQueryHandler(name, { queryAll });
+	}
+	const registry = Reflect.get(Puppeteer, "customQueryHandlers") as QueryHandlerRegistry;
+	if (!registered.has("text")) {
+		Puppeteer.registerCustomQueryHandler("text", { queryAll: queryByShownText });
+		Object.assign(registry.get("text")!, {
+			*querySelectorAll(node: QueryNode, selector: string, util: PageTextQueries): Iterable<QueryNode> {
+				let found = false;
+				for (const element of util.textQuerySelectorAll(node, selector)) {
+					found = true;
+					yield element;
+				}
+				if (!found) yield* util.customQuerySelectors.get("text").querySelectorAll(node, selector);
+			},
+			// Puppeteer derives the single match from `querySelectorAll`.
+			querySelector: undefined,
+		});
 	}
 	if (registered.has("role")) return;
 	// The page-side half runs only inside a P-selector (`::-p-role(…)`), which cannot reach the accessibility tree.
@@ -918,7 +993,6 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 		},
 	});
 	// Registration builds a QueryHandler class whose static methods resolve `role/…` for $, $$ and waitForSelector.
-	const registry = Reflect.get(Puppeteer, "customQueryHandlers") as QueryHandlerRegistry;
 	Object.assign(registry.get("role")!, {
 		async *queryAll(root: ElementHandle, selector: string) {
 			yield* await queryRoleInAXTree(root, parseRoleSelector(selector), Number.POSITIVE_INFINITY);

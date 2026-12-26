@@ -557,6 +557,41 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 		});
 	});
 
+	test("clicks and waits on the buttons a cover refusal names by the label shown, exact matches first", async () => {
+		const html = `<!doctype html><meta charset="utf-8"><style>dialog button { text-transform: uppercase }</style>
+<script>window.clicked = []; addEventListener("click", event => clicked.push(event.composedPath()[0].id));</script>
+<button id="under">Under</button>
+<dialog><button id="styled">Not now</button><br><button id="spaced">Save&nbsp;and&nbsp;exit</button><x-more></x-more></dialog>
+<script>
+const dialog = document.querySelector("dialog");
+dialog.querySelector("x-more").attachShadow({ mode: "open" }).innerHTML = '<button id="shadowed" style="text-transform: uppercase">Learn&nbsp;more</button>';
+dialog.showModal();
+</script>`;
+		const code = `const refusal = await tab.click("#under", { timeout: 1000 }).then(() => "clicked", error => error.message);
+const named = JSON.parse("[" + /its buttons: ((?:"[^"]*"(?:, )?)+)/.exec(refusal)[1] + "]");
+for (const label of named) await tab.click("text/" + label);
+const counts = {};
+for (const query of ["NOT NOW", "Not now", "not now", " OT NOW", "NOT NOW SAVE"]) counts[query] = await tab.count("text/" + query);
+const gone = timeout => tab.waitForSelector("text/NOT NOW", { state: "hidden", timeout }).then(() => true, () => false);
+const goneWhileShown = await gone(300);
+await tab.evaluate(() => { document.getElementById("styled").hidden = true; });
+const goneOnceHidden = await gone(10_000);
+// An element whose own text is the query wins over an earlier one that only shows it.
+await tab.evaluate(() => {
+	document.getElementById("styled").hidden = false;
+	dialog.insertAdjacentHTML("beforeend", '<button id="exact">NOT NOW</button>');
+});
+await tab.click("text/NOT NOW");
+return { named, counts, goneWhileShown, goneOnceHidden, clicked: await tab.evaluate(() => window.clicked) };`;
+		expect(await runInTab(html, code)).toEqual({
+			named: ["NOT NOW", "SAVE AND EXIT", "LEARN MORE"],
+			counts: { "NOT NOW": 1, "Not now": 1, "not now": 0, " OT NOW": 0, "NOT NOW SAVE": 0 },
+			goneWhileShown: false,
+			goneOnceHidden: true,
+			clicked: ["styled", "spaced", "shadowed", "exact"],
+		});
+	}, 30_000);
+
 	test("a click under a backdrop names its hidden dialog's text, and waitUnobscured clicks once the backdrop goes", async () => {
 		const html = `<!doctype html><meta charset="utf-8">
 <div class="modal fade" role="dialog" style="display:none"><p>Uzun süredir işlem yapmadınız.</p><button>Devam</button></div>
