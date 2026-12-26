@@ -2544,6 +2544,14 @@ export async function compact(
 					? firstRetained.timestamp
 					: (allMessages.slice(0, safeCut).findLast(message => message.role !== "toolResult")?.timestamp ??
 						Number.NEGATIVE_INFINITY);
+		// Unlike `filesDueBefore`, this must tell replies by the time live requests use.
+		let retainedReplyAt: number | undefined;
+		for (let i = safeCut; i < allMessages.length; i++) {
+			const message = allMessages[i];
+			if (message.role !== "assistant") continue;
+			const at = message.completedAt ?? message.timestamp;
+			if (retainedReplyAt === undefined || at < retainedReplyAt) retainedReplyAt = at;
+		}
 		const previousPayload = previousSummaryMessage?.providerPayload;
 		if (
 			filesDueBefore !== undefined &&
@@ -2577,6 +2585,7 @@ export async function compact(
 				{
 					context,
 					filesDueBefore,
+					retainedReplyAt,
 					instructions: buildAnthropicCompactionInstructions(
 						summaryOptions.promptOverride ?? SUMMARIZATION_PROMPT,
 						customInstructions,

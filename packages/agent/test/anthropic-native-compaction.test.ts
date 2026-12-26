@@ -29,6 +29,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -298,7 +299,11 @@ describe("compact() Anthropic native lane", () => {
 		expect(ctx.tools).toBe(tools);
 		expect(ctx.messages.map(message => message.content)).toEqual(["long history"]);
 		// The first kept message is an assistant turn: metadata due before it closes the range.
-		expect(options.anthropicCompaction).toEqual({ instructions: expect.any(String), filesDueBefore: 2 });
+		expect(options.anthropicCompaction).toEqual({
+			instructions: expect.any(String),
+			filesDueBefore: 2,
+			retainedReplyAt: 2,
+		});
 		const instructions = options.anthropicCompaction?.instructions ?? "";
 		expect(instructions).toContain("<additional-context>\n- Branch: main\n- Fresh memory\n</additional-context>");
 		expect(instructions).toContain("The conversation above is the complete history to summarize.");
@@ -373,7 +378,11 @@ describe("compact() Anthropic native lane", () => {
 
 		expect(calls).toHaveLength(1);
 		expect(calls[0]?.model).toBe(model);
-		expect(calls[0]?.options.anthropicCompaction).toEqual({ instructions: expect.any(String), filesDueBefore: 2 });
+		expect(calls[0]?.options.anthropicCompaction).toEqual({
+			instructions: expect.any(String),
+			filesDueBefore: 2,
+			retainedReplyAt: 2,
+		});
 		expect(calls[0]?.ctx.messages[0]).toMatchObject({
 			providerPayload: { type: "anthropicCompaction", signature: "bedrock_sig_1" },
 		});
@@ -512,6 +521,130 @@ describe("compact() Anthropic native lane", () => {
 		});
 	});
 
+	const HOUR = 3_600_000;
+	const SAVED_AT = 10 * HOUR;
+	const icon = "\ue0a0";
+	/** A reply that ended at `at` on the local clock and started on a gateway's clock, `skew` apart. */
+	const skewedReply = (id: string, at: number, skew: number, block?: "text"): AssistantMessage =>
+		assistantMessage(makeModel(), {
+			content: block
+				? [{ type: "text", text: id }]
+				: [
+						{ type: "thinking", thinking: "plan", thinkingSignature: `sig-${id}` },
+						{ type: "toolCall", id, name: "read", arguments: {} },
+					],
+			stopReason: block ? "stop" : "toolUse",
+			timestamp: at + skew,
+			completedAt: at,
+		});
+	const toolResult = (id: string, text: string, timestamp: number): Message => ({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "read",
+		content: [{ type: "text", text }],
+		isError: false,
+		timestamp,
+	});
+	// Every history keeps one tool batch with an icon from before the previous summary.
+	const iconBatch = (skew: number) => [
+		skewedReply("k1", SAVED_AT - 90, skew),
+		toolResult("k1", `out ${icon}`, SAVED_AT - 80),
+	];
+	const HISTORIES: Record<string, (skew: number) => { summarized: Message[]; retained: Message[] }> = {
+		"a new reply": skew => ({
+			summarized: iconBatch(skew),
+			retained: [skewedReply("n1", SAVED_AT + 10, skew), toolResult("n1", "new", SAVED_AT + 20)],
+		}),
+		"a kept reply": skew => ({
+			summarized: iconBatch(skew),
+			retained: [
+				skewedReply("k2", SAVED_AT - 70, skew),
+				toolResult("k2", "kept", SAVED_AT - 60),
+				skewedReply("n1", SAVED_AT + 10, skew, "text"),
+			],
+		}),
+		"a prompt after a new reply": skew => ({
+			summarized: [...iconBatch(skew), skewedReply("n1", SAVED_AT + 10, skew, "text")],
+			retained: [user("next", SAVED_AT + 20), skewedReply("n2", SAVED_AT + 30, skew, "text")],
+		}),
+		"a prompt before a kept reply": skew => ({
+			summarized: [...iconBatch(skew), skewedReply("k2", SAVED_AT - 70, skew, "text")],
+			retained: [user("next", SAVED_AT - 60), skewedReply("k3", SAVED_AT - 50, skew, "text")],
+		}),
+		"a prompt no reply has followed": skew => ({
+			summarized: [...iconBatch(skew), skewedReply("n1", SAVED_AT + 10, skew, "text")],
+			retained: [user("next", SAVED_AT + 20)],
+		}),
+	};
+	describe.each([
+		{ clock: "equal to", skew: 0 },
+		{ clock: "an hour behind", skew: -HOUR },
+		{ clock: "an hour ahead of", skew: HOUR },
+	])("with a gateway clock $clock the local one", ({ skew }) => {
+		test.each(Object.keys(HISTORIES))(
+			"sends a second compaction as live requests did, retaining from %s",
+			async name => {
+				const { summarized, retained } = HISTORIES[name]!(skew);
+				const model = makeModel();
+				const bodies: Array<{ messages: unknown[] }> = [];
+				const fetch: ai.FetchImpl = async (_input, init) => {
+					// Cache breakpoints follow the end of each request.
+					bodies.push(
+						JSON.parse(requestBodyText(init) ?? "{}", (key, value) =>
+							key === "cache_control" ? undefined : value,
+						),
+					);
+					return new Response(
+						JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "no" } }),
+						{
+							status: 400,
+						},
+					);
+				};
+				const previous = { content: "summary", signature: "sig", exactTail: true as const };
+				await compact(
+					makePreparation({
+						messagesToSummarize: summarized,
+						recentMessages: retained,
+						recentEntryIds: retained.map((_, index) => `kept-${index + 1}`),
+						...previousSigned(previous, SAVED_AT),
+					}),
+					model,
+					"sk-ant-test",
+					undefined,
+					undefined,
+					{ fetch, remoteSystemPrompt: ["plain"] },
+				).catch(() => undefined);
+				await ai
+					.streamSimple(
+						model,
+						{
+							systemPrompt: ["plain"],
+							messages: [
+								{
+									role: "user",
+									content: "summary",
+									providerPayload: { type: "anthropicCompaction", provider: "anthropic", ...previous },
+									timestamp: SAVED_AT,
+								},
+								...summarized,
+								...retained,
+								user("latest", SAVED_AT + 100),
+							],
+						},
+						{ apiKey: "sk-ant-test", fetch },
+					)
+					.result();
+
+				const [compaction, live] = [bodies[0]!, bodies.at(-1)!];
+				expect(compaction).toHaveProperty("compaction");
+				expect(compaction.messages.length).toBeGreaterThan(1);
+				expect(live.messages.slice(0, compaction.messages.length)).toEqual(compaction.messages);
+				expect(JSON.stringify(live).match(/<glyph-tokens>/g)).toHaveLength(1);
+			},
+		);
+	});
+
 	test("builds the request from the host's live provider context of the whole history", async () => {
 		const { calls, run } = signedLane(makeModel());
 		const liveContext: Context = { systemPrompt: ["live prompt"], messages: [user("live bytes")], tools: [] };
@@ -572,7 +705,11 @@ describe("compact() Anthropic native lane", () => {
 		const { calls, run } = signedLane(makeModel(), { content: "small summary" });
 		const result = await run(makePreparation({ tokensBefore: 1_000 }));
 		expect(calls[0]?.ctx.systemPrompt).toEqual([]);
-		expect(calls[0]?.options.anthropicCompaction).toEqual({ instructions: expect.any(String), filesDueBefore: 2 });
+		expect(calls[0]?.options.anthropicCompaction).toEqual({
+			instructions: expect.any(String),
+			filesDueBefore: 2,
+			retainedReplyAt: 2,
+		});
 		expect(result.preserveData?.anthropicCompaction).toMatchObject({ signature: "sig", content: "small summary" });
 	});
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { isReplayableToolCall, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
@@ -17,6 +18,7 @@ import { applyGlyphCodec, decodeGlyphText, encodeGlyphText } from "@oh-my-pi/pi-
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { PiEditExecArgsSchema, PiEditReplacementSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 import { assistant } from "./helpers/uai5";
@@ -159,6 +161,73 @@ describe("applyGlyphCodec", () => {
 		expect(full[3]?.content).toBe(`another ${iconToken}`);
 		// Placement holds as the conversation grows, so the cached prefix does too.
 		for (const count of [1, 2, 3]) expect(encode(count)).toEqual(full.slice(0, count));
+	});
+
+	it.each<{ blank: string; message: Message }>([
+		{ blank: "an empty user message", message: { role: "user", content: "", timestamp: 3 } },
+		{ blank: "a whitespace user message", message: { role: "user", content: " \n", timestamp: 3 } },
+		{ blank: "a blank developer text", message: { role: "developer", content: "  ", timestamp: 3 } },
+		{
+			blank: "a blank block beside an image",
+			message: {
+				role: "user",
+				content: [
+					{ type: "text", text: " " },
+					{ type: "image", data: "aA==", mimeType: "image/png" },
+				],
+				timestamp: 3,
+			},
+		},
+	])("sends $blank as it is and explains the icon in the next text", ({ message }) => {
+		const model = testModel("anthropic-messages", "anthropic", "claude-fable-5-1", { input: ["text", "image"] });
+		const reply = assistantMessage([iconCall], { model: model.id, stopReason: "toolUse", timestamp: 2 });
+		const answered = [toolResultMessage("tool-1", "", { content: [] }), message];
+		const history: Message[] = [
+			{ role: "user", content: "go", timestamp: 1 },
+			reply,
+			...answered,
+			{ role: "user", content: "real", timestamp: 4 },
+		];
+		const encoded = applyGlyphCodec({ messages: history }).context.messages;
+		const wire = (messages: Message[]) => JSON.stringify(convertAnthropicMessages(messages, model, false));
+		// The blank message is sent exactly as it is without an icon in the conversation.
+		expect(encoded.slice(2, -1)).toEqual(answered);
+		expect(wire(encoded).match(/<glyph-tokens>/g)).toHaveLength(1);
+		expect(encoded.at(-1)?.content).toMatch(/^real\n\n<glyph-tokens>/);
+	});
+
+	it.each([
+		{ blank: "an empty", text: "", isError: false },
+		{ blank: "a blank failed", text: " ", isError: true },
+	])("explains the icon in $blank tool result, which Claude answers next", ({ text, isError }) => {
+		const { messages } = applyGlyphCodec({
+			messages: [
+				{ role: "user", content: "go", timestamp: 1 },
+				assistant([iconCall], { stopReason: "toolUse" }),
+				toolResultMessage("tool-1", text, { isError }),
+			],
+		}).context;
+		expect(messages.at(-1)).toMatchObject({
+			content: [{ text: expect.stringContaining("<glyph-tokens>") }],
+			isError,
+		});
+	});
+
+	it("only trusts tool names that every bundled Claude model replays", () => {
+		const named = (length: number): ToolCall => ({ ...iconCall, name: "n".repeat(length) });
+		let longest = 1;
+		while (isReplayableToolCall(named(longest + 1))) longest++;
+		const claude = getBundledProviders()
+			.flatMap(provider => getBundledModels(provider))
+			.filter(model => model.requiresGlyphTokenization);
+		expect(claude.length).toBeGreaterThan(0);
+		const dropping = claude.filter(model => {
+			const reply = assistant([named(longest)], { stopReason: "toolUse" });
+			return !transformMessages([reply, toolResultMessage("tool-1", "out")], model).some(
+				message => message.role === "toolResult",
+			);
+		});
+		expect(dropping.map(model => `${model.provider}/${model.id}`)).toEqual([]);
 	});
 
 	it("leaves glyph-free paths shared and does not wrap their stream", () => {
@@ -376,12 +445,12 @@ describe("glyph notice after a native Claude compaction", () => {
 	});
 
 	it("sends a second compaction that ends before a kept reply without the notice", async () => {
-		const request = (filesDueBefore: number) => {
+		const request = (retainedReplyAt: number) => {
 			const { promise, resolve } = Promise.withResolvers<unknown>();
 			streamSimple(model, context([summary(), kept[0]!, kept[1]!]), {
 				apiKey: "test",
 				signal: AbortSignal.abort(),
-				anthropicCompaction: { instructions: "summarize", filesDueBefore },
+				anthropicCompaction: { instructions: "summarize", retainedReplyAt },
 				onPayload: payload => {
 					resolve(payload);
 					throw new Error("stop after capturing the payload");

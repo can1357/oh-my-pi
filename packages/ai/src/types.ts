@@ -635,6 +635,11 @@ export interface AnthropicCompactionRequest {
 	 * later metadata replays with the retained tail, which the new summary carries.
 	 */
 	filesDueBefore?: number;
+	/**
+	 * Earliest `completedAt ?? timestamp` (ms) of the replies in the retained tail; absent without one. The
+	 * request does not hold that tail, and live requests place the icon notice by it (see `applyGlyphCodec`).
+	 */
+	retainedReplyAt?: number;
 }
 
 /** OpenAI's GPT-5.6+ explicit prompt-cache controls. */

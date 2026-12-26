@@ -66,10 +66,10 @@ export function decodeGlyphText(text: string): string {
 /**
  * Encode a context for the provider wire without mutating stored history.
  * Reapplying it to the returned branded context is an inert identity pass.
- * `nextReplyAt` is when the reply that already follows these messages started, for a request that ends inside
- * the conversation (`AnthropicCompactionRequest.filesDueBefore`).
+ * `retainedReplyAt` is the earliest time of the replies that already follow these messages, for a request that
+ * ends inside the conversation (`AnthropicCompactionRequest.retainedReplyAt`).
  */
-export function applyGlyphCodec(context: Context, nextReplyAt?: number): GlyphCodec {
+export function applyGlyphCodec(context: Context, retainedReplyAt?: number): GlyphCodec {
 	if (isGlyphEncodedContext(context)) {
 		return {
 			context,
@@ -118,9 +118,11 @@ export function applyGlyphCodec(context: Context, nextReplyAt?: number): GlyphCo
 	// Tokens were sent in text that cannot carry the notice, so the next text that can has to.
 	let unexplained = false;
 	let keptThrough = -1;
+	let sendsBlankText = false;
 	const encodeInputText = (text: string): string => {
 		const encoded = encodeGlyphText(text);
 		if (noticeAdded || (encoded === text && !unexplained)) return encoded;
+		if (!sendsBlankText && text.trim().length === 0) return encoded;
 		noticeAdded = true;
 		return appendGlyphNotice(encoded);
 	};
@@ -130,9 +132,11 @@ export function applyGlyphCodec(context: Context, nextReplyAt?: number): GlyphCo
 			// The compaction block replaces this text and everything before it.
 			noticeAdded = systemNotice;
 			unexplained = false;
-			keptThrough = lastKeptReply(context.messages, index, nextReplyAt);
+			keptThrough = lastKeptReply(context.messages, index, retainedReplyAt);
 		}
 		const encodeOnly = message.role === "assistant" || (!summary && index <= keptThrough);
+		// Blank user and developer text is dropped. A blank tool result is sent, and Claude may answer it next.
+		sendsBlankText = message.role === "toolResult";
 		const noticeBefore = noticeAdded;
 		const encoded = transformMessage(message, encodeOnly ? encodeGlyphText : encodeInputText);
 		if (encoded === message) continue;
@@ -200,9 +204,13 @@ function isCompactionSummary(message: Message): boolean {
  * replies because input times do not tell: a prompt can be stamped before the compaction that runs ahead of it,
  * and a replayed reminder after it. `completedAt` is local time; `timestamp` can come from a gateway's clock.
  */
-function lastKeptReply(messages: readonly Message[], summaryIndex: number, nextReplyAt: number | undefined): number {
+function lastKeptReply(
+	messages: readonly Message[],
+	summaryIndex: number,
+	retainedReplyAt: number | undefined,
+): number {
 	const savedAt = messages[summaryIndex]!.timestamp;
-	if (nextReplyAt !== undefined && nextReplyAt <= savedAt) return messages.length - 1;
+	if (retainedReplyAt !== undefined && retainedReplyAt <= savedAt) return messages.length - 1;
 	for (let i = messages.length - 1; i > summaryIndex; i--) {
 		const message = messages[i]!;
 		if (message.role === "assistant" && (message.completedAt ?? message.timestamp) <= savedAt) return i;
