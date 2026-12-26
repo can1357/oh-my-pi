@@ -108,10 +108,10 @@ impl<'a> NeutralKeyboard<'a> {
 		let keyboard = Self { conn, num_lock, group, before: Some(before) };
 		latch_lock(
 			conn,
+			xkb::ID::USE_CORE_KBD.into(),
 			before.stray_locks(num_lock),
 			0,
-			before.locked_group != group,
-			group,
+			(before.locked_group != group).then_some(group),
 			before.latched_mods,
 			-before.latched_group,
 		)
@@ -145,11 +145,12 @@ impl<'a> NeutralKeyboard<'a> {
 		};
 		let now = State::read(self.conn, xkb::ID::USE_CORE_KBD.into())?;
 		let locks = before.stray_locks(self.num_lock) & !now.locked_mods;
-		let group = before.locked_group != self.group && now.locked_group == self.group;
-		if locks == 0 && !group {
+		let group = (before.locked_group != self.group && now.locked_group == self.group)
+			.then_some(before.locked_group);
+		if locks == 0 && group.is_none() {
 			return Ok(());
 		}
-		latch_lock(self.conn, locks, locks, group, before.locked_group, 0, 0)
+		latch_lock(self.conn, xkb::ID::USE_CORE_KBD.into(), locks, locks, group, 0, 0)
 	}
 }
 
@@ -162,20 +163,7 @@ impl Drop for NeutralKeyboard<'_> {
 /// Locks layout `group` on master `keyboard`, leaving its modifiers alone.
 /// Fails when the server leaves another one in effect.
 pub(super) fn lock_group(conn: &RustConnection, keyboard: u16, group: u8) -> CoreResult<()> {
-	conn
-		.xkb_latch_lock_state(
-			keyboard,
-			ModMask::default(),
-			ModMask::default(),
-			true,
-			xkb::Group::from(group),
-			ModMask::default(),
-			false,
-			0,
-		)
-		.map_err(|error| failed(error.to_string()))?
-		.check()
-		.map_err(|error| failed(error.to_string()))?;
+	latch_lock(conn, keyboard, 0, 0, Some(group), 0, 0).map_err(failed)?;
 	if State::read(conn, keyboard).map_err(failed)?.locked_group != group {
 		return Err(DesktopError::input_failed(format!(
 			"the virtual keyboard did not take layout group {}; no input was sent",
@@ -185,25 +173,25 @@ pub(super) fn lock_group(conn: &RustConnection, keyboard: u16, group: u8) -> Cor
 	Ok(())
 }
 
-/// One `LatchLockState`: sets the locks in `affect_locks` to `locks`, locks
-/// `group` when `lock_group`, and clears the latches in `clear_latches`.
+/// One `LatchLockState` on `keyboard`: sets the locks in `affect_locks` to
+/// `locks`, locks `group` if given, and clears the latches in `clear_latches`.
 /// The server adds `group_latch_delta` to the current group latch.
 fn latch_lock(
 	conn: &RustConnection,
+	keyboard: u16,
 	affect_locks: u16,
 	locks: u16,
-	lock_group: bool,
-	group: u8,
+	group: Option<u8>,
 	clear_latches: u16,
 	group_latch_delta: i16,
 ) -> Result<(), String> {
 	conn
 		.xkb_latch_lock_state(
-			xkb::ID::USE_CORE_KBD.into(),
+			keyboard,
 			ModMask::from(affect_locks),
 			ModMask::from(locks),
-			lock_group,
-			xkb::Group::from(group),
+			group.is_some(),
+			xkb::Group::from(group.unwrap_or(0)),
 			ModMask::from(clear_latches),
 			group_latch_delta != 0,
 			group_latch_delta.cast_unsigned(),

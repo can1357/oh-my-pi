@@ -2166,11 +2166,14 @@ mod tests {
 		// Connected first: Xvfb resets the keymap when its last client leaves,
 		// which would undo `setxkbmap` as soon as it exits.
 		let (conn, screen) = x11rb::connect(Some(&display)).expect("connect to Xvfb");
-		let layouts = Command::new("setxkbmap")
-			.args(["-display", &display, "-layout", "us,ru"])
-			.status()
-			.expect("setxkbmap runs");
-		assert!(layouts.success(), "setxkbmap us,ru");
+		let set_layouts = |layouts: &str| {
+			let status = Command::new("setxkbmap")
+				.args(["-display", &display, "-layout", layouts])
+				.status()
+				.expect("setxkbmap runs");
+			assert!(status.success(), "setxkbmap {layouts}");
+		};
+		set_layouts("us,ru");
 		let root = conn.setup().roots[screen].root;
 		assert!(
 			conn
@@ -2221,7 +2224,7 @@ mod tests {
 			.unwrap();
 
 		let (input_conn, _) = x11rb::connect(Some(&display)).expect("connect to Xvfb");
-		let mut input = X11Input::new(Arc::new(input_conn), root, Some(display)).unwrap();
+		let mut input = X11Input::new(Arc::new(input_conn), root, Some(display.clone())).unwrap();
 		input
 			.type_text(&Target::Desktop, "AbC", DeliveryMode::Foreground)
 			.unwrap();
@@ -2312,6 +2315,38 @@ mod tests {
 			.key_chord(&Target::Desktop, &[KeyName::CapsLock], DeliveryMode::Foreground)
 			.unwrap();
 		assert_eq!(state().locked_mods & ModMask::LOCK, ModMask::from(0u16), "Caps Lock is off");
+		key_states();
+
+		// With Russian first and active, a shortcut goes out in the second
+		// layout.
+		set_layouts("ru,us");
+		conn
+			.xkb_latch_lock_state(
+				xkb::ID::USE_CORE_KBD.into(),
+				ModMask::from(0u16),
+				ModMask::from(0u16),
+				true,
+				xkb::Group::M1,
+				ModMask::from(0u16),
+				false,
+				0,
+			)
+			.unwrap()
+			.check()
+			.unwrap();
+		input
+			.key_chord(
+				&Target::Desktop,
+				&[KeyName::Ctrl, KeyName::Char('c')],
+				DeliveryMode::Foreground,
+			)
+			.unwrap();
+		let states = key_states();
+		assert_eq!(states.len(), 2, "Control, c: {states:x?}");
+		for state in states {
+			assert_eq!((state >> 13) & 3, 1, "layout group in {state:#x}");
+		}
+		assert_eq!(state().locked_group, xkb::Group::M1, "the user's layout group is back");
 	}
 
 	/// Takeover keys refuse while a menu of another application grabs the
