@@ -126,10 +126,13 @@
 
 ### Changed
 
+- `omp gc --compress --apply` now also stores the change journals of idle sessions zstd-compressed, on every filesystem. Selective commit reads them as before; older omp versions do not see the compressed records ([#24193](https://github.com/can1357/oh-my-pi/pull/24193) by [@Xytronix](https://github.com/Xytronix)).
 - Changed the default `steeringTarget` setting to `aside`, so messages sent while the agent works are answered right away in a side conversation and only actionable requests steer the active run.
 - Long responses with many encrypted reasoning blocks use less CPU when secret redaction is active ([#23813](https://github.com/can1357/oh-my-pi/pull/23813) by [@DragonFSKY](https://github.com/DragonFSKY)).
 
 ### Fixed
+
+- Selective commit attribution now keeps file-change history coherent across worker contexts ([#23718](https://github.com/can1357/oh-my-pi/issues/23718)).
 
 - Sessions with server-managed context no longer compact or switch models just because the local transcript is large when the server reports enough headroom ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
 - When a provider rejects a history rebuild, omp tries compaction up to twice in a row, then stops without switching models or silently continuing if the request still fails or compaction cannot help ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
