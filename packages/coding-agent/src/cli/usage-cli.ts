@@ -1850,6 +1850,9 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		const reports =
 			(await authStorage.usage.reports({
 				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
+				get skipUnconfiguredProviders() {
+					return ModelRegistry.canSkipUnconfiguredUsageProviders(modelRegistry);
+				},
 				onStoreFetchFailed: () => {
 					brokerFailed = true;
 				},

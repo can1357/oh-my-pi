@@ -185,7 +185,7 @@ import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
@@ -19508,10 +19508,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async fetchUsageReports(signal?: AbortSignal, background = false): Promise<UsageReport[] | null> {
-		const authStorage = this.#modelRegistry.authStorage;
+		const registry = this.#modelRegistry;
+		const authStorage = registry.authStorage;
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
-			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+			baseUrlResolver: provider => registry.getProviderBaseUrl?.(provider),
+			// Discovery can change while another provider's key is being resolved.
+			get skipUnconfiguredProviders() {
+				return ModelRegistry.canSkipUnconfiguredUsageProviders(registry);
+			},
 			background,
 			signal,
 		});
