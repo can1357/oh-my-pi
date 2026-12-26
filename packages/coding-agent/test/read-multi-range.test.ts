@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -24,6 +25,24 @@ function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
 
 function makeNumberedContent(lines: number): string {
 	return Array.from({ length: lines }, (_, i) => `line ${i + 1}`).join("\n");
+}
+function expectRawContinuationToCoverGap(
+	text: string,
+	artifact: string,
+	ranges: ReadonlyArray<readonly [number, number]>,
+): void {
+	const present = new Set(
+		artifact.split("\n").flatMap(line => {
+			const match = /^line (\d+) /.exec(line);
+			return match ? [Number(match[1])] : [];
+		}),
+	);
+	const missing = ranges
+		.flatMap(([start, end]) => Array.from({ length: end - start + 1 }, (_, i) => start + i))
+		.filter(line => !present.has(line));
+	expect(missing.length).toBeGreaterThan(0);
+	const continuations = [...text.matchAll(/:raw:(\d+)-(\d+)/g)].map(match => match.slice(1).map(Number));
+	expect(continuations).toContainEqual([missing[0]!, missing.at(-1)!]);
 }
 
 describe("read tool multi-range selector", () => {
@@ -130,6 +149,56 @@ describe("read tool multi-range selector", () => {
 		} else {
 			expect(text).not.toContain("to continue");
 		}
+	});
+
+	it("suggests a raw continuation that covers the gap when a spilled read hits the line limit", async () => {
+		const lines = Array.from({ length: 3200 }, (_, i) => `line ${i + 1}`.padEnd(80, " "));
+		await Bun.write(path.join(tmpDir, "example.txt"), lines.join("\n"));
+		const artifacts: string[] = [];
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
+		const result = await tool.execute("read", { path: "example.txt:raw:1-3100,3151-3200" }, undefined, undefined, {
+			sessionManager: {
+				saveArtifact: async (content: string) => {
+					artifacts.push(content);
+					return "1";
+				},
+			},
+			settings: Settings.isolated({
+				"tools.artifactSpillThreshold": 1,
+				"tools.artifactHeadBytes": 1,
+				"tools.artifactTailBytes": 1,
+			}),
+		} as never);
+		expect(artifacts).toHaveLength(1);
+		expectRawContinuationToCoverGap(textOutput(result), artifacts[0], [
+			[1, 3100],
+			[3151, 3200],
+		]);
+	});
+
+	it("suggests a raw continuation that covers the gap when a spilled read hits the byte budget", async () => {
+		const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`.padEnd(2000, " "));
+		await Bun.write(path.join(tmpDir, "wide.txt"), lines.join("\n"));
+		const artifacts: string[] = [];
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
+		const result = await tool.execute("read", { path: "wide.txt:raw:1-100,295-300" }, undefined, undefined, {
+			sessionManager: {
+				saveArtifact: async (content: string) => {
+					artifacts.push(content);
+					return "1";
+				},
+			},
+			settings: Settings.isolated({
+				"tools.artifactSpillThreshold": 1,
+				"tools.artifactHeadBytes": 1,
+				"tools.artifactTailBytes": 1,
+			}),
+		} as never);
+		expect(artifacts).toHaveLength(1);
+		expectRawContinuationToCoverGap(textOutput(result), artifacts[0], [
+			[1, 100],
+			[295, 300],
+		]);
 	});
 
 	it("keeps the selected bytes of a capped streamed raw read and continues it without a scan to EOF", async () => {

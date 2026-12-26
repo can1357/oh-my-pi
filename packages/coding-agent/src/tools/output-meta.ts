@@ -404,6 +404,12 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
+	/** Record cut diagnostics the body must not carry (raw reads): appended by `formatOutputNotice` after any spill. */
+	notices(notices: readonly string[]): this {
+		if (notices.length > 0) this.#meta.notices = [...notices];
+		return this;
+	}
+
 	/** Get the built OutputMeta, or undefined if empty. */
 	get(): OutputMeta | undefined {
 		return Object.keys(this.#meta).length > 0 ? this.#meta : undefined;
