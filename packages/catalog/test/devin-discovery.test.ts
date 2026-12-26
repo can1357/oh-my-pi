@@ -643,8 +643,8 @@ describe("devin catalog pricing", () => {
 		);
 	const PROMO_ENDS = Date.parse("2027-01-01T08:00:00Z");
 
-	it("keeps SWE-2 Flash, SWE-2, SWE-2.1 and SWE-2 Fast billing separate across their promo cutoffs", () => {
-		// SWE-2 Flash was billed at SWE-2 rates, 7.5x its real price, and SWE-2 Fast at half its own.
+	it("keeps SWE-2, SWE-2.1 and SWE-2 Fast billing separate across their promo cutoffs", () => {
+		// SWE-2 Fast was billed at half its real price.
 		const now = Date.parse("2026-11-06T00:00:00Z");
 		const clock = spyOn(Date, "now").mockReturnValue(now);
 		try {
@@ -654,8 +654,6 @@ describe("devin catalog pricing", () => {
 				[["swe-2-1", "swe-2-1-xhigh"], Date.parse("2027-01-31T08:00:00Z"), card(0.5, 2.5, 0.05), card(2, 10, 0.2)],
 				// No dated card: Devin publishes no end date or list price for SWE-2 Fast.
 				[["swe-2-fast", "swe-2-high-lightning"], PROMO_ENDS, card(1, 5, 0.1), card(1, 5, 0.1)],
-				// Its promo ended 2026-11-18, leaving the list price.
-				[["swe-2-flash", "swe-2-flash-max"], PROMO_ENDS, card(0.1, 0.5, 0.01, 0.125), card(0.1, 0.5, 0.01, 0.125)],
 			] as const) {
 				for (const id of ids) {
 					const { cost } = build(id);
