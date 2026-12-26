@@ -1,8 +1,16 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, CursorExecHandlers, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	CursorExecHandlers,
+	Message,
+	ToolCall,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { getStreamingPartialJson, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { applyGlyphCodec, decodeGlyphText, encodeGlyphText } from "@oh-my-pi/pi-ai/utils/glyph-codec";
@@ -10,6 +18,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { PiEditExecArgsSchema, PiEditReplacementSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 import { assistant } from "./helpers/uai5";
 
 const activate = (glyph: string) => applyGlyphCodec({ messages: [{ role: "user", content: glyph, timestamp: 1 }] });
@@ -76,6 +85,82 @@ describe("applyGlyphCodec", () => {
 		]);
 	});
 
+	it("keeps the notice out of replayed tool-call arguments and puts it on the next encoded text", () => {
+		const glyph = "\ue0a0";
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "tool-1",
+			name: "write",
+			arguments: { path: `icons/${glyph}.svg`, map: { [glyph]: "branch" } },
+		};
+		const codec = applyGlyphCodec({
+			systemPrompt: ["plain"],
+			tools: [{ name: "write", description: `shows ${glyph}`, parameters: { type: "object", properties: {} } }],
+			messages: [
+				{ role: "user", content: "plain first", timestamp: 1 },
+				assistant([call], { stopReason: "toolUse" }),
+				{ role: "user", content: `second ${glyph}`, timestamp: 3 },
+				{ role: "user", content: `third ${glyph}`, timestamp: 4 },
+			],
+		});
+
+		const token = encodeGlyphText(glyph);
+		expect(codec.context.messages.slice(1)).toMatchObject([
+			{
+				role: "assistant",
+				content: [{ ...call, arguments: { path: `icons/${token}.svg`, map: { [token]: "branch" } } }],
+			},
+			{ role: "user", content: expect.stringContaining(`second ${token}\n\n<glyph-tokens>`) },
+			{ role: "user", content: `third ${token}` },
+		]);
+	});
+
+	const icon = "\ue0a0";
+	const iconToken = encodeGlyphText(icon);
+	const iconTool = { name: "write", description: `shows ${icon}`, parameters: { type: "object", properties: {} } };
+	const plainTool = { ...iconTool, description: "writes" };
+	const iconCall: ToolCall = { type: "toolCall", id: "tool-1", name: "write", arguments: { path: icon } };
+	it.each([
+		{
+			first: "reply text, with an icon tool",
+			tool: iconTool,
+			block: { type: "text" as const, text: `it is ${icon}` },
+		},
+		{ first: "reply text", tool: plainTool, block: { type: "text" as const, text: `it is ${icon}` } },
+		{ first: "a tool-call argument", tool: plainTool, block: iconCall },
+	])("replays the reply as written and explains it in the next message: first icon in $first", ({ tool, block }) => {
+		const isCall = block.type === "toolCall";
+		const answer: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "tool-1",
+			toolName: "write",
+			content: [{ type: "text", text: "thanks" }],
+			isError: false,
+			timestamp: 3,
+		};
+		const messages: Context["messages"] = [
+			{ role: "user", content: "which icon?", timestamp: 1 },
+			assistant([block], { stopReason: isCall ? "toolUse" : "stop" }),
+			isCall ? answer : { role: "user", content: answer.content, timestamp: 3 },
+			{ role: "user", content: `another ${icon}`, timestamp: 4 },
+		];
+		const encode = (count: number) =>
+			applyGlyphCodec({ systemPrompt: ["plain"], tools: [tool], messages: messages.slice(0, count) }).context
+				.messages;
+		const full = encode(4);
+
+		expect(full[0]).toBe(messages[0]);
+		expect(full[1]?.content).toEqual([
+			block.type === "toolCall"
+				? { ...block, arguments: { path: iconToken } }
+				: { type: "text", text: `it is ${iconToken}` },
+		]);
+		expect(full[2]?.content).toEqual([{ type: "text", text: expect.stringMatching(/^thanks\n\n<glyph-tokens>/) }]);
+		expect(full[3]?.content).toBe(`another ${iconToken}`);
+		// Placement holds as the conversation grows, so the cached prefix does too.
+		for (const count of [1, 2, 3]) expect(encode(count)).toEqual(full.slice(0, count));
+	});
+
 	it("leaves glyph-free paths shared and does not wrap their stream", () => {
 		const context: Context = { systemPrompt: ["plain"], messages: [{ role: "user", content: "hi", timestamp: 1 }] };
 		const codec = applyGlyphCodec(context);
@@ -125,6 +210,188 @@ describe("applyGlyphCodec", () => {
 		expect(encoded.content[0]).toBe(thinking);
 		const text = encoded.content[1];
 		expect(text?.type === "text" ? text.text : undefined).toContain("visible ⟦Ue0a0⟧");
+	});
+});
+
+describe("glyph notice after a native Claude compaction", () => {
+	const ICON = "\ue0a0";
+	const HOUR = 3_600_000;
+	const SAVED_AT = 10 * HOUR;
+	const model = testModel("anthropic-messages", "anthropic", "claude-fable-5-1", {
+		baseUrl: "https://api.anthropic.com",
+		maxTokens: 128_000,
+	});
+	const user = (content: string, timestamp: number): Message => ({ role: "user", content, timestamp });
+	const result = (id: string, text: string, timestamp: number): Message => ({
+		...toolResultMessage(id, text),
+		timestamp,
+	});
+	/** A signed tool call; `timestamp` is its start on the replying machine's clock, `completedAt` its local end. */
+	const call = (id: string, timestamp: number, extra: Partial<AssistantMessage> = {}): AssistantMessage => ({
+		...assistantMessage(
+			[
+				{ type: "thinking", thinking: `plan ${id}`, thinkingSignature: `sig-${id}` },
+				{ type: "toolCall", id, name: "read", arguments: {} },
+			],
+			{ model: model.id, stopReason: "toolUse", timestamp },
+		),
+		...extra,
+	});
+	const summary = (content = "summary", timestamp = SAVED_AT): Message => ({
+		role: "user",
+		content,
+		providerPayload: {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			content,
+			signature: "sig",
+			exactTail: true,
+		},
+		timestamp,
+	});
+	const context = (messages: Message[], description = "reads"): Context => ({
+		systemPrompt: ["plain"],
+		tools: [{ name: "read", description, parameters: { type: "object", properties: {} } }],
+		messages,
+	});
+	/** Wire messages, one JSON string each. */
+	const wire = (messages: Message[], description?: string): string[] =>
+		convertAnthropicMessages(applyGlyphCodec(context(messages, description)).context.messages, model, false, {
+			replayCompaction: true,
+		})
+			// The compaction block opens the first kept reply; leave it out so both histories compare.
+			.map(message =>
+				JSON.stringify(message, (_key, value) =>
+					Array.isArray(value) ? value.filter(block => block?.type !== "compaction") : value,
+				),
+			);
+	const explained = (messages: string[]): string[] => messages.filter(message => message.includes("<glyph-tokens>"));
+
+	const summarized = [user("start", 1), call("t1", 2), result("t1", `statusline ${ICON}`, 3)];
+	const kept = [call("t2", 4), result("t2", `more ${ICON}`, 5), call("t3", 6)];
+	const sentKept = wire([...summarized, ...kept, result("t3", "plain", 7)]).slice(3, 6);
+
+	it.each([
+		{ where: "the summary", text: `summary ${ICON}`, description: "reads" },
+		{ where: "a tool", text: "summary", description: `reads ${ICON}` },
+		{ where: "the summary and a tool", text: `summary ${ICON}`, description: `reads ${ICON}` },
+		{ where: "kept messages only", text: "summary", description: "reads" },
+	])("sends kept messages as before and explains tokens after them: icon in $where", ({ text, description }) => {
+		const tail = [result("t3", "plain", 7), call("t4", 8), result("t4", "end", 9)];
+		const sent = wire([summary(text), ...kept, ...tail, call("t5", SAVED_AT + 1)], description);
+
+		expect(sent.slice(0, 3)).toEqual(sentKept);
+		expect(explained(sent)).toEqual([expect.stringContaining("end\\n\\n<glyph-tokens>")]);
+	});
+
+	it("explains an icon that only the summary has in the next message", () => {
+		const sent = wire([summary(`summary ${ICON}`), user("go on", SAVED_AT + 1)]);
+		expect(explained(sent)).toEqual([expect.stringContaining("go on\\n\\n<glyph-tokens>")]);
+	});
+
+	it.each([
+		{
+			carrier: "a kept tool result no reply has followed",
+			boundary: [result("t3", "plain", 7)],
+		},
+		{
+			carrier: "a prompt stamped before the compaction that ran ahead of it",
+			boundary: [result("t3", "plain", 7), call("t4", 8), result("t4", "", 9), call("t5", 10), user("plain", 11)],
+		},
+	])("puts the notice on $carrier and leaves it there", ({ boundary }) => {
+		const history = [
+			summary(),
+			...kept,
+			...boundary,
+			call("n1", SAVED_AT + 1),
+			result("n1", `new ${ICON}`, SAVED_AT + 2),
+			call("n2", SAVED_AT + 3),
+			result("n2", "later", SAVED_AT + 4),
+		];
+		const first = wire(history.slice(0, -4));
+		expect(first.at(-1)).toContain("plain\\n\\n<glyph-tokens>");
+		expect(explained(first)).toHaveLength(1);
+		for (const end of [history.length - 2, history.length]) {
+			const next = wire(history.slice(0, end));
+			expect(next.slice(0, first.length)).toEqual(first);
+			expect(explained(next)).toHaveLength(1);
+		}
+	});
+
+	it("keeps the notice off a reminder recreated after a restart between kept messages", () => {
+		const reminder: Message = { role: "developer", content: "date changed", timestamp: SAVED_AT + HOUR };
+		const history = [summary(), kept[0]!, kept[1]!, reminder, kept[2]!, result("t3", "plain", 7)];
+		const sent = explained(wire(history));
+		expect(sent).toEqual([expect.stringContaining("plain\\n\\n<glyph-tokens>")]);
+		expect(sent[0]).not.toContain("date changed");
+	});
+
+	it.each([
+		{ clock: "an hour ahead", skew: HOUR },
+		{ clock: "an hour behind", skew: -HOUR },
+	])("tells kept replies from new ones when a gateway's clock is $clock", ({ skew }) => {
+		const reply = (id: string, at: number) => call(id, at + skew, { completedAt: at + 1 });
+		const history = [
+			summary(),
+			reply("t2", SAVED_AT - 50),
+			result("t2", `more ${ICON}`, SAVED_AT - 40),
+			reply("t3", SAVED_AT - 30),
+			result("t3", "plain", SAVED_AT - 20),
+			reply("n1", SAVED_AT + 10),
+			result("n1", "new", SAVED_AT + 20),
+		];
+		for (const end of [5, 7]) {
+			const sent = wire(history.slice(0, end));
+			expect(sent.slice(0, 3)).toEqual(sentKept);
+			expect(explained(sent)).toEqual([expect.stringContaining("plain\\n\\n<glyph-tokens>")]);
+		}
+	});
+
+	it.each(["aborted", "error"] as const)("counts a kept %s reply, whose signed thinking is sent again", stopReason => {
+		const failed = assistantMessage(
+			[
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig-failed" },
+				{ type: "text", text: "partial" },
+			],
+			{ model: model.id, stopReason, timestamp: 8 },
+		);
+		const sent = wire([
+			summary(),
+			...kept,
+			result("t3", "before", 7),
+			failed,
+			user("after", 9),
+			call("n1", SAVED_AT + 1),
+		]);
+		expect(sent.join()).toContain("sig-failed");
+		expect(explained(sent)).toEqual([expect.stringContaining("after\\n\\n<glyph-tokens>")]);
+	});
+
+	it("sends the same messages after a second compaction that ends inside the kept part", () => {
+		const tail = [kept[2]!, result("t3", `third ${ICON}`, 7), call("t4", 8), result("t4", "end", 9)];
+		const first = wire([summary(), kept[0]!, kept[1]!, ...tail]);
+		const second = wire([summary("second", SAVED_AT + HOUR), ...tail]);
+		expect(second).toEqual(first.slice(2));
+		expect(explained(second)).toEqual([second.at(-1)!]);
+	});
+
+	it("sends a second compaction that ends before a kept reply without the notice", async () => {
+		const request = (filesDueBefore: number) => {
+			const { promise, resolve } = Promise.withResolvers<unknown>();
+			streamSimple(model, context([summary(), kept[0]!, kept[1]!]), {
+				apiKey: "test",
+				signal: AbortSignal.abort(),
+				anthropicCompaction: { instructions: "summarize", filesDueBefore },
+				onPayload: payload => {
+					resolve(payload);
+					throw new Error("stop after capturing the payload");
+				},
+			});
+			return promise.then(payload => JSON.stringify(payload));
+		};
+		// The live conversation explains tokens after its last kept reply, t3.
+		expect(await request(kept[2]!.timestamp)).not.toContain("<glyph-tokens>");
+		expect(await request(SAVED_AT + 1)).toContain("<glyph-tokens>");
 	});
 });
 

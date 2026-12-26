@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai/types";
+import { applyGlyphCodec } from "@oh-my-pi/pi-ai/utils/glyph-codec";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
@@ -12,7 +13,7 @@ const MODEL = testModel("anthropic-messages", "anthropic", "claude-fable-5-1", {
 	maxTokens: 128_000,
 });
 
-type WireMessage = { role: string; content: unknown; output_config?: { effort?: string } };
+type WireMessage = { role: string; content: unknown; output_config?: { effort?: string }; clear_at?: string };
 type Payload = {
 	output_config?: { effort?: string };
 	messages: WireMessage[];
@@ -60,13 +61,13 @@ async function capture(
 	controller.abort();
 	const message = await streamAnthropic(
 		MODEL,
-		{
+		applyGlyphCodec({
 			systemPrompt: ["Stable system prompt."],
 			messages,
 			tools: options.tools ?? [tool("read")],
 			inactiveTools: options.inactiveTools,
 			supersededTools: options.supersededTools,
-		},
+		}).context,
 		{
 			apiKey: "sk-ant-oat-test",
 			isOAuth: true,
@@ -334,6 +335,112 @@ describe("Anthropic controls derived from the transcript", () => {
 			"grep, reloaded",
 			"grep, reloaded",
 		]);
+	});
+
+	const ICON = "\ue0a0";
+	const iconTool = (name: string) => ({ ...tool(name), description: `${name} ${ICON}` });
+	const reloaded = (name: string, description: string) => ({ ...tool(name), description });
+	type ToolLists = Pick<Context, "tools" | "inactiveTools" | "supersededTools">;
+	it.each<{ change: string; before: ToolLists; after: ToolLists; definitions: number }>([
+		{
+			change: "an icon description redefined without one",
+			before: { tools: [iconTool("read"), tool("grep")] },
+			after: { tools: [reloaded("read", "reloaded"), tool("grep")], supersededTools: [iconTool("read")] },
+			definitions: 1,
+		},
+		{
+			change: "a plain description redefined with an icon",
+			before: { tools: [tool("read"), tool("grep")] },
+			after: { tools: [reloaded("read", `reloaded ${ICON}`), tool("grep")], supersededTools: [tool("read")] },
+			definitions: 1,
+		},
+		{
+			change: "the later of two icon descriptions redefined",
+			before: { tools: [iconTool("read"), iconTool("grep")] },
+			after: { tools: [iconTool("read"), reloaded("grep", "reloaded")], supersededTools: [iconTool("grep")] },
+			definitions: 1,
+		},
+		{
+			change: "the first of two icon tools withdrawn",
+			before: { tools: [iconTool("read"), iconTool("grep")] },
+			after: { tools: [iconTool("grep")], inactiveTools: [iconTool("read")] },
+			definitions: 0,
+		},
+	])("keeps the cached prefix when icons are encoded: $change", async ({ before, after, definitions }) => {
+		const turn0 = [user(`start ${ICON}`)];
+		const first = await capture(turn0, Effort.Low, before);
+		const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
+		const changed = await capture(turn1, Effort.Low, after);
+		const turn2 = [...turn1, answering(reply("done"), changed), user(`again ${ICON}`)];
+		const next = await capture(turn2, Effort.Low, after);
+
+		expect(JSON.stringify(first.payload)).not.toContain(ICON);
+		for (const [earlier, later] of [
+			[first, changed],
+			[changed, next],
+		] as const) {
+			expect(withoutCacheControl(later.payload.tools)).toEqual(withoutCacheControl(earlier.payload.tools));
+			expectCacheStableContinuation(earlier.payload, later.payload);
+		}
+		// The recorded definition matches the live one, so it is replayed and not sent again.
+		expect(inlineDefinitions(next.payload)).toHaveLength(definitions);
+	});
+
+	it.each<{ text: string; history: () => Message[] }>([
+		{
+			text: "a tool result dropped with its call",
+			history: () => [
+				user("which icon?"),
+				assistant(
+					[
+						{ type: "text", text: `it is ${ICON}` },
+						{ type: "toolCall", id: "toolu_1", name: "bad name!", arguments: {} },
+					],
+					"toolUse",
+				),
+				toolResultMessage("toolu_1", "Tool bad name! not found", { toolName: "bad name!", isError: true }),
+			],
+		},
+		{
+			text: "a message cleared at the next user message",
+			history: () => [
+				user("show the icon"),
+				assistant([{ type: "toolCall", id: "toolu_1", name: "read", arguments: { path: ICON } }], "toolUse"),
+				toolResultMessage("toolu_1", "", { content: [] }),
+				{
+					role: "developer",
+					content: [{ type: "text", text: "brief" }],
+					providerPayload: { type: "anthropicMessage", clearAt: "next_user_message" },
+					timestamp: clock++,
+				},
+			],
+		},
+		{
+			text: "a summary replaced by its compaction block",
+			history: () => [
+				{
+					role: "user",
+					content: `summary ${ICON}`,
+					providerPayload: {
+						type: "anthropicCompaction",
+						provider: MODEL.provider,
+						content: "summary",
+						signature: "sig-summary",
+					},
+					timestamp: clock++,
+				},
+			],
+		},
+	])("explains icon tokens in text Claude keeps, not only in $text", async ({ history }) => {
+		const messages = [...history(), reply("ok"), user(`again ${ICON}`)];
+		const first = await capture(messages, Effort.Low);
+		const next = await capture([...messages, answering(reply("done"), first), user(`more ${ICON}`)], Effort.Low);
+
+		const explained = next.payload.messages.filter(
+			message => message.clear_at === undefined && JSON.stringify(message).includes("<glyph-tokens>"),
+		);
+		expect(explained.map(message => JSON.stringify(message.content))).toEqual([expect.stringContaining("again ")]);
+		expectCacheStableContinuation(first.payload, next.payload);
 	});
 
 	it("keeps a redefined tool's declaration when the transcript holds no record of it", async () => {

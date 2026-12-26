@@ -568,7 +568,7 @@ function streamWire<TApi extends Api>(
 			streamDispatch(model, context, options, limited),
 		);
 	}
-	const codec = applyGlyphCodec(context);
+	const codec = applyGlyphCodec(context, options?.anthropicCompaction?.filesDueBefore);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
@@ -913,7 +913,7 @@ function streamSimpleAttempt<TApi extends Api>(
 	if (!model.requiresGlyphTokenization) {
 		return streamSimpleRequest(model, context, options);
 	}
-	const codec = applyGlyphCodec(context);
+	const codec = applyGlyphCodec(context, options.anthropicCompaction?.filesDueBefore);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
 	const wrappedExecHandlers = execHandlers === undefined ? undefined : codec.wrapCursorExecHandlers(execHandlers);
 	const wireOptions =
