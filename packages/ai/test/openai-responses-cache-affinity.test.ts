@@ -366,6 +366,25 @@ describe("GPT-5.6+ prompt cache head", () => {
 		expect(buildParams(gpt56Model, spawnContext, options, undefined).params.prompt_cache_key).toBeUndefined();
 		expect(buildParams(gpt55Model, spawnContext, options, undefined).params.prompt_cache_key).toBe("parent-key");
 	});
+
+	it("shares the head between Stencil sessions where the system prompt can carry a breakpoint", () => {
+		const request = (id: string) =>
+			buildParams(
+				variant("stencil", id, "https://cloud.stencil.so/v1"),
+				spawnContext,
+				{ sessionId: "session-1" },
+				undefined,
+			).params;
+
+		const shared = request("openai/gpt-6.2-sol");
+		expect(breakpoints(shared.input)).toEqual([["static prompt", { mode: "explicit" }]]);
+		expect(shared.prompt_cache_key).toBeUndefined();
+
+		// 6.1 sends the system prompt as `instructions`, so its session key stays.
+		const keyed = request("openai/gpt-6.1-terra");
+		expect(breakpoints(keyed.input)).toEqual([]);
+		expect(keyed.prompt_cache_key).toBe("session-1");
+	});
 });
 
 describe("openai-responses cache affinity", () => {

@@ -81,6 +81,16 @@ class "openai" {
 	revision ">=6.2" {
 		uncached-instructions #true
 	}
+	// Cloud forwards cache breakpoints to OpenAI, as the direct host takes them.
+	// The marked system prompt head is then shared by sessions and subagents,
+	// which a per-session `prompt_cache_key` keeps apart. Older GPTs send the
+	// system prompt as `instructions` there, which cannot carry a breakpoint.
+	on "stencil" {
+		revision ">=6.2" {
+			supports-prompt-cache-breakpoints #true
+			prompt-cache-breakpoint-ttl "30m"
+		}
+	}
 	// Developer-role `additional_tools` input items add tools at a point in the conversation,
 	// keeping top-level `tools` (and the cached prefix) unchanged. Documented with tool search,
 	// which the Responses API supports from GPT-5.4.
