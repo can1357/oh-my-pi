@@ -233,6 +233,7 @@ export const cfgCompactionModelThresholds = register({
 	id: "compaction.modelThresholds",
 	type: "record",
 	default: EMPTY_MODEL_COMPACTION_THRESHOLDS,
+	schema: { "[string]": "number.integer > 0 | string | null" },
 	validate: validateModelCompactionThresholds,
 });
 
@@ -547,6 +548,7 @@ export const cfgToolsTextToolCallModels = register({
 	id: "tools.textToolCallModels",
 	type: "record",
 	default: EMPTY_TEXT_TOOL_CALL_MODELS,
+	schema: { "[string]": "boolean | null" },
 });
 
 export const cfgToolsTextToolCalls = register({

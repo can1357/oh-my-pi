@@ -76,6 +76,7 @@ export const cfgEditModelVariants = register({
 	id: "edit.modelVariants",
 	type: "record",
 	default: EMPTY_STRING_RECORD,
+	schema: { "[string]": "string | null" },
 });
 
 /** {@link cfgEditModelVariants} compiled for `matchModelPattern`; entries naming an unknown mode are dropped. */

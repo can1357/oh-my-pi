@@ -3,6 +3,17 @@ import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
 import { YAML } from "bun";
 import { type Document, isMap, isScalar, isSeq, parseDocument, visit } from "yaml";
 
+export const CONFIG_SCHEMA_URL =
+	"https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/config-schema.json";
+
+/**
+ * Text of a config file written from scratch, headed by the comment that points editors at its schema.
+ * The blank line makes it the document's comment: right above a key, it would go when that key does.
+ */
+export function serializeNewYamlConfig(target: Record<string, unknown>): string {
+	return `# yaml-language-server: $schema=${CONFIG_SCHEMA_URL}\n\n${stringifyYamlConfig(target)}`;
+}
+
 interface BlockStyle {
 	/** Spaces per nesting level. */
 	indent: number;
@@ -88,14 +99,14 @@ function reconcile(source: string, target: Record<string, unknown>): string {
  * keys that changed are rewritten, and the rest of the file keeps its comments, quoting, blank
  * lines, key order, indentation and list style (an inline comment keeps one space before its `#`).
  * A list that changes is replaced whole. Returns `source` itself when `target` is what it already
- * holds, and a plain serialization of `target` when `source` is blank.
+ * holds, and {@link serializeNewYamlConfig} when `source` is blank.
  *
  * The result is parsed back and compared with `target`. If the document cannot be edited or does
  * not round-trip (anchors, merge keys and other constructs the two YAML parsers read differently),
  * the whole file is serialized from `target`, losing its comments as it did before this existed.
  */
 export function reconcileYamlConfig(filePath: string, source: string, target: Record<string, unknown>): string {
-	if (source.trim() === "") return stringifyYamlConfig(target);
+	if (source.trim() === "") return serializeNewYamlConfig(target);
 	let reason: string;
 	try {
 		const text = reconcile(source, target);
@@ -106,5 +117,5 @@ export function reconcileYamlConfig(filePath: string, source: string, target: Re
 		reason = String(error);
 	}
 	logger.warn("Settings: rewrote config without preserving its comments", { path: filePath, reason });
-	return stringifyYamlConfig(target);
+	return serializeNewYamlConfig(target);
 }

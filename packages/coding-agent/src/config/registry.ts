@@ -23,6 +23,7 @@
  * Declaration order is significant: the settings panel lists a tab's settings in registration order
  * (sections follow `TAB_GROUPS`), and `config/all-settings.ts` imports every domain in that order.
  */
+import type { Def } from "@oh-my-pi/omptype";
 import { logger, parseFlag } from "@oh-my-pi/pi-utils";
 import type { AnyUiMetadata, SubmenuOption, UiBase } from "./settings-defs";
 import type { SettingProvenance, Settings } from "./settings";
@@ -183,6 +184,8 @@ export interface ArrayDefinition<T = unknown> extends DefinitionBase {
 	 * one load unchanged with a single warning per entry, so a retired id never breaks startup.
 	 */
 	items?: { values: readonly string[]; label: string };
+	/** See {@link RecordDefinition.schema}. {@link register} requires it unless the entries are strings. */
+	schema?: Def;
 	ui?: UiArray;
 }
 
@@ -190,8 +193,37 @@ export interface RecordDefinition<T = unknown> extends DefinitionBase {
 	type: "record";
 	default: Readonly<Record<string, T>>;
 	env?: SettingEnv<Readonly<Record<string, T>>>;
+	/**
+	 * Shape of the configured value as an omptype definition, published to editors through
+	 * `config-schema.json`. Plain data that only `bun run gen:config-schema` compiles: `validate`
+	 * still decides what loads. Path scoping is added by the generator, so leave it out here.
+	 */
+	schema: Def;
 	ui?: UiBase;
 }
+
+/** Makes `schema` mandatory for arrays of anything but strings. */
+type SchemaRequirement<D> = D extends { type: "array"; default: readonly (infer T)[] }
+	? [T] extends [string]
+		? unknown
+		: { schema: Def }
+	: unknown;
+
+type ObjectSchemaValue<T> = T extends readonly unknown[]
+	? Def
+	: T extends object
+		? string extends keyof T
+			? Def
+			: ObjectSchema<T>
+		: Def;
+
+/**
+ * Closed omptype definition naming exactly the fields of `T`, for `satisfies`: a field added to the
+ * interface but not to its `schema` fails the type check. Field types are not compared.
+ */
+export type ObjectSchema<T> = { "+": "reject" } & {
+	[K in keyof T & string as undefined extends T[K] ? `${K}?` : K]-?: ObjectSchemaValue<NonNullable<T[K]>>;
+};
 
 /** Any setting definition accepted by {@link register}. */
 export type SettingDefinition =
@@ -884,7 +916,9 @@ const ordered: AnySetting[] = [];
  *
  * @throws Error when `id` is already registered.
  */
-export function register<const D extends SettingDefinition>(definition: D): Setting<DefinitionValue<D>, D["id"]> {
+export function register<const D extends SettingDefinition>(
+	definition: D & SchemaRequirement<D>,
+): Setting<DefinitionValue<D>, D["id"]> {
 	if (byId.has(definition.id)) throw new Error(`Setting "${definition.id}" is registered twice`);
 	const handle = new Setting<DefinitionValue<D>, D["id"]>(definition);
 	byId.set(definition.id, handle as AnySetting);
