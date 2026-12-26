@@ -138,6 +138,8 @@ fn apply_indent_delta(lines: &[String], delta: isize, indent: char) -> Vec<Strin
 		.collect()
 }
 
+/// `new_lines` in the matched file lines' indentation. Rows the patch leaves
+/// unchanged keep the file's own text, however loosely they matched.
 fn adjust_lines_indentation(
 	pattern: &[String],
 	actual: &[String],
@@ -146,6 +148,25 @@ fn adjust_lines_indentation(
 	if pattern.is_empty() || actual.is_empty() || new_lines.is_empty() || pattern == actual {
 		return new_lines.to_vec();
 	}
+	let mut adjusted = adapt_indentation(pattern, actual, new_lines);
+	let (old_ids, new_ids) = omp_diff::intern(pattern, new_lines);
+	let (mut old, mut new) = (0, 0);
+	for run in omp_diff::myers_diff(&old_ids, &new_ids) {
+		let count = run.count as usize;
+		if !run.added && !run.removed {
+			// The JSON matcher can leave the end of the pattern unmatched.
+			let context = &mut adjusted[new..new + count];
+			for (line, matched) in context.iter_mut().zip(actual.iter().skip(old)) {
+				line.clone_from(matched);
+			}
+		}
+		old += if run.added { 0 } else { count };
+		new += if run.removed { 0 } else { count };
+	}
+	adjusted
+}
+
+fn adapt_indentation(pattern: &[String], actual: &[String], new_lines: &[String]) -> Vec<String> {
 	if equal_trimmed(pattern, new_lines) {
 		return new_lines.to_vec();
 	}
