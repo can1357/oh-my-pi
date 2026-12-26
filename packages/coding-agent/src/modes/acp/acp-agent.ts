@@ -863,9 +863,9 @@ function isAcceptedElicitation(
  * returned by `getSessionId()`. Hosts supply the stable protocol handle,
  * even when an extension changes the underlying durable session.
  *
- * `setStatus` and `notify` go out as `_omp/extension/*` notifications through
- * `sendNotification`; the agent passes one that waits until the client knows
- * the session. The default sends right away.
+ * `setStatus` and `notify` go out as plain-text `_omp/extension/*` notifications
+ * through `sendNotification`; the agent passes one that waits until the client
+ * knows the session and stops once the session is closed.
  *
  * The remaining surface (custom components, theming, terminal
  * input) is stubbed — ACP clients render those themselves or not
@@ -876,11 +876,7 @@ export function createAcpExtensionUiContext(
 	connection: AgentSideConnection,
 	getSessionId: () => string,
 	clientCapabilities: ClientCapabilities | undefined,
-	sendNotification: (notification: AcpLifetimeNotification) => void = ({ method, params }) => {
-		connection.extNotification(method, params).catch((error: unknown) => {
-			logger.warn("Failed to deliver ACP extension notification", { method, error });
-		});
-	},
+	sendNotification: (notification: AcpLifetimeNotification) => void,
 ): ExtensionUIContext {
 	const supportsForm = clientCapabilities?.elicitation?.form != null;
 	/** An HTML form as one ACP form elicitation: its data, the client's explicit decline or cancel, or `undefined` once aborted. */
@@ -1048,7 +1044,10 @@ export function createAcpExtensionUiContext(
 			: undefined,
 		notify: (message, type) => {
 			logger.debug("ACP extension notification", { message, type });
-			sendNotification({ method: "_omp/extension/notify", params: { sessionId: getSessionId(), message, type } });
+			sendNotification({
+				method: "_omp/extension/notify",
+				params: { sessionId: getSessionId(), message: Bun.stripANSI(message), type },
+			});
 		},
 		onTerminalInput: () => () => {},
 		rerenderMessage: () => {},
@@ -1058,7 +1057,11 @@ export function createAcpExtensionUiContext(
 			// An undefined `statusText` (cleared status) drops out of the JSON-RPC payload.
 			sendNotification({
 				method: "_omp/extension/status",
-				params: { sessionId: getSessionId(), statusKey: key, statusText: text },
+				params: {
+					sessionId: getSessionId(),
+					statusKey: key,
+					statusText: text === undefined ? undefined : Bun.stripANSI(text),
+				},
 			});
 		},
 		setWorkingMessage: () => {},
@@ -2250,6 +2253,7 @@ export class AcpAgent implements Agent {
 
 	/** Deliver now, or hold the notification until the client knows the session. */
 	#sendLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
+		if (record.closedError) return;
 		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
 		else (record.pendingLifetimeNotifications ??= []).push(notification);
 	}

@@ -4,16 +4,19 @@ import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 
 // Extension setStatus/notify never reached ACP clients (#23514).
 describe("ACP extension status and notify", () => {
-	function setup(failure?: Error) {
+	function setup() {
 		const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
-		const connection = {
-			extNotification: async (method: string, params: Record<string, unknown>) => {
+		const connection = {} as unknown as AgentSideConnection;
+		const ctx = createAcpExtensionUiContext(
+			connection,
+			() => "acp-session",
+			undefined,
+			notification => {
 				// Record what the client receives: undefined members drop out of the JSON payload.
-				sent.push(JSON.parse(JSON.stringify({ method, params })));
-				if (failure) throw failure;
+				sent.push(JSON.parse(JSON.stringify(notification)));
 			},
-		} as unknown as AgentSideConnection;
-		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", undefined), sent };
+		);
+		return { ctx, sent };
 	}
 
 	it("sends a status by key and clears it by omitting the text", () => {
@@ -42,12 +45,19 @@ describe("ACP extension status and notify", () => {
 		]);
 	});
 
-	it("contains a failed delivery", async () => {
-		const { ctx, sent } = setup(new Error("closed"));
-		ctx.setStatus("build", "Building");
-		ctx.notify("Done", "info");
-		// An unhandled rejection from either delivery fails this test.
-		await Bun.sleep(1);
-		expect(sent).toHaveLength(2);
+	it("strips ANSI escape sequences from statusText and message", () => {
+		const { ctx, sent } = setup();
+		ctx.setStatus("build", "\u001b[38;2;254;188;56mPonytail\u001b[39m");
+		ctx.notify("\u001b[31mBuild failed\u001b[39m", "error");
+		expect(sent).toStrictEqual([
+			{
+				method: "_omp/extension/status",
+				params: { sessionId: "acp-session", statusKey: "build", statusText: "Ponytail" },
+			},
+			{
+				method: "_omp/extension/notify",
+				params: { sessionId: "acp-session", message: "Build failed", type: "error" },
+			},
+		]);
 	});
 });

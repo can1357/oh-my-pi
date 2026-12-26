@@ -1395,6 +1395,23 @@ describe("ACP agent", () => {
 		expect((await promptText(harness, sessionId, "ping")).stopReason).toBe("end_turn");
 	});
 
+	it("drops extension status and notify after session/close", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({ extensionRunners: true });
+		vi.useRealTimers();
+		const ui = session.extensionRunner!.getUIContext();
+		ui.setStatus("build", "Building");
+		expect(harness.extNotifications).toEqual([
+			{ method: "_omp/extension/status", params: { sessionId, statusKey: "build", statusText: "Building" } },
+		]);
+
+		harness.extNotifications.length = 0;
+		await harness.agent.closeSession({ sessionId });
+
+		ui.setStatus("build", undefined);
+		ui.notify("Late message", "info");
+		expect(harness.extNotifications).toEqual([]);
+	});
+
 	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
 		const errorMessage = "503 Service Unavailable";
@@ -3535,7 +3552,15 @@ describe("ACP elicitation bridge", () => {
 				return typeof response === "function" ? response(req) : response;
 			},
 		} as unknown as AgentSideConnection;
-		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls };
+		return {
+			ctx: createAcpExtensionUiContext(
+				connection,
+				() => "acp-session",
+				capabilities,
+				() => {},
+			),
+			calls,
+		};
 	}
 
 	function formRequest(calls: CreateElicitationRequest[], index = 0) {

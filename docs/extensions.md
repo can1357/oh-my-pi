@@ -1394,10 +1394,10 @@ autocomplete stacking) is inert.
 
 | Method | Params |
 | --- | --- |
-| `_omp/extension/status` | `sessionId`, `statusKey`, optional `statusText` (absent when the status is cleared) |
-| `_omp/extension/notify` | `sessionId`, `message`, optional `type` (`info`, `warning`, `error`) |
+| `_omp/extension/status` | `sessionId`, `statusKey`, optional plain-text `statusText` (absent when the status is cleared) |
+| `_omp/extension/notify` | `sessionId`, plain-text `message`, optional `type` (`info`, `warning`, `error`) |
 
-`sessionId` is the ACP session handle. The agent buffers these notifications until the client knows the session and does not replay them on `session/load` or `session/resume`. Clients that do not implement them can ignore them.
+`sessionId` is the ACP session handle, and ANSI escape sequences are stripped from `statusText` and `message`. The agent buffers these notifications until the client knows the session, drops them after `session/close`, and does not replay them on `session/load` or `session/resume`. Clients that do not implement them can ignore them.
 
 ## Session and state patterns
 
