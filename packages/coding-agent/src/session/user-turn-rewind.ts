@@ -125,10 +125,7 @@ export async function carryDraftImageFiles(
 	previous: LocalProtocolOptions,
 	current: SessionManager,
 ): Promise<void> {
-	const next: LocalProtocolOptions = {
-		getSessionId: () => current.getSessionId(),
-		getArtifactsDir: () => current.getArtifactsDir(),
-	};
+	const next = current.getLocalProtocolOptions();
 	const state = { flushed: false };
 	for (const [index, image] of images.entries()) {
 		const source = imageAttachmentSource(image);

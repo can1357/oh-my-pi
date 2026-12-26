@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { InternalUrlRouter, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
+import { InternalUrlRouter, type LocalProtocolOptions, readyLocalRoot } from "../internal-urls";
 import { resolveToCwd } from "../tools/path-utils";
 
 /**
@@ -38,7 +38,7 @@ export async function readPlanFile(
 
 /** Lists session-local plan files from newest to oldest. */
 export async function listPlanFiles(options: { localProtocolOptions: LocalProtocolOptions }): Promise<string[]> {
-	const localRoot = path.resolve(resolveLocalRoot(options.localProtocolOptions));
+	const localRoot = await readyLocalRoot(options.localProtocolOptions);
 	try {
 		const entries = await fs.promises.readdir(localRoot, { withFileTypes: true });
 		const plans = await Promise.all(

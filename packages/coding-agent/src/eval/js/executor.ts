@@ -51,6 +51,10 @@ export interface JsExecutorOptions {
 	session: ToolSession;
 	/** On-disk roots the helpers substitute for internal-URL schemes (e.g. `local://`). */
 	localRoots?: Record<string, string>;
+	/** Schemes whose helper `read()`/`write()` must await {@link awaitUrlRoot} before touching disk. */
+	pendingUrlRoots?: readonly string[];
+	/** Readiness waiter captured at cell start for {@link pendingUrlRoots}. */
+	awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 }
 
 function getExecutionTimeoutMs(options: Pick<JsExecutorOptions, "deadlineMs" | "timeoutMs">): number | undefined {
@@ -159,6 +163,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			cwd,
 			session: options.session,
 			localRoots: options.localRoots,
+			pendingUrlRoots: options.pendingUrlRoots,
+			awaitUrlRoot: options.awaitUrlRoot,
 			packageRoot: install.environment.packageRoot,
 			packageEnvironment: install.environment.description,
 			reset: options.reset || restartForInstall,

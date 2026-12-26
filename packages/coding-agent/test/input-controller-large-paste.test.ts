@@ -215,6 +215,41 @@ describe("InputController.presentLargePasteMenu file attachment", () => {
 		expect(await saved("paste-1.md")).toBe("previous");
 		expect(await saved("paste-2.md")).toBe("line one\nline two");
 	});
+
+	it("waits for a pending artifact copy before picking paste-N.md so copied references stay intact", async () => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-test-"));
+		const saved = (name: string) => Bun.file(path.join(dir!, "local", name)).text();
+		const ready = Promise.withResolvers<void>();
+		const readyEntered = Promise.withResolvers<void>();
+		let readyCalled = false;
+		const t = createContext({ choice: "Attach as local file", artifactsDir: dir });
+		Object.assign(t.fn.sessionManager, {
+			localProtocolOptions: {
+				getArtifactsDir: () => dir!,
+				getSessionId: () => "forked",
+				ready: () => {
+					readyCalled = true;
+					readyEntered.resolve();
+					return ready.promise;
+				},
+			},
+		});
+
+		const saving = t.controller.presentLargePasteMenu("new paste", 1);
+		await Promise.race([readyEntered.promise, saving]);
+		expect(readyCalled).toBe(true);
+		expect(t.insertText).not.toHaveBeenCalled();
+
+		// Simulate the background copy finishing paste-1.md before releasing ready.
+		await Bun.write(path.join(dir, "local", "paste-1.md"), "previous");
+		ready.resolve();
+		await saving;
+
+		expect(t.insertText).toHaveBeenCalledWith("local://paste-2.md ");
+		expect(t.insertTextAttachment).not.toHaveBeenCalled();
+		expect(await saved("paste-1.md")).toBe("previous");
+		expect(await saved("paste-2.md")).toBe("new paste");
+	});
 });
 
 describe("InputController rich paste over the large-paste threshold", () => {

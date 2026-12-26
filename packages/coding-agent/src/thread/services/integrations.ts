@@ -12,8 +12,11 @@
  * - **Tool contexts** (`"custom-tool-context"`, see `./tool-context`): main-thread tools called from a
  *   worker child receive a snapshot context instead of the worker's live objects.
  * - **`LocalProtocolOptions`** (`"local-protocol-options"`): a main-side options object reaches a
- *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously;
- *   a worker-side one reaches main as a snapshot of its current values.
+ *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously,
+ *   plus one synchronous `capture` (`rpcSync`) that returns the root and that root's copy completion
+ *   captured together on main for async `local://` reads; a worker-side one reaches main as a snapshot
+ *   of its values and that folder's copy completion, or as a failed mapping when a folder getter threw
+ *   so both sync and async `local://` lookups fail closed while non-local tool calls keep working.
  * - **Prepared extensions** (`"prepared-extension"`): a module-backed `PreparedExtension` crosses as
  *   its module path; the receiver re-imports the module on first bind, so the factory runs in the
  *   receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
@@ -25,12 +28,13 @@
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
  */
+import * as path from "node:path";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
 import { importExtensionModule } from "../../extensibility/extensions/loader";
 import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
-import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
+import { captureLocalRoot, type LocalProtocolCapture, type LocalProtocolOptions } from "../../internal-urls/local-root";
 import {
 	MCPManager,
 	type MCPManagerApi,
@@ -151,14 +155,35 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 // ─────────────────────────────────────────────────────────────────────────────
 
 type WireLocalProtocolOptions =
-	| { readonly mode: "live"; readonly artifactsDir?: () => string | null; readonly sessionId?: () => string | null }
-	| { readonly mode: "snapshot"; readonly artifactsDir: string | null; readonly sessionId: string | null };
+	| {
+			readonly mode: "live";
+			readonly artifactsDir?: () => string | null;
+			readonly sessionId?: () => string | null;
+			readonly localRoot?: () => string | null;
+			readonly capture: () => LocalProtocolCapture;
+	  }
+	| {
+			readonly mode: "snapshot";
+			readonly artifactsDir: string | null;
+			readonly sessionId: string | null;
+			readonly root: string;
+			readonly ready: Promise<void>;
+	  }
+	| {
+			readonly mode: "failed";
+			readonly error: Error;
+	  };
 
 function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 	if (typeof value !== "object" || value === null || Object.getPrototypeOf(value) !== Object.prototype) return false;
 	let getters = 0;
 	for (const key in value) {
-		if (key !== "getArtifactsDir" && key !== "getSessionId") return false;
+		if (key === "capture" || key === "ready") {
+			const fn: unknown = Reflect.get(value, key);
+			if (fn !== undefined && typeof fn !== "function") return false;
+			continue;
+		}
+		if (key !== "getArtifactsDir" && key !== "getSessionId" && key !== "getLocalRoot") return false;
 		const getter: unknown = Reflect.get(value, key);
 		if (getter === undefined) continue;
 		if (typeof getter !== "function") return false;
@@ -168,36 +193,132 @@ function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 }
 
 function encodeLocalProtocolOptions(options: LocalProtocolOptions): WireLocalProtocolOptions {
-	const { getArtifactsDir, getSessionId } = options;
+	const { getArtifactsDir, getSessionId, getLocalRoot } = options;
 	if (isMainThread()) {
+		// Closures only: sending options or a tool call must not run folder or readiness hooks.
 		return {
 			mode: "live",
 			artifactsDir: getArtifactsDir && rpcSync(() => getArtifactsDir()),
 			sessionId: getSessionId && rpcSync(() => getSessionId()),
+			localRoot: getLocalRoot && rpcSync(() => getLocalRoot()),
+			capture: rpcSync(() => captureLocalRoot(options)),
 		};
 	}
-	// Main never blocks on a worker, so it gets the values current at send time.
-	return { mode: "snapshot", artifactsDir: getArtifactsDir?.() ?? null, sessionId: getSessionId?.() ?? null };
+	// Main never blocks on a worker, so it gets the folder and that folder's copy completion captured
+	// together at send time. A throwing folder getter crosses as a failed mapping so unrelated tool
+	// calls succeed while both synchronous and async `local://` lookups fail closed.
+	try {
+		const { root, artifactsDir, sessionId, done } = captureLocalRoot(options);
+		return { mode: "snapshot", artifactsDir, sessionId, root, ready: done };
+	} catch (error) {
+		return { mode: "failed", error: error instanceof Error ? error : new Error(String(error)) };
+	}
+}
+
+function isZeroArgFn(value: unknown): value is () => unknown {
+	return typeof value === "function";
 }
 
 function optionalGetter(value: unknown): (() => string | null) | undefined {
-	if (typeof value !== "function") return undefined;
+	if (!isZeroArgFn(value)) return undefined;
 	return () => {
 		const result: unknown = value();
 		return typeof result === "string" ? result : null;
 	};
 }
 
+function decodeWireReady(value: unknown): Promise<void> {
+	if (value === undefined) return Promise.resolve();
+	if (!(value instanceof Promise)) {
+		throw new Error("local-protocol-options: malformed wire readiness");
+	}
+	const ready: Promise<void> = value.then(() => undefined);
+	ready.catch(() => {});
+	return ready;
+}
+
+function decodeWireCapture(value: unknown): LocalProtocolCapture {
+	if (typeof value !== "object" || value === null) {
+		throw new Error("local-protocol-options: malformed wire capture");
+	}
+	const root: unknown = Reflect.get(value, "root");
+	const artifactsDir: unknown = Reflect.get(value, "artifactsDir");
+	const sessionId: unknown = Reflect.get(value, "sessionId");
+	if (
+		typeof root !== "string" ||
+		root.length === 0 ||
+		(artifactsDir !== null && typeof artifactsDir !== "string") ||
+		(sessionId !== null && typeof sessionId !== "string")
+	) {
+		throw new Error("local-protocol-options: malformed wire capture");
+	}
+	return {
+		root: path.resolve(root),
+		artifactsDir,
+		sessionId,
+		done: decodeWireReady(Reflect.get(value, "done")),
+	};
+}
+
 function decodeLocalProtocolOptions(data: unknown): LocalProtocolOptions {
 	if (typeof data !== "object" || data === null) throw new Error("local-protocol-options: malformed wire value");
+	const mode: unknown = Reflect.get(data, "mode");
+	if (mode === "live") {
+		const remoteCapture: unknown = Reflect.get(data, "capture");
+		if (!isZeroArgFn(remoteCapture)) throw new Error("local-protocol-options: malformed wire value");
+		const readCapture = (): LocalProtocolCapture => decodeWireCapture(remoteCapture());
+		return {
+			getArtifactsDir: optionalGetter(Reflect.get(data, "artifactsDir")),
+			getSessionId: optionalGetter(Reflect.get(data, "sessionId")),
+			getLocalRoot: optionalGetter(Reflect.get(data, "localRoot")),
+			ready: async () => {
+				await readCapture().done;
+			},
+			capture: readCapture,
+		};
+	}
+	if (mode === "failed") {
+		const failure: unknown = Reflect.get(data, "error");
+		if (!(failure instanceof Error)) throw new Error("local-protocol-options: malformed wire value");
+		const fail = (): never => {
+			throw failure;
+		};
+		return {
+			getArtifactsDir: fail,
+			getSessionId: fail,
+			getLocalRoot: fail,
+			ready: () => Promise.reject(failure),
+			capture: fail,
+		};
+	}
+	if (mode !== "snapshot") {
+		throw new Error("local-protocol-options: malformed wire value");
+	}
 	const artifactsDir: unknown = Reflect.get(data, "artifactsDir");
 	const sessionId: unknown = Reflect.get(data, "sessionId");
-	if (Reflect.get(data, "mode") === "live") {
-		return { getArtifactsDir: optionalGetter(artifactsDir), getSessionId: optionalGetter(sessionId) };
+	const rootField: unknown = Reflect.get(data, "root");
+	if (
+		(artifactsDir !== null && typeof artifactsDir !== "string") ||
+		(sessionId !== null && typeof sessionId !== "string") ||
+		typeof rootField !== "string" ||
+		rootField.length === 0
+	) {
+		throw new Error("local-protocol-options: malformed wire value");
 	}
-	const dir = typeof artifactsDir === "string" ? artifactsDir : null;
-	const id = typeof sessionId === "string" ? sessionId : null;
-	return { getArtifactsDir: () => dir, getSessionId: () => id };
+	const root = path.resolve(rootField);
+	const ready = decodeWireReady(Reflect.get(data, "ready"));
+	return {
+		getArtifactsDir: () => artifactsDir,
+		getSessionId: () => sessionId,
+		getLocalRoot: () => root,
+		ready: () => ready,
+		capture: () => ({
+			root,
+			artifactsDir,
+			sessionId,
+			done: ready,
+		}),
+	};
 }
 
 const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {

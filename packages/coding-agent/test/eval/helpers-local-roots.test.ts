@@ -63,6 +63,6 @@ describe("eval js helpers internal-url resolution", () => {
 		using tmp = TempDir.createSync("eval-helpers-session-spills-");
 		await Bun.write(path.join(tmp.path(), "local", "12.log"), "spill text");
 		const session = { cwd: tmp.path(), getArtifactsDir: () => tmp.path() } as unknown as ToolSession;
-		expect(await helpersIn(tmp.path(), resolveEvalUrlRoots(session)).read("local://12.log")).toBe("spill text");
+		expect(await helpersIn(tmp.path(), await resolveEvalUrlRoots(session)).read("local://12.log")).toBe("spill text");
 	});
 });

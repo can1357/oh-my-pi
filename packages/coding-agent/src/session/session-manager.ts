@@ -40,7 +40,7 @@ import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
-import { resolveLocalRoot } from "../internal-urls/local-root";
+import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
@@ -236,47 +236,82 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * (a session that already moved and kept working) wins over the source's copy.
  * Failures are logged, never thrown.
  */
-export async function copySessionArtifacts(
+/** Active background copies keyed by resolved destination artifacts directory so consecutive forks chain. */
+const inFlightArtifactCopies = new Map<string, Promise<void>>();
+
+export function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	skip?: ReadonlySet<string>,
 ): Promise<void> {
-	// Artifacts sit beside the journal's real name: a session reached through a
-	// symlink keeps them next to the link's target, not next to the link.
-	let realSource = sourceSessionFile;
-	try {
-		realSource = await fs.promises.realpath(sourceSessionFile);
-	} catch {}
-	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
+	const rawSourceDir = artifactsDirectoryFor(sourceSessionFile);
 	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
-	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
-	try {
-		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
-			// The copy walks real paths, so compare skipped files by theirs.
-			const skipped = skip?.size
-				? new Set(await Promise.all(Array.from(skip, file => fs.promises.realpath(file).catch(() => file))))
-				: undefined;
-			// Create the destination first and merge into it: Bun's `cp` fails with
-			// EEXIST when another writer (the moved session's artifact manager,
-			// `local://`) creates the directory while the copy is starting.
-			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
-			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
-				recursive: true,
-				force: false,
-				errorOnExist: false,
-				...(skipped && { filter: (source: string) => !skipped.has(source) }),
-			});
+	if (!rawSourceDir || !destinationArtifactsDir) return Promise.resolve();
+	const rawSourceKey = path.resolve(rawSourceDir);
+	const destKey = path.resolve(destinationArtifactsDir);
+	if (rawSourceKey === destKey) return Promise.resolve();
+
+	// Capture any in-flight copy seeding the source before registering `destKey`, so consecutive
+	// branches or moves (S0 -> A -> B) finish populating A before copying A into B.
+	const priorSourceCopy = inFlightArtifactCopies.get(rawSourceKey);
+	const priorDestCopy = inFlightArtifactCopies.get(destKey);
+
+	const { promise: tracked, resolve: finishTracked } = Promise.withResolvers<void>();
+	inFlightArtifactCopies.set(destKey, tracked);
+	void (async () => {
+		try {
+			if (priorSourceCopy) await priorSourceCopy.catch(() => undefined);
+			if (priorDestCopy) await priorDestCopy.catch(() => undefined);
+			// Artifacts sit beside the journal's real name: a session reached through a
+			// symlink keeps them next to the link's target, not next to the link.
+			let realSource = sourceSessionFile;
+			try {
+				realSource = await fs.promises.realpath(sourceSessionFile);
+			} catch {}
+			const sourceArtifactsDir = artifactsDirectoryFor(realSource);
+			if (!sourceArtifactsDir) return;
+			const realSourceKey = path.resolve(sourceArtifactsDir);
+			if (realSourceKey === destKey) return;
+			if (realSourceKey !== rawSourceKey) {
+				const priorRealSourceCopy = inFlightArtifactCopies.get(realSourceKey);
+				if (priorRealSourceCopy && priorRealSourceCopy !== tracked) {
+					await priorRealSourceCopy.catch(() => undefined);
+				}
+			}
+			try {
+				if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
+					// The copy walks real paths, so compare skipped files by theirs.
+					const skipped = skip?.size
+						? new Set(await Promise.all(Array.from(skip, file => fs.promises.realpath(file).catch(() => file))))
+						: undefined;
+					// Create the destination first and merge into it: Bun's `cp` fails with
+					// EEXIST when another writer (the moved session's artifact manager,
+					// `local://`) creates the directory while the copy is starting.
+					await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+					await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
+						recursive: true,
+						force: false,
+						errorOnExist: false,
+						...(skipped && { filter: (source: string) => !skipped.has(source) }),
+					});
+				}
+			} catch (error) {
+				if (!isEnoent(error)) {
+					logger.warn("Failed to copy session artifacts", {
+						sourceArtifactsDir,
+						destinationArtifactsDir,
+						error: toError(error).message,
+					});
+				}
+			}
+		} finally {
+			if (inFlightArtifactCopies.get(destKey) === tracked) {
+				inFlightArtifactCopies.delete(destKey);
+			}
+			finishTracked();
 		}
-	} catch (error) {
-		if (!isEnoent(error)) {
-			logger.warn("Failed to copy session artifacts", {
-				sourceArtifactsDir,
-				destinationArtifactsDir,
-				error: toError(error).message,
-			});
-		}
-	}
+	})();
+	return tracked;
 }
 
 /** The spill id a file `prefix + name` of a session directory carries (`local/<id>.log`), if any. */
@@ -3338,9 +3373,16 @@ export class SessionManager {
 		this.#stowColdEntries();
 	}
 
-	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
+	/** Settles once the background artifact copy into this session's active root (or adopted parent) is done. */
 	async waitForArtifactCopy(): Promise<void> {
-		await this.#pendingArtifactCopy?.done;
+		if (this.#adoptedArtifactManager) {
+			await this.#adoptedArtifactManager.ready?.();
+			return;
+		}
+		const pending = this.#pendingArtifactCopy;
+		if (pending && pending.sessionFile === this.#sessionFile) {
+			await pending.done;
+		}
 	}
 
 	/**
@@ -4433,6 +4475,25 @@ export class SessionManager {
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.sessionDir;
 		return artifactsDirectoryFor(this.#sessionFile);
+	}
+
+	/** Live `local://` options for this session; reads await any artifact copy still seeding its root. */
+	get localProtocolOptions(): LocalProtocolOptions {
+		return this.getLocalProtocolOptions();
+	}
+
+	getLocalProtocolOptions(): LocalProtocolOptions {
+		return {
+			getArtifactsDir: () => this.getArtifactsDir(),
+			getSessionId: () => this.getSessionId(),
+			getLocalRoot: () => this.#adoptedArtifactManager?.dir ?? null,
+			ready: () => {
+				const adopted = this.#adoptedArtifactManager;
+				if (adopted) return adopted.ready?.() ?? Promise.resolve();
+				const pending = this.#pendingArtifactCopy;
+				return pending && pending.sessionFile === this.#sessionFile ? pending.done : Promise.resolve();
+			},
+		};
 	}
 
 	adoptArtifactManager(manager: ArtifactManagerApi): void {

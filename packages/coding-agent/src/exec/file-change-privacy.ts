@@ -51,7 +51,15 @@ export function getFileChangePrivacy({
 	add(sessionFile ?? session?.getSessionFile?.());
 	add(session?.getArtifactsDir?.());
 	// Subagents may pin local:// to their parent's artifacts while writing a different transcript.
-	add((localProtocolOptions ?? session?.localProtocolOptions)?.getArtifactsDir?.());
+	const pinnedLocal = localProtocolOptions ?? session?.localProtocolOptions;
+	if (pinnedLocal) {
+		try {
+			add(pinnedLocal.getArtifactsDir?.());
+		} catch {}
+		try {
+			add(pinnedLocal.getLocalRoot?.());
+		} catch {}
+	}
 	// Temp roots are always excluded, even when a worktree lives inside one.
 	// The native policy checks both their logical and physical spellings.
 	add(os.tmpdir());

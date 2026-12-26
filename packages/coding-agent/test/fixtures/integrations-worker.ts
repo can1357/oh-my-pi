@@ -5,7 +5,13 @@ import { Settings } from "../../src/config/settings";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
-import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
+import { parseInternalUrl } from "../../src/internal-urls/parse";
+import {
+	listLocalFiles,
+	LocalProtocolHandler,
+	type LocalProtocolOptions,
+	resolveLocalRoot,
+} from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
@@ -27,8 +33,43 @@ export interface ToolCallOutcome {
 	errorName?: string;
 }
 
+/** Progress of worker `local://` reads started without releasing their artifact-copy gate. */
+export interface LocalReadsStart {
+	settled: number;
+	total: number;
+}
+
+export interface LocalReadOutcome {
+	ok: boolean;
+	value: string;
+	error?: string;
+}
+
 /** Worker-side operations the test drives; each crosses to main as an async function. */
 export interface IntegrationsProbe {
+	/** Return the options unchanged so main receives them encoded by this worker. */
+	echoLocalOptions(options: LocalProtocolOptions): Promise<LocalProtocolOptions>;
+	/** Return `ExecutorOptions.localProtocolOptions` after receiving them from main. */
+	echoExecutorLocalOptions(options: ExecutorOptions): Promise<LocalProtocolOptions>;
+	/**
+	 * Start `local://` reads/listings/completions through `options`, yield macrotask turns so any read
+	 * not waiting on copy readiness settles, and report how many have already settled at that point.
+	 */
+	startLocalReads(key: string, options: LocalProtocolOptions, fileName: string): Promise<LocalReadsStart>;
+	/** Like `startLocalReads`, reading `options.localProtocolOptions` after `ExecutorOptions` crossed to this worker. */
+	startExecutorLocalReads(key: string, options: ExecutorOptions, fileName: string): Promise<LocalReadsStart>;
+	/** How many of the `key` reads have settled so far. */
+	localReadsSettled(key: string): Promise<number>;
+	/** Await and return all `key` read outcomes. */
+	finishLocalReads(key: string): Promise<LocalReadOutcome[]>;
+	/** Run a worker-local tool that never touches `local://` with `local` on its context. */
+	runWorkerNonLocalTool(registry: ModelRegistry, local: LocalProtocolOptions): Promise<ToolCallOutcome>;
+	/** Run a main tool with a worker context whose `localProtocolOptions` hook fails in `mode`. */
+	callMainToolWithWorkerLocal(
+		registry: ModelRegistry,
+		tool: CustomTool,
+		mode: "throw-getter" | "reject-ready",
+	): Promise<ToolCallOutcome>;
 	/** What the worker's `MCPManager` statics report. */
 	mcpGlobal(): Promise<{ available: boolean; remote: boolean; servers: string[]; tools: string[] }>;
 	/** Each scope's MCP tool names as this worker reads them, in order, through one `RemoteMCPManager`. */
@@ -127,9 +168,112 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 /** The sessions `openAgentSession` built, kept for the worker's life: the session directory holds them weakly. */
 const agentSessions: AgentSession[] = [];
 
+function localReadTasks(options: LocalProtocolOptions, fileName: string): Promise<string>[] {
+	const handler = new LocalProtocolHandler();
+	const ctx = { localProtocolOptions: options };
+	const url = parseInternalUrl(`local://${fileName}`);
+	return [
+		handler.resolve(url, ctx).then(resource => resource.content),
+		handler.locate(url, ctx).then(async located => (located ? Bun.file(located).text() : "<null>")),
+		listLocalFiles(options).then(entries =>
+			entries
+				.map(entry => entry.name)
+				.sort()
+				.join(","),
+		),
+		handler.complete(undefined, ctx).then(items =>
+			items
+				.map(item => item.value)
+				.sort()
+				.join(","),
+		),
+	];
+}
+
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
+	const localReadJobs = new Map<string, { settled: number; results: Promise<LocalReadOutcome>[] }>();
+	const startReads = async (
+		key: string,
+		options: LocalProtocolOptions,
+		fileName: string,
+	): Promise<LocalReadsStart> => {
+		const tasks = localReadTasks(options, fileName);
+		const state: { settled: number; results: Promise<LocalReadOutcome>[] } = { settled: 0, results: [] };
+		state.results = tasks.map(task =>
+			task.then(
+				value => {
+					state.settled++;
+					return { ok: true, value } satisfies LocalReadOutcome;
+				},
+				(error: unknown) => {
+					state.settled++;
+					return {
+						ok: false,
+						value: "",
+						error: error instanceof Error ? error.message : String(error),
+					} satisfies LocalReadOutcome;
+				},
+			),
+		);
+		localReadJobs.set(key, state);
+		// Macrotask turns, not a clock wait: reads awaiting an unreleased copy cannot settle here,
+		// while reads that skipped the wait finish their filesystem calls before we acknowledge.
+		for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+		return { settled: state.settled, total: state.results.length };
+	};
 	return {
+		echoLocalOptions: async options => options,
+		echoExecutorLocalOptions: async options => {
+			if (!options.localProtocolOptions) throw new Error("expected bridged localProtocolOptions");
+			return options.localProtocolOptions;
+		},
+		startLocalReads: startReads,
+		startExecutorLocalReads: async (key, options, fileName) => {
+			if (!options.localProtocolOptions) throw new Error("expected bridged localProtocolOptions");
+			return startReads(key, options.localProtocolOptions, fileName);
+		},
+		localReadsSettled: async key => {
+			const state = localReadJobs.get(key);
+			if (!state) throw new Error(`no local reads for ${key}`);
+			return state.settled;
+		},
+		finishLocalReads: async key => {
+			const state = localReadJobs.get(key);
+			if (!state) throw new Error(`no local reads for ${key}`);
+			localReadJobs.delete(key);
+			return Promise.all(state.results);
+		},
+		runWorkerNonLocalTool: async (registry, local) => {
+			const tool: CustomTool = {
+				name: "worker_non_local",
+				label: "worker_non_local",
+				description: "Returns text without reading local://",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return { content: [{ type: "text", text: "worker non-local ok" }], details: undefined };
+				},
+			};
+			const ctx: CustomToolContext = { ...workerContext(registry, () => {}), localProtocolOptions: local };
+			return runTool(tool, ctx, {}, undefined);
+		},
+		callMainToolWithWorkerLocal: async (registry, tool, mode) => {
+			const local: LocalProtocolOptions =
+				mode === "throw-getter"
+					? {
+							getArtifactsDir: () => {
+								throw new Error("worker getter boom");
+							},
+							getSessionId: () => "worker-local",
+						}
+					: {
+							getArtifactsDir: () => null,
+							getSessionId: () => "worker-local",
+							ready: () => Promise.reject(new Error("worker ready boom")),
+						};
+			const ctx: CustomToolContext = { ...workerContext(registry, () => {}), localProtocolOptions: local };
+			return runTool(tool, ctx, {}, undefined);
+		},
 		mcpGlobal: async () => {
 			const manager = MCPManager.instance();
 			return {

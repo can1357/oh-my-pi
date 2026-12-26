@@ -74,6 +74,8 @@ export interface ArtifactManagerApi {
 	exists(id: string): Promise<boolean>;
 	/** Full path of a spill file, or null when it does not exist. */
 	getPath(id: string): Promise<string | null>;
+	/** Settles once any background artifact copy seeding `dir` has finished. */
+	ready?(): Promise<void>;
 }
 
 /**
@@ -107,7 +109,12 @@ export class ArtifactManager implements ArtifactManagerApi {
 	constructor(dir: string, sessionDir: string | null, ready?: Promise<void>) {
 		this.#dir = dir;
 		this.#sessionDir = sessionDir;
+		ready?.catch(() => {});
 		this.#ready = ready;
+	}
+
+	ready(): Promise<void> {
+		return this.#ready ?? Promise.resolve();
 	}
 
 	get dir(): string {

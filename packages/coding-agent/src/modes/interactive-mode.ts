@@ -4574,10 +4574,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Plan-file resolution options for the current session (local:// root and cwd). */
 	#planFileOptions(): { localProtocolOptions: LocalProtocolOptions; cwd: string } {
 		return {
-			localProtocolOptions: {
-				getArtifactsDir: () => this.sessionManager.getArtifactsDir(),
-				getSessionId: () => this.sessionManager.getSessionId(),
-			},
+			localProtocolOptions: this.sessionManager.getLocalProtocolOptions(),
 			cwd: this.sessionManager.getCwd(),
 		};
 	}

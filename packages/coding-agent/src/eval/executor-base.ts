@@ -93,6 +93,7 @@ export interface KernelExecutorBaseOptions {
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
+	awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 	allocateArtifact?: ArtifactAllocator;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
 	claimKernelRestartNotice?: () => boolean;
@@ -419,6 +420,7 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 	"PI_TOOL_BRIDGE_TOKEN",
 	"PI_TOOL_BRIDGE_SESSION",
 	"PI_EVAL_LOCAL_ROOTS",
+	"PI_EVAL_PENDING_URL_ROOTS",
 	"PI_TOUCH_SOCK",
 	"PI_TOUCH_ID",
 	"PI_TOUCH_SYNC",
@@ -430,6 +432,7 @@ interface ManagedKernelEnvOptions {
 	bridgeSessionId?: string;
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
+	pendingUrlRoots?: readonly string[];
 	/** Shared touch endpoint and scoped route exported to the kernel and its subprocesses. */
 	touchLog?: { sock: string; id: string };
 }
@@ -447,6 +450,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
+	const pendingUrlRoots = options.pendingUrlRoots;
 	const route = options.touchLog;
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
@@ -458,6 +462,9 @@ export function buildManagedKernelEnvPatch(
 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
 		}
 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
+		if (pendingUrlRoots && pendingUrlRoots.length > 0) {
+			patch.PI_EVAL_PENDING_URL_ROOTS = pendingUrlRoots.join(",");
+		}
 		if (route) {
 			patch.PI_TOUCH_SOCK = route.sock;
 			patch.PI_TOUCH_ID = route.id;
@@ -472,6 +479,7 @@ export function buildManagedKernelEnvPatch(
 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
+		PI_EVAL_PENDING_URL_ROOTS: pendingUrlRoots && pendingUrlRoots.length > 0 ? pendingUrlRoots.join(",") : null,
 		PI_TOUCH_SOCK: route?.sock ?? null,
 		PI_TOUCH_ID: route?.id ?? null,
 		PI_TOUCH_SYNC: route ? "1" : null,
@@ -565,7 +573,7 @@ export async function executeWithKernelBase<
 		formatTimeoutAnnotation,
 	} = params;
 
-	const settings = await Settings.init();
+	const settings = options?.toolSession?.settings ?? (await Settings.init());
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
@@ -629,6 +637,7 @@ export async function executeWithKernelBase<
 					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
 					touchLog: options.touchLog,
+					awaitUrlRoot: options.awaitUrlRoot,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},

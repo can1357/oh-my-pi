@@ -39,6 +39,15 @@ if "__omp_prelude_loaded__" not in globals():
             return {}
         return roots if isinstance(roots, dict) else {}
 
+    def _omp_pending_url_roots() -> set[str]:
+        """Schemes whose root must be awaited through `__url_root__` before `read()`/`write()`."""
+        raw = os.environ.get("PI_EVAL_PENDING_URL_ROOTS") or ""
+        if not raw:
+            return set()
+        return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+    _omp_ready_url_roots_cache: tuple[object, dict[str, str]] = (None, {})
+
     def _should_delegate_read(path: str | Path) -> bool:
         """Delegate `scheme://` reads to the read tool unless the scheme has an injected root."""
         if not isinstance(path, str):
@@ -46,7 +55,8 @@ if "__omp_prelude_loaded__" not in globals():
         match = _OMP_INTERNAL_URL_RE.match(path)
         if match is None:
             return False
-        return match.group(1).lower() not in _omp_url_roots()
+        scheme = match.group(1).lower()
+        return scheme not in _omp_url_roots() and scheme not in _omp_pending_url_roots()
 
     def _read_line_selector(offset: int, limit: int | None) -> str | None:
         if offset <= 1 and limit is None:
@@ -72,7 +82,7 @@ if "__omp_prelude_loaded__" not in globals():
         selector = _read_line_selector(offset, limit)
         return _read_tool_text(path if selector is None else f"{path}:{selector}")
 
-    def _resolve_omp_path(path: str | Path) -> Path:
+    def _resolve_omp_path(path: str | Path, op: str = "read") -> Path:
         """Map a helper path to a real filesystem Path.
 
         A `scheme://…` whose scheme has an injected on-disk root (via
@@ -86,7 +96,31 @@ if "__omp_prelude_loaded__" not in globals():
         if not match:
             return Path(path)
         scheme = match.group(1).lower()
-        root = _omp_url_roots().get(scheme)
+        root: str | None = None
+        if scheme in _omp_pending_url_roots() and _tool_bridge_available():
+            global _omp_ready_url_roots_cache
+            run_getter = globals().get("__omp_current_run_id__")
+            run_id = run_getter() if callable(run_getter) else globals().get("__omp_run_id__")
+            run_key = (
+                os.environ.get("PI_TOOL_BRIDGE_SESSION"),
+                run_id,
+                os.environ.get("PI_EVAL_LOCAL_ROOTS"),
+                os.environ.get("PI_EVAL_PENDING_URL_ROOTS"),
+            )
+            cache_key, cache = _omp_ready_url_roots_cache
+            if cache_key != run_key:
+                cache = {}
+                _omp_ready_url_roots_cache = (run_key, cache)
+            cached = cache.get(scheme)
+            if cached:
+                root = cached
+            else:
+                ready_root = _bridge_call("__url_root__", {"scheme": scheme, "op": op})
+                if isinstance(ready_root, str) and ready_root:
+                    cache[scheme] = ready_root
+                    root = ready_root
+        if not root:
+            root = _omp_url_roots().get(scheme)
         if not root:
             raise ValueError(f"Protocol paths are not supported by this helper: {path}")
         relative = unquote(match.group(2).replace("\\", "/"))
@@ -133,7 +167,7 @@ if "__omp_prelude_loaded__" not in globals():
                 raise RuntimeError(f"write() to {path} failed: {result.get('text', '')}")
             _emit_status("write", path=str(path), chars=len(content))
             return path
-        p = _resolve_omp_path(path)
+        p = _resolve_omp_path(path, "write")
         if _tool_bridge_available():
             # The host writes it (`eval/write-bridge.ts`) so the session's change journal records it.
             try:

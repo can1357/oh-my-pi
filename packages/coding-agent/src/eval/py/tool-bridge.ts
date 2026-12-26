@@ -38,6 +38,8 @@ export interface PyToolBridgeEntry {
 	onFileChange?: (change: FileChange) => void;
 	/** Cell collector used by bridged writes and mid-cell journal reads. */
 	touchLog?: CellTouchLog;
+	/** Readiness waiter captured at cell start for internal-URL schemes with pending copies. */
+	awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 	abortRequested?: () => boolean;
 }
 
@@ -96,6 +98,7 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 		onText: entry.onText,
 		onFileChange: entry.onFileChange,
 		touchLog: entry.touchLog,
+		awaitUrlRoot: entry.awaitUrlRoot,
 	});
 	const signal = entry.shieldedSignal ?? entry.signal;
 	if (!signal) return await call;

@@ -116,6 +116,10 @@ export interface PythonExecutorOptions {
 	 * where `read local://x` resolves instead of a literal `local:/` directory.
 	 */
 	localRoots?: Record<string, string>;
+	/** Schemes whose prelude `read()`/`write()` must await {@link awaitUrlRoot} before touching disk. */
+	pendingUrlRoots?: readonly string[];
+	/** Readiness waiter captured at cell start for {@link pendingUrlRoots}. */
+	awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 	/**
 	 * ToolSession used to resolve host-side `tool.<name>(args)` calls made from
 	 * the Python prelude's bridge proxy. When omitted, the bridge env vars are

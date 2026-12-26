@@ -34,6 +34,7 @@ import {
 	runEvalWait,
 } from "../handle-bridge";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
+import { EVAL_URL_ROOT_BRIDGE_NAME, type EvalUrlRootWaiter, runEvalUrlRoot } from "../backend";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
 import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
 import type { CellTouchLog } from "../touch-log";
@@ -62,6 +63,8 @@ export interface ToolBridgeOptions {
 	onFileChange?: (change: FileChange) => void;
 	/** Share one directory policy across bridged writes and mid-cell journal reads. */
 	touchLog?: CellTouchLog;
+	/** Readiness waiter captured at cell start for internal-URL schemes with pending copies. */
+	awaitUrlRoot?: EvalUrlRootWaiter;
 }
 
 type ToolValue =
@@ -232,6 +235,9 @@ export function describeBridgeCall(
 		if (!isRecord(args) || typeof args.name !== "string") return "a prelude call";
 		return describePreludeCall(session, args.name, args.parameters, cellTimeoutMs).call;
 	}
+	if (name === EVAL_URL_ROOT_BRIDGE_NAME) {
+		return isRecord(args) && args.op === "write" ? "write()" : "read()";
+	}
 	const helper = /^__(\w+)__$/.exec(name);
 	return helper ? `${helper[1]}()` : `tool.${name}()`;
 }
@@ -346,6 +352,9 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	}
 	if (name === EVAL_SHELL_BRIDGE_NAME) {
 		return await runEvalShell(args, options);
+	}
+	if (name === EVAL_URL_ROOT_BRIDGE_NAME) {
+		return await runEvalUrlRoot(args, options);
 	}
 	if (name === EVAL_WRITE_BRIDGE_NAME) {
 		return await runEvalWrite(args, options);

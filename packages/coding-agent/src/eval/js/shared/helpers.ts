@@ -21,6 +21,10 @@ export interface HelperContext {
 	 * `<root>/x.md` before any filesystem op; unknown schemes are rejected.
 	 */
 	localRoots(): Record<string, string>;
+	/** Whether `scheme` is served by these helpers (injected root or pending copy-gated root). */
+	hasUrlRoot?(scheme: string): boolean;
+	/** Resolve `scheme`'s root once any pending artifact copy finishes. */
+	resolveUrlRoot?(scheme: string, op: "read" | "write"): Promise<string | undefined>;
 	/**
 	 * Write text to an absolute path through the host, which journals it for `commit.draft()`;
 	 * binary writes stay local, since the journal records only text.
@@ -67,7 +71,7 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 			if (!isWriteData(data)) {
 				throw new ToolError("write() expects string, Blob, ArrayBuffer, or TypedArray data");
 			}
-			const filePath = resolveHelperPath(ctx, rawPath, "write");
+			const filePath = await resolveHelperPath(ctx, rawPath, "write");
 			if (typeof data === "string") {
 				await ctx.writeText(filePath, data);
 			} else if (data instanceof Blob || data instanceof ArrayBuffer) {
@@ -95,7 +99,9 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 		},
 		hasRoot: rawPath => {
 			const match = INTERNAL_URL_RE.exec(rawPath);
-			return match !== null && Object.hasOwn(ctx.localRoots(), match[1].toLowerCase());
+			if (!match) return false;
+			const scheme = match[1].toLowerCase();
+			return ctx.hasUrlRoot ? ctx.hasUrlRoot(scheme) : Object.hasOwn(ctx.localRoots(), scheme);
 		},
 	};
 }
@@ -122,11 +128,15 @@ function resolvePath(ctx: HelperContext, value: string): string {
  * rewritten under that root; any other `scheme://` is rejected
  * so we never silently create a literal `scheme:/` directory.
  */
-function resolveHelperPath(ctx: HelperContext, rawPath: string, op: "read" | "write"): string {
+async function resolveHelperPath(ctx: HelperContext, rawPath: string, op: "read" | "write"): Promise<string> {
 	const match = INTERNAL_URL_RE.exec(rawPath);
 	if (!match) return resolvePath(ctx, rawPath);
 	const scheme = match[1].toLowerCase();
-	const root = ctx.localRoots()[scheme];
+	const supported = ctx.hasUrlRoot ? ctx.hasUrlRoot(scheme) : Object.hasOwn(ctx.localRoots(), scheme);
+	if (!supported) {
+		throw new ToolError(`Protocol paths are not supported by ${op}(): ${rawPath}`);
+	}
+	const root = ctx.resolveUrlRoot ? await ctx.resolveUrlRoot(scheme, op) : ctx.localRoots()[scheme];
 	if (!root) {
 		throw new ToolError(`Protocol paths are not supported by ${op}(): ${rawPath}`);
 	}
@@ -162,7 +172,7 @@ async function resolveRegularFile(
 	ctx: HelperContext,
 	rawPath: string,
 ): Promise<{ filePath: string; file: Bun.BunFile; size: number } | undefined> {
-	const filePath = resolveHelperPath(ctx, rawPath, "read");
+	const filePath = await resolveHelperPath(ctx, rawPath, "read");
 	const file = Bun.file(filePath);
 	const stat = await file.stat();
 	if (stat.isDirectory()) return undefined;

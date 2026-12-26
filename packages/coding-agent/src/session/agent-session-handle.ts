@@ -12,6 +12,7 @@ import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
+import type { LocalProtocolOptions } from "../internal-urls/local-root";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
@@ -77,6 +78,8 @@ export interface AgentSessionManagerHandle {
 	getSessionFile(): string | undefined;
 	/** Artifacts directory, or null when the session is not persisted. */
 	getArtifactsDir(): string | null;
+	/** Live `local://` options (including pending artifact copy readiness), when the manager provides them. */
+	getLocalProtocolOptions?(): LocalProtocolOptions;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
 	/** Spend the session held when it was forked; its counters start from zero above it. */

@@ -4,7 +4,7 @@ import {
 	type ExecutorBackend,
 	type ExecutorBackendExecOptions,
 	type ExecutorBackendResult,
-	resolveEvalUrlRoots,
+	prepareEvalUrlRoots,
 } from "../backend";
 import { namespaceSessionId as sharedNamespace, toExecutorBackendResult } from "../backend-helpers";
 import { defaultEvalSessionId } from "../session-id";
@@ -38,6 +38,7 @@ export default {
 
 	async execute(code: string, opts: ExecutorBackendExecOptions): Promise<ExecutorBackendResult> {
 		const identity = resolveJsKernelIdentity(opts.session);
+		const urlRoots = prepareEvalUrlRoots(opts.session);
 		const result = await executeJs(code, {
 			cwd: opts.cwd,
 			idleTimeoutMs: opts.idleTimeoutMs,
@@ -54,7 +55,9 @@ export default {
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
 			session: opts.session,
-			localRoots: resolveEvalUrlRoots(opts.session),
+			localRoots: urlRoots.localRoots,
+			pendingUrlRoots: urlRoots.pendingUrlRoots,
+			awaitUrlRoot: urlRoots.awaitUrlRoot,
 		});
 		return toExecutorBackendResult(result);
 	},
