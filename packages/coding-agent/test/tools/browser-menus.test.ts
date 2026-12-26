@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as judgmentBridge from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
 import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import { actInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
+import { actInTab, expectInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { acquireTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
@@ -39,12 +41,12 @@ const FOUR_CARDS = `<nav><ul>
 <section><h3>Kampanyalar</h3><ul><li><a href="/kampanya">Kredi Kartı</a></li></ul></section>
 <nav aria-label="Footer"><a href="/footer">Kredi Kartı</a></nav>`;
 
-async function withTab<T>(html: string, use: (name: string) => Promise<T>): Promise<T> {
+async function withTab<T>(page: string | URL, use: (name: string) => Promise<T>): Promise<T> {
 	const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	if (!("browser" in browser)) throw new Error("Expected a Puppeteer browser");
 	const name = `menus-${process.pid}`;
 	try {
-		const url = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+		const url = page instanceof URL ? page.href : `data:text/html;charset=utf-8,${encodeURIComponent(page)}`;
 		await acquireTab(name, browser, { url, timeoutMs: 30_000 });
 		return await use(name);
 	} finally {
@@ -96,5 +98,39 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser menus", () => {
 			"Kampanyalar › Kredi Kartı",
 			"Footer › Kredi Kartı",
 		]);
+	}, 45_000);
+
+	it("tab.expect judges what the click before it brought", async () => {
+		let judged: unknown;
+		spyOn(judgmentBridge, "sessionJudge").mockReturnValue({
+			judge: async ({ state, images }: { state: { page: unknown }; images: ImageContent[] }) => {
+				const { pixels } = await decodePng(Buffer.from(images[0]!.data, "base64"));
+				judged = { page: state.page, corner: [...pixels.subarray(0, 3)] };
+				return { answers: { holds: { type: "noul", noul: 1 } } };
+			},
+		} as unknown as ChainJudge);
+		const server = Bun.serve({
+			port: 0,
+			fetch: request =>
+				new URL(request.url).pathname === "/save"
+					? new Response("Saved")
+					: new Response(
+							`<title>Editing</title><button onclick="fetch('/save').then(r => r.text()).then(t => { history.pushState(null, '', '/done'); document.title = t; document.body.style.background = '#000'; })">Save</button>`,
+							{ headers: { "content-type": "text/html" } },
+						),
+		});
+		try {
+			await withTab(new URL(server.url), async name => {
+				const code = `
+					await page.emulateNetworkConditions({ download: -1, upload: -1, latency: 600 });
+					await tab.click("button");
+				`;
+				await runInTab(name, { code, timeoutMs: 10_000, session });
+				await expectInTab(session, name, "the form is saved", {}, 20_000);
+			});
+			expect(judged).toEqual({ page: { url: `${server.url.origin}/done`, title: "Saved" }, corner: [0, 0, 0] });
+		} finally {
+			server.stop(true);
+		}
 	}, 45_000);
 });

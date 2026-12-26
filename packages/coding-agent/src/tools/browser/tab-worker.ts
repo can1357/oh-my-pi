@@ -2712,6 +2712,11 @@ export class WorkerCore {
 		try {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
+			if (msg.settle) {
+				const { quickOpMs } = resolveOpTimeouts(msg.timeoutMs);
+				const settle = (sig: AbortSignal) => this.#settleAfterAction(sig, quickOpMs);
+				await this.#runOp(active, "waiting for the last action", signal, quickOpMs, settle, { dialog: "blocks" });
+			}
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);

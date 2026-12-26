@@ -137,10 +137,10 @@ export interface TabActOptions {
 /** Budget-sharing runner for the tab calls one helper makes. */
 function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal: AbortSignal | undefined) {
 	const deadline = Date.now() + timeoutMs;
-	return async (callChain: TabCallStep[]): Promise<unknown> => {
+	return async (callChain: TabCallStep[], settle?: boolean): Promise<unknown> => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Tab helper timed out after ${timeoutMs}ms`);
-		const { returnValue } = await runInTab(name, { callChain, timeoutMs: remaining, signal, session });
+		const { returnValue } = await runInTab(name, { callChain, timeoutMs: remaining, signal, session, settle });
 		return returnValue;
 	};
 }
@@ -286,7 +286,7 @@ export async function expectInTab(
 	signal?: AbortSignal,
 ): Promise<ExpectVerdict> {
 	const call = tabCaller(session, name, timeoutMs, signal);
-	const url = String(await call([{ method: "url", args: [] }]));
+	const url = String(await call([{ method: "url", args: [] }], true));
 	const title = String(await call([{ method: "title", args: [] }]));
 	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);
 	if (typeof shot !== "string") throw new ToolError("tab.expect() could not take a screenshot of the tab");
