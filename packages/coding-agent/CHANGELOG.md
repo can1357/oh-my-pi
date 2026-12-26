@@ -45,6 +45,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- The default GPT-6 delegation instructions now allow subagents that the user, a command such as `/review`, or an applicable AGENTS.md or skill explicitly requests ([#23705](https://github.com/can1357/oh-my-pi/issues/23705), [#24112](https://github.com/can1357/oh-my-pi/pull/24112) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
