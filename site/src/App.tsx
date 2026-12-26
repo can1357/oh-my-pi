@@ -34,6 +34,8 @@ export function App() {
 	/* honor #anchor inside routes; otherwise scroll to top on path change */
 	useEffect(() => {
 		if (hash) {
+			// DocAnchor handles docs hashes once the lazy page has committed.
+			if (pathname === "/docs" || pathname.startsWith("/docs/")) return;
 			const el = document.getElementById(hash.slice(1));
 			if (el) {
 				el.scrollIntoView();
@@ -41,7 +43,7 @@ export function App() {
 			}
 		}
 		window.scrollTo({ top: 0 });
-	}, [hash]);
+	}, [hash, pathname]);
 
 	if (ogArtboard) {
 		return (
