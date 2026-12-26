@@ -2702,19 +2702,17 @@ async function refreshDocument(
 		// A pending OMP write's overlay leads disk; reopening or rebuilding from disk would revert it.
 		const fromDisk = purpose === "reopen" || purpose === "rebuild";
 		if (fromDisk && pendingDiskWrites.has(uri)) return;
-		// Drop cached diagnostics for this URI before asking the server to recompute.
-		// Otherwise an unrelated publishDiagnostics notification can advance the global
-		// diagnostics version and cause waiters to accept stale unversioned diagnostics.
-		client.diagnostics.delete(uri);
-		client.pulledDiagnostics.delete(uri);
 		const info = client.openFiles.get(uri);
 
 		if (!info) {
-			if (purpose !== "resync") await ensureFileOpen(client, filePath, signal);
+			if (purpose !== "resync") {
+				client.diagnostics.delete(uri);
+				client.pulledDiagnostics.delete(uri);
+				await ensureFileOpen(client, filePath, signal);
+			}
 			return;
 		}
 		if (purpose !== "resync") info.lastUsedAt = Date.now();
-		info.diagnosticsPending = true;
 
 		let content: string;
 		try {
@@ -2727,8 +2725,14 @@ async function refreshDocument(
 			return;
 		}
 		if (fromDisk && pendingDiskWrites.has(uri)) return;
-		const version = ++info.version;
 		throwIfAborted(signal);
+		// Drop cached diagnostics right before advancing the version and queueing didChange,
+		// so an unversioned publish received during readTextFromDisk cannot survive
+		// sendWorkspaceWatchedFiles as a provisional post-sync report.
+		client.diagnostics.delete(uri);
+		client.pulledDiagnostics.delete(uri);
+		const version = ++info.version;
+		info.diagnosticsPending = true;
 
 		if (purpose === "reopen") {
 			await closeDocument(client, uri, signal);
@@ -2766,6 +2770,8 @@ async function refreshDocument(
 				signal,
 			);
 			info.syncedHash = documentSignature(detour);
+			client.diagnostics.delete(uri);
+			client.pulledDiagnostics.delete(uri);
 			const restored = ++info.version;
 			info.diagnosticsPending = true;
 			await sendNotification(
