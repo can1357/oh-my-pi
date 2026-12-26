@@ -826,7 +826,8 @@ describe("supermemoryBackend", () => {
 					apiUrl: "http://127.0.0.1:1",
 					container: "test",
 					label: "Test",
-					isEvent: () => true,
+					isEvent: (event): event is MemoryOutboxEvent & Record<string, unknown> =>
+						event.version === 1 && typeof event.id === "string",
 					send: async () => "accepted",
 				}),
 			toEvents: (toolCallId, items) => items.map(item => ({ version: 1, id: `${toolCallId}-${item}` })),

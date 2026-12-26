@@ -291,10 +291,11 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 					// Account too: a write queued under one key is never delivered with another.
 					container: this.#scope(),
 					label: "Supermemory",
-					isEvent: event =>
+					isEvent: (event): event is SupermemoryOutboxEvent & Record<string, unknown> =>
 						typeof event.content === "string" &&
 						typeof event.metadata === "object" &&
 						event.metadata !== null &&
+						!Array.isArray(event.metadata) &&
 						Object.values(event.metadata).every(value => typeof value === "string"),
 					send: async ([event]) => {
 						try {
