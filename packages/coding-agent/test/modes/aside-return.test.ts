@@ -12,6 +12,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import {
 	cfgBranchSummaryEnabled,
 	cfgCompactionEnabled,
@@ -587,18 +588,49 @@ describe("undecided asides return to the prompt once", () => {
 		expect(await fs.exists(artifacts)).toBe(false);
 	});
 
+	/** The entry of the prompt main works on, once recorded. */
+	async function promptEntryId(): Promise<string> {
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		const branch = h.session.sessionManager.getBranch();
+		return branch.find(entry => entry.type === "message" && entry.message.role === "user")!.id;
+	}
+
 	it("behind the prompt an extension command branches from", async () => {
 		await working();
 		await ask("");
-		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		const prompt = await promptEntryId();
 		const manager = h.session.sessionManager;
-		const prompt = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user")!;
 		const left = manager.getSessionId();
 		const context = h.session.extensionRunner!.createCommandContext();
-		expect(await context.branch(prompt.id)).toEqual({ cancelled: false });
+		expect(await context.branch(prompt)).toEqual({ cancelled: false });
 		await h.term.settle();
 		expect(manager.getSessionId()).not.toBe(left);
 		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+	});
+
+	it("with one sent once an extension command's branch has its new session but is not done yet", async () => {
+		await working();
+		await ask("");
+		const prompt = await promptEntryId();
+		const manager = h.session.sessionManager;
+		const left = manager.getSessionId();
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const load = SessionSecrets.prototype.load;
+		vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (this: SessionSecrets, ...args) {
+			entered.resolve();
+			await gate.promise;
+			await load.apply(this, args);
+		});
+		const branching = h.session.extensionRunner!.createCommandContext().branch(prompt);
+		await entered.promise;
+		expect(manager.getSessionId()).not.toBe(left);
+		expect(h.session.isStreaming).toBe(true);
+		await h.mode.askBtwWhileWorking({ question: "third aside", draft: { text: "third aside" } });
+		gate.resolve();
+		expect(await branching).toEqual({ cancelled: false });
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside", "third aside"));
 	});
 
 	it.each(["/fork opens a Tern pane", "an extension cancels /new", "an extension cancels a resume"])(

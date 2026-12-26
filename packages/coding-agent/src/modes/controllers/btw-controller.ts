@@ -594,20 +594,20 @@ export class BtwController {
 
 	#ensureSpan(): BtwSpan {
 		const sessionId = this.ctx.sessionManager.getSessionId();
-		if (this.#span?.sessionId !== sessionId) {
-			if (this.#span?.card) this.#dropCard(this.#span.card);
-			this.#span = {
-				sessionId,
-				record: undefined,
-				card: undefined,
-				metaByTurn: new Map(),
-				answering: false,
-				beforeRun: !this.ctx.session.isRunActive,
-				queue: [],
-				staged: [],
-				handedBack: [],
-			};
-		}
+		if (this.#span?.sessionId === sessionId) return this.#span;
+		// Main is moving to another session, and `sessionChanged` has yet to return what the span of the one it left holds.
+		this.returnAsides();
+		this.#span = {
+			sessionId,
+			record: undefined,
+			card: undefined,
+			metaByTurn: new Map(),
+			answering: false,
+			beforeRun: !this.ctx.session.isRunActive,
+			queue: [],
+			staged: [],
+			handedBack: [],
+		};
 		return this.#span;
 	}
 
