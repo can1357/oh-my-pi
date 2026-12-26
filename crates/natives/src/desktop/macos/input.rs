@@ -8742,6 +8742,7 @@ mod tests {
 		let presses = presses.into_inner();
 		assert_eq!(presses.len(), 2);
 		assert!(presses[0].x < -100.0 && presses[0].y < -100.0, "{:?}", presses[0]);
+		assert_eq!(activating_press(&window).1, presses[0]);
 		assert_eq!(presses[1], window_local(&window, 10.0, 10.0));
 	}
 
