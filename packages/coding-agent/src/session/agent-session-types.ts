@@ -46,6 +46,7 @@ import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
+import type { InheritedContext } from "./agent-session-handle";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { SessionSecrets } from "../secrets/session-secrets";
@@ -341,6 +342,12 @@ export interface AgentSessionConfig {
 	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.
 	 */
 	initialSkillVisibility?: SkillVisibilitySnapshot;
+	/** The rules and context files this session hands its subagents, and how it takes its own parent's on a reload. */
+	inheritance?: {
+		current(): InheritedContext;
+		/** Takes over what applies here; returns the skills to use from now on, if those were handed down. */
+		adopt(parent: InheritedContext): Skill[] | undefined;
+	};
 	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
 	explicitSkills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
