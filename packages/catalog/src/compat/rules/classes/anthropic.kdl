@@ -24,6 +24,12 @@
 // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#switching-models
 class "anthropic" {
 	prompt-cache-lookback 20
+	// Past 20 images Claude rejects a request holding any image over 3,000 px.
+	// Fitting every image to that from the first one on keeps the 21st from
+	// changing images already sent, and loses nothing: Claude reads at most
+	// 2,576 px.
+	// https://platform.claude.com/docs/en/build-with-claude/vision#request-limits
+	many-image-max-edge 3000
 	// Claude's input classifier refuses requests that quote earlier reasoning
 	// back as text (`reasoning_extraction`, issue #6093).
 	classifier-cot-extraction #true
@@ -374,6 +380,37 @@ class "anthropic" {
 			revision ">=5.5 <6" {
 				supports-thinking-binding-controls #true
 				supports-thinking-display-updates #true
+			}
+		}
+	}
+	// Tool definitions inside a system message (beta inline-tools-2026-09-15), on
+	// the models that take tool changes. Documented for the Claude API; Bedrock and
+	// Google-managed Vertex lack it, and the Cloudflare gateway is unverified.
+	// https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#define-tools-in-a-message-beta
+	on "anthropic" {
+		family "fable" {
+			revision ">=5" {
+				tool-redefinition "any"
+			}
+		}
+		family "mythos" {
+			revision ">=5" {
+				tool-redefinition "any"
+			}
+		}
+		family "sonnet" {
+			revision ">=5.5" {
+				tool-redefinition "any"
+			}
+		}
+		family "haiku" {
+			revision ">=5.5 <6" {
+				tool-redefinition "any"
+			}
+		}
+		family "opus" {
+			revision ">=4.8" {
+				tool-redefinition "any"
 			}
 		}
 	}

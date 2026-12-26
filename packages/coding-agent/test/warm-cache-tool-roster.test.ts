@@ -587,6 +587,87 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(notices(harness)).toHaveLength(0);
 	});
 
+	it("redefines a reshaped tool on a warm cache without a notice, and /reload keeps that cache", async () => {
+		const harness = await firstTurn();
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			// The catalog endpoint, as redefining tools requires.
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, supportsMidConversationToolChanges: true, toolRedefinition: "any" },
+		} as typeof model);
+		const forced = harness.session.forcedHeadSeq;
+		const read = harness.session.agent.state.tools.find(tool => tool.name === "read")!;
+		read.parameters = type({ path: "string" }) as never;
+
+		expect(await harness.session.foldHead()).toBe("carried");
+		expect(harness.session.agent.wireTools?.tools[0]?.parameters).toMatchObject({ required: ["path"] });
+		await harness.session.prompt("second");
+
+		expect(notices(harness)).toHaveLength(0);
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+		// Nothing is left to apply, though the head still declares the old spec.
+		expect(await harness.session.foldHead()).toBe("unchanged");
+		expect(harness.session.forcedHeadSeq).toBe(forced);
+	});
+
+	it.each([
+		["Anthropic", { supportsMidConversationToolChanges: true, toolRedefinition: "any" }, undefined, true],
+		["OpenAI, for an added tool", { supportsAdditionalTools: true, toolRedefinition: "added" }, [], true],
+		["OpenAI, not a top-level tool", { supportsAdditionalTools: true, toolRedefinition: "added" }, ["read"], false],
+	] as const)("updates a tool on /reload keep through %s", async (_label, compat, declared, updates) => {
+		const harness = await firstTurn();
+		if (declared) {
+			const reply = harness.session.agent.state.messages.findLast(message => message.role === "assistant")!;
+			Object.assign(reply, { responsesToolControls: { messageIndex: 1, declared: [...declared], added: ["read"] } });
+		}
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			...("supportsAdditionalTools" in compat ? { api: "openai-responses" } : {}),
+			// The catalog endpoint, as redefining tools requires.
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, ...compat },
+		} as typeof model);
+		const read = harness.session.agent.state.tools.find(tool => tool.name === "read")!;
+		const reload = async () => {
+			read.parameters = type({ path: "string" }) as never;
+			harness.changePromptInputs();
+		};
+
+		expect(await harness.session.foldHead(reload, true)).toBe(updates ? "carried" : "unchanged");
+		expect(harness.session.headChangeHeld).toBe(true);
+		const parameters = harness.session.agent.wireTools?.tools[0]?.parameters as { required?: string[] };
+		expect(parameters.required?.includes("path") ?? false).toBe(updates);
+		await harness.session.prompt("second");
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+		// A definition that cannot move is announced instead.
+		expect(notices(harness)).toHaveLength(updates ? 0 : 1);
+	});
+
+	it("tells the model when a withdrawn tool it cannot redefine comes back reshaped", async () => {
+		const harness = fixture();
+		await roster(harness, BOTH);
+		await harness.session.prompt("first");
+		const reply = harness.session.agent.state.messages.findLast(message => message.role === "assistant")!;
+		Object.assign(reply, { responsesToolControls: { messageIndex: 1, declared: [...BOTH], added: [] } });
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			api: "openai-responses",
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, supportsAdditionalTools: true, toolRedefinition: "added" },
+		} as typeof model);
+		const bash = harness.session.agent.state.tools.find(tool => tool.name === "bash")!;
+
+		await roster(harness, READ);
+		bash.parameters = type({ script: "string" }) as never;
+		await roster(harness, BOTH);
+		await harness.session.prompt("second");
+
+		expect(notices(harness).at(-1)).toMatchObject({ details: { changed: ["bash"] } });
+	});
+
 	it("holds only a refresh that changes the head, and lets one changed back go", async () => {
 		const harness = await firstTurn();
 		const forced = harness.session.forcedHeadSeq;
@@ -602,7 +683,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.session.headChangeHeld).toBe(false);
 
 		// `/reload` finds nothing to apply and moves nothing.
-		expect(await harness.session.foldHead()).toBe(false);
+		expect(await harness.session.foldHead()).toBe("unchanged");
 		expect(harness.session.forcedHeadSeq).toBe(forced);
 		await harness.session.prompt("second");
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
@@ -613,7 +694,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		// A file edited on disk: nothing proposed a refresh.
 		harness.changePromptInputs();
 
-		expect(await harness.session.foldHead()).toBe(true);
+		expect(await harness.session.foldHead()).toBe("folded");
 		await harness.session.prompt("second");
 
 		expect(harness.systemPrompts[1]).toEqual(["tools:read;changed"]);

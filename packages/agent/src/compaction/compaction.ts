@@ -1059,6 +1059,7 @@ export async function generateSummary(
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
+		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		start = end;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
@@ -2181,7 +2182,13 @@ export async function compact(
 				const responsesLite = liveCodex?.responsesLite ?? compactionUsesResponsesLite(model);
 				const codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
+					{
+						systemPrompt,
+						messages,
+						tools: requestTools,
+						inactiveTools: live?.inactiveTools,
+						supersededTools: live?.supersededTools,
+					},
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
 						forceReasoningOff:
@@ -2238,7 +2245,13 @@ export async function compact(
 			};
 			const turnBody = await buildCompactionV2TurnBody(
 				model,
-				{ systemPrompt, messages, tools: requestTools, inactiveTools: live?.inactiveTools },
+				{
+					systemPrompt,
+					messages,
+					tools: requestTools,
+					inactiveTools: live?.inactiveTools,
+					supersededTools: live?.supersededTools,
+				},
 				turnOptions,
 				summaryOptions.providerSessionState,
 			);
@@ -2763,6 +2776,9 @@ async function generateTurnPrefixSummary(
 		"compaction_turn_prefix",
 	);
 
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);
 	}
@@ -2770,5 +2786,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }

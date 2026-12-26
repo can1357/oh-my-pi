@@ -39,6 +39,7 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { BtwSpanMessage } from "./btw-controller";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -408,6 +409,8 @@ export class InputController {
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
 	/** The last Enter, while its message may become an aside: an empty Enter right after it calls `direct` to steer instead. */
 	#asideEnter: { readonly at: number; readonly direct: () => void } | undefined;
+	/** Settles when the last message held as a possible aside may go out; the next one waits for it, so they keep order. */
+	#asideHold: Promise<unknown> = Promise.resolve();
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
@@ -1802,12 +1805,12 @@ export class InputController {
 				!inputAudios?.length &&
 				!text.startsWith("/") &&
 				!isCommandDraft(text, richText);
-			let doubleEnter: { readonly at: number; readonly pressed: Promise<void> } | undefined;
+			let doubleEnter: { readonly held: Promise<unknown>; readonly pressed: Promise<void> } | undefined;
 			if (canBeAside() && parseQueueShorthand(text) === undefined) {
 				const { promise, resolve } = Promise.withResolvers<void>();
-				const at = Date.now();
-				doubleEnter = { at, pressed: promise };
-				this.#asideEnter = { at, direct: resolve };
+				this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
+				doubleEnter = { held: this.#asideHold, pressed: promise };
+				this.#asideEnter = { at: Date.now(), direct: resolve };
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2041,29 +2044,40 @@ export class InputController {
 				// briefly first: a second Enter steers it, as does a message no side turn took.
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
 					const sessionId = this.ctx.sessionManager.getSessionId();
-					const direct = await Promise.race([
-						doubleEnter.pressed.then(() => true),
-						Bun.sleep(Math.max(0, doubleEnter.at + DIRECT_DOUBLE_ENTER_MS - Date.now())).then(() => false),
-					]);
+					const spanMessage: BtwSpanMessage = {
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+					};
+					// Optimistically show the aside card immediately (no dead air) while allowing a quick
+					// second Enter to cancel it without firing a side turn and steer straight to main.
+					const stage = this.ctx.stageBtwAside?.(spanMessage);
+					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
+						doubleEnter.pressed.then(() => "direct"),
+						doubleEnter.held.then(() => "aside"),
+					];
+					if (stage) racers.push(stage.runEnded);
+					const outcome = await Promise.race(racers);
 					// The hold is long enough for the session to change, the run to end or compaction to start.
 					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+						stage?.cancel();
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						return;
+					}
+					if (outcome === "stopped") {
+						stage?.cancel();
 						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 						return;
 					}
 					if (this.ctx.session.isCompacting) {
+						stage?.cancel();
 						this.ctx.queueCompactionMessage(text, "steer", images, { richText, preserveDraft: true });
 						return;
 					}
-					if (
-						!direct &&
-						this.ctx.session.isStreaming &&
-						(await this.ctx.askBtwWhileWorking({
-							question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-							images,
-							draft: { text, richText, imageLinks: inputImageLinks },
-						}))
-					)
-						return;
+					if (outcome === "aside" && this.ctx.session.isStreaming) {
+						if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(spanMessage)) return;
+					}
+					stage?.cancel();
 				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
@@ -4404,7 +4418,7 @@ export class InputController {
 			// The first registration of a chord wins.
 			if (this.#extensionShortcuts.has(id)) continue;
 			this.#extensionShortcuts.set(id, () => {
-				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
+				// A live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
 				const ctx = runner.createCommandContext(shortcut.extensionPath);
 				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {

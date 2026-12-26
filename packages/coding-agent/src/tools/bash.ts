@@ -699,7 +699,8 @@ const TOOL_COMMAND_LINE_OPERATORS: Record<string, true> = {
 /**
  * Whether every simple command of `command` invokes one of `names`, joined only by `;`, `&&`, `||`,
  * `|` and newlines, with no redirection, expansion or substitution, grouping, comment, backgrounding
- * or assignment prefix. Anything this scan cannot vouch for is not such a line.
+ * or assignment prefix. Quoted or escaped text is a plain argument, whatever characters it holds.
+ * Anything this scan cannot vouch for is not such a line.
  */
 function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean {
 	if (names.size === 0) return false;
@@ -711,7 +712,9 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 			if (/[\n;&|]/u.test(token.raw)) commandStart = true;
 			continue;
 		}
-		if (/[<>`$\r]/u.test(token.raw) || token.raw.startsWith("#")) return false;
+		// The shell drops backslash-newlines before it looks for a comment, and a quote inside a
+		// comment would hide the following lines from the lexer.
+		if (!token.literal || token.raw.includes("\r") || /^(?:\\\n)*#/u.test(token.raw)) return false;
 		if (commandStart) {
 			if (!names.has(token.value)) return false;
 			commands++;

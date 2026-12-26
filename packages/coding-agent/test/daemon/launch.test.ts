@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { processStartTime } from "../../src/daemon/children";
-import { claimDaemonLaunch, liveHandover } from "../../src/daemon/launch";
+import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon } from "../../src/daemon/launch";
 import { daemonHandoverPath, daemonLaunchClaimPath } from "../../src/daemon/paths";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
@@ -37,6 +37,22 @@ describe("claimDaemonLaunch", () => {
 		const results = await Promise.all(Array.from({ length: 8 }, () => claimDaemonLaunch(60_000)));
 		expect(results.filter(Boolean)).toHaveLength(1);
 		expect(await claimDaemonLaunch(60_000)).toBe(false);
+	});
+
+	it("holds a stale claim for every launcher until the daemon it names exits", async () => {
+		const daemon = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+		harness.track(daemon.pid);
+		expect(await claimDaemonLaunch(1_000)).toBe(true);
+		await noteLaunchedDaemon(daemon.pid);
+		const past = new Date(Date.now() - 3_600_000);
+		await fs.utimes(daemonLaunchClaimPath(), past, past);
+		const whileStarting = await Promise.all(Array.from({ length: 8 }, () => claimDaemonLaunch(1_000)));
+		expect(whileStarting).not.toContain(true);
+
+		daemon.stdin.end();
+		await daemon.exited;
+		const afterExit = await Promise.all(Array.from({ length: 8 }, () => claimDaemonLaunch(1_000)));
+		expect(afterExit.filter(Boolean)).toHaveLength(1);
 	});
 });
 
