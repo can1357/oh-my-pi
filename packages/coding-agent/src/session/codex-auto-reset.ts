@@ -781,6 +781,18 @@ export interface ResetRecoveryResult {
 	restoredCredentialIds?: number[];
 	/** The session's account pool excluded a restore candidate or dropped a planned restore. */
 	poolLimited?: boolean;
+	/** The pass had no 429 behind it, so its miss does not settle a blocked request. */
+	beforeRequest?: boolean;
+	/** The session that started the pass aborted it before it restored anything. */
+	cancelled?: boolean;
+}
+
+/** Hooks of one redemption pass. */
+export interface ResetPassHooks {
+	/** Set for a pass made before a request: aborting it closes the prompt and drops a spend not yet sent. */
+	signal: AbortSignal | undefined;
+	/** Called when a consent prompt opens. */
+	onAsk: () => void;
 }
 
 /**
@@ -799,6 +811,8 @@ export interface ResetRecoveryResult {
  * - `inFlightByAccount`: serializes blocked passes per account — a second
  *   session for the same account adopts the in-flight promise instead of
  *   starting a second consume, unless that pass could not serve its account pool.
+ * - `askedByAccount`: settles when the in-flight pass opens a consent prompt, so a
+ *   session nobody can answer stops waiting for it.
  * - `sweepInFlight` / `lastSweepAt` / `sweepPromise`: re-entrancy guard, floor,
  *   and settlement handle for the combined provider salvage sweep (a redeem refreshes usage,
  *   which would recurse into a sweep; the promise lets tests and diagnostics
@@ -813,6 +827,7 @@ export interface CodexAutoRedeemCoordinator {
 	/** Alternate lock root for isolated sessions (production uses the shared agent database path). */
 	resetLockPath?: string;
 	inFlightByAccount: Map<string, Promise<ResetRecoveryResult>>;
+	askedByAccount: Map<string, Promise<void>>;
 	sweepInFlight: boolean;
 	lastSweepAt: number;
 	/** Settlement of the most recently scheduled sweep (never rejects). */
@@ -827,6 +842,7 @@ export function createCodexAutoRedeemCoordinator(): CodexAutoRedeemCoordinator {
 		deferredUntilByKey: new Map(),
 		lastAttemptAtByAccount: new Map(),
 		inFlightByAccount: new Map(),
+		askedByAccount: new Map(),
 		sweepInFlight: false,
 		lastSweepAt: 0,
 		sweepPromise: undefined,

@@ -177,6 +177,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
+		savedResetOutlook: async () => "no",
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
 		withBranchTransition: <T>(operation: () => T): T => operation(),
