@@ -246,10 +246,10 @@ export const AUTH_RETRY_STEPS: readonly boolean[] = [false, true];
 
 export const AUTH_RETRY_MAX_ATTEMPTS = 64;
 
-function isDirectCredentialRotationError(error: unknown): boolean {
+function isDirectCredentialRotationError(error: unknown, provider?: string): boolean {
 	// A revoked bearer gets the same-login refresh a 401 gets, whatever else its body says.
 	if (isRevokedOAuthBearerError(error)) return false;
-	if (isAccountPolicyError(error)) return true;
+	if (isAccountPolicyError(error, undefined, provider)) return true;
 	if (isUsageLimit(error) || isInvalidatedOAuthTokenError(error)) return true;
 	const status = AIError.status(error);
 	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
@@ -280,9 +280,10 @@ export async function resolveRetryKey(
 	signal?: AbortSignal,
 	previousKey?: string,
 	onResolved?: (resolved: ApiKeyResolution) => void,
+	provider?: string,
 ): Promise<string | undefined> {
 	try {
-		const rotateSibling = lastChance || (!lastChance && isDirectCredentialRotationError(error));
+		const rotateSibling = lastChance || (!lastChance && isDirectCredentialRotationError(error, provider));
 		const resolved = await resolver({ lastChance: rotateSibling, error, signal, previousKey });
 		onResolved?.(resolved);
 		return resolvedApiKeyBearer(resolved);
@@ -336,21 +337,22 @@ export async function resolveNextAuthRetryKey(
 	error: unknown,
 	signal?: AbortSignal,
 	onResolved?: (resolved: ApiKeyResolution) => void,
+	provider?: string,
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	if (state.attempts >= AUTH_RETRY_MAX_ATTEMPTS) return undefined;
 	if (error instanceof AIError.OAuthError && error.kind === "token-refresh") {
 		if (state.tokenRefreshReplayUsed) return undefined;
 		state.tokenRefreshReplayUsed = true;
-		const refreshed = await resolveRetryKey(resolver, false, error, signal, state.lastKey, onResolved);
+		const refreshed = await resolveRetryKey(resolver, false, error, signal, state.lastKey, onResolved, provider);
 		state.refreshedCurrent = true;
 		if (signal?.aborted || refreshed === undefined) return undefined;
 		return acceptRetryKey(state, refreshed, true);
 	}
-	const directRotation = isDirectCredentialRotationError(error);
+	const directRotation = isDirectCredentialRotationError(error, provider);
 	if (!directRotation) {
 		if (!state.refreshedCurrent) {
-			const refreshed = await resolveRetryKey(resolver, false, error, signal, state.lastKey, onResolved);
+			const refreshed = await resolveRetryKey(resolver, false, error, signal, state.lastKey, onResolved, provider);
 			state.refreshedCurrent = true;
 			if (signal?.aborted) return undefined;
 			if (refreshed !== undefined) {
@@ -362,10 +364,18 @@ export async function resolveNextAuthRetryKey(
 
 	if (signal?.aborted) return undefined;
 	let afterSiblingWait = false;
-	const rotated = await resolveRetryKey(resolver, true, error, signal, state.lastKey, resolved => {
-		afterSiblingWait = typeof resolved === "object" && resolved.afterSiblingWait === true;
-		onResolved?.(resolved);
-	});
+	const rotated = await resolveRetryKey(
+		resolver,
+		true,
+		error,
+		signal,
+		state.lastKey,
+		resolved => {
+			afterSiblingWait = typeof resolved === "object" && resolved.afterSiblingWait === true;
+			onResolved?.(resolved);
+		},
+		provider,
+	);
 	if (signal?.aborted || rotated === undefined) return undefined;
 	return acceptRetryKey(state, rotated, !directRotation, afterSiblingWait);
 }
@@ -521,7 +531,7 @@ export async function withOAuthAccess<T>(
 	attempt: (access: OAuthAccess) => Promise<T>,
 	opts?: WithOAuthAccessOptions,
 ): Promise<T> {
-	const isAuthError = opts?.isAuthError ?? isAuthRetryableError;
+	const isAuthError = opts?.isAuthError ?? ((error: unknown) => isAuthRetryableError(error, provider));
 	const { sessionId, signal } = opts ?? {};
 
 	let lastAccess = opts?.seed ?? (await storage.oauth.access(provider, sessionId, { signal }));
@@ -573,7 +583,7 @@ export async function withOAuthAccess<T>(
 			continue;
 		}
 
-		const directRotation = isDirectCredentialRotationError(lastError);
+		const directRotation = isDirectCredentialRotationError(lastError, provider);
 		if (!directRotation) {
 			if (!refreshedCurrent) {
 				refreshedCurrent = true;

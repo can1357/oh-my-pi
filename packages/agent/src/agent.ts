@@ -2612,7 +2612,7 @@ export class Agent {
 				? rawErrorMessage === "Request was aborted"
 					? AIError.create(AIError.Flag.Abort)
 					: AIError.classify(loopSignal.reason) || undefined
-				: AIError.classify(err, errorModel.api) || undefined;
+				: AIError.classify(err, errorModel.api, errorModel.provider) || undefined;
 			const errorFromAgentLoop = (!stoppedForAbort && err instanceof AgentLoopError) || undefined;
 			// A throw nothing marks as a provider failure is the harness's own (a bug, a hook, a gate),
 			// and its message alone does not locate it: the log keeps the stack.

@@ -600,7 +600,7 @@ export class RateLimits implements LimitsApi {
 		// A provider-controlled model id must match the provider and request before any mutation.
 		if (AIError.isMismatchedModelEntitlementDenial(error, provider, options?.modelId)) return { switched: false };
 		const modelPolicy = AIError.isModelEntitlementDenial(error, provider, options?.modelId);
-		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error);
+		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error, undefined, provider);
 		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {
 			// Thread the provider-specified reset window (e.g. Devin "Your limit
 			// will reset in 13 minutes") into the block duration so the credential

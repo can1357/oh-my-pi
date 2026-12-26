@@ -870,4 +870,20 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			false,
 		);
 	});
+
+	it("keeps active model provider when a non-Anthropic reply arrives in anthropic-messages format", () => {
+		const kimi = bundled("kimi-code", "kimi-for-coding");
+		const message = msg(
+			[],
+			{
+				api: "anthropic-messages",
+				errorId: AIError.create(AIError.Flag.AuthFailed),
+				errorStatus: 403,
+				errorMessage: '403 {"type":"error","error":{"type":"permission_error","message":"Access denied"}}',
+			},
+			kimi,
+		);
+		expect(rec({}, kimi).isRetryableError(message)).toBe(false);
+		expect(AIError.is(message.errorId, AIError.Flag.AccountPolicy)).toBe(false);
+	});
 });
