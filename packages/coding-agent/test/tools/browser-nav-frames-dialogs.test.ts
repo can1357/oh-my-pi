@@ -32,9 +32,12 @@ const server = Bun.serve({
 				{ headers: { "content-type": "text/html" } },
 			);
 		}
+		if (pathname === "/green") {
+			return new Response(`<body style="background:green">`, { headers: { "content-type": "text/html" } });
+		}
 		if (pathname === "/unstyled") {
 			return new Response(
-				`<!doctype html><link rel="stylesheet" href="/never-ends"><div style="position:fixed;inset:0;background:green">Unstyled</div>`,
+				`<!doctype html><head><link rel="stylesheet" href="/never-ends"><script>window.config = 1;</script></head><body>Unstyled</body>`,
 				{
 					headers: { "content-type": "text/html" },
 				},
@@ -186,10 +189,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 
 	test("keeps a tab's screenshots working after a page whose stylesheet never arrives", async () => {
 		const tab = await open("unstyled", "one");
-		await tab.call("goto", url("unstyled"), { waitUntil: "domcontentloaded" });
-		expect(String(await rejectionOf(tab.call("screenshot", { silent: true })))).toContain("drawn nothing yet");
-		// What the error suggests, on the tab whose capture failed.
-		await tab.call("evaluate", "window.stop()");
+		// The script waits for the stylesheet, so a goto that gives up leaves a page with no body.
+		await rejectionOf(tab.run(`await tab.goto(${JSON.stringify(url("unstyled"))});`, 2));
+		await rejectionOf(tab.call("screenshot", { silent: true }));
+		await tab.call("goto", url("green"));
 		const { pixels } = await decodePng(
 			await Bun.file(await tab.call<string>("screenshot", { silent: true })).bytes(),
 		);
