@@ -44,6 +44,8 @@ interface SocketData {
 	connId?: number;
 	extensionId?: string;
 	claim?: string;
+	/** The worker asked the relay to leave other extensions' frames alone (`browser.relayPreserveForeignFrames`). */
+	preserveForeignFrames?: boolean;
 }
 
 type RelayWebSocket = Bun.ServerWebSocket<SocketData>;
@@ -110,7 +112,7 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 			const url = new URL(requestUrl, `http://${fallback}`);
 			const path = url.pathname.replace(/\/+$/, "") || "/";
 			const origin = req.headers.get("origin");
-			if (path === "/cdp" || (path === "/ext" && !opts.chatOnly)) {
+			if (path === "/cdp" || path === "/cdp/preserve-foreign-frames" || (path === "/ext" && !opts.chatOnly)) {
 				const ext = path === "/ext";
 				// Browsers set Origin on websocket upgrades; native CDP clients don't. `/cdp` rejects any Origin so a web
 				// page can't drive the relay; `/ext` accepts only omp's own registered installs, the ids the native
@@ -123,7 +125,13 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 					return new Response("Forbidden", { status: 403 });
 				const data: SocketData = ext
 					? { role: "ext", extensionId }
-					: { role: "cdp", claim: url.searchParams.get("claim") ?? undefined };
+					: {
+							role: "cdp",
+							claim: url.searchParams.get("claim") ?? undefined,
+							preserveForeignFrames:
+								path === "/cdp/preserve-foreign-frames" ||
+								url.searchParams.get("preserveForeignFrames") === "1",
+						};
 				if (srv.upgrade(req, { data })) return undefined;
 				return new Response("websocket upgrade required", { status: 426 });
 			}
@@ -163,7 +171,7 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 			open(ws: RelayWebSocket): void {
 				sockets.add(ws);
 				if (ws.data.role === "ext") bridge.extConnected(ws, ws.data.extensionId);
-				else ws.data.connId = bridge.cdpConnected(ws, ws.data.claim);
+				else ws.data.connId = bridge.cdpConnected(ws, ws.data.claim, ws.data.preserveForeignFrames);
 			},
 			message(ws: RelayWebSocket, message: string | Buffer): void {
 				const text = typeof message === "string" ? message : new TextDecoder().decode(message);
