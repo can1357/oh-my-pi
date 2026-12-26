@@ -111,12 +111,13 @@ function buildIndexedItem(entry: ForgeIndexEntry, tier: MatchTier): MentionItem 
 	};
 }
 
-function buildSyntheticItem(kind: "pr" | "issue", number: string, tier: MatchTier): MentionItem {
+function buildSyntheticItem(kind: "pr" | "issue", number: string, tier: MatchTier): MentionItem & { synthetic: true } {
 	const url = `${kind}://${number}`;
 	const label = `${kind === "pr" ? "PR" : "Issue"} #${number}`;
 	const description = kind === "pr" ? "GitHub pull request" : "GitHub issue";
 	const iconName = kind === "pr" ? "pr" : "info";
 	return {
+		synthetic: true,
 		category: "vcs",
 		tier,
 		value: url,
@@ -389,8 +390,12 @@ export class GithubMentionPart implements MentionPart {
 		const trimmed = q.query.trim().replace(/^#/, "");
 		const currentEntries = readForgeIndexSync(repo, authKey);
 		const current = this.#rankEntries(q, currentEntries, false);
-		const realHits = current.items.filter(item => !item.description?.startsWith("GitHub "));
-		if (trimmed.length < 2 || realHits.length >= 5) return current;
+		if (trimmed.length < 2) return current;
+		let indexedHits = 0;
+		for (const item of current.items) {
+			if ("synthetic" in item) continue;
+			if (++indexedHits >= 5) return current;
+		}
 
 		await Bun.sleep(LIVE_SEARCH_DEBOUNCE_MS);
 		if (signal.aborted) return null;
