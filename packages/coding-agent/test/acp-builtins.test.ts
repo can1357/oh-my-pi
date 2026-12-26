@@ -137,7 +137,7 @@ function createRuntime() {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: (async () => {}) as SlashCommandRuntime["reloadPlugins"],
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -340,8 +340,15 @@ describe("ACP builtin slash commands", () => {
 		expect(reloads).toBe(1);
 		expect(folds).toBe(0);
 		expect(output).toEqual([
-			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
+			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; run /reload-plugins to restart extensions.",
 		]);
+	});
+
+	it("requests an extension restart for an explicit /reload-plugins", async () => {
+		const { runtime } = createRuntime();
+		const reload = spyOn(runtime, "reloadPlugins");
+		expect(await run("/reload-plugins", runtime)).toEqual(CONSUMED);
+		expect(reload.mock.calls).toEqual([[true]]);
 	});
 
 	it("toggles extended context with explicit controls and reports state", async () => {
