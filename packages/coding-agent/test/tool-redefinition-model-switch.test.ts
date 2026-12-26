@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -24,28 +24,62 @@ interface MessagesRequest {
 	system: unknown;
 	tools: Definition[];
 	messages: { role: string; content: unknown }[];
+	/** Responses API requests only. */
+	input?: { type?: string }[];
 }
 
 const A = getBundledModel("anthropic", "claude-opus-5-5");
 const B = getBundledModel("anthropic", "claude-sonnet-5-5");
+const GPT = getBundledModel("openai", "gpt-5.4");
 const TOOL = "mcp__tracker_lookup";
 
 const V1 = { description: "Looks up a ticket", properties: { id: { type: "string" } } };
 
-function mcpTool({ description, properties }: { description: string; properties: Record<string, unknown> }) {
+function mcpTool(
+	{ description, properties }: { description: string; properties: Record<string, unknown> },
+	name = TOOL,
+): CustomTool {
 	return {
-		name: TOOL,
-		label: TOOL,
+		name,
+		label: name,
 		description,
 		parameters: { type: "object", properties },
 		execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
 	} as unknown as CustomTool;
 }
 
+function sse(events: Record<string, unknown>[]): Response {
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** A Responses API reply that reports a prompt-cache read, so the model's cache counts as warm. */
+function responsesReply(): Response {
+	const item = {
+		type: "message",
+		id: "msg",
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "output_text", text: "ok", annotations: [] }],
+	};
+	const usage = {
+		input_tokens: 5010,
+		input_tokens_details: { cached_tokens: 5000 },
+		output_tokens: 1,
+		total_tokens: 5011,
+	};
+	return sse([
+		{ type: "response.created", response: { id: "resp" } },
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response: { id: "resp", status: "completed", output: [item], usage } },
+	]);
+}
+
 /** A Messages API reply that reports a prompt-cache write, so the model's cache counts as warm. */
 function reply(model: string): Response {
 	const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 5000 };
-	const events = [
+	return sse([
 		{
 			type: "message_start",
 			message: { id: "msg", type: "message", role: "assistant", content: [], model, usage, stop_reason: null },
@@ -55,9 +89,7 @@ function reply(model: string): Response {
 		{ type: "content_block_stop", index: 0 },
 		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
 		{ type: "message_stop" },
-	];
-	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+	]);
 }
 
 /** Every definition of the tool a request carries, oldest first: the declaration, then those in messages. */
@@ -95,21 +127,23 @@ describe("tool definitions on the wire across model switches", () => {
 	async function open({
 		sessionManager = SessionManager.inMemory(),
 		tools = [],
-	}: { sessionManager?: SessionManager; tools?: CustomTool[] } = {}) {
+		model = A,
+	}: { sessionManager?: SessionManager; tools?: CustomTool[]; model?: Model } = {}) {
 		const authStorage = await AuthStorage.create(tempDir.join(`auth-${stores.length}.db`));
 		stores.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "sk-ant-test");
+		authStorage.keys.setRuntime("openai", "sk-test");
 		const startupTools = tools as unknown as AgentTool[];
 		const requests: MessagesRequest[] = [];
 		const fetch = asGlobalFetch(async (_input, init) => {
 			const request: MessagesRequest = JSON.parse(requestBodyText(init) ?? "{}");
 			requests.push(request);
-			return reply(request.model);
+			return request.model === GPT.id ? responsesReply() : reply(request.model);
 		});
 		const agent = new Agent({
 			getApiKey: () => "sk-ant-test",
 			initialState: {
-				model: A,
+				model,
 				systemPrompt: ["Stable system prompt."],
 				tools: startupTools,
 				messages: sessionManager.buildSessionContext().messages,
@@ -119,16 +153,18 @@ describe("tool definitions on the wire across model switches", () => {
 			streamFn: (model, context, options) =>
 				streamSimple(model, context, { ...options, statefulResponses: false, fetch }),
 		});
+		const registry = new Map(startupTools.map(tool => [tool.name, tool]));
 		const session = new AgentSession({
 			agent,
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			toolRegistry: new Map(startupTools.map(tool => [tool.name, tool])),
+			toolRegistry: registry,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["Stable system prompt."] }),
 		});
 		sessions.push(session);
-		return { session, requests };
+		const roster = (names: string[]) => session.setActiveToolPresentation(names, []);
+		return { session, requests, roster, registry };
 	}
 
 	it.each([
@@ -224,5 +260,72 @@ describe("tool definitions on the wire across model switches", () => {
 
 		expect(definitions(requests[3])).toHaveLength(2);
 		expect(definitions(requests[4])).toHaveLength(2);
+	});
+
+	describe("with a tool disabled around a round trip to another model", () => {
+		const READ = ["read"];
+		const BOTH = ["read", "bash"];
+		const startupTools = () => BOTH.map(name => mcpTool(V1, name));
+		const reshaped = mcpTool({ description: "Runs a script", properties: { script: { type: "string" } } }, "bash");
+
+		it.each([
+			["before the other model's first request", false],
+			["before the switch", true],
+		])("keeps GPT's declared tools when it was disabled %s", async (_label, beforeSwitch) => {
+			const { session, requests, roster } = await open({ model: GPT, tools: startupTools() });
+			await session.prompt("on GPT");
+			if (beforeSwitch) {
+				await roster(READ);
+				await session.prompt("disabled on GPT");
+			}
+			session.agent.setModel(A);
+			await roster(READ);
+			await session.prompt("on Claude");
+			session.agent.setModel(GPT);
+			await session.prompt("back on GPT");
+			await session.prompt("still on GPT");
+
+			expect(requests[0].tools.map(tool => tool.name)).toEqual(BOTH);
+			for (const { model, tools } of requests) if (model === GPT.id) expect(tools).toEqual(requests[0].tools);
+		});
+
+		it("keeps replaying to GPT a disabled tool that was added mid-conversation", async () => {
+			const { session, requests, roster } = await open({ model: GPT, tools: startupTools() });
+			await roster(READ);
+			await session.prompt("on GPT");
+			await roster(BOTH);
+			await session.prompt("added on GPT");
+			session.agent.setModel(A);
+			await roster(READ);
+			await session.prompt("on Claude");
+			session.agent.setModel(GPT);
+			await session.prompt("back on GPT");
+
+			const items = requests.map(({ input }) => input?.filter(item => item.type === "additional_tools"));
+			expect(items[1]).toHaveLength(1);
+			expect(items[3]).toEqual(items[1]);
+			expect(requests[3].tools).toEqual(requests[0].tools);
+		});
+
+		it.each([
+			["GPT", GPT],
+			["Claude", A],
+		])("declares it to %s as first sent when another model was given a newer definition", async (_label, model) => {
+			const { session, requests, roster, registry } = await open({ model, tools: startupTools() });
+			await session.prompt("first");
+			session.agent.setModel(B);
+			await session.prompt("on the other model");
+			registry.set("bash", reshaped as unknown as AgentTool);
+			await roster(BOTH);
+			await session.prompt("changed there");
+			await roster(READ);
+			await session.prompt("disabled there");
+			session.agent.setModel(model);
+			await session.prompt("back");
+
+			expect(JSON.stringify(requests[2])).toContain("Runs a script");
+			expect(requests[4].model).toBe(model.id);
+			expect(requests[4].tools).toEqual(requests[0].tools);
+		});
 	});
 });

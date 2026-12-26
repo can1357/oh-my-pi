@@ -2425,7 +2425,8 @@ export interface Context {
 	tools?: Tool[];
 	/**
 	 * Definitions of declared tools that are not in `tools`: those the transcript's latest Anthropic request declared,
-	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
+	 * or, before any request declared tools, those that may become active later. For a provider that takes
+	 * `additional_tools`: every definition its head keeps for a tool that is not active. No other provider reads it.
 	 */
 	inactiveTools?: Tool[];
 	/**

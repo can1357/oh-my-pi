@@ -27,6 +27,7 @@
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed changed parameters of an MCP tool not being declared, even after the prompt cache expired, to models that cannot take a new definition mid-conversation, such as Claude on Bedrock ([#24370](https://github.com/can1357/oh-my-pi/pull/24370) by [@Xytronix](https://github.com/Xytronix))
 - Fixed GPT-5.4 and later not being told that a tool was disabled mid-session, or that it is available again ([#24370](https://github.com/can1357/oh-my-pi/pull/24370) by [@Xytronix](https://github.com/Xytronix))
+- Fixed the cached prompt of GPT-5.4 and later being rewritten when a tool was disabled and the session then switched to Claude and back ([#24370](https://github.com/can1357/oh-my-pi/pull/24370) by [@Xytronix](https://github.com/Xytronix))
 - A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
 ### Added
 

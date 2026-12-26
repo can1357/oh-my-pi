@@ -1263,11 +1263,12 @@ export class Agent {
 		if (wire?.superseded && !withoutNativeTools) context.supersededTools = [...wire.superseded];
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
-		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
+		const reader = targetModel ?? model;
+		context = this.#sentToolDefinitions.withInactiveTools(context, reader, standby);
 		if (this.#transformSideProviderContext) {
-			context = await this.#transformSideProviderContext(context, targetModel ?? model, signal);
+			context = await this.#transformSideProviderContext(context, reader, signal);
 		}
-		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
+		context = this.#sentToolDefinitions.withInactiveTools(context, reader, context.inactiveTools);
 		return context;
 	}
 
