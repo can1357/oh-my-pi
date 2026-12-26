@@ -28,7 +28,9 @@ import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
 import { usageMetrics } from "../overlays/panels/usage-row";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
+import { isExpiredOutput } from "@oh-my-pi/pi-utils/expired-output";
 import { shortenPath } from "../../utils/render-utils";
+import { resultText } from "../tools/default";
 import { fileHref, fileNames } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
@@ -546,7 +548,9 @@ export class ReadGroup {
 			: [];
 		const conflicts =
 			typeof details?.conflictCount === "number" && details.conflictCount > 0 ? details.conflictCount : undefined;
-		const text = shown.content.find(block => block.type === "text")?.text;
+		// `omp gc` left a notice and the end of the output: neither is the file's text from its first line.
+		const expired = isExpiredOutput(shown.content);
+		const text = expired ? resultText(shown) : shown.content.find(block => block.type === "text")?.text;
 		const display = details?.displayContent;
 		const link = (realLink === displayLink ? displayLink : undefined) ?? entry.linkPath;
 		let shownPath = entry.path;
@@ -581,7 +585,7 @@ export class ReadGroup {
 				details: shown.details,
 				...(shown.isError ? { isError: true } : {}),
 			},
-			...(details?.contentType ? { contentType: details.contentType } : {}),
+			...(details?.contentType && !expired ? { contentType: details.contentType } : {}),
 			...(hasContent
 				? {
 						contentText: display?.text ?? text,
@@ -948,13 +952,18 @@ function Preview(props: { readonly entry: ReadEntry; readonly group: ReadGroup }
 	const lines = (entry.contentText ?? "").split("\n");
 	const shown = entry.expanded ? lines.length : Math.min(lines.length, READ_PREVIEW_LINES);
 	const hidden = lines.length - shown;
+	const content = lines.slice(0, shown).join("\n");
 	return [
-		<ContentCode
-			content={lines.slice(0, shown).join("\n")}
-			start={entry.codeStartLine ?? firstSelectorLine(split.sel) ?? 1}
-			numbers={entry.codeLineNumbers?.slice(0, shown)}
-			path={split.path}
-		/>,
+		entry.result && isExpiredOutput(entry.result.content) ? (
+			<code key="expired" text={content} path={split.path} wrap />
+		) : (
+			<ContentCode
+				content={content}
+				start={entry.codeStartLine ?? firstSelectorLine(split.sel) ?? 1}
+				numbers={entry.codeLineNumbers?.slice(0, shown)}
+				path={split.path}
+			/>
+		),
 		hidden > 0 && (
 			<text
 				key="more"

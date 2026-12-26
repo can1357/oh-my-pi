@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { formatExpiredOutputNotice } from "@oh-my-pi/pi-utils/expired-output";
 import { ToolView, type ToolViewProps } from "../src/tool-render/ToolView";
 
 function render(name: string, props: Omit<ToolViewProps, "name"> = {}): string {
@@ -9,6 +10,17 @@ function render(name: string, props: Omit<ToolViewProps, "name"> = {}): string {
 function result(details: unknown, text?: string): NonNullable<ToolViewProps["result"]> {
 	return { details, content: text ? [{ type: "text", text }] : [] };
 }
+
+it("shows what an expired result keeps, not rows parsed from it", () => {
+	const notice = formatExpiredOutputNotice([]);
+	const end = "ges/x/src/a.ts:3:1\npackages/x/src/b.ts:4:2\nlast line";
+	const content = [notice, end].map(text => ({ type: "text" as const, text }));
+	for (const name of ["read", "bash", "grep", "glob", "find", "eval", "lsp", "ast_grep", "web_search"]) {
+		const html = render(name, { args: { action: "references", path: "a.ts" }, result: { details: {}, content } });
+		expect(html, name).toContain("[Output expired");
+		expect(html, name).toContain("last line");
+	}
+});
 
 it("shows only the intent label whether it comes from args or completed execution metadata", () => {
 	const intent = "Checking http.py:42: Did Retry-After override the timer?";

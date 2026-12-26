@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { planSubagentOutput } from "@oh-my-pi/pi-coding-agent/cli/gc-subagent-output";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -282,6 +283,30 @@ describe("ExtensionContext.startAgent", () => {
 		const output = await new AgentProtocolHandler().resolve(new URL(`agent://${id}`) as never);
 		expect(output.content).toContain("The race is fixed.");
 		expect(await Bun.file(sessionFile).text()).not.toContain('"session_init"');
+	});
+
+	it("keeps its tool output through `omp gc --subagent-output`", async () => {
+		await start();
+		const settled = deliveries(1);
+		const output: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "bash",
+			content: [{ type: "text", text: "remote output\n".repeat(500) }],
+			details: { exit_code: 1, host: "farm" },
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const { id } = await ctx.startAgent!({ name: "Farm", task: "Build it" }, async run => {
+			run.append([assistant("Building.", "bash"), output, assistant("Built.")]);
+			return "Built.";
+		});
+		const sessionFile = AgentRegistry.global().get(id)!.sessionFile!;
+		await settled;
+		await untilFileContains(sessionFile, "Built.");
+		const errors: string[] = [];
+		expect(await planSubagentOutput(session!.sessionFile!, errors)).toEqual([]);
+		expect(errors).toEqual([]);
 	});
 
 	it("sums tokens, requests, cost and tools from appended messages into its progress", async () => {

@@ -63,9 +63,12 @@ import {
 	cfgGcStaleRetainNewest,
 	cfgGcStrip,
 	cfgGcStripAfterDays,
+	cfgGcSubagentOutput,
+	cfgGcSubagentOutputAfterDays,
 	cfgGcWal,
 } from "./gc-settings";
 import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
+import { applySubagentOutput, planSubagentOutput } from "./gc-subagent-output";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
@@ -73,6 +76,8 @@ const BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
 const JSONL_GLOB = new Bun.Glob("**/*.jsonl");
 /** Top-level transcripts: `<sessionsRoot>/<cwd>/<id>.jsonl`. */
 const TRANSCRIPT_GLOB = new Bun.Glob("*/*.jsonl");
+/** Top-level archived transcripts. */
+const ARCHIVED_TRANSCRIPT_GLOB = new Bun.Glob("*/*.{jsonl,jsonl.gz}");
 const JSONL_GZ_GLOB = new Bun.Glob("**/*.jsonl.gz");
 const JSONL_BACKUP_GLOB = new Bun.Glob("**/*.jsonl.*.bak");
 const SESSION_STAGING_GLOB = new Bun.Glob("**/.*.jsonl.*.tmp");
@@ -107,6 +112,7 @@ export interface GcCommandFlags {
 	stale?: boolean;
 	compress?: boolean;
 	strip?: boolean;
+	subagentOutput?: boolean;
 	coldArchiveAfterDays?: number;
 	retainNewestGlobal?: number;
 	retainNewestPerCwd?: number;
@@ -114,6 +120,7 @@ export interface GcCommandFlags {
 	staleRetainDays?: number;
 	compressAfterDays?: number;
 	stripAfterDays?: number;
+	subagentOutputAfterDays?: number;
 }
 
 export interface GcCommandArgs {
@@ -225,11 +232,27 @@ export interface StripGcResult {
 	errors: string[];
 }
 
+export interface SubagentOutputGcResult {
+	/** Session families found: active and archived root transcripts. */
+	scanned: number;
+	/** Idle families with output to expire that a running process still owns. */
+	skippedLive: number;
+	/** Subagent transcripts with tool output to expire. */
+	wouldExpire: number;
+	expired: number;
+	/** Tool results whose output expires. */
+	records: number;
+	/** JSONL bytes that output occupies; uncompressed for archived transcripts. */
+	bytes: number;
+	errors: string[];
+}
+
 export interface GcResult {
 	agentDir: string;
 	apply: boolean;
 	stale?: StaleGcResult;
 	strip?: StripGcResult;
+	subagentOutput?: SubagentOutputGcResult;
 	blobs?: BlobGcResult;
 	archive?: ArchiveGcResult;
 	compress?: CompressGcResult;
@@ -271,6 +294,7 @@ interface ResolvedGcOptions {
 	runStale: boolean;
 	runCompress: boolean;
 	runStrip: boolean;
+	runSubagentOutput: boolean;
 	coldArchiveAfterDays: number;
 	retainNewestGlobal: number;
 	retainNewestPerCwd: number;
@@ -278,6 +302,7 @@ interface ResolvedGcOptions {
 	staleRetainDays: number;
 	compressAfterDays: number;
 	stripAfterDays: number;
+	subagentOutputAfterDays: number;
 	walBusyTimeoutMs: number;
 	/** Wraps each slow per-item loop in a progress bar. */
 	track: ProgressTracker;
@@ -324,7 +349,8 @@ async function resolveOptions({
 		flags.wal === true ||
 		flags.stale === true ||
 		flags.compress === true ||
-		flags.strip === true;
+		flags.strip === true ||
+		flags.subagentOutput === true;
 	const archiveSelected = selected && flags.archive === true;
 	const staleSelected = selected && flags.stale === true;
 	const compressSelected = selected && flags.compress === true;
@@ -338,8 +364,14 @@ async function resolveOptions({
 		staleSelected && (flags.staleRetainNewest === undefined || flags.staleRetainDays === undefined);
 	const needsCompressSettings = compressSelected && flags.compressAfterDays === undefined;
 	const needsStripSettings = stripSelected && flags.stripAfterDays === undefined;
+	const needsSubagentOutputSettings = flags.subagentOutput === true && flags.subagentOutputAfterDays === undefined;
 	const settings =
-		!selected || needsArchiveSettings || needsStaleSettings || needsCompressSettings || needsStripSettings
+		!selected ||
+		needsArchiveSettings ||
+		needsStaleSettings ||
+		needsCompressSettings ||
+		needsStripSettings ||
+		needsSubagentOutputSettings
 			? flags.apply === true
 				? await Settings.loadIsolated({ agentDir })
 				: await Settings.loadReadOnly({ agentDir })
@@ -355,6 +387,7 @@ async function resolveOptions({
 		runStale: selected ? flags.stale === true : read(cfgGcStale),
 		runCompress: selected ? flags.compress === true : read(cfgGcCompress),
 		runStrip: selected ? flags.strip === true : read(cfgGcStrip),
+		runSubagentOutput: selected ? flags.subagentOutput === true : read(cfgGcSubagentOutput),
 		coldArchiveAfterDays: numberSetting(
 			flags.coldArchiveAfterDays,
 			read(cfgGcColdArchiveAfterDays),
@@ -382,6 +415,11 @@ async function resolveOptions({
 			cfgGcCompressAfterDays.default,
 		),
 		stripAfterDays: numberSetting(flags.stripAfterDays, read(cfgGcStripAfterDays), cfgGcStripAfterDays.default),
+		subagentOutputAfterDays: numberSetting(
+			flags.subagentOutputAfterDays,
+			read(cfgGcSubagentOutputAfterDays),
+			cfgGcSubagentOutputAfterDays.default,
+		),
 		walBusyTimeoutMs,
 		track: createProgressTracker(progress),
 	};
@@ -391,6 +429,7 @@ export function collectGcErrors(result: GcResult): string[] {
 	return [
 		...(result.stale?.errors ?? []).map(error => `stale: ${error}`),
 		...(result.strip?.errors ?? []).map(error => `strip: ${error}`),
+		...(result.subagentOutput?.errors ?? []).map(error => `subagent output: ${error}`),
 		...(result.blobs?.errors ?? []).map(error => `blobs: ${error}`),
 		...(result.archive?.errors ?? []).map(error => `archive: ${error}`),
 		...(result.compress?.errors ?? []).map(error => `compress: ${error}`),
@@ -2218,6 +2257,83 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	return result;
 }
 
+/** Whether none of a family's `files` was written after `idleBeforeMs`. */
+async function isIdleFamily(files: readonly string[], idleBeforeMs: number): Promise<boolean> {
+	for (const file of files) {
+		const stat = await statIfPresent(file);
+		if (!stat || stat.mtimeMs > idleBeforeMs) return false;
+	}
+	return true;
+}
+
+/**
+ * Expire the tool output of finished subagents ({@link planSubagentOutput}) in
+ * every session family, active or archived, in which no file was written for
+ * `subagentOutputAfterDays`. As in {@link runStripGc}, leases are taken only for
+ * families with output to expire and held while they are rewritten. Idleness is
+ * checked again under the leases: a write since the scan would be recent.
+ */
+async function runSubagentOutputGc(options: ResolvedGcOptions, archiveRoot: string): Promise<SubagentOutputGcResult> {
+	const sessionsRoot = getSessionsDir(options.agentDir);
+	const transcripts = [
+		...(await collectTranscriptFiles(sessionsRoot)),
+		...(await collectGlobFiles(ARCHIVED_TRANSCRIPT_GLOB, archiveRoot)),
+	];
+	const idleBeforeMs = Date.now() - Math.max(options.subagentOutputAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
+	const result: SubagentOutputGcResult = {
+		scanned: transcripts.length,
+		skippedLive: 0,
+		wouldExpire: 0,
+		expired: 0,
+		records: 0,
+		bytes: 0,
+		errors: [],
+	};
+	const storage = new FileSessionStorage(sessionsRoot);
+	const pool = {
+		concurrency: STRIP_CONCURRENCY,
+		detail: () => `${result.records} results, ${formatBytes(result.bytes)}`,
+	};
+	const label = options.apply ? "Expiring subagent output" : "Scanning subagent output";
+	await options.track.pool(label, transcripts, pool, async transcript => {
+		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
+		try {
+			// Before listing its tree. A root without a readable header has no lease to probe, except a gzipped
+			// archive, which nothing resumes.
+			const isArchive = transcript.endsWith(COMPRESSED_SESSION_SUFFIX);
+			if (
+				!(await (isArchive ? isIdleFamily([transcript], idleBeforeMs) : isIdleTranscript(transcript, idleBeforeMs)))
+			)
+				return;
+			const files = await collectSessionFiles(transcript);
+			if (!(await isIdleFamily(files, idleBeforeMs))) return;
+			const plans = await planSubagentOutput(transcript, result.errors);
+			if (plans.length === 0) return;
+			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
+			if (tree === null || !(await isIdleFamily(await collectSessionFiles(transcript), idleBeforeMs))) {
+				result.skippedLive += 1;
+				return;
+			}
+			for (const plan of plans) {
+				result.wouldExpire += 1;
+				result.records += plan.markers.size;
+				result.bytes += plan.bytes;
+				if (!options.apply) continue;
+				try {
+					if (await applySubagentOutput(plan, storage)) result.expired += 1;
+				} catch (error) {
+					result.errors.push(`${plan.file}: ${errorMessage(error)}`);
+				}
+			}
+		} catch (error) {
+			result.errors.push(`${transcript}: ${errorMessage(error)}`);
+		} finally {
+			for (const held of tree?.leases ?? []) held.release();
+		}
+	});
+	return result;
+}
+
 async function checkpointWal(dbPath: string, apply: boolean, busyTimeoutMs: number): Promise<WalCheckpointResult> {
 	const walPath = `${dbPath}-wal`;
 	let walBytes = 0;
@@ -2460,6 +2576,14 @@ function renderText(result: GcResult): string {
 		if (strip.skippedLive > 0) lines.push(`strip skipped live: ${strip.skippedLive}`);
 		if (strip.errors.length > 0) lines.push(`strip errors: ${strip.errors.length}`);
 	}
+	if (result.subagentOutput) {
+		const output = result.subagentOutput;
+		lines.push(
+			`subagent output: ${output.expired}/${output.wouldExpire} transcripts, ${formatBytes(output.bytes)} in ${output.records} tool results`,
+		);
+		if (output.skippedLive > 0) lines.push(`subagent output skipped live: ${output.skippedLive}`);
+		if (output.errors.length > 0) lines.push(`subagent output errors: ${output.errors.length}`);
+	}
 	if (result.blobs) {
 		lines.push(
 			`blobs: ${result.blobs.deleted}/${result.blobs.wouldDelete} files, ${formatBytes(result.blobs.bytes)}, ${result.blobs.referenced} refs`,
@@ -2519,6 +2643,7 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 		if (options.runStale) next.stale = await runStaleGc(options);
 		// Before archiving and compressing, which then store the stripped transcripts.
 		if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
+		if (options.runSubagentOutput) next.subagentOutput = await runSubagentOutputGc(options, archiveRoot);
 		if (options.runBlobs) next.blobs = await runBlobGc(options, archiveRoot);
 		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
 		if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot);
