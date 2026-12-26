@@ -5,6 +5,7 @@ import type { Settings } from "../config/settings";
 import eagerTaskPrompt from "../prompts/system/eager-task.md" with { type: "text" };
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import midRunTodoNudgePrompt from "../prompts/system/mid-run-todo-nudge.md" with { type: "text" };
+import todoCompletionReminderPrompt from "../prompts/system/todo-completion-reminder.md" with { type: "text" };
 import { toolWireName } from "../tools/builtin-names";
 import { getLatestTodoPhasesFromEntries, isTodoPhase } from "../tools/todo";
 import { type TodoItem, type TodoPhase } from "../tools/details/todo";
@@ -116,6 +117,12 @@ export class TodoTracker {
 	#phases: TodoPhase[] = [];
 	#reminderCount = 0;
 	#reminderAwaitingProgress = false;
+	/** Open set named by the last completion reminder; survives {@link resetCycle} until the list has no open tasks. */
+	#remindedOpenKey: string | undefined;
+	/** Whether the current cycle may re-arm an unchanged open set; only user turns do. */
+	#reminderArmed = true;
+	/** Whether tool results in this cycle may re-arm it (user cycles do; agent-initiated cycles do not). */
+	#toolProgressRearms = true;
 	#mutationsSinceLastTouch = 0;
 	#midRunNudgeCount = 0;
 	#goalPaused = false;
@@ -132,6 +139,16 @@ export class TodoTracker {
 	/** Replaces todo phases with a defensive clone. */
 	setPhases(phases: TodoPhase[]): void {
 		this.#phases = this.#clonePhases(phases);
+		// Clearing or settling the list forgets the reminder once the write lands, so a
+		// later list that happens to match the old one starts fresh.
+		if (
+			!this.#phases.some(phase =>
+				phase.tasks.some(task => task.status === "pending" || task.status === "in_progress"),
+			)
+		) {
+			this.#remindedOpenKey = undefined;
+			this.#reminderArmed = true;
+		}
 		// Every state write lands here — the native tool, a Cursor sync, or a
 		// bridged call — so the nudge budget re-arms on the progress it
 		// rations. Views, failed batches, and unchanged reads never arrive.
@@ -144,18 +161,37 @@ export class TodoTracker {
 		this.setPhases(getLatestTodoPhasesFromEntries(this.#host.sessionManager.getBranch()));
 	}
 
+	/**
+	 * Forget the open-set identity and reminder cycle after a history rewrite may
+	 * have dropped the reminder message from the transcript (compaction, session
+	 * switch, rewind, tree navigation). In-place stale-tool prune does not call this.
+	 */
+	resetReminderMemory(): void {
+		this.#remindedOpenKey = undefined;
+		this.#reminderArmed = true;
+		this.#toolProgressRearms = true;
+		this.#reminderAwaitingProgress = false;
+		this.#reminderCount = 0;
+	}
+
 	/** Returns a defensive clone suitable for snapshots and branch state. */
 	clonePhases(phases: TodoPhase[]): TodoPhase[] {
 		return this.#clonePhases(phases);
 	}
 
-	/** Resets per-prompt reminder and mutation budgets. */
-	resetCycle(): void {
+	/**
+	 * Resets per-prompt reminder and mutation budgets. `rearmReminder` is true for a
+	 * user turn and false for an agent-initiated prompt, which must not re-arm a
+	 * reminder the user's last input did not change.
+	 */
+	resetCycle(rearmReminder = true): void {
 		this.#reminderCount = 0;
 		this.#reminderAwaitingProgress = false;
 		this.#mutationsSinceLastTouch = 0;
 		this.#midRunNudgeCount = 0;
 		this.#goalPaused = false;
+		this.#reminderArmed = rearmReminder;
+		this.#toolProgressRearms = rearmReminder;
 	}
 
 	/**
@@ -175,6 +211,9 @@ export class TodoTracker {
 			this.#mutationsSinceLastTouch++;
 		}
 		this.#reminderAwaitingProgress = false;
+		// Tool-level progress between stops may have changed what the reminder would say,
+		// but an agent-initiated cycle must not re-arm an unchanged open set this way.
+		if (this.#toolProgressRearms) this.#reminderArmed = true;
 	}
 
 	/** Detects whether a successful todo result came from an init operation. */
@@ -293,6 +332,8 @@ export class TodoTracker {
 		if (phases.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
+			this.#remindedOpenKey = undefined;
+			this.#reminderArmed = true;
 			return false;
 		}
 		const incompleteByPhase = phases
@@ -310,6 +351,8 @@ export class TodoTracker {
 		if (incomplete.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
+			this.#remindedOpenKey = undefined;
+			this.#reminderArmed = true;
 			return false;
 		}
 		if (isAwaitingUserAnswer(message)) {
@@ -324,16 +367,35 @@ export class TodoTracker {
 			});
 			return false;
 		}
-		this.#reminderCount++;
 		const todoList = incompleteByPhase
 			.map(phase => `- ${phase.name}\n${phase.tasks.map(task => `  - ${task.content}`).join("\n")}`)
 			.join("\n");
-		const reminder =
-			`<system-reminder>\n` +
-			`You stopped with ${incomplete.length} incomplete todo item(s):\n${todoList}\n\n` +
-			`Please continue working on these tasks or mark them complete if finished.\n` +
-			`(Reminder ${this.#reminderCount}/${remindersMax})\n` +
-			`</system-reminder>`;
+		// Structured identity of the open set; status is part of it, so starting a task
+		// changes it, and task content cannot forge a separator.
+		const openKey = JSON.stringify(
+			incompleteByPhase.map(phase => ({
+				phase: phase.name,
+				tasks: phase.tasks.map(task => [task.status, task.content]),
+			})),
+		);
+		// An agent-initiated prompt re-sends the reminder the agent already answered only
+		// when the open set changed; a user turn re-arms it because new input can unblock
+		// unchanged work.
+		if (!this.#reminderArmed && openKey === this.#remindedOpenKey) {
+			logger.debug("Todo completion: open set unchanged since an earlier cycle's reminder; staying silent", {
+				incomplete: incomplete.length,
+			});
+			return false;
+		}
+		this.#reminderCount++;
+		this.#remindedOpenKey = openKey;
+		this.#reminderArmed = false;
+		const reminder = prompt.render(todoCompletionReminderPrompt, {
+			incompleteCount: incomplete.length,
+			todoList,
+			attempt: this.#reminderCount,
+			max: remindersMax,
+		});
 		logger.debug("Todo completion: sending reminder", {
 			incomplete: incomplete.length,
 			attempt: this.#reminderCount,
