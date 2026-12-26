@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Flagged potentially outdated tool calls in archives stamped by a different omp version ([#23318](https://github.com/can1357/oh-my-pi/pull/23318) by [@koeria](https://github.com/koeria))
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed
