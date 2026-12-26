@@ -1,6 +1,7 @@
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
+import { stableStringifyJson } from "@oh-my-pi/pi-utils";
 
 /**
  * The tool half of a committed request head: the exact specs, standby specs, dialect and
@@ -46,9 +47,23 @@ export function wireToolsHash(wire: WireTools): string {
 	return contentHash(wire);
 }
 
-/** Whether two definitions of a tool serialize the same. */
+/** Whether two values serialize the same but for the order of their object keys. */
+function sameContent(left: object, right: object): boolean {
+	return (
+		left === right ||
+		contentHash(left) === contentHash(right) ||
+		stableStringifyJson(left) === stableStringifyJson(right)
+	);
+}
+
+/** Whether two definitions of a tool say the same; a schema that only lists its keys in another order does. */
 export function sameToolSpec(left: Tool, right: Tool): boolean {
-	return left === right || contentHash(left) === contentHash(right);
+	return sameContent(left, right);
+}
+
+/** Whether two heads declare the same tools in the same form ({@link sameToolSpec}), standby ones included. */
+export function sameWireTools(left: WireTools, right: WireTools): boolean {
+	return sameContent(left, right);
 }
 
 /**
@@ -60,7 +75,7 @@ export function sameActiveTools(left: WireTools, right: WireTools): boolean {
 		left.dialect === right.dialect &&
 		left.intentTracing === right.intentTracing &&
 		left.pruned === right.pruned &&
-		contentHash(left.tools) === contentHash(right.tools)
+		sameContent(left.tools, right.tools)
 	);
 }
 
@@ -87,7 +102,7 @@ export function sameToolSchemas(left: readonly Tool[], right: readonly Tool[]): 
 			JSON.stringify(a.native) !== JSON.stringify(b.native) ||
 			a.customFormat !== b.customFormat ||
 			a.customWireName !== b.customWireName ||
-			JSON.stringify(a.parameters) !== JSON.stringify(b.parameters)
+			!sameContent(a.parameters as object, b.parameters as object)
 		) {
 			return false;
 		}

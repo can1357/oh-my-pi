@@ -1,3 +1,4 @@
+import { stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { Context, Tool } from "../types";
 import { toolWireSchema } from "./schema";
 
@@ -41,6 +42,11 @@ export function declaredToolDefinitions(context: Context, superseded: (name: str
 	for (const tool of context.tools ?? []) definitions.set(tool.name, tool);
 	for (const tool of context.supersededTools ?? []) if (superseded(tool.name)) definitions.set(tool.name, tool);
 	return definitions;
+}
+
+/** Whether two definitions say the same; a schema that only lists its keys in another order does. */
+function sameDefinition(left: Tool, right: Tool): boolean {
+	return JSON.stringify(left) === JSON.stringify(right) || stableStringifyJson(left) === stableStringifyJson(right);
 }
 
 /**
@@ -105,9 +111,7 @@ export function planToolChanges(options: {
 			if (known === tool) continue;
 			// Compared and kept with plain JSON schemas: a replayed definition comes back from a session file.
 			const plain: Tool = { ...tool, parameters: toolWireSchema(tool) };
-			if (known && JSON.stringify({ ...known, parameters: toolWireSchema(known) }) === JSON.stringify(plain)) {
-				continue;
-			}
+			if (known && sameDefinition({ ...known, parameters: toolWireSchema(known) }, plain)) continue;
 			redefined.push(plain);
 		}
 	}
