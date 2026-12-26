@@ -6,6 +6,10 @@
 
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
 
+### Added
+
+- `setRolePainterOverride(kind, role, painter, options?)` installs a role painter that beats `defineRolePainter` whatever the registration order; its disposer restores the built-in look, and cached blocks repaint when the effective override for their role changes. ([#23260](https://github.com/can1357/oh-my-pi/pull/23260) by [@frapposelli](https://github.com/frapposelli))
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

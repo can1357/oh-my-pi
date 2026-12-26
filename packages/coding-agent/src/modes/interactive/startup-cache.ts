@@ -2,9 +2,11 @@
  * Speculative state for the next launch's first frame, kept in one SQLite store
  * (`~/.omp/agent/cache/composer.db`): the resolved theme inputs and the
  * composer preferences the prepaint frame is built with before settings load
- * (kind `ui`), the background the terminal last reported (kind `terminal`), and
+ * (kind `ui`), the background the terminal last reported (kind `terminal`),
  * the status bar a fresh session will show (kind `status`, see
- * {@link StatusPrediction}).
+ * {@link StatusPrediction}), and the role painters extensions replaced (kind
+ * `painters`, see {@link StartupRolePainter}), so the prepaint frame can leave
+ * the built-in welcome to the live session when an extension owns its look.
  *
  * Each row is one JSON payload keyed by project (the resolved cwd) and kind;
  * unless it is project-scoped, it is also written under the empty project, so
@@ -60,6 +62,13 @@ export interface StartupPreferences {
 	readonly screen: ScreenMode;
 }
 
+/** A role painter key an extension registered with `registerRolePainter` on the last launch. */
+export interface StartupRolePainter {
+	readonly kind: string;
+	readonly role: string;
+	readonly prefix: boolean;
+}
+
 /** What the cache knows for a project. */
 export interface StartupCacheEntry {
 	readonly preferences?: StartupPreferences;
@@ -67,14 +76,33 @@ export interface StartupCacheEntry {
 	/** The background the terminal last reported: the theme's guess until it answers again. */
 	readonly appearance?: "dark" | "light";
 	readonly status?: StatusPrediction;
+	/** Role painters extension factories registered on the last launch, for the next prepaint. */
+	readonly rolePainters?: readonly StartupRolePainter[];
 }
 
 /** Payload kinds, one row each per project. */
-type EntryKind = "ui" | "terminal" | "status";
+type EntryKind = "ui" | "terminal" | "status" | "painters";
 
 function parseAppearance(value: unknown): "dark" | "light" | undefined {
 	if (!isRecord(value) || typeof value.dark !== "boolean") return undefined;
 	return value.dark ? "dark" : "light";
+}
+
+function parseRolePainters(value: unknown): StartupRolePainter[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const painters: StartupRolePainter[] = [];
+	for (const entry of value) {
+		if (
+			!isRecord(entry) ||
+			typeof entry.kind !== "string" ||
+			typeof entry.role !== "string" ||
+			typeof entry.prefix !== "boolean"
+		) {
+			return undefined;
+		}
+		painters.push({ kind: entry.kind, role: entry.role, prefix: entry.prefix });
+	}
+	return painters;
 }
 
 const RESIZE_SCROLLBACK: Record<string, ResizeScrollback> = {
@@ -213,7 +241,13 @@ export class StartupCache {
 			parse(parseJson(own.get(kind))) ?? parse(parseJson(anyProject.get(kind)));
 		const appearance = parsed("terminal", parseAppearance);
 		const status = parsed("status", parseStatusPrediction);
-		return { ...parsed("ui", parseUi), ...(appearance ? { appearance } : {}), ...(status ? { status } : {}) };
+		const rolePainters = parsed("painters", parseRolePainters);
+		return {
+			...parsed("ui", parseUi),
+			...(appearance ? { appearance } : {}),
+			...(status ? { status } : {}),
+			...(rolePainters ? { rolePainters } : {}),
+		};
 	}
 
 	/** The resolved preferences and theme for the next prepaint; a failed write only costs that speculation. */
@@ -232,6 +266,11 @@ export class StartupCache {
 	 */
 	writeStatus(cwd: string, status: StatusPrediction, options?: { readonly local?: boolean }): void {
 		this.#put("status", cwd, JSON.stringify(status), options);
+	}
+
+	/** The role painters extension factories registered, so the next prepaint can defer those looks. */
+	writeRolePainters(cwd: string, painters: readonly StartupRolePainter[]): void {
+		this.#put("painters", cwd, JSON.stringify(painters));
 	}
 
 	#put(kind: EntryKind, cwd: string, json: string, options?: { readonly local?: boolean }): void {

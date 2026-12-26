@@ -55,6 +55,7 @@ describe("startup-deferred extensions", () => {
 			extension("message-renderer.ts", `pi.registerMessageRenderer("demo-message", () => undefined);`),
 			extension("text-renderer.ts", `pi.registerAssistantTextRenderer(() => undefined);`),
 			extension("thinking-renderer.ts", `pi.registerAssistantThinkingRenderer(() => undefined);`),
+			extension("role-painter.ts", `pi.registerRolePainter("card", "demo.panel", () => ({ rows: [] }));`),
 		];
 		// A resumed session's list goes to the selected todo backend as soon as the session starts.
 		const todoBackend = extension("todo-backend.ts", `pi.registerTodoBackend({ id: "demo", replace() {} });`);
