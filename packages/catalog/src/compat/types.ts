@@ -635,6 +635,8 @@ export interface CompiledAuthProvider {
 	maxInFlight?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
+	/** Fixed lifetime of an OAuth grant, counted from the interactive login; refreshing never extends it. */
+	grantTtlMs?: number;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
 	oauthTokenEnv?: string[];
 	/** APIs whose provider transport resolves credentials without a stored account. */
