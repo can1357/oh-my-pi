@@ -7,8 +7,24 @@
  * a graphics protocol; transcript looks fall back to a `[Image: mime]` line.
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import {
+	computed,
+	createRoot,
+	effect,
+	getOwner,
+	onCleanup,
+	type Reactive,
+	read,
+	signal,
+} from "@oh-my-pi/pi-tui/reactive";
+import {
+	cacheBlob,
+	getBlob,
+	markBlobCached,
+	registerBlob,
+	releaseBlob,
+	retainBlob,
+} from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -21,14 +37,46 @@ export interface ImagePart {
 
 const blobIds = new Map<string, string>();
 
-/** The blob id of a base64 payload (registered once). */
-export function imageBlob(image: ImagePart): string {
+function ensureImageBlob(image: ImagePart, hold: boolean): string {
 	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 	let id = blobIds.get(cacheKey);
-	if (id === undefined || !getBlob(id)) {
-		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+	if (hold && getOwner()) {
+		if (id === undefined || !retainBlob(id)) {
+			id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+			blobIds.set(cacheKey, id);
+		}
+		const held = id;
+		onCleanup(() => releaseBlob(held));
+		return held;
+	}
+	if (id === undefined || !markBlobCached(id)) {
+		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		blobIds.set(cacheKey, id);
 	}
+	return id;
+}
+
+/** The blob id of a base64 payload (cached without holding a reference). */
+export function imageBlob(image: ImagePart): string {
+	return ensureImageBlob(image, false);
+}
+
+/**
+ * Hold a base64 payload's blob for the current reactive owner until it reruns or is disposed, or
+ * cache it as an evictable blob when called outside any owner.
+ */
+export function holdImageBlob(image: ImagePart): string {
+	return ensureImageBlob(image, true);
+}
+
+/**
+ * Hold `bytes` for the current reactive owner until it reruns or is disposed, or cache them as an
+ * evictable blob when called outside any owner.
+ */
+export function holdImageBytes(bytes: Uint8Array, mime: string): string {
+	if (!getOwner()) return cacheBlob(bytes, mime);
+	const id = registerBlob(bytes, mime);
+	onCleanup(() => releaseBlob(id));
 	return id;
 }
 
@@ -141,13 +189,28 @@ export function ImageNode(props: {
 }): JSXNode {
 	const { image } = props;
 	let source = imageSources.get(image);
-	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
-		const blob = imageBlob(image);
+	let blob: string;
+	if (source && source.data === image.data && source.mimeType === image.mimeType) {
+		if (getOwner()) {
+			blob = retainBlob(source.blob) ? source.blob : registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+			const held = blob;
+			onCleanup(() => releaseBlob(held));
+		} else {
+			blob = markBlobCached(source.blob)
+				? source.blob
+				: cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
+		}
+		if (blob !== source.blob) {
+			source = { data: image.data, mimeType: image.mimeType, blob, size: source.size };
+			imageSources.set(image, source);
+		}
+	} else {
+		blob = holdImageBlob(image);
 		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
 		source = { data: image.data, mimeType: image.mimeType, blob, size };
 		imageSources.set(image, source);
 	}
-	const { blob, size } = source;
+	const { size } = source;
 	return (
 		<image
 			key={props.nodeKey}

@@ -42,7 +42,6 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
@@ -61,7 +60,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { holdImageBytes, imageBlob, type ImagePart, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -912,6 +911,8 @@ export interface ImagePlaceholderLink {
 	readonly blob: string;
 	/** The file the image was read from. */
 	readonly source?: string;
+	/** Original image payload, used if the blob was evicted before its link is written. */
+	readonly image?: ImagePart;
 }
 
 /** A result image the transcript shows. */
@@ -946,11 +947,14 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly ImagePlaceholderLink[] | undefined {
 	if (!result) return undefined;
 	const source = readMediaPath(result.details);
-	const links = resultImages(result).map(image => ({
-		text: imagePlaceholder(image),
-		blob: imageBlob({ data: image.data, mimeType: image.mimeType ?? "image/png" }),
-		...(source ? { source } : {}),
-	}));
+	const links = resultImages(result).map(image => {
+		const part: ImagePart = { data: image.data, mimeType: image.mimeType ?? "image/png" };
+		return {
+			text: imagePlaceholder(image),
+			blob: imageBlob(part),
+			...(source ? { source } : { image: part }),
+		};
+	});
 	return links.length > 0 ? links : undefined;
 }
 
@@ -1049,7 +1053,7 @@ function imageNodes(result: ToolCallResult | undefined): JSXNode {
 			<image
 				key={`img${index}`}
 				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
+				blob={holdImageBytes(bytes, image.mimeType ?? "image/png")}
 				alt={image.mimeType}
 				w={size?.w}
 				h={size?.h}

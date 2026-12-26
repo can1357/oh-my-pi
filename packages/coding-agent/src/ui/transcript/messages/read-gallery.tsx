@@ -13,15 +13,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type JSXNode, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getOwner, type JSXNode, nativeSupports, onCleanup, untrack } from "@oh-my-pi/pi-tui";
+import { cacheBlob, getBlob, registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
 import { readMediaPath } from "../../../session/transcript/tool-execution";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 import { shortenPath } from "../../../utils/render-utils";
 import type { ToolResultMedia } from "./assistant-message";
-import { imageBlob, InlineMedia, openableImage } from "./image";
+import { holdImageBlob, imageBlob, InlineMedia, openableImage } from "./image";
 
 /** An image a read returned, keyed in the turn; `path` is the file read, if one stands behind it. */
 interface Picture {
@@ -37,9 +37,21 @@ export function ReadGallery(props: {
 }): JSXNode {
 	// Each call's file is read once, as it was when its result landed: a later rewrite of the
 	// file stays out of this turn, and regrouping the gallery reads nothing again.
+	const hasOwner = getOwner() !== null;
 	const fileLooks = new Map<string, Look | undefined>();
+	const heldFiles: string[] = [];
+	if (hasOwner) {
+		onCleanup(() => {
+			for (const blob of heldFiles) releaseBlob(blob);
+			heldFiles.length = 0;
+		});
+	}
 	const fromFile = (id: string, file: string): Look | undefined => {
-		if (!fileLooks.has(id)) fileLooks.set(id, fileLook(file));
+		if (!fileLooks.has(id)) {
+			const look = fileLook(file, hasOwner);
+			fileLooks.set(id, look);
+			if (look && hasOwner) heldFiles.push(look.blob);
+		}
 		return fileLooks.get(id);
 	};
 	return (
@@ -62,7 +74,7 @@ export function ReadGallery(props: {
 					let n = 0;
 					for (const image of images) {
 						if (!image.data || !image.mimeType) continue;
-						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath) });
+						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath, hasOwner) });
 					}
 					if (n === 0 && mediaPath && showsFiles) files.push({ key: id, path: mediaPath });
 				}
@@ -99,7 +111,7 @@ const FILE_IMAGE_LIMIT = 16 * 1024 * 1024;
 const FILE_SVG_LIMIT = 256 * 1024;
 
 /** Image file `file` as a picture; `undefined` for other files, missing or oversized ones. */
-function fileLook(file: string): Look | undefined {
+function fileLook(file: string, hold: boolean): Look | undefined {
 	const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()];
 	if (!mimeType) return undefined;
 	try {
@@ -107,7 +119,7 @@ function fileLook(file: string): Look | undefined {
 		if (fs.statSync(file).size > (svg ? FILE_SVG_LIMIT : FILE_IMAGE_LIMIT)) return undefined;
 		const bytes = fs.readFileSync(file);
 		return {
-			blob: registerBlob(bytes, mimeType),
+			blob: hold ? registerBlob(bytes, mimeType) : cacheBlob(bytes, mimeType),
 			size: svg ? undefined : readImageHeaderDimensions(bytes),
 			name: path.basename(file),
 		};
@@ -145,8 +157,8 @@ interface Look {
 }
 
 /** The {@link Look} of `image`, read from `file` when one stands behind it. */
-function lookOf(image: ImageContent, file: string | undefined): Look {
-	const blob = imageBlob(image);
+function lookOf(image: ImageContent, file: string | undefined, hold: boolean): Look {
+	const blob = hold ? holdImageBlob(image) : imageBlob(image);
 	return {
 		blob,
 		size: readImageHeaderDimensions(getBlob(blob)!.bytes),
@@ -183,9 +195,9 @@ interface ReadOutcome {
 export function readPeek(result: ReadOutcome): TspPropNode | undefined {
 	if (result[PEEK] === undefined) {
 		const file = readMediaPath(result.details);
-		const fromFile = file ? fileLook(file) : undefined;
+		const fromFile = file ? fileLook(file, false) : undefined;
 		const image = fromFile ? undefined : result.content.find(isPicture);
-		const look = fromFile ?? (image ? lookOf(image, file) : undefined);
+		const look = fromFile ?? (image ? lookOf(image, file, false) : undefined);
 		result[PEEK] = look ? peek(look, file) : null;
 	}
 	return result[PEEK] ?? undefined;
