@@ -45,6 +45,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- With Agent Reactions (`tui.reactions`) off, a reply's opening emoji stays in the reply instead of moving onto your prompt as a badge ([#23708](https://github.com/can1357/oh-my-pi/issues/23708), [#24124](https://github.com/can1357/oh-my-pi/pull/24124) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes

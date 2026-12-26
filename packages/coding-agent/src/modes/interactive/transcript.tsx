@@ -130,6 +130,8 @@ export interface DisplayFlags {
 	readonly mcpMarkdown: Signal<boolean>;
 	/** `read.toolResultPreview`. */
 	readonly readPreview: Signal<boolean>;
+	/** `tui.reactions`. */
+	readonly reactions: Signal<boolean>;
 	/** The usage facts replies show (`display.usage.*`). */
 	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
 	/** Wait (ms) before a reply's connection line shows (`display.requestStatusDelaySeconds`). */
@@ -512,6 +514,7 @@ export class TranscriptPresenter {
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reaction
 				? {
+						reacts: display.reactions,
 						onReaction: (emoji: string | undefined) => {
 							reaction.emoji = emoji;
 							reaction.target.signal.set(emoji);

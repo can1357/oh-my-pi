@@ -12,12 +12,14 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import * as themeService from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
+import { assistantMessage } from "../helpers/ucodingagen12";
 
 import {
 	cfgGitChildRepoDiscovery,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
 	cfgSymbolPreset,
+	cfgTuiReactions,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -94,6 +96,24 @@ describe("InteractiveMode live settings", () => {
 		expect(effective.leftSegments).toEqual(["time", "model"]);
 		expect(effective.contextLine).toBe("off");
 		expect(mode.hideThinkingBlock).toBe(true);
+	});
+
+	it("redraws a reply already in terminal history when tui.reactions changes, in both directions", async () => {
+		const reply = (text: string) => mode.presentAssistant(assistantMessage([{ type: "text", text }], { model: "m" }));
+		mode.presentMessage({ role: "user", content: "ship it?", timestamp: 0 });
+		reply("🚀 Shipping now.");
+		for (let index = 0; index < 40; index++) reply(`Filler paragraph ${index}.`);
+		// Scrollback only: these rows have left the screen, so only a history replay can change them.
+		const badged = () => term.scrollback().some(row => row.endsWith("🚀"));
+		const inProse = () => term.scrollback().some(row => row.includes("🚀 Shipping now."));
+		await term.waitFor(() => term.scrollback().some(row => row.includes("Shipping now.")), 2000);
+		expect([badged(), inProse()]).toEqual([true, false]);
+
+		cfgTuiReactions.set(session.settings, false);
+		await term.waitFor(() => inProse() && !badged(), 2000);
+
+		cfgTuiReactions.set(session.settings, true);
+		await term.waitFor(() => badged() && !inProse(), 2000);
 	});
 
 	it("invalidates the idle checkout on both child discovery transitions", async () => {

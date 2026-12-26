@@ -57,6 +57,7 @@ import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-m
 import {
 	cfgDisplayRequestStatusDelaySeconds,
 	cfgTerminalShowImages,
+	cfgTuiReactions,
 	type ToolActivityMode,
 	usageItems,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -530,6 +531,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				readPreview: signal(false),
 				usageItems: signal(usageItems(contextSettings)),
 				requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.get(contextSettings) * 1000),
+				reactions: signal(cfgTuiReactions.get(contextSettings)),
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
