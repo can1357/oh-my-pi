@@ -1047,12 +1047,17 @@ export class SessionTools {
 	 * prompt's skill list at the next allowed fold.
 	 */
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
+		this.adoptSkills(skills);
+		await this.proposeHeadRefresh();
+		this.#host.notifyCommandMetadataChanged();
+	}
+
+	/** Stores a fixed skill list for a caller that refreshes the head and notifies itself. */
+	adoptSkills(skills: readonly Skill[]): void {
 		this.#skills = [...skills];
 		if (this.#publishesSkills && this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
-		await this.proposeHeadRefresh();
-		this.#host.notifyCommandMetadataChanged();
 	}
 
 	/** Runs `rediscover`, or joins the rediscovery already in flight, so concurrent misses share one pass. */
