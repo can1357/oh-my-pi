@@ -12,7 +12,7 @@ import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-import { type JSXNode, resolveChildren, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
@@ -241,6 +241,32 @@ describe("LiveCommandController", () => {
 			const [row] = resolveChildren(factory())();
 			const body = row?.children().find(child => child.kind === "text");
 			expect(body?.props()).toMatchObject({ spans: [{ t: "Keep the custom kvd" }] });
+		} finally {
+			await controller.stop();
+		}
+	});
+
+	it("captions only speech still coming in, never a turn already in the conversation", async () => {
+		const { ctx, dialogs } = createContext();
+		const { controller, created } = stubbed(ctx);
+		await controller.handleCommand();
+		const say = (turn: number, text: string, final: boolean) =>
+			created[0]!.callbacks.onTranscript({ role: "user", turn, text, final });
+		const find = (node: UiNode): UiNode | undefined => {
+			const props = node.props();
+			if ("role" in props && props.role === "omp.app.live.transcript") return node;
+			return node.children().map(find).find(Boolean);
+		};
+		const caption = () => find(dialogs[0]!.node)?.props();
+		try {
+			say(1, "Keep the", false);
+			expect(caption()).toMatchObject({ hidden: false, spans: [{ t: "Keep the" }] });
+			say(1, "Keep the custom kvd", true);
+			expect(caption()).toMatchObject({ hidden: true });
+			say(2, "And run", false);
+			expect(caption()).toMatchObject({ hidden: false, spans: [{ t: "And run" }] });
+			created[0]!.callbacks.onTranscript(undefined);
+			expect(caption()).toMatchObject({ hidden: true });
 		} finally {
 			await controller.stop();
 		}
