@@ -5386,7 +5386,11 @@ fn uncover(
 		match covering()? {
 			None => return Ok(()),
 			Some(owner) if Instant::now() >= deadline => {
-				let raise = raise_error.map_or_default(|error| format!(" ({error})"));
+				let raise = raise_error.map_or_default(|error| match error.code {
+					// The hit-test has settled what the app's reply left open.
+					ErrorCode::AxUnconfirmed => " (raising it did not uncover it)".to_owned(),
+					_ => format!(" ({error})"),
+				});
 				return Err(DesktopError::input_failed(format!(
 					"window {wid} stays covered by process {} at the takeover input point{raise}, so \
 					 the input would land on the covering window; no input was sent",
