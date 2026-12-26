@@ -9,7 +9,7 @@
  */
 import type { PredictedWord } from "@oh-my-pi/pi-natives";
 import type { WordCompletionEngine, WordPredictionBackend } from "../modes/view-model/prompt/word-completion";
-import { getAgentDir, getHistoryDbPath, getPredictStateDir, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getHistoryDbPath, getPredictStateDir, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../daemon/client";
 import { type DaemonClient, GLOBAL_SCOPE } from "../daemon/protocol";
 import {
@@ -195,6 +195,8 @@ class TextPredictionClient {
 
 /** Find or start the `predict` unit serving `agentDir`, leased to this process. */
 async function openPredictUnit(agentDir: string): Promise<PredictSession> {
+	// The test runner must never reach, or spawn, the user's daemon.
+	if (isBunTestRuntime()) throw new Error("text-predict: no daemon under the test runner");
 	const daemon = await daemonClient();
 	const stateDirs = Object.fromEntries(
 		TEXT_PREDICT_METHODS.map(method => [method, getPredictStateDir(agentDir, method)]),
