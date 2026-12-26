@@ -51,6 +51,34 @@ describe("history fill", () => {
 		expect(vt.transcript()).toEqual([...history, "live"]);
 	});
 
+	it("carries at least as much history as screen per chunk when the styled screen outweighs the budget", async () => {
+		const vt = new Vt({ columns: 100, rows: 40 });
+		// About 2 KiB of SGR per row: the 40-row screen alone is past the largest chunk budget.
+		const history = lines("h", 1, 600).map(row => `${row} ${"\x1b[38;2;10;20;30mx\x1b[39m".repeat(80)}`);
+		const mark = vt.writes.length;
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		await drain(vt);
+		const size = history.reduce((sum, row) => sum + row.length, 0);
+		// One row per chunk would send the screen 560 times, about 40 times the history.
+		expect(vt.since(mark).length).toBeLessThan(size * 3);
+		expect(vt.transcript().map(row => row.split(" ")[0])).toEqual([...lines("h", 1, 600), "live"]);
+	});
+
+	it("lets a frame held for the terminal's drain go before the next chunk", async () => {
+		const vt = new Vt({ columns: 200, rows: 8 });
+		const history = longHistory(400);
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		await vt.settle();
+		const held = { viewport: ["typed"], cursor: null };
+		vt.writer.hold(held);
+		const mark = vt.writes.length;
+		await drain(vt);
+		expect(vt.writes.length).toBe(mark);
+		vt.present(held);
+		await drain(vt);
+		expect(vt.transcript()).toEqual([...history, "typed"]);
+	});
+
 	it("keeps frames live during a fill: the screen updates in place and new history joins after the replay", async () => {
 		const vt = new Vt({ columns: 200, rows: 8 });
 		const history = longHistory(400);
