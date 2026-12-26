@@ -13,10 +13,13 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
+import { formatModelSelectorValue } from "../../config/model-selector";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
+import type { AgentExecution } from "../../registry/agent-hub-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
@@ -31,6 +34,7 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../../task/session-observer-registry";
 import type { AgentProgress } from "../../task/task-details";
+import { parseThinkingLevel } from "../../thinking/levels";
 import { enforceInlineByteCap } from "../../tools/streaming-output";
 import {
 	capExtensionJobError,
@@ -40,6 +44,7 @@ import {
 	isShutdownAbort,
 } from "./async-jobs";
 import type {
+	ExtensionAgentExecution,
 	ExtensionAgentIncomingMessage,
 	ExtensionAgentMessage,
 	ExtensionAgentRunContext,
@@ -75,6 +80,21 @@ const MESSAGE_ROLES: Record<string, true> = { user: true, assistant: true, toolR
 const RECENT_TOOLS = 5;
 const RECENT_OUTPUT_LINES = 8;
 
+/** A reported text field as one display line: `null` clears it, and anything but a non-blank string keeps `last`. */
+function reportedText(value: unknown, last: string | undefined): string | undefined {
+	if (value === null) return undefined;
+	return (typeof value === "string" && extensionJobText(value)) || last;
+}
+
+/** The largest distance from the epoch a `Date` holds, in milliseconds. */
+const MAX_DATE_MS = 8.64e15;
+
+/** A reported epoch: `null` clears it, and anything but a number a `Date` holds (from an untyped extension) keeps `last`. */
+function reportedTime(value: unknown, last: number | undefined): number | undefined {
+	if (value === null) return undefined;
+	return typeof value === "number" && Math.abs(value) <= MAX_DATE_MS ? value : last;
+}
+
 /**
  * - `running`: a turn's job runs; messages go to `onMessage`.
  * - `settling`: a turn is ending; messages are refused.
@@ -98,7 +118,29 @@ export async function startExtensionAgent(
 	const { registry, manager, ownerId } = host;
 	const agent = (spec.agent && extensionJobText(spec.agent)) || "external";
 	const description = (spec.description && extensionJobText(spec.description)) || undefined;
-	const model = (spec.model && extensionJobText(spec.model)) || undefined;
+	/** The model and effort it runs on, from `spec`, then each {@link ExtensionAgentRunContext.setExecution}. */
+	let model = (spec.model && extensionJobText(spec.model)) || undefined;
+	let effort: ThinkingLevel | undefined;
+	/**
+	 * Where it runs, as the extension reports it: undefined until a report names a field, then an object (empty once
+	 * every field is cleared, so it replaces what history holds). Replaced, never mutated: published progress shares it.
+	 */
+	let execution: AgentExecution | undefined;
+	const takeExecution = (update: ExtensionAgentExecution): void => {
+		const next = Object.fromEntries(
+			Object.entries({
+				host: reportedText(update.host, execution?.host),
+				jobId: reportedText(update.jobId, execution?.jobId),
+				sessionId: reportedText(update.sessionId, execution?.sessionId),
+				startedAt: reportedTime(update.startedAt, execution?.startedAt),
+				finishedAt: reportedTime(update.finishedAt, execution?.finishedAt),
+			}).filter(([, value]) => value !== undefined),
+		) as AgentExecution;
+		if (execution || Object.keys(next).length > 0) execution = next;
+		if (typeof update.model === "string") model = extensionJobText(update.model) || model;
+		effort = (typeof update.effort === "string" && parseThinkingLevel(update.effort)) || effort;
+	};
+	if (spec.execution) takeExecution(spec.execution);
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
@@ -146,7 +188,11 @@ export async function startExtensionAgent(
 			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
 			status: "running",
 			activity: description,
-			history: { agent, resolvedModel: model },
+			history: {
+				agent,
+				resolvedModel: model && formatModelSelectorValue(model, effort),
+				...(execution ? { execution } : {}),
+			},
 			runsElsewhere: true,
 		},
 		null,
@@ -175,8 +221,15 @@ export async function startExtensionAgent(
 		tokens: 0,
 		cost: 0,
 		durationMs: 0,
-		...(model ? { resolvedModel: model } : {}),
+		...(execution ? { execution } : {}),
 	};
+	/** Shows `identity` and the reported effort as a spawned subagent's resolved model. */
+	const showModel = (identity: string): void => {
+		progress.resolvedModel = formatModelSelectorValue(identity, effort);
+		progress.resolvedModelIdentity = identity;
+		progress.resolvedThinkingLevel = effort;
+	};
+	if (model) showModel(model);
 	let reportJobProgress: ((text: string, details: { progress: AgentProgress[] }) => Promise<void>) | undefined;
 	const publishProgress = (): void => {
 		progress.durationMs = activeDuration();
@@ -217,7 +270,7 @@ export async function startExtensionAgent(
 			const usage = message.usage;
 			progress.tokens += (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheWrite ?? 0);
 			progress.cost += usage?.cost?.total ?? 0;
-			if (!model && message.model) progress.resolvedModel = message.model;
+			if (!model && message.model) showModel(message.model);
 			let text = "";
 			for (const block of message.content) {
 				if (block.type === "toolCall") {
@@ -361,6 +414,7 @@ export async function startExtensionAgent(
 							{
 								agent,
 								resolvedModel: progress.resolvedModel,
+								execution,
 								outputPath,
 								metrics: {
 									tokens: progress.tokens,
@@ -470,6 +524,15 @@ export async function startExtensionAgent(
 					registry.setActivity(id, line, ref);
 					publishProgress();
 				},
+				setExecution: update => {
+					if (turnEnded) return;
+					takeExecution(update);
+					progress.execution = execution;
+					// The effort applies to the model shown, whether the spec, an update or a message named it.
+					const identity = model ?? progress.resolvedModelIdentity;
+					if (identity) showModel(identity);
+					publishProgress();
+				},
 			};
 			try {
 				let raw: string;
@@ -550,7 +613,17 @@ export async function startExtensionAgent(
 				const onFollowUp = spec.onFollowUp;
 				if (!onFollowUp) throw new Error(`Agent "${id}" does not accept messages.`);
 				// Recorded as the turn starts, ahead of anything its run appends.
-				startTurn(turn => onFollowUp(incoming, turn), record);
+				startTurn(
+					turn => onFollowUp(incoming, turn),
+					() => {
+						// Running again, it has not finished: the last turn's reported finish no longer holds.
+						if (execution?.finishedAt !== undefined) {
+							takeExecution({ finishedAt: null });
+							progress.execution = execution;
+						}
+						record();
+					},
+				);
 				return;
 			}
 			case "closed":
