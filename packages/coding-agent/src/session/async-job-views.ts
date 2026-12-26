@@ -4,7 +4,7 @@
  * the main thread's mirror of a worker-homed session, which scopes the same
  * root manager to the child's agent id.
  */
-import { type AsyncJob, type AsyncJobManagerApi, agentProgress } from "../async";
+import { type AsyncJob, type AsyncJobManagerApi, agentProgress, agentProgressEstimate } from "../async";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { nativeShellStreams } from "../tools/shell-steps";
@@ -13,10 +13,11 @@ import type { AsyncJobInspection, AsyncJobSnapshot, AsyncJobSnapshotItem, AsyncJ
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
 function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
-	const completionPercent =
+	const progress =
 		job.type === "task" && job.status === "running"
-			? agentProgress(job.latestDetails, job.agentId ?? job.id)?.completionPercent
+			? agentProgress(job.latestDetails, job.agentId ?? job.id)
 			: undefined;
+	const { completionPercent, stage } = agentProgressEstimate(progress);
 	return {
 		id: job.id,
 		type: job.type,
@@ -29,7 +30,8 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 		endTime: job.endTime,
 		agentId: job.agentId,
 		ownerId: job.ownerId,
-		...(typeof completionPercent === "number" && Number.isFinite(completionPercent) ? { completionPercent } : {}),
+		...(completionPercent !== undefined ? { completionPercent } : {}),
+		...(stage ? { stage } : {}),
 	};
 }
 
