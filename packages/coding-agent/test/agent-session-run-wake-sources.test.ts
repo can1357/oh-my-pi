@@ -16,6 +16,8 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	let runEvents: string[];
 	let runStates: string[];
 	let modelCalls: number;
+	/** Holds each model reply until it resolves. */
+	let beforeReply: () => Promise<void>;
 	let jobs: AsyncJobManager;
 	let bus: IrcBus;
 	/** Holds and open jobs to release once the test ends. */
@@ -23,6 +25,7 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 
 	beforeEach(() => {
 		modelCalls = 0;
+		beforeReply = async () => {};
 		cleanup = [];
 		registry = new AgentRegistry();
 		bus = new IrcBus(registry);
@@ -30,8 +33,9 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		jobs = new AsyncJobManager({});
 		({ session } = harness.create({
 			mock: {
-				handler: () => {
+				handler: async () => {
 					modelCalls++;
+					await beforeReply();
 					return { content: ["Asked the child; waiting for its reply."] };
 				},
 			},
@@ -272,6 +276,48 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 			{ shown: true, inContext: false },
 			{ shown: false, inContext: true },
 		]);
+	});
+
+	it("draws and saves a tangent that finishes mid-run at once, without a word to the model", async () => {
+		const replying = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		cleanup.push(() => release.resolve());
+		beforeReply = () => {
+			replying.resolve();
+			return release.promise;
+		};
+		const drawn: unknown[] = [];
+		session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "custom" && event.message.display)
+				drawn.push(event.message.details);
+		});
+		const saved = () =>
+			session.sessionManager
+				.getBranch()
+				.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === TAN_RESULT_MESSAGE_TYPE && entry.display
+						? [entry.details]
+						: [],
+				);
+		const finishTangent = startTangent();
+		const run = session.prompt("Do the work");
+		await replying.promise;
+		finishTangent("Deploy host is healthy.");
+		await jobs.waitForOwnerJobs("Main");
+		await jobs.drainDeliveries({ timeoutMs: 1_000, filter: { ownerId: "Main" } });
+
+		const card = expect.objectContaining({ agentId: "tan-also", report: "Deploy host is healthy." });
+		expect(session.isStreaming).toBe(true);
+		expect(drawn).toEqual([card]);
+		expect(saved()).toEqual([card]);
+
+		release.resolve();
+		await run;
+		await session.waitForIdle();
+		// The run's end draws it no second time, and the card starts no turn.
+		expect(drawn).toEqual([card]);
+		expect(saved()).toEqual([card]);
+		expect(modelCalls).toBe(1);
 	});
 
 	it("pauses on a job of Main's own and resumes once its result is delivered", async () => {

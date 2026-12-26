@@ -1138,6 +1138,16 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
+/** Options of {@link AgentSession.sendCustomMessage}. */
+export interface SendCustomMessageOptions {
+	triggerTurn?: boolean;
+	deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	queueChipText?: string;
+	acceptTerminalEmptyStop?: boolean;
+	/** Draw and save an `excludeFromContext` row sent while a run is live at once instead of when the run ends. */
+	drawMidRun?: boolean;
+}
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -2301,6 +2311,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				true,
 			);
 		}
+	}
+
+	/**
+	 * Save and draw a row kept out of context while a run is live. It goes around the agent, whose
+	 * message events would replace the live stream message: the row joins the saved transcript, not
+	 * the live message list the run works on.
+	 */
+	#recordExcludedRowMidRun(row: CustomMessage): void {
+		this.sessionManager.appendCustomMessageEntry(
+			row.customType,
+			row.content,
+			row.display,
+			row.details,
+			row.attribution,
+			row.timestamp,
+			true,
+		);
+		if (!row.display) return;
+		// Listeners see the pair back to back, so no event of the live reply lands inside it.
+		void this.#emitSessionEvent({ type: "message_start", message: row }, { detachExtensions: true });
+		void this.#emitSessionEvent({ type: "message_end", message: row }, { detachExtensions: true });
 	}
 
 	/** Re-validates a #sessionGeneration snapshot captured before an aside/SDK call's await.
@@ -5199,7 +5230,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A finished `/tan` never starts or extends a turn: the tangent was the user's
 	 * work, not this agent's. The user sees its breadcrumb now; the model gets a
 	 * hidden record linking the clone's output, appended now when idle, else with
-	 * the next prompt (see {@link buildTanResultMessages}).
+	 * the next prompt (see {@link buildTanResultMessages}). A run can last hours,
+	 * so the breadcrumb does not wait for its end.
 	 */
 	async #deliverTanResult(jobId: string, job: AsyncJob, request: string): Promise<void> {
 		// The clone's spend as its observer last reported it: the card's head shows it.
@@ -5208,7 +5240,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(progress?.cost ? { cost: progress.cost } : {}),
 			...(progress?.tokens ? { tokens: progress.tokens } : {}),
 		});
-		await this.sendCustomMessage(breadcrumb);
+		await this.sendCustomMessage(breadcrumb, { drawMidRun: true });
 		await this.sendCustomMessage(record, { deliverAs: "nextTurn" });
 	}
 
@@ -14098,7 +14130,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   immediately (message_start/message_end, no turn)
 	 * - `excludeFromContext`: never starts or extends a turn (`triggerTurn` and `aside` are ignored);
 	 *   while streaming, including prompt setup, it is queued like a `!!` bash row and drawn and
-	 *   saved when the run ends, the next prompt starts, or the session changes
+	 *   saved when the run ends, the next prompt starts, or the session changes, unless
+	 *   `drawMidRun` asks for it at once
 	 *
 	 * @returns true iff this call synchronously started a new turn (awaited
 	 * `agent.prompt`); false when the message was queued/appended without a turn
@@ -14108,12 +14141,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: SendCustomMessageOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
 	}
@@ -14136,12 +14164,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: {
-			triggerTurn?: boolean;
-			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-			queueChipText?: string;
-			acceptTerminalEmptyStop?: boolean;
-		},
+		options?: SendCustomMessageOptions,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -14161,14 +14184,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options:
-			| {
-					triggerTurn?: boolean;
-					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
-					queueChipText?: string;
-					acceptTerminalEmptyStop?: boolean;
-			  }
-			| undefined,
+		options: SendCustomMessageOptions | undefined,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
@@ -14223,10 +14239,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
-			// a `!!` bash row and drawn and saved when the run ends or the next prompt starts; idle it is
-			// appended where the caller asked.
+			// a `!!` bash row and drawn and saved when the run ends or the next prompt starts, or recorded
+			// at once when the caller asked; idle it is appended where the caller asked.
 			if (this.isStreaming) {
-				this.#pendingExcludedRows.push(normalizedAppMessage);
+				if (options?.drawMidRun && this.#unsubscribeAgent !== undefined) {
+					this.#recordExcludedRowMidRun(normalizedAppMessage);
+				} else {
+					this.#pendingExcludedRows.push(normalizedAppMessage);
+				}
 				return false;
 			}
 			options = {

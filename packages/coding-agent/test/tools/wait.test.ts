@@ -312,6 +312,50 @@ describe("wait", () => {
 		cell.resolve("done");
 	});
 
+	test("Main's wait leaves a /tan to its own delivery and goes on waiting for Main's job", async () => {
+		vi.useFakeTimers();
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({});
+		const tangent = Promise.withResolvers<string>();
+		const tanId = manager.register("task", "/tan check the host", async () => tangent.promise, {
+			ownerId: "Main",
+			agentId: "HostCheck",
+			request: "check the host",
+		});
+		manager.registerDeliverySink("Main", async jobId => {
+			delivered.push(jobId);
+		});
+		const build = runningJob(manager);
+		let returned = false;
+		const waiting = new WaitTool(session(manager)).execute("wait", {}).finally(() => {
+			returned = true;
+		});
+		await flushMicrotasks();
+		tangent.resolve("Host is healthy.");
+		await flushMicrotasks();
+		// Past the settle window after which a wait returns the job that settled.
+		vi.advanceTimersByTime(2_000);
+		await flushMicrotasks();
+		expect(returned).toBe(false);
+		expect(delivered).toEqual([tanId]);
+
+		build.resolve("build complete");
+		expect((await waiting).details?.jobs?.map(job => job.id)).toEqual([build.id]);
+	});
+
+	test("Main's wait does not take a finished /tan whose delivery is still queued", async () => {
+		const manager = new AsyncJobManager({});
+		const tanId = manager.register("task", "/tan check the host", async () => "Host is healthy.", {
+			ownerId: "Main",
+			agentId: "HostCheck",
+			request: "check the host",
+		});
+		await manager.getJob(tanId)?.promise;
+		const result = await new WaitTool(session(manager)).execute("wait", {});
+		expect(report(result)).toContain("Nothing to wait for");
+		expect(manager.isJobResultConsumed(tanId)).toBe(false);
+	});
+
 	test("a wait on a wave ends only once its last job settles, reporting the result held before the wait", async () => {
 		vi.useFakeTimers();
 		const manager = quietManager();

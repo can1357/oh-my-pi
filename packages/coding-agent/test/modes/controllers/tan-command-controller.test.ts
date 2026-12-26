@@ -304,6 +304,7 @@ describe("TanCommandController", () => {
 				excludeFromContext: true,
 				details: { jobId: "job-123", agentId: harness.agentId, work: "write the release note", sessionFile },
 			}),
+			{ drawMidRun: true },
 		);
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`, {
 			kind: "state",

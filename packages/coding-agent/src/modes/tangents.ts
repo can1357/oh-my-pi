@@ -11,9 +11,10 @@
  * card or another click on its head. When the run such a message started ends, its reply lands at
  * the end of Main's transcript as a card of its own (a display-only `tan-result` row).
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { stripInlineMarkdown } from "../plan-mode/plan-toc";
@@ -72,6 +73,8 @@ interface Live {
 	running: boolean;
 	/** When its current run started (epoch ms). */
 	start: number;
+	/** The agent message its current run was woken with; cleared when the run ends. */
+	request?: string;
 	/** The text block it is writing, as it streams; cleared when a call starts or the run ends. */
 	stream?: { readonly phase: "thinking" | "writing"; readonly text: string };
 }
@@ -81,6 +84,14 @@ interface Asked {
 	readonly text: string;
 	/** A run started after it was sent (or one was under way, which takes it as a steer). */
 	ran: boolean;
+}
+
+/** The body of a message another agent sent the session `message` is in; undefined for any other message. */
+function agentRequest(message: AgentMessage): string | undefined {
+	if (message.role !== "custom" || message.customType !== "irc:incoming" || !isRecord(message.details))
+		return undefined;
+	const body = message.details.message;
+	return typeof body === "string" ? body : undefined;
 }
 
 /** `text` on one line. */
@@ -175,7 +186,9 @@ export class TangentFeed {
 			const live = this.#live.get(id);
 			const key = this.#keys.get(id) ?? id;
 			if (job) runs.push({ key, id, start: job.startTime, work: job.request ?? "" });
-			else if (live?.running) runs.push({ key, id, start: live.start, work: this.#asked.get(id)?.text ?? "" });
+			else if (live?.running) {
+				runs.push({ key, id, start: live.start, work: this.#asked.get(id)?.text ?? live.request ?? "" });
+			}
 		}
 		for (const [key, { work, start }] of this.#dispatches) runs.push({ key, start, work });
 		runs.sort((a, b) => a.start - b.start);
@@ -303,11 +316,17 @@ export class TangentFeed {
 	#watch(id: string, session: AgentSessionHandle): void {
 		if (this.#live.get(id)?.session === session) return;
 		this.#unwatch(id);
+		const running = session.runStartedAt !== undefined;
+		// Under way already: what it was last asked, unless the user asked it in its own chat.
+		const asked = running
+			? session.messages.findLast(message => message.role === "user" || agentRequest(message) !== undefined)
+			: undefined;
 		const live: Live = {
 			session,
 			offs: [],
-			running: session.runStartedAt !== undefined,
+			running,
 			start: session.runStartedAt ?? Date.now(),
+			request: asked && agentRequest(asked),
 		};
 		this.#live.set(id, live);
 		live.offs.push(
@@ -326,6 +345,14 @@ export class TangentFeed {
 	#onEvent(live: Live, event: AgentSessionEvent): void {
 		if (event.type === "tool_execution_start") {
 			live.stream = undefined;
+			this.schedule();
+			return;
+		}
+		if (event.type === "message_start") {
+			// The run's first message woke it; later ones steer it.
+			const request = live.request === undefined ? agentRequest(event.message) : undefined;
+			if (request === undefined) return;
+			live.request = request;
 			this.schedule();
 			return;
 		}
@@ -362,6 +389,7 @@ export class TangentFeed {
 		} else {
 			live.running = false;
 			live.stream = undefined;
+			live.request = undefined;
 			if (asked?.ran) {
 				this.#asked.delete(id);
 				// A message to a tangent still on its `/tan` job steers it: the job's report answers.

@@ -203,8 +203,8 @@ export interface AsyncJob {
 	/**
 	 * The user's request a `/tan` job carries out, verbatim. The owner never ran
 	 * that work, so its completion reaches the owner as a breadcrumb and a hidden
-	 * record linking the output, never as an `async-result` turn, and the job
-	 * never holds the owner's run open ({@link holdsOwnerRun}).
+	 * record linking the output, never as an `async-result` turn or a `wait`
+	 * result, and the job never holds the owner's run open ({@link holdsOwnerRun}).
 	 */
 	request?: string;
 	abortController: AbortController;

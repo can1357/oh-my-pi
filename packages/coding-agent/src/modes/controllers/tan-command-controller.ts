@@ -513,16 +513,19 @@ export class TanCommandController {
 
 		// A breadcrumb for the user only. Kept out of the model's context: shown the
 		// user's work mid-turn, the agent reads it as an instruction or as its own job.
-		// Mid-run it is drawn when the run ends; idle, it is appended and painted now.
+		// Drawn now, also mid-run, so it stays above its result's row.
 		// Its completion reaches the agent only as a record (see `buildTanResultMessages`).
-		await session.sendCustomMessage({
-			customType: BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
-			content: trimmedWork,
-			display: true,
-			excludeFromContext: true,
-			attribution: "agent",
-			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
-		});
+		await session.sendCustomMessage(
+			{
+				customType: BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+				content: trimmedWork,
+				display: true,
+				excludeFromContext: true,
+				attribution: "agent",
+				details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
+			},
+			{ drawMidRun: true },
+		);
 		this.ctx.showStatus(`Dispatched background tan ${cloneId}`, feedback.state);
 		return true;
 	}

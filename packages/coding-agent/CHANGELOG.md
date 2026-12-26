@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- A `/tan` tangent that finishes while the main agent works now shows its result at once instead of when that turn ends ([#24575](https://github.com/can1357/oh-my-pi/issues/24575))
+- The main agent's `wait` no longer returns for a `/tan` tangent and swallows its result card ([#24575](https://github.com/can1357/oh-my-pi/issues/24575))
+- In Tern, the running card of a tangent that another agent messaged shows that message instead of no request ([#24575](https://github.com/can1357/oh-my-pi/issues/24575))
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
