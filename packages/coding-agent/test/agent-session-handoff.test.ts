@@ -1,3 +1,4 @@
+import { tuiSlash } from "./helpers/codingagen-29";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -239,6 +240,50 @@ describe("AgentSession handoff", () => {
 		await session?.dispose();
 		await tempDir.remove().catch(() => {});
 		vi.restoreAllMocks();
+	});
+
+	it("hands off in a resumable fork and leaves the parent file unchanged (#23923)", async () => {
+		await session.flushToDisk();
+		const parent = session.sessionId;
+		const sourceFile = session.sessionFile!;
+		const original = await Bun.file(sourceFile).text();
+		const spy = mockHandoff();
+		const h = tuiSlash({
+			session,
+			viewSession: session,
+			sessionManager,
+			statusLine: { refresh: vi.fn() },
+			handleCompactCommand: async (focus: string | undefined, mode: "handoff") => session.compact(focus, { mode }),
+		});
+		expect(await h.run("/handoff --fork keep tests")).toBe(true);
+		await drainMaintenance();
+		await session.flushToDisk();
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(session.sessionId).not.toBe(parent);
+		expect(sessionManager.getHeader()?.parentSession).toBe(parent);
+		expect(lastCompaction().summary).toContain(HANDOFF_TEXT);
+		expect(await Bun.file(sourceFile).text()).toBe(original);
+		expect(await Bun.file(session.sessionFile!).text()).toContain("compaction");
+	});
+
+	it("keeps the fork usable and the parent unchanged when a handoff fails (#23923)", async () => {
+		await session.flushToDisk();
+		const parentFile = session.sessionFile!;
+		const original = await Bun.file(parentFile).text();
+		mockHandoff("not a handoff");
+		const h = tuiSlash({
+			session,
+			viewSession: session,
+			sessionManager,
+			statusLine: { refresh: vi.fn() },
+			handleCompactCommand: async (focus: string | undefined, mode: "handoff") => session.compact(focus, { mode }),
+		});
+		await expect(h.run("/handoff --fork")).rejects.toThrow("invalid document");
+		await session.flushToDisk();
+		expect(session.sessionFile).not.toBe(parentFile);
+		expect(hasCompaction()).toBe(false);
+		expect(sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(2);
+		expect(await Bun.file(parentFile).text()).toBe(original);
 	});
 
 	it.each([

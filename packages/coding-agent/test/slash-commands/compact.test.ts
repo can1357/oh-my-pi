@@ -8,7 +8,8 @@ import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage, userMessage } from "../helpers/agent-session-8";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { assistantMessage, sonnet, userMessage } from "../helpers/agent-session-8";
 
 const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
@@ -169,5 +170,101 @@ describe("/compact dispatch (TUI)", () => {
 		await h.run("/compact snapcompact keep diffs");
 		expect(h.handleCompactCommand).not.toHaveBeenCalled();
 		expect(h.showWarning).toHaveBeenCalled();
+	});
+});
+
+describe("manual handoff fork (#23923)", () => {
+	function setup(keepRecentTokens = 1) {
+		const source = SessionManager.inMemory();
+		source.appendMessage(userMessage("Start"));
+		source.appendMessage(assistantMessage([{ type: "text", text: "The result" }]));
+		const manager = {
+			getHeader: () => ({ parentSession: "original" }),
+			getModelBranch: () => source.getModelBranch(),
+		};
+		const session = {
+			sessionId: "original",
+			sessionFile: "original.jsonl",
+			model: sonnet(),
+			settings: Settings.isolated({ "compaction.keepRecentTokens": keepRecentTokens }),
+			sessionManager: manager,
+			isBusyForSnapshot: false,
+			isSessionTransitioning: false,
+			fork: vi.fn(async (_id?: string, _options?: { requireIdle?: boolean }) => {
+				session.sessionId = "child";
+				return true;
+			}),
+		};
+		return tuiSlash({
+			session,
+			viewSession: session,
+			sessionManager: manager,
+			statusLine: { refresh: vi.fn() },
+			handleCompactCommand: vi.fn(async () => "ok" as const),
+		});
+	}
+
+	it.each(["/handoff --fork keep tests", "/compact handoff --fork keep tests"])(
+		"hands off only the new session for %s",
+		async input => {
+			const h = setup();
+			await h.run(input);
+			expect(h.session.fork).toHaveBeenCalledWith(undefined, { requireIdle: true });
+			expect(h.handleCompactCommand).toHaveBeenCalledWith("keep tests", "handoff");
+			expect(h.showStatus.mock.calls[0][0]).toContain("/resume original");
+		},
+	);
+
+	it("does not fork for ordinary focus text", async () => {
+		const h = setup();
+		await h.run("/handoff explain --fork");
+		expect(h.session.fork).not.toHaveBeenCalled();
+		expect(h.handleCompactCommand).toHaveBeenCalledWith("explain --fork", "handoff");
+	});
+
+	it.each(["--fork --local", "--local --fork"])("rejects conflicting options %s", async args => {
+		const h = setup();
+		await h.run(`/handoff ${args}`);
+		expect(h.session.fork).not.toHaveBeenCalled();
+		expect(h.handleCompactCommand).not.toHaveBeenCalled();
+		expect(h.showWarning).toHaveBeenCalled();
+	});
+
+	it("does not switch while busy or compact the parent after a veto", async () => {
+		const h = setup();
+		h.session.isBusyForSnapshot = true;
+		await h.run("/handoff --fork");
+		expect(h.session.fork).not.toHaveBeenCalled();
+		h.session.isBusyForSnapshot = false;
+		h.session.fork.mockResolvedValueOnce(false);
+		await h.run("/handoff --fork");
+		expect(h.session.fork).toHaveBeenCalledTimes(1);
+		expect(h.handleCompactCommand).not.toHaveBeenCalled();
+	});
+
+	it("does not create a redundant fork when all messages are retained", async () => {
+		const h = setup(20000);
+		await h.run("/handoff --fork");
+		expect(h.session.fork).not.toHaveBeenCalled();
+		expect(h.handleCompactCommand).not.toHaveBeenCalled();
+	});
+
+	it("does not compact a different conversation selected while forking", async () => {
+		const h = setup();
+		h.session.fork.mockImplementationOnce(async () => {
+			h.session.sessionId = "unrelated";
+			h.session.sessionManager.getHeader = () => ({ parentSession: "another" });
+			return true;
+		});
+		await h.run("/handoff --fork");
+		expect(h.handleCompactCommand).not.toHaveBeenCalled();
+		expect(h.showWarning).toHaveBeenCalled();
+	});
+
+	it("does not fall back to an in-place handoff on ACP", async () => {
+		const h = acp();
+		await h.run("/handoff --fork");
+		expect(h.compact).not.toHaveBeenCalled();
+		expect(h.printed()).toContain("TUI");
 	});
 });
