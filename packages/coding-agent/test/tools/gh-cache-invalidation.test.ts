@@ -70,6 +70,50 @@ describe("invalidateGithubCacheForBashCommand", () => {
 			drop: [["pr", 7]],
 		},
 		{
+			name: "only the matching issue and PR for a numbered branch update with --repo",
+			command: "gh pr update-branch 7 --rebase --repo owner/example",
+			drop: [
+				["issue", 7],
+				["pr", 7],
+			],
+			keep: [
+				["pr", 7, "other/repo"],
+				["pr", 8],
+			],
+		},
+		{
+			name: "the PR identified by the update URL rather than --repo",
+			command: "gh pr update-branch https://github.com/other/repo/pull/7 --repo owner/example",
+			drop: [["pr", 7, "other/repo"]],
+			keep: [
+				["pr", 7],
+				["pr", 8, "other/repo"],
+			],
+		},
+		{
+			name: "all repos for a current-branch update without --repo",
+			command: "gh pr update-branch",
+			drop: [
+				["pr", 7],
+				["pr", 8, "other/repo"],
+			],
+		},
+		{
+			name: "only the selected repo when updating by branch name",
+			command: "gh pr update-branch feature/topic --repo owner/example",
+			drop: [
+				["pr", 7],
+				["issue", 8],
+			],
+			keep: [["pr", 7, "other/repo"]],
+		},
+		{
+			name: "nothing for read-only `gh pr view`",
+			command: "gh pr view 7 --repo owner/example",
+			drop: [],
+			keep: [["pr", 7]],
+		},
+		{
 			name: "the bare row for a mixed-case github.com URL",
 			command: "gh pr close https://GitHub.com/other/repo/pull/6",
 			drop: [["pr", 6, "other/repo"]],
