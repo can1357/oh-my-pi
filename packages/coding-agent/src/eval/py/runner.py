@@ -1873,9 +1873,43 @@ def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
         _SYNC_HELPERS[helper.__name__] = helper
 
 
+# Blocking helpers paired with an async twin whose bridge round trip runs off
+# the kernel loop. `_compile_source` rewrites `wait(...)` and `await wait(...)`
+# to dispatch through the twin only while the runtime binding is still that
+# helper.
+_OFFLOADED_HELPERS: dict[str, tuple[Callable[..., Any], Callable[..., Any]]] = {}
+
+
+def _register_offloaded_helpers(*helpers: tuple[Callable[..., Any], Callable[..., Any]]) -> None:
+    """Prelude hook: record ``(sync_fn, async_fn)`` pairs for `_compile_source`."""
+    for sync_fn, async_fn in helpers:
+        _OFFLOADED_HELPERS[sync_fn.__name__] = (sync_fn, async_fn)
+
+
+async def __omp_offload__(name: str, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Run a registered helper's async twin while ``fn`` still binds it."""
+    entry = _OFFLOADED_HELPERS.get(name)
+    if entry is not None and fn is entry[0]:
+        return await entry[1](*args, **kwargs)
+    return fn(*args, **kwargs)
+
+
+async def __omp_offload_await__(
+    name: str, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+) -> Any:
+    """Await a registered helper's async twin, or await a rebound callable's result."""
+    entry = _OFFLOADED_HELPERS.get(name)
+    if entry is not None and fn is entry[0]:
+        return await entry[1](*args, **kwargs)
+    return await fn(*args, **kwargs)
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
     ns["__omp_register_sync_helpers"] = _register_sync_helpers
+    ns["__omp_register_offloaded_helpers"] = _register_offloaded_helpers
+    ns["__omp_offload__"] = __omp_offload__
+    ns["__omp_offload_await__"] = __omp_offload_await__
     ns["__omp_emit_image"] = _emit_image_dict
     ns["__omp_magic"] = __omp_magic
     ns["__omp_magic_async"] = __omp_magic_async
@@ -1971,8 +2005,137 @@ class _SyncHelperAwaitStripper(ast.NodeTransformer):
         return node
 
 
+class _OffloadedHelperRewriter(ast.NodeTransformer):
+    """Dispatch registered helpers through their async twins off the kernel loop.
+
+    `await wait(...)` becomes `await __omp_offload_await__("wait", wait, ...)`.
+    In a cell (``insert``), a bare `wait(...)` becomes
+    `await __omp_offload__("wait", wait, ...)` where an await is legal, so the
+    documented sync call yields too. Both helpers check the runtime binding so
+    rebound functions keep normal caller-thread semantics. A sync function,
+    class body, or comprehension keeps the bare call: inserting `await` there
+    is a syntax error, and a sync magic (``%%capture``) compiles with
+    ``insert`` off so a stray `await` is dropped instead.
+    """
+
+    def __init__(self, names: frozenset[str], *, insert: bool) -> None:
+        self._names = names
+        self._insert = insert
+        self._async = True  # module body allows top-level await
+        self._comprehension = 0
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        return self._function_scope(node, body_async=False)
+
+    def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
+        node.args = self.visit(node.args)
+        node.body = self._body_in_scope(node.body, body_async=False)
+        return node
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        node.bases = [self.visit(item) for item in node.bases]
+        node.keywords = [self.visit(item) for item in node.keywords]
+        node.body = self._body_in_scope(node.body, body_async=False)
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        return self._function_scope(node, body_async=True)
+
+    def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+        return self._comprehension_scope(node)
+
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+        return self._comprehension_scope(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> ast.AST:
+        return self._comprehension_scope(node)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
+        return self._comprehension_scope(node)
+
+    def _function_scope(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, *, body_async: bool
+    ) -> ast.AST:
+        node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        node.args = self.visit(node.args)
+        if node.returns is not None:
+            node.returns = self.visit(node.returns)
+        node.body = self._body_in_scope(node.body, body_async=body_async)
+        return node
+
+    def _body_in_scope(self, body: Any, *, body_async: bool) -> Any:
+        prev_async = self._async
+        prev_comp = self._comprehension
+        self._async = body_async
+        self._comprehension = 0
+        try:
+            if isinstance(body, list):
+                return [self.visit(stmt) for stmt in body]
+            return self.visit(body)
+        finally:
+            self._async = prev_async
+            self._comprehension = prev_comp
+
+    def _comprehension_scope(self, node: ast.AST) -> ast.AST:
+        self._comprehension += 1
+        try:
+            self.generic_visit(node)
+        finally:
+            self._comprehension -= 1
+        return node
+
+    def _can_insert(self) -> bool:
+        return self._insert and self._async and self._comprehension == 0
+
+    def _as_offloaded_call(self, node: ast.AST) -> tuple[ast.Call, str] | None:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in self._names
+        ):
+            return node, node.func.id
+        return None
+
+    def _offload_call(self, call: ast.Call, name: str, *, awaited: bool) -> ast.Await:
+        helper = "__omp_offload_await__" if awaited else "__omp_offload__"
+        offload = ast.Call(
+            func=ast.Name(id=helper, ctx=ast.Load()),
+            args=[
+                ast.Constant(value=name),
+                ast.Name(id=name, ctx=ast.Load()),
+                *call.args,
+            ],
+            keywords=list(call.keywords),
+        )
+        ast.copy_location(offload, call)
+        return ast.copy_location(ast.Await(value=offload), call)
+
+    def visit_Await(self, node: ast.Await) -> ast.AST:
+        matched = self._as_offloaded_call(node.value)
+        if matched is None:
+            return self.generic_visit(node)
+        call, name = matched
+        call.args = [self.visit(arg) for arg in call.args]
+        call.keywords = [self.visit(kw) for kw in call.keywords]
+        if self._insert and self._async:
+            return self._offload_call(call, name, awaited=True)
+        # Sync scope, or a sync magic: drop the stray await so the call still runs.
+        return call
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if not self._can_insert():
+            return node
+        matched = self._as_offloaded_call(node)
+        if matched is None:
+            return node
+        call, name = matched
+        return self._offload_call(call, name, awaited=False)
+
+
 def _compile_source(
-    source: str, ns: dict, filename: str = "<cell>"
+    source: str, ns: dict, filename: str = "<cell>", *, yield_blocking: bool = False
 ) -> tuple[Any, Any | None, bool]:
     module = ast.parse(source, filename, "exec")
     bound = _cell_bound_names(module)
@@ -1984,8 +2147,15 @@ def _compile_source(
             for name, helper in _SYNC_HELPERS.items()
             if name not in bound and ns.get(name) is helper
         )
+        offload = frozenset(
+            name
+            for name, (helper, _async_helper) in _OFFLOADED_HELPERS.items()
+            if name not in bound and ns.get(name) is helper
+        )
         if sync:
             module = _SyncHelperAwaitStripper(sync).visit(module)
+        if offload:
+            module = _OffloadedHelperRewriter(offload, insert=yield_blocking).visit(module)
     ast.fix_missing_locations(module)
     if not module.body:
         return None, None, False
@@ -2044,7 +2214,7 @@ async def _exec_source_async(
     its value like ``print(repr(value))`` (with the same images and views).
     Top-level ``await`` / ``async for`` / ``async with`` is permitted; awaited
     regions yield to other requests in the runner's persistent event loop."""
-    body_code, expr_code, has_expr = _compile_source(source, ns, filename)
+    body_code, expr_code, has_expr = _compile_source(source, ns, filename, yield_blocking=True)
     _prepare_file_source(source, ns, filename, linecache_source)
     if body_code is None:
         return
