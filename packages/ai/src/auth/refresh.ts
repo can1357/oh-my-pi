@@ -103,6 +103,11 @@ function tokenFingerprint(token: unknown): string {
 	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
 }
 
+/** How a broker client names the access token it holds without sending it. */
+export function accessTokenDigest(token: string): string {
+	return new Bun.CryptoHasher("sha256").update(token).digest("hex");
+}
+
 type LeasedExchangeOutcome<T extends OAuthCredential> = { result: StoredOAuthRefreshResult<T> } | { failure: unknown };
 /** The credential a stored refresh targets, or the result it settles on without refreshing. */
 type RefreshTarget<T extends OAuthCredential> =
@@ -205,6 +210,26 @@ export class OAuthRefresher {
 			return undefined;
 		}
 		return { provider: mint.provider, credential };
+	}
+
+	/** The stored row when it holds a fresh token other than the one the caller has. */
+	#successorOf(
+		id: number,
+		isHeld: (access: string) => boolean,
+	): { provider: string; credential: OAuthCredential } | undefined {
+		for (const provider of this.#deps.pool.providers()) {
+			const credential = this.#deps.pool.entries(provider).find(entry => entry.id === id)?.credential;
+			if (!credential) continue;
+			if (
+				credential.type !== "oauth" ||
+				isHeld(credential.access) ||
+				credential.expires <= Date.now() + oauthRefreshSkewMs(provider)
+			) {
+				return undefined;
+			}
+			return { provider, credential };
+		}
+		return undefined;
 	}
 
 	#rememberMint(provider: string, id: number, credential: OAuthCredentials): void {
@@ -1136,6 +1161,12 @@ export class OAuthRefresher {
 				provider,
 			});
 		}
+		// The row can move on between a request and its 401, and asking for a
+		// refresh now would replace a token that nobody has seen rejected.
+		if (credentialId !== undefined && reason === "auth-recovery" && rejectedAccess !== undefined) {
+			const successor = this.#successorOf(credentialId, access => access === rejectedAccess);
+			if (successor) return successor.credential;
+		}
 		const refreshed = await this.#requestOAuthCredentialRefresh(
 			provider,
 			credential,
@@ -1228,6 +1259,12 @@ export class OAuthRefresher {
 			// Whatever refresh runs now is checked against the rejected token the same way.
 			return this.refreshById(id, signal, options);
 		}
+		const heldDigest = options?.heldAccessDigest;
+		const successor =
+			heldDigest === undefined
+				? undefined
+				: this.#successorOf(id, access => accessTokenDigest(access) === heldDigest);
+		if (successor) return snapshotEntry(id, successor.provider, successor.credential);
 		const recent = options?.reuseRecentMint ? this.#recentMint(id) : undefined;
 		// A token the provider has just rejected is not a usable recent mint.
 		if (recent && recent.credential.access !== options?.rejectedAccess) {

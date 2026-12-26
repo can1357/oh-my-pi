@@ -21,6 +21,7 @@ import type {
 	CredentialDisableIfMatchesRequest,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
+	CredentialRefreshRequest,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
@@ -372,9 +373,12 @@ export class AuthBrokerClient {
 		id: number,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
+		heldAccessDigest?: string,
 	): Promise<CredentialRefreshResponse> {
 		const suffix = reason ? `?reason=${reason}` : "";
+		const body: CredentialRefreshRequest = { heldAccessDigest };
 		return this.#request<CredentialRefreshResponse>("POST", `/v1/credential/${id}/refresh${suffix}`, {
+			body,
 			schema: "credentialRefreshResponseSchema",
 			signal,
 		});
