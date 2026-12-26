@@ -7,7 +7,7 @@
  */
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { memoryTerminal, type MemoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { memoryTerminal, type MemoryTerminal, type MemoryTerminalInit } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { Key, type KeyModifiers, KittyTerminal, loadModuleSync, type MouseEventSpec } from "kitty-vt-wasm";
 import { AppFrame } from "../../src/modes/interactive/frame";
@@ -22,6 +22,8 @@ const STABLE_MS = 40;
 export interface ModeTerminalOptions {
 	readonly columns?: number;
 	readonly rows?: number;
+	/** Terminal identity markers seen by the driver, without changing the process environment. */
+	readonly env?: MemoryTerminalInit["env"];
 	/** Composer shape and `startup.quiet` come from these settings (default: box, quiet). */
 	readonly settings?: Settings;
 	readonly version?: string;
@@ -67,7 +69,7 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 	const engine = KittyTerminal.createSync({ columns, rows, scrollback: 2000, wasm: kittyModule, onEvent: () => {} });
 	let disposed = false;
 	// A shell still stopping may write after the test disposed the engine.
-	const memory = memoryTerminal({ columns, rows, onWrite: data => disposed || engine.write(data) });
+	const memory = memoryTerminal({ columns, rows, env: options.env, onWrite: data => disposed || engine.write(data) });
 	const frame = new AppFrame({
 		version: options.version ?? "test",
 		shape: options.settings ? cfgComposerShape.get(options.settings) : "box",
