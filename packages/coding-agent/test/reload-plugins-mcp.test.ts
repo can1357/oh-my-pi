@@ -1,7 +1,8 @@
 /**
- * Regressions for MCP rebinding and task-agent discovery on `/reload keep` and `/reload-plugins`.
+ * Regressions for MCP rebinding and task-agent discovery on `/reload keep` and `/reload`.
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -46,6 +47,12 @@ async function reloadPlugins(
 		getActiveToolNames: () => [],
 		refreshMCPTools: vi.fn(async (_tools: unknown) => {}),
 		setMCPPromptCommands: vi.fn((_commands: unknown) => {}),
+		refreshSkillsAndCommands: async () => {},
+		reloadSources: AgentSession.prototype.reloadSources,
+		reloadAll: async (reload: () => Promise<unknown>) => {
+			await reload();
+			return { head: "unchanged", errors: [] };
+		},
 	};
 	const showStatus = vi.fn((_message: string) => {});
 	const showError = vi.fn((_message: string) => {});
@@ -61,7 +68,7 @@ async function reloadPlugins(
 		showError,
 		composer: { clearDraft: vi.fn(() => {}) },
 	} as never as InteractiveModeContext;
-	const command = reloadExtensions ? "/reload-plugins" : "/reload keep";
+	const command = reloadExtensions ? "/reload" : "/reload keep";
 	expect(await executeBuiltinSlashCommand(command, { ctx })).toBe(true);
 	return { mcpManager, session, mcpTools, showStatus, showError, refreshSlashCommandState };
 }
@@ -90,7 +97,6 @@ describe("/reload keep runtime refresh", () => {
 		expect(showStatus).toHaveBeenCalledTimes(1);
 		const status = showStatus.mock.calls[0]?.[0];
 		expect(status).toContain("Reloaded; the model already has the current context.");
-		expect(status).toContain("/reload-plugins");
 		expect(showError).not.toHaveBeenCalled();
 	});
 

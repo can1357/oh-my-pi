@@ -1,16 +1,11 @@
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import { reset as resetCapabilities } from "../capability";
-import {
-	clearPluginRootsAndCaches,
-	resolveActiveProjectRegistryPath,
-	resolveOrDefaultProjectRegistryPath,
-} from "../discovery/helpers.js";
+import { clearPluginRootsAndCaches, resolveOrDefaultProjectRegistryPath } from "../discovery/helpers.js";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { MarketplaceManager } from "../extensibility/plugins/marketplace/manager";
 import type { InteractiveModeContext } from "../modes/types";
 import { setExtensionTerminalTitle } from "../utils/title-generator";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
-import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, subcommands } from "./helpers/spec-handlers";
 import { parseMarketplaceInstallArgs, parsePluginScopeArgs } from "./marketplace-install-parser";
 import type { SlashCommandSpec } from "./types";
 
@@ -28,28 +23,15 @@ export async function reloadTuiPluginState(
 	ctx: InteractiveModeContext,
 	restartExtensions = false,
 ): Promise<ExtensionReloadResult | null> {
-	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
-	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-	const { refreshAgentDiscovery } = await import("../task");
-	await refreshAgentDiscovery(ctx.sessionManager.getCwd(), ctx.session.effectiveExtensionRoots);
-	await ctx.refreshSkillState();
-	if (!restartExtensions) await ctx.refreshSlashCommandState();
-	resetCapabilities();
-	if (ctx.mcpManager) {
-		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
-		await new MCPCommandController(ctx).reloadServers();
-	}
-	const result = restartExtensions
-		? await ctx.session.extensionRunner?.reloadExtensions(() => setExtensionTerminalTitle(""))
-		: null;
-	if (restartExtensions) await ctx.refreshSlashCommandState();
-	return result ?? null;
-}
-
-function extensionReloadFailure(result: ExtensionReloadResult | null | void): string | undefined {
-	if (!result?.errors.length) return;
-	const paths = result.errors.map(({ path }) => path).join(", ");
-	return `Plugin reload completed with errors. Check the log for details: ${paths}`;
+	return ctx.session.reloadSources(restartExtensions, {
+		beforeExtensionStart: () => setExtensionTerminalTitle(""),
+		reconnectMcpServers: async () => {
+			if (!ctx.mcpManager) return;
+			const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
+			await new MCPCommandController(ctx).reloadServers();
+		},
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+	});
 }
 
 const QUICK_START = "/marketplace add anthropics/claude-plugins-official";
@@ -366,29 +348,5 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				return usage(`Plugin error: ${errorMessage(err)}`, runtime);
 			}
 		},
-	},
-	{
-		name: "reload-plugins",
-		icon: "restart",
-		description: "Reload plugin skills, commands, agents, MCP servers and extensions",
-		acpDescription: "Reload plugin skills, commands, agents and extensions",
-		handle: async (_command, runtime) => {
-			try {
-				const failure = extensionReloadFailure(await runtime.reloadPlugins(true));
-				if (failure) return usage(failure, runtime);
-				await runtime.output("Plugins reloaded.");
-			} catch (error) {
-				return usage(`Plugin reload failed: ${errorMessage(error)}`, runtime);
-			}
-		},
-		handleTui: thenClear(async ctx => {
-			try {
-				const failure = extensionReloadFailure(await reloadTuiPluginState(ctx, true));
-				if (failure) ctx.showError(failure);
-				else ctx.showStatus("Plugins reloaded.");
-			} catch (error) {
-				ctx.showError(`Plugin reload failed: ${errorMessage(error)}`);
-			}
-		}),
 	},
 ];

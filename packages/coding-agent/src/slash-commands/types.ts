@@ -78,7 +78,7 @@ export interface SlashCommandRuntime {
 	report?: (title: string, text: string) => void;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
-	/** Refresh plugin state. Restart extension instances only for an explicit `/reload-plugins`. */
+	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
 	reloadPlugins: (restartExtensions?: boolean) => Promise<ExtensionReloadResult | null | void>;
 	/**
 	 * Keep the host's prompt turn open until the session goes idle. ACP only: its prompt turn owns

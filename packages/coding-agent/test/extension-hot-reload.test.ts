@@ -2,9 +2,11 @@ import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { loadCustomTools } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/loader";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -86,6 +88,9 @@ function extensionSource(version: string): string {
 		parameters: pi.typebox.Type.Object({}), execute: async () => ({ content: [] }),
 	});
 	register("extension_${version}");
+	pi.on("session_shutdown", () => {
+		throw new Error("a failing handler must not stop a reload");
+	});
 	pi.on("session_start", async () => {
 		register("late_tool");
 		await pi.setSessionName("${version}:" + pi.getFlag("hot-reload-flag"));
@@ -135,7 +140,8 @@ test("reload rebinds live actions, flags and providers and replaces tools and su
 	expect(
 		sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "reload-probe"),
 	).toEqual([expect.objectContaining({ data: "v2" })]);
-	expect(errors).toEqual([]);
+	// The old version's throwing shutdown handler is reported and stops nothing.
+	expect(errors).toEqual([expect.objectContaining({ event: "session_shutdown" })]);
 }, 30_000);
 
 test("reload rebinds prepared inline sources without importing their synthetic paths", async () => {
@@ -175,30 +181,156 @@ test("reload finds new sources in the current cwd and drops the old cwd's extens
 	expect(sessionManager.getSessionName()).toBe("after:cli");
 }, 30_000);
 
-test("the slash command reports a broken import and withdraws its old tool", async () => {
+test("the slash command reports a broken extension and keeps its running version", async () => {
 	await using dir = await TempDir.create("@omp-broken-reload-");
 	const file = dir.join("broken-edit.ts");
 	await Bun.write(file, extensionSource("good"));
 	await using testSession = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
 	const { session, runner, sessionManager, settings } = testSession;
 	expect(session.getAllToolNames()).toContain("extension_good");
-	await Bun.write(file, "export default function (");
-	const output: string[] = [];
-	const result = await executeAcpBuiltinSlashCommand("/reload-plugins", {
-		session,
-		sessionManager,
-		settings,
-		cwd: dir.path(),
-		output: text => void output.push(text),
-		refreshCommands: () => {},
-		reloadPlugins: async restart => (restart ? runner.reloadExtensions() : null),
-	});
-	expect(result).toMatchObject({ consumed: true, failed: true });
-	expect(output.join("\n")).toContain("broken-edit.ts");
-	expect(session.getToolByName("extension_good")).toBeUndefined();
+	// One does not parse; the other loads, then throws after registering a tool.
+	for (const broken of [
+		"export default function (",
+		`export default pi => { pi.registerTool({ name: "half", label: "half", description: "half",
+			parameters: pi.typebox.Type.Object({}), execute: async () => ({ content: [] }) }); throw new Error("no"); };`,
+	]) {
+		await Bun.write(file, broken);
+		const output: string[] = [];
+		const result = await executeAcpBuiltinSlashCommand("/reload", {
+			session,
+			sessionManager,
+			settings,
+			cwd: dir.path(),
+			output: text => void output.push(text),
+			refreshCommands: () => {},
+			reloadPlugins: restart => session.reloadSources(restart),
+		});
+		expect(result).toMatchObject({ consumed: true, failed: true });
+		expect(output.join("\n")).toContain("broken-edit.ts");
+		expect(session.getEnabledToolNames()).toContain("extension_good");
+		expect(session.getAllToolNames()).not.toContain("half");
+		expect(sessionManager.getSessionName()).toStartWith("good:");
+	}
 	await Bun.write(file, extensionSource("recovered"));
 	expect((await runner.reloadExtensions())?.errors).toEqual([]);
 	expect(session.getAllToolNames()).toContain("extension_recovered");
+}, 30_000);
+
+test("a reload during a reply waits for the agent to yield and holds new prompts until it is done", async () => {
+	await using dir = await TempDir.create("@omp-queued-reload-");
+	const file = dir.join("queued.ts");
+	await Bun.write(file, extensionSource("v1"));
+	await using testSession = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
+	const { session, modelRegistry } = testSession;
+	vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+	const started = Promise.withResolvers<void>();
+	const reply = Promise.withResolvers<void>();
+	const offered: string[][] = [];
+	const events: string[] = [];
+	session.agent.streamFn = createMockModel({
+		handler: async context => {
+			offered.push((context.tools ?? []).map(tool => tool.name).filter(name => name.startsWith("extension_")));
+			started.resolve();
+			if (offered.length === 1) await reply.promise;
+			events.push("reply");
+			return { content: ["ok"] };
+		},
+	}).stream;
+
+	const first = session.prompt("one");
+	await started.promise;
+	await Bun.write(file, extensionSource("v2"));
+	const reload = (name: string) => async () => {
+		events.push(name);
+		const result = await session.reloadSources(true);
+		events.push(`${name} done`);
+		return result;
+	};
+	const queued = session.reloadAll(reload("first"), true);
+	// A second request joins the one still waiting.
+	const joined = session.reloadAll(reload("second"));
+	reply.resolve();
+	await first;
+	const outcome = await queued;
+	expect(outcome.errors).toEqual([]);
+	expect(await joined).toBe(outcome);
+
+	const swapping = Promise.withResolvers<void>();
+	session.yieldQueue.register<string>("reload-probe", {
+		build: entries => ({ role: "user", content: entries.join(), timestamp: Date.now() }),
+	});
+	const next = session.reloadAll(() => {
+		// What a finished background job does: with no turn running it starts one.
+		session.yieldQueue.enqueue("reload-probe", "job result");
+		swapping.resolve();
+		return reload("third")();
+	});
+	await swapping.promise;
+	expect(session.reloadWouldWait).toBe(true);
+	await session.prompt("two");
+	await next;
+	await session.waitForIdle();
+	expect(events.slice(0, 6)).toEqual(["reply", "first", "first done", "third", "third done", "reply"]);
+	expect(offered.slice(1).every(names => names.join() === "extension_v2")).toBe(true);
+	expect(JSON.stringify(session.messages)).toContain("job result");
+}, 30_000);
+
+test("reload picks up edited, added, broken and removed standalone tools, and later sessions share them", async () => {
+	await using dir = await TempDir.create("@omp-tool-reload-");
+	const cwd = dir.join("project");
+	vi.spyOn(os, "homedir").mockReturnValue(dir.path());
+	const file = (name: string) => path.join(cwd, ".omp", "tools", `${name}.ts`);
+	const source = (name: string) => `import { text } from "../lib/text";
+		export default api => ({ name: "${name}", description: text, parameters: api.typebox.Type.Object({}),
+			execute: async () => ({ content: [] }) });`;
+	const helper = path.join(cwd, ".omp", "lib", "text.ts");
+	await Bun.write(helper, `export const text = "v1";`);
+	await Bun.write(file("alpha"), source("alpha"));
+	await using testSession = await createTestSession(cwd, { disableExtensionDiscovery: false });
+	const { session, runner } = testSession;
+	expect(session.getToolByName("alpha")?.description).toBe("v1");
+
+	await Bun.write(helper, `export const text = "v2";`);
+	await Bun.write(file("beta"), source("beta"));
+	expect((await runner.reloadExtensions())?.errors).toEqual([]);
+	expect(session.getToolByName("alpha")?.description).toBe("v2");
+	expect(session.getEnabledToolNames()).toContain("beta");
+	const shared = await loadCustomTools([{ path: file("alpha") }], cwd, []);
+	expect(shared.tools.map(loaded => loaded.tool.description)).toEqual(["v2"]);
+
+	await fs.rm(file("alpha"));
+	await Bun.write(file("beta"), "export default (");
+	await Bun.write(file("gamma"), "export default (");
+	const failed = (await runner.reloadExtensions())?.errors.map(error => path.basename(error.path));
+	expect(failed?.sort()).toEqual(["beta.ts", "gamma.ts"]);
+	expect(session.getAllToolNames()).not.toContain("alpha");
+	expect(session.getToolByName("beta")?.description).toBe("v2");
+}, 30_000);
+
+test("reload follows a symlinked extension to its new target even when file times match", async () => {
+	await using dir = await TempDir.create("@omp-symlink-reload-");
+	const cwd = dir.join("project");
+	vi.spyOn(os, "homedir").mockReturnValue(dir.path());
+	const link = path.join(cwd, ".omp", "extensions", "probe");
+	await fs.mkdir(path.dirname(link), { recursive: true });
+	// Nix gives every store file the same mtime.
+	const store = async (version: string) => {
+		const target = dir.join("store", version);
+		await Bun.write(path.join(target, "index.ts"), extensionSource(version));
+		await fs.utimes(path.join(target, "index.ts"), 1, 1);
+		return target;
+	};
+	await fs.symlink(await store("v1"), link, "junction");
+	await using testSession = await createTestSession(cwd, { disableExtensionDiscovery: false });
+	const { session, runner } = testSession;
+	expect(session.getAllToolNames()).toContain("extension_v1");
+
+	await fs.unlink(link);
+	await fs.symlink(await store("v2"), link, "junction");
+	expect((await runner.reloadExtensions())?.errors).toEqual([]);
+
+	expect(session.getAllToolNames()).toContain("extension_v2");
+	expect(session.getAllToolNames()).not.toContain("extension_v1");
 }, 30_000);
 
 test("reload clears old timers and distinguishes reload from real shutdown", async () => {

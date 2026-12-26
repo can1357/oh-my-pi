@@ -671,7 +671,9 @@ export async function loadExtensions(
  * created unless `runtime` is given: deferred startup extensions bind into the
  * live session's runtime so they share its flag values and wired actions.
  * Reloads can provide `runtimeAfterBinding` to use startup registration and
- * rollback semantics, then route the bound APIs to the initialized runtime.
+ * rollback semantics, then route the bound APIs to the initialized runtime, and
+ * `running` (by resolved path) to bind the version that ran before in place of
+ * one that fails; the failure is still reported.
  */
 export async function bindPreparedExtensions(
 	preparedExtensions: readonly PreparedExtension[],
@@ -679,23 +681,26 @@ export async function bindPreparedExtensions(
 	eventBus?: EventBus,
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
 	runtimeAfterBinding?: IExtensionRuntime,
+	running?: ReadonlyMap<string, PreparedExtension>,
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
 	const binding = { runtime };
+	const bound: PreparedExtension[] = [];
 
-	for (const prepared of preparedExtensions) {
-		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, binding);
-
-		if (error) {
-			errors.push({ path: prepared.path, error });
-			continue;
+	for (let prepared of preparedExtensions) {
+		let result = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, binding);
+		if (result.error) {
+			errors.push({ path: prepared.path, error: result.error });
+			const fallback = running?.get(prepared.resolvedPath);
+			if (fallback) {
+				prepared = fallback;
+				result = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, binding);
+			}
 		}
-
-		if (extension) {
-			extensions.push(extension);
-		}
+		bound.push(prepared);
+		if (result.extension) extensions.push(result.extension);
 	}
 	if (runtimeAfterBinding) binding.runtime = runtimeAfterBinding;
 
@@ -703,7 +708,7 @@ export async function bindPreparedExtensions(
 		extensions,
 		errors,
 		runtime,
-		preparedExtensions: [...preparedExtensions],
+		preparedExtensions: bound,
 	};
 }
 

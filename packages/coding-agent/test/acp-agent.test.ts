@@ -39,6 +39,7 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -431,6 +432,12 @@ class FakeAgentSession {
 	setMcpServerInstructionsSource(_source: unknown): void {}
 	setHostMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
+	readonly effectiveExtensionRoots = undefined;
+	reloadSources = LiveAgentSession.prototype.reloadSources;
+	async reloadAll(reload: () => Promise<unknown>) {
+		await reload();
+		return { head: "unchanged", errors: [] };
+	}
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}
 	async sendUserMessage(_content: string, _options?: unknown): Promise<void> {}
@@ -2222,10 +2229,10 @@ describe("ACP agent", () => {
 		const runner = session.extensionRunner!;
 		await Bun.write(file, source("Original extension command"));
 		await runner.addExtensions((await load()).extensions);
-		runner.setExtensionReloader(load);
+		runner.setExtensionReloader(async () => load);
 
 		await Bun.write(file, source("Extension command"));
-		await promptText(harness, sessionId, "/reload-plugins");
+		await promptText(harness, sessionId, "/reload");
 
 		const commands = advertisedCommands(harness, sessionId);
 		const names = commands.map(command => command.name);

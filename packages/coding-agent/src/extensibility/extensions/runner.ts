@@ -654,7 +654,13 @@ export interface ExtensionReloadResult {
 	errors: Array<{ path: string; error: string }>;
 }
 
-type ExtensionReloader = () => Promise<{ extensions: Extension[]; errors: ExtensionReloadResult["errors"] }>;
+/**
+ * Imports what a reload will run and returns the step that binds it. Only the returned step may touch
+ * the running extensions: they shut down between the two.
+ */
+type ExtensionReloader = () => Promise<
+	() => Promise<{ extensions: Extension[]; errors: ExtensionReloadResult["errors"] }>
+>;
 
 export class ExtensionRunner {
 	#uiContext: ExtensionHostUIContext;
@@ -1476,7 +1482,11 @@ export class ExtensionRunner {
 		this.#removeReloadedTools = removeTools;
 	}
 
-	/** Restart the extension instances while retaining the session and its runtime. */
+	/**
+	 * Restart the extension instances while retaining the session and its runtime. The new code is
+	 * imported first, so nothing stops when that fails; an extension that does not load keeps running
+	 * its previous version.
+	 */
 	async reloadExtensions(beforeStart?: () => void): Promise<ExtensionReloadResult | null> {
 		const reloader = this.#extensionReloader;
 		if (!this.#initialized || !reloader) return null;
@@ -1486,6 +1496,7 @@ export class ExtensionRunner {
 	}
 
 	async #reloadExtensions(reloader: ExtensionReloader, beforeStart?: () => void): Promise<ExtensionReloadResult> {
+		const bind = await reloader();
 		const previous = this.getLoadedExtensions();
 		const hadPresenters = previous.some(extension => extension.transcriptPresenters.length > 0);
 		try {
@@ -1501,7 +1512,7 @@ export class ExtensionRunner {
 		}
 
 		const previousToolNames = new Set(this.getAllRegisteredTools().map(tool => tool.definition.name));
-		const result = await reloader();
+		const result = await bind();
 		for (const { path, error } of result.errors) logger.error("Failed to reload extension", { path, error });
 		this.#loadOrder = undefined;
 		this.#suspendedExtensions.clear();

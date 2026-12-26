@@ -121,6 +121,7 @@ import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
+import { clearPluginRootsAndCaches } from "./discovery/helpers";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
@@ -2059,6 +2060,7 @@ export function createAutoLearnCaptureRunner(
 							.map(tool => pinned.get(tool.name) ?? tool),
 					],
 					standby: sourceWire.standby.filter(tool => !hostRuns(tool.name) && !capturing.has(tool.name)),
+					superseded: sourceWire.superseded?.filter(tool => !hostRuns(tool.name)),
 				});
 			}
 		}
@@ -6789,22 +6791,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				return new Set(governedPaths.map(extensionPath => resolvePath(extensionPath, scopeCwd)));
 			};
+			const importCustomTools = async (scopeCwd: string, roots: EffectiveExtensionRoots, reload: boolean) => {
+				const paths =
+					options.preloadedCustomToolPaths && path.resolve(scopeCwd) === path.resolve(cwd)
+						? options.preloadedCustomToolPaths
+						: await discoverCustomToolPaths([], scopeCwd, agentDir, {
+								ambient: roots.mode !== "explicit-only",
+								extensionRoots: roots,
+							});
+				const loaded = await loadCustomTools(
+					paths,
+					scopeCwd,
+					builtInToolNames,
+					action => queueResolveHandler(toolSession, action),
+					reload,
+				);
+				for (const { path: toolPath, error } of loaded.errors) {
+					logger.error("Custom tool load failed", { path: toolPath, error });
+				}
+				return { paths, factory: createFileCustomToolsExtension(loaded.tools), errors: loaded.errors };
+			};
 			const loadCustomToolGeneration = async (
 				scopeCwd: string,
 				scopeKey: string,
 				roots: EffectiveExtensionRoots,
 			): Promise<Extension | undefined> => {
-				const paths = await discoverCustomToolPaths([], scopeCwd, agentDir, {
-					ambient: roots.mode !== "explicit-only",
-					extensionRoots: roots,
-				});
-				const loaded = await loadCustomTools(paths, scopeCwd, builtInToolNames, action =>
-					queueResolveHandler(toolSession, action),
-				);
-				for (const { path: toolPath, error } of loaded.errors) {
-					logger.error("Custom tool load failed", { path: toolPath, error });
-				}
-				const factory = createFileCustomToolsExtension(loaded.tools);
+				const { paths, factory } = await importCustomTools(scopeCwd, roots, false);
 				const extension = factory
 					? await loadExtensionFromFactory(
 							factory,
@@ -6848,6 +6860,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const cwdNow = sessionManager.getCwd();
 					const scopeKey = path.resolve(cwdNow);
 					const roots = buildSessionExtensionRoots();
+					// Drops cached real paths too: a symlinked extension may point somewhere new.
+					clearPluginRootsAndCaches();
 					resetCapabilities();
 					const reloadPaths =
 						pinnedReloadPaths ??
@@ -6857,52 +6871,68 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// Startup MCP proxies belong to the live manager and must not replace its refreshed proxies.
 						if (inline.factory !== startupMcpToolsFactory) prepared.push(inline);
 					}
-					const customTools = customToolGenerations.get(scopeKey);
-					const customExtension = customTools?.extension;
-					if (customExtension?.factory) {
-						const { path, resolvedPath, factory } = customExtension;
-						prepared.push({ path, resolvedPath, factory, error: null });
+					const customTools = restrictToolNames ? undefined : await importCustomTools(cwdNow, roots, true);
+					const customToolsSource = customToolsSourceId(scopeKey);
+					if (customTools?.factory) {
+						prepared.push({
+							path: customToolsSource,
+							resolvedPath: customToolsSource,
+							factory: customTools.factory,
+							error: null,
+						});
 					}
 
-					const runtime = extensionsResult.runtime;
-					const loaded = await bindPreparedExtensions(prepared, cwdNow, eventBus, undefined, runtime);
-					const previousSources = extensionRunner.getLoadedExtensions().map(extension => extension.path);
-					modelRegistry.clearSourceRegistrations(previousSources);
-					for (const { name, config, sourceId } of loaded.runtime.pendingProviderRegistrations) {
-						modelRegistry.registerProvider(name, config, sourceId);
-					}
-					for (const [name, value] of loaded.runtime.flagValues) {
-						if (!runtime.flagValues.has(name)) runtime.flagValues.set(name, value);
-					}
+					return async () => {
+						const runtime = extensionsResult.runtime;
+						const loaded = await bindPreparedExtensions(
+							prepared,
+							cwdNow,
+							eventBus,
+							undefined,
+							runtime,
+							forwardablePreparedExtensions,
+						);
+						const previousSources = extensionRunner.getLoadedExtensions().map(extension => extension.path);
+						modelRegistry.clearSourceRegistrations(previousSources);
+						for (const { name, config, sourceId } of loaded.runtime.pendingProviderRegistrations) {
+							modelRegistry.registerProvider(name, config, sourceId);
+						}
+						for (const [name, value] of loaded.runtime.flagValues) {
+							if (!runtime.flagValues.has(name)) runtime.flagValues.set(name, value);
+						}
 
-					// Downstream sessions inherit fresh factories, except the inline factories
-					// that were local at startup. Drop cached generations from other cwd scopes.
-					const localSources = new Set(reloadInlineExtensions.map(extension => extension.resolvedPath));
-					for (const source of forwardablePreparedExtensions.keys()) localSources.delete(source);
-					if (customExtension) localSources.add(customExtension.resolvedPath);
-					const pathSources = loaded.extensions
-						.map(extension => extension.resolvedPath)
-						.filter(isFilesystemSourcePath);
-					forwardableExtensionPaths.splice(0, forwardableExtensionPaths.length, ...pathSources);
-					forwardablePreparedExtensions.clear();
-					for (const source of prepared) {
-						if (!localSources.has(source.resolvedPath))
-							forwardablePreparedExtensions.set(source.resolvedPath, source);
-					}
-					attemptedExtensionPaths.clear();
-					for (const source of prepared) attemptedExtensionPaths.add(source.resolvedPath);
-					if (customTools) {
-						customTools.extension = loaded.extensions.find(extension => extension.path === customExtension?.path);
-					}
-					customToolGenerations.clear();
-					if (customTools) customToolGenerations.set(scopeKey, customTools);
-					extensionPaths.splice(0, extensionPaths.length, ...forwardableExtensionPaths);
-					extensionsResult.preparedExtensions?.splice(
-						0,
-						extensionsResult.preparedExtensions.length,
-						...forwardablePreparedExtensions.values(),
-					);
-					return loaded;
+						// Downstream sessions inherit fresh factories, except the inline factories
+						// that were local at startup. Drop cached generations from other cwd scopes.
+						const localSources = new Set(reloadInlineExtensions.map(extension => extension.resolvedPath));
+						for (const source of forwardablePreparedExtensions.keys()) localSources.delete(source);
+						localSources.add(customToolsSource);
+						const pathSources = loaded.extensions
+							.map(extension => extension.resolvedPath)
+							.filter(isFilesystemSourcePath);
+						forwardableExtensionPaths.splice(0, forwardableExtensionPaths.length, ...pathSources);
+						forwardablePreparedExtensions.clear();
+						attemptedExtensionPaths.clear();
+						for (const source of loaded.preparedExtensions ?? []) {
+							attemptedExtensionPaths.add(source.resolvedPath);
+							if (!localSources.has(source.resolvedPath)) {
+								forwardablePreparedExtensions.set(source.resolvedPath, source);
+							}
+						}
+						customToolGenerations.clear();
+						if (customTools) {
+							const extension = loaded.extensions.find(({ path }) => path === customToolsSource);
+							customToolGenerations.set(scopeKey, { extension, paths: customTools.paths });
+							toolSession.customToolPaths = customTools.paths;
+							for (const { path, error } of customTools.errors) loaded.errors.push({ path, error });
+						}
+						extensionPaths.splice(0, extensionPaths.length, ...forwardableExtensionPaths);
+						extensionsResult.preparedExtensions?.splice(
+							0,
+							extensionsResult.preparedExtensions.length,
+							...forwardablePreparedExtensions.values(),
+						);
+						return loaded;
+					};
 				},
 				async names => {
 					for (const name of names) await removeExtensionTool(name);
