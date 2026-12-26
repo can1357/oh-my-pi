@@ -5,7 +5,7 @@
 ### Fixed
 
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
-- Long sessions no longer grow without bound in memory: image bytes nothing draws any more are given up, and the image registry trims unused cached copies to stay within 256 MiB while keeping pictures open views hold ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Long sessions no longer grow without bound in memory: image bytes nothing draws any more are given up, and the image registry trims unused cached copies to stay within 256 MiB while keeping pictures open views hold ([#24487](https://github.com/can1357/oh-my-pi/pull/24487) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.13] - 2026-12-24
 
