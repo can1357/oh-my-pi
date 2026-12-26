@@ -329,10 +329,10 @@ mod tests {
 			Input::KeyboardAndMouse::VK_RETURN,
 			WindowsAndMessaging::{
 				CW_USEDEFAULT, CreateWindowExW, DispatchMessageW, ES_AUTOHSCROLL, FindWindowW,
-				GetForegroundWindow, GetMessageW, MSG, PostMessageW, SPI_GETWHEELSCROLLCHARS,
-				SPI_GETWHEELSCROLLLINES, SendMessageW, SetForegroundWindow, SystemParametersInfoW,
-				TranslateMessage, WM_APP, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT, WS_OVERLAPPEDWINDOW,
-				WS_VISIBLE,
+				GWL_STYLE, GWLP_HWNDPARENT, GetForegroundWindow, GetMessageW, MSG, PostMessageW,
+				SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SendMessageW, SetForegroundWindow,
+				SetWindowLongPtrW, SystemParametersInfoW, TranslateMessage, WM_APP, WM_GETTEXT,
+				WM_KEYDOWN, WM_SETTEXT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 			},
 		},
 	};
@@ -360,7 +360,8 @@ mod tests {
 	const HANG: u32 = WM_APP;
 	/// The target's Return moves the foreground to `wParam`.
 	const RETURN_TO: u32 = WM_APP + 1;
-	/// The target's Return opens another window of its process in front.
+	/// The target's Return opens another window of its process in front; a
+	/// nonzero `wParam` makes it a popup the target owns, as a message box is.
 	const RETURN_OPENS: u32 = WM_APP + 2;
 
 	/// Two top-level edit windows in another process, as another app's would
@@ -497,7 +498,7 @@ mod tests {
 		fn pump() {
 			let mut hang = 0;
 			let mut return_to = std::ptr::null_mut();
-			let mut return_opens = false;
+			let mut return_opens = None;
 			// SAFETY: `message` is writable for each call.
 			unsafe {
 				let mut message: MSG = std::mem::zeroed();
@@ -507,7 +508,7 @@ mod tests {
 						continue;
 					}
 					if message.message == RETURN_OPENS {
-						return_opens = true;
+						return_opens = Some(message.wParam != 0);
 						continue;
 					}
 					if message.message == RETURN_TO {
@@ -526,10 +527,14 @@ mod tests {
 					}
 					if message.message == WM_KEYDOWN
 						&& message.wParam == usize::from(VK_RETURN)
-						&& return_opens
+						&& let Some(owned) = return_opens.take()
 					{
-						return_opens = false;
-						SetForegroundWindow(create(OPENED));
+						let opened = create(OPENED);
+						if owned {
+							SetWindowLongPtrW(opened, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+							SetWindowLongPtrW(opened, GWLP_HWNDPARENT, message.hwnd as isize);
+						}
+						SetForegroundWindow(opened);
 					}
 					TranslateMessage(&message);
 					DispatchMessageW(&message);
@@ -751,17 +756,22 @@ mod tests {
 	}
 
 	/// Types a Return in takeover into the target, which answers `message` with
-	/// `wparam`, starting with the user's window in front.
-	fn takeover_return(windows: &Windows, message: u32, wparam: usize) -> CoreResult<()> {
+	/// `wparam`, starting with `front` in front.
+	fn takeover_return(
+		windows: &Windows,
+		front: HWND,
+		message: u32,
+		wparam: usize,
+	) -> CoreResult<()> {
 		let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();
 		// SAFETY: both handles belong to the test host and the message carries
 		// no pointer.
 		unsafe {
 			PostMessageW(windows.target, message, wparam, 0);
-			SetForegroundWindow(windows.user);
+			SetForegroundWindow(front);
 		}
 		assert!(
-			window::wait_for_foreground(windows.user, Duration::from_secs(2)).unwrap(),
+			window::wait_for_foreground(front, Duration::from_secs(2)).unwrap(),
 			"this process cannot take the foreground; run it from a focused terminal"
 		);
 		backend.type_text(
@@ -780,7 +790,7 @@ mod tests {
 		let windows = Windows::open();
 		// SAFETY: no preconditions.
 		let front = || unsafe { GetForegroundWindow() };
-		takeover_return(&windows, RETURN_OPENS, 0).unwrap();
+		takeover_return(&windows, windows.user, RETURN_OPENS, 0).unwrap();
 		assert_eq!(front(), windows.user);
 
 		// A window the user could have switched to stays in front: the one of
@@ -789,10 +799,16 @@ mod tests {
 		let opened = unsafe { FindWindowW(std::ptr::null(), wide(OPENED).as_ptr()) };
 		assert!(!opened.is_null());
 		for window in [opened, other.user] {
-			let error = takeover_return(&windows, RETURN_TO, window as usize).unwrap_err();
+			let error =
+				takeover_return(&windows, windows.user, RETURN_TO, window as usize).unwrap_err();
 			assert_eq!(error.code, ErrorCode::InputFailed, "{error}");
 			assert_eq!(front(), window);
 		}
+
+		// Already in the target, the user gets its dialog, not the target again.
+		let windows = Windows::open();
+		takeover_return(&windows, windows.target, RETURN_OPENS, 1).unwrap();
+		assert!(front() != windows.target && front() != windows.user);
 	}
 
 	/// 240 characters, each block numbered so a dropped one shows.

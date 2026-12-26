@@ -1149,7 +1149,8 @@ mod foreground {
 		/// ticks, so the user's within a tick of OMP's reads as OMP's: its
 		/// absence never clears a window that was there before. A window the
 		/// user opens in the target within such a tick, or asked for before the
-		/// takeover, still reads as the input's.
+		/// takeover, still reads as the input's, and so does another Store
+		/// app's: their frames share one process.
 		fn moved_by_input(&self, front: HWND) -> bool {
 			let Some((baseline, app)) = &self.began else {
 				return false;
@@ -1192,17 +1193,15 @@ mod foreground {
 				// SAFETY: GetAncestor validates the observed handle, including
 				// null.
 				let owner = unsafe { GetAncestor(current, GA_ROOTOWNER) };
-				if current != self.target && owner != self.target {
-					if !self.moved_by_input(current) {
-						return Err(DesktopError::input_failed(
-							"foreground changed during takeover; left the newly active window untouched",
-						));
-					}
-					// The user was already in the target, so there is no other
-					// window to hand back; the one in front now stays there.
-					if self.previous == self.target {
-						return Ok(());
-					}
+				if current != self.target && owner != self.target && !self.moved_by_input(current) {
+					return Err(DesktopError::input_failed(
+						"foreground changed during takeover; left the newly active window untouched",
+					));
+				}
+				// The user was already in the target, so there is no other window
+				// to hand back; the one in front now, its dialog included, stays.
+				if self.previous == self.target {
+					return Ok(());
 				}
 				// SAFETY: IsWindow validates the previously observed handle.
 				if unsafe { IsWindow(self.previous) } == 0 {
