@@ -2,9 +2,19 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { type AssistantMessageEventStream, clearCustomApis, getCustomApi } from "@oh-my-pi/pi-ai";
 import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId, resolveOllamaModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	ModelRegistry,
+	type ModelRegistryMirrorBatch,
+	type ModelRegistryOwner,
+	type ProviderConfigInput,
+} from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	fromWireMirrorBatch,
+	toWireMirrorBatch,
+} from "@oh-my-pi/pi-coding-agent/thread/services/model-registry-mirror";
 import { modelHeader, testModel, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const sourceId = "ext://runtime-cleanup";
@@ -78,6 +88,87 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(clearConfig).toHaveBeenCalledTimes(1);
 		for (const source of sources) expect(registered(registry, source).model).toBe(false);
 		expect(registered(registry, "kept-provider").model).toBe(true);
+	});
+
+	test("clearing a provider that only installed a request handler drops the handler without rebuilding the catalog", () => {
+		const registry = isolatedRegistry();
+		const handler: ProviderConfigInput = { api: customApiProvider.api, streamSimple: customApiProvider.streamSimple };
+		const rows = registry.getAll();
+		const clearConfig = vi.spyOn(registry.authStorage.keys, "clearConfig");
+		// Two rebind cycles, as two child sessions of one parent make them.
+		for (let cycle = 0; cycle < 2; cycle++) {
+			registry.registerProvider("anthropic", handler, sourceId);
+			expect(registered(registry).api).toBe(true);
+			registry.clearSourceRegistrations(sourceId);
+			expect(registered(registry).api).toBe(false);
+		}
+		expect(clearConfig).not.toHaveBeenCalled();
+		expect(registry.getAll()).toBe(rows);
+
+		// A second registration that does shape rows brings the full cleanup back.
+		registry.registerProvider("anthropic", handler, sourceId);
+		registry.registerProvider("anthropic", { baseUrl: "https://gateway.example.com" }, sourceId);
+		const baseUrls = () => new Set(registry.getAll().flatMap(m => (m.provider === "anthropic" ? [m.baseUrl] : [])));
+		expect(baseUrls()).toEqual(new Set(["https://gateway.example.com"]));
+		registry.clearSourceRegistrations(sourceId);
+		expect(clearConfig).toHaveBeenCalledTimes(1);
+		expect(baseUrls().has("https://gateway.example.com")).toBe(false);
+	});
+
+	test("clearing a handler-only provider drops its stream and image hooks", () => {
+		const registry = isolatedRegistry();
+		const stream = () => ({}) as unknown as AssistantMessageEventStream;
+		const generateImage = (async () => ({})) as unknown as NonNullable<ProviderConfigInput["generateImage"]>;
+		registry.registerProvider("anthropic", { stream, generateImage }, sourceId);
+		expect(getProviderHooks("anthropic")).toEqual({ stream, generateImage });
+
+		registry.clearSourceRegistrations(sourceId);
+		expect(getProviderHooks("anthropic")).toBeUndefined();
+	});
+
+	test("a registration that threw partway still gets the full cleanup", () => {
+		const registry = isolatedRegistry();
+		const stream = () => ({}) as unknown as AssistantMessageEventStream;
+		registry.registerProvider("runtime-provider", { stream }, sourceId);
+		const malformed = runtimeProvider({ headers: { broken: 5 } as unknown as Record<string, string> });
+		expect(() => registry.registerProvider("runtime-provider", malformed, sourceId)).toThrow();
+		expect(registered(registry).key).toBe(true);
+
+		registry.clearSourceRegistrations(sourceId);
+		expect(registered(registry).key).toBe(false);
+	});
+
+	test("a mirror follows the owner's choice to keep or rebuild the catalog on a clear", async () => {
+		const modelsPath = fx.dir.join("models.json");
+		const writeModel = (id: string) =>
+			writeProviders(modelsPath, {
+				local: { baseUrl: "http://127.0.0.1:1/v1", api: "openai-completions", auth: "none", models: [{ id }] },
+			});
+		await writeModel("before");
+		const owner = new ModelRegistry(fx.auth, modelsPath);
+		const mirror = new ModelRegistry(fx.auth, modelsPath, { owner: {} as ModelRegistryOwner });
+		const batches: ModelRegistryMirrorBatch[] = [];
+		const { snapshot } = owner.subscribeMirror(batch => batches.push(batch));
+		mirror.applyMirrorBatch(snapshot);
+		const catalogs = async () => {
+			await Promise.resolve();
+			for (const batch of batches.splice(0))
+				mirror.applyMirrorBatch(fromWireMirrorBatch(toWireMirrorBatch(batch, owner)));
+			return [owner, mirror].map(registry => ["before", "after"].filter(id => registry.find("local", id)));
+		};
+		const stream = () => ({}) as unknown as AssistantMessageEventStream;
+
+		owner.registerProvider("anthropic", { stream }, sourceId);
+		expect(await catalogs()).toEqual([["before"], ["before"]]);
+		await writeModel("after");
+		owner.clearSourceRegistrations(sourceId);
+		expect(await catalogs()).toEqual([["before"], ["before"]]);
+
+		// The wire config of a worker lacks `usage`, so only the owner knows that this one needs the rebuild.
+		const usage = { id: "anthropic" } as unknown as ProviderConfigInput["usage"];
+		owner.registerProvider("anthropic", { stream, usage }, sourceId);
+		owner.syncExtensionSources([]);
+		expect(await catalogs()).toEqual([["after"], ["after"]]);
 	});
 
 	test("rebinding or unloading override-only extensions preserves credential-scoped cached models", async () => {
