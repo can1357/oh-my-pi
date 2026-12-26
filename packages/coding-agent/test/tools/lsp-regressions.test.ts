@@ -35,6 +35,7 @@ import {
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
+import * as lspUtils from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import {
 	applyCodeAction,
 	collectGlobMatches,
@@ -3522,6 +3523,229 @@ describe("lsp regressions", () => {
 		expect(server.messages("textDocument/codeAction").at(-1)?.params).toMatchObject({
 			context: { diagnostics: [] },
 		});
+	});
+
+	it("keeps an early unversioned diagnostic arriving before watched-file notification for back-to-back quick fixes", async () => {
+		const badLine1 = "const bad1 = 1;";
+		const badLine2 = "const bad2 = 1;";
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, `${badLine1}\n${badLine2}\n`);
+		const uri = fileToUri(filePath);
+		const line1Diag = diag("bad-1", 0);
+		const line2Diag = diag("bad-2", 1);
+		let watchedAfterEdit = false;
+		let watchedBeforePublish: boolean | undefined;
+		installFakeClock();
+
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		const server = fakeServer({ codeActionProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/didOpen") {
+				srv.send({
+					method: "textDocument/publishDiagnostics",
+					params: { uri, diagnostics: [line1Diag] },
+				});
+			} else if (message.method === "textDocument/didChange") {
+				const params = message.params as { contentChanges: Array<{ text: string }> };
+				if (params.contentChanges[0]?.text.startsWith("const good1 = 1;")) {
+					watchedBeforePublish = watchedAfterEdit;
+					srv.send({
+						method: "textDocument/publishDiagnostics",
+						params: { uri, diagnostics: [line2Diag] },
+					});
+				}
+			} else if (message.method === "workspace/didChangeWatchedFiles") {
+				watchedAfterEdit = true;
+			} else if (message.method === "textDocument/codeAction") {
+				const params = message.params as {
+					range: { start: { line: number } };
+					context: { diagnostics: Diagnostic[] };
+				};
+				srv.reply(
+					message,
+					params.context.diagnostics
+						.filter(item => item.range.start.line === params.range.start.line)
+						.map(item => ({
+							title: `Fix ${item.message}`,
+							kind: "quickfix",
+							edit: {
+								changes: {
+									[uri]: [
+										{
+											range: {
+												start: { line: item.range.start.line, character: 0 },
+												end: { line: item.range.start.line, character: badLine1.length },
+											},
+											newText: item.range.start.line === 0 ? "const good1 = 1;" : "const good2 = 1;",
+										},
+									],
+								},
+							},
+						})),
+				);
+			} else return false;
+			return true;
+		});
+
+		const applied = await runLsp({ action: "code_actions", file: filePath, line: 1, apply: true });
+		expect(applied).toContain('Applied "Fix bad-1"');
+		expect((await Bun.file(filePath).text()).split("\n")[0]).toBe("const good1 = 1;");
+		await server.waitFor("workspace/didChangeWatchedFiles");
+		expect(watchedBeforePublish).toBe(false);
+
+		const followUp = await runLsp({ action: "code_actions", file: filePath, line: 2 });
+		expect(followUp).toContain("Fix bad-2");
+		expect(followUp).not.toContain("bad-1");
+	});
+
+	it("drops an unversioned diagnostic received during refreshFile's disk read before didChange", async () => {
+		const badLine1 = "const bad1 = 1;";
+		const badLine2 = "const bad2 = 1;";
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, `${badLine1}\n${badLine2}\n`);
+		const uri = fileToUri(filePath);
+		const line1Diag = diag("fix-1", 0);
+		const staleOldOverlayDiag = diag("stale-old-overlay", 1);
+		const freshNewOverlayDiag = diag("fresh-new-overlay", 1);
+		const clock = installFakeClock();
+		const realRead = lspUtils.readTextFromDisk;
+		const readStarted = Promise.withResolvers<void>();
+		const readGate = Promise.withResolvers<void>();
+		let pausedRefreshRead = false;
+
+		vi.spyOn(lspUtils, "readTextFromDisk").mockImplementation(async target => {
+			const text = await realRead(target);
+			if (!pausedRefreshRead && target === filePath && text.startsWith("const good1 = 1;")) {
+				pausedRefreshRead = true;
+				readStarted.resolve();
+				await readGate.promise;
+			}
+			return text;
+		});
+
+		useServers({ fake: { ...FAKE_TS, isLinter: true } });
+		const server = fakeServer({ codeActionProvider: true }, (message, srv) => {
+			if (message.method === "textDocument/didOpen") {
+				srv.send({
+					method: "textDocument/publishDiagnostics",
+					params: { uri, diagnostics: [line1Diag] },
+				});
+			} else if (message.method === "textDocument/didChange") {
+				// Deliver the post-edit report past the 250 ms settle window so settling on the
+				// pre-didChange unversioned publish would expose the stale diagnostic.
+				clock.schedule(500, () => {
+					srv.send({
+						method: "textDocument/publishDiagnostics",
+						params: { uri, diagnostics: [freshNewOverlayDiag] },
+					});
+				});
+			} else if (message.method === "textDocument/codeAction") {
+				const params = message.params as {
+					range: { start: { line: number } };
+					context: { diagnostics: Diagnostic[] };
+				};
+				srv.reply(
+					message,
+					params.context.diagnostics
+						.filter(item => item.range.start.line === params.range.start.line)
+						.map(item => ({
+							title: `Fix ${item.message}`,
+							kind: "quickfix",
+							edit: {
+								changes: {
+									[uri]: [
+										{
+											range: {
+												start: { line: item.range.start.line, character: 0 },
+												end: { line: item.range.start.line, character: badLine1.length },
+											},
+											newText: item.range.start.line === 0 ? "const good1 = 1;" : "const good2 = 1;",
+										},
+									],
+								},
+							},
+						})),
+				);
+			} else return false;
+			return true;
+		});
+
+		const client = await startClient({ isLinter: true });
+		const applying = runLsp({ action: "code_actions", file: filePath, line: 1, apply: true });
+		try {
+			await readStarted.promise;
+			server.send({
+				method: "textDocument/publishDiagnostics",
+				params: { uri, diagnostics: [staleOldOverlayDiag] },
+			});
+			while (!client.diagnostics.get(uri)?.diagnostics.some(item => item.message === "stale-old-overlay")) {
+				await Bun.sleep(0);
+			}
+		} finally {
+			readGate.resolve();
+		}
+		const applied = await applying;
+		expect(applied).toContain('Applied "Fix fix-1"');
+		expect(pausedRefreshRead).toBe(true);
+
+		const followUp = await runLsp({ action: "code_actions", file: filePath, line: 2 });
+		expect(followUp).toContain("Fix fresh-new-overlay");
+		expect(followUp).not.toContain("stale-old-overlay");
+	});
+
+	it("retries a diagnostic pull after a timed-out pull fell back to a partial push", async () => {
+		const filePath = path.join(cwd, "example.ts");
+		await Bun.write(filePath, "const bad = 1;\n");
+		const uri = fileToUri(filePath);
+		const pushDiag = diag("push-only", 0);
+		const pullDiag = diag("pull-only", 0);
+		let pullCount = 0;
+		let pullAvailable = false;
+		installFakeClock({ fakeTimers: true });
+		try {
+			useServers({ fake: { ...FAKE_TS, isLinter: true } });
+			fakeServer({ codeActionProvider: true, diagnosticProvider: true }, (message, srv) => {
+				if (message.method === "textDocument/didChange") {
+					const params = message.params as { textDocument: { version: number } };
+					srv.send({
+						method: "textDocument/publishDiagnostics",
+						params: { uri, version: params.textDocument.version, diagnostics: [pushDiag] },
+					});
+				} else if (message.method === "textDocument/diagnostic") {
+					pullCount++;
+					if (pullAvailable) srv.reply(message, { kind: "full", items: [pullDiag] });
+					// Otherwise leave the pull pending so it times out and falls back to the push.
+				} else if (message.method === "textDocument/codeAction") {
+					const params = message.params as { context: { diagnostics: Diagnostic[] } };
+					srv.reply(
+						message,
+						params.context.diagnostics.map(item => ({ title: `Fix ${item.message}`, kind: "quickfix" })),
+					);
+				} else return false;
+				return true;
+			});
+
+			const client = await startClient({ isLinter: true });
+			await lspClient.ensureFileOpen(client, filePath);
+			await Bun.write(filePath, "const bad = 2;\n");
+
+			const first = await runLsp({ action: "code_actions", file: filePath, line: 1, timeout: 5 });
+			expect(pullCount).toBe(1);
+			expect(first).toContain("Fix push-only");
+			expect(first).not.toContain("Fix pull-only");
+
+			pullAvailable = true;
+			const second = await runLsp({ action: "code_actions", file: filePath, line: 1, timeout: 5 });
+			expect(pullCount).toBe(2);
+			expect(second).toContain("Fix pull-only");
+			expect(second).toContain("Fix push-only");
+
+			const third = await runLsp({ action: "code_actions", file: filePath, line: 1, timeout: 5 });
+			expect(pullCount).toBe(2);
+			expect(third).toContain("Fix pull-only");
+			expect(third).toContain("Fix push-only");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("leaves call budget for code_actions when a cold-cache diagnostic pull times out, while preserving caller cancellation", async () => {

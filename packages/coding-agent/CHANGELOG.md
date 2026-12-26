@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- `code_actions` now waits for fresh diagnostics after edits on servers that publish unversioned, partial, or fast diagnostics, instead of returning stale or missing quick fixes ([#24526](https://github.com/can1357/oh-my-pi/pull/24526) by [@eggpeat](https://github.com/eggpeat))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
