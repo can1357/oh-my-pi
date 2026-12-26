@@ -508,6 +508,117 @@ describe("Fork from here", () => {
 		expect(s.forked()).toBe(false);
 	});
 
+	it.each(["before", "after"])(
+		"leaves an extension's turn alone when its message arrives %s the edit preview fails",
+		async order => {
+			replies = [{ content: ["one"] }];
+			const s = await start();
+			cfgEditStreamingAbort.set(h.session.settings, true);
+			await run("second prompt");
+			const calls = model.calls.length;
+
+			const fork = s.fork();
+			await questionOpens();
+			if (order === "after") failEditPreview();
+			const prompted = vi.spyOn(h.session.agent, "prompt");
+			await h.session.sendCustomMessage(
+				{ customType: "extension-turn", content: "extension turn", display: false },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			if (order === "before") {
+				// Its prompt waits for the running loop to end, ahead of the edit guard.
+				await until(() => prompted.mock.calls.length > 0, "the extension's prompt never came", 2000);
+				failEditPreview();
+			}
+			await modelReached(calls);
+			await h.term.settle();
+			// Were the question still open, its Yes must not reach the extension's turn.
+			if (asked(h.term.screen())) h.term.press("enter");
+			await fork;
+
+			expect(h.session.isStreaming).toBe(true);
+			expect(s.forked()).toBe(false);
+			expect(model.calls.length).toBe(calls + 1);
+		},
+	);
+
+	it("takes the question down when a retry takes a queued message along", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		cfgEditStreamingAbort.set(h.session.settings, true);
+		await run("second prompt");
+		await h.session.steer("queued prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		failEditPreview();
+		await modelReached(calls);
+		await questionCloses();
+		await fork;
+
+		expect(h.session.isStreaming).toBe(true);
+		expect(s.forked()).toBe(false);
+		expect(userTexts()).toContain("queued prompt");
+	});
+
+	it("takes the question down when the retry of a failed edit preview never starts", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		cfgEditStreamingAbort.set(h.session.settings, true);
+		const { turn } = await run("second prompt");
+		vi.spyOn(h.session.agent, "continue").mockRejectedValueOnce(new Error("nothing to continue"));
+
+		const fork = s.fork();
+		await questionOpens();
+		failEditPreview();
+		await questionCloses();
+		await fork;
+		await turn;
+
+		expect(h.session.isStreaming).toBe(false);
+		expect(s.forked()).toBe(false);
+	});
+
+	it("leaves an earlier turn's retry alone when it starts ahead of the prompt that was asked about", async () => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		cfgContextPromotionEnabled.set(h.session.settings, false);
+		cfgCompactionKeepRecentTokens.set(h.session.settings, 1);
+		const calls = model.calls.length;
+		deliverBackgroundResult();
+		await modelReached(calls);
+		const retry = Promise.withResolvers<void>();
+		const waiting = Promise.withResolvers<void>();
+		vi.spyOn(scheduler, "wait").mockImplementation(() => {
+			waiting.resolve();
+			return retry.promise;
+		});
+		reply.resolve(overflow);
+		await waiting.promise;
+		await until(() => !h.session.isStreaming, "the background turn kept the session", 2000);
+		const setup = Promise.withResolvers<string>();
+		vi.spyOn(h.modelRegistry, "getApiKey").mockReturnValueOnce(setup.promise);
+		const turn = h.session.prompt("second prompt").catch(() => {});
+		await until(() => h.session.isStreaming, "the prompt never started", 2000);
+		const reached = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		retry.resolve();
+		await modelReached(reached);
+		await h.term.settle();
+		if (asked(h.term.screen())) h.term.press("enter");
+		await fork;
+
+		expect(h.session.isStreaming).toBe(true);
+		expect(s.forked()).toBe(false);
+		setup.resolve("test-key");
+		await h.session.abort();
+		await turn;
+	});
+
 	it("takes the question down when an extension's turn starts ahead of the failed turn's retry", async () => {
 		const reply = Promise.withResolvers<MockResponse>();
 		replies = [{ content: ["one"] }, reply.promise];
