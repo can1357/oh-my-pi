@@ -4,6 +4,7 @@
 
 ### Added
 
+- Exposed paginated Gemini chat model metadata for gateways that use their own connection settings ([#21560](https://github.com/can1357/oh-my-pi/issues/21560), [#21574](https://github.com/can1357/oh-my-pi/pull/21574) by [@softsock](https://github.com/softsock)).
 - Added `tool-redefinition`, which tools a model lets a mid-conversation change define again (`any`, or only ones `added` that way)
 - GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
