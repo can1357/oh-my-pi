@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Anthropic's model-specific `credits_required` wall (with `exhausted_included_allowance: false`) no longer prompts to spend a saved rate-limit reset or shows the account-limit banner: only the named model is blocked, while the session and the weekly windows keep serving ([#24295](https://github.com/can1357/oh-my-pi/issues/24295)) ([#24303](https://github.com/can1357/oh-my-pi/pull/24303) by [@koeria](https://github.com/koeria))
 - Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
 - Claude models behind OpenAI-compatible gateways no longer get stuck on `Invalid signature in thinking block` after the system prompt, tools or earlier messages change: thinking from the refused message on is dropped and the request is retried, as on direct Anthropic and Bedrock connections ([#24119](https://github.com/can1357/oh-my-pi/pull/24119) by [@nopnoppwn](https://github.com/nopnoppwn)).
 - Fixed a reply that repeats one tool call until the output limit. The loop guard now cuts it after 16 identical calls in a row and continues the turn ([#24320](https://github.com/can1357/oh-my-pi/pull/24320) by [@nick-maderight](https://github.com/nick-maderight))

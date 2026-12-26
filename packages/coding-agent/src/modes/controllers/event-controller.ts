@@ -2864,9 +2864,13 @@ export class EventController {
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
 				if (!recoverableEmptyOutput) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
+					// A model-scoped limit (e.g. Anthropic's "Usage credits are
+					// required for this model") is not an account cap: show the
+					// provider's own wording instead of the account-limit label.
+					const modelScopedLimit = AIError.isModelScopedLimit(event.message);
 					const model = this.ctx.viewSession.model;
 					this.#pinError(
-						usageLimit
+						usageLimit && !modelScopedLimit
 							? usageLimitLabel(
 									event.message.errorMessage,
 									event.message.provider,

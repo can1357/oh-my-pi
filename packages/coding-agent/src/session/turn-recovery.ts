@@ -3533,9 +3533,14 @@ export class TurnRecovery {
 		// hits its quota. Past the budget only a confirmed reset may continue: a
 		// rotation that keeps claiming a usable sibling would otherwise retry forever.
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
+			// A model-scoped limit walls only the requested model, so the
+			// account's saved resets must never be spent to unblock it: the
+			// redeem planner would otherwise auto-redeem a grant while the
+			// 5h/weekly windows still have room (see #24295).
+			const modelScopedLimit = AIError.isModelScopedLimit(message);
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
 			let restored = false;
-			if (!rotated) {
+			if (!rotated && !modelScopedLimit) {
 				const resetAbortController = this.#armRetryWait();
 				const startedAtMs = Date.now();
 				const unblockAtMs = parsedRetryAfterMs === undefined ? undefined : startedAtMs + parsedRetryAfterMs;

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify, Flag, is, isUsageLimit, retriable } from "@oh-my-pi/pi-ai/error/flags";
 import {
+	anthropicCreditsRequiredDeniedModel,
 	calculateRateLimitBackoffMs,
 	is402BillingCapBody,
 	isBillingCapUsageLimit,
@@ -604,5 +605,31 @@ describe("calculateRateLimitBackoffMs", () => {
 			expect(ms).toBeLessThanOrEqual(75_000);
 		}
 		expect(calculateRateLimitBackoffMs("CONCURRENT_LIMIT")).toBe(5_000);
+	});
+});
+
+describe("anthropicCreditsRequiredDeniedModel", () => {
+	// Issue #24295: the plan does not cover the model while session/weekly
+	// windows still have room, so the wall names the model alone.
+	const MODEL_SCOPED_BODY =
+		'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","can_user_purchase_credits":true,"has_chargeable_saved_payment_method":true,"disabled_reason":"org_level_disabled","exhausted_included_allowance":false,"model":"claude-fable-5-1","model_display_name":"Fable"}}}';
+	const ACCOUNT_EXHAUSTED_BODY = MODEL_SCOPED_BODY.replace(
+		'exhausted_included_allowance":false',
+		'exhausted_included_allowance":true',
+	);
+
+	it("returns the named model when the included allowance is untouched", () => {
+		expect(anthropicCreditsRequiredDeniedModel(MODEL_SCOPED_BODY)).toBe("claude-fable-5-1");
+	});
+
+	it("stays unscoped when the included allowance is exhausted", () => {
+		expect(anthropicCreditsRequiredDeniedModel(ACCOUNT_EXHAUSTED_BODY)).toBeUndefined();
+	});
+
+	it("stays unscoped for unrelated diagnostics and other providers", () => {
+		expect(anthropicCreditsRequiredDeniedModel("Failed to fetch usage credits from billing service")).toBeUndefined();
+		expect(
+			anthropicCreditsRequiredDeniedModel('{"error":{"message":"Usage credits are required for this model."}}'),
+		).toBeUndefined();
 	});
 });
