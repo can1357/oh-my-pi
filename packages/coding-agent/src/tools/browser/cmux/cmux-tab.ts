@@ -1,4 +1,5 @@
-import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { types } from "node:util";
+import { Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
@@ -42,7 +43,7 @@ import {
 	pushStateInPage,
 	reloadInPage,
 } from "../navigation";
-import { DEFAULT_STYLE_PROPERTIES } from "../queries";
+import { DEFAULT_STYLE_PROPERTIES, textMatches, waitTextLabel, waitTextPattern } from "../queries";
 import type {
 	HarContentPolicy,
 	NetworkPattern,
@@ -1511,21 +1512,27 @@ export class CmuxTab implements InProcessRunTab {
 		);
 	}
 
-	async waitForText(text: string, opts: { timeout?: number; selector?: string; exact?: boolean } = {}): Promise<void> {
+	async waitForText(
+		text: string | RegExp,
+		opts: { timeout?: number; selector?: string; exact?: boolean } = {},
+	): Promise<void> {
 		const timeoutMs = opts.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		const signal = this.#runContext?.signal;
 		const deadline = Date.now() + timeoutMs;
+		const timedOut = new ToolError(`${waitTextLabel(text)} timed out after ${timeoutMs}ms`);
+		const { source, flags } = waitTextPattern(text, opts.exact);
 		while (Date.now() <= deadline) {
-			const content = opts.selector
-				? await this.text(opts.selector)
-				: await this.#evalScript<string>("document.body?.innerText || ''");
-			if (content !== null) {
-				const candidate = content.trim();
-				if (opts.exact ? candidate === text : candidate.includes(text)) return;
-			}
+			const check = opts.selector
+				? this.queryElement<boolean>(opts.selector, textMatches.toString(), [source, flags])
+				: this.#evalScript<boolean>(
+						`(${textMatches.toString()})(null, ${JSON.stringify(source)}, ${JSON.stringify(flags)})`,
+					);
+			// A RegExp can keep the page busy past the deadline; a check begun near it still gets one poll interval.
+			const left = Math.max(100, deadline - Date.now());
+			if (await (types.isRegExp(text) ? withTimeout(check, left, timedOut, signal) : check)) return;
 			await untilAborted(signal, () => Bun.sleep(100));
 		}
-		throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${timeoutMs}ms`);
+		throw timedOut;
 	}
 
 	async waitForNavigation(opts?: { waitUntil?: WaitUntil; timeout?: number }): Promise<null> {

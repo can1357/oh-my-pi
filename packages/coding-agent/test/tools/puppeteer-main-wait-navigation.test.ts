@@ -90,7 +90,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 		expect(String((error as Error).cause)).toContain("Argument should belong to the same JavaScript world");
 	});
 
-	it("reads a cmux page body without a selector, and keeps empty rendered text empty", async () => {
+	it("reads and waits on cmux page text, and keeps empty rendered text empty", async () => {
 		// cmux evaluates its scripts in the page; Chromium stands in for the surface.
 		const request = async (_method: string, params?: { script?: string }) => ({
 			value: await page.evaluate(String(params?.script)),
@@ -99,6 +99,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 		await page.setContent("<p>Hello <b>page</b></p>");
 		expect(await tab.text()).toBe("Hello page");
 		expect(await tab.html()).toBe("<p>Hello <b>page</b></p>");
+		await tab.waitForText(/^hello page$/i, { timeout: 10_000 });
+		await tab.waitForText("hello PAGE", { selector: "p", timeout: 10_000 });
 		await page.setContent('<script>var source = "inline";</script><div hidden>secret</div>');
 		expect(await tab.text()).toBe("");
 	});

@@ -14,6 +14,7 @@ import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "../helpers/rejection";
 
 const SOCKET = "/tmp/cmux.sock";
 const PNG = encodeRawPng(new Uint8Array(3), 1, 1, 3).toBase64();
@@ -205,6 +206,14 @@ describe("CmuxTab", () => {
 			["browser.focus", { surface_id: "s", selector: "body" }, { timeoutMs: undefined }],
 			["browser.press", { surface_id: "s", key: "Escape" }, { timeoutMs: undefined }],
 		]);
+	});
+
+	it("ends a RegExp waitForText at its timeout while the page never answers", async () => {
+		const request = () => new Promise<never>(() => {});
+		const tab = new CmuxTab({ client: { request } as never, surfaceId: "s" });
+		expect(await rejectionOf(tab.waitForText(/x/, { timeout: 50 }))).toMatchObject({
+			message: "tab.waitForText(/x/) timed out after 50ms",
+		});
 	});
 
 	// A subprocess: bun test itself fails on any unhandled rejection, which would hide whether the host survived.
