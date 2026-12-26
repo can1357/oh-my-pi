@@ -17,7 +17,7 @@
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
+import { For, type JSXNode, pinnedNativeFeature, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { RichTextAtom, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import {
@@ -27,6 +27,7 @@ import {
 	richTextToPlainCopy,
 } from "../../../atoms";
 import { buildAtomHovercard } from "../atom-hovercard";
+import { hostZone } from "../../../utils/host-time";
 import { magicKeywordRanges } from "../../../session/magic-keywords";
 import type { GlowingKeyword } from "../../composer/magic-keywords";
 import type { FleetView } from "../../fleet/types";
@@ -86,21 +87,20 @@ export interface UserMessageModel {
 	readonly fleet?: FleetView;
 }
 
+/** The time sent on the host's clock, with its zone, where the terminal cannot draw it in the viewer's. */
 function timeOf(at: number, hour12: boolean | undefined): { short: string; full: string } {
 	const date = new Date(at);
+	const zone = hostZone(at);
 	return {
-		short: date.toLocaleTimeString([], {
-			hour: "2-digit",
-			minute: "2-digit",
-			hour12,
-		}),
-		full: date.toLocaleString([], { hour12 }),
+		short: `${date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12 })} ${zone}`,
+		full: `${date.toLocaleString([], { hour12 })} ${zone}`,
 	};
 }
 
 /** The tools row: Copy, Edit & resend (rewinds to before the prompt and puts it in the composer) and the time sent. */
 function UserTools(props: { model: UserMessageModel }): JSXNode {
 	const { model } = props;
+	const ago = pinnedNativeFeature("ago");
 	return (
 		<row key="tools" gap="xs" align="center" role="omp.user.tools">
 			<icon
@@ -121,16 +121,21 @@ function UserTools(props: { model: UserMessageModel }): JSXNode {
 			/>
 			{model.timestamp !== undefined && [
 				<text key="dot" text="·" />,
-				<text
-					role="omp.user.time"
-					spans={() => [
-						{
-							t: timeOf(model.timestamp!, read(model.hour12)).short,
-							s: "dim mono",
-						},
-					]}
-					title={() => timeOf(model.timestamp!, read(model.hour12)).full}
-				/>,
+				() =>
+					ago() ? (
+						<elapsed key="ago" role="omp.user.time" at={model.timestamp} format="ago" />
+					) : (
+						<text
+							role="omp.user.time"
+							spans={() => [
+								{
+									t: timeOf(model.timestamp!, read(model.hour12)).short,
+									s: "dim mono",
+								},
+							]}
+							title={() => timeOf(model.timestamp!, read(model.hour12)).full}
+						/>
+					),
 			]}
 		</row>
 	);

@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	createSurface,
 	For,
@@ -1817,5 +1817,27 @@ describe("native events", () => {
 			["text", "main/0", "replace", "A"],
 			["text", "main/1", "replace", "B"],
 		]);
+	});
+});
+
+describe("an elapsed start time", () => {
+	afterEach(() => vi.useRealTimers());
+
+	it("goes out as its age at each send, never as `at`, and alone sends nothing again", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_000_000);
+		const tone = signal("a");
+		const h = await mount(() => ({
+			main: <elapsed key="t" at={700_000} role={tone} format="ago" />,
+		}));
+		const sent = () => h.doc().nodes.get("main/t")?.p;
+		expect(sent()).toMatchObject({ age: 300_000, format: "ago" });
+		expect(sent()).not.toHaveProperty("at");
+		vi.setSystemTime(1_060_000);
+		expect(h.run(() => tone.set("b"))).toEqual([["set", "main/t", { role: "b" }]]);
+		// A host clock set back past the start: now, not the future.
+		vi.setSystemTime(600_000);
+		const early = await mount(() => ({ main: <elapsed key="t" at={700_000} format="ago" /> }));
+		expect(early.doc().nodes.get("main/t")?.p).toMatchObject({ age: 0 });
 	});
 });

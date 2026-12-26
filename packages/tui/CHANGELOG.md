@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `<elapsed>` accepts `at`, the time it started, in place of `age`, and `pinnedNativeFeature(name)` reads a Tern feature once per connection so a row keeps the form it was first drawn in.
+
 ### Fixed
 
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).

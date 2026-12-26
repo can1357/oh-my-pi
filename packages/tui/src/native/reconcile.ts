@@ -103,10 +103,20 @@ function describedProps(props: Props): Props | undefined {
 	return sent;
 }
 
+/**
+ * An `elapsed`'s start time `at` as its age now. Records keep `at`, so an unchanged start compares equal;
+ * only what goes out carries the age.
+ */
+function agedProps(kind: TspKind, props: Props): Props {
+	if (kind !== "elapsed" || typeof props.at !== "number") return props;
+	const { at, ...rest } = props;
+	return { ...rest, age: Math.max(0, Date.now() - (at as number)) };
+}
+
 /** A record's wire node with `props` and `children`. */
 function wireNode(rec: Rec, props: Props, children: TspNode[]): TspNode {
 	const wire: Record<string, unknown> = { id: rec.id, k: rec.kind };
-	const sent = describedProps(props);
+	const sent = describedProps(agedProps(rec.kind, props));
 	if (sent) wire.p = sent;
 	if (children.length > 0) wire.c = children;
 	return wire as TspNode;
@@ -807,7 +817,7 @@ export class Reconciler {
 				if (!(name in next)) (changed ??= {})[name] = null;
 			}
 			if (changed) {
-				this.#ops.push(["set", rec.id, changed]);
+				this.#ops.push(["set", rec.id, agedProps(rec.kind, changed)]);
 				collectBlobs(changed, this.#blobs);
 			}
 			if (textual) {

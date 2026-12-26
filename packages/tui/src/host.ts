@@ -41,7 +41,7 @@ import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
 import { logger } from "@oh-my-pi/pi-utils";
 import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
-import { type Accessor, type Reactive, signal } from "./reactive";
+import { type Accessor, computed, type Reactive, signal } from "./reactive";
 
 /** Configuration of {@link startHost}. */
 export interface HostOptions extends Pick<
@@ -287,6 +287,23 @@ export function nativeTspConnection(): TspConnection | undefined {
  */
 export function nativeFeature(name: string): boolean {
 	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
+}
+
+/**
+ * {@link nativeFeature} as first read on a connection whose `hello` is confirmed: a row that chose
+ * its form by a feature keeps it when an older window joining or leaving moves the feature, instead
+ * of the whole transcript going out again. Another connection decides afresh.
+ */
+export function pinnedNativeFeature(name: string): Accessor<boolean> {
+	let settled: { readonly connection: TspConnection; readonly value: boolean } | undefined;
+	return computed(() => {
+		const connection = nativeTspConnection();
+		if (!connection) return false;
+		if (settled?.connection === connection) return settled.value;
+		const value = connection.hasFeature(name);
+		if (connection.confirmation === "confirmed") settled = { connection, value };
+		return value;
+	});
 }
 
 /**
