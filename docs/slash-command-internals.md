@@ -133,7 +133,7 @@ Frontmatter parse severity is level-dependent:
 
 After filesystem/provider commands, embedded command templates are appended (`EMBEDDED_COMMAND_TEMPLATES`) if their names are not already present.
 
-The current embedded set is `/init`, from `src/task/commands.ts`, and is used as a fallback (`source: "bundled"`).
+The current embedded set is `/init`, `/prompt-audit` and `/harness-audit`, from `src/task/commands.ts`, and is used as a fallback (`source: "bundled"`).
 
 ## 4) Interactive mode: where command lists come from
 
