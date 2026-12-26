@@ -56,6 +56,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- Starting `/live` in the middle of a chat no longer fails with "Bad Request" when a long earlier message is shortened in the middle of an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.14] - 2026-12-24
 
