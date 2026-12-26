@@ -570,10 +570,11 @@ export class KeyCascade implements KeysApi {
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
 		// then a stored static api_key (which may be a stale broker-migrated copy) as a last resort.
-		// A transient OAuth refresh failure still lets later sources serve the request; it is
-		// rethrown only when none can, so callers retry instead of reporting a missing key.
+		// A transient OAuth refresh failure or an explicit OAuth pin blocked by org policy still lets
+		// later non-OAuth sources serve an unrestricted request; it is rethrown only when none can.
 		let oauthResolved: OAuthResolutionResult | undefined;
 		let oauthRefreshFailure: AIError.OAuthRefreshUnavailableError | undefined;
+		let oauthPinExclusion: AIError.MissingApiKeyError | undefined;
 		// A tier-preferring resolve may still hand the request to an API key, so
 		// the session pin is recorded once the choice is final.
 		const tierPreferring = options?.serviceTier !== undefined;
@@ -586,8 +587,13 @@ export class KeyCascade implements KeysApi {
 				tierPreferring ? { ...options, recordAffinity: false } : options,
 			);
 		} catch (error) {
-			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
-			oauthRefreshFailure = error;
+			if (error instanceof AIError.OAuthRefreshUnavailableError) {
+				oauthRefreshFailure = error;
+			} else if (!restricted && error instanceof AIError.MissingApiKeyError) {
+				oauthPinExclusion = error;
+			} else {
+				throw error;
+			}
 		}
 		if (oauthResolved) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
@@ -625,18 +631,20 @@ export class KeyCascade implements KeysApi {
 		);
 		if (loginApiKey) return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, loginApiKey);
 
-		// Past OAuth: the session sticky (if any) is stale — the request authenticates via
-		// env/api_key, not OAuth, so clear it now so getOAuthAccountId() correctly
-		// suppresses account_uuid for this session.
-		if (sessionId) this.#deps.affinity.forget(provider, sessionId);
-
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
 		if (fallbackKey !== undefined) {
+			// Past OAuth: the session sticky (if any) is stale — the request authenticates via
+			// env/api_key, not OAuth, so clear it now so getOAuthAccountId() correctly
+			// suppresses account_uuid for this session.
+			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
 			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallbackKey), options);
 		}
 
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return this.#unstoredKey(provider, envKey, options);
+		if (envKey) {
+			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
+			return this.#unstoredKey(provider, envKey, options);
+		}
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
@@ -645,10 +653,12 @@ export class KeyCascade implements KeysApi {
 		);
 		if (storedApiKey) return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, storedApiKey);
 		if (oauthRefreshFailure) throw oauthRefreshFailure;
+		if (oauthPinExclusion) throw oauthPinExclusion;
 		// A provider that also serves keyless requests keeps doing so.
 		if (!getProviderDefinition(provider)?.allowsMissingApiKey && this.#deps.pool.isSealed(provider)) {
 			throw new AIError.SealedCredentialError(provider);
 		}
+		if (sessionId) this.#deps.affinity.forget(provider, sessionId);
 		return undefined;
 	}
 
