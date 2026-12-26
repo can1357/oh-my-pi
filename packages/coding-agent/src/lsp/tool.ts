@@ -2043,6 +2043,19 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (located) output = `${symbol} at line ${located.line}:\n${output}`;
 			if (isCrossFile && client.activeProgressTokens.size > 0) {
 				output += `\nnote: ${serverName} is still indexing; results may be incomplete`;
+			} else if (isRustAnalyzerServer && !answer && (action === "references" || (isProjectIndexed && useless))) {
+				const status = await sendRequest(
+					client,
+					"rust-analyzer/analyzerStatus",
+					{ textDocument: { uri } },
+					signal,
+					1_000,
+				).catch(err => rethrowAbort(err, serverName));
+				if (typeof status === "string" && status.includes("Does not belong to any crate")) {
+					output +=
+						"\nnote: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file";
+					useless = false;
+				}
 			}
 			if (targetFile && isCrossFile) {
 				const checkout = await unservedCheckout(client, targetFile);
