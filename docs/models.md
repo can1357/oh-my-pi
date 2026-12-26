@@ -719,7 +719,8 @@ request support; an explicit `long` request falls back to `short` when unsupport
 later on the `openai` and `stencil` providers, a custom `baseUrl` included, last 30 min for either
 tier; set `promptCache` for a proxy that evicts sooner. A tier
 without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
-compaction on a cold resume count from it.
+compaction on a cold resume count from it. A recap, composer prediction or other side turn that reads
+the whole cached conversation restarts the lifetime.
 
 Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
 catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic and
