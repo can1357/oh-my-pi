@@ -49,6 +49,8 @@ interface PersistedAgentMetadata {
 	incomplete?: boolean;
 	/** The transcript of an agent an extension ran elsewhere (`ctx.startAgent`): see {@link EXTENSION_AGENT_ENTRY}. */
 	ranElsewhere?: boolean;
+	/** The agent it was shown under (`ctx.startAgent`'s `parent`), when not its owner. */
+	parent?: string;
 }
 
 interface PersistedTranscript {
@@ -416,6 +418,7 @@ async function readPersistedAgentMetadata(
 	let hasSessionInit = false;
 	let hasConversation = false;
 	let ranElsewhere = false;
+	let parent: string | undefined;
 	try {
 		await visitPersistedRecords(
 			sessionFile,
@@ -441,6 +444,8 @@ async function readPersistedAgentMetadata(
 				}
 				if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
 					ranElsewhere = true;
+					const data = recordOf(record.data);
+					if (typeof data?.parent === "string") parent = data.parent;
 					return;
 				}
 				if (record.type !== "session_init") return;
@@ -485,6 +490,7 @@ async function readPersistedAgentMetadata(
 		lastActivity: file?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
 		ranElsewhere,
+		parent,
 		history: {
 			...history,
 			...(hasOutput ? { outputPath } : {}),
@@ -753,7 +759,8 @@ async function registerPersistedSubagentsFromDir(
 					id,
 					displayName: id,
 					kind: "sub" as const,
-					parentId: parentId ?? MAIN_AGENT_ID,
+					parentId: metadata.parent ?? parentId ?? MAIN_AGENT_ID,
+					...(metadata.parent ? { ownerId: parentId ?? MAIN_AGENT_ID } : {}),
 					session: null,
 					sessionFile,
 					sessionStorage: storage,

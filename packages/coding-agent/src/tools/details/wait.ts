@@ -114,6 +114,7 @@ export interface CancelOutcome {
  */
 export interface AgentActivitySnapshot {
 	id: string;
+	/** The agent that spawned it, which alone can cancel it; not one it is only shown under. */
 	parentId?: string;
 	/** Latest activity gist recorded by the registry (display-only). */
 	activity?: string;

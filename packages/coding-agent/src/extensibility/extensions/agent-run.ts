@@ -18,8 +18,8 @@ import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi } from "../../registry/agent-registry";
-import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
+import { type AgentRegistryApi, agentOwnerId } from "../../registry/agent-registry";
+import { EXTENSION_AGENT_ENTRY, ensurePersistedRoster, isSessionTreeRef } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
 import { customSessionStorage } from "../../session/session-storage";
 import type { AgentOutputManager } from "../../task/output-manager";
@@ -86,6 +86,19 @@ type TurnEnd = { kind: "completed"; text: string } | { kind: "failed" } | { kind
 /** How a closed agent ends: `aborted` is a kill (tombstoned), `shutdown` the session ending under it. */
 type CloseAs = "parked" | "aborted" | "shutdown";
 
+/** Throws unless `host.ownerId` started `parent` with `startAgent` in this session; it may have ended since. */
+async function assertOwnAgent(host: ExtensionAgentHost, parent: string): Promise<void> {
+	const sessionFile = host.sessionManager.getSessionFile();
+	const isOwn = (): boolean => {
+		const ref = host.registry.get(parent);
+		return !!ref?.runsElsewhere && agentOwnerId(ref) === host.ownerId && isSessionTreeRef(ref, sessionFile);
+	};
+	if (isOwn()) return;
+	// After a restart, nothing may have restored the session's earlier agents yet.
+	if (sessionFile) await ensurePersistedRoster(host.registry, sessionFile, host.sessionManager.getStorage());
+	if (!isOwn()) throw new Error(`Unknown parent agent "${parent}": this session did not start it with startAgent.`);
+}
+
 /**
  * Register an agent run elsewhere as a subagent of `host.ownerId` and start `run` as its first turn's `task` job.
  * Resolves once it is registered; rejects (leaving nothing behind) at the running-job limit.
@@ -100,6 +113,8 @@ export async function startExtensionAgent(
 	const description = (spec.description && extensionJobText(spec.description)) || undefined;
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
+	// Before an id is allocated, so a retry without the parent still gets the name it asks for.
+	if (spec.parent !== undefined) await assertOwnAgent(host, spec.parent);
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
 	const ownerSessionFile = host.sessionManager.getSessionFile();
@@ -116,7 +131,7 @@ export async function startExtensionAgent(
 			suppressBreadcrumb: true,
 		});
 		// Marks the transcript as one driven elsewhere, for a scan after a restart (it never gets a `session_init`).
-		transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent });
+		transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent, parent: spec.parent });
 		// A new session file is written lazily, at its first assistant message; readers need it now.
 		try {
 			await transcript.ensureOnDisk();
@@ -139,7 +154,8 @@ export async function startExtensionAgent(
 			id,
 			displayName: id,
 			kind: "sub",
-			parentId: ownerId,
+			parentId: spec.parent ?? ownerId,
+			ownerId: spec.parent === undefined ? undefined : ownerId,
 			session: null,
 			sessionFile,
 			// Storage cannot cross threads: only a custom backend's owner is pinned to the registry's thread.

@@ -491,6 +491,15 @@ describe("proc:// background jobs", () => {
 		const registry = new AgentRegistry();
 		// Claims `running` but no session is streaming: the run is over.
 		registry.register({ id: "Visuals", displayName: "Visuals", kind: "sub", parentId: "Main", session: null });
+		registry.register({
+			id: "Nested",
+			displayName: "Nested",
+			kind: "sub",
+			parentId: "Visuals",
+			ownerId: "Main",
+			session: null,
+			runsElsewhere: true,
+		});
 		const session = toolSession(undefined, manager, { launch: true });
 		session.agentRegistry = registry;
 		const proc = new ProcProtocolHandler();
@@ -499,6 +508,8 @@ describe("proc:// background jobs", () => {
 			expect(list.content).toContain("build-job [bash] running");
 			expect(list.content).toContain("Visuals [task] running up");
 			expect(list.content).toContain("no turn in flight");
+			// Names who can cancel the agent, not the one it is shown under.
+			expect(list.details?.proc).toMatchObject({ agents: [{ id: "Visuals" }, { id: "Nested", parentId: "Main" }] });
 			expect(list.content).toContain("Services unavailable (daemon): Daemon list request timed out");
 			const single = await proc.resolve(parseProc("Visuals"), { session });
 			expect(single.content).toContain("no turn in flight");
