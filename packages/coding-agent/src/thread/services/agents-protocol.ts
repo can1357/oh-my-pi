@@ -4,7 +4,7 @@
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
 import type { IrcReceiver, IrcWaitFilter, UnansweredSend } from "../../irc/bus";
-import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
+import type { AgentWait, AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
@@ -56,6 +56,7 @@ export type AgentRegistryProtocol = {
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	subscribe: RpcMethod<[listener: RegistryListener], () => void>;
 	awaitsHold: RpcMethod<[waiter: string, awaited: readonly string[], options: AwaitHoldOptions], () => void>;
+	awaitsActive: RpcMethod<[], AgentWait[]>;
 	awaitsBlocksOn: RpcMethod<[agent: string, target: string, sentAt: number], boolean>;
 	awaitsBlockedVia: RpcMethod<[agent: string, target: string, sentAt: number], readonly string[] | undefined>;
 	awaitsWaitersOn: RpcMethod<[target: string], AwaitWaiter[]>;

@@ -327,6 +327,7 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		subscribe: (registry, listener: RegistryListener) =>
 			bridge.forward(listener, forward => registry.onChange(forward)),
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),
+		awaitsActive: registry => registry.awaits.active(),
 		awaitsBlocksOn: (registry, agent, target, sentAt) => registry.awaits.blocksOn(agent, target, sentAt),
 		awaitsBlockedVia: (registry, agent, target, sentAt) => registry.awaits.blockedVia(agent, target, sentAt),
 		awaitsWaitersOn: (registry, target) => registry.awaits.waitersOn(target),

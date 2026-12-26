@@ -52,8 +52,8 @@ export class IrcBridge {
 	 *  together with whatever else was delivered meanwhile. Invisible to turn injection, as
 	 *  {@link #deferredWakes} are. */
 	#idleWakes: AgentMessage[] = [];
-	/** In-flight wake-turn relays owed to peers. */
-	readonly #pendingReplies = new Set<Promise<void>>();
+	/** A waker can still receive the turn's output after the run pauses or ends. */
+	readonly #pendingReplies = new Map<Promise<void>, readonly string[]>();
 
 	constructor(host: IrcBridgeHost) {
 		this.#host = host;
@@ -94,42 +94,39 @@ export class IrcBridge {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
 	}
 
-	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
-	hasQueuedFrom(from: string): boolean {
-		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
-			queue.some(
-				record =>
-					record.role === "custom" &&
-					record.customType === "irc:incoming" &&
-					isRecord(record.details) &&
-					record.details.from === from,
-			),
-		);
-	}
-
-	/** Distinct senders with an IRC message still queued for a turn yet to run (see {@link hasQueuedFrom}). */
-	queuedSenders(): string[] {
-		const senders = new Set<string>();
+	/** Keep the local check and the worker mirror in sync through the end of delivery. */
+	*#pendingSenders(): Iterable<string> {
+		for (const senders of this.#pendingReplies.values()) yield* senders;
 		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes]) {
 			for (const record of queue) {
 				if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) continue;
 				const from = record.details.from;
-				if (typeof from === "string") senders.add(from);
+				if (typeof from === "string") yield from;
 			}
 		}
-		return [...senders];
+	}
+
+	/** Whether a message from `from` still awaits a turn or its automatic reply. */
+	hasQueuedFrom(from: string): boolean {
+		for (const sender of this.#pendingSenders()) if (sender === from) return true;
+		return false;
+	}
+
+	/** Distinct senders still awaiting a turn or its automatic reply. */
+	queuedSenders(): string[] {
+		return [...new Set(this.#pendingSenders())];
 	}
 
 	/** Waits until every in-flight wake-turn relay has settled. */
 	async waitForReplies(): Promise<void> {
 		while (this.#pendingReplies.size > 0) {
-			await Promise.all(this.#pendingReplies);
+			await Promise.all(this.#pendingReplies.keys());
 		}
 	}
 
 	/** Registers a reply obligation that {@link waitForReplies} must outlast. */
-	trackReply(pending: Promise<void>): void {
-		this.#pendingReplies.add(pending);
+	trackReply(pending: Promise<void>, senders: readonly string[]): void {
+		this.#pendingReplies.set(pending, senders);
 		void pending.finally(() => this.#pendingReplies.delete(pending));
 	}
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { procmgr } from "@oh-my-pi/pi-utils";
+import { formatDuration, procmgr } from "@oh-my-pi/pi-utils";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../../src/config/settings";
 import { AsyncJobManager } from "../../src/async/job-manager";
@@ -152,6 +152,32 @@ async function wokenAgentSession(
 }
 
 describe("proc:// background jobs", () => {
+	it("reports a live wait and its duration under the agent's current job until the hold ends", async () => {
+		const { session, manager } = await wokenAgentSession();
+		const proc = new ProcProtocolHandler();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+		const release = session.agentRegistry!.awaits.hold("Quick", ["Main", "Peer"], {
+			interruptible: true,
+			message: true,
+		});
+		try {
+			clock.mockReturnValue(112_000);
+			const rows = (await proc.resolve(parseProc(), { session })).content.split("\n");
+			expect(rows.find(row => row.startsWith("Quick "))).not.toContain("waiting on");
+			const waiting = `waiting on Main or Peer for ${formatDuration(12_000)}`;
+			expect(rows.find(row => row.startsWith("Quick-2 "))).toContain(waiting);
+			const read = await proc.resolve(parseProc("Quick-2"), { session });
+			expect(read.content).toContain(waiting);
+			expect(read.details?.proc).toMatchObject({ job: { waiting } });
+			release();
+			expect((await proc.resolve(parseProc("Quick-2"), { session })).content).not.toContain("waiting on");
+		} finally {
+			release();
+			clock.mockRestore();
+			await manager.dispose();
+		}
+	});
+
 	it("tells what became of a job whose row was evicted instead of reporting it not found", async () => {
 		const manager = new AsyncJobManager({});
 		const id = manager.register("bash", "pod install", async () => "installed", { id: "bg_98", ownerId: "Main" });

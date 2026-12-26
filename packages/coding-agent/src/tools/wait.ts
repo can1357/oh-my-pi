@@ -152,11 +152,17 @@ interface BlockedOnCaller {
 	via: readonly string[];
 }
 
+type AnswerNotice = { kind: "answered"; to: string; seq: number; lastDirectSeq: number };
+type StopNotice = { kind: "stopped"; to: string; seq: number; promised: boolean };
+type ReplyNotice = AnswerNotice | StopNotice;
+
 interface PendingReplies {
 	/** Agents asked that can still answer: running, holding the question for a turn of its own, or that promised a reply and have something to wake them, and not blocked on the caller or the user; plus the caller's live parent (see {@link liveParent}). */
 	from: string[];
 	/** The caller's live parent, when it is in these lists without having been asked. */
 	parent?: string;
+	/** Agents whose own question the caller's latest message to them answered, which no wait reported yet (see `WaitTool.#replyNotices`); empty while an agent asked can still answer. */
+	answered: AnswerNotice[];
 	/** Agents asked that cannot answer before the caller acts: they wait on it (see `AgentAwaits.blockedVia`). */
 	blocked: BlockedOnCaller[];
 	/** Agents asked that cannot answer before the user does: a dialog of theirs waits on the user (`ask`, an approval), or a top-level agent is idle with nothing to wake it. */
@@ -164,7 +170,7 @@ interface PendingReplies {
 	/** Subagents that promised a reply, or the live parent, now idle with nothing to wake them but a message (see `AgentSessionHandle.hasPendingWake`). */
 	stalled: string[];
 	/** Agents asked whose turn ended without an answer, or that are gone. */
-	stopped: string[];
+	stopped: StopNotice[];
 	/** Agents asked that an extension runs elsewhere: they cannot message back; their turn results go to their owner. */
 	elsewhere: string[];
 }
@@ -180,15 +186,42 @@ interface PendingReplies {
  * agent has finished the turn it got the question in, and any automatic reply
  * (a woken subagent's relayed output) has arrived by then. An idle promiser
  * (or parent) with nothing to wake it acts only once messaged: a top-level
- * agent waits on the user, a subagent is stalled.
+ * agent waits on the user, a subagent is stalled. An agent whose own question
+ * the caller answered counts as asked only while the caller has sent
+ * nothing else directly since the notice about that answer.
  */
-function pendingReplies(messaging: WaitMessaging): PendingReplies {
+function pendingReplies(messaging: WaitMessaging, notices: ReadonlyMap<string, ReplyNotice>): PendingReplies {
 	const { registry, senderId } = messaging;
-	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
+	const replies: PendingReplies = {
+		from: [],
+		answered: [],
+		blocked: [],
+		onUser: [],
+		stalled: [],
+		stopped: [],
+		elsewhere: [],
+	};
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
+	const parent = liveParent(messaging);
+	/** When the caller answered its parent's question; that asks nothing, so the caller waits for its next message. */
+	let answeredParentAt = 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, seq, sentAt, promised, answer } of IrcBus.global().unansweredSends(senderId, since)) {
+		if (answer && to === parent) {
+			answeredParentAt = sentAt;
+			continue;
+		}
+		// A missed reply ends one wait. A fresh send or a later promise can still require another.
+		const notice = notices.get(to);
+		if (notice?.kind === "stopped" && notice.seq === seq && notice.promised === promised) continue;
+		if (answer) {
+			if (notice?.kind !== "answered" || notice.seq !== seq) {
+				replies.answered.push({ kind: "answered", to, seq, lastDirectSeq: answer.lastDirectSeq });
+				continue;
+			}
+			if (notice.lastDirectSeq !== answer.lastDirectSeq) continue;
+		}
 		asked.add(to);
 		const peer = mesh && parsePeerAddress(to);
 		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
@@ -203,23 +236,30 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 		}
 		const session = ref?.session;
 		const via = session ? registry.awaits.blockedVia(to, senderId, sentAt) : undefined;
-		if (!ref || !session) replies.stopped.push(to);
+		if (!ref || !session) replies.stopped.push({ kind: "stopped", to, seq, promised });
 		else if (via) replies.blocked.push({ id: to, via });
 		else if (registry.awaits.blocksOn(to, USER_AWAIT_ID, sentAt)) replies.onUser.push(to);
 		else if (session.isStreaming || session.hasQueuedIrcFrom(senderId)) replies.from.push(to);
-		else if (!promised) replies.stopped.push(to);
+		else if (!promised) replies.stopped.push({ kind: "stopped", to, seq, promised });
 		else if (session.hasPendingWake) replies.from.push(to);
 		else (ref.kind === "main" ? replies.onUser : replies.stalled).push(to);
 	}
-	const parent = liveParent(messaging);
+	if (replies.from.length > 0) replies.answered = [];
 	const parentRef = parent ? registry.get(parent) : undefined;
 	if (parent && parentRef && !asked.has(parent)) {
+		// Any block of the parent's counts, even one a message could end, since the caller is waiting rather than
+		// sending one; except one the caller's answer is ending.
+		const via = registry.awaits.blockedVia(parent, senderId, answeredParentAt);
+		// A parent can always interrupt the wait. Only wait *for* it when
+		// there is no explicit question, otherwise a peer that stops without
+		// replying would leave the caller parked on an unrelated parent.
+		if (asked.size > 0 || replies.answered.length > 0) {
+			if (via && replies.blocked.length > 0) replies.blocked.push({ id: parent, via });
+			return replies;
+		}
 		replies.parent = parent;
-		// Sent at 0: any block of the parent's counts, even one a message could end,
-		// since the caller is waiting rather than sending one.
-		const via = registry.awaits.blockedVia(parent, senderId, 0);
 		if (via) replies.blocked.push({ id: parent, via });
-		else if (registry.awaits.blocksOn(parent, USER_AWAIT_ID, 0)) replies.onUser.push(parent);
+		else if (registry.awaits.blocksOn(parent, USER_AWAIT_ID, answeredParentAt)) replies.onUser.push(parent);
 		else if (parentRef.session?.hasPendingWake) replies.from.push(parent);
 		else (parentRef.kind === "main" ? replies.onUser : replies.stalled).push(parent);
 	}
@@ -238,22 +278,21 @@ function liveParent(messaging: WaitMessaging): string | undefined {
 }
 
 /**
- * A subagent a wait would block on, through its job, that itself waits on the
- * caller (directly or through others): the new hold would close the cycle that
- * parks both. Only a wait that subagents' jobs alone can end holds on them (a
- * bash job or service is another way out). A block that began before the
- * caller's latest message to the subagent is ending, so it does not count.
+ * A wait for the first job to finish has a way out until every watched
+ * subagent depends on the caller. A hold the caller's latest message is
+ * ending does not count.
  */
-function watchedAgentBlockedOnCaller(messaging: WaitMessaging, jobs: readonly AsyncJob[]): BlockedOnCaller | undefined {
-	const agents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
-	if (agents.length === 0 || agents.length !== jobs.length) return undefined;
+function blockedJobs(messaging: WaitMessaging, agents: readonly string[]): BlockedOnCaller[] | undefined {
+	if (agents.length === 0) return undefined;
 	const { registry, senderId } = messaging;
 	const bus = IrcBus.global();
+	const blocked: BlockedOnCaller[] = [];
 	for (const id of agents) {
 		const via = registry.awaits.blockedVia(id, senderId, bus.lastMessageAt(senderId, id) ?? 0);
-		if (via) return { id, via };
+		if (!via) return undefined;
+		blocked.push({ id, via });
 	}
-	return undefined;
+	return blocked;
 }
 
 /** `ids` as backticked names, comma-separated. */
@@ -268,8 +307,8 @@ function waitingOnCaller(blocked: readonly BlockedOnCaller[]): string {
 		.join("; ");
 }
 
-/** Why a reply wait cannot (or can no longer) get its answer. */
-function noReplyText(replies: PendingReplies): string {
+/** Why a real question cannot (or can no longer) get its answer. */
+function unavailableReplyText(replies: PendingReplies, notices: Map<string, ReplyNotice>): string | undefined {
 	if (replies.blocked.length > 0) {
 		return `${waitingOnCaller(replies.blocked)}, so it cannot reply before you act. Answer it first, or finish without its reply.`;
 	}
@@ -280,12 +319,13 @@ function noReplyText(replies: PendingReplies): string {
 		return `${idList(replies.onUser)} is waiting on the user and cannot reply until they answer. Go on without the answer; its reply, if it comes, arrives as a message.`;
 	}
 	if (replies.stopped.length > 0) {
-		return `${idList(replies.stopped)} finished its turn without replying. Ask again, or finish without the answer.`;
+		for (const stop of replies.stopped) notices.set(stop.to, stop);
+		return `${idList(replies.stopped.map(({ to }) => to))} finished its turn without replying. Ask again, or finish without the answer.`;
 	}
 	if (replies.elsewhere.length > 0) {
 		return `${idList(replies.elsewhere)} runs outside this session and cannot message back; its turn results reach its owner as job results. Go on without a reply.`;
 	}
-	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
+	return undefined;
 }
 
 function elapsedReport(
@@ -419,7 +459,10 @@ function skipLateRead(error: unknown, what: string): void {
  * Blocks on background jobs and services the calling agent started, or on
  * the reply to a message it sent this run, or (for a subagent) its live
  * parent's next message. Other agents' work never sustains a wait: a peer
- * owes no message. A reply wait ends once no agent asked can
+ * owes no message. A message that answered an agent's own question may ask
+ * nothing back, so the first wait after it says so and returns. A further
+ * wait can block for the reply until the caller sends a new direct message.
+ * A reply wait ends once no agent asked can
  * still answer soon: each one finished its turn, is blocked on the caller
  * itself (the cycle that would park both sides), is waiting on the user, or
  * is idle with nothing but a message to wake it. A wait that would block on
@@ -455,6 +498,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	readonly loadMode = "essential";
 	readonly intent = "optional";
 	#idle: IdleStreak | undefined;
+	/**
+	 * A stopped peer is reported once per send. An answer can be followed
+	 * up until the caller sends another direct message.
+	 */
+	readonly #replyNotices = new Map<string, ReplyNotice>();
 	/** The top-level interactive session: every result and message starts its next turn, so it ends its turn instead of waiting. */
 	readonly #endTurn: boolean;
 	/** Subagents and `/tan` forks keep waiting while their assignment is blocked. */
@@ -466,6 +514,33 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	constructor(private readonly session: ToolSession) {
 		this.#endTurn = session.tuiTranscript === true;
 		this.#assignmentWait = (session.taskDepth ?? 0) > 0 || session.tanFork === true;
+	}
+
+	/** Record notices only when returned to the caller, including when a wait ends on a turn change. */
+	#noReplyText(replies: PendingReplies): string {
+		const reason = unavailableReplyText(replies, this.#replyNotices);
+		if (replies.answered.length === 0) {
+			return (
+				reason ??
+				"no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own."
+			);
+		}
+		for (const answer of replies.answered) this.#replyNotices.set(answer.to, answer);
+		const peers = idList(replies.answered.map(({ to }) => to));
+		const notice = `your last message to ${peers} answered what they asked, so they owe you no reply. If you asked a question back, call \`wait\` again for the answer.`;
+		return reason ? `${reason}\n${notice}` : notice;
+	}
+
+	#cycleResult(blocked: BlockedOnCaller[], jobs: AsyncJob[]): AgentToolResult<CoordinationDetails> {
+		return {
+			content: [
+				{
+					type: "text",
+					text: `${waitingOnCaller(blocked)}. No job can finish before you act. Answer first, or go on without the results.`,
+				},
+			],
+			details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
+		};
 	}
 
 	get description(): string {
@@ -578,36 +653,30 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Nothing settled to return: service state decides what is left to wait for.
 		if (pendingRefresh) await awaitRefresh(pendingRefresh);
 		const serviceRunning = hasLiveOwnedService(this.session);
-		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
-		if (cycle) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: `${waitingOnCaller([cycle])}, so its job cannot finish before you act. Answer it first, or go on without its result.`,
-					},
-				],
-				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
-			};
-		}
+		// A job without an agent or a service can wake this call independently.
+		const agents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
+		const watchedAgents = !serviceRunning && agents.length === jobs.length ? agents : [];
+		const cycle = messaging && blockedJobs(messaging, watchedAgents);
+		if (cycle) return this.#cycleResult(cycle, jobs);
+		let initialReplies: PendingReplies | undefined;
 		if (waited.length === 0 && !serviceRunning) {
 			const replies: PendingReplies = messaging
-				? pendingReplies(messaging)
-				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
-			if (replies.from.length === 0) {
+				? pendingReplies(messaging, this.#replyNotices)
+				: { from: [], answered: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
+			if (replies.from.length === 0 || replies.answered.length > 0) {
 				// An idle poll, not a failure: `useless` lets compaction elide it and
 				// `noop` feeds the loop guard's empty-poll streak, so repeated empty
 				// polls trip it despite the wait exemption, unless an interrupt (news
 				// for the model) landed meanwhile, the text names an agent asked that
-				// can no longer answer, or an agent waited on is stalled (only the
-				// caller's message wakes it).
+				// can no longer answer or one that owes no reply, or an agent waited on
+				// is stalled (only the caller's message wakes it).
 				const askedStuck = [
 					...replies.blocked.map(({ id }) => id),
 					...replies.onUser,
-					...replies.stopped,
+					...replies.stopped.map(({ to }) => to),
 					...replies.elsewhere,
 				].some(id => id !== replies.parent);
-				const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
+				const news = signal?.aborted || askedStuck || replies.stalled.length > 0 || replies.answered.length > 0;
 				// Jobs whose rows are gone read as missing; say where their results went.
 				const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
 					.filter(record => callStartedAt - record.evictedAt < RECENTLY_EVICTED_MS)
@@ -618,16 +687,35 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					content: [
 						{
 							type: "text",
-							text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
+							text: `Nothing to wait for: ${this.#noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
 						},
 					],
 					details: { op: "wait", jobs: [] },
 					...(news ? {} : { useless: true, noop: true }),
 				};
 			}
+			// The loop delivers a batch together. A message-only wait would hide
+			// earlier results and hold later reads behind its write barrier (#24146).
+			// A nested call in bash/eval is controlled by its program, not the batch.
+			if (!caller && (context?.toolCall?.total ?? 1) > 1) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "No job or service is running. Returning the batch now. Call `wait` alone if you still need a reply.",
+						},
+					],
+					details: { op: "wait", jobs: [] },
+					useless: true,
+					noop: true,
+				};
+			}
+			initialReplies = replies;
 		}
 		return this.#blockUntilWake({
 			jobs,
+			watchedAgents,
+			initialReplies,
 			waited,
 			manager,
 			messaging,
@@ -647,6 +735,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 */
 	async #blockUntilWake(args: {
 		jobs: AsyncJob[];
+		watchedAgents: string[];
+		initialReplies: PendingReplies | undefined;
 		/** See {@link waitedJobs}; `jobs` are its running ones. */
 		waited: AsyncJob[];
 		manager: AsyncJobManagerApi | undefined;
@@ -664,6 +754,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	}): Promise<AgentToolResult<CoordinationDetails>> {
 		const {
 			jobs,
+			watchedAgents,
+			initialReplies,
 			waited,
 			manager,
 			messaging,
@@ -685,11 +777,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
 			});
 		manager?.watchJobs(watchedIds);
-		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
+		const replyWait = messaging !== undefined && initialReplies !== undefined;
 		const span = this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
-		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
 		const asked = initialReplies?.from ?? [];
 		// Only the parent can end this wait, and the caller asked it nothing.
 		const parentOnly = asked.length === 1 && asked[0] === initialReplies?.parent;
@@ -708,13 +799,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// dialog that waits on the user), status change, and end of an asked
 		// agent's turn (after any automatic reply that turn owes has been sent).
 		let noReply: PendingReplies | undefined;
-		const replyGone = Promise.withResolvers<void>();
+		let cycle: BlockedOnCaller[] | undefined;
+		const blocked = Promise.withResolvers<void>();
 		const unsubscribers: Array<() => void> = [];
 		if (replyWait) {
 			const checkReplies = () => {
 				let replies: PendingReplies;
 				try {
-					replies = pendingReplies(messaging);
+					replies = pendingReplies(messaging, this.#replyNotices);
 				} catch (error) {
 					// The next change checks again; the reply wait's window ends it otherwise.
 					skipLateRead(error, "Reply check");
@@ -722,29 +814,46 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				}
 				if (replies.from.length > 0) return;
 				noReply = replies;
-				replyGone.resolve();
+				blocked.resolve();
 			};
 			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
 			unsubscribers.push(messaging.registry.onChange(checkReplies));
 			for (const id of asked) {
 				const session = messaging.registry.get(id)?.session;
 				if (!session) continue;
-				// Every turn settles idle just ahead of its `agent_end`. Unlike `subscribe`, this does not
-				// make an agent homed on another thread stream its whole event feed and view here.
+				// A turn ends its run (`idle`) or leaves it open for background work (`paused`). Unlike `subscribe`,
+				// this does not make an agent homed on another thread stream its whole event feed and view here.
 				unsubscribers.push(
 					session.subscribeRunState(state => {
-						if (state === "idle") void session.waitForIrcReplies().then(checkReplies);
+						if (state === "running") return;
+						// A paused run may owe its eventual output to someone else.
+						// hasQueuedIrcFrom keeps only the actual wakers waiting for it.
+						if (state === "paused") checkReplies();
+						if (!noReply) void session.waitForIrcReplies().then(checkReplies);
 					}),
 				);
 			}
+		} else if (messaging && watchedAgents.length > 0) {
+			// A parent can enter first, before any child starts waiting. Observe
+			// changes for the lifetime of the hold, even with no idle timeout.
+			unsubscribers.push(
+				messaging.registry.awaits.onChange(() => {
+					if (cycle) return;
+					try {
+						cycle = blockedJobs(messaging, watchedAgents);
+						if (cycle) blocked.resolve();
+					} catch (error) {
+						skipLateRead(error, "Job wait cycle check");
+					}
+				}),
+			);
 		}
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, and a reply or parent wait on the agents that can still answer (a
 		// message from one ends it, a promise keeps it going): their own waits
 		// and turn ends read these holds. A bash job or service is another way
 		// out, so such a wait blocks on no one.
-		const watchedAgents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
-		const awaited = replyWait ? asked : !serviceRunning && watchedAgents.length === jobs.length ? watchedAgents : [];
+		const awaited = replyWait ? asked : watchedAgents;
 		const releaseHold = messaging?.registry.awaits.hold(messaging.senderId, awaited, {
 			interruptible: true,
 			message: replyWait,
@@ -794,7 +903,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const otherLegs = [
 				...(busLeg ? [busLeg.then(() => "message" as const)] : []),
 				...(serviceLeg ? [serviceLeg.then(() => "service" as const)] : []),
-				...(replyWait ? [replyGone.promise.then(() => "unanswerable" as const)] : []),
+				...(awaited.length ? [blocked.promise.then(() => "unanswerable" as const)] : []),
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
 			];
@@ -883,6 +992,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// Fresh rows: a worker's job rows are snapshots whose status stays what it was when read. `waited` holds
 				// every member of the waves it covers, so the report can tell which of them are still open.
 				const current = watchedJobs();
+				if (wake === "unanswerable" && cycle && current.every(stillRunning))
+					return this.#cycleResult(cycle, current);
 				const result = buildJobResult(this.session, manager, "wait", current, [], [], {
 					startedAtMs,
 					settledAtEntry,
@@ -947,7 +1058,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						type: "text",
 						text:
 							wake === "unanswerable" && noReply
-								? noReplyText(noReply)
+								? this.#noReplyText(noReply)
 								: "A service finished. Read proc:// for its status and output.",
 					},
 				],

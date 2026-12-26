@@ -53,4 +53,54 @@ describe("IrcBus receivers", () => {
 			error: 'Agent "Remote" has no live session.',
 		});
 	});
+
+	it("pairs a reply sent before the receiver returns with the successfully delivered question", async () => {
+		const registry = new AgentRegistry();
+		const bus = new IrcBus(registry);
+		for (const id of ["A", "B"]) registry.register({ id, displayName: id, kind: "sub", session: null });
+		bus.attachReceiver("A", () => {});
+		bus.attachReceiver("B", async () => {
+			await bus.send({ from: "B", to: "A", body: "main" });
+		});
+		await bus.send({ from: "A", to: "B", body: "which branch?" });
+		expect(bus.unansweredSends("A", 0)).toEqual([]);
+		expect(bus.unansweredSends("B", 0)).toMatchObject([{ to: "A", answer: { lastDirectSeq: expect.any(Number) } }]);
+	});
+
+	it("keeps a follow-up question open when all three deliveries finish in reverse order", async () => {
+		const registry = new AgentRegistry();
+		const bus = new IrcBus(registry);
+		for (const id of ["A", "B"]) registry.register({ id, displayName: id, kind: "sub", session: null });
+		bus.attachReceiver("A", async () => {
+			await bus.send({ from: "A", to: "B", body: "which file?" });
+		});
+		bus.attachReceiver("B", async message => {
+			if (message.body === "which branch?") await bus.send({ from: "B", to: "A", body: "main" });
+		});
+		await bus.send({ from: "A", to: "B", body: "which branch?" });
+		expect(bus.unansweredSends("B", 0)).toEqual([]);
+		expect(bus.unansweredSends("A", 0)).toEqual([
+			{ to: "B", seq: expect.any(Number), sentAt: expect.any(Number), ask: "which file?", promised: false },
+		]);
+	});
+
+	it("does not pair a successful send with a failed delivery still in flight", async () => {
+		const registry = new AgentRegistry();
+		const bus = new IrcBus(registry);
+		for (const id of ["A", "B"]) registry.register({ id, displayName: id, kind: "sub", session: null });
+		const finish = Promise.withResolvers<void>();
+		bus.attachReceiver("A", () => {});
+		bus.attachReceiver("B", async () => {
+			await finish.promise;
+			throw new Error("refused");
+		});
+		const failed = bus.send({ from: "A", to: "B", body: "which branch?" });
+		await bus.send({ from: "B", to: "A", body: "which file?" });
+		expect(bus.unansweredSends("B", 0)).toMatchObject([{ ask: "which file?" }]);
+		finish.resolve();
+		expect((await failed).outcome).toBe("failed");
+		expect(bus.unansweredSends("B", 0)).toEqual([
+			{ to: "A", seq: expect.any(Number), sentAt: expect.any(Number), ask: "which file?", promised: false },
+		]);
+	});
 });

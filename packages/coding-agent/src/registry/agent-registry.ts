@@ -603,8 +603,8 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
-		const unsubscribe = session.subscribeRunState(status => {
-			this.setStatus(id, status, session);
+		const unsubscribe = session.subscribeRunState(state => {
+			if (state !== "paused") this.setStatus(id, state, session);
 		});
 		return unsubscribe;
 	}

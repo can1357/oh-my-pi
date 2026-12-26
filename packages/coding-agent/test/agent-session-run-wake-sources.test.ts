@@ -1,12 +1,17 @@
 /** A run stays open while a child agent or a job of its own can still wake it and ends on its own once nothing can. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { TAN_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "./helpers/agent-session-8";
 
 describe("AgentSession run held open by a child agent or an owned job", () => {
@@ -20,18 +25,22 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 	let bus: IrcBus;
 	/** Holds and open jobs to release once the test ends. */
 	let cleanup: Array<() => void>;
+	/** Runs inside each model call of Main's, before it answers. */
+	let duringTurn: (() => Promise<unknown>) | undefined;
 
 	beforeEach(() => {
 		modelCalls = 0;
 		cleanup = [];
+		duringTurn = undefined;
 		registry = new AgentRegistry();
 		bus = new IrcBus(registry);
 		IrcBus.installGlobal(bus);
 		jobs = new AsyncJobManager({});
 		({ session } = harness.create({
 			mock: {
-				handler: () => {
+				handler: async () => {
 					modelCalls++;
+					await duringTurn?.();
 					return { content: ["Asked the child; waiting for its reply."] };
 				},
 			},
@@ -104,7 +113,7 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		await promptUntilIdle("Ask the child, then wait");
 
 		expect(runEvents).toEqual(["pause:true"]);
-		expect(runStates).toEqual(["running"]);
+		expect(runStates).toEqual(["running", "paused"]);
 		expect(session.isRunActive).toBe(true);
 		expect(session.wakeSources?.agents).toEqual(["Child"]);
 
@@ -113,7 +122,7 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		await session.waitForRunEnd();
 
 		expect(runEvents).toEqual(["pause:true", "end"]);
-		expect(runStates).toEqual(["running", "idle"]);
+		expect(runStates).toEqual(["running", "paused", "idle"]);
 		expect(session.isRunActive).toBe(false);
 	});
 
@@ -135,6 +144,17 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(notice).toContain("`Child`");
 		expect(notice).toContain("waiting for your next message");
 		expect(runEvents).toEqual(["pause:true", "end"]);
+	});
+
+	it("names a child that answered Main's question and waits for its next message", async () => {
+		registerRunningChild();
+		bus.park({ from: "Main", to: "Child", body: "Which file did you pick? Then hold for my go." });
+		bus.park({ from: "Child", to: "Main", body: "auth.ts" });
+		childAwaitsMain();
+		await promptUntilIdle("Hold the child, then stop");
+
+		expect(modelCalls).toBe(2);
+		expect(stallNotices()).toEqual([expect.stringContaining("waiting for your next message")]);
 	});
 
 	it("names children that wait on each other in a ring and on Main once no other child can wake it", async () => {
@@ -174,6 +194,79 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		await promptUntilIdle("Anything else?");
 		expect(modelCalls).toBe(3);
 		expect(stallNotices()).toHaveLength(1);
+	});
+
+	/**
+	 * `Child` asks Main a question, which Main reads in the turn this starts, and blocks in its `wait` for the
+	 * answer; its job keeps Main's run open. `ended` is that wait's result, `received` the messages that ended it,
+	 * `idle` settles once Main is quiet again.
+	 */
+	async function childWaitsForAnswer() {
+		const received: string[] = [];
+		const childSession = {
+			runStartedAt: Date.now(),
+			hasIrcInterrupts: () => false,
+			deliverIrcMessage: async (message: IrcMessage) => received.push(message.body),
+		} as unknown as AgentSessionHandle;
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session });
+		cleanup.push(registry.syncSessionStatus("Main", session));
+		registry.register({ id: "Child", displayName: "Child", kind: "sub", parentId: "Main", session: childSession });
+		registerOpenJob("task", "Child", { id: "Child", agentId: "Child" });
+		bus.park({ from: "Child", to: "Main", body: "Which file should I edit?" });
+		const running = Promise.withResolvers<void>();
+		cleanup.push(session.subscribeRunState(() => running.resolve()));
+		const idle = promptUntilIdle("Answer the child");
+		await running.promise;
+
+		const blocked = Promise.withResolvers<void>();
+		cleanup.push(registry.awaits.onChange(blocked.resolve));
+		const wait = new WaitTool({
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: registry,
+			asyncJobManager: jobs,
+			getAgentId: () => "Child",
+		} as unknown as ToolSession).execute("child-wait", {});
+		await blocked.promise;
+		return { received, idle, ended: withTimeout(wait, 3_000, "Child's wait did not end") };
+	}
+
+	it("tells a child at once that Main's turn ended without the answer it waits for, though the run stays open", async () => {
+		// Main owes the output of this run to another waker, not to Child.
+		const relay = Promise.withResolvers<void>();
+		session.trackIrcReply(relay.promise, ["Peer"]);
+		cleanup.push(relay.resolve);
+		const turn = Promise.withResolvers<void>();
+		duringTurn = () => turn.promise;
+		const { ended } = await childWaitsForAnswer();
+
+		// Main answers in prose, which reaches no one.
+		turn.resolve();
+		expect((await ended).content).toMatchObject([
+			{ text: expect.stringContaining("`Main` finished its turn without replying") },
+		]);
+		expect(session.isRunActive).toBe(true);
+		expect(registry.get("Main")?.status).toBe("running");
+	});
+
+	it("keeps a child waiting for the output relayed to it once the paused run of an agent it woke ends", async () => {
+		// The task executor owes whoever woke a subagent the output of the run that message started.
+		const relay = Promise.withResolvers<void>();
+		session.trackIrcReply(relay.promise, ["Child"]);
+		const turn = Promise.withResolvers<void>();
+		duringTurn = () => turn.promise;
+		const { ended, idle, received } = await childWaitsForAnswer();
+
+		turn.resolve();
+		await idle;
+		expect(runStates).toEqual(["running", "paused"]);
+		// An unrelated wait changes the graph before the task executor relays the output.
+		const release = registry.awaits.hold("Other", ["Peer"], { interruptible: true });
+		release();
+		await Bun.sleep(0);
+		await bus.send({ from: "Main", to: "Child", body: "auth.ts", wakeRelay: true });
+		relay.resolve();
+		expect((await ended).details).toMatchObject({ interrupted: true });
+		expect(received).toEqual(["auth.ts"]);
 	});
 
 	it("names no waiter while a job of Main's own will wake it", async () => {
@@ -299,7 +392,7 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(JSON.stringify(results)).toContain("gate: ALL GREEN");
 		expect(session.isRunActive).toBe(false);
 		expect(runEvents).toEqual(["pause:true", "end"]);
-		expect(runStates).toEqual(["running", "idle"]);
+		expect(runStates).toEqual(["running", "paused", "idle"]);
 	});
 
 	it("ends the paused run when the job it waited on is cancelled", async () => {

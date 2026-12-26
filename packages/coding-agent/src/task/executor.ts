@@ -4283,7 +4283,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				.join("\n\n") || "IRC follow-up";
 		const turnStartTime = Date.now();
 		const relay = Promise.withResolvers<void>();
-		session.trackIrcReply(relay.promise);
+		const wakers = wakeSources(records, id).map(source => source.from);
+		session.trackIrcReply(relay.promise, wakers);
 		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
 		// The parent receives this turn's outcome through an owner-routed job:
 		// ordinary async-result delivery, and what its `wait` blocks on. A
@@ -4291,7 +4292,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
-		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
+		const ownerWoken = ownerId !== undefined && wakers.includes(ownerId);
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.

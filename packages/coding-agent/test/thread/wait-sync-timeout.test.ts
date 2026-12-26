@@ -72,11 +72,16 @@ async function startWorker({ agents = false } = {}): Promise<Started> {
 	return { worker, peer, probe, crashed: crash.promise };
 }
 
-/** A real main-thread session for `id` on a mock model. */
-async function mainSession(id: string): Promise<AgentSession> {
+/** A real main-thread session for `id` on a mock model, which answers once `turn` settles. */
+async function mainSession(id: string, turn?: Promise<void>, asyncJobManager?: AsyncJobManager): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
-	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+	const mock = createMockModel({
+		handler: async () => {
+			await turn;
+			return { content: ["Done"] };
+		},
+	});
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: { model, systemPrompt: ["Test"], tools: [] },
@@ -90,6 +95,7 @@ async function mainSession(id: string): Promise<AgentSession> {
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
+		asyncJobManager,
 		agentId: id,
 	});
 	cleanups.push(async () => {
@@ -100,6 +106,25 @@ async function mainSession(id: string): Promise<AgentSession> {
 }
 
 describe("wait on a worker", () => {
+	it("shows a peer's wait in the worker's proc listing even without an owned job", async () => {
+		const { probe, crashed } = await startWorker({ agents: true });
+		const registry = AgentRegistry.global();
+		const turn = Promise.withResolvers<void>();
+		const session = await mainSession("Peer", turn.promise);
+		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session, status: "running" });
+		const prompting = session.prompt("status?");
+		const release = registry.awaits.hold("Peer", ["Worker"], { interruptible: true, message: true });
+		try {
+			await waitFor(() => session.isStreaming);
+			const listing = await Promise.race([probe("proc"), crashed]);
+			expect(listing).toMatch(/Peer .*waiting on Worker for /);
+		} finally {
+			release();
+			turn.resolve();
+			await prompting;
+		}
+	});
+
 	it(
 		"keeps the worker and finishes the wait when main answers a progress tick's job read late",
 		async () => {
@@ -172,4 +197,28 @@ describe("wait on a worker", () => {
 		},
 		MAIN_STALL_MS + 10_000,
 	);
+
+	it("ends a reply wait once the agent asked on main ends its turn without an answer, though a job holds its run open", async () => {
+		const manager = new AsyncJobManager({});
+		managers.push(manager);
+		const build = Promise.withResolvers<string>();
+		manager.register("bash", "build", () => build.promise, { ownerId: "Peer" });
+		const { probe, crashed } = await startWorker({ agents: true });
+		const registry = AgentRegistry.global();
+		const turn = Promise.withResolvers<void>();
+		const peerSession = await mainSession("Peer", turn.promise, manager);
+		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: peerSession, status: "running" });
+		IrcBus.global().park({ from: "Worker", to: "Peer", body: "which codeword?" });
+		const prompting = peerSession.prompt("status?");
+		await waitFor(() => peerSession.isStreaming);
+
+		const waited = probe("replyWait");
+		await Promise.race([waitFor(() => registry.awaits.blocksOn("Worker", "Peer", 0)), crashed]);
+		turn.resolve();
+		await prompting;
+
+		expect(await Promise.race([waited, crashed])).toContain("`Peer` finished its turn without replying");
+		expect(peerSession.isRunActive).toBe(true);
+		build.resolve("built");
+	});
 });

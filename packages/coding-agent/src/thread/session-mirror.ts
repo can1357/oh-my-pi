@@ -248,7 +248,7 @@ export interface SessionMirrorState {
 	runStartedAt: number | undefined;
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
-	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
+	/** Senders still awaiting a turn or its automatic reply (backs `hasQueuedIrcFrom`). */
 	ircQueuedFrom: string[];
 	isPaused: boolean;
 	streamMessage: AgentMessage | null;
@@ -303,8 +303,11 @@ export type SessionMessagesDelta =
 	| { readonly kind: "append"; readonly messages: AgentMessage[] }
 	| { readonly kind: "replace"; readonly messages: AgentMessage[] };
 
-/** Run-state transition reported by `subscribeRunState`. */
-export type SessionRunState = "running" | "idle";
+/**
+ * Run-state transition reported by `subscribeRunState`: a run opens (`running`), its turn ends while only outside work
+ * (a job, a child agent) can resume it (`paused`; no `running` follows when it does), or it ends (`idle`).
+ */
+export type SessionRunState = "running" | "paused" | "idle";
 
 /** Change to a mirrored session entry list. */
 export type SessionEntriesDelta =
