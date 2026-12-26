@@ -1,6 +1,7 @@
 /** Anthropic on-demand compaction: prefix-only requests, signed replay and failure fallback. */
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	type CompactionPreparation,
@@ -29,6 +30,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -641,6 +643,136 @@ describe("compact() Anthropic native lane", () => {
 				expect(compaction.messages.length).toBeGreaterThan(1);
 				expect(live.messages.slice(0, compaction.messages.length)).toEqual(compaction.messages);
 				expect(JSON.stringify(live).match(/<glyph-tokens>/g)).toHaveLength(1);
+			},
+		);
+	});
+
+	describe.each([
+		{ clock: "equal to", skew: 0 },
+		{ clock: "an hour behind", skew: -HOUR },
+		{ clock: "an hour ahead of", skew: HOUR },
+	])("in a running agent with a gateway clock $clock the local one", ({ skew }) => {
+		const savedAt = Date.now() - 10_000;
+		const keptBatches = (stamped: boolean) =>
+			[
+				skewedReply("k1", savedAt - 90, 0),
+				toolResult("k1", `out ${icon}`, savedAt - 80),
+				skewedReply("k2", savedAt - 70, 0),
+				toolResult("k2", "plain", savedAt - 60),
+			].map(message => (stamped || message.role !== "assistant" ? message : { ...message, completedAt: undefined }));
+		const bash = [user("bash output", savedAt - 50)];
+		const go = user("go", savedAt + 10);
+		const developer: Message = { role: "developer", content: `go ${icon}`, timestamp: savedAt + 10 };
+		test.each([
+			{ history: "completed kept replies, then a tool call", kept: keptBatches(true), ask: go, calls: true },
+			{ history: "completed kept replies, then an answer", kept: keptBatches(true), ask: go, calls: false },
+			{ history: "kept replies without completedAt", kept: keptBatches(false), ask: go, calls: true },
+			{ history: "no kept reply, then a tool call", kept: bash, ask: user(`go ${icon}`, savedAt + 10), calls: true },
+			{ history: "no kept reply, then an answer", kept: bash, ask: user(`go ${icon}`, savedAt + 10), calls: false },
+			{
+				history: "a prompt from before the summary",
+				kept: bash,
+				ask: user(`go ${icon}`, savedAt - 10),
+				calls: false,
+			},
+			{ history: "a developer message", kept: bash, ask: developer, calls: false },
+		])(
+			"sends the same messages in the run, at the next prompt and to compaction: $history",
+			async ({ kept, ask, calls }) => {
+				const model = makeModel();
+				const bodies: Array<{ messages: unknown[] }> = [];
+				const fetch: ai.FetchImpl = async (_input, init) => {
+					// A cache breakpoint follows the end of each request and turns the string it lands on into a block.
+					bodies.push(
+						JSON.parse(requestBodyText(init) ?? "{}", (key, value) => {
+							if (key === "cache_control") return undefined;
+							return key === "content" && typeof value === "string" ? [{ type: "text", text: value }] : value;
+						}),
+					);
+					return new Response(
+						JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "no" } }),
+						{ status: 400 },
+					);
+				};
+				const previous = { content: "summary", signature: "sig", exactTail: true as const };
+				let replies = 0;
+				const agent = new Agent({
+					initialState: {
+						model,
+						systemPrompt: ["plain"],
+						tools: [
+							{
+								name: "read",
+								label: "Read",
+								description: "reads",
+								parameters: type({}),
+								execute: async () => ({ content: [{ type: "text", text: "new" }] }),
+							},
+						],
+						messages: [
+							{
+								role: "user",
+								content: "summary",
+								providerPayload: { type: "anthropicCompaction", provider: "anthropic", ...previous },
+								timestamp: savedAt,
+							},
+							...kept,
+						],
+					},
+					streamFn: async (requestModel, context) => {
+						await ai.streamSimple(requestModel, context, { apiKey: "sk-ant-test", fetch }).result();
+						const id = `n${++replies}`;
+						const { completedAt: _local, ...message } = skewedReply(
+							id,
+							Date.now(),
+							skew,
+							calls && replies === 1 ? undefined : "text",
+						);
+						const stream = new AssistantMessageEventStream();
+						stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+						return stream;
+					},
+				});
+				// A session stamps the emitted copy, which the agent keeps for the next prompt.
+				agent.subscribe(event => {
+					if (event.type === "message_end" && event.message.role === "assistant")
+						event.message.completedAt = Date.now();
+				});
+				agent.followUp(user("follow-up", Date.now()));
+				await agent.prompt(ask);
+				await agent.prompt(user("next", Date.now()));
+
+				expect(bodies).toHaveLength(calls ? 4 : 3);
+				for (const [index, body] of bodies.entries()) {
+					expect(JSON.stringify(body).match(/<glyph-tokens>/g)).toHaveLength(1);
+					const earlier = bodies[index - 1]?.messages ?? [];
+					expect(body.messages.slice(0, earlier.length)).toEqual(earlier);
+				}
+
+				// A compaction that keeps the run's second reply summarizes exactly what its request sent.
+				const history = agent.state.messages.slice(1);
+				const cut = history.findIndex(
+					message =>
+						message.role === "assistant" &&
+						message.content.some(block => block.type === "text" && block.text === "n2"),
+				);
+				const live = bodies[1]!;
+				await compact(
+					makePreparation({
+						messagesToSummarize: history.slice(0, cut),
+						recentMessages: history.slice(cut),
+						recentEntryIds: history.slice(cut).map((_, index) => `kept-${index + 1}`),
+						...previousSigned(previous, savedAt),
+					}),
+					model,
+					"sk-ant-test",
+					undefined,
+					undefined,
+					{ fetch, remoteSystemPrompt: ["plain"] },
+				).catch(() => undefined);
+				const compaction = bodies[calls ? 4 : 3];
+				expect(compaction).toHaveProperty("compaction");
+				expect(compaction?.messages).toEqual(live.messages);
 			},
 		);
 	});

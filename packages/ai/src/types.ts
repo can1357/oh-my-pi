@@ -2027,7 +2027,7 @@ export interface AssistantMessage {
 	timestamp: number; // Unix timestamp in milliseconds
 	duration?: number; // Request duration in milliseconds
 	ttft?: number; // Time to first token in milliseconds
-	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the session at message_end so prompt→yield timing never depends on provider-reported duration. */
+	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the agent loop on the reply it sends again and by the session at message_end, so neither prompt→yield timing nor request building depends on a provider's clock. */
 	completedAt?: number;
 	/** Retries the provider made on its own before this response, oldest first; stamped by the session at message_end. */
 	providerRetries?: ProviderRetry[];

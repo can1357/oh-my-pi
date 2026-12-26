@@ -1823,7 +1823,7 @@ async function runLoopBody(
 					message = snapshotAssistantMessage(message);
 					currentContext.messages.push(message);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
-					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+					endReply(stream, message);
 				}
 				newMessages.push(message);
 
@@ -2785,7 +2785,7 @@ async function streamAssistantResponse(
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
-						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
+						endReply(stream, finalMessage);
 						await finishChat(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
@@ -3050,7 +3050,7 @@ async function streamAssistantResponse(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
-				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
+				endReply(stream, trailing);
 				await finishChat(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
@@ -3209,6 +3209,16 @@ export function abortReasonText(signal: AbortSignal | undefined): string {
 	return toolScopedAbortReason(signal)?.message ?? AIError.callerAbortReason(signal) ?? "Request was aborted";
 }
 
+/**
+ * Ends a reply the loop keeps in its context. Its local completion time goes on that copy too, not only on the
+ * emitted one a session saves: `timestamp` can come from a gateway's clock, and a request that judged the reply
+ * by it would differ from the next prompt's, which is built from the saved copy (see `applyGlyphCodec`).
+ */
+function endReply(stream: EventStream<AgentEvent, AgentMessage[]>, message: AssistantMessage): void {
+	message.completedAt = Date.now();
+	stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+}
+
 function emitAbortedAssistantMessage(
 	partialMessage: AssistantMessage | null,
 	addedPartial: boolean,
@@ -3261,7 +3271,7 @@ function emitAbortedAssistantMessage(
 		context.messages.push(abortedMessage);
 		stream.push({ type: "message_start", message: snapshotAssistantMessage(abortedMessage) });
 	}
-	stream.push({ type: "message_end", message: snapshotAssistantMessage(abortedMessage) });
+	endReply(stream, abortedMessage);
 	return abortedMessage;
 }
 
