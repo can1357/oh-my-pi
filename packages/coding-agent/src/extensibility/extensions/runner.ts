@@ -126,6 +126,7 @@ import type {
 	ShortcutConflict,
 	TodoBackendChange,
 	TodoBackendDefinition,
+	FinalToolCallEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolRegistrationListener,
@@ -506,6 +507,7 @@ const MAX_PENDING_MCP_NOTIFICATIONS = 100;
 type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| UserBashEvent
 	| ContextEvent
@@ -2405,6 +2407,7 @@ export class ExtensionRunner {
 								this.#uiForOwner(ctx.ui, ext.resolvedPath),
 								handlerSignal,
 								event.type === "tool_call" ||
+									event.type === "tool_call_final" ||
 									event.type === TODO_APPLY_EVENT ||
 									SESSION_BEFORE_EVENTS[event.type] === true
 									? budget
@@ -2785,7 +2788,9 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * Emit a `tool_call` event to every subscribed extension before the tool executes.
+	 * `tool_call` handlers can revise the input and contribute passive context before approval.
+	 * `tool_call_final` handlers can only veto dispatch after approval. Each sees its own copy
+	 * of the final event; the runner ignores all non-blocking results.
 	 *
 	 * Each handler is bounded by `extensionHandlers.toolCallTimeoutMs` (default
 	 * 30s). This matches the timeout policy already applied to `emitToolResult` and every
@@ -2802,7 +2807,7 @@ export class ExtensionRunner {
 	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner.
 	 */
 	async emitToolCall(
-		event: ToolCallEvent,
+		event: ToolCallEvent | FinalToolCallEvent,
 		signal?: AbortSignal,
 		agent?: ExtensionAgentIdentity,
 	): Promise<ToolCallEventResult | undefined> {
@@ -2814,14 +2819,16 @@ export class ExtensionRunner {
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
 
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("tool_call");
+		// A suspension during an asynchronous final check must not skip the next veto.
+		const extensions = event.type === "tool_call_final" ? this.extensions.slice() : this.extensions;
+		for (const ext of extensions) {
+			const handlers = ext.handlers.get(event.type);
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
 				const handlerResult = (await this.#runHandlerWithTimeout(
 					handler,
-					event,
+					event.type === "tool_call_final" ? structuredClone(event) : event,
 					ctx,
 					ext,
 					timeoutMs,
@@ -2839,6 +2846,7 @@ export class ExtensionRunner {
 				if (handlerResult.block) {
 					return handlerResult;
 				}
+				if (event.type === "tool_call_final") continue;
 				const { additionalContext: _context, input: _input, ...controlResult } = handlerResult;
 				accumulateToolCallResult(aggregated, handlerResult);
 				result = controlResult;
