@@ -88,7 +88,6 @@ import type {
 	ToolCall,
 	ToolChoice,
 	ToolResultMessage,
-	Usage,
 	UsageReport,
 	UsageResetCredit,
 } from "@oh-my-pi/pi-ai";
@@ -645,6 +644,7 @@ import {
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
+	type ModelUsageEntry,
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
@@ -1029,7 +1029,7 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
-	/** Prompt tokens the entry holds: the reply's, or those of a later refresh that wrote it again. */
+	/** Most prompt tokens the reply or a later refresh of it had cached: what a side turn must read to show it all is. */
 	cachedTokens: number;
 	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
@@ -1070,21 +1070,34 @@ function requestedModelId(reply: AssistantMessage): string {
 	return fallback?.type === "fallback" ? fallback.from.model : reply.model;
 }
 
-/** Applies one recorded outcome. Overlapping requests land out of send order, so an older outcome never replaces a newer one. */
-function applyCacheRefresh(observed: BranchPromptCacheObservation, refresh: CacheRefreshOutcome, usage: Usage): void {
-	if (refresh.sentAt < observed.outcomeAt) return;
+/** `purpose` of a warm refresh's usage record. */
+const CACHE_WARM_USAGE_PURPOSE = "cache-warm";
+
+/**
+ * Applies one recorded outcome. Overlapping requests land out of send order, so an older outcome never replaces a newer
+ * one, and of two sent at once the miss stands.
+ */
+function applyCacheRefresh(
+	observed: BranchPromptCacheObservation,
+	{ purpose, usage }: ModelUsageEntry,
+	{ sentAt, hit }: CacheRefreshOutcome,
+): void {
+	// Only a refresh replays the bare prompt; a side turn's counts include its own suffix.
+	if (purpose.startsWith(CACHE_WARM_USAGE_PURPOSE)) {
+		observed.cachedTokens = Math.max(observed.cachedTokens, usage.cacheRead + usage.cacheWrite);
+	}
 	// A refresh that wrote the prefix again left it cached from its send, as a hit does.
-	const cached = refresh.hit || usage.cacheWrite > 0;
-	if (cached && !refresh.hit) observed.cachedTokens = usage.cacheRead + usage.cacheWrite;
-	observed.outcomeAt = refresh.sentAt;
-	observed.warmedAt = cached ? refresh.sentAt : 0;
+	const cached = hit || usage.cacheWrite > 0;
+	if (sentAt < observed.outcomeAt || (sentAt === observed.outcomeAt && cached && observed.refreshMissed)) return;
+	observed.outcomeAt = sentAt;
+	observed.warmedAt = cached ? sentAt : 0;
 	observed.refreshMissed = !cached;
 }
 
 /**
  * Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left.
- * A side turn's usage hangs off the leaf it read, so one that settled after the leaf moved on sits beside the branch;
- * `childrenOf` finds it, and its outcome counts from the entry it read up to.
+ * A side turn's usage hangs off the leaf it read, so one that settled after the leaf moved on sits beside the branch,
+ * maybe behind other usage; `childrenOf` finds it, and its outcome counts from the entry it read up to.
  */
 function scanBranchPromptCache(
 	scan: BranchPromptCacheScan,
@@ -1094,8 +1107,11 @@ function scanBranchPromptCache(
 	for (let index = scan.scanned; index < branch.length; index++) {
 		const entry = branch[index]!;
 		foldBranchPromptCacheEntry(scan, entry);
-		for (const child of childrenOf(entry.id)) {
-			if (child.type === "model_usage" && child !== branch[index + 1]) foldBranchPromptCacheEntry(scan, child);
+		const beside = childrenOf(entry.id).filter(child => child !== branch[index + 1]);
+		for (let child = beside.pop(); child; child = beside.pop()) {
+			if (child.type !== "model_usage") continue;
+			foldBranchPromptCacheEntry(scan, child);
+			beside.push(...childrenOf(child.id));
 		}
 	}
 	scan.scanned = branch.length;
@@ -1116,7 +1132,7 @@ function foldBranchPromptCacheEntry(scan: BranchPromptCacheScan, entry: SessionE
 	// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
 	if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
 		const observed = scan.byModel.get(cacheModelKey(entry.provider, entry.model)) ?? scan.observation;
-		if (observed) applyCacheRefresh(observed, entry.cacheRefresh, entry.usage);
+		if (observed) applyCacheRefresh(observed, entry, entry.cacheRefresh);
 		return;
 	}
 	if (entry.type !== "message" || entry.message.role !== "assistant") return;
@@ -8016,13 +8032,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Follows a side turn about to replay the conversation on `model`, against the same entry
 	 * {@link getPromptCacheStatus} reports: the live one, or what the branch's saved reply cached when this process has
-	 * not sent the transcript on screen (a reopened session, a branch switch).
+	 * no entry for the transcript on screen (a reopened session, a branch switch). Nothing when the next request would
+	 * differ from the live entry's for another reason, as the side turn does too.
 	 */
 	#trackSideTurnCache(model: Model): SideTurnCacheObserver | undefined {
-		if (!this.#cacheWarmer) return undefined;
-		if (this.#promptCacheArmSessionId === this.sessionManager.getSessionId()) {
-			const live = this.#cacheWarmer.confirmedEntryFor(wireModelKey(model));
-			if (live?.change?.kind !== "history") return this.#cacheWarmer.trackSideTurn(model);
+		const warmer = this.#cacheWarmer;
+		if (!warmer) return undefined;
+		if (warmer.confirmedEntry && this.#promptCacheArmSessionId === this.sessionManager.getSessionId()) {
+			const change = warmer.confirmedEntryFor(wireModelKey(model))?.change;
+			if (change === undefined) return warmer.trackSideTurn(model);
+			if (change.kind !== "history") return undefined;
 		}
 		const observed = this.#branchPromptCacheScanned().byModel.get(cacheModelKey(model.provider, model.id));
 		if (!observed || observed.compacted) return undefined;
@@ -8442,7 +8461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			this.sessionManager.appendModelUsage(
 				{
-					purpose: extensionOverride ? "cache-warm:extension-override" : "cache-warm",
+					purpose: extensionOverride ? `${CACHE_WARM_USAGE_PURPOSE}:extension-override` : CACHE_WARM_USAGE_PURPOSE,
 					api: message.api,
 					provider: message.provider,
 					model: message.model,

@@ -641,7 +641,7 @@ export class CacheWarmer {
 			ttlMs: promptCacheTtlMs(entry.model, entry.tier),
 			...(heldUntil !== undefined ? { keptAliveUntil: heldUntil } : {}),
 			change,
-			refreshMissed: entry.missedAt !== undefined && entry.missedAt > entry.touchedAt,
+			refreshMissed: entry.missedAt !== undefined && entry.missedAt >= entry.touchedAt,
 			promptTokens: entry.promptTokens ?? 0,
 		};
 	}

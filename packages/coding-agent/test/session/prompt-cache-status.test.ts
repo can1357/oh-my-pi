@@ -222,6 +222,7 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 
 			// A side turn that then reads the whole entry shows it is cached after all.
+			vi.advanceTimersByTime(1_000);
 			const readAt = await recap(100_000);
 			expectStatus(readAt, { state: "warm", touchedAt: readAt });
 		});
@@ -290,6 +291,50 @@ describe("AgentSession prompt-cache status", () => {
 			await recap(50_000);
 			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 			const readAt = await recap(100_000);
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
+		});
+
+		it("credits no entry when the transcript and another request setting both changed", async () => {
+			user();
+			const sentAt = send();
+			session.agent.replaceMessages(session.messages.map(message => ({ ...message })));
+			cfgProvidersCacheRetention.override(settings, "none");
+			vi.advanceTimersByTime(200_000);
+			await recap(100_000);
+			cfgProvidersCacheRetention.override(settings, "short");
+			expect(warmer.confirmedEntry?.touchedAt).toBe(sentAt);
+		});
+
+		it("lets a miss stand against a side turn sent at the same moment", async () => {
+			session.setCacheWarmingMode("idle");
+			send();
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(REFRESH_DELAY_MS - 1_000);
+			const response = Promise.withResolvers<void>();
+			const slot = Promise.withResolvers<void>();
+			sideGate = slot.promise;
+			sideResponseGate = response.promise;
+			const side = recap(50_000);
+			refreshUsage = usage({});
+			await tick(0);
+			vi.advanceTimersByTime(1_000);
+			slot.resolve();
+			await tick(0);
+			response.resolve();
+			await side;
+			const missed = { state: "cold", reason: { kind: "refresh-missed" } };
+			expectStatus(Date.now(), missed);
+			reopen();
+			expectStatus(Date.now(), missed);
+		});
+
+		it("measures a side turn against the saved reply when the first request confirmed nothing", async () => {
+			const sentAt = Date.now();
+			append(usage({ cacheWrite: 50_000 }));
+			session.startCacheWarming(model, { messages: [] }, { cacheRetention: "short" });
+			warmer.onResponse({ ...reply(model, usage({})), stopReason: "error" });
+			vi.advanceTimersByTime(200_000);
+			const readAt = await recap(50_000);
 			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
 		});
 
@@ -569,26 +614,40 @@ describe("AgentSession prompt-cache status", () => {
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 
-		it("measures a side turn against what a later refresh wrote", async () => {
-			append(usage({ cacheWrite: 50_000 }));
+		const recordRefresh = (refreshed: Usage, cacheRefresh: { sentAt: number; hit: boolean }) => {
 			const { api, provider, id } = model;
 			const sm = session.sessionManager;
-			const rewrittenAt = Date.now();
 			sm.appendModelUsage(
-				{
-					purpose: "cache-warm",
-					api,
-					provider,
-					model: id,
-					usage: usage({ cacheRead: 50_000, cacheWrite: 50_000 }),
-					stopReason: "stop",
-					cacheRefresh: { sentAt: rewrittenAt, hit: false },
-				},
+				{ purpose: "cache-warm", api, provider, model: id, usage: refreshed, stopReason: "stop", cacheRefresh },
 				{ sessionId: sm.getSessionId(), parentId: sm.getLeafId() },
 			);
+		};
+
+		it.each([
+			{ name: "read", refreshed: usage({ cacheRead: 100_000 }), hit: true, sentAgo: 0 },
+			{ name: "wrote", refreshed: usage({ cacheRead: 50_000, cacheWrite: 50_000 }), hit: false, sentAgo: 0 },
+			// Settled after a newer outcome, so it sets the size but not the time.
+			{ name: "wrote before a newer hit", refreshed: usage({ cacheWrite: 100_000 }), hit: false, sentAgo: 10_000 },
+		])("measures a side turn against what a later refresh $name", async ({ refreshed, hit, sentAgo }) => {
+			append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(20_000);
+			const lastAt = Date.now();
+			if (sentAgo) await recap(50_000);
+			recordRefresh(refreshed, { sentAt: lastAt - sentAgo, hit });
 			vi.advanceTimersByTime(200_000);
 			await recap(50_000);
-			expectStatus(rewrittenAt + SHORT_TTL_MS, expired(rewrittenAt + SHORT_TTL_MS));
+			expectStatus(lastAt + SHORT_TTL_MS, expired(lastAt + SHORT_TTL_MS));
+		});
+
+		it("still counts a miss recorded behind a hit after moving back to the reply", async () => {
+			append(usage({ cacheWrite: 50_000 }));
+			const replyId = session.sessionManager.getLeafId()!;
+			vi.advanceTimersByTime(200_000);
+			await recap(50_000);
+			vi.advanceTimersByTime(70_000);
+			recordRefresh(usage({}), { sentAt: Date.now(), hit: false });
+			session.sessionManager.branch(replyId);
+			expectStatus(Date.now() + 1, { state: "cold", reason: { kind: "refresh-missed" } });
 		});
 
 		it("counts a side turn sent before the first main request", async () => {
