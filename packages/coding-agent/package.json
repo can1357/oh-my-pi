@@ -68,6 +68,14 @@
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
 		},
+		"./auto-thinking": {
+			"types": "./src/auto-thinking/classifier.ts",
+			"import": "./src/auto-thinking/classifier.ts"
+		},
+		"./auto-thinking/*": {
+			"types": "./src/auto-thinking/*.ts",
+			"import": "./src/auto-thinking/*.ts"
+		},
 		"./autolearn/settings": {
 			"types": "./src/autolearn/settings.ts",
 			"import": "./src/autolearn/settings.ts"
