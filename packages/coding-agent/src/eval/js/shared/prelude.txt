@@ -264,17 +264,26 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	};
 
 	class EvalHandle {
-		constructor(kind, id, schema) {
+		constructor(kind, id, schema, generation, jobId) {
 			this.kind = kind;
 			this.id = id;
 			this._schema = schema;
 			this._result = HANDLE_UNSET;
 			this._error = HANDLE_UNSET;
+			this._generation = Number.isInteger(generation) && generation >= 0 ? generation : undefined;
+			this._jobId = typeof jobId === "string" && jobId.length > 0 ? jobId : undefined;
+		}
+
+		_ref() {
+			const id = this._jobId ?? this.id;
+			return this._generation === undefined
+				? { kind: this.kind, id }
+				: { kind: this.kind, id, generation: this._generation };
 		}
 
 		async status() {
 			const snapshot = await globalThis.__omp_call_tool__("__status__", {
-				item: { kind: this.kind, id: this.id },
+				item: this._ref(),
 			});
 			return snapshot?.status ?? "failed";
 		}
@@ -292,15 +301,15 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 
 		async cancel() {
 			const result = await globalThis.__omp_call_tool__("__cancel__", {
-				item: { kind: this.kind, id: this.id },
+				item: this._ref(),
 			});
 			return Boolean(result?.cancelled);
 		}
 	}
 
 	class AgentHandle extends EvalHandle {
-		constructor(id, agentName, schema) {
-			super("agent", id, schema);
+		constructor(id, agentName, schema, generation, jobId) {
+			super("agent", id, schema, generation, jobId);
 			this.agent = agentName;
 			this.handle = `agent://${id}`;
 		}
@@ -445,7 +454,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			} else if (handle._result !== HANDLE_UNSET) {
 				results[index] = handle._result;
 			} else {
-				pending.push({ kind: handle.kind, id: handle.id });
+				pending.push(handle._ref());
 				pendingIndexes.push(index);
 			}
 		}
@@ -456,6 +465,16 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			const response = await globalThis.__omp_call_tool__("__wait__", args);
 			const snapshots = Array.isArray(response?.items) ? response.items : [];
 			if (snapshots.length !== pending.length) throw new Error("wait() returned an incomplete handle result");
+			const generations = Array.isArray(response?.generations) ? response.generations : undefined;
+			if (generations) {
+				for (let offset = 0; offset < pendingIndexes.length; offset++) {
+					const generation = generations[offset];
+					const handle = items[pendingIndexes[offset]];
+					if (Number.isInteger(generation) && generation >= 0 && handle._generation === undefined) {
+						handle._generation = generation;
+					}
+				}
+			}
 			let timeoutError;
 			for (let offset = 0; offset < pendingIndexes.length; offset++) {
 				const index = pendingIndexes[offset];
@@ -651,7 +670,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			);
 			const result = await globalThis.__omp_call_tool__("__agent__", { prompt, ...options });
 			if (!result || typeof result.id !== "string") throw new Error("agent() did not return a handle");
-			return new AgentHandle(result.id, result.agent, options.schema);
+			return new AgentHandle(result.id, result.agent, options.schema, result.generation, result.jobId);
 		})();
 		return new PendingHandle(promise);
 	};

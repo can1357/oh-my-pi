@@ -10,11 +10,14 @@ import {
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { AsyncJobManager } from "../../src/async";
+import { runEvalCancel, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
 import { createHelpers } from "../../src/eval/js/shared/helpers";
 import { callSessionTool } from "../../src/eval/js/tool-bridge";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { loadPrelude, type PreludeBridge } from "../helpers/prelude-sandbox";
+import { fileToolSession } from "../helpers/Ucodingagen26";
 
 /** Host side of the helpers' text writes, without a session to journal them. */
 async function writeText(file: string, text: string): Promise<void> {
@@ -236,6 +239,181 @@ describe("eval js wait() timeout (issue #12549)", () => {
 				raiseErrors: false,
 			},
 		});
+	});
+
+	it("returns settled turn-1 results when a keep-alive agent reactivates while a sibling is still running", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
+			const releaseFirst = Promise.withResolvers<string>();
+			const releaseSecond = Promise.withResolvers<string>();
+			const releaseTurn2 = Promise.withResolvers<string>();
+			manager.register("task", "first", () => releaseFirst.promise, {
+				id: "first",
+				ownerId: "Main",
+				agentId: "first",
+			});
+			manager.register("task", "second", () => releaseSecond.promise, {
+				id: "second",
+				ownerId: "Main",
+				agentId: "second",
+			});
+			const firstTurn1 = manager.getJob("first")!;
+			const waitEntered = Promise.withResolvers<void>();
+
+			let spawned = 0;
+			const ids = ["first", "second"];
+			const { run } = prelude({
+				__agent__: () => ({ id: ids[spawned++]!, agent: "task" }),
+				__wait__: args => {
+					waitEntered.resolve();
+					return runEvalWait(args, { session });
+				},
+			});
+
+			const cellPromise = run(
+				'Promise.all([agent("first"), agent("second")]).then(([a, b]) => wait([a, b], { raiseErrors: false }))',
+			);
+			await waitEntered.promise;
+			releaseFirst.resolve("turn-1");
+			await firstTurn1.promise;
+			manager.evictCompletedJobs({ ownerId: "Main" });
+			manager.register("task", "first", () => releaseTurn2.promise, {
+				id: "first",
+				ownerId: "Main",
+				agentId: "first",
+			});
+			releaseSecond.resolve("second-done");
+
+			expect(await cellPromise).toEqual(["turn-1", "second-done"]);
+			expect(manager.isJobResultConsumed("second")).toBe(true);
+			expect(manager.isDeliverySuppressed("first")).toBe(false);
+			releaseTurn2.resolve("turn-2");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it.each(["fast-first", "slow-first"] as const)(
+		"keeps the original assignment's answer on retry after timeout, eviction, and id reuse (%s)",
+		async order => {
+			const manager = new AsyncJobManager({});
+			try {
+				const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
+				const releaseSlow = Promise.withResolvers<string>();
+				manager.register("task", "fast", async () => "turn-1", {
+					id: "fast",
+					ownerId: "Main",
+					agentId: "fast",
+				});
+				manager.register("task", "slow", () => releaseSlow.promise, {
+					id: "slow",
+					ownerId: "Main",
+					agentId: "slow",
+				});
+				await manager.getJob("fast")?.promise;
+
+				let spawned = 0;
+				const ids = ["fast", "slow"];
+				const { calls, run } = prelude({
+					__agent__: () => ({ id: ids[spawned++]!, agent: "task" }),
+					__wait__: args => runEvalWait(args, { session }),
+					__status__: args => runEvalStatus(args, { session }),
+					__cancel__: args => runEvalCancel(args, { session }),
+				});
+
+				await run(
+					'Promise.all([agent("fast"), agent("slow")]).then(([f, s]) => { globalThis.f = f; globalThis.s = s; })',
+				);
+				const pair = order === "fast-first" ? "[globalThis.f, globalThis.s]" : "[globalThis.s, globalThis.f]";
+				await expect(run(`wait(${pair}, { timeout: 0 })`)).rejects.toThrow("agent handle slow is still running");
+
+				// After eviction, reuse "fast" for a follow-up assignment and finish both.
+				expect(manager.evictCompletedJobs({ ownerId: "Main" })).toBe(1);
+				manager.register("task", "fast", async () => "turn-2", {
+					id: "fast",
+					ownerId: "Main",
+					agentId: "fast",
+				});
+				await manager.getJob("fast")?.promise;
+				releaseSlow.resolve("slow-done");
+				await manager.getJob("slow")?.promise;
+
+				const retried = await run(`wait(${pair})`);
+				expect(retried).toEqual(order === "fast-first" ? ["turn-1", "slow-done"] : ["slow-done", "turn-1"]);
+				const waitCalls = calls.filter(call => call.name === "__wait__");
+				expect(waitCalls).toHaveLength(2);
+				expect((waitCalls[1]!.args as { items: Array<{ id: string }> }).items.map(item => item.id)).toEqual([
+					"slow",
+				]);
+				expect(manager.isJobResultConsumed("slow")).toBe(true);
+				expect(manager.isJobResultConsumed("fast")).toBe(false);
+				expect(manager.isDeliverySuppressed("fast")).toBe(false);
+
+				// Even while a third turn is running under the same id, the original handle still reflects turn 1.
+				manager.evictCompletedJobs({ ownerId: "Main" });
+				const releaseTurn3 = Promise.withResolvers<string>();
+				manager.register("task", "fast", () => releaseTurn3.promise, {
+					id: "fast",
+					ownerId: "Main",
+					agentId: "fast",
+				});
+				expect(await run("globalThis.f.status()")).toBe("completed");
+				expect(await run("globalThis.f.cancel()")).toBe(false);
+				expect(manager.getJob("fast")?.status).toBe("running");
+				releaseTurn3.resolve("turn-3");
+			} finally {
+				await manager.dispose();
+			}
+		},
+	);
+
+	it("controls the registered jobId while keeping the agent name for handle links and messages", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
+			const releaseFollowUp = Promise.withResolvers<string>();
+			const releaseSecond = Promise.withResolvers<string>();
+			manager.register("task", "Review", () => releaseFollowUp.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review",
+			});
+			const secondJobId = manager.register("task", "Review-2", () => releaseSecond.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review-2",
+			});
+			expect(secondJobId).toBe("Review-2-2");
+			const secondGen = manager.getJob(secondJobId)!.generation;
+			const messages: Array<Record<string, unknown>> = [];
+
+			const { run } = prelude({
+				__agent__: () => ({ id: "Review-2", agent: "task", jobId: secondJobId, generation: secondGen }),
+				__status__: args => runEvalStatus(args, { session }),
+				__cancel__: args => runEvalCancel(args, { session }),
+				__wait__: args => runEvalWait(args, { session }),
+				write: args => {
+					messages.push(args);
+					return { text: "sent" };
+				},
+			});
+
+			const summary = await run(`(async () => {
+				const h = await agent("second", { label: "Review" });
+				await h.send("note");
+				const cancelled = await h.cancel();
+				return { id: h.id, handle: h.handle, cancelled, status: await h.status() };
+			})()`);
+			expect(summary).toEqual({ id: "Review-2", handle: "agent://Review-2", cancelled: true, status: "cancelled" });
+			expect(messages).toEqual([{ path: "agent://Review-2", content: "note", i: "Messaging agent" }]);
+			expect(manager.getJob("Review-2")?.status).toBe("running");
+			expect(manager.getJob("Review-2-2")?.status).toBe("cancelled");
+			releaseSecond.resolve("stopped");
+			releaseFollowUp.resolve("follow-up-done");
+		} finally {
+			await manager.dispose();
+		}
 	});
 });
 

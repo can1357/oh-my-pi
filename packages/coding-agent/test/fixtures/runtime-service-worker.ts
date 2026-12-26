@@ -1,16 +1,18 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	type AsyncJob,
 	type AsyncJobManagerApi,
 	type AsyncJobRunResult,
 } from "../../src/async/job-manager";
 import { LineJournal, runJobOutputs } from "../../src/async/job-output";
 import { Settings } from "../../src/config/settings";
-import { runEvalWait } from "../../src/eval/handle-bridge";
+import { runEvalCancel, runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
 import { TextTap } from "../../src/job-widgets/text-tap";
 import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { CostCapError, type CostGateApi } from "../../src/session/cost-gate";
+import { yieldQueueStaleMessage } from "../../src/session/yield-queue";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
@@ -38,6 +40,23 @@ const bodies = new Map<string, Body>();
 const deliveries: unknown[] = [];
 const events: unknown[] = [];
 const waitStarts = new Map<string, PromiseWithResolvers<void>>();
+const heldJobs = new Map<string, AsyncJob>();
+const parkedReceipts = new Map<string, PromiseWithResolvers<void>>();
+const parkedSignals = new Map<string, PromiseWithResolvers<void>>();
+
+function parkedKey(jobId: string, generation: number | undefined): string {
+	return `${jobId}:${generation ?? "none"}`;
+}
+
+function parkedSignal(jobId: string, generation: number | undefined): PromiseWithResolvers<void> {
+	const key = parkedKey(jobId, generation);
+	let signal = parkedSignals.get(key);
+	if (!signal) {
+		signal = Promise.withResolvers<void>();
+		parkedSignals.set(key, signal);
+	}
+	return signal;
+}
 
 function waitStart(id: string): PromiseWithResolvers<void> {
 	let started = waitStarts.get(id);
@@ -170,6 +189,105 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			await waitStart(String(args[0])).promise;
 			return true;
 		}
+		case "holdJob": {
+			const jobs = manager(args[0]);
+			const id = String(args[1]);
+			const job = jobs.getJob(id);
+			if (!job) return null;
+			heldJobs.set(id, job);
+			return job.generation;
+		}
+		case "awaitHeldJob": {
+			const id = String(args[0]);
+			const job = heldJobs.get(id);
+			if (!job) return null;
+			heldJobs.delete(id);
+			await job.promise;
+			return { status: job.status, resultText: job.resultText };
+		}
+		case "evalCancel": {
+			const jobs = manager(args[0]);
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: Settings.isolated(),
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getAgentId: () => String(args[1]),
+				asyncJobManager: jobs,
+			};
+			const generation = typeof args[3] === "number" ? args[3] : undefined;
+			const prevDesc = Object.getOwnPropertyDescriptor(jobs, "cancel");
+			const originalCancel = jobs.cancel.bind(jobs);
+			const cancelArgs: Array<{ id: string; ownerId: string | undefined; generation: number | undefined }> = [];
+			jobs.cancel = (id, filter, expectedGeneration) => {
+				cancelArgs.push({ id, ownerId: filter?.ownerId, generation: expectedGeneration });
+				return originalCancel(id, filter, expectedGeneration);
+			};
+			try {
+				const result = runEvalCancel(
+					{
+						item: {
+							kind: "agent",
+							id: String(args[2]),
+							...(generation !== undefined ? { generation } : {}),
+						},
+					},
+					{ session },
+				);
+				return { ...result, cancelArgs };
+			} finally {
+				if (prevDesc) Object.defineProperty(jobs, "cancel", prevDesc);
+				else Reflect.deleteProperty(jobs, "cancel");
+			}
+		}
+		case "evalWaitTimeout": {
+			const jobs = manager(args[0]);
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: Settings.isolated(),
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getAgentId: () => String(args[1]),
+				asyncJobManager: jobs,
+			};
+			return runEvalWait({ items: [{ kind: "agent", id: String(args[2]) }], timeoutMs: 0 }, { session });
+		}
+		case "cancelWithGen": {
+			const jobs = manager(args[0]);
+			const generation = typeof args[3] === "number" ? args[3] : undefined;
+			return jobs.cancel(String(args[1]), { ownerId: String(args[2]) }, generation);
+		}
+		case "evalWaitTimeoutCancelRace": {
+			const jobs = manager(args[0]);
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: Settings.isolated(),
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getAgentId: () => String(args[1]),
+				asyncJobManager: jobs,
+			};
+			const id = String(args[2]);
+			const prevDesc = Object.getOwnPropertyDescriptor(jobs, "consumeJobResult");
+			const originalConsume = jobs.consumeJobResult.bind(jobs);
+			let consumeCalls = 0;
+			jobs.consumeJobResult = (jobId, match) => {
+				consumeCalls += 1;
+				// Simulate settlement landing on main between snapshot and consume RPC.
+				jobs.cancel(jobId);
+				return originalConsume(jobId, match);
+			};
+			try {
+				const result = await runEvalWait({ items: [{ kind: "agent", id }], timeoutMs: 0 }, { session });
+				return { result, consumeCalls };
+			} finally {
+				if (prevDesc) Object.defineProperty(jobs, "consumeJobResult", prevDesc);
+				else Reflect.deleteProperty(jobs, "consumeJobResult");
+			}
+		}
 		case "evalWait":
 		case "evalWaitProgress": {
 			const jobs = manager(args[0]);
@@ -206,6 +324,32 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				deliveries.push({ jobId, text, status: job?.status, isRow: job instanceof RemoteAsyncJob });
 			});
 			return true;
+		case "parkedSink": {
+			const jobs = manager(args[0]);
+			jobs.registerDeliverySink(String(args[1]), async (jobId, text, job) => {
+				const generation = job?.generation;
+				const key = parkedKey(jobId, generation);
+				const receipt = Promise.withResolvers<void>();
+				parkedReceipts.set(key, receipt);
+				parkedSignal(jobId, generation).resolve();
+				await receipt.promise;
+				if (jobs.isDeliverySuppressed(jobId, generation)) {
+					throw new Error(yieldQueueStaleMessage("async-result"));
+				}
+				deliveries.push({ jobId, text, status: job?.status, generation });
+			});
+			return true;
+		}
+		case "awaitParked": {
+			await parkedSignal(String(args[0]), typeof args[1] === "number" ? args[1] : undefined).promise;
+			return true;
+		}
+		case "releaseParked": {
+			const key = parkedKey(String(args[0]), typeof args[1] === "number" ? args[1] : undefined);
+			parkedReceipts.get(key)?.resolve();
+			parkedReceipts.delete(key);
+			return true;
+		}
 		case "deliveries":
 			return deliveries.splice(0);
 		case "cost": {

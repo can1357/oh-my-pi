@@ -4,7 +4,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "../tools/tool-errors";
-import { getAgentHandleSnapshot } from "./agent-bridge";
+import { getAgentHandleEntrySnapshot, getAgentHandleSnapshot, retainAgentHandleJob } from "./agent-bridge";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type CompletionAttempt, getCompletionHandle, type CompletionHandleEntry } from "./completion-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -23,6 +23,7 @@ export type EvalHandleState = "running" | "completed" | "failed" | "cancelled";
 export interface EvalHandleRef {
 	kind: EvalHandleKind;
 	id: string;
+	generation?: number;
 }
 
 /** Current or terminal state returned to an eval handle. */
@@ -45,16 +46,22 @@ interface EvalHandleBridgeOptions {
 
 type ResolvedHandle =
 	| { ref: EvalHandleRef; job: AsyncJob; manager: AsyncJobManagerApi; evictedSnapshot?: EvalHandleSnapshot }
-	| { ref: EvalHandleRef; retainedAgent: EvalHandleSnapshot }
+	| { ref: EvalHandleRef; retainedAgent: EvalHandleSnapshot; retainedGeneration?: number }
 	| { ref: EvalHandleRef; completion: CompletionHandleEntry };
 
 function parseRef(value: unknown): EvalHandleRef {
 	if (!isRecord(value)) throw new ToolError("handle must be an object with kind and id");
-	const { kind, id } = value;
+	const { kind, id, generation } = value;
 	if ((kind !== "agent" && kind !== "completion") || typeof id !== "string" || id.length === 0) {
 		throw new ToolError("handle must contain kind agent|completion and a non-empty id");
 	}
-	return { kind, id };
+	if (
+		generation !== undefined &&
+		(typeof generation !== "number" || !Number.isInteger(generation) || generation < 0)
+	) {
+		throw new ToolError("handle generation must be a non-negative integer");
+	}
+	return generation === undefined ? { kind, id } : { kind, id, generation };
 }
 
 function parseRefs(args: unknown): { items: EvalHandleRef[]; timeoutMs?: number; raiseErrors: boolean } {
@@ -86,15 +93,16 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 	if (ref.kind === "agent") {
 		const manager = options.session.asyncJobManager;
 		const job = manager?.getJob(ref.id);
-		if (manager && job) {
+		if (manager && job && (ref.generation === undefined || job.generation === ref.generation)) {
 			if (job.ownerId !== ownerId) {
 				throw new ToolError(`unknown agent handle ${ref.id}; result expired — read agent://${ref.id}`);
 			}
+			retainAgentHandleJob(ownerId, ref.id, manager, job);
 			return { ref, job, manager };
 		}
-		const retainedAgent = manager ? getAgentHandleSnapshot(ownerId, ref.id, manager) : undefined;
-		if (retainedAgent) {
-			return { ref, retainedAgent };
+		const retained = manager ? getAgentHandleEntrySnapshot(ownerId, ref.id, manager, ref.generation) : undefined;
+		if (retained) {
+			return { ref, retainedAgent: retained.snapshot, retainedGeneration: retained.generation };
 		}
 		throw new ToolError(`unknown agent handle ${ref.id}; result expired — read agent://${ref.id}`);
 	}
@@ -106,15 +114,16 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 }
 
 export function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnapshot {
-	if (job.status === "running") return { ...ref, status: "running" };
+	const base = { kind: ref.kind, id: ref.id };
+	if (job.status === "running") return { ...base, status: "running" };
 	if (job.status === "failed") {
-		return { ...ref, status: "failed", error: job.errorText || "Agent failed" };
+		return { ...base, status: "failed", error: job.errorText || "Agent failed" };
 	}
 	if (job.status === "cancelled") {
-		return { ...ref, status: "cancelled", error: job.errorText || job.resultText || "Agent cancelled" };
+		return { ...base, status: "cancelled", error: job.errorText || job.resultText || "Agent cancelled" };
 	}
 
-	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: job.resultText ?? "" };
+	const snapshot: EvalHandleSnapshot = { ...base, status: "completed", text: job.resultText ?? "" };
 	const evalResult = job.latestDetails?.evalResult;
 	if (isRecord(evalResult)) {
 		if (typeof evalResult.text === "string") snapshot.text = evalResult.text;
@@ -124,15 +133,16 @@ export function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnap
 }
 
 function completionSnapshot(ref: EvalHandleRef, entry: CompletionHandleEntry): EvalHandleSnapshot {
-	if (!entry.settled) return { ...ref, status: "running" };
+	const base = { kind: ref.kind, id: ref.id };
+	if (!entry.settled) return { ...base, status: "running" };
 	if (entry.error) {
 		return {
-			...ref,
+			...base,
 			status: entry.controller.signal.aborted ? "cancelled" : "failed",
 			error: entry.error,
 		};
 	}
-	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: entry.result?.text ?? "" };
+	const snapshot: EvalHandleSnapshot = { ...base, status: "completed", text: entry.result?.text ?? "" };
 	if (entry.result && Object.hasOwn(entry.result, "data")) snapshot.data = entry.result.data;
 	return snapshot;
 }
@@ -153,7 +163,8 @@ function handlePromise(resolved: ResolvedHandle): Promise<void> {
 
 function cancelResolved(resolved: ResolvedHandle, reason?: unknown): boolean {
 	if ("job" in resolved) {
-		return resolved.manager.cancel(resolved.job.id, { ownerId: resolved.job.ownerId });
+		if (resolved.evictedSnapshot !== undefined || resolved.job.status !== "running") return false;
+		return resolved.manager.cancel(resolved.job.id, { ownerId: resolved.job.ownerId }, resolved.job.generation);
 	}
 	if ("retainedAgent" in resolved) return false;
 	if (resolved.completion.settled) return false;
@@ -254,7 +265,7 @@ async function waitForSettlement(
 export async function runEvalWait(
 	args: unknown,
 	options: EvalHandleBridgeOptions,
-): Promise<{ items: EvalHandleSnapshot[] }> {
+): Promise<{ items: EvalHandleSnapshot[]; generations?: Array<number | null> }> {
 	const { items, timeoutMs, raiseErrors } = parseRefs(args);
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	const resolved: Array<ResolvedHandle | undefined> = [];
@@ -279,13 +290,18 @@ export async function runEvalWait(
 	const refresh = (handle: ResolvedHandle): void => {
 		if (!("job" in handle)) return;
 		const latest = handle.manager.getJob(handle.ref.id);
-		if (latest) {
+		if (latest && latest.generation === handle.job.generation && latest.ownerId === handle.job.ownerId) {
 			handle.job = latest;
 			handle.evictedSnapshot = undefined;
 			return;
 		}
 		if (handle.job.status === "running") {
-			handle.evictedSnapshot = getAgentHandleSnapshot(ownerId, handle.ref.id, handle.manager);
+			handle.evictedSnapshot ??= getAgentHandleSnapshot(
+				ownerId,
+				handle.ref.id,
+				handle.manager,
+				handle.job.generation,
+			);
 		}
 	};
 	for (const handle of liveHandles) {
@@ -336,13 +352,34 @@ export async function runEvalWait(
 			const snapshots = resolved.map((handle, index) =>
 				handle ? snapshot(handle) : unresolvedSnapshots.get(index)!,
 			);
-			const settledAgentIds = liveHandles
-				.filter(
-					handle => "job" in handle && (handle.job.status !== "running" || handle.evictedSnapshot !== undefined),
-				)
-				.map(handle => handle.ref.id);
 			const manager = options.session.asyncJobManager;
-			if (manager && settledAgentIds.length > 0) manager.consumeJobResults(settledAgentIds);
+			if (manager) {
+				for (let index = 0; index < resolved.length; index++) {
+					const handle = resolved[index];
+					if (!handle || snapshots[index]!.status === "running") continue;
+					if ("job" in handle) {
+						manager.consumeJobResult(handle.ref.id, {
+							ownerId: handle.job.ownerId,
+							generation: handle.job.generation,
+						});
+					} else if ("retainedAgent" in handle && handle.retainedGeneration !== undefined) {
+						manager.consumeJobResult(handle.ref.id, {
+							ownerId,
+							generation: handle.retainedGeneration,
+						});
+					}
+				}
+			}
+			if (snapshots.some(item => item.status !== "completed")) {
+				const generations = resolved.map(handle =>
+					handle && "job" in handle
+						? handle.job.generation
+						: handle && "retainedGeneration" in handle
+							? (handle.retainedGeneration ?? null)
+							: null,
+				);
+				return { items: snapshots, generations };
+			}
 			return { items: snapshots };
 		},
 		liveHandles.some(handle => "job" in handle) ? { deferExternalAbort: true } : undefined,

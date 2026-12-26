@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Eval `wait()` no longer raises a false `TimeoutError`, cancels a follow-up turn, mixes up results across reused agent IDs, or drops a follow-up run's pending notice when a completed subagent starts a new turn while sibling handles are still running ([#24235](https://github.com/can1357/oh-my-pi/pull/24235) by [@eggpeat](https://github.com/eggpeat))
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch

@@ -23,6 +23,7 @@ import {
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
+	type AsyncJobMatch,
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
 	type AsyncJobType,
@@ -197,7 +198,7 @@ export type AsyncJobManagerProtocol = {
 		],
 		string
 	>;
-	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], boolean>;
+	cancel: RpcMethod<[id: string, filter: AsyncJobFilter | undefined, generation?: number], boolean>;
 	getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
 	getRunningJobs: RpcMethod<[filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
 	getRecentJobs: RpcMethod<[limit: number | undefined, filter: AsyncJobFilter | undefined], AsyncJobWire[]>;
@@ -213,6 +214,7 @@ export type AsyncJobManagerProtocol = {
 	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
+	consumeJobResult: RpcMethod<[id: string, match: AsyncJobMatch], boolean>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
@@ -230,11 +232,11 @@ export type AsyncJobManagerProtocol = {
 	>;
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
-	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
+	isDeliverySuppressed: RpcMethod<[jobId: string, generation?: number], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
-	/** Resolves once the job's run promise settled (immediately for unknown ids). */
-	whenSettled: RpcMethod<[jobId: string, generation: number], void>;
+	/** Resolves with the settled row once the job settles (or cached terminal wire if already evicted). */
+	whenSettled: RpcMethod<[jobId: string, generation: number], AsyncJobWire | undefined>;
 	/** The job's abort signal in wire form, or undefined for unknown ids. */
 	signal: RpcMethod<[jobId: string, generation: number], AbortSignal | undefined>;
 	setRetainedArtifactsCleanup: RpcMethod<[jobId: string, cleanup: (() => Promise<void>) | undefined], void>;
