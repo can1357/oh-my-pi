@@ -1,7 +1,6 @@
 import type { AudioContent } from "@oh-my-pi/pi-ai";
-import { cacheBlob, markBlobCached, registerBlob, releaseBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import { getOwner, onCleanup } from "@oh-my-pi/pi-tui/reactive";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
+import { resolveBlob, type BlobUse } from "../blob";
 
 /** An image the draft carries (base64 bytes). */
 export interface DraftImage {
@@ -17,22 +16,10 @@ interface DraftImageWithBlob extends DraftImage {
 	[kBlob]?: string;
 }
 
-function ensureDraftImageBlob(image: DraftImage, hold: boolean): string {
+function ensureDraftImageBlob(image: DraftImage, use: BlobUse): string {
 	const tagged = image as DraftImageWithBlob;
-	let id = tagged[kBlob];
-	if (hold && getOwner()) {
-		if (id === undefined || !retainBlob(id)) {
-			id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-			tagged[kBlob] = id;
-		}
-		const held = id;
-		onCleanup(() => releaseBlob(held));
-		return held;
-	}
-	if (id === undefined || !markBlobCached(id)) {
-		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
-		tagged[kBlob] = id;
-	}
+	const id = resolveBlob(tagged[kBlob], () => Buffer.from(image.data, "base64"), image.mimeType, use);
+	tagged[kBlob] = id;
 	return id;
 }
 
@@ -41,15 +28,15 @@ function ensureDraftImageBlob(image: DraftImage, hold: boolean): string {
  * what the chip's token in the field names.
  */
 export function draftImageBlob(image: DraftImage): string {
-	return ensureDraftImageBlob(image, false);
+	return ensureDraftImageBlob(image, "cache");
 }
 
 /**
  * The blob id of a draft image, holding one reference for the current reactive owner until it
- * reruns or is disposed (falling back to {@link cacheBlob} outside any owner).
+ * reruns or is disposed (falling back to an evictable cache entry outside any owner).
  */
 export function holdDraftImageBlob(image: DraftImage): string {
-	return ensureDraftImageBlob(image, true);
+	return ensureDraftImageBlob(image, "hold");
 }
 
 export type PixelSize = RichTextPixelSize;

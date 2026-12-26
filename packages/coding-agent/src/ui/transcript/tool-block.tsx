@@ -60,7 +60,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { holdImageBytes, imageBlob, type ImagePart, inlineImageTerm } from "./messages/image";
+import { holdImageBytes, imageBlobId, type ImagePart, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
@@ -951,7 +951,7 @@ function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly Ima
 		const part: ImagePart = { data: image.data, mimeType: image.mimeType ?? "image/png" };
 		return {
 			text: imagePlaceholder(image),
-			blob: imageBlob(part),
+			blob: imageBlobId(part),
 			...(source ? { source } : { image: part }),
 		};
 	});

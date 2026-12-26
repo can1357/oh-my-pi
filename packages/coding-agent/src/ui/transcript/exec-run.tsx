@@ -17,7 +17,7 @@ import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
 import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
 import { formatMinimized, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "../tools/run";
-import { holdImageBytes, imageBlob, inlineImageTerm } from "./messages/image";
+import { holdImageBytes, imageBlobId, inlineImageTerm } from "./messages/image";
 import { imagePlaceholder, imageSize } from "./tool-block";
 import { ptyKeyBytes } from "../overlays/panels/pty-console";
 import { PtyReplay, styleReplayedRow } from "./pty-replay";
@@ -275,7 +275,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 		styled: run.pty(),
 		lines: lines(),
 		images: images().list.map(image => imagePlaceholder(image)),
-		imageBlobs: images().list.map(image => imageBlob(image)),
+		imageBlobs: images().list.map(image => imageBlobId(image)),
 		imageParts: images().list,
 		notices: run.status() === "running" ? [] : runNotices(run),
 	}));

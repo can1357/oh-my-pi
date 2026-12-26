@@ -17,6 +17,7 @@ import { getOwner, type JSXNode, nativeSupports, onCleanup, untrack } from "@oh-
 import { cacheBlob, getBlob, registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
+import type { BlobUse } from "../../blob";
 import { readMediaPath } from "../../../session/transcript/tool-execution";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 import { shortenPath } from "../../../utils/render-utils";
@@ -38,6 +39,7 @@ export function ReadGallery(props: {
 	// Each call's file is read once, as it was when its result landed: a later rewrite of the
 	// file stays out of this turn, and regrouping the gallery reads nothing again.
 	const hasOwner = getOwner() !== null;
+	const use: BlobUse = hasOwner ? "hold" : "cache";
 	const fileLooks = new Map<string, Look | undefined>();
 	const heldFiles: string[] = [];
 	if (hasOwner) {
@@ -48,7 +50,7 @@ export function ReadGallery(props: {
 	}
 	const fromFile = (id: string, file: string): Look | undefined => {
 		if (!fileLooks.has(id)) {
-			const look = fileLook(file, hasOwner);
+			const look = fileLook(file, use);
 			fileLooks.set(id, look);
 			if (look && hasOwner) heldFiles.push(look.blob);
 		}
@@ -74,7 +76,7 @@ export function ReadGallery(props: {
 					let n = 0;
 					for (const image of images) {
 						if (!image.data || !image.mimeType) continue;
-						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath, hasOwner) });
+						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath, use) });
 					}
 					if (n === 0 && mediaPath && showsFiles) files.push({ key: id, path: mediaPath });
 				}
@@ -111,7 +113,7 @@ const FILE_IMAGE_LIMIT = 16 * 1024 * 1024;
 const FILE_SVG_LIMIT = 256 * 1024;
 
 /** Image file `file` as a picture; `undefined` for other files, missing or oversized ones. */
-function fileLook(file: string, hold: boolean): Look | undefined {
+function fileLook(file: string, use: BlobUse): Look | undefined {
 	const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()];
 	if (!mimeType) return undefined;
 	try {
@@ -119,7 +121,7 @@ function fileLook(file: string, hold: boolean): Look | undefined {
 		if (fs.statSync(file).size > (svg ? FILE_SVG_LIMIT : FILE_IMAGE_LIMIT)) return undefined;
 		const bytes = fs.readFileSync(file);
 		return {
-			blob: hold ? registerBlob(bytes, mimeType) : cacheBlob(bytes, mimeType),
+			blob: use === "hold" ? registerBlob(bytes, mimeType) : cacheBlob(bytes, mimeType),
 			size: svg ? undefined : readImageHeaderDimensions(bytes),
 			name: path.basename(file),
 		};
@@ -157,8 +159,8 @@ interface Look {
 }
 
 /** The {@link Look} of `image`, read from `file` when one stands behind it. */
-function lookOf(image: ImageContent, file: string | undefined, hold: boolean): Look {
-	const blob = hold ? holdImageBlob(image) : imageBlob(image);
+function lookOf(image: ImageContent, file: string | undefined, use: BlobUse): Look {
+	const blob = use === "hold" ? holdImageBlob(image) : imageBlob(image);
 	return {
 		blob,
 		size: readImageHeaderDimensions(getBlob(blob)!.bytes),
@@ -185,22 +187,27 @@ const PEEK = Symbol("readPeek");
 interface ReadOutcome {
 	readonly content: readonly unknown[];
 	readonly details?: unknown;
-	[PEEK]?: TspPropNode | null;
+	[PEEK]?: {
+		readonly card: TspPropNode | null;
+		readonly blob: string | undefined;
+	};
 }
 
 /**
  * The gallery's peek of the picture a `read` returned: its pixels, else the image file it read;
- * `undefined` when it returned none. Made once per result, which never changes once it lands.
+ * `undefined` when it returned none. Made once per result, which never changes once it lands, and
+ * rebuilt when cache pressure evicts its blob.
  */
 export function readPeek(result: ReadOutcome): TspPropNode | undefined {
-	if (result[PEEK] === undefined) {
+	const memo = result[PEEK];
+	if (memo === undefined || (memo.blob !== undefined && !getBlob(memo.blob))) {
 		const file = readMediaPath(result.details);
-		const fromFile = file ? fileLook(file, false) : undefined;
+		const fromFile = file ? fileLook(file, "cache") : undefined;
 		const image = fromFile ? undefined : result.content.find(isPicture);
-		const look = fromFile ?? (image ? lookOf(image, file, false) : undefined);
-		result[PEEK] = look ? peek(look, file) : null;
+		const look = fromFile ?? (image ? lookOf(image, file, "cache") : undefined);
+		result[PEEK] = { card: look ? peek(look, file) : null, blob: look?.blob };
 	}
-	return result[PEEK] ?? undefined;
+	return result[PEEK]?.card ?? undefined;
 }
 
 /** Whether result block `block` is an image that kept its pixels. */

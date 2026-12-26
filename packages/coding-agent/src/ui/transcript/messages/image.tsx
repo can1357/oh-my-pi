@@ -7,25 +7,10 @@
  * a graphics protocol; transcript looks fall back to a `[Image: mime]` line.
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import {
-	computed,
-	createRoot,
-	effect,
-	getOwner,
-	onCleanup,
-	type Reactive,
-	read,
-	signal,
-} from "@oh-my-pi/pi-tui/reactive";
-import {
-	cacheBlob,
-	getBlob,
-	markBlobCached,
-	registerBlob,
-	releaseBlob,
-	retainBlob,
-} from "@oh-my-pi/pi-tui/native/blobs";
+import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
+import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
+import { resolveBlob, type BlobUse } from "../../blob";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
@@ -37,28 +22,30 @@ export interface ImagePart {
 
 const blobIds = new Map<string, string>();
 
-function ensureImageBlob(image: ImagePart, hold: boolean): string {
-	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
-	let id = blobIds.get(cacheKey);
-	if (hold && getOwner()) {
-		if (id === undefined || !retainBlob(id)) {
-			id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-			blobIds.set(cacheKey, id);
-		}
-		const held = id;
-		onCleanup(() => releaseBlob(held));
-		return held;
-	}
-	if (id === undefined || !markBlobCached(id)) {
-		id = cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
-		blobIds.set(cacheKey, id);
-	}
+function imageCacheKey(image: ImagePart): string {
+	return `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
+}
+
+function ensureImageBlob(image: ImagePart, use: BlobUse): string {
+	const cacheKey = imageCacheKey(image);
+	const id = resolveBlob(blobIds.get(cacheKey), () => Buffer.from(image.data, "base64"), image.mimeType, use);
+	blobIds.set(cacheKey, id);
+	return id;
+}
+
+/** The content address of a base64 payload, without registering or caching its bytes. */
+export function imageBlobId(image: ImagePart): string {
+	const cacheKey = imageCacheKey(image);
+	const known = blobIds.get(cacheKey);
+	if (known !== undefined) return known;
+	const id = blobId(Buffer.from(image.data, "base64"));
+	blobIds.set(cacheKey, id);
 	return id;
 }
 
 /** The blob id of a base64 payload (cached without holding a reference). */
 export function imageBlob(image: ImagePart): string {
-	return ensureImageBlob(image, false);
+	return ensureImageBlob(image, "cache");
 }
 
 /**
@@ -66,7 +53,7 @@ export function imageBlob(image: ImagePart): string {
  * cache it as an evictable blob when called outside any owner.
  */
 export function holdImageBlob(image: ImagePart): string {
-	return ensureImageBlob(image, true);
+	return ensureImageBlob(image, "hold");
 }
 
 /**
@@ -74,10 +61,7 @@ export function holdImageBlob(image: ImagePart): string {
  * evictable blob when called outside any owner.
  */
 export function holdImageBytes(bytes: Uint8Array, mime: string): string {
-	if (!getOwner()) return cacheBlob(bytes, mime);
-	const id = registerBlob(bytes, mime);
-	onCleanup(() => releaseBlob(id));
-	return id;
+	return resolveBlob(undefined, () => bytes, mime, "hold");
 }
 
 interface ImageSource extends ImagePart {
@@ -191,15 +175,7 @@ export function ImageNode(props: {
 	let source = imageSources.get(image);
 	let blob: string;
 	if (source && source.data === image.data && source.mimeType === image.mimeType) {
-		if (getOwner()) {
-			blob = retainBlob(source.blob) ? source.blob : registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-			const held = blob;
-			onCleanup(() => releaseBlob(held));
-		} else {
-			blob = markBlobCached(source.blob)
-				? source.blob
-				: cacheBlob(Buffer.from(image.data, "base64"), image.mimeType);
-		}
+		blob = resolveBlob(source.blob, () => Buffer.from(image.data, "base64"), image.mimeType, "hold");
 		if (blob !== source.blob) {
 			source = { data: image.data, mimeType: image.mimeType, blob, size: source.size };
 			imageSources.set(image, source);
