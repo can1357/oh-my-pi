@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Returning to a long GPT-5.6 or later session on OpenAI or the omp pass (`stencil`) after 5 to 30 idle minutes no longer compacts a prompt the provider still has cached
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24

@@ -81,6 +81,18 @@ class "openai" {
 	revision ">=6.2" {
 		uncached-instructions #true
 	}
+	// Cache entries last at least 30 minutes from their latest write or read.
+	// `long` retention gives only the system prompt head 12 hours; conversation
+	// writes keep the 30-minute lifetime, so both tiers declare it.
+	// https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime
+	on "openai" "stencil" {
+		revision ">=5.6" {
+			prompt-cache {
+				short 1800
+				long 1800
+			}
+		}
+	}
 	// Developer-role `additional_tools` input items add tools at a point in the conversation,
 	// keeping top-level `tools` (and the cached prefix) unchanged. Documented with tool search,
 	// which the Responses API supports from GPT-5.4.
