@@ -367,4 +367,15 @@ provider "stencil" {
 			max-total-bytes 11534336
 		}
 	}
+
+	// Cloud honors cache breakpoints. The marked system prompt head is then shared
+	// by sessions and subagents, which a per-session `prompt_cache_key` keeps apart.
+	// Older GPTs send the system prompt as `instructions` there, which cannot carry
+	// a breakpoint.
+	class "openai" {
+		revision ">=6.2" {
+			supports-prompt-cache-breakpoints #true
+			prompt-cache-breakpoint-ttl "30m"
+		}
+	}
 }
