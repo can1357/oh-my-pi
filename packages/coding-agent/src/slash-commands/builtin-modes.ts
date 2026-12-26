@@ -62,6 +62,7 @@ import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
+import { cfgSteeringTarget } from "../modes/settings";
 import { formatKeyHint } from "../ui/keys/hints";
 
 /**
@@ -550,6 +551,25 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				command.args,
 				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
 			);
+		},
+	},
+	{
+		name: "steer",
+		icon: "compass",
+		description: "Send a message straight to the agent, even when Enter sends asides",
+		inlineHint: "<message>",
+		allowArgs: true,
+		// Under `steer`, Enter already does this.
+		listed: settings => cfgSteeringTarget.get(settings) === "aside",
+		handleTui: (command, runtime) => {
+			clearSubmittedText(runtime);
+			if (!command.args && !runtime.input?.images?.length) {
+				runtime.ctx.showWarning("Usage: /steer <message>");
+				return;
+			}
+			// The message goes on as the submitted prompt. A draft that began with `/` is never
+			// an aside, so it reaches the agent whatever `steeringTarget` says.
+			return { prompt: command.args };
 		},
 	},
 	{

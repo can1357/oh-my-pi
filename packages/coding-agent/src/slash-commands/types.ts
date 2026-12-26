@@ -161,6 +161,8 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	 * invocation still reaches `handle`, which reports the command unavailable.
 	 */
 	hostFeature?: SlashCommandHostFeature;
+	/** Whether the TUI picker offers the command under these settings; a typed invocation runs either way. */
+	listed?: (settings: Settings) => boolean;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
 }

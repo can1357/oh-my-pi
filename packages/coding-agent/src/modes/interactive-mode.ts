@@ -397,6 +397,7 @@ import {
 	cfgTuiVimStartMode,
 	cfgTuiVimYankToClipboard,
 	cfgCompletionNotify,
+	cfgSteeringTarget,
 	type ToolActivityMode,
 	usageItems,
 } from "./settings";
@@ -2792,10 +2793,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
 			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
-			this.session.subscribeCommandMetadataChanged(() => {
-				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
-				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
-			}),
+			this.session.subscribeCommandMetadataChanged(() => this.#refreshPendingSlashCommands()),
+			// `/steer` is listed only under `aside`.
+			cfgSteeringTarget.listen(this.settings, () => this.#refreshPendingSlashCommands()),
 			onThemeChange(change => {
 				this.composer.relabel();
 				this.#refreshSlashCommandIcons();
@@ -2876,6 +2876,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Picker icons follow the symbol preset; a preset switch rebuilds the picker. */
 	#refreshSlashCommandIcons(): void {
 		if (currentTheme().symbols.preset === this.#slashIconPreset) return;
+		this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
+	}
+
+	/** Rebuild the picker's commands from live session state and settings. */
+	#refreshPendingSlashCommands(): void {
+		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 		this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
 	}
 
