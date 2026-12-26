@@ -111,6 +111,7 @@ import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
+import { RpcPromptPredictor } from "./rpc-prompt-prediction";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -499,10 +500,29 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
 	"predict_word",
+	"predict_prompt",
 	"live_start",
 	"live_connect",
 	"btw_cancel",
 	"abort_branch_summary",
+]);
+
+const PROMPT_PREDICTION_CANCEL_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
+	"prompt",
+	"steer",
+	"follow_up",
+	"abort",
+	"abort_and_prompt",
+	"abort_and_deliver_queue",
+	"abort_and_restore_queue",
+	"resume",
+	"new_session",
+	"switch_session",
+	"open_session",
+	"fork",
+	"navigate_tree",
+	"clear_context",
+	"compact",
 ]);
 
 /**
@@ -1828,6 +1848,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
+	const promptPredictor = new RpcPromptPredictor(session);
 	const btw = new RpcBtwController(session, output);
 	// Loop mode re-sends its prompt after each yield; an iteration abandoned while waiting re-checks settlement.
 	const loopController = new RpcLoopController(session, {
@@ -2192,6 +2213,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			{ detachesRun }: { detachesRun: boolean },
 		): Promise<T> =>
 			withSessionChange(async () => {
+				promptPredictor.cancel();
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
@@ -2239,6 +2261,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// Output all agent events as JSON; prompt results follow the frame that settled them.
 	session.subscribe(event => {
+		if (event.type === "agent_start") promptPredictor.cancel();
 		sessionEvents.forward(event);
 		// Before the prompt-result and settle reports: a goal continuation or loop iteration decided at this
 		// agent_end is scheduled (and reported as pending) before either reads settlement.
@@ -2270,6 +2293,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
+			promptPredictor.cancel();
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
 			await btw.close().catch(btwError => {
 				const message = toError(btwError).message;
@@ -3510,6 +3534,24 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "predict_word_feedback");
 			}
 
+			case "predict_prompt": {
+				if (command.alternatives !== undefined && typeof command.alternatives !== "boolean") {
+					return error(id, "predict_prompt", "alternatives must be a boolean");
+				}
+				if (command.expectedLeafId !== undefined && typeof command.expectedLeafId !== "string") {
+					return error(id, "predict_prompt", "expectedLeafId must be a string");
+				}
+				try {
+					const suggestions = await promptPredictor.predict({
+						alternatives: command.alternatives,
+						expectedLeafId: command.expectedLeafId,
+					});
+					return success(id, "predict_prompt", { suggestions });
+				} catch (err: unknown) {
+					return error(id, "predict_prompt", err instanceof Error ? err.message : String(err));
+				}
+			}
+
 			default: {
 				const unknownCommand = command as { type: string };
 				return error(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
@@ -3552,7 +3594,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
-		acceptInput: command => inputGate.accept(command),
+		acceptInput: command => {
+			if (PROMPT_PREDICTION_CANCEL_COMMANDS.has(command.type)) promptPredictor.cancel();
+			inputGate.accept(command);
+		},
 	});
 
 	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.

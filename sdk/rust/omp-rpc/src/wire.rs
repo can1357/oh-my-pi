@@ -6269,6 +6269,21 @@ pub struct PredictWordFeedbackParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PredictPromptParams {
+	/// Return up to four distinct alternatives (most likely first) instead of one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub alternatives: Option<bool>,
+	/// Only predict when the session leaf still matches this entry id.
+	#[serde(rename = "expectedLeafId", default, skip_serializing_if = "Option::is_none")]
+	pub expected_leaf_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PredictPromptResult {
+	pub suggestions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BtwParams {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
@@ -8103,6 +8118,27 @@ impl Command for PredictWordFeedbackCommand {
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		let _ = data;
 		Ok(())
+	}
+}
+
+/// Predict the user's likely next message from the current session context; returns an empty list when skipped, busy, stale, or cancelled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PredictPromptCommand {
+	/// Return up to four distinct alternatives (most likely first) instead of one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub alternatives: Option<bool>,
+	/// Only predict when the session leaf still matches this entry id.
+	#[serde(rename = "expectedLeafId", default, skip_serializing_if = "Option::is_none")]
+	pub expected_leaf_id: Option<String>,
+}
+
+impl Command for PredictPromptCommand {
+	const NAME: &'static str = "predict_prompt";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<String>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<PredictPromptResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.suggestions)
 	}
 }
 

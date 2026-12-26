@@ -2173,6 +2173,17 @@ export interface PredictWordFeedbackParams {
 	accepted: boolean;
 }
 
+export interface PredictPromptParams {
+	/** Return up to four distinct alternatives (most likely first) instead of one. */
+	alternatives?: boolean;
+	/** Only predict when the session leaf still matches this entry id. */
+	expectedLeafId?: string;
+}
+
+export interface PredictPromptResult {
+	suggestions: string[];
+}
+
 export interface BtwParams {
 	question: string;
 	recordId?: string;
@@ -2273,6 +2284,7 @@ export interface RpcWireCommands {
 	logout: { params: LogoutParams; result: LogoutResult };
 	predict_word: { params: PredictWordParams; result: PredictWordResult };
 	predict_word_feedback: { params: PredictWordFeedbackParams; result: undefined };
+	predict_prompt: { params: PredictPromptParams; result: PredictPromptResult };
 	btw: { params: BtwParams; result: BtwResult };
 	btw_cancel: { params: BtwCancelParams; result: BtwCancelResult };
 	get_btw_history: { params: undefined; result: GetBtwHistoryResult };

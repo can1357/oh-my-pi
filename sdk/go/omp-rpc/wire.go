@@ -8615,6 +8615,25 @@ func (v *PredictWordResult) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type PredictPromptResult struct {
+	Suggestions []string `json:"suggestions"`
+}
+
+func (v *PredictPromptResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PredictPromptResult", v.decodeFrom)
+}
+
+func (v *PredictPromptResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PredictPromptResult
+	d := fieldDecoder{raw: raw, owner: "PredictPromptResult"}
+	d.required("suggestions", &out.Suggestions)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type BtwResult struct {
 	Record BtwHistoryRecord `json:"record"`
 }
@@ -9464,6 +9483,21 @@ type PredictWordFeedbackCommand struct {
 // PredictWordFeedback sends "predict_word_feedback": Report a shown suggestion as accepted or typed past.
 func (c Commands) PredictWordFeedback(ctx context.Context, p PredictWordFeedbackCommand) error {
 	return c.call(ctx, "predict_word_feedback", p, 0, nil)
+}
+
+// PredictPromptCommand holds the parameters of "predict_prompt".
+type PredictPromptCommand struct {
+	// Return up to four distinct alternatives (most likely first) instead of one.
+	Alternatives *bool `json:"alternatives,omitempty"`
+	// Only predict when the session leaf still matches this entry id.
+	ExpectedLeafID *string `json:"expectedLeafId,omitempty"`
+}
+
+// PredictPrompt sends "predict_prompt": Predict the user's likely next message from the current session context; returns an empty list when skipped, busy, stale, or cancelled.
+func (c Commands) PredictPrompt(ctx context.Context, p PredictPromptCommand) ([]string, error) {
+	var out PredictPromptResult
+	err := c.call(ctx, "predict_prompt", p, 0, &out)
+	return out.Suggestions, err
 }
 
 // BtwCommand holds the parameters of "btw".

@@ -837,6 +837,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "predict_prompt",
+				"doc": "Predict the user's likely next message from the current session context; returns an empty list when skipped, busy, stale, or cancelled.",
+				"params": "PredictPromptParams",
+				"result": "PredictPromptResult",
+				"nullable": false,
+				"unwrap": "suggestions",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "btw",
 				"doc": "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
 				"params": "BtwParams",
@@ -7984,6 +7995,33 @@
 				"cursor",
 				"suggestion",
 				"accepted"
+			]
+		},
+		"PredictPromptParams": {
+			"type": "object",
+			"properties": {
+				"alternatives": {
+					"type": "boolean",
+					"description": "Return up to four distinct alternatives (most likely first) instead of one."
+				},
+				"expectedLeafId": {
+					"type": "string",
+					"description": "Only predict when the session leaf still matches this entry id."
+				}
+			}
+		},
+		"PredictPromptResult": {
+			"type": "object",
+			"properties": {
+				"suggestions": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"suggestions"
 			]
 		},
 		"BtwParams": {
