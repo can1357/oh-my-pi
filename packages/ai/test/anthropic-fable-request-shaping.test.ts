@@ -1,9 +1,19 @@
 import { assistant as replayedAssistant } from "./helpers/tai7";
+import { withEnv } from "./helpers";
 import { testModel } from "./helpers/uai2";
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { parseRequest } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
+import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { simplePayload } from "./helpers/uai4";
-import type { AnthropicCompat, AssistantMessage, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type {
+	AnthropicCompat,
+	AnthropicToolChange,
+	AssistantMessage,
+	Context,
+	Model,
+	ModelSpec,
+} from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 
 const adaptiveThinking = {
@@ -129,6 +139,15 @@ function continuation(turn: CapturedTurn, extra?: Partial<Context>): Context {
 
 const READ_TOOL = { name: "read", description: "Read a file.", parameters: { type: "object", properties: {} } };
 
+/** Runs `run` with no reroute in the environment. */
+async function withOfficialEndpoint<T>(run: () => Promise<T>): Promise<T> {
+	let result: T | undefined;
+	await withEnv({ ANTHROPIC_BASE_URL: undefined, CLAUDE_CODE_USE_FOUNDRY: undefined }, async () => {
+		result = await run();
+	});
+	return result as T;
+}
+
 describe("Anthropic preserved-thinking request shaping", () => {
 	it.each(["claude-fable-5-1", "claude-opus-5-5"])("opts %s into dropping prefix-mismatched thinking", async id => {
 		const payload = await capturePayload(makeAnthropicModel(id), {
@@ -182,6 +201,411 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		expect(lastContent).toContainEqual({
 			type: "tool_removal",
 			tool: { type: "tool_reference", name: wireToolName },
+		});
+	});
+
+	it.each<[string, Partial<ModelSpec<"anthropic-messages">>, string | undefined, boolean]>([
+		["the official endpoint", {}, undefined, true],
+		["a custom baseUrl", { baseUrl: "https://proxy.example/anthropic" }, undefined, false],
+		["an ANTHROPIC_BASE_URL reroute", {}, "https://proxy.example/anthropic", false],
+		[
+			"a custom baseUrl configured to take them",
+			{ baseUrl: "https://proxy.example/anthropic", compat: { supportsMidConversationToolChanges: true } },
+			undefined,
+			true,
+		],
+		[
+			"a custom provider id configured to take them",
+			{
+				provider: "corp-proxy",
+				baseUrl: "https://proxy.example/anthropic",
+				compat: { supportsMidConversationToolChanges: true },
+			},
+			undefined,
+			true,
+		],
+		[
+			"a configured endpoint serving a model line that predates them",
+			{
+				id: "claude-haiku-4-5",
+				baseUrl: "https://proxy.example/anthropic",
+				compat: { supportsMidConversationToolChanges: true },
+			},
+			undefined,
+			false,
+		],
+		[
+			"Cloudflare AI Gateway",
+			{ provider: "cloudflare-ai-gateway", baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic" },
+			undefined,
+			true,
+		],
+		[
+			"a pi-native gateway, which checks its own upstream",
+			{ baseUrl: "https://gateway.example", transport: "pi-native" },
+			undefined,
+			true,
+		],
+	])(
+		"sends tool changes as message blocks only where they are known to work: %s",
+		async (_, spec, reroute, carried) => {
+			await withEnv({ ANTHROPIC_BASE_URL: reroute }, async () => {
+				const model = makeAnthropicModel("claude-opus-5-6", spec);
+				const options = { thinkingEnabled: true, reasoning: Effort.High };
+				const first = await captureTurn(model, options, { ...CONTEXT, tools: [READ_TOOL] });
+				const payload = await capturePayload(
+					model,
+					options,
+					continuation(first, { tools: [READ_TOOL, { ...READ_TOOL, name: "lookup" }] }),
+				);
+
+				expect(carriesToolChanges(model)).toBe(carried);
+				expect(JSON.stringify(payload.messages).includes("tool_addition")).toBe(carried);
+				expect(payload.tools?.map(tool => tool.defer_loading === true)).toEqual([false, carried]);
+			});
+		},
+	);
+
+	it.each<[string, Partial<ModelSpec<"anthropic-messages">>, string | undefined, boolean]>([
+		["a custom baseUrl", { baseUrl: "https://proxy.example/anthropic" }, undefined, false],
+		[
+			"a custom baseUrl configured to take tool changes",
+			{ baseUrl: "https://proxy.example/anthropic", compat: { supportsMidConversationToolChanges: true } },
+			undefined,
+			true,
+		],
+		[
+			"an ANTHROPIC_BASE_URL reroute configured to take tool changes",
+			{ compat: { supportsMidConversationToolChanges: true } },
+			"https://proxy.example/anthropic",
+			true,
+		],
+	])(
+		"declares a tool redefined on the official endpoint in the tool list after a switch to %s",
+		async (_, spec, reroute, references) => {
+			const official = makeAnthropicModel("claude-opus-5-6");
+			const options = { thinkingEnabled: true, reasoning: Effort.High };
+			const redefined = { ...READ_TOOL, description: "Read a file, reloaded." };
+			const changed = { tools: [redefined], supersededTools: [READ_TOOL] };
+			const history = await withOfficialEndpoint(async () => {
+				const first = await captureTurn(official, options, { ...CONTEXT, tools: [READ_TOOL] });
+				const context = continuation(first, changed);
+				const second = await captureTurn(official, options, context);
+				expect(JSON.stringify(second.payload.messages)).toContain("tool_definition");
+				expect(second.message.requestControls?.tools?.redefined).toHaveLength(1);
+				return [...context.messages, ...continuation(second).messages.slice(1)];
+			});
+
+			await withEnv({ ANTHROPIC_BASE_URL: reroute, CLAUDE_CODE_USE_FOUNDRY: undefined }, async () => {
+				const payload = await capturePayload(makeAnthropicModel("claude-opus-5-6", spec), options, {
+					...CONTEXT,
+					messages: history,
+					tools: [redefined, { ...READ_TOOL, name: "lookup" }],
+					supersededTools: [READ_TOOL],
+				});
+
+				const messages = JSON.stringify(payload.messages);
+				expect(messages).not.toContain("tool_definition");
+				expect(messages.includes("tool_reference")).toBe(references);
+				expect(payload.tools).toMatchObject([{ description: "Read a file, reloaded." }, {}]);
+				expect(payload.tools?.map(tool => tool.defer_loading === true)).toEqual([false, references]);
+			});
+		},
+	);
+
+	describe("a caller's own inline tool definitions", () => {
+		const defined = (name: string, description: string) => ({
+			type: "tool_addition" as const,
+			name,
+			definition: { ...READ_TOOL, name, description },
+		});
+		const send = async (
+			toolChanges: AnthropicToolChange[],
+			tools: Context["tools"],
+			compat?: AnthropicCompat,
+			baseUrl = "https://proxy.example",
+		) => {
+			const context: Context = {
+				messages: [
+					...CONTEXT.messages,
+					{
+						role: "developer",
+						content: [],
+						providerPayload: { type: "anthropicMessage", toolChanges },
+						timestamp: 1,
+					},
+				],
+				tools,
+			};
+			return await withOfficialEndpoint(() =>
+				capturePayload(makeAnthropicModel("claude-opus-5-6", { baseUrl, compat }), { isOAuth: false }, context),
+			);
+		};
+		const listed = (payload: CapturedPayload) =>
+			payload.tools?.map(tool => [tool.name, tool.description, tool.defer_loading === true]);
+
+		it.each<[string, AnthropicToolChange[], Context["tools"], Array<Array<string | boolean | undefined>>]>([
+			[
+				"the latest replaces the declared one, and a new tool is added",
+				[defined("read", "older"), defined("read", "newer"), defined("lookup", "Look up.")],
+				[READ_TOOL],
+				[
+					["read", "newer", false],
+					["lookup", "Look up.", false],
+				],
+			],
+			[
+				"it outlives a removal and an addition by name",
+				[defined("read", "newer"), { type: "tool_removal", name: "read" }, { type: "tool_addition", name: "read" }],
+				[READ_TOOL],
+				[["read", "newer", false]],
+			],
+			[
+				"a tool removed afterwards stays out",
+				[defined("lookup", "Look up."), { type: "tool_removal", name: "lookup" }],
+				[READ_TOOL],
+				[["read", READ_TOOL.description, false]],
+			],
+			["without any declared tools", [defined("lookup", "Look up.")], undefined, [["lookup", "Look up.", false]]],
+		])("fold into the plain list of a custom endpoint: %s", async (_, changes, tools, expected) => {
+			const payload = await send(changes, tools);
+
+			expect(listed(payload)).toEqual(expected);
+			expect(JSON.stringify(payload.messages)).not.toContain("tool_addition");
+		});
+
+		it("are declared and referenced by name on a custom endpoint configured to take tool changes", async () => {
+			const payload = await send([defined("read", "newer"), defined("lookup", "Look up.")], [READ_TOOL], {
+				supportsMidConversationToolChanges: true,
+			});
+
+			expect(listed(payload)).toEqual([
+				["read", "newer", false],
+				["lookup", "Look up.", true],
+			]);
+			expect(payload.messages?.at(-1)?.content).toMatchObject([
+				{ type: "tool_addition", tool: { type: "tool_reference", name: "read" } },
+				{ type: "tool_addition", tool: { type: "tool_reference", name: "lookup" } },
+			]);
+		});
+
+		it("stay in the conversation on the official endpoint", async () => {
+			const payload = await send([defined("read", "newer")], [READ_TOOL], undefined, "https://api.anthropic.com");
+
+			expect(listed(payload)).toEqual([["read", READ_TOOL.description, false]]);
+			expect(payload.messages?.at(-1)?.content).toMatchObject([
+				{ type: "tool_addition", tool: { type: "tool_definition", definition: { description: "newer" } } },
+			]);
+		});
+	});
+
+	describe("an Anthropic Messages client's own tool changes through a custom endpoint", () => {
+		const schema = { type: "object", properties: {} };
+		const change = (type: "tool_addition" | "tool_removal", name: string) => ({
+			type,
+			tool: { type: "tool_reference", name },
+		});
+		const request = async (
+			system: Record<string, unknown>,
+			extra: Record<string, unknown> = {},
+			spec: Partial<ModelSpec<"anthropic-messages">> = {},
+		) => {
+			const { context, options } = parseRequest({
+				model: "claude-opus-5-6",
+				max_tokens: 1024,
+				tools: [
+					{ name: "read", input_schema: schema },
+					{ name: "lookup", input_schema: schema, defer_loading: true },
+					{ name: "search", input_schema: schema, defer_loading: true },
+				],
+				messages: [
+					{ role: "user", content: "a" },
+					{ role: "assistant", content: "ok" },
+					{ role: "user", content: "b" },
+					{ role: "system", ...system },
+				],
+				...extra,
+			});
+			const toolChoice = options.toolChoice === "auto" ? "auto" : undefined;
+			const model = makeAnthropicModel("claude-opus-5-6", { baseUrl: "https://proxy.example", ...spec });
+			let payload: CapturedPayload = {};
+			await withEnv({ ANTHROPIC_BASE_URL: undefined }, async () => {
+				payload = await capturePayload(model, { isOAuth: false, toolChoice }, context);
+			});
+			return payload;
+		};
+		const swap = [change("tool_addition", "lookup"), change("tool_removal", "read")];
+
+		it.each<[string, Record<string, unknown>]>([
+			["alone", { content: swap }],
+			["turn-scoped", { content: swap, clear_at: "next_user_message" }],
+		])("declares the active tools and drops the emptied message: %s", async (_, system) => {
+			const payload = await request(system);
+
+			expect(payload.tools?.map(tool => tool.name)).toEqual(["lookup"]);
+			expect(JSON.stringify(payload)).not.toContain("defer_loading");
+			expect(payload.messages?.map(message => message.role)).toEqual(["user", "assistant", "user"]);
+		});
+
+		it("keeps the text and effort sent beside the changes", async () => {
+			const payload = await request({
+				content: [{ type: "text", text: "Be brief." }, ...swap],
+				output_config: { effort: "low" },
+			});
+
+			expect(payload.messages?.at(-1)).toMatchObject({ role: "system", output_config: { effort: "low" } });
+			const content = payload.messages?.at(-1)?.content;
+			if (!Array.isArray(content)) throw new Error("expected block message content");
+			expect(content.map(block => block.type)).toEqual(["text"]);
+		});
+
+		it("sends no tool_choice once every tool is removed", async () => {
+			const payload = await request(
+				{ content: [change("tool_removal", "read")] },
+				{ tool_choice: { type: "auto" } },
+			);
+
+			expect(payload.tools ?? []).toEqual([]);
+			expect(payload.tool_choice).toBeUndefined();
+		});
+
+		it.each<[string, Array<Record<string, unknown>>]>([
+			["alone", swap],
+			["beside text", [{ type: "text", text: "Be brief." }, ...swap]],
+		])("go out in a system message for a custom provider id configured to take them: %s", async (_, content) => {
+			const payload = await request(
+				{ content },
+				{},
+				{ provider: "corp-proxy", compat: { supportsMidConversationToolChanges: true } },
+			);
+
+			expect(payload.messages?.map(message => message.role)).toEqual(["user", "assistant", "user", "system"]);
+			expect(payload.messages?.at(-1)?.content).toMatchObject(content);
+			expect(payload.tools?.map(tool => tool.defer_loading === true)).toEqual([false, true, true]);
+		});
+	});
+
+	describe("a tool that a replayed tool search references, on a request without tool-change blocks", () => {
+		const official = { id: "claude-sonnet-5", baseUrl: "https://api.anthropic.com" };
+		const custom = { id: "claude-opus-5-6", baseUrl: "https://proxy.example" };
+		const removal = (name: string) => ({ type: "tool_removal", tool: { type: "tool_reference", name } });
+		const captureTools = async (
+			spec: { id: string; baseUrl: string },
+			{
+				isOAuth = false,
+				reference = "lookup",
+				removed = [] as string[],
+				killSwitch = false,
+				bareList = false,
+				deferred = true,
+			} = {},
+		) => {
+			const schema = { type: "object", properties: {} };
+			const references = [{ type: "tool_reference", tool_name: reference }];
+			const { context } = parseRequest({
+				model: spec.id,
+				max_tokens: 1024,
+				tools: [
+					{ name: "read", input_schema: schema },
+					{ name: "lookup", input_schema: schema, defer_loading: deferred },
+					{ name: "search", input_schema: schema, defer_loading: deferred },
+				],
+				messages: [
+					{ role: "user", content: "a" },
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "server_tool_use",
+								id: "srvtoolu_1",
+								name: "tool_search_tool_regex",
+								input: { pattern: "lookup" },
+							},
+							{
+								type: "tool_search_tool_result",
+								tool_use_id: "srvtoolu_1",
+								content: bareList
+									? references
+									: { type: "tool_search_tool_search_result", tool_references: references },
+							},
+							{ type: "text", text: "ok" },
+						],
+					},
+					{ role: "user", content: "b" },
+					...(removed.length > 0 ? [{ role: "system", content: removed.map(removal) }] : []),
+				],
+			});
+			const env = {
+				ANTHROPIC_BASE_URL: undefined,
+				CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: killSwitch ? "1" : undefined,
+			};
+			let payload: CapturedPayload = {};
+			await withEnv(env, async () => {
+				payload = await capturePayload(makeAnthropicModel(spec.id, spec), { isOAuth }, context);
+			});
+			expect(JSON.stringify(payload.messages)).toContain(`"tool_name":"${reference}"`);
+			return payload.tools?.map(tool => [tool.name, tool.defer_loading === true]);
+		};
+
+		it.each([
+			["the official endpoint with a model that predates the blocks", official],
+			["a custom endpoint", custom],
+		])("leaves unreferenced deferred tools declared when the caller changes none on %s", async (_, spec) => {
+			expect(await captureTools(spec)).toEqual([
+				["read", false],
+				["lookup", true],
+				["search", true],
+			]);
+		});
+
+		it.each([
+			["the official endpoint with a model that predates the blocks", official],
+			["a custom endpoint", custom],
+		])("stays declared and deferred on %s", async (_, spec) => {
+			expect(await captureTools(spec, { removed: ["search"] })).toEqual([
+				["read", false],
+				["lookup", true],
+			]);
+		});
+
+		it("is matched by the name sent on the wire", async () => {
+			expect(await captureTools(official, { isOAuth: true, reference: "_lookup", removed: ["search"] })).toEqual([
+				["_read", false],
+				["_lookup", true],
+			]);
+		});
+
+		it("is found in a result that is a bare list of references", async () => {
+			expect(await captureTools(custom, { bareList: true, removed: ["search"] })).toEqual([
+				["read", false],
+				["lookup", true],
+			]);
+		});
+
+		it("stays declared after the caller removes it", async () => {
+			expect(await captureTools(custom, { removed: ["lookup"] })).toEqual([
+				["read", false],
+				["lookup", true],
+			]);
+		});
+
+		it("stays declared after the caller removes it when no tool is deferred", async () => {
+			expect(await captureTools(custom, { removed: ["lookup", "search"], deferred: false })).toEqual([
+				["read", false],
+				["lookup", false],
+			]);
+		});
+
+		it("is sent as an ordinary tool when no other tool is left", async () => {
+			expect(await captureTools(custom, { removed: ["read"] })).toEqual([["lookup", false]]);
+		});
+
+		it("is sent as an ordinary tool under the beta kill switch, even once removed", async () => {
+			expect(await captureTools(custom, { removed: ["lookup"], killSwitch: true })).toEqual([
+				["read", false],
+				["lookup", false],
+				["search", false],
+			]);
 		});
 	});
 

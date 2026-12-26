@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "b
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { Message, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -13,6 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -81,7 +82,22 @@ const FIRST_MODEL = createModel();
 const SECOND_MODEL = createModel("mock-b");
 /** A model whose prompt cache does not expire (ChatGPT sign-in). */
 const PERSISTENT_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
-const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL];
+const CLAUDE_SPEC: ModelSpec<"anthropic-messages"> = {
+	id: "claude-opus-5-6",
+	name: "Claude Opus 5.6",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	baseUrl: "https://api.anthropic.com",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 8192,
+};
+const CLAUDE_MODEL = buildModel(CLAUDE_SPEC);
+/** Claude on an endpoint whose `models.yml` entry vouches for tool changes by reference. */
+const VOUCHED_CLAUDE_MODEL = buildModel({ ...CLAUDE_SPEC, compat: { supportsMidConversationToolChanges: true } });
+const MODELS: Model[] = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL, CLAUDE_MODEL];
 
 function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
@@ -737,6 +753,60 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
 	});
 
+	it("holds a tool change and tells the model when a custom endpoint may drop tool controls", async () => {
+		const harness = await firstTurn();
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			baseUrl: "https://proxy.example/v1",
+			compat: { ...model.compat, supportsMidConversationToolChanges: true },
+		} as typeof model);
+
+		await roster(harness);
+		await harness.session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(requestText(harness)).toContain(ADDED_NOTICE);
+	});
+
+	describe.each([
+		["ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: "https://proxy.example", CLAUDE_CODE_USE_FOUNDRY: undefined }],
+		[
+			"Foundry",
+			{
+				ANTHROPIC_BASE_URL: undefined,
+				CLAUDE_CODE_USE_FOUNDRY: "1",
+				FOUNDRY_BASE_URL: "https://corp.services.ai.azure.com/anthropic",
+			},
+		],
+	])("Claude rerouted by %s", (_label, env) => {
+		it("holds a tool change and tells the model", async () => {
+			await withEnv(env, async () => {
+				const harness = await firstTurn({ model: CLAUDE_MODEL });
+				await roster(harness);
+				await harness.session.prompt("second");
+
+				expect(harness.wireTools[1]).toEqual(READ);
+				expect(requestText(harness)).toContain(ADDED_NOTICE);
+			});
+		});
+
+		it("carries an added tool but holds a reshaped one when the endpoint is configured to take tool changes", async () => {
+			await withEnv(env, async () => {
+				const harness = await firstTurn({ model: VOUCHED_CLAUDE_MODEL });
+				const read = harness.session.agent.state.tools.find(tool => tool.name === "read")!;
+				read.parameters = type({ path: "string" }) as never;
+				await roster(harness);
+				await harness.session.prompt("second");
+
+				expect(harness.wireTools[1]).toEqual(BOTH);
+				// The declared schema stays, so the cached prefix does too, and the model hears of the new one.
+				expect(harness.wireSchemas[1].read).toEqual(harness.wireSchemas[0].read);
+				expect(notices(harness).at(-1)).toMatchObject({ details: { changed: ["read"] } });
+			});
+		});
+	});
+
 	it("stops carrying tool changes once OpenAI refuses additional_tools", async () => {
 		const harness = await firstTurn();
 		const model = harness.session.agent.state.model!;
@@ -931,6 +1001,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		const model = harness.session.agent.state.model!;
 		harness.session.agent.setModel({
 			...model,
+			baseUrl: "https://api.openai.com/v1",
 			compat: { ...model.compat, supportsMidConversationToolChanges: true },
 		} as typeof model);
 		await roster(harness, READ);

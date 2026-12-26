@@ -969,6 +969,8 @@ function resolveAnthropicPolicy(
 	};
 	applyWireAxes(compat, axes.wire, "anthropic-messages");
 	applyCompatOverrides(compat, spec.compat);
+	// The host rules and `compat` say what the endpoint passes on; the model line must take the blocks too.
+	if (axes.catalog.midConversationToolChanges !== true) compat.supportsMidConversationToolChanges = false;
 	// A signing endpoint declared in models.yml refuses unsigned thinking like a detected one, unless the same
 	// block sets the replay explicitly.
 	if (spec.compat?.signingEndpoint && spec.compat.replayUnsignedThinking === undefined) {

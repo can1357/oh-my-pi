@@ -123,7 +123,7 @@ import { COMBINATOR_KEYS, NO_STRICT, toolWireSchema } from "../utils/schema";
 import { spillToDescription } from "../utils/schema/spill";
 import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
-import { toolRedefinition } from "../utils/tool-carry";
+import { sendsAnthropicToolChanges, toolRedefinition } from "../utils/tool-carry";
 import { declaredToolDefinitions, planToolChanges, type ToolStep, type ToolTurn } from "../utils/tool-changes";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
@@ -180,7 +180,12 @@ import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	hasAnthropicMessageControls,
+	isReplayTurnBoundary,
+	redactSensitiveCredentials,
+	transformMessages,
+} from "./transform-messages";
 import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -1646,9 +1651,7 @@ const streamAnthropicOnce = (
 			);
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
-			// A reroute to another endpoint keeps the model's compat: hold it to the same rule as `toolRedefinition`.
-			let disableInlineTools =
-				(providerSessionState?.inlineToolsUnsupported ?? false) || !isOfficialAnthropicApiUrl(baseUrl);
+			let disableInlineTools = providerSessionState?.inlineToolsUnsupported ?? false;
 			let dropFastMode = providerSessionState?.fastModeDisabled ?? false;
 			let forceDemoteUnsignedThinking = providerSessionState?.replayUnsignedThinkingDisabled ?? false;
 			let droppedAllThinkingForSignature = providerSessionState?.thinkingReplayDisabled ?? false;
@@ -3218,9 +3221,19 @@ const streamAnthropicOnce = (
 
 /** Public entry: retries benign empty completions; the inner attempt owns provider-failure retries. */
 export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, context, options) =>
-	withReplaySafeStreamRetry(withoutDisabledExperimentalBetas(model), context, options, streamAnthropicOnce, {
-		retryEmptyCompletion: true,
-	});
+	withReplaySafeStreamRetry(
+		withoutUnverifiedToolChanges(withoutDisabledExperimentalBetas(model)),
+		context,
+		options,
+		streamAnthropicOnce,
+		{ retryEmptyCompletion: true },
+	);
+
+/** Withholds mid-conversation tool changes from an endpoint not known to take them ({@link sendsAnthropicToolChanges}). */
+function withoutUnverifiedToolChanges(model: Model<"anthropic-messages">): Model<"anthropic-messages"> {
+	if (!model.compat.supportsMidConversationToolChanges || sendsAnthropicToolChanges(model)) return model;
+	return { ...model, compat: { ...model.compat, supportsMidConversationToolChanges: false } };
+}
 
 /** Whether Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to this model's provider. */
 function experimentalBetasDisabled(model: Model<"anthropic-messages">): boolean {
@@ -3905,6 +3918,94 @@ function compactedToolDefinitions(messages: readonly Message[], replay: Anthropi
 	return names;
 }
 
+/** Wire names of the tools that replayed tool-search results in `messages` reference. */
+function searchedToolNames(messages: readonly AnthropicMessageParam[]): Set<string> {
+	const names = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant" || typeof message.content === "string") continue;
+		for (const block of message.content) {
+			if (block.type !== "tool_search_tool_result") continue;
+			// Replayed verbatim, so the content is whatever the caller sent: a result object or a bare list.
+			const { content } = block;
+			const references = isRecord(content) ? content.tool_references : content;
+			if (!Array.isArray(references)) continue;
+			for (const reference of references) {
+				if (isRecord(reference) && typeof reference.tool_name === "string") names.add(reference.tool_name);
+			}
+		}
+	}
+	return names;
+}
+
+/**
+ * `tools` with the definitions a caller's own tool changes carry, for a request that cannot send them by value:
+ * the latest one replaces the declared tool of that name, and a tool only the changes define is added deferred,
+ * since the change that adds it is what makes it active.
+ */
+function declareCallerDefinitions(tools: Tool[] | undefined, messages: readonly Message[]): Tool[] | undefined {
+	let definitions: Map<string, Tool> | undefined;
+	for (const message of messages) {
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
+		for (const change of message.providerPayload.toolChanges ?? []) {
+			if (change.type !== "tool_addition" || !change.definition) continue;
+			definitions ??= new Map();
+			definitions.set(change.name, change.definition);
+		}
+	}
+	if (!definitions) return tools;
+	const declared: Tool[] = [];
+	for (const tool of tools ?? []) {
+		const definition = definitions.get(tool.name);
+		definitions.delete(tool.name);
+		declared.push(definition ? { ...definition, deferLoading: tool.deferLoading } : tool);
+	}
+	// The API rejects a declaration whose tools are all deferred.
+	const deferLoading = declared.some(tool => !tool.deferLoading) || undefined;
+	for (const definition of definitions.values()) declared.push({ ...definition, deferLoading });
+	return declared;
+}
+
+/**
+ * The plain list for a request that sends no tool-change blocks. Without changes a caller wrote itself (an
+ * Anthropic Messages client of the auth gateway) it is `tools` as declared, deferred ones included: a tool search
+ * can still find those. With changes it is the tools they and the deferrals leave active, in declaration order.
+ * An inactive tool that a tool-search result in `wireMessages` references stays as declared, even after a
+ * removal: the API rejects a reference without a definition.
+ * `ignoreDeferral` starts from every tool: the beta kill switch sends deferred tools as ordinary ones.
+ */
+function foldCallerToolChanges(
+	tools: Tool[],
+	messages: readonly Message[],
+	ignoreDeferral: boolean,
+	wireMessages: readonly AnthropicMessageParam[],
+	wireName: (name: string) => string,
+): Tool[] {
+	let active: Set<string> | undefined;
+	for (const message of messages) {
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
+		const changes = message.providerPayload.toolChanges;
+		if (!changes) continue;
+		for (const change of changes) {
+			active ??= new Set(tools.filter(tool => ignoreDeferral || !tool.deferLoading).map(tool => tool.name));
+			if (change.type === "tool_addition") active.add(change.name);
+			else active.delete(change.name);
+		}
+	}
+	if (!active) return tools;
+	const folded: Tool[] = [];
+	let searched: Set<string> | undefined;
+	for (const tool of tools) {
+		const isActive = active.has(tool.name);
+		if (!isActive) {
+			searched ??= searchedToolNames(wireMessages);
+			if (!searched.has(wireName(tool.name))) continue;
+		}
+		folded.push(tool.deferLoading && (isActive || ignoreDeferral) ? { ...tool, deferLoading: undefined } : tool);
+	}
+	// The API rejects a declaration whose tools are all deferred.
+	return folded.every(tool => tool.deferLoading) ? folded.map(tool => ({ ...tool, deferLoading: undefined })) : folded;
+}
+
 /**
  * Keep top-level `tools` byte-stable: the latest declaration plus newly active
  * tools deferred; live records' active-set changes replay as controls. With
@@ -4281,10 +4382,21 @@ function buildParams(
 		effectiveBaseUrl,
 		claudeCodeTurn,
 	} = buildOptions;
-	// A session-learned unsigned-thinking demotion, without mutating the shared model.
+	const definesInline = toolRedefinition(model) === "any" && !disableInlineTools;
+	// What this request may replay, without mutating the shared model: a session-learned unsigned-thinking
+	// demotion, and tool definitions only where the endpoint takes them.
+	const demotesUnsignedThinking = forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking;
+	const dropsDefinitions = !definesInline && model.compat.toolRedefinition !== undefined;
 	const effectiveModel =
-		forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking
-			? { ...model, compat: { ...model.compat, replayUnsignedThinking: false } }
+		demotesUnsignedThinking || dropsDefinitions
+			? {
+					...model,
+					compat: {
+						...model.compat,
+						...(demotesUnsignedThinking && { replayUnsignedThinking: false }),
+						...(dropsDefinitions && { toolRedefinition: undefined }),
+					},
+				}
 			: model;
 	const resolvedCacheControl = dropCacheControl
 		? undefined
@@ -4322,28 +4434,13 @@ function buildParams(
 				context,
 				records,
 				model.compat.supportsMidConversationToolChanges === true,
-				toolRedefinition(model) === "any" && !disableInlineTools,
+				definesInline,
 				!compactionRequest,
 				name =>
 					compactedDefinitions?.has(
 						encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames),
 					) === true,
 			);
-	const tools = suppressToolsForNone
-		? undefined
-		: toolPlan.tools
-			? convertTools(
-					toolPlan.tools,
-					isOAuthToken,
-					disableStrictTools,
-					supportsEagerToolInputStreaming,
-					model.compat.escapeBuiltinToolNames,
-					useUmansGatewayWebSearch,
-					model.compat.uncappedStrictSchemas ? ANTHROPIC_UNCAPPED_STRICT_LIMITS : ANTHROPIC_STRICT_LIMITS,
-				)
-			: isOAuthToken
-				? []
-				: undefined;
 
 	// On first-party OAuth the serving credential owns the device identity (rotation-safe).
 	const servingAccountId = model.provider === "anthropic" ? options?.oauthIdentity?.accountId : undefined;
@@ -4439,6 +4536,36 @@ function buildParams(
 		conversion,
 	);
 
+	if (!suppressToolsForNone && !definesInline) {
+		toolPlan.tools = declareCallerDefinitions(toolPlan.tools, context.messages);
+	}
+	let foldedToNone = false;
+	if (toolPlan.tools?.length && !model.compat.supportsMidConversationToolChanges) {
+		toolPlan.tools = foldCallerToolChanges(
+			toolPlan.tools,
+			context.messages,
+			experimentalBetasDisabled(model),
+			wireMessages,
+			name =>
+				encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, useUmansGatewayWebSearch),
+		);
+		foldedToNone = toolPlan.tools.length === 0;
+	}
+	const tools = suppressToolsForNone
+		? undefined
+		: toolPlan.tools
+			? convertTools(
+					toolPlan.tools,
+					isOAuthToken,
+					disableStrictTools,
+					supportsEagerToolInputStreaming,
+					model.compat.escapeBuiltinToolNames,
+					useUmansGatewayWebSearch,
+					model.compat.uncappedStrictSchemas ? ANTHROPIC_UNCAPPED_STRICT_LIMITS : ANTHROPIC_STRICT_LIMITS,
+				)
+			: isOAuthToken
+				? []
+				: undefined;
 	applyHeadCaching(systemBlocks, tools, cacheControl);
 	const requestControls: AnthropicRequestControls | undefined =
 		toolPlan.record || effortPlan.record
@@ -4525,7 +4652,8 @@ function buildParams(
 	}
 	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
-	const toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
+	// `tool_choice` without tools is a 400: folding the caller's removals can leave none.
+	const toolChoice = suppressToolsForNone || foldedToNone ? undefined : options?.toolChoice;
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
 			params.tool_choice = { type: toolChoice };
@@ -4691,6 +4819,29 @@ function collapseFallbackSegments(content: AssistantMessage["content"]): Assista
 	return collapsed;
 }
 
+/**
+ * `messages` without the tool changes a caller wrote on them, for a request that sends none. A message left with
+ * nothing to send loses its whole payload, so it is dropped like any other empty turn instead of going out as an
+ * empty `system` one.
+ */
+function withoutCallerToolChanges(messages: Message[], model: Model<"anthropic-messages">): Message[] {
+	let result: Message[] | undefined;
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
+		const payload = message.providerPayload;
+		if (!payload.toolChanges) continue;
+		const bare = { ...message, providerPayload: undefined };
+		const sendsEffort = payload.effort !== undefined && model.compat.supportsPerMessageEffort === true;
+		result ??= messages.slice();
+		result[i] =
+			sendsEffort || isReplayTurnBoundary(bare)
+				? { ...message, providerPayload: { ...payload, toolChanges: undefined } }
+				: bare;
+	}
+	return result ?? messages;
+}
+
 /** History serialization choices {@link convertAnthropicMessages} applies to a request. */
 export type AnthropicConversionOptions = {
 	/** Drop foreign reasoning that would otherwise replay as text on an unclassified endpoint. */
@@ -4757,15 +4908,10 @@ function encodeAnthropicMessages(
 		? { model, legacy: opts.replayLegacyCompaction !== false }
 		: undefined;
 
-	const inputMessages = opts?.omitToolChanges
-		? messages.map(msg =>
-				msg.role === "developer" &&
-				msg.providerPayload?.type === "anthropicMessage" &&
-				msg.providerPayload.toolChanges
-					? { ...msg, providerPayload: { ...msg.providerPayload, toolChanges: undefined } }
-					: msg,
-			)
-		: messages;
+	const inputMessages =
+		opts?.omitToolChanges || !model.compat.supportsMidConversationToolChanges
+			? withoutCallerToolChanges(messages, model)
+			: messages;
 	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
 		targetCredentialId: opts?.credentialId,
 	});
@@ -4850,7 +4996,7 @@ function encodeAnthropicMessages(
 			} else if (typeof msg.content === "string") {
 				content = msg.content.toWellFormed();
 			}
-			if (payload?.toolChanges && model.compat.supportsMidConversationToolChanges) {
+			if (payload?.toolChanges) {
 				content = [
 					...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
 					...anthropicToolChangeBlocks(payload.toolChanges, isOAuthToken, model),
@@ -4997,8 +5143,11 @@ function encodeAnthropicMessages(
 		while (next >= 0 && next < params.length && controlParams.has(params[next])) next += step;
 		return next;
 	};
-	if (developerParams.length > 0 && model.compat.supportsMidConversationSystem) {
+	if (developerParams.length > 0) {
 		for (const developer of developerParams.toReversed()) {
+			// Tool-change blocks only exist on `system`: an endpoint that takes them takes that role too.
+			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
+			if (!hasToolChanges && !model.compat.supportsMidConversationSystem) continue;
 			const idx = developer.index;
 			const followsUser = params[skipControls(idx, -1)]?.role === "user";
 			const nextIndex = skipControls(idx, 1);
@@ -5014,7 +5163,6 @@ function encodeAnthropicMessages(
 
 			const turnScoped = developer.payload?.clearAt === "next_user_message" && model.compat.supportsTurnScopedSystem;
 			const hasEffort = developer.payload?.effort !== undefined && model.compat.supportsPerMessageEffort;
-			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
 			const effortConfig = hasEffort ? { output_config: { effort: developer.payload?.effort } } : {};
 			if (turnScoped && (hasEffort || hasToolChanges)) {
 				const blocks =
