@@ -217,6 +217,7 @@
 
 ### Fixed
 
+- Extensions that shadow a built-in tool and delegate via `ctx.invokeTool` no longer append duplicate truncation or artifact notices to tool output ([#23826](https://github.com/can1357/oh-my-pi/pull/23826) by [@bowe0145](https://github.com/bowe0145))
 - Bash calls in Zed and other ACP editors now always run in omp's own shell, so built-in utilities, internal URLs and persistent shell state work there. Zed still shows a live terminal for each command, with its colors
 - When an editor starts omp on another machine (`ssh host omp acp`), omp now reads and writes its own files instead of same-named files on the editor's machine, and says so
 - Starting omp from a source checkout no longer repoints Chrome's browser relay at that checkout

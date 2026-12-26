@@ -23,7 +23,13 @@ import {
 	truncateMiddle,
 	truncateTail,
 } from "./streaming-output";
-import { formatOutputNotice, type MinimizedMeta, type OutputMeta, type TruncationMeta } from "./output-meta-format";
+import {
+	formatOutputNotice,
+	type MinimizedMeta,
+	type OutputMeta,
+	stripOutputNotice,
+	type TruncationMeta,
+} from "./output-meta-format";
 import { renderError } from "./tool-errors";
 import {
 	cfgToolsArtifactHeadBytes,
@@ -423,24 +429,133 @@ export function outputMeta(): OutputMetaBuilder {
 // Tool wrapper
 // =============================================================================
 
-/**
- * Append output notice to tool result content if meta is present.
- */
-function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
-	const notice = formatOutputNotice(meta);
-	if (!notice) return content;
+const noticeAppliedMeta = new WeakMap<OutputMeta, string>();
+const noticeAppliedBlocks = new WeakMap<UserContentBlock, string>();
 
-	const result = [...content];
-	for (let i = result.length - 1; i >= 0; i--) {
-		const item = result[i];
-		if (item.type === "text") {
-			result[i] = { ...item, text: item.text + notice };
-			return result;
+function extractOutputMeta(result: AgentToolResult): OutputMeta | undefined {
+	return isRecord(result.details) && isRecord(result.details.meta) ? (result.details.meta as OutputMeta) : undefined;
+}
+
+/**
+ * Find the index of the text block carrying an already-applied `details.meta`
+ * notice, preferring a tracked block over a rebuilt block whose metadata was
+ * previously noticed. Returns `-1` when no applied notice survives.
+ */
+function findAppliedNoticeBlockIndex(result: AgentToolResult): number {
+	const meta = extractOutputMeta(result);
+	if (!meta) return -1;
+
+	const appliedForMeta = noticeAppliedMeta.get(meta);
+	let formatted: string | undefined;
+	let fallbackIndex = -1;
+	for (let i = result.content.length - 1; i >= 0; i--) {
+		const item = result.content[i];
+		if (item.type !== "text") continue;
+		const applied = noticeAppliedBlocks.get(item);
+		if (applied !== undefined) {
+			formatted ??= formatOutputNotice(meta);
+			if (applied === formatted && item.text.includes(applied.trim())) return i;
+		}
+		if (appliedForMeta !== undefined && fallbackIndex === -1) {
+			formatted ??= formatOutputNotice(meta);
+			if (appliedForMeta === formatted && item.text.includes(appliedForMeta.trim())) {
+				fallbackIndex = i;
+			}
 		}
 	}
+	return fallbackIndex;
+}
 
-	result.push({ type: "text", text: notice.trim() });
-	return result;
+/** Carry notice-applied tracking onto the same block index after secret redaction clones a result. */
+function markNoticeApplied(result: AgentToolResult, blockIndex: number): void {
+	const meta = extractOutputMeta(result);
+	if (!meta) return;
+	const notice = formatOutputNotice(meta);
+	if (!notice) return;
+	noticeAppliedMeta.set(meta, notice);
+	const block = result.content[blockIndex];
+	if (block?.type === "text") noticeAppliedBlocks.set(block, notice);
+}
+
+/**
+ * Remove an already-applied notice from `targetIndex` before
+ * `spillLargeResultToArtifact` measures and saves the body. Handles both
+ * trailing notices and notices embedded when an extension appended text after
+ * the notice, without touching unrelated content blocks.
+ */
+function stripAppliedOutputNotice<T extends AgentToolResult>(result: T, targetIndex: number): T {
+	const meta = extractOutputMeta(result);
+	const target = result.content[targetIndex];
+	if (!meta || target?.type !== "text") return result;
+	const notice = formatOutputNotice(meta);
+	if (!notice) return result;
+
+	const trimmedNotice = notice.trim();
+	let stripped = stripOutputNotice(target.text, meta);
+	if (stripped === target.text) {
+		const idx = target.text.lastIndexOf(notice);
+		if (idx !== -1) {
+			stripped = target.text.slice(0, idx) + target.text.slice(idx + notice.length);
+		} else {
+			const trimmedIdx = target.text.lastIndexOf(trimmedNotice);
+			if (trimmedIdx !== -1) {
+				stripped = target.text.slice(0, trimmedIdx) + target.text.slice(trimmedIdx + trimmedNotice.length);
+			}
+		}
+	}
+	if (stripped === target.text) return result;
+
+	const nextContent = [...result.content];
+	if (stripped.length === 0 && target.text.trim() === trimmedNotice) {
+		nextContent.splice(targetIndex, 1);
+	} else {
+		nextContent[targetIndex] = { ...target, text: stripped };
+	}
+	return { ...result, content: nextContent };
+}
+
+async function spillAndApplyOutputNotice(
+	result: AgentToolResult,
+	noticedIndex: number,
+	toolName: string,
+	context: AgentToolContext | undefined,
+): Promise<AgentToolResult> {
+	const spillInput = noticedIndex !== -1 ? stripAppliedOutputNotice(result, noticedIndex) : result;
+	const spilled = await spillLargeResultToArtifact(spillInput, toolName, context);
+	return applyOutputNotice(spilled === spillInput ? result : spilled);
+}
+
+/**
+ * Append output notice to tool result content if meta is present and has not
+ * already been applied to the surviving content. Preserves `result.details.meta`
+ * for downstream transcript renderers and session persistence.
+ */
+function applyOutputNotice<T extends AgentToolResult>(result: T): T {
+	const meta = extractOutputMeta(result);
+	if (!meta) return result;
+	if (findAppliedNoticeBlockIndex(result) !== -1) return result;
+
+	const notice = formatOutputNotice(meta);
+	if (!notice) return result;
+
+	const nextContent = [...result.content];
+	let updatedBlock: UserContentBlock | undefined;
+	for (let i = nextContent.length - 1; i >= 0; i--) {
+		const item = nextContent[i];
+		if (item.type === "text") {
+			updatedBlock = { ...item, text: item.text + notice };
+			nextContent[i] = updatedBlock;
+			break;
+		}
+	}
+	if (!updatedBlock) {
+		updatedBlock = { type: "text", text: notice.trim() };
+		nextContent.push(updatedBlock);
+	}
+
+	noticeAppliedMeta.set(meta, notice);
+	noticeAppliedBlocks.set(updatedBlock, notice);
+	return { ...result, content: nextContent };
 }
 
 const kUnwrappedExecute = Symbol("OutputMeta.UnwrappedExecute");
@@ -715,10 +830,10 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
+	const noticedIndex = findAppliedNoticeBlockIndex(result);
 	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
-	const processed = await spillLargeResultToArtifact(safe, toolName, context);
-	const meta: OutputMeta | undefined = processed.details?.meta;
-	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
+	if (noticedIndex !== -1 && safe !== result) markNoticeApplied(safe, noticedIndex);
+	return spillAndApplyOutputNotice(safe, noticedIndex, toolName, context);
 }
 
 async function wrappedExecute(
@@ -735,22 +850,15 @@ async function wrappedExecute(
 	let result: AgentToolResult;
 	try {
 		const raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const noticedIndex = findAppliedNoticeBlockIndex(raw);
 		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
+		if (noticedIndex !== -1 && own !== raw) markNoticeApplied(own, noticedIndex);
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
 		if (context?.programmatic) return own;
 
-		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(own, this.name, context);
-
-		// Append notices from meta
-		const meta: OutputMeta | undefined = result.details?.meta;
-		if (meta) {
-			result = {
-				...result,
-				content: appendOutputNotice(result.content, meta),
-			};
-		}
+		// Spill large results to artifact, then append notices from meta (idempotent on delegated results)
+		result = await spillAndApplyOutputNotice(own, noticedIndex, this.name, context);
 	} catch (e) {
 		// Re-throw with formatted message so agent-loop sets isError flag
 		throw new Error(renderError(e));
