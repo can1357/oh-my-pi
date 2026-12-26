@@ -626,6 +626,56 @@ describe("bash services via proc://", () => {
 		}
 	});
 
+	it.each([
+		{
+			when: "failed before readiness",
+			unit: { state: "failed", exitCode: 7 },
+			ready: { log: "READY" },
+			log: "missing config",
+			isError: true,
+		},
+		{
+			when: "failed after readiness",
+			unit: { state: "failed", exitCode: 7, readyAt: 1 },
+			ready: { log: "READY" },
+			log: "READY",
+			isError: false,
+		},
+		{
+			when: "exited cleanly before readiness",
+			unit: { state: "exited", exitCode: 0 },
+			ready: { log: "READY" },
+			log: "forked",
+			isError: false,
+		},
+		{
+			when: "failed with no ready check",
+			unit: { state: "failed" },
+			ready: undefined,
+			log: "spawn failed",
+			isError: false,
+		},
+	] as const)("reports a service that $when with isError $isError", async row => {
+		const unit = serviceUnit("brief", row.unit);
+		const client = stubClient(async operation => {
+			if (operation.op === "open") return { unit, lease: "lease-1", created: true };
+			if (operation.op === "logs") return { text: `${row.log}\n`, terminalOutput: "", cursor: 6, unit };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const result = await new BashTool(toolSession()).execute("brief", {
+				name: "brief",
+				command: "./serve",
+				ready: row.ready,
+			});
+			expect(result.isError === true).toBe(row.isError);
+			expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain(row.log);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("keeps the settled service result when a steer arrives during log retrieval", async () => {
 		const now = Date.now();
 		const daemon = serviceUnit("ready-service", { state: "starting", pids: [12345], owner: "Main" });

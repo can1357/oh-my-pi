@@ -96,7 +96,7 @@ impl Backend for MacosBackend {
 		let display_count = if capture_permission {
 			self
 				.capture
-				.displays()
+				.layout()
 				.map_or(0, |displays| u32::try_from(displays.len()).unwrap_or(u32::MAX))
 		} else {
 			0
