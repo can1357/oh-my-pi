@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use atspi::{
 	CoordType, Layer, ObjectRefOwned, Role, State, StateSet,
@@ -10,7 +10,7 @@ use atspi::{
 };
 use tokio::{
 	runtime::{Builder, Runtime},
-	sync::{Mutex, oneshot},
+	sync::{Mutex, mpsc},
 	time::Instant,
 };
 
@@ -218,40 +218,6 @@ async fn answered<T>(
 		.map_err(|_| unanswered(who, within))
 }
 
-/// How long a walk waits for the application, in time since the walk began.
-/// An element read alone has the reply limit for all of its answers. The
-/// answers about elements read together wait on each other's, so each gets the
-/// limit from the one before it.
-struct WalkWait {
-	limit:   Duration,
-	reading: usize,
-	until:   Duration,
-}
-
-impl WalkWait {
-	const fn new(limit: Duration) -> Self {
-		Self { limit, reading: 0, until: limit }
-	}
-
-	/// The walk asked about one more element.
-	fn asked(&mut self, now: Duration) {
-		self.reading += 1;
-		self.until = now + self.limit;
-	}
-
-	/// A request about an element being read was answered.
-	fn answered(&mut self, now: Duration) {
-		if self.reading > 1 {
-			self.until = now + self.limit;
-		}
-	}
-
-	/// An element's last request was answered.
-	const fn finished(&mut self) {
-		self.reading -= 1;
-	}
-}
-
 /// The windows of the applications that answered, and the bus names of those
 /// that did not.
 pub struct AtSpiWindows {
@@ -375,6 +341,10 @@ async fn children_of(
 	}
 	Ok((children, unread))
 }
+
+/// Tells a walk about the element being read: gets its children once they are
+/// read, and closes once the last question about the element is out.
+type Asking = mpsc::UnboundedSender<Vec<ObjectRefOwned>>;
 
 impl AtSpiAx {
 	pub(crate) fn new() -> CoreResult<Self> {
@@ -879,8 +849,7 @@ impl AtSpiAx {
 	}
 
 	/// [`Self::read_node`] on `bus`: first the fields and interfaces, then
-	/// children and only the interfaces the element implements. `listed` gets
-	/// the children as soon as they are read.
+	/// children and only the interfaces the element implements.
 	async fn read_element(
 		bus: &zbus::Connection,
 		frames: &Mutex<&mut FrameCache>,
@@ -888,7 +857,7 @@ impl AtSpiAx {
 		object: &ObjectRefOwned,
 		bounds: WalkBounds,
 		children: Option<u32>,
-		listed: Option<oneshot::Sender<Vec<ObjectRefOwned>>>,
+		asking: Option<Asking>,
 	) -> CoreResult<(AxProps, Vec<ObjectRefOwned>)> {
 		let proxy = object
 			.as_accessible_proxy(bus)
@@ -916,10 +885,21 @@ impl AtSpiAx {
 				.ok()
 				.is_none_or(|interfaces| interfaces.contains(interface))
 		};
+		// Each part drops its `asking` right before its last question.
+		let (value_asking, place_asking, action_asking) =
+			(asking.clone(), asking.clone(), asking.clone());
 		let (value, bounds, actions, child_refs) = futures::join!(
 			async {
+				let has_number = interfaces
+					.as_ref()
+					.is_ok_and(|interfaces| interfaces.contains(atspi::Interface::Value));
+				let (text_asking, number_asking) = if has_number {
+					(None, value_asking)
+				} else {
+					(value_asking, None)
+				};
 				let text = if has(atspi::Interface::Text) {
-					text_value(bus, object).await
+					text_value(bus, object, text_asking).await
 				} else {
 					None
 				};
@@ -928,19 +908,13 @@ impl AtSpiAx {
 				// element that lists `Value`: an element that cannot list its
 				// interfaces shows no number, as before.
 				match text {
-					None
-						if interfaces
-							.as_ref()
-							.is_ok_and(|interfaces| interfaces.contains(atspi::Interface::Value)) =>
-					{
-						numeric_value(bus, object).await
-					},
+					None if has_number => numeric_value(bus, object, number_asking).await,
 					text => text,
 				}
 			},
 			async {
 				if bounds == WalkBounds::Read && has(atspi::Interface::Component) {
-					FrameCache::screen_bounds(frames, bus, native, object).await
+					FrameCache::screen_bounds(frames, bus, native, object, place_asking).await
 				} else {
 					None
 				}
@@ -950,7 +924,9 @@ impl AtSpiAx {
 					return Vec::new();
 				}
 				match Self::action(bus, object).await {
-					Ok(action) => action_names(&action).await.unwrap_or_default(),
+					Ok(action) => action_names(&action, action_asking)
+						.await
+						.unwrap_or_default(),
 					Err(_) => Vec::new(),
 				}
 			},
@@ -960,8 +936,8 @@ impl AtSpiAx {
 					let read = children_of(&proxy, count, limit)
 						.await
 						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI children: {err}")))?;
-					if let Some(listed) = listed {
-						let _ = listed.send(read.0.clone());
+					if let Some(asking) = asking {
+						let _ = asking.send(read.0.clone());
 					}
 					Ok(read)
 				} else {
@@ -1097,22 +1073,32 @@ impl FrameCache {
 		connection: &zbus::Connection,
 		native: Option<&dyn NativeWindows>,
 		object: &ObjectRefOwned,
+		asking: Option<Asking>,
 	) -> Option<AxBounds> {
 		let component = AtSpiAx::component(connection, object).await.ok()?;
+		// Only an element `native` may have to place is asked anything more.
+		let asking = asking.filter(|_| native.is_some());
 		let (mut x, mut y, width, height) = component.get_extents(CoordType::Screen).await.ok()?;
 		if width < 0 || height < 0 {
 			return None;
 		}
 		if (x, y) == (0, 0)
 			&& let Some(native) = native
-			// Held across the lookup, so elements read together share one.
-			&& let mut frames = frames.lock().await
-			&& let Some(frame) = frames.frame(connection, object).await
-			&& let Some(placement) = frames.placement(connection, native, &frame).await
-			&& let Ok((window_x, window_y, ..)) = component.get_extents(CoordType::Window).await
 		{
-			x = placement.x.saturating_add(window_x);
-			y = placement.y.saturating_add(window_y);
+			let placement = {
+				let mut frames = frames.lock().await;
+				match frames.frame(connection, object).await {
+					Some(frame) => frames.placement(connection, native, &frame).await,
+					None => None,
+				}
+			};
+			if let Some(placement) = placement {
+				drop(asking);
+				if let Ok((window_x, window_y, ..)) = component.get_extents(CoordType::Window).await {
+					x = placement.x.saturating_add(window_x);
+					y = placement.y.saturating_add(window_y);
+				}
+			}
 		}
 		Some(AxBounds {
 			x:      f64::from(x),
@@ -1652,6 +1638,7 @@ async fn text_proxy(
 async fn text_value(
 	connection: &atspi::zbus::Connection,
 	object: &ObjectRefOwned,
+	asking: Option<Asking>,
 ) -> Option<String> {
 	let text = atspi::proxy::text::TextProxy::builder(connection)
 		.destination(object.name()?.clone())
@@ -1663,6 +1650,7 @@ async fn text_value(
 		.await
 		.ok()?;
 	let count = text.character_count().await.unwrap_or(0).min(16_384);
+	drop(asking);
 	text.get_text(0, count).await.ok().filter(|s| !s.is_empty())
 }
 
@@ -1672,6 +1660,7 @@ async fn text_value(
 async fn numeric_value(
 	connection: &atspi::zbus::Connection,
 	object: &ObjectRefOwned,
+	asking: Option<Asking>,
 ) -> Option<String> {
 	let value = atspi::proxy::value::ValueProxy::builder(connection)
 		.destination(object.name()?.clone())
@@ -1681,10 +1670,9 @@ async fn numeric_value(
 		.cache_properties(atspi::zbus::proxy::CacheProperties::No)
 		.build()
 		.await
-		.ok()?
-		.current_value()
-		.await
 		.ok()?;
+	drop(asking);
+	let value = value.current_value().await.ok()?;
 	value.is_finite().then(|| bounded_number(value))
 }
 
@@ -1765,8 +1753,10 @@ const MAX_ACTIONS: i32 = 256;
 /// every toolkit translates them under a non-English locale.
 async fn action_names(
 	proxy: &atspi::proxy::action::ActionProxy<'_>,
+	asking: Option<Asking>,
 ) -> atspi::zbus::Result<Vec<String>> {
 	let count = proxy.n_actions().await?.clamp(0, MAX_ACTIONS);
+	drop(asking);
 	futures::future::try_join_all((0..count).map(|index| proxy.get_name(index))).await
 }
 
@@ -1778,7 +1768,7 @@ async fn resolve_action(
 	accessible: &atspi::proxy::accessible::AccessibleProxy<'_>,
 	action: &str,
 ) -> CoreResult<i32> {
-	let names = action_names(proxy)
+	let names = action_names(proxy, None)
 		.await
 		.map_err(|err| DesktopError::ax_failed(format!("AT-SPI actions: {err}")))?;
 	let names = || names.iter().map(String::as_str);
@@ -1904,8 +1894,12 @@ impl AxBackend for AtSpiAx {
 	}
 
 	/// Asks about the next element once the one before it has listed its
-	/// children. That settles which element is next and that the walk visits
-	/// it, so nothing is asked that a walk reading one by one would not ask.
+	/// children and been asked everything. The first settles which element is
+	/// next and that the walk visits it, so nothing is asked that a walk
+	/// reading one by one would not ask. The second keeps every question about
+	/// an element ahead of those about later ones, so an application that
+	/// answers in order spends nothing on them first, and each element keeps
+	/// the reply limit it has when read alone.
 	fn walk_reads(
 		&mut self,
 		root: &AxHandle,
@@ -1920,14 +1914,14 @@ impl AxBackend for AtSpiAx {
 		rt.block_on(cancellable(async {
 			let mut reads = Vec::new();
 			let mut unread = vec![(Self::object(root).clone(), 0)];
-			let started = Instant::now();
-			let wait = RefCell::new(WalkWait::new(*reply_timeout));
-			let wait = &wait;
 			let mut reading = FuturesOrdered::new();
 			let mut asked = 0;
-			// The children of the element asked about last, and their depth.
-			let mut listing = None;
+			// What the element asked about last lists, at depth `below`.
+			let mut listing: Option<mpsc::UnboundedReceiver<_>> = None;
 			let mut below = 0;
+			// Until when the first of `reading` may take: the limit from its
+			// start, or from the end of the one before it if that came later.
+			let mut until = Instant::now() + *reply_timeout;
 			loop {
 				if listing.is_none()
 					&& asked < max_nodes
@@ -1940,31 +1934,24 @@ impl AxBackend for AtSpiAx {
 					} else {
 						0
 					};
-					let (listed, list) = oneshot::channel();
+					let (asking, list) = mpsc::unbounded_channel();
 					listing = Some(list);
 					below = depth + 1;
-					wait.borrow_mut().asked(started.elapsed());
+					if reading.is_empty() {
+						until = Instant::now() + *reply_timeout;
+					}
 					reading.push_back(async move {
-						let read = {
-							let mut read = std::pin::pin!(Self::read_element(
-								connection,
-								frames,
-								native,
-								&object,
-								bounds,
-								Some(children),
-								Some(listed),
-							));
-							// Only the walk's own requests wake a read, so polling it
-							// again means one of them was answered.
-							std::future::poll_fn(|cx| {
-								wait.borrow_mut().answered(started.elapsed());
-								read.as_mut().poll(cx)
-							})
-							.await
-						};
-						wait.borrow_mut().finished();
-						let read = read.map(|(props, children)| {
+						let read = Self::read_element(
+							connection,
+							frames,
+							native,
+							&object,
+							bounds,
+							Some(children),
+							Some(asking),
+						)
+						.await
+						.map(|(props, children)| {
 							(props, children.into_iter().map(AxHandle::AtSpi).collect())
 						});
 						(AxHandle::AtSpi(object), read)
@@ -1973,21 +1960,22 @@ impl AxBackend for AtSpiAx {
 				if listing.is_none() && reading.is_empty() {
 					return Ok(reads);
 				}
-				let until = wait.borrow().until;
 				tokio::select! {
 					biased;
-					// An element that failed lists nothing.
-					children = async { listing.as_mut().unwrap().await.unwrap_or_default() },
-						if listing.is_some() =>
-					{
-						listing = None;
-						unread.extend(children.into_iter().rev().map(|child| (child, below)));
-					},
-					Some(read) = reading.next() => reads.push(read),
-					() = tokio::time::sleep_until(started + until) => {
-						if wait.borrow().until <= started.elapsed() {
-							return Err(unanswered("the application", *reply_timeout));
+					children = async { listing.as_mut().unwrap().recv().await }, if listing.is_some() => {
+						match children {
+							Some(children) => {
+								unread.extend(children.into_iter().rev().map(|child| (child, below)));
+							},
+							None => listing = None,
 						}
+					},
+					Some(read) = reading.next() => {
+						reads.push(read);
+						until = Instant::now() + *reply_timeout;
+					},
+					() = tokio::time::sleep_until(until) => {
+						return Err(unanswered("the application", *reply_timeout));
 					},
 				}
 			}
@@ -2406,7 +2394,7 @@ mod tests {
 			let object = ObjectRefOwned::from_static_str_unchecked(PEER, "/text");
 			let mut calls = Vec::new();
 			let text = tokio::select! {
-				text = text_value(&client, &object) => text,
+				text = text_value(&client, &object, None) => text,
 				() = app(server, &mut calls) => unreachable!("the app stopped answering"),
 			};
 			(text, calls)
@@ -3784,7 +3772,7 @@ mod tests {
 				}
 				let object = ObjectRefOwned::from_static_str_unchecked(PEER, "/huge");
 				let action = AtSpiAx::action(&client, &object).await.unwrap();
-				(results, action_names(&action).await.unwrap().len())
+				(results, action_names(&action, None).await.unwrap().len())
 			};
 			tokio::select! {
 				reads = reads => reads,
@@ -4033,7 +4021,7 @@ mod tests {
 		native: Option<&dyn NativeWindows>,
 		path: &'static str,
 	) -> Option<(f64, f64, f64, f64)> {
-		let bounds = FrameCache::screen_bounds(cache, client, native, &object(path)).await?;
+		let bounds = FrameCache::screen_bounds(cache, client, native, &object(path), None).await?;
 		Some((bounds.x, bounds.y, bounds.width, bounds.height))
 	}
 
@@ -4373,33 +4361,9 @@ mod tests {
 			assert_eq!(error.code, ErrorCode::Cancelled);
 		}
 
-		/// The first of two rows takes 2.85 s to count its actions, the second,
-		/// asked about meanwhile, as long to name its role: each is well within
-		/// the limit read alone.
-		#[test]
-		fn an_answer_about_either_of_two_elements_read_together_extends_the_wait() {
-			let seconds = Duration::from_secs_f64;
-			let mut wait = WalkWait::new(seconds(5.0));
-			wait.asked(seconds(0.0));
-			wait.asked(seconds(0.0));
-			wait.answered(seconds(2.85));
-			assert_eq!(wait.until, seconds(7.85));
-			wait.finished();
-			wait.answered(seconds(5.7));
-			assert_eq!(wait.until, seconds(7.85));
-		}
-
-		#[test]
-		fn an_element_read_alone_has_one_limit_for_all_its_answers() {
-			let seconds = Duration::from_secs_f64;
-			let mut wait = WalkWait::new(seconds(5.0));
-			wait.asked(seconds(1.0));
-			wait.answered(seconds(3.85));
-			assert_eq!(wait.until, seconds(6.0));
-		}
-
 		/// A window of a row with one cell, then two buttons. The cell answers
-		/// for its place only once the first button was asked about.
+		/// for its place only once the first button was asked about, and names
+		/// its action "late" if that was already so.
 		fn overlapping_window(asked: &Arc<tokio::sync::Semaphore>) -> (AtSpiAx, Connection) {
 			struct Node {
 				role:     &'static str,
@@ -4432,8 +4396,29 @@ mod tests {
 			impl Place {
 				async fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
 					assert_eq!(coord_type, CoordType::Screen as u32);
-					self.0.acquire().await.unwrap().forget();
+					let _asked = self.0.acquire().await.unwrap();
 					(10, 20, 30, 40)
+				}
+			}
+
+			struct Press {
+				names: [&'static str; 1],
+				asked: Arc<tokio::sync::Semaphore>,
+			}
+
+			#[interface(name = "org.a11y.atspi.Action")]
+			impl Press {
+				#[zbus(property)]
+				fn n_actions(&self) -> i32 {
+					self.names.len() as i32
+				}
+
+				fn get_name(&self, index: i32) -> &str {
+					if self.asked.available_permits() == 0 {
+						self.names[index as usize]
+					} else {
+						"late"
+					}
 				}
 			}
 
@@ -4448,7 +4433,11 @@ mod tests {
 					let asked = (role == "push button").then(|| asked.clone());
 					server = server.serve_at(at, Node { role, children, asked }).unwrap();
 				}
-				server.serve_at("/cell", Place(asked.clone())).unwrap()
+				server
+					.serve_at("/cell", Place(asked.clone()))
+					.unwrap()
+					.serve_at("/cell", Press { names: ["press"], asked: asked.clone() })
+					.unwrap()
 			})
 		}
 
@@ -4461,6 +4450,9 @@ mod tests {
 			}
 		}
 
+		/// It asks once its last question about the first is out: an application
+		/// that answers in order then spends none of that element's time on the
+		/// next.
 		#[test]
 		fn a_walk_asks_about_the_next_element_while_one_still_answers() {
 			let asked = Arc::new(tokio::sync::Semaphore::new(0));
@@ -4474,6 +4466,39 @@ mod tests {
 			.unwrap();
 			let places: Vec<_> = found.nodes.iter().map(|node| node.x).collect();
 			assert_eq!(places, [None, None, Some(10.0), None, None]);
+			assert_eq!(found.nodes[2].actions.as_deref(), Some(&["press".to_owned()][..]));
+		}
+
+		/// The first of two elements answers for its place after the reply limit,
+		/// the second answers its first questions meanwhile.
+		#[test]
+		fn an_answer_about_the_next_element_does_not_extend_the_wait_for_this_one() {
+			let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, |mut server| {
+				for (at, delay, children) in [
+					("/window", Duration::ZERO, &["/late", "/next"][..]),
+					("/late", Duration::ZERO, &[]),
+					("/next", HUNG_CALL_TIMEOUT * 4 / 5, &[]),
+				] {
+					let children = children
+						.iter()
+						.map(|child| (PEER.to_owned(), path(child)))
+						.collect();
+					let element =
+						Element { delay, name: at, role: Role::Panel, focused: false, children };
+					server = server.serve_at(at, element).unwrap();
+				}
+				let place = Extents { x: 10, y: 20, delay: HUNG_CALL_TIMEOUT * 3 / 2 };
+				server.serve_at("/late", place).unwrap()
+			});
+			let error = crate::desktop::ax::query(
+				&mut ax,
+				&mut Default::default(),
+				&overlapping_root(),
+				&Default::default(),
+			)
+			.map(|found| found.visited)
+			.unwrap_err();
+			assert_eq!(error.code, ErrorCode::Timeout);
 		}
 
 		/// Asking about an element can hang an application, so a walk asks
