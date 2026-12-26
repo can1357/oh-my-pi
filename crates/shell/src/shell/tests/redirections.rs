@@ -237,3 +237,39 @@ async fn builtin_and_redirection_changes_reach_the_change_sink() {
 	.collect();
 	assert_eq!(*log.0.lock(), expected);
 }
+
+/// An external command whose environment sets `OMP_DISABLE_FILE_TRACKING`
+/// (the #23191 opt-out) runs untracked: its process tree keeps no seccomp
+/// filter, so its writes never reach the change sink. This is only meaningful
+/// where seccomp tracking is on — with a no-op sink or no seccomp support the
+/// test would pass even if the opt-out were removed. The next unflagged
+/// external write in the same session must be reported again, proving the
+/// opt-out is per-spawn, not sticky.
+#[tokio::test(flavor = "multi_thread")]
+async fn opted_out_external_writes_skip_the_change_sink_until_unflagged() {
+	if !crate::has_seccomp_tracking() {
+		return;
+	}
+	let dir = tempfile::tempdir().expect("temp dir");
+	let log = std::sync::Arc::new(ChangeLog::default());
+	let script = "OMP_DISABLE_FILE_TRACKING=1 /bin/sh -c 'echo hidden > opted.txt'\n/bin/sh -c 'echo seen > tracked.txt'";
+	let result = Shell::new(None)
+		.run(
+			ShellRunOptions {
+				command: script.to_owned(),
+				cwd: Some(dir.path().to_string_lossy().into_owned()),
+				filesystem: Some(omp_vfs::Fs::native().with_change_sink(log.clone())),
+				..Default::default()
+			},
+			None,
+			CancelToken::new(Some(10_000)),
+		)
+		.await
+		.expect("run");
+
+	assert_eq!(result.exit_code, Some(0));
+	// The opted-out command's write still lands on disk.
+	assert!(dir.path().join("opted.txt").exists());
+	assert!(dir.path().join("tracked.txt").exists());
+	assert_eq!(*log.0.lock(), vec![r#"tracked.txt: - -> "seen\n""#]);
+}

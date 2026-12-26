@@ -29,10 +29,10 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage, ResolveCtx, Resolved,
-		Rlimit, RunId, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer,
-		TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
+		Deadline, Event, EnvView, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId,
+		Invocation, JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage,
+		ResolveCtx, Resolved, Rlimit, RunId, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
+		SystemTimeLike, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
 	},
 	commands::{self, SessionCommands},
 	output_decode,
@@ -374,9 +374,9 @@ impl Drop for UnitDrain {
 	}
 }
 
-/// A request to the pump of a unit pipe forwarding to a run or an enclosing
-/// unit: pass on the bytes already in the pipe, then answer `ack`; with
-/// `stop`, forward nothing after them to that destination, only to the unit.
+/// A request to the pump of a unit pipe: pass on the bytes already in the
+/// pipe, then answer `ack`; with `stop`, forward nothing after them to the
+/// run's stream, only to the unit.
 struct Boundary {
 	ack:  tokio::sync::oneshot::Sender<()>,
 	stop: bool,
@@ -401,7 +401,7 @@ struct UnitPumps {
 async fn drain_unit(
 	mut reader: crate::sys::OsPipe,
 	drain: Arc<UnitDrain>,
-	mut forward: Option<FdRef>,
+	mut forward: Option<Box<dyn File>>,
 	requests: tokio::sync::mpsc::UnboundedReceiver<Boundary>,
 ) {
 	use std::future::poll_fn;
@@ -414,8 +414,6 @@ async fn drain_unit(
 			&& let Some(Boundary { ack, stop }) = boundary.take()
 		{
 			if stop {
-				// The job still owns its stream. A later reap must flush it
-				// before reporting the job as settled.
 				forward = None;
 			}
 			let _ = ack.send(());
@@ -457,7 +455,7 @@ async fn drain_unit(
 		if let Some(m) = drain.0.upgrade() {
 			m.write(&buf[..n]);
 		}
-		if let Some(sink) = &forward {
+		if let Some(sink) = &mut forward {
 			let mut off = 0;
 			while off < n {
 				match poll_fn(|cx| sink.poll_write(cx, &buf[off..n])).await {
@@ -480,9 +478,7 @@ pub struct PiHost {
 	fs:                   Box<dyn Fs + Send>,
 	pub(crate) units:     Units,
 	pub(crate) observing: Option<Admission>,
-	/// Forwarding ends with the destination: the run (`None`) or a
-	/// published parent job. Each pump also drains its own job's stream.
-	capture_cuts:         HashMap<Option<JobToken>, Vec<Cut>>,
+	capture_cuts:         Vec<Cut>,
 	/// The output pumps of each live unit.
 	unit_pumps:           HashMap<JobToken, UnitPumps>,
 	/// What each live run serves ([`PiHost::bind_run`]).
@@ -700,7 +696,7 @@ impl PiHost {
 			vfs: None,
 			units: Units::default(),
 			observing: None,
-			capture_cuts: HashMap::new(),
+			capture_cuts: Vec::new(),
 			unit_pumps: HashMap::new(),
 			runs: HashMap::new(),
 			entered: None,
@@ -732,11 +728,8 @@ impl PiHost {
 	/// Stop forwarding to the old run once bytes already in each unit pipe
 	/// reach its sink. Do not wait for outstanding writers to exit.
 	pub(crate) async fn finish_unit_capture(&mut self) {
-		let Some(cuts) = self.capture_cuts.remove(&None) else {
-			return;
-		};
 		let mut pending = Vec::new();
-		for cut in cuts {
+		for cut in self.capture_cuts.drain(..) {
 			let (ack, done) = tokio::sync::oneshot::channel();
 			if cut.send(Boundary { ack, stop: true }).is_ok() {
 				pending.push(done);
@@ -979,7 +972,10 @@ impl crate::bash::Host for PiHost {
 		// writes. The ovnfs CLI can auto-start a daemon that would inherit
 		// seccomp for its lifetime; its worktree mutations come through the touch
 		// channel instead.
-		let changes = if crate::sys::has_seccomp_tracking() && !touch::starts_ovnfs(&spec) {
+		let changes = if crate::sys::has_seccomp_tracking()
+			&& !tracking_disabled(spec.env)
+			&& !touch::starts_ovnfs(&spec)
+		{
 			match &log {
 				Some(log) => Some(SpawnChanges::Shared(log.collector())),
 				None => self
@@ -1068,29 +1064,20 @@ impl crate::bash::Host for PiHost {
 		let output = streams.open_output();
 		let drain = Arc::new(UnitDrain(Arc::downgrade(&output)));
 		let mut unit_pumps = UnitPumps::default();
-		let mut make = |fd, inherited: &FdRef| -> io::Result<UnitFile> {
+		let mut make = |fd| -> io::Result<UnitFile> {
 			let (reader, writer) = crate::sys::pump_pipe(false)?;
-			// Preserve the inherited route through the parent pipe, including
-			// when the foreground run has already returned.
-			let parent = unit.parent.filter(|_| inherited.unit_output().is_some());
-			let sink = if parent.is_some() {
-				Some(inherited.dup()?)
-			} else if self.observing.is_some_and(|a| a.run == origin.run) {
-				// Forward to the run without attributing the job's output to
-				// the command that spawned it.
-				Some(FdRef::from_file(self.streams().file(fd, self.events.clone(), self.start)))
-			} else {
-				None
-			};
+			let sink = self
+				.observing
+				.filter(|a| a.run == origin.run)
+				.map(|_| self.streams().file(fd, self.events.clone(), self.start));
 			let file = StdFile::new(writer);
 			let key = Arc::as_ptr(&drain).addr();
 			let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
 			if sink.is_some() {
-				let cuts = self.capture_cuts.entry(parent).or_default();
-				if cuts.len() == cuts.capacity() {
-					cuts.retain(|tx| !tx.is_closed());
+				if self.capture_cuts.len() == self.capture_cuts.capacity() {
+					self.capture_cuts.retain(|tx| !tx.is_closed());
 				}
-				cuts.push(tx.clone());
+				self.capture_cuts.push(tx.clone());
 			}
 			unit_pumps.pumps.push(tx);
 			self
@@ -1104,8 +1091,8 @@ impl crate::bash::Host for PiHost {
 			})
 		};
 		let captured = (|| -> io::Result<UnitIo> {
-			let stdout = unit.std_out.map(|f| make(StdFd::Stdout, f)).transpose()?;
-			let stderr = if unit.std_err.is_some()
+			let stdout = unit.std_out.then(|| make(StdFd::Stdout)).transpose()?;
+			let stderr = if unit.std_err
 				&& origin.text
 				&& let Some(out) = &stdout
 			{
@@ -1116,7 +1103,7 @@ impl crate::bash::Host for PiHost {
 					key:    out.key,
 				})
 			} else {
-				unit.std_err.map(|f| make(StdFd::Stderr, f)).transpose()?
+				unit.std_err.then(|| make(StdFd::Stderr)).transpose()?
 			};
 			Ok(UnitIo {
 				stdout: stdout.map(|f| Box::new(f) as Box<dyn File>),
@@ -1176,17 +1163,7 @@ impl crate::bash::Host for PiHost {
 
 	fn unit_ended(&mut self, token: JobToken, status: i32) {
 		self.unit_pumps.remove(&token);
-		let published = self.units.ended(token, status);
-		// An unpublished group's pipe can still carry a live descendant's
-		// output to the enclosing job. Only cut at a public job boundary.
-		if let Some(cuts) = self.capture_cuts.remove(&Some(token))
-			&& published
-		{
-			for cut in cuts {
-				let (ack, _) = tokio::sync::oneshot::channel();
-				let _ = cut.send(Boundary { ack, stop: true });
-			}
-		}
+		self.units.ended(token, status);
 	}
 
 	fn enter_run(&mut self, run: RunId) {
@@ -1357,6 +1334,34 @@ impl crate::bash::Host for PiHost {
 		}
 		Verdict::Continue
 	}
+}
+
+/// Whether the command environment turns file-change tracking off
+/// (`OMP_DISABLE_FILE_TRACKING`, alias `PI_DISABLE_FILE_TRACKING`).
+///
+/// A session that starts processes meant to outlive it (a multiplexer
+/// server, an editor daemon, anything `setsid`, `nohup` or `&` starts)
+/// opts out: those processes keep the filter after this process exits,
+/// and with the listener gone every tracked call in them fails
+/// (`ENOSYS`).
+fn tracking_disabled(env: &EnvView) -> bool {
+	[b"OMP_DISABLE_FILE_TRACKING" as &[u8], b"PI_DISABLE_FILE_TRACKING"]
+		.iter()
+		.any(|name| flag_on_bytes(env.get(name).map(BStr::as_slice)))
+}
+
+/// [`crate::git::flag_on`] over raw bytes. `EnvView` stores bytes, and a Bash
+/// assignment like `OMP_DISABLE_FILE_TRACKING=$'\377'` holds non-UTF-8 data:
+/// treating a failed `to_str()` as unset would silently keep tracking on.
+/// The documented rule — any nonempty value other than `0` or `false` — is
+/// ASCII, so the check runs on the bytes themselves.
+fn flag_on_bytes(value: Option<&[u8]>) -> bool {
+	matches!(
+		value,
+		Some(value) if !value.is_empty()
+			&& !value.eq_ignore_ascii_case(b"0")
+			&& !value.eq_ignore_ascii_case(b"false")
+	)
 }
 
 /// Refuse a signal that would reach pi itself.
