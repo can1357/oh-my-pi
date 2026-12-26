@@ -2674,8 +2674,9 @@ impl Worker {
 
 impl Worker {
 	/// `error`, an action on `reference` whose outcome is unconfirmed, naming
-	/// the window and app the element is in now, so the caller knows which one
-	/// to inspect. Only reads: nothing is sent again.
+	/// the window and app the element is in now or, when that can't be read, as
+	/// after the action destroyed it, the ones its ref was read from, so the
+	/// caller knows which to inspect. Only reads: nothing is sent again.
 	fn name_unconfirmed_target(
 		&mut self,
 		reference: &str,
@@ -2686,14 +2687,20 @@ impl Worker {
 			.backend()
 			.and_then(|backend| backend.windows())
 			.unwrap_or_default();
+		let listed = |id: String| windows.iter().find(|window| window.id == id);
 		let window = self
 			.ax()
 			.and_then(|ax| ax.window_id(handle, &windows))
 			.ok()
-			.and_then(|id| windows.into_iter().find(|window| window.id == id));
+			.and_then(listed)
+			.map(|window| ("is in", window))
+			.or_else(|| {
+				let read_from = self.registry.target(reference).ok()?;
+				listed(read_from).map(|window| ("was read from", window))
+			});
 		let target = match window {
-			Some(window) => {
-				let mut target = format!("{reference} is in window {} of ", window.id);
+			Some((place, window)) => {
+				let mut target = format!("{reference} {place} window {} of ", window.id);
 				ax::push_quoted_label(&mut target, &window.app);
 				target.push_str(" (");
 				ax::push_quoted_label(&mut target, &window.title);
@@ -3922,6 +3929,8 @@ mod capture_tests {
 		on_settle:         Option<Box<dyn Fn() + Send>>,
 		/// A press is delivered and the app answers with an unrelated error.
 		unconfirmed:       bool,
+		/// An unconfirmed press also destroys its element.
+		press_destroys:    bool,
 	}
 
 	#[derive(Clone, Copy, PartialEq, Eq)]
@@ -4149,7 +4158,10 @@ mod capture_tests {
 			Ok(AxHandle::Test(if self.minimized_id.is_some() { 2 } else { 1 }))
 		}
 
-		fn window_id(&mut self, _: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String> {
+		fn window_id(&mut self, h: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String> {
+			if let Some(tree) = &self.tree {
+				tree.lock().element(h)?;
+			}
 			windows
 				.iter()
 				.find(|window| window.id == self.window.id)
@@ -4210,6 +4222,9 @@ mod capture_tests {
 				return Err(DesktopError::stale_ref("the element no longer exists"));
 			}
 			if tree.unconfirmed {
+				if tree.press_destroys {
+					tree.destroyed.insert(id);
+				}
 				return Err(DesktopError::new(
 					ErrorCode::AxUnconfirmed,
 					"AX action 'AXPress' was requested, but its outcome could not be confirmed. It may \
@@ -5941,6 +5956,17 @@ mod capture_tests {
 			error.message
 		);
 		assert_eq!(tree.lock().pressed, [2]);
+
+		// The app replaced the control it pressed.
+		tree.lock().press_destroys = true;
+		let error = press(&mut worker, "e3").unwrap_err();
+		assert!(
+			error
+				.message
+				.contains(&format!("e3 was read from window {WAYLAND_ID} of \"obsidian\"")),
+			"{}",
+			error.message
+		);
 	}
 
 	#[test]

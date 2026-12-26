@@ -3238,22 +3238,32 @@ fn send_action(element: &AXUIElement, action: &str) -> AXError {
 	unsafe { element.perform_action(&name) }
 }
 
-/// `CannotComplete` from `AXPerformAction` means messaging failed or the app
-/// did not reply in time, e.g. while the action runs a modal dialog. The
-/// request was made, so its outcome is unknown rather than failed.
-/// `AttributeUnsupported` names no attribute an action reads; Preview answers
-/// it after following a PDF link's `AXPressAction` and Finder after carrying
-/// out an icon's `AXOpen`, so it is no proof of failure either.
+/// What an app's reply to an action says about it. Success is taken as is.
+/// `CannotComplete` is no reply at all, e.g. while the action runs a modal
+/// dialog. Any other error can be the last accessibility error or exception
+/// raised while the action ran, which `AppKit` replies with whether or not the
+/// action took effect: Contacts answers `Failure` after checking a card's
+/// Company box, and Finder `AttributeUnsupported` after an icon's `AXOpen`.
+/// `InvalidUIElement`, `APIDisabled` and `NotImplemented` normally mean the
+/// request reached no handler, so they stay failures.
 fn element_action_result(action: &str, error: AXError) -> CoreResult<()> {
-	if matches!(error, AXError::CannotComplete | AXError::AttributeUnsupported) {
-		return Err(DesktopError::ax_unconfirmed(format!(
-			"AX action '{action}' was requested, but its outcome could not be confirmed: the app did \
-			 not reply in time, messaging failed or the app answered with an unrelated error \
-			 ({error:?}), for example because the action opened a modal dialog. It may already have \
-			 taken effect: observe the window before retrying"
-		)));
-	}
-	ax_result(error, format!("AX action '{action}' failed"))
+	let cause = match error {
+		AXError::Success
+		| AXError::InvalidUIElement
+		| AXError::APIDisabled
+		| AXError::NotImplemented => {
+			return ax_result(error, format!("AX action '{action}' failed"));
+		},
+		AXError::CannotComplete => {
+			"the app did not reply in time or messaging failed, for example because the action opened \
+			 a modal dialog"
+		},
+		_ => "the app answered with an error, which it can do even after carrying the action out",
+	};
+	Err(DesktopError::ax_unconfirmed(format!(
+		"AX action '{action}' was requested, but its outcome could not be confirmed: {cause} \
+		 ({error:?}). It may already have taken effect: observe the window before retrying"
+	)))
 }
 
 fn ensure_trusted() -> CoreResult<()> {
@@ -4443,23 +4453,24 @@ mod tests {
 	}
 
 	#[test]
-	fn cannot_complete_reports_the_action_as_unconfirmed_not_failed() {
-		let unconfirmed = element_action_result("AXPress", AXError::CannotComplete).unwrap_err();
-		assert_eq!(unconfirmed.code, ErrorCode::AxUnconfirmed);
-		assert!(unconfirmed.message.contains("could not be confirmed"), "{}", unconfirmed.message);
-		assert!(unconfirmed.message.contains("before retrying"), "{}", unconfirmed.message);
-		let code = |error| element_action_result("AXPress", error).unwrap_err().code;
-		assert_eq!(code(AXError::InvalidUIElement), ErrorCode::StaleRef);
-		assert_eq!(code(AXError::ActionUnsupported), ErrorCode::AxFailed);
-		assert!(element_action_result("AXPress", AXError::Success).is_ok());
-	}
-
-	#[test]
-	fn an_unrelated_attribute_error_from_an_action_is_unconfirmed() {
-		let error =
-			element_action_result("AXPressAction", AXError::AttributeUnsupported).unwrap_err();
-		assert_eq!(error.code, ErrorCode::AxUnconfirmed);
-		assert!(error.message.contains("observe the window"), "{}", error.message);
+	fn an_error_that_can_follow_a_performed_action_is_unconfirmed() {
+		let code = |error| {
+			element_action_result("AXPress", error)
+				.err()
+				.map(|error| error.code)
+		};
+		assert_eq!(code(AXError::Success), None);
+		assert_eq!(code(AXError::InvalidUIElement), Some(ErrorCode::StaleRef));
+		assert_eq!(code(AXError::APIDisabled), Some(ErrorCode::AxFailed));
+		assert_eq!(code(AXError::NotImplemented), Some(ErrorCode::AxFailed));
+		for error in [
+			AXError::CannotComplete,
+			AXError::Failure,
+			AXError::AttributeUnsupported,
+			AXError::ActionUnsupported,
+		] {
+			assert_eq!(code(error), Some(ErrorCode::AxUnconfirmed), "{error:?}");
+		}
 	}
 
 	#[test]
