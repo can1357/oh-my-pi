@@ -385,6 +385,62 @@
    }
   },
   {
+   "name": "replaces leading indentation when a normalized single-line rewrite starts at column zero",
+   "files": {
+    "a.ts": "\toldCall();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  oldCall();\n@@:rep\noldCall();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "oldCall();\n"
+    }
+   }
+  },
+  {
+   "name": "replaces leading indentation when a normalized multiline rewrite starts at column zero",
+   "files": {
+    "a.ts": "function outer() {\n    if (ready) {\n        oldCall();\n        keep();\n    }\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  if (ready) {\n    oldCall();\n    keep();\n  }\n@@:rep\nif (ready) {\n  newCall();\n  keep();\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function outer() {\nif (ready) {\n  newCall();\n  keep();\n}\n}\n"
+    }
+   }
+  },
+  {
+   "name": "replaces leading spaces when a raw single-line rewrite starts at column zero",
+   "files": {
+    "a.ts": "    oldCall();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  oldCall();\n@@:rep\noldCall();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "oldCall();\n"
+    }
+   }
+  },
+  {
+   "name": "replaces leading tabs when a raw single-line rewrite starts at column zero",
+   "files": {
+    "a.ts": "\t\toldCall();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n\toldCall();\n@@:rep\noldCall();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "oldCall();\n"
+    }
+   }
+  },
+  {
    "name": "never fuzzy-matches different operator sequences",
    "files": {
     "a.ts": "const shouldRun = left || right;\n"

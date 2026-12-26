@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Sloppy edits that remove indentation down to column zero now replace the line's leading whitespace instead of keeping it or rejecting the edit as a no-op ([#24501](https://github.com/can1357/oh-my-pi/pull/24501) by [@eggpeat](https://github.com/eggpeat))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))

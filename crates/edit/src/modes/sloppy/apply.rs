@@ -1880,16 +1880,26 @@ fn plan_operation(
 					let mut start = candidate.start;
 					// If the old side starts at the first visible character, an
 					// indented new side states the line's indentation rather than
-					// appending to it.
-					if replacement.starts_with([' ', '\t']) && !pattern.edge_gaps.leading {
-						let line = content[..start].rfind('\n').map_or(0, |at| at + 1);
+					// appending to it; if an indented Find matches after only
+					// leading whitespace, replace from the line start when
+					// normalized/fuzzy matching dropped Find's indentation or
+					// the rewrite starts at column zero.
+					if !pattern.edge_gaps.leading {
+						let line = line_start(content, start);
 						if content[line..start]
 							.bytes()
 							.all(|b| matches!(b, b' ' | b'\t'))
-							&& (!operation.pattern_text.starts_with([' ', '\t'])
-								|| !content[start..candidate.end].starts_with([' ', '\t']))
 						{
-							start = line;
+							let find_indented = operation.pattern_text.starts_with([' ', '\t']);
+							let replace_from_line = if find_indented {
+								!replacement.starts_with([' ', '\t'])
+									|| !content[start..candidate.end].starts_with([' ', '\t'])
+							} else {
+								replacement.starts_with([' ', '\t'])
+							};
+							if replace_from_line {
+								start = line;
+							}
 						}
 					}
 					(start, candidate.end)
