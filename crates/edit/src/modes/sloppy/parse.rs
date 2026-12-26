@@ -144,7 +144,7 @@ fn decoded_row(row: &str) -> Cow<'_, str> {
 	shift_defused_headers(row, true)
 }
 
-fn emit_rows(out: &mut String, text: &str) {
+pub(crate) fn emit_rows(out: &mut String, text: &str) {
 	for row in text.split('\n') {
 		if control_row(row.trim_start_matches('\\')) {
 			out.push('\\');
