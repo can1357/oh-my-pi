@@ -606,8 +606,18 @@ export interface SessionAdvisorsHost {
 		currentSelector: string,
 		currentModel?: Model | null,
 	): RetryFallbackSelector[];
-	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean;
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void;
+	isRetryFallbackSelectorSuppressed(
+		selector: RetryFallbackSelector,
+		signal?: AbortSignal,
+		sessionIdOverride?: string,
+	): Promise<boolean>;
+	noteRetryFallbackCooldown(
+		currentSelector: string,
+		retryAfterMs: number | undefined,
+		errorMessage: string,
+		usageLimitFailureTime?: number,
+		sessionIdOverride?: string,
+	): void;
 	createCodexCompactionContext(options: {
 		trigger: CodexCompactionContext["trigger"];
 		reason: CodexCompactionContext["reason"];
@@ -2274,13 +2284,25 @@ export class SessionAdvisors {
 		}
 		const currentSelector = formatRetryFallbackSelector(advisor.agent.requireModel(), advisor.thinkingLevel);
 		if (currentSelector === originalSelector.raw) {
-			if (!this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) {
+			if (
+				!(await this.#host.isRetryFallbackSelectorSuppressed(
+					originalSelector,
+					signal,
+					advisor.providerSessionId,
+				)) &&
+				advisor.retryFallback === fallback
+			) {
 				advisor.retryFallback = undefined;
 				advisor.retryFallbackPendingSuccess = false;
 			}
 			return;
 		}
-		if (this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) return;
+		if (
+			(await this.#host.isRetryFallbackSelectorSuppressed(originalSelector, signal, advisor.providerSessionId)) ||
+			advisor.retryFallback !== fallback ||
+			advisor.runtime.disposed
+		)
+			return;
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
 			this.#host.modelRegistry,
@@ -2296,7 +2318,7 @@ export class SessionAdvisors {
 			return;
 		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
-		if (!apiKey) return;
+		if (!apiKey || advisor.retryFallback !== fallback || advisor.runtime.disposed) return;
 		signal.throwIfAborted();
 
 		// Rejoin the primary's live level for an auto advisor, or restore the
@@ -2377,6 +2399,10 @@ export class SessionAdvisors {
 		let usageReportResetAtMs: number | undefined;
 		let usagePriorBlockedUntilMs: number | undefined;
 		let usagePriorBlockedUntilTimed: boolean | undefined;
+		// Capture the quota failure time before any recovery await: a healthy usage
+		// snapshot fetched while markReached() waits must still qualify as evidence
+		// newer than the failure when a fallback cooldown is recorded.
+		const usageFailureAtMs = usageLimit ? Date.now() : undefined;
 		if (usageLimit) {
 			const outcome = await this.#host.modelRegistry.authStorage.limits.markReached(
 				currentModel.provider,
@@ -2452,6 +2478,19 @@ export class SessionAdvisors {
 			assistantFailure !== undefined &&
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
+		if (!primaryRefused) {
+			this.#host.noteRetryFallbackCooldown(
+				currentSelector,
+				retryAfterMs,
+				message,
+				usageFailureAtMs,
+				// Attribute the cooldown to the advisor's own provider session so the
+				// per-session suppression map matches the probes that read it back;
+				// the primary session id would leave advisor entries missing and let
+				// a later failure's cooldown suppress an unrelated healthy session.
+				advisor.providerSessionId,
+			);
+		}
 		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
 		// The request shape this hop leaves. Captured before any swap so the
 		// applied candidate's thinking level cannot leak into the key.
@@ -2462,7 +2501,8 @@ export class SessionAdvisors {
 				: undefined;
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
+				if (await this.#host.isRetryFallbackSelectorSuppressed(selector, signal, advisor.providerSessionId))
+					continue;
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
