@@ -462,7 +462,7 @@ describe("browser open options CDP helpers", () => {
 	});
 
 	it("lists the file of a resumed relay download whose running state never reached the tab", async () => {
-		const { downloads, item, emit } = fakeRelayDownloads();
+		const { downloads, item, emit } = await fakeRelayDownloads();
 		await downloads.start();
 		emit(item({ state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 3 }));
 		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
