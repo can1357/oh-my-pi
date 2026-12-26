@@ -42,6 +42,24 @@ describe("the session file when work starts", () => {
 		expect(atStart).toContain("tool_execution_start");
 	});
 
+	it("reports a save as pending from a message's end until the message is recorded", async () => {
+		const { session, sessionManager } = createTestSession({
+			sessionManager: "persisted",
+			responses: [{ content: ["the reply"] }],
+		});
+		const recorded = () => JSON.stringify(sessionManager.getBranch()).includes("the reply");
+		let atEnd: { recorded: boolean; saves: Promise<void> | undefined } | undefined;
+		session.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			atEnd = { recorded: recorded(), saves: session.waitForSaves() };
+		});
+		await session.prompt("go");
+		expect(atEnd).toEqual({ recorded: false, saves: expect.any(Promise) });
+		await atEnd!.saves;
+		expect(recorded()).toBe(true);
+		expect(session.waitForSaves()).toBeUndefined();
+	});
+
 	it("has the first message in a fresh session's file when the first request is sent", async () => {
 		const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().join("sessions"));
 		const file = sessionManager.getSessionFile()!;

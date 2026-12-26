@@ -87,13 +87,18 @@ describe("InteractiveMode vibe mode toggle", () => {
 	});
 
 	/** Another session over stub `tools` (built-in: `builtIns`), with its own mode. */
-	function openMode(tools: string[], builtIns = tools): Fixture {
+	function openMode(tools: string[], builtIns = tools, config: Partial<AgentSessionConfig> = {}): Fixture {
 		const session = new AgentSession({
-			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			agent: new Agent({
+				initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] },
+				convertToLlm,
+				streamFn: (...args) => streamFn!(...args),
+			}),
 			sessionManager: SessionManager.create(h.dir, h.dir),
 			settings: Settings.isolated(),
 			modelRegistry: h.modelRegistry,
 			...toolConfig(tools, builtIns),
+			...config,
 		});
 		const frame = createModeTerminal().frame;
 		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, new EventBus(), frame);
@@ -176,6 +181,51 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(mode.vibeModeEnabled).toBe(false);
 		expect(session.getActiveToolNames()).toEqual([]);
 		expect(session.getAllToolNames().toSorted()).toEqual(all);
+	});
+
+	it.each<{ as: string; mounted: string[] }>([
+		{ as: "a tool", mounted: [] },
+		{ as: "a bash command", mounted: ["rewind"] },
+	])("asks for a rewind of an open checkpoint outside Vibe mode only, with rewind as $as", async ({ mounted }) => {
+		const names = ["read", "bash", "rewind"];
+		const toolRegistry = new Map(names.map(name => [name, stubTool(name)]));
+		toolRegistry.get("rewind")!.loadMode = "discoverable";
+		const { session, mode } = openMode(names, names, {
+			toolRegistry,
+			toolCommands: {
+				tools: toolRegistry,
+				mountedNames: new Set(mounted),
+				builtInNames: new Set(names),
+				isActive: name => session.getActiveToolNames().includes(name),
+			},
+		});
+		await session.setActiveToolsByName(names);
+		expect(session.getMountedToolCommandNames()).toEqual(mounted);
+		session.setCheckpointState({
+			checkpointMessageCount: 0,
+			checkpointEntryId: null,
+			startedAt: new Date().toISOString(),
+		});
+
+		const { calls } = scriptStream();
+		const answer = streamFn!;
+		let first = 0;
+		streamFn = (...args) => {
+			// The model never rewinds: closing the checkpoint at the first reminder bounds the loop.
+			if (calls.length > first) session.setCheckpointState(undefined);
+			return answer(...args);
+		};
+		const requestsFor = async (text: string) => {
+			first = calls.length;
+			await session.prompt(text);
+			await session.waitForIdle();
+			return calls.length - first;
+		};
+
+		await mode.handleVibeModeCommand();
+		expect(await requestsFor("Delegate this")).toBe(1);
+		await mode.handleVibeModeCommand();
+		expect(await requestsFor("Back to work")).toBe(2);
 	});
 
 	it("removes the Vibe directive from provider context on exit, also when queued during a model turn", async () => {
