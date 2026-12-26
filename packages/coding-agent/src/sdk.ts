@@ -261,6 +261,7 @@ import {
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
+import type { ToolCallBudgetApi } from "./session/tool-call-budget";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
@@ -2917,6 +2918,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
 	const currentCostGate = (): CostGateApi | undefined => session?.costGate ?? options.costGate;
+	const currentToolCallBudget = (): ToolCallBudgetApi | undefined => session?.toolCallBudget;
 	const enableLsp = options.enableLsp ?? !restrictToolNames;
 	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
 	// Every root owns its jobs and delivery sinks, even when another root is live.
@@ -3044,6 +3046,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			effectiveExtensionRoots: buildSessionExtensionRoots,
 			get costGate() {
 				return currentCostGate();
+			},
+			get toolCallBudget() {
+				return currentToolCallBudget();
 			},
 			isToolActive: name => activeToolNames.has(name),
 			setActiveToolNames,

@@ -8,6 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
+import { ToolCallBudgetError } from "../../session/tool-call-budget";
 import { committedTodoPhases } from "../../tools/todo";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
@@ -286,11 +287,30 @@ async function withinCallBudget<T>(
 	}
 }
 
+const UNBUDGETED_EVAL_BRIDGES: Record<string, true> = {
+	[EVAL_BUDGET_BRIDGE_NAME]: true,
+	[EVAL_STATUS_BRIDGE_NAME]: true,
+	[EVAL_CANCEL_BRIDGE_NAME]: true,
+};
+
 export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
 	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
 }
 
 async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
+	if (!Object.hasOwn(UNBUDGETED_EVAL_BRIDGES, name)) {
+		const refusal = options.session.toolCallBudget?.admit(options.parentToolCallId);
+		if (refusal) {
+			const op =
+				name === "__prelude__" && isRecord(args) && typeof args.name === "string"
+					? args.name
+					: name === EVAL_MCP_BRIDGE_NAME && isRecord(args) && typeof args.label === "string"
+						? args.label
+						: name;
+			options.emitStatus?.({ op, error: refusal.message });
+			throw new ToolCallBudgetError(refusal);
+		}
+	}
 	if (name === "__prelude__") {
 		const request = parsePreludeRequest(args);
 		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;

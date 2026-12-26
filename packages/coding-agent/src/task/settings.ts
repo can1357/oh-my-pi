@@ -582,6 +582,35 @@ export const cfgTaskMaxRuntimeMs = register({
 	},
 });
 
+function validateTaskMaxToolCalls(raw: unknown): void {
+	if (raw === undefined || raw === null || (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0)) return;
+	throw new Error(
+		`Invalid task.maxToolCalls: expected a non-negative integer tool-call count (0 disables the cap), got ${Bun.inspect(raw)}.`,
+	);
+}
+
+export const cfgTaskMaxToolCalls = register({
+	id: "task.maxToolCalls",
+	type: "number",
+	default: 300,
+	validate: validateTaskMaxToolCalls,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Max Subagent Tool Calls",
+		description:
+			"Hard cumulative tool-call budget per subagent (including batched, eval-bridged, and MCP calls). 0 disables the per-subagent cap (session.maxToolCalls still applies if set).",
+		options: [
+			{ value: "0", label: "Unlimited" },
+			{ value: "100", label: "100 calls" },
+			{ value: "150", label: "150 calls" },
+			{ value: "200", label: "200 calls" },
+			{ value: "300", label: "300 calls", description: "Default" },
+			{ value: "500", label: "500 calls" },
+		],
+	},
+});
+
 export const TASK_PENDING_JOBS = ["handoff", "block"] as const;
 /** What a subagent that finishes with background jobs still running does (`task.pendingJobs`). */
 export type TaskPendingJobs = (typeof TASK_PENDING_JOBS)[number];

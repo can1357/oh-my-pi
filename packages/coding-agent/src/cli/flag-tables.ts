@@ -207,6 +207,17 @@ function parseCostUsd(value: string, flag: string): number {
 	);
 }
 
+const POSITIVE_INTEGER_RE = /^\d+$/;
+
+function parseMaxToolCalls(value: string, flag: string): number {
+	const trimmed = value.trim();
+	const count = POSITIVE_INTEGER_RE.test(trimmed) ? Number(trimmed) : Number.NaN;
+	if (Number.isSafeInteger(count) && count > 0) return count;
+	throw new CliUsageError(
+		`Invalid ${flag} value: ${JSON.stringify(value)}. Expected a positive integer tool-call count, e.g. 150.`,
+	);
+}
+
 /** Setters for string-valued flags: a flag consumes a value iff it is here or in {@link OPTIONAL_FLAGS}. */
 export const STRING_SETTERS: Record<string, StringSetter> = {
 	...settersFor(STRING_FIELDS, field => assign(field, value => value)),
@@ -221,6 +232,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--max-time": assign("maxTime", parseMaxTimeSeconds),
 	"--warn-cost": assign("warnCost", parseCostUsd),
 	"--max-cost": assign("maxCost", parseCostUsd),
+	"--max-tool-calls": assign("maxToolCalls", parseMaxToolCalls),
 	"--service-tier": assign("serviceTier", value => {
 		if (isServiceTierOpenAISettingValue(value)) return value;
 		throw new CliUsageError(

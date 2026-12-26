@@ -120,6 +120,8 @@ export interface ToolCommandDispatch {
 	readOnlyHint?: true;
 	/** Details object returned by the wrapped tool. */
 	inner?: unknown;
+	/** True when the session tool-call budget blocked this chained command before execution. */
+	budgetBlocked?: true;
 }
 
 /** Shared tool state consumed by the tool-command presentation and dispatch layer. */

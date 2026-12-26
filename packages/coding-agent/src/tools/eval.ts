@@ -691,6 +691,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					},
 				});
 			} finally {
+				const bridgedToolCalls = session.toolCallBudget?.takeBridgedCalls(cell.toolCallId) ?? 0;
+				if (bridgedToolCalls > 0) cellResult.bridgedToolCalls = bridgedToolCalls;
 				idle?.dispose();
 				// Publish the cell's last live state before its final output replaces it.
 				flushUpdate();

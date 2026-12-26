@@ -206,6 +206,8 @@ export function backgroundJobToolContext(
 export function createToolCommandHandler(options: {
 	session: ToolSession;
 	toolCallId: string;
+	/** Parent eval cell id when invoked from eval `sh()`, so chained commands roll into cell resume counts. */
+	budgetParentToolCallId?: string;
 	signal?: AbortSignal;
 	context?: AgentToolContext;
 	/** A dispatch finished (help or execute), in invocation order. */
@@ -213,10 +215,11 @@ export function createToolCommandHandler(options: {
 	/** A running dispatch reported partial details. */
 	onProgress?: (dispatch: ToolCommandDispatch, index: number) => void;
 }): (request: ShellCommandRequest) => Promise<ShellCommandResult> {
-	const { session, toolCallId, signal, onDispatch, onProgress } = options;
+	const { session, toolCallId, budgetParentToolCallId, signal, onDispatch, onProgress } = options;
 	const base = options.context ?? session.getToolContext?.();
 	const context = base && { ...base, programmatic: true };
 	let invocations = 0;
+	let executedInvocations = 0;
 
 	/** Run one resolved tool for `request` (named by its command path) and report its dispatch as invocation `index`. */
 	async function runTool(
@@ -239,6 +242,15 @@ export function createToolCommandHandler(options: {
 			},
 			async call(_name, args) {
 				throwIfAborted(signal);
+				// The first executed tool command in a bash/sh invocation is covered by the enclosing
+				// bash/sh call's own budget slot; each additional chained command consumes its own slot.
+				if (executedInvocations++ > 0) {
+					const refusal = session.toolCallBudget?.admit(budgetParentToolCallId);
+					if (refusal) {
+						dispatch = { tool: tool.name, mode: "execute", exitCode: 1, budgetBlocked: true };
+						return { stdout: "", stderr: `${refusal.message}\n`, exitCode: 1 };
+					}
+				}
 				const what = await applyShellCwd(args, tool, request.cwd, session.cwd);
 				if (what !== undefined) {
 					return {

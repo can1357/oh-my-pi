@@ -506,6 +506,15 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
+import {
+	countRecordedToolCalls,
+	ownSessionEntries,
+	TOOL_CALL_BUDGET_MESSAGE_TYPE,
+	TOOL_CALL_BUDGET_NOTICE_SOURCE,
+	ToolCallBudget,
+	type ToolCallBudgetApi,
+	type ToolCallBudgetRefusal,
+} from "./tool-call-budget";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import type { SentImages } from "./sent-images";
@@ -902,17 +911,20 @@ class AgentStartPolicyChangedError extends Error {
 /** A missing model or credential rejects a prompt before it reaches the agent. */
 class PromptPreflightError extends Error {}
 
+/** Refusal from a session-level resource cap (`session.maxCost` or `session.maxToolCalls` / `task.maxToolCalls`). */
+export type SessionCapRefusal = CostCapRefusal | ToolCallBudgetRefusal;
+
 /**
  * A user prompt was dropped before reaching the agent or session file.
  *
- * `refusal` is the cost-gate refusal of the prompt's own dispatch, when the gate refused it, and
+ * `refusal` is the cost-gate or tool-call-budget refusal of the prompt's own dispatch, when a cap refused it, and
  * `message` then names it; resubmitting after the refusal is cleared is safe. Callers of
  * {@link AgentSession.prompt} and {@link AgentSession.promptCustomMessage} opt in with `throwOnDrop`.
  */
 export class PromptDroppedError extends Error {
-	readonly refusal: CostCapRefusal | undefined;
+	readonly refusal: SessionCapRefusal | undefined;
 
-	constructor(refusal?: CostCapRefusal) {
+	constructor(refusal?: SessionCapRefusal) {
 		super(refusal?.message ?? "Prompt dropped before provider dispatch.");
 		this.refusal = refusal;
 		this.name = "PromptDroppedError";
@@ -1341,6 +1353,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** False for a subagent, whose gate belongs to its session tree's root. */
 	readonly #ownsCostGate: boolean;
 	#costCapRefusal: CostCapRefusal | undefined;
+	#toolCallBudget: ToolCallBudget;
+	#toolCallBudgetRefusal: ToolCallBudgetRefusal | undefined;
+	readonly #budgetHandledToolCallIds = new Set<string>();
+	#lastPersistedToolCallBudgetUsed: number | undefined;
+	#lastPersistedToolCallBudgetCap: number | undefined;
 	/** Identity of the connected voice call that delegated work here, cleared synchronously on disconnect. */
 	activeVoiceCall?: symbol;
 	/** Entries of tools mounted as bash commands; empty when none are mounted. */
@@ -2863,6 +2880,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
+		this.#toolCallBudget = this.#createToolCallBudget((config.agentKind ?? "main") === "sub");
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.restrictToolNames = config.restrictToolNames === true;
 		this.allowRestrictedExtensionTools = this.restrictToolNames && config.allowRestrictedExtensionTools === true;
@@ -4030,6 +4048,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		syncCostCapGate();
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
+		// Same rule for the per-session tool-call budget: register the before-model-call gate only while a cap
+		// is active so uncapped sessions keep normal user-abort / `/retry` behavior.
+		let removeToolCallBudgetGate: (() => void) | undefined;
+		const syncToolCallBudgetGate = () => {
+			if (this.#toolCallBudget.capped) {
+				removeToolCallBudgetGate ??= this.agent.addBeforeModelCall(() => {
+					const refusal = this.#refuseOverToolCallBudget({ persist: true });
+					return refusal ? { stop: true, reason: refusal.message } : undefined;
+				});
+			} else if (removeToolCallBudgetGate) {
+				removeToolCallBudgetGate();
+				removeToolCallBudgetGate = undefined;
+			}
+		};
+		syncToolCallBudgetGate();
+		this.addDisposer(this.#toolCallBudget.onCapChange(syncToolCallBudgetGate));
+		this.addDisposer(() => removeToolCallBudgetGate?.());
 
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
@@ -4922,6 +4957,80 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reseedCostGate(): void {
 		if (this.#ownsCostGate) this.#costGate = this.#createCostGate();
+	}
+
+	/** Cumulative tool-call budget for this session; replaced on `/new` and on a switch to another saved session. */
+	get toolCallBudget(): ToolCallBudgetApi {
+		return this.#toolCallBudget;
+	}
+
+	/** The latest turn or prompt stopped by the tool-call budget; print, RPC, and subagent runners report it. */
+	get toolCallBudgetRefusal(): ToolCallBudgetRefusal | undefined {
+		return this.#toolCallBudgetRefusal;
+	}
+
+	/**
+	 * Records and announces a tool-call budget stop; `undefined` lets the request proceed.
+	 * When `persist` is true (a mid-run stop), persists a display-only partial-state `custom_message`
+	 * once per `(used, cap)` watermark so transcripts and coordinators record why the turn stopped.
+	 */
+	#refuseOverToolCallBudget(options: { persist: boolean }): ToolCallBudgetRefusal | undefined {
+		const refusal = this.#toolCallBudget.check();
+		if (!refusal) return undefined;
+		this.#toolCallBudgetRefusal = refusal;
+		if (
+			options.persist &&
+			(this.#lastPersistedToolCallBudgetUsed !== refusal.used ||
+				this.#lastPersistedToolCallBudgetCap !== refusal.cap)
+		) {
+			this.#lastPersistedToolCallBudgetUsed = refusal.used;
+			this.#lastPersistedToolCallBudgetCap = refusal.cap;
+			this.#appendCustomMessage({
+				role: "custom",
+				customType: TOOL_CALL_BUDGET_MESSAGE_TYPE,
+				content: refusal.message,
+				display: true,
+				details: { used: refusal.used, cap: refusal.cap, source: refusal.source },
+				attribution: "agent",
+				timestamp: Date.now(),
+				excludeFromContext: true,
+			});
+		}
+		this.emitNotice("error", refusal.message, TOOL_CALL_BUDGET_NOTICE_SOURCE);
+		return refusal;
+	}
+
+	/** A tool-call budget seeded from this session file's own recorded tool calls (excluding any `/tan` parent prefix). */
+	#createToolCallBudget(isSubagent = this.#agentKind === "sub"): ToolCallBudget {
+		const inheritedThrough = this.sessionManager.getHeader()?.inheritedThroughEntryId;
+		const ownEntries = ownSessionEntries(this.sessionManager.getEntries(), inheritedThrough);
+		this.#lastPersistedToolCallBudgetUsed = undefined;
+		this.#lastPersistedToolCallBudgetCap = undefined;
+		for (let i = ownEntries.length - 1; i >= 0; i--) {
+			const entry = ownEntries[i];
+			if (entry.type === "custom_message" && entry.customType === TOOL_CALL_BUDGET_MESSAGE_TYPE) {
+				const details = entry.details;
+				if (
+					details &&
+					typeof details === "object" &&
+					"used" in details &&
+					"cap" in details &&
+					typeof details.used === "number" &&
+					typeof details.cap === "number"
+				) {
+					this.#lastPersistedToolCallBudgetUsed = details.used;
+					this.#lastPersistedToolCallBudgetCap = details.cap;
+				}
+				break;
+			}
+		}
+		return new ToolCallBudget(this.settings, countRecordedToolCalls(ownEntries), { isSubagent });
+	}
+
+	/** Mirrors {@link #reseedCostGate}: `/new` and `switchSession` reseed from the target file; forks keep their count. */
+	#reseedToolCallBudget(): void {
+		this.#toolCallBudget = this.#createToolCallBudget();
+		this.#budgetHandledToolCallIds.clear();
 	}
 
 	/** Resolves once every currently admitted submission has dispatched, queued, or bailed. */
@@ -6184,11 +6293,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
+		if (event.type === "agent_end") {
+			this.#budgetHandledToolCallIds.clear();
+		}
 		if (event.type === "agent_start") {
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
 			this.#runToolCallIds = new Set(event.resumedToolCallIds);
+			this.#budgetHandledToolCallIds.clear();
 			this.#prunedTerminalFailure = undefined;
 			this.#advisors.onPrimaryAgentStart();
 			this.#models.settleAutoThinkingLevel();
@@ -6216,6 +6329,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// not progress an agent could mark done.
 		if (event.type === "message_end" && event.message.role === "toolResult") {
 			this.#todo.onToolResult(event.message.toolName, event.message.isError);
+			// Count calls that bypassed `#beforeToolCall` (e.g. schema validation errors or unknown tool names),
+			// while skipping synthetic unexecuted results (aborts/interrupts) and calls already handled above.
+			if (!this.#budgetHandledToolCallIds.delete(event.message.toolCallId)) {
+				const details = event.message.details;
+				const isSynthetic =
+					details !== null &&
+					typeof details === "object" &&
+					"__synthetic" in details &&
+					(details as { __synthetic?: unknown }).__synthetic === true;
+				if (!isSynthetic) this.#toolCallBudget.record(1);
+			}
 		}
 		// Track the settled assistant turn synchronously as well: agent_end
 		// maintenance reads `#lastAssistantMessage`, and when a turn's events all
@@ -7430,12 +7554,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
 		const runner = this.#extensionRunner;
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+		const existingBudgetRefusal = this.#toolCallBudget.check();
+		if (existingBudgetRefusal) {
+			this.#budgetHandledToolCallIds.add(ctx.toolCall.id);
+			runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+			return { block: true, reason: existingBudgetRefusal.message };
+		}
 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
 		if (ttsrResult) {
 			runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 			return ttsrResult;
 		}
-		if (!runner?.hasHandlers("tool_call")) return undefined;
+		const admitToolCall = (): BeforeToolCallResult | undefined => {
+			const refusal = this.#toolCallBudget.admit();
+			this.#budgetHandledToolCallIds.add(ctx.toolCall.id);
+			if (!refusal) return undefined;
+			runner?.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
+			return { block: true, reason: refusal.message };
+		};
+		if (!runner?.hasHandlers("tool_call")) return admitToolCall();
 		const metadata = ctx.toolCall.providerMetadata;
 		const computer = metadata?.type === "computer" ? metadata : undefined;
 		// Parity with the wrapper's pre-emit short-circuit: an already-denied
@@ -7445,7 +7582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
 		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
 		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
-			return undefined;
+			return admitToolCall();
 		}
 		const eventArgs = computer
 			? { actions: computer.actions, pendingSafetyChecks: computer.pendingSafetyChecks }
@@ -7474,6 +7611,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#providerBoundary.obfuscateText(callResult.reason) || "Tool execution was blocked by an extension",
 			};
 		}
+		const budgetBlock = admitToolCall();
+		if (budgetBlock) return budgetBlock;
 		// A computer call's event input is a synthetic {actions, pendingSafetyChecks}
 		// view, not the execution params — a revision cannot map back onto them.
 		const args = callResult?.input !== undefined && !computer ? callResult.input : undefined;
@@ -11993,7 +12132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#startTurnObservation([message])
 				: undefined;
 		let turnError: unknown;
-		let dispatchResult: boolean | CostCapRefusal;
+		let dispatchResult: boolean | SessionCapRefusal;
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
@@ -12344,7 +12483,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		laps.lap("beginTaskMs");
 		// Past the cap, the before-model-call gate refuses this task's first request and reports it; judging it, or
 		// moving it to an `escalate` planner, would only spend and switch for a request that is never sent.
-		const capped = this.#costGate.check() !== undefined;
+		const capped = this.#costGate.check() !== undefined || this.#toolCallBudget.check() !== undefined;
 		const autoParallel = !capped && message.role === "user" ? this.#autoParallel.start(prompt, signal) : undefined;
 		const autoPrewalk = capped
 			? undefined
@@ -12522,7 +12661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
 			clientOwned?: boolean;
 		},
-	): Promise<boolean | CostCapRefusal> {
+	): Promise<boolean | SessionCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
 		// or false for another pre-dispatch drop. The caller can hand back the unsent prompt.
 		const inFlightEpoch = this.#beginInFlight();
@@ -12546,6 +12685,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
 			const refusal = this.#refuseOverCostCap();
 			if (refusal) return refusal;
+			const toolCallBudgetRefusal = this.#refuseOverToolCallBudget({ persist: false });
+			if (toolCallBudgetRefusal) return toolCallBudgetRefusal;
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -15918,6 +16059,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.proposeHeadRefresh();
 
 			this.#reseedCostGate();
+			this.#reseedToolCallBudget();
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -18416,6 +18558,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#maintenance.resetColdCompactionState();
 
 			this.#reseedCostGate();
+			this.#reseedToolCallBudget();
 			await this.#secrets.load(
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
