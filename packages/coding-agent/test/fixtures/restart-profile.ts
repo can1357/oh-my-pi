@@ -67,7 +67,11 @@ if (process.argv[2] === "receive") {
 	await mode.restart();
 	if (removeCwd) {
 		process.chdir(cwd);
-		const result = { transcript: transcriptText(mode.shell), disposed: session.isDisposed };
+		const result = {
+			transcript: transcriptText(mode.shell),
+			disposed: session.isDisposed,
+			closing: mode.isShuttingDown,
+		};
 		await session.dispose();
 		authStorage.close();
 		await Bun.write(Bun.stdout, JSON.stringify(result));

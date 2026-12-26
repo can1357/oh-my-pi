@@ -58,7 +58,11 @@ describe("InteractiveMode restart", () => {
 	}
 
 	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
-	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
+	async function restart(
+		argv: string[],
+		beforeRestart?: (mode: InteractiveMode) => Promise<void>,
+		onRestart?: (mode: InteractiveMode) => void,
+	) {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
@@ -87,7 +91,9 @@ describe("InteractiveMode restart", () => {
 		vi.spyOn(postmortem, "cleanup").mockResolvedValue();
 		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
 		vi.spyOn(postmortem, "quit").mockResolvedValue();
-		await mode.restart();
+		const pending = mode.restart();
+		onRestart?.(mode);
+		await pending;
 		const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		relaunch = command;
@@ -159,6 +165,45 @@ describe("InteractiveMode restart", () => {
 		const journal = await persist();
 		const parsed = await restart(["--model", "anthropic/claude-sonnet-4-5", `--session-dir=${relativeDir}`]);
 		await expectResumes(parsed, journal, [{ role: "user", content: "saved request", timestamp: 1 }]);
+	});
+
+	it("claims the close synchronously before the first await", async () => {
+		let shuttingDown = false;
+		let disposed = true;
+		await restart(["--model", "anthropic/claude-sonnet-4-5"], undefined, mode => {
+			shuttingDown = mode.isShuttingDown;
+			disposed = mode.session.isDisposed;
+		});
+		expect(shuttingDown).toBe(true);
+		expect(disposed).toBe(false);
+	});
+
+	it("keeps the session retryable when teardown fails before dispose", async () => {
+		const modelRegistry = new ModelRegistry(authStorage);
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("expected bundled model");
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [], messages: [] } }),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		const mode = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		const showError = vi.spyOn(mode, "showError").mockImplementation(() => {});
+		vi.spyOn(mode.collabController, "shutdown").mockRejectedValueOnce(new Error("collab teardown failed"));
+		await mode.restart();
+		expect(mode.isShuttingDown).toBe(false);
+		expect(mode.teardownFailed).toBe(false);
+		expect(session.isDisposed).toBe(false);
+		expect(showError).toHaveBeenCalledWith(expect.stringContaining("collab teardown failed"));
 	});
 
 	it("does not resume a journal that has never materialized", async () => {
