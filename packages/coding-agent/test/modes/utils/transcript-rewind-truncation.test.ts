@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -25,7 +25,7 @@ afterEach(() => {
 	resetSettingsForTest();
 });
 
-const userMessage = (text: string): AgentMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
+const userMessage = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: 0 });
 const assistantMessage = (text: string, input: number) =>
 	({
 		role: "assistant",
@@ -53,7 +53,13 @@ function createHarness() {
 		const block = message.role === "assistant" ? ctx.presentAssistant(message).block : ctx.presentMessage(message);
 		if (block) ctx.transcriptBlocks.set(message, block);
 	}
-	return { ctx, session, messages: { user1, assistant1, user2, assistant2 }, helpers: new UiHelpers(ctx) };
+	return {
+		ctx,
+		session,
+		remainingMessages,
+		messages: { user1, assistant1, user2, assistant2 },
+		helpers: new UiHelpers(ctx),
+	};
 }
 
 describe("UiHelpers.truncateTranscriptFromMessage", () => {
@@ -69,6 +75,7 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 
 		const kept = createHarness();
 		expect(kept.helpers.truncateTranscriptFromMessage(kept.messages.user1)).toBe(false);
+		expect(kept.ctx.transcriptBlocks.get(kept.messages.user2)).toBe(kept.ctx.shell.transcript.blocks()[2]);
 	});
 
 	it("drops the rewound tail in place and reseeds the usage baseline from the survivors", () => {
@@ -77,7 +84,23 @@ describe("UiHelpers.truncateTranscriptFromMessage", () => {
 		const blocks = ctx.shell.transcript.blocks();
 		expect(blocks).toHaveLength(2);
 		expect(blocks).toContain(ctx.transcriptBlocks.get(messages.assistant1)!);
+		expect(ctx.transcriptBlocks.has(messages.user2)).toBe(false);
+		expect(ctx.transcriptBlocks.has(messages.assistant2)).toBe(false);
 		expect(ctx.lastAssistantUsage?.input).toBe(42);
+	});
+
+	it("keeps the live /btw anchor when the transcript strips an unpaired tool call", () => {
+		const { ctx, helpers, messages, remainingMessages } = createHarness();
+		const { assistant1, user2 } = messages;
+		assistant1.content.push({ type: "toolCall", id: "unpaired", name: "read", arguments: {} });
+		ctx.sessionManager.appendMessage(messages.user1);
+		ctx.sessionManager.appendMessage(assistant1);
+		const rebuilt = ctx.sessionManager.buildSessionContext({ transcript: true });
+		expect(rebuilt.messages[1]).toMatchObject({ role: "assistant", strippedToolCalls: 1 });
+		remainingMessages.splice(0, remainingMessages.length, ...rebuilt.messages);
+
+		expect(helpers.truncateTranscriptFromMessage(user2)).toBe(true);
+		expect(ctx.transcriptBlocks.get(assistant1)).toBe(ctx.shell.transcript.blocks()[1]);
 	});
 });
 
@@ -85,9 +108,17 @@ describe("UiHelpers.keepTranscriptPrefix", () => {
 	it("drops only the history a fork left out, and keeps a fork of all of it as shown", () => {
 		const cut = createHarness();
 		const { user1, assistant1, user2, assistant2 } = cut.messages;
+		const forkedAnswer = { ...assistant1 };
+		cut.remainingMessages[1] = forkedAnswer;
 		expect(cut.helpers.keepTranscriptPrefix([user1, assistant1, user2, assistant2])).toBe(true);
 		expect(cut.ctx.shell.transcript.blocks()).toHaveLength(2);
 		expect(cut.ctx.lastAssistantUsage?.input).toBe(42);
+		expect(cut.ctx.transcriptBlocks.has(user2)).toBe(false);
+		expect(cut.ctx.transcriptBlocks.has(assistant2)).toBe(false);
+		// A second rewind uses the fork's message identity to find the surviving row.
+		cut.remainingMessages.pop();
+		expect(cut.helpers.truncateTranscriptFromMessage(forkedAnswer)).toBe(true);
+		expect(cut.ctx.shell.transcript.blocks()).toEqual([cut.ctx.transcriptBlocks.get(user1)!]);
 
 		const whole = createHarness();
 		expect(whole.helpers.keepTranscriptPrefix([whole.messages.user1, whole.messages.assistant1])).toBe(true);
