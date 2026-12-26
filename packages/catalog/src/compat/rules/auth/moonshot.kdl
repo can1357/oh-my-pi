@@ -1,5 +1,6 @@
 auth "moonshot" {
 	name "Moonshot (Kimi API)"
+	connected-name "Moonshot"
 	login "api-key" {
 		auth-url "https://platform.moonshot.ai/console/api-keys"
 		instructions "Copy your API key from the Moonshot dashboard"

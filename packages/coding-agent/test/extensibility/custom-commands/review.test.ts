@@ -425,10 +425,10 @@ describe("ReviewCommand", () => {
 				{
 					number: 42,
 					title: "Fix login",
-					author: { login: "octocat" },
-					url: "https://github.com/owner/repo/pull/42",
+					user: { login: "octocat" },
+					html_url: "https://github.com/owner/repo/pull/42",
 				},
-				{ number: 43, title: "WIP thing", author: { login: "hubot" }, isDraft: true },
+				{ number: 43, title: "WIP thing", user: { login: "hubot" }, draft: true },
 			]);
 			const diffSpy = mockPrDiff();
 			const { result } = await review([], { selectResults: [PICK_PR, "#42  Fix login  @octocat"] });
@@ -441,9 +441,9 @@ describe("ReviewCommand", () => {
 		it("searches open pull requests and reviews a filtered pick", async () => {
 			const listSpy = spyOn(github, "json").mockImplementation(
 				async (_cwd: string, args: string[]) =>
-					(args.includes("--search")
-						? [{ number: 7, title: "Filtered match", author: { login: "octocat" } }]
-						: [{ number: 42, title: "Fix login", author: { login: "octocat" } }]) as never,
+					(args.includes("/search/issues")
+						? { total_count: 1, items: [{ number: 7, title: "Filtered match", user: { login: "octocat" } }] }
+						: [{ number: 42, title: "Fix login", user: { login: "octocat" } }]) as never,
 			);
 			const diffSpy = mockPrDiff();
 			const { result, selects } = await review([], {
@@ -452,7 +452,7 @@ describe("ReviewCommand", () => {
 			});
 			expect(result).toContain("PR owner/repo#7");
 			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 7 });
-			expect(listSpy.mock.calls.some(call => call[1].includes("--search") && call[1].includes("match"))).toBe(true);
+			expect(listSpy.mock.calls.some(call => call[1].includes("q=repo:owner/repo is:pr is:open match"))).toBe(true);
 			expect(
 				selects.find(call => call.title === 'Open pull requests in owner/repo matching "match"')?.options,
 			).toContain("#7  Filtered match  @octocat");
@@ -460,8 +460,8 @@ describe("ReviewCommand", () => {
 
 		it("keeps the picker open when a search request fails", async () => {
 			spyOn(github, "json").mockImplementation(async (_cwd: string, args: string[]) => {
-				if (args.includes("--search")) throw new Error("gh: rate limited");
-				return [{ number: 42, title: "Fix login", author: { login: "octocat" } }] as never;
+				if (args.includes("/search/issues")) throw new Error("gh: rate limited");
+				return [{ number: 42, title: "Fix login", user: { login: "octocat" } }] as never;
 			});
 			const diffSpy = mockPrDiff();
 			const { result, notices } = await review([], {
@@ -478,14 +478,40 @@ describe("ReviewCommand", () => {
 
 		it("resolves a numeric search query directly without a search request", async () => {
 			const listSpy = spyOn(github, "json").mockResolvedValue([
-				{ number: 42, title: "Fix login", author: { login: "octocat" } },
+				{ number: 42, title: "Fix login", user: { login: "octocat" } },
 			]);
 			const diffSpy = mockPrDiff();
 			const { result } = await review([], { selectResults: [PICK_PR, SEARCH_PRS], inputResults: ["#123"] });
 			expect(result).toContain("PR owner/repo#123");
 			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
 			expect(listSpy).toHaveBeenCalledTimes(1);
-			expect(listSpy.mock.calls[0]![1]).not.toContain("--search");
+			expect(listSpy.mock.calls[0]![1]).not.toContain("/search/issues");
+		});
+
+		it("pages past the first batch of open pull requests", async () => {
+			const listSpy = spyOn(github, "json").mockImplementation(async (_cwd: string, args: string[]) => {
+				const page = Number(args.find(arg => arg.startsWith("page="))!.slice("page=".length));
+				const first = (page - 1) * 50 + 1;
+				const count = page === 1 ? 50 : 3;
+				return Array.from({ length: count }, (_, i) => ({
+					number: first + i,
+					title: `Change ${first + i}`,
+					user: { login: "octocat" },
+				})) as never;
+			});
+			const diffSpy = mockPrDiff();
+			const { result, selects } = await review([], {
+				selectResults: [PICK_PR, "Load more…", "#53  Change 53  @octocat"],
+			});
+			expect(result).toContain("PR owner/repo#53");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 53 });
+			expect(listSpy.mock.calls.map(call => call[1].find(arg => arg.startsWith("page=")))).toEqual([
+				"page=1",
+				"page=2",
+			]);
+			// The last page offers no further page.
+			expect(selects.at(-1)!.options).toHaveLength(53 + 1);
+			expect(selects.at(-1)!.options.at(-1)).toBe(SEARCH_PRS);
 		});
 	});
 

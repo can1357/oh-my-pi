@@ -29,7 +29,7 @@ import { type StatusInk, statusFace } from "../../tools/eval-status";
 import { styledModelBadge } from "./agent-common";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
 import { codeCellRows } from "./code-cell";
-import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS } from "./frame";
+import { bracketed, COLLAPSED_JSON, EXPANDED_JSON, frameInner, PREVIEW_WINDOW_ROWS, toolIcon } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 
 /** Status lines a collapsed cell shows. */
@@ -59,7 +59,7 @@ const INK_COLOR: Readonly<Record<StatusInk, string>> = {
  */
 function statusEventLines(theme: Theme, event: EvalStatusEvent, expanded: boolean): string[] {
 	const face = statusFace(event);
-	const glyph = theme.symbols.icon(face.icon) || theme.symbols.icon("icon.extensionTool");
+	const glyph = toolIcon(theme, face.icon);
 	let line = `${theme.fg(face.failed ? "error" : "muted", glyph)} ${theme.fg(face.heading ? "accent" : face.failed ? "warning" : "muted", face.verb)}`;
 	const target = face.target.map(run => theme.fg(INK_COLOR[run.ink], run.t)).join("");
 	if (target) line += ` ${target}`;

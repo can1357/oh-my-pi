@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
-import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
-import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
+import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { type Gateway, type GatewayOptions, GW_HEADERS, startGateway } from "./helpers/tai7";
 
 const REQUEST = {
 	model: "whiskers-latest",
@@ -20,13 +21,13 @@ const client = (models?: string[]): AuthGatewayClient => ({
 	...(models && { models }),
 });
 
-describe("auth-gateway POST /v1/spotlight", () => {
+describe("auth-gateway /v1/spotlight", () => {
 	let gw: Gateway | undefined;
 	afterEach(async () => {
 		await gw?.close();
 		gw = undefined;
 	});
-	const boot = async (options: Parameters<typeof startGateway>[0] = {}) => {
+	const boot = async (options: GatewayOptions = {}) => {
 		gw = await startGateway({
 			keys: { stencil: "stencil-secret" },
 			upstream: () =>
@@ -51,8 +52,50 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.headers.get("stencil-cost-usd")).toBe("0.0007");
 		expect(response.headers.get("x-request-id")).toBe("cloud-req-1");
 		expect(harness.calls).toHaveLength(1);
-		expect(harness.calls[0]).toMatchObject({ url: DEFAULT_SPOTLIGHT_URL, method: "POST", json: REQUEST });
+		expect(harness.calls[0]).toMatchObject({ url: stencilCloudUrl("/v1/spotlight"), method: "POST", json: REQUEST });
 		expect(harness.calls[0]?.auth).toBe("Bearer stencil-secret");
+	});
+
+	it("checks access under the stencil credential without forwarding a ranking body", async () => {
+		const harness = await boot({ upstream: () => new Response(null, { status: 204 }) });
+		const response = await harness.get("/v1/spotlight");
+
+		expect(response.status).toBe(204);
+		expect(await response.text()).toBe("");
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(harness.calls).toHaveLength(1);
+		const [call] = harness.calls;
+		expect(call).toMatchObject({
+			url: stencilCloudUrl("/v1/spotlight"),
+			method: "GET",
+			auth: "Bearer stencil-secret",
+		});
+		expect(call.init?.body).toBeUndefined();
+	});
+
+	it("does not check Cloud access for a client scoped away from the stencil provider", async () => {
+		const harness = await boot({ clients: [client(["mock/granted"])] });
+		const response = await harness.get("/v1/spotlight", { Authorization: `Bearer ${CLIENT_TOKEN}` });
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({ error: "forbidden" });
+		expect(harness.calls).toHaveLength(0);
+	});
+
+	it("names the client and session behind the gateway to Cloud, else the gateway itself", async () => {
+		const harness = await boot();
+		await harness.post("/v1/spotlight", REQUEST, {
+			"X-Stencil-Client": "tern/2.1.0 (darwin-arm64)",
+			"X-Session-ID": "session-1",
+		});
+		await harness.post("/v1/spotlight", REQUEST);
+		await harness.post("/v1/spotlight", REQUEST, { "X-Stencil-Client": "", "X-Session-ID": "" });
+
+		expect(harness.calls.map(call => call.headers.get("x-stencil-client"))).toEqual([
+			"tern/2.1.0 (darwin-arm64)",
+			CLIENT_IDENTITY,
+			CLIENT_IDENTITY,
+		]);
+		expect(harness.calls.map(call => call.headers.get("x-session-id"))).toEqual(["session-1", null, null]);
 	});
 
 	it("relays Cloud's refusal with its status, error code and backoff hint", async () => {

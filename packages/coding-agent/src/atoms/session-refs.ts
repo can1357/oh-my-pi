@@ -161,7 +161,8 @@ export class SessionAtomRefs {
 			const current = table.get(localN);
 			if (current !== undefined) return current;
 			const ref =
-				existing ?? (kind === "video" ? ++this.#nextVideo : kind === "audio" ? ++this.#nextAudio : ++this.#nextImage);
+				existing ??
+				(kind === "video" ? ++this.#nextVideo : kind === "audio" ? ++this.#nextAudio : ++this.#nextImage);
 			if (kind === "video") {
 				if (ref > this.#nextVideo) this.#nextVideo = ref;
 			} else if (kind === "audio") {
@@ -307,7 +308,8 @@ export function buildWireReferenceResolver(
 				index: message.details.index,
 				ref: typeof message.details.ref === "number" ? message.details.ref : undefined,
 				path: message.details.path,
-				durationSeconds: typeof message.details.durationSeconds === "number" ? message.details.durationSeconds : undefined,
+				durationSeconds:
+					typeof message.details.durationSeconds === "number" ? message.details.durationSeconds : undefined,
 			});
 			continue;
 		}

@@ -125,6 +125,8 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
+	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
+	#externalReload: Promise<boolean> | undefined;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -179,10 +181,29 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
+	 *
+	 * The store reports a commit once, to the first poll that asks. A poll made
+	 * while that poll is still reloading waits for its reload (and then polls
+	 * again) instead of returning `false` over a half-reloaded pool.
 	 */
 	async poll(): Promise<boolean> {
+		const inFlight = this.#externalReload;
+		if (inFlight) {
+			const reloaded = await inFlight;
+			return (await this.poll()) || reloaded;
+		}
 		const pollExternalChanges = this.#store.pollExternalChanges?.bind(this.#store);
 		if (!pollExternalChanges?.()) return false;
+		const reload = this.#reloadExternalCommit();
+		this.#externalReload = reload;
+		try {
+			return await reload;
+		} finally {
+			if (this.#externalReload === reload) this.#externalReload = undefined;
+		}
+	}
+
+	async #reloadExternalCommit(): Promise<boolean> {
 		const previousGeneration = this.#generation;
 		await this.reload();
 		if (this.#generation === previousGeneration) this.bump("external-store");
@@ -207,10 +228,15 @@ export class CredentialPool implements CredentialsApi {
 	 * OAuth selection, and the two public usage-limit entry points — and is
 	 * idempotent, so a rotation reached through `markUsageLimitReached` costs
 	 * one extra `data_version` read and no second reload.
+	 *
+	 * `unlockProvider` names the provider a request needs: logins of it that a
+	 * peer encrypted under a key this process could not load are unlocked first.
 	 */
-	async adoptExternalChanges(): Promise<void> {
+	async adoptExternalChanges(unlockProvider?: string): Promise<void> {
 		if (this.#closed || this.#store.pollExternalChanges === undefined) return;
 		try {
+			if (unlockProvider !== undefined) await this.#store.unlockSealedCredentials?.(unlockProvider);
+			if (this.#closed) return;
 			await this.poll();
 		} catch (error) {
 			// A failed poll must not fail credential resolution: the in-memory
@@ -474,6 +500,18 @@ export class CredentialPool implements CredentialsApi {
 			this.reset(provider);
 		}
 		return kept.reverse();
+	}
+
+	/** Whether `provider` has a stored login this process cannot decrypt; see {@link CredentialsApi.isSealed}. */
+	isSealed(provider: string): boolean {
+		if (this.#closed || providerPauseReason(provider) !== undefined) return false;
+		try {
+			return this.#store.hasSealedCredentials?.(provider) ?? false;
+		} catch (error) {
+			// Only explains a missing key: a failed read must not fail the lookup.
+			logger.debug("Sealed credential check failed", { provider, error: String(error) });
+			return false;
+		}
 	}
 
 	/** Returns all credentials for a provider as an array. */

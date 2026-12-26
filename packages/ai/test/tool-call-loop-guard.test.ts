@@ -11,6 +11,7 @@ interface CallSpec {
 	result?: string;
 	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 }
 
 let nextId = 0;
@@ -28,7 +29,7 @@ function turn(calls: CallSpec[], text?: string) {
 		provider: "openai",
 		model: "test-model",
 	});
-	const toolResults = calls.flatMap(({ name, result, isError = false, useless }, index) =>
+	const toolResults = calls.flatMap(({ name, result, isError = false, useless, noop }, index) =>
 		result === undefined
 			? []
 			: [
@@ -36,6 +37,7 @@ function turn(calls: CallSpec[], text?: string) {
 						toolName: name,
 						isError,
 						...(useless === undefined ? {} : { useless }),
+						...(noop === undefined ? {} : { noop }),
 					}),
 				],
 	);
@@ -136,6 +138,28 @@ describe("ToolCallLoopGuard", () => {
 		const poll = () => turn([{ name: "job", args: { poll: ["abc"] }, result: "running" }]);
 		expect([poll(), poll()].map(t => guard.recordTurn(t))).toEqual([null, null]);
 	});
+
+	test("counts a run of empty wait polls despite the wait exemption", () => {
+		const guard = guardOf(2, ["wait"]);
+		const emptyWait = { name: "wait", result: "Nothing to wait for.", useless: true, noop: true };
+		const counts = [turn([emptyWait]), turn([emptyWait]), turn([emptyWait])].map(
+			t => guard.recordTurn(t)?.count ?? null,
+		);
+		expect(counts).toEqual([null, 2, 3]);
+	});
+
+	test("resets the empty poll streak on any other turn", () => {
+		const guard = guardOf(2, ["wait"]);
+		const emptyWait = { name: "wait", result: "Nothing to wait for.", useless: true, noop: true };
+		const turns = [
+			turn([emptyWait]),
+			turn([emptyWait]),
+			turn([bash("pytest -q")]),
+			turn([emptyWait]),
+			turn([emptyWait]),
+		];
+		expect(turns.map(t => guard.recordTurn(t)?.count ?? null)).toEqual([null, 2, null, null, 2]);
+	});
 });
 
 describe("ToolCallLoopGuard multi-call turns", () => {
@@ -158,6 +182,11 @@ describe("ToolCallLoopGuard multi-call turns", () => {
 		{
 			label: "an idle wait",
 			between: () => turn([{ name: "wait", result: "Wait limit reached.", useless: true }]),
+			idle: true,
+		},
+		{
+			label: "an empty wait poll",
+			between: () => turn([{ name: "wait", result: "Nothing to wait for.", useless: true, noop: true }]),
 			idle: true,
 		},
 		{

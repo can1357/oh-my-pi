@@ -10,8 +10,9 @@ import {
 	type TspTrayStatus,
 } from "@oh-my-pi/pi-wire";
 import { mentionStyle } from "../autocomplete/mentions/style";
+import { mentionedPrelude } from "../eval/mentionable-preludes";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { PLACEHOLDER_RE } from "../secrets/placeholder";
+import { isMintedPlaceholderShape, PLACEHOLDER_RE } from "../secrets/placeholder";
 import { splitCardTitle } from "../utils/title-card";
 import { formatWireXmlTag, modelAgentRefNumber, type WireReferenceKind } from "./wire-reference";
 
@@ -48,12 +49,14 @@ function mentionAppearance(atom: Extract<RichTextAtom, { type: "mention" }>): { 
 		if (atom.agent) return { glyph: "mention.agent", color: "statusLineSubagents" };
 		return { glyph: splitCardTitle(atom.label) ? "" : "mention.peer", color: "customMessageLabel" };
 	}
-	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const style = mentionStyle(atom.category);
+	const color = style?.color ?? "accent";
+	const prelude = mentionedPrelude(atom.url);
+	if (prelude) return { glyph: prelude.symbol, color };
+	if (atom.url.startsWith("session://") && splitCardTitle(atom.label)) return { glyph: "", color };
+	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const subkind = kind?.[1] ?? kind?.[2];
-	if (atom.url.startsWith("session://") && splitCardTitle(atom.label))
-		return { glyph: "", color: style?.color ?? "accent" };
-	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color: style?.color ?? "accent" };
+	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color };
 }
 
 /** Put the icon before the `#` label; a chip without a label is just its icon. */
@@ -221,6 +224,7 @@ export function richTextToMarkdownView(
 	let text = "";
 	const marks: TspSpan[] = [];
 	const termChips: RichTextTermChip[] = [];
+	const expanded = new Set<string>();
 	const symbols = options.symbols ?? themeSymbols();
 	for (const part of flattenRichText(rich)) {
 		if (typeof part === "string" || part.type === "md") {
@@ -232,7 +236,13 @@ export function richTextToMarkdownView(
 		const from = text.length;
 		text += span.t;
 		const to = text.length;
-		marks.push({ ...span, from, to });
+		const mark: TspSpan = { ...span, from, to };
+		// A paste's first label carries its text (secrets masked); Tern shows it whole on a click.
+		if (part.type === "paste" && !expanded.has(span.t)) {
+			expanded.add(span.t);
+			mark.expansion = richTextToPlainCopy(part.content);
+		}
+		marks.push(mark);
 		termChips.push({
 			from,
 			to,
@@ -321,16 +331,22 @@ export interface ProviderWireResolver {
 
 const WIRE_BODY_RE = /^(IMG|VID|AUD|ATT|MDL|SEC)([1-9][0-9]*)$/;
 
-/** Mask keyed secret tokens and resolve session-bound `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references. */
+/**
+ * Mask keyed secret tokens and resolve session-bound `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references.
+ * Stored text and model input mask every token-like run. `keepMath` is for display: a run the obfuscator does
+ * not know and could not have written stays as it is, so `$$2026$$` is still math.
+ */
 export function richTextFromProviderText(
 	text: string,
 	obfuscator?: SecretObfuscator,
 	resolver?: ProviderWireResolver,
+	keepMath?: boolean,
 ): RichText {
 	if (!text.includes("$$")) return text;
 	const parts: RichTextPart[] = [];
 	let at = 0;
-	for (const match of text.matchAll(new RegExp(PLACEHOLDER_RE.source, "g"))) {
+	const scan = new RegExp(PLACEHOLDER_RE.source, "g");
+	for (let match = scan.exec(text); match; match = scan.exec(text)) {
 		const token = match[0];
 		const body = token.slice(2, -2);
 		const wire = WIRE_BODY_RE.exec(body);
@@ -343,6 +359,11 @@ export function richTextFromProviderText(
 			if (!atom) continue;
 		} else {
 			const info = obfuscator?.describePlaceholder(token);
+			if (keepMath && !info && !isMintedPlaceholderShape(token)) {
+				// Its closing `$$` can open a real token.
+				scan.lastIndex -= 2;
+				continue;
+			}
 			atom = info?.id ? { type: "secret", ...info, id: info.id } : { type: "secret", id: "", ref: body };
 		}
 		if (at < match.index) parts.push(text.slice(at, match.index));

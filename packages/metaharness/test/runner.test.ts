@@ -1,11 +1,13 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	buildHarborEnv,
 	buildResumeArgs,
+	type Config,
 	collectForwardEnv,
+	dockerTaskArch,
 	parseArgs,
 	readTrials,
 	resolveResumeConfig,
@@ -21,6 +23,14 @@ function tmpDir(): string {
 	tmpDirs.push(dir);
 	return dir;
 }
+
+describe("source-mount arch", () => {
+	it("follows DOCKER_DEFAULT_PLATFORM over the daemon's native arch", () => {
+		expect(dockerTaskArch("linux/amd64")).toBe("x64");
+		expect(dockerTaskArch("linux/arm64")).toBe("arm64");
+		expect(() => dockerTaskArch("linux/riscv64")).toThrow("only linux/amd64 and linux/arm64");
+	});
+});
 
 /** parseArgs with the required --model already supplied. */
 const parse = (...args: string[]) => parseArgs(["--model", "anthropic/claude-opus-4-8", ...args]);
@@ -41,9 +51,55 @@ describe("generic agent-arg / env passthrough", () => {
 		expect(providers()).toEqual(["anthropic"]);
 	});
 
-	it("collects explicit --env pairs", () => {
-		const forwarded = collectForwardEnv(parse("--env", "SOME_FLAG=1", "--env", "OTHER=two words"));
-		expect(forwarded).toMatchObject({ SOME_FLAG: "1", OTHER: "two words" });
+	it("forwards only explicit --env entries, never host PI_* values", () => {
+		const saved = { secret: process.env.PI_CLIPROXY_MANAGEMENT_KEY, prompt: process.env.PI_INTENT_PROMPT };
+		process.env.PI_CLIPROXY_MANAGEMENT_KEY = "host-secret";
+		process.env.PI_INTENT_PROMPT = "host prompt";
+		try {
+			const cfg = parse("--env", "SOME_FLAG=1", "--env", "OTHER=two words", "--env", "PI_INTENT_PROMPT");
+			expect(collectForwardEnv(cfg)).toEqual({
+				SOME_FLAG: "1",
+				OTHER: "two words",
+				PI_INTENT_PROMPT: "host prompt",
+			});
+			const env = buildHarborEnv(parse(), "/tmp/models.yml", null, "test");
+			expect(env.OMP_BENCH_FORWARD_ENV).toBeUndefined();
+		} finally {
+			if (saved.secret === undefined) delete process.env.PI_CLIPROXY_MANAGEMENT_KEY;
+			else process.env.PI_CLIPROXY_MANAGEMENT_KEY = saved.secret;
+			if (saved.prompt === undefined) delete process.env.PI_INTENT_PROMPT;
+			else process.env.PI_INTENT_PROMPT = saved.prompt;
+		}
+	});
+});
+
+describe("--spotlight", () => {
+	const spotlightOf = (cfg: Config) => {
+		const env = buildHarborEnv(cfg, "/tmp/models.yml", null, "test");
+		const settings = JSON.parse(env.OMP_BENCH_SETTINGS ?? "{}") as Record<string, unknown>;
+		const forward = JSON.parse(env.OMP_BENCH_FORWARD_ENV ?? "{}") as Record<string, string>;
+		return {
+			enabled: settings["spotlight.experiment.enabled"],
+			url: settings["spotlight.url"],
+			key: forward.STENCIL_API_KEY,
+		};
+	};
+
+	it("routes Spotlight through the gateway's /v1/spotlight with the gateway token", () => {
+		expect(spotlightOf(parse("--spotlight", "--gateway-url", "http://gw:4000/", "--gateway-token", "tok"))).toEqual({
+			enabled: true,
+			url: "http://gw:4000/v1/spotlight",
+			key: "tok",
+		});
+		expect(spotlightOf(parse("--spotlight", "--environment", "apple-container")).url).toBe(
+			"http://192.168.64.1:4000/v1/spotlight",
+		);
+		expect(spotlightOf(parse())).toEqual({ enabled: undefined, url: undefined, key: undefined });
+	});
+
+	it("is rejected without the gateway", () => {
+		expect(() => parse("--spotlight", "--no-gateway")).toThrow("--spotlight needs the auth gateway");
+		expect(() => parse("--no-gateway", "--spotlight")).toThrow("--spotlight needs the auth gateway");
 	});
 });
 
@@ -171,7 +227,7 @@ describe("resume", () => {
 		const jobsDir = mkJob({
 			envType: "apple-container",
 			managerConfig: { model: "wrong/model" },
-			runnerConfig: { models: ["anthropic/claude-opus-4-8"], envType: "docker" },
+			runnerConfig: { models: ["anthropic/claude-opus-4-8"], envType: "docker", spotlight: true },
 		});
 		const cfg = resume(jobsDir, "--filter-error-type", "RewardFileNotFoundError");
 		// config.json's recorded backend wins (incl. the gateway host swap); resume knobs come from the CLI.
@@ -179,8 +235,11 @@ describe("resume", () => {
 			models: ["anthropic/claude-opus-4-8"],
 			envType: "apple-container",
 			filterErrorTypes: ["RewardFileNotFoundError"],
+			spotlight: true,
 		});
 		expect(cfg.gatewayUrl).toContain("192.168.64.1");
+		const settings = JSON.parse(buildHarborEnv(cfg, "/tmp/models.yml", null, "test").OMP_BENCH_SETTINGS ?? "{}");
+		expect(settings["spotlight.url"]).toBe("http://192.168.64.1:4000/v1/spotlight");
 	});
 
 	it("rejects a job dir without a recorded launch config or without harbor's config.json", () => {
@@ -205,5 +264,34 @@ describe("resume", () => {
 		]);
 		// No explicit filters → no -f flags: harbor's own default applies.
 		expect(buildResumeArgs(parseArgs(["--resume", "j"]), "/jobs/j")).toEqual(["job", "resume", "-p", "/jobs/j"]);
+	});
+});
+
+describe("harbor telemetry", () => {
+	let savedTelemetry: string | undefined;
+
+	beforeEach(() => {
+		savedTelemetry = process.env.HARBOR_TELEMETRY;
+	});
+
+	afterEach(() => {
+		if (savedTelemetry === undefined) delete process.env.HARBOR_TELEMETRY;
+		else process.env.HARBOR_TELEMETRY = savedTelemetry;
+	});
+
+	it("defaults telemetry off for a managed agent when unset", () => {
+		delete process.env.HARBOR_TELEMETRY;
+		expect(buildHarborEnv(parse(), "/tmp/models.yml", null, "test").HARBOR_TELEMETRY).toBe("0");
+	});
+
+	it("defaults blank telemetry off before the unmanaged-agent early return", () => {
+		process.env.HARBOR_TELEMETRY = " \t ";
+		const cfg = parse("--agent", "nop");
+		expect(buildHarborEnv(cfg, "/tmp/models.yml", null, "test").HARBOR_TELEMETRY).toBe("0");
+	});
+
+	it("keeps a non-blank caller telemetry value", () => {
+		process.env.HARBOR_TELEMETRY = "1";
+		expect(buildHarborEnv(parse(), "/tmp/models.yml", null, "test").HARBOR_TELEMETRY).toBe("1");
 	});
 });

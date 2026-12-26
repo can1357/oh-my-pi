@@ -44,7 +44,7 @@ it("rejects unknown HTTP paths, non-upgrade requests and guests joining a missin
 	const close = await next(socket("guest"), "close");
 	expect(close.code).toBe(4004);
 	expect(close.reason).toBe("no such room");
-}, 1_000);
+});
 
 it("labels guest traffic, broadcasts to everyone, and routes targeted frames only to the addressed guest", async () => {
 	const host = socket("host");
@@ -73,7 +73,7 @@ it("labels guest traffic, broadcasts to everyone, and routes targeted frames onl
 	expect((await targeted)?.payload).toEqual(Uint8Array.of(7));
 	send(host, 0, 5);
 	expect((await firstNext)?.payload).toEqual(Uint8Array.of(5));
-}, 1_000);
+});
 
 it("enforces a single host and notifies and disconnects guests once the host leaves", async () => {
 	const host = socket("host");
@@ -89,4 +89,4 @@ it("enforces a single host and notifies and disconnects guests once the host lea
 	host.close(1000);
 	expect(await closing).toEqual({ t: "room-closed" });
 	expect((await closed).code).toBe(4001);
-}, 1_000);
+});

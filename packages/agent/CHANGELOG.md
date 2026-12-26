@@ -4,11 +4,124 @@
 
 ### Added
 
+- `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`
+- Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
+### Fixed
+
+- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Use `Agent.contextTools()` to inspect the active model’s tool definitions, including in-band tools but excluding standby tools ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added the `doses` agent option to dose neurons only while their associated model is selected.
+
+### Fixed
+
+- Compaction and branch summaries now track files named only inside `edit` patches and report both the old and new paths when a file is moved ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz)).
+- The agent now retries at most three times in a row when the output limit cuts off tool calls, then ends the run if the calls are still incomplete ([#23388](https://github.com/can1357/oh-my-pi/pull/23388) by [@sjawhar](https://github.com/sjawhar)).
+- Compaction now groups reads by the actual file opened, including reads with tail, image, raw, or colon-folded selectors. A full plain read replaces earlier text-range and tail reads without discarding image or raw reads or reads of distinct filenames containing colons ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.12] - 2026-12-23
+
+### Breaking Changes
+
+- Agents now ignore `dialect` and `dialectResolver`, and refuse tool calls the model writes as text, unless `textToolCalls` is `true`. It can also be a function that decides per model.
+
+### Changed
+
+- `ShakeConfig.thinkingSavings` can return `undefined` to keep a turn's thinking; returning `0` now drops it when shake rewrites that turn's text or tool calls ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
+
+### Fixed
+
+- Compaction and branch summaries no longer leave an Antigravity CLI process and its conversation files running after finishing ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed token counting for owned OpenAI Responses turns so plaintext thinking text is no longer double-counted on top of replayed reasoning tokens or signatures, while keeping synthesized thinking on cold reasoning-required rebuilds ([#23771](https://github.com/can1357/oh-my-pi/pull/23771) by [@SlimeSB](https://github.com/SlimeSB)).
+- Fixed OpenTelemetry span status messages exposing returned tool errors or pre-execution cancellation reasons when message capture is disabled or set to `summary` ([#23427](https://github.com/can1357/oh-my-pi/pull/23427) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.8.11] - 2026-12-23
+
+### Fixed
+
+- Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
+
+## [19.8.9] - 2026-12-22
+
+### Fixed
+
+- Steering messages with audio now wait for the next request so their audio is counted against the model’s decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- `Agent.buildSideRequestContext` accepts the destination model so compaction uses that model’s image and audio limits, even when it differs from the active model ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- Fixed an issue where resuming a run after a `!!` command or another message excluded from context could skip unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Anthropic server compaction at xhigh or max effort now leaves enough output room for the longer summaries Claude Opus 5.6 writes, so they are no longer cut off or missing
+
+## [19.8.7] - 2026-12-21
+
+### Breaking Changes
+
+- Agents can now start without a model, and `Agent.setModel(undefined)` clears the current model. Callers must handle `undefined` when reading `AgentState.model`, or use `Agent.requireModel()` to get the model or throw a `No model configured` error ([#23675](https://github.com/can1357/oh-my-pi/pull/23675) by [@brymko](https://github.com/brymko)).
+
+### Fixed
+
+- Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
+
+## [19.8.5] - 2026-12-20
+
+### Added
+
+- `AgentTelemetryConfig.userId` and `AgentTelemetryConfig.sessionId` stamp every span with the semconv `user.id` and `session.id`; `session.id` defaults to the conversation, so a host can keep subagent and advisor spans in the root session. Attribute resolvers and span hooks receive both, and `telemetrySessionId()` derives a child's session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+
+### Fixed
+
+- Fixed `planProgressiveShake` with `targetTokens` so it now drops thinking content immediately after dead weight, and drops protected-tail thinking before compacting tail tool results, regardless of any relevance score assigned by a ranker.
+
+## [19.8.3] - 2026-12-19
+
+### Fixed
+
+- Fixed compaction cutting at or counting context-excluded messages, and allowed `$` Python executions to start retained turns ([#23370](https://github.com/can1357/oh-my-pi/pull/23370) by [@eggpeat](https://github.com/eggpeat))
+- Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+- Compaction and handoff summarization now keep the provider's error classification, so a context-overflow error shrinks the summary window instead of aborting the compaction ([#23376](https://github.com/can1357/oh-my-pi/pull/23376) by [@eggpeat](https://github.com/eggpeat))
+
+## [19.7.0] - 2026-12-15
+
+### Breaking Changes
+
+- Removed `AppendOnlyContextManager` and `InheritedToolDescriptions`. Use `Agent.commitWireTools()` to pin the tool definitions sent to model providers.
+
+### Added
+
+- Added `WireTools` to manage the tool definitions sent with model requests. Use the `Agent` methods `commitWireTools()`, `carryWireTools()`, `liveWireTools()`, `setWireTools()`, and `adoptWireTools()` to pin, carry forward, preview, restore, and inherit tool definitions, respectively. Compare committed request settings with `wireToolsHash`, `systemPromptHash`, `wireModelKey`, and `sameToolSchemas`.
+- Added `Agent.setOnModelCallDispatch()` and `AgentLoopConfig.onModelCallDispatch` to observe model requests as they are handed to the provider, after the before-model-call gate. The loop callback also receives the provider context used to build the request.
+
+### Fixed
+
+- Reduced prompt-cache invalidations when a tool result arrives after a model request has already been sent. Late results are appended to the conversation rather than replacing the placeholder in the cached prefix.
+- Fixed OpenAI remote compaction so it can still trim an oversized tool result when the tool configuration or reasoning effort changes immediately afterward ([#22950](https://github.com/can1357/oh-my-pi/pull/22950) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed append-only context syncing so requests no longer reuse stale conversation content and tool definitions are resent when their `deferLoading` or `native` settings change ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
 
 ### Fixed
 
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
+- Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.5.1] - 2026-12-11
 

@@ -16,6 +16,7 @@ import type {
 	DocumentResponse,
 	GetMentalModelOptions,
 	HindsightClientApi,
+	HindsightRequestOptions,
 	ListDocumentsOptions,
 	ListDocumentsResponse,
 	ListMemoriesOptions,
@@ -25,6 +26,7 @@ import type {
 	MentalModelHistoryEntry,
 	MentalModelListResponse,
 	MentalModelSummary,
+	OperationStatusResponse,
 	RecallOptions,
 	RecallResponse,
 	ReflectOptions,
@@ -81,6 +83,10 @@ export type HindsightClientProtocol = {
 	getDocument: RpcMethod<[bankId: string, documentId: string], DocumentResponse | null>;
 	updateDocument: RpcMethod<[bankId: string, documentId: string, options: UpdateDocumentOptions], DocumentResponse>;
 	deleteDocument: RpcMethod<[bankId: string, documentId: string], boolean>;
+	getOperation: RpcMethod<
+		[bankId: string, operationId: string, options?: HindsightRequestOptions],
+		OperationStatusResponse | null
+	>;
 	listMentalModels: RpcMethod<[bankId: string, options?: ListMentalModelsOptions], MentalModelListResponse>;
 	getMentalModel: RpcMethod<
 		[bankId: string, mentalModelId: string, options?: GetMentalModelOptions],

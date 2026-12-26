@@ -410,13 +410,11 @@ describe("Command Code provider support", () => {
 
 	test("registers discovery, defaults, and both API key environment names", () => {
 		expect(PROVIDER_DESCRIPTORS.find(item => item.providerId === "commandcode")).toMatchObject({
-			defaultModel: "claude-sonnet-5",
 			allowUnauthenticated: true,
 			dynamicModelsAuthoritative: true,
 			catalogDiscovery: { label: "Command Code", allowUnauthenticated: true },
 			skipCrossProviderReferenceFills: true,
 		});
-		expect(DEFAULT_MODEL_PER_PROVIDER.commandcode).toBe("claude-sonnet-5");
 		// Fresh installs resolve the default synchronously from the bundle.
 		expect(byId(getBundledModels("commandcode"), DEFAULT_MODEL_PER_PROVIDER.commandcode)).toBeDefined();
 

@@ -14,7 +14,9 @@ const h = useSessionHarness({ openai: "test-key" });
 
 function createSession(
 	rebuiltBase = "base",
-	beforeAgentStart: () => Promise<{ systemPrompt: string[] }> = async () => ({ systemPrompt: [OVERRIDE] }),
+	beforeAgentStart: () => Promise<{ systemPrompt?: string[] } | undefined> = async () => ({
+		systemPrompt: [OVERRIDE],
+	}),
 ) {
 	const systemPrompts: string[][] = [];
 	let hookCalls = 0;
@@ -49,6 +51,25 @@ function createSession(
 	return { ...created, systemPrompts, hookCalls: () => hookCalls };
 }
 
+it("forces a head fold only when the turn's override differs from the previous turn's", async () => {
+	// Per-turn overrides, in order; `undefined` is a turn the hook leaves the prompt alone.
+	const overrides = [[OVERRIDE], [OVERRIDE], ["OTHER-OVERRIDE"], undefined, undefined, [OVERRIDE]];
+	let turn = 0;
+	const { session } = createSession("base", async () => {
+		const systemPrompt = overrides[turn++];
+		return systemPrompt && { systemPrompt };
+	});
+	const bumps: boolean[] = [];
+	for (let index = 0; index < overrides.length; index++) {
+		const before = session.forcedHeadSeq;
+		await session.prompt(`turn ${index}`);
+		await session.waitForIdle();
+		bumps.push(session.forcedHeadSeq > before);
+	}
+	// Appearing, changing, disappearing, and reappearing move the prefix; a repeat does not.
+	expect(bumps).toEqual([true, false, true, true, false, true]);
+});
+
 it("keeps the override when a base rebuild fires in the prompt window", async () => {
 	const { session, agent, systemPrompts } = createSession(REBUILT_BASE);
 	// beforeModelCall runs right before the loop re-reads `state.systemPrompt` for the request.
@@ -56,7 +77,7 @@ it("keeps the override when a base rebuild fires in the prompt window", async ()
 	agent.addBeforeModelCallHook(async () => {
 		if (fired) return;
 		fired = true;
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 	});
 
 	await session.prompt("hello");
@@ -81,7 +102,7 @@ it.each([
 	await session.waitForIdle();
 
 	expect(systemPrompts).toEqual([[OVERRIDE]]);
-	await session.refreshBaseSystemPrompt();
+	await session.proposeHeadRefresh();
 	expect(session.systemPrompt).toEqual([REBUILT_BASE]);
 });
 

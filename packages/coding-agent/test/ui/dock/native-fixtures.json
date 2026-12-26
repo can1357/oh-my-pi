@@ -493,15 +493,6 @@
 						}
 					},
 					{
-						"k": "badge",
-						"key": "count",
-						"p": {
-							"role": "omp.queue.count",
-							"text": "2 queued",
-							"title": "2 messages queued"
-						}
-					},
-					{
 						"k": "row",
 						"key": "edit",
 						"p": {
@@ -557,33 +548,6 @@
 							"truncate": "end",
 							"wrap": "none"
 						}
-					},
-					{
-						"k": "row",
-						"key": "edit",
-						"p": {
-							"actions": {
-								"click": "queue.edit"
-							},
-							"align": "center",
-							"gap": "xs",
-							"role": "omp.queue.edit",
-							"title": "Edit  ⌥↑"
-						},
-						"c": [
-							{
-								"k": "kbd",
-								"p": {
-									"keys": ["alt", "up"]
-								}
-							},
-							{
-								"k": "text",
-								"p": {
-									"text": "Edit"
-								}
-							}
-						]
 					}
 				]
 			}
@@ -1007,7 +971,7 @@
 					{
 						"danger": false,
 						"id": "agent.steer=Anna",
-						"label": "Steer…"
+						"label": "Steer"
 					},
 					{
 						"danger": false,

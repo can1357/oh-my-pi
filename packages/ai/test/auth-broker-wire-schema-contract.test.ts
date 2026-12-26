@@ -182,7 +182,7 @@ describe("auth-broker public wire schemas", () => {
 		}
 	});
 
-	const routing = { region: "eu", inferenceRegion: "global", activeOrganizationId: "org-test" };
+	const routing = { region: "eu" };
 	test.each<[SchemaName, unknown]>([
 		["oauthCredentialSchema", { ...REAL_OAUTH, ...routing }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, ...routing }],
@@ -218,9 +218,7 @@ describe("auth-broker public wire schemas", () => {
 		["remoteOauthCredentialSchema", REAL_OAUTH],
 		["oauthCredentialSchema", { ...REAL_OAUTH, access: "" }],
 		["oauthCredentialSchema", { ...REAL_OAUTH, region: 42 }],
-		["oauthCredentialSchema", { ...REAL_OAUTH, inferenceRegion: "apac" }],
 		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, region: 42 }],
-		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, activeOrganizationId: 42 }],
 		["apiKeyCredentialSchema", { ...API_KEY, extra: true }],
 		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
 		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],

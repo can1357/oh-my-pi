@@ -20,7 +20,12 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { RichTextAtom, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
-import { expandUnwrappedPastes, richTextToMarkdownView, richTextToPlainCopy } from "../../../atoms";
+import {
+	expandUnwrappedPastes,
+	type RichTextTermChip,
+	richTextToMarkdownView,
+	richTextToPlainCopy,
+} from "../../../atoms";
 import { buildAtomHovercard } from "../atom-hovercard";
 import { magicKeywordRanges } from "../../../session/magic-keywords";
 import type { GlowingKeyword } from "../../composer/magic-keywords";
@@ -183,6 +188,28 @@ export function SyntheticMessage(props: {
 	);
 }
 
+/**
+ * A prompt's native marks: `chipMarks` plus an accent shimmer mark on each glowing keyword in its
+ * prose (a coinciding atom label isn't a keyword); undefined when there are none. Shared by the user
+ * bubble and the skill card's draft.
+ */
+export function keywordMarks(
+	display: { readonly text: string; readonly termChips: readonly RichTextTermChip[] },
+	chipMarks: readonly TspSpan[],
+	keywords: readonly GlowingKeyword[],
+): readonly TspSpan[] | undefined {
+	if (keywords.length === 0) return chipMarks.length ? chipMarks : undefined;
+	let spans: TspSpan[] | undefined;
+	const words = keywords.map(keyword => keyword.word);
+	for (const { from, to, word } of magicKeywordRanges(display.text, words)) {
+		if (!display.termChips.some(chip => from < chip.to && to > chip.from)) {
+			(spans ??= [...chipMarks]).push({ t: word, from, to, s: "accent", fx: "shimmer" });
+		}
+	}
+	if (!spans) return chipMarks.length ? chipMarks : undefined;
+	return spans.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
+}
+
 /** A user prompt bubble. */
 export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 	const { model } = props;
@@ -210,23 +237,12 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 		});
 	const display = richTextToMarkdownView(richText, { hovercard });
 	const keywords = (): readonly GlowingKeyword[] => (synthetic ? [] : (read(model.magicKeywords) ?? []));
-	// Natively a glowing prose keyword uses shimmer; a coinciding atom label isn't a keyword.
-	const marks = (): readonly TspSpan[] | undefined => {
-		const chipMarks = fleetStatus
-			? richTextToMarkdownView(richText, { fleetStatus, hovercard }).marks
-			: display.marks;
-		const active = keywords();
-		if (active.length === 0) return chipMarks.length ? chipMarks : undefined;
-		let spans: TspSpan[] | undefined;
-		const words = active.map(keyword => keyword.word);
-		for (const { from, to, word } of magicKeywordRanges(display.text, words)) {
-			if (!display.termChips.some(chip => from < chip.to && to > chip.from)) {
-				(spans ??= [...chipMarks]).push({ t: word, from, to, s: "accent", fx: "shimmer" });
-			}
-		}
-		if (!spans) return chipMarks.length ? chipMarks : undefined;
-		return spans.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
-	};
+	const marks = (): readonly TspSpan[] | undefined =>
+		keywordMarks(
+			display,
+			fleetStatus ? richTextToMarkdownView(richText, { fleetStatus, hovercard }).marks : display.marks,
+			keywords(),
+		);
 	const actions = (): boolean => !synthetic && read(model.actions) === true;
 	const media = !synthetic && nativeSupports("media");
 	// A video the host can play takes its contact sheet's place: the file its chip was attached from.

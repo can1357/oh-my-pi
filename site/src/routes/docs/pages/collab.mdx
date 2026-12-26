@@ -96,7 +96,7 @@ omp collab link <instanceId> --view
 
 `omp stream` broadcasts your omp sessions to a public page at `live.omp.sh/<username>`, with a chat column. Viewers see what your terminal shows. They cannot type into the session.
 
-Streaming needs a Stencil account, which is invite-only. Sign in once: run `/login` in omp and choose **Stencil (invite only)**. Your Stencil username is your channel.
+Streaming needs a Stencil account, which is invite-only. Sign in once: run `/login` in omp and choose **Stencil**. Your Stencil username is your channel.
 
 1. In your project directory, start the stream:
 
@@ -186,7 +186,7 @@ See [What leaves your machine](/docs/privacy).
 | **Collab ended: …** | The relay closed the room or the connection fell too far behind. Run `/collab` again and send guests the new link. With `collab.autoStart` on, omp hosts a replacement room by itself. |
 | A guest's link stopped working. | The host switched sessions or stopped sharing. Links do not carry over to another session. |
 | `omp collab link` fails with `stale_generation`. | The session started a new room since you listed it. Run `omp collab list` again. |
-| **stream: a stencil.so account is required: run omp and use /login → Stencil, or set STENCIL_API_KEY** | Sign in with `/login` and choose **Stencil (invite only)**. |
+| **stream: a stencil.so account is required: run omp and use /login → Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY** | Sign in with `/login` and choose **Stencil**. |
 | A session does not appear on the stream. | It was started before `omp stream`, or in a different directory. Restart it in the stream's directory. |
 | **no recordings in …; start one with /record** | `omp play` and `omp clip` found nothing to use. Record a session first, or pass a file path. |
 | **omp play needs an interactive terminal** | Run `omp play` directly in a terminal, not through a pipe. |

@@ -1,44 +1,18 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { createRoot, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, nativeRendering, setNativeRenderingForTest, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { propsOf } from "../../../../src/ui/styles/messages/fill";
 import {
 	DEFAULT_FIGURE_CELL,
 	type Embed,
 	EmbedFigure,
-	FenceFigure,
 	figureWorkSettled,
-	SvgFigure,
 	SvgRaster,
-	TableChart,
 } from "../../../../src/ui/transcript/figures";
 import { single } from "../messages/harness";
-import { figureSuite } from "./harness";
 
-/** The cell size every figure capture pinned. */
 const cell = DEFAULT_FIGURE_CELL;
-
-figureSuite("svg-figure", corpusCase => {
-	const inputs = corpusCase.inputs as {
-		codeFallback: boolean;
-		maxRows: number | null;
-		stages: { source: string; final: boolean }[];
-	};
-	const raster = new SvgRaster({ cell, maxRows: inputs.maxRows ?? undefined });
-	return {
-		node: single(
-			<col>
-				<SvgFigure raster={raster} codeFallback={inputs.codeFallback} />
-			</col>,
-		),
-		async apply(label) {
-			if (label === "partial") raster.update(inputs.stages[0]!.source, false);
-			else if (label === "final settled") {
-				raster.update(inputs.stages[1]!.source, true);
-				await figureWorkSettled();
-			} else throw new Error(`unknown stage ${label}`);
-		},
-	};
-});
 
 test("a room change redraws an SVG only when one of the rooms cuts it", async () => {
 	const room = signal<number | undefined>(40);
@@ -75,68 +49,38 @@ test("a room change redraws an SVG only when one of the rooms cuts it", async ()
 	}
 });
 
-figureSuite("fence-figure", corpusCase => {
-	const inputs = corpusCase.inputs as {
-		lang: string;
-		source?: string;
-		closed?: boolean;
-		stages?: { source: string; closed: boolean }[];
-	};
-	const source = signal("");
-	const closed = signal(false);
-	const stage = (next: { source: string; closed: boolean }): void => {
-		source.set(next.source);
-		closed.set(next.closed);
-	};
-	return {
-		node: single(
-			<col>
-				{" "}
-				<FenceFigure lang={inputs.lang} source={source} closed={closed} cell={cell} />{" "}
-			</col>,
-		),
-		async apply(label, index) {
-			if (label === "open fence") stage({ source: inputs.source!, closed: inputs.closed! });
-			else if (label === "final settled") {
-				stage(inputs.stages![1]!);
-				await figureWorkSettled();
-			} else stage(inputs.stages![index - 1]!);
-		},
-	};
-});
-
-figureSuite("table-chart", corpusCase => {
-	const inputs = corpusCase.inputs as { maxRows: number | null; stages: string[] };
-	const markdown = signal("");
-	return {
-		node: single(
-			<col>
-				<TableChart markdown={markdown} cell={cell} maxRows={inputs.maxRows ?? undefined} />
-			</col>,
-		),
-		async apply(label) {
-			if (label === "numeric table settled") markdown.set(inputs.stages[0]!);
-			else if (label === "text-only table") markdown.set(inputs.stages[1]!);
-			else throw new Error(`unknown stage ${label}`);
-			await figureWorkSettled();
-		},
-	};
-});
-
-figureSuite("embed-figure", corpusCase => {
-	const inputs = corpusCase.inputs as { embed: Embed; showImages: boolean; embedHost: { cwd: string } };
+test("a native SVG embed sends the SVG itself; only the terminal gets a raster", async () => {
+	const restore = nativeRendering();
+	setNativeRenderingForTest(true);
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="32"><rect width="40" height="32"/></svg>`;
 	const embed = signal<Embed | undefined>(undefined);
-	const host = { cwd: () => inputs.embedHost.cwd, capturePage: () => Promise.reject(new Error("no browser")) };
-	return {
-		node: single(
+	let col!: UiNode;
+	const dispose = createRoot(dispose => {
+		col = single(
 			<col>
-				<EmbedFigure embed={embed} showImages={inputs.showImages} host={host} cell={cell} />
+				<EmbedFigure embed={embed} showImages={true} cell={cell} />
 			</col>,
-		),
-		async apply(label) {
-			if (label !== "loaded") throw new Error(`unknown stage ${label}`);
-			embed.set(inputs.embed);
-			await figureWorkSettled();
-		},
+		);
+		return dispose;
+	});
+	const shown = () => {
+		const [image] = col.children();
+		const props = image && propsOf<{ blob: string; w: number }>(image);
+		return { ...(props?.blob ? getBlob(props.blob) : undefined), w: props?.w };
 	};
+	try {
+		embed.set({ kind: "img", src: `data:image/svg+xml,${encodeURIComponent(svg)}`, label: "box" });
+		await figureWorkSettled();
+		const native = shown();
+		expect(native.mime).toBe("image/svg+xml");
+		expect(new TextDecoder().decode(native.bytes)).toBe(svg);
+		expect(native.w).toBeUndefined();
+
+		setNativeRenderingForTest(false);
+		await figureWorkSettled();
+		expect(shown()).toMatchObject({ mime: "image/png", w: 40 });
+	} finally {
+		dispose();
+		setNativeRenderingForTest(restore);
+	}
 });

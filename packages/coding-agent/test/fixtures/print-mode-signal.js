@@ -18,7 +18,7 @@ const session = {
 		onPersistenceNotice: () => () => {},
 	},
 	disableStopTimeTodoReminders() {},
-	setTextOutputCommitted() {},
+	setTextOutput() {},
 	async waitForIdle() {},
 	async prompt() {
 		process.kill(process.pid, "SIGTERM");

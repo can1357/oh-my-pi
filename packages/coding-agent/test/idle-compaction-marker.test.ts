@@ -9,6 +9,8 @@ import {
 	isIdleCompactionMarkerInfo,
 	type IdleCompactionMarkerInfo,
 } from "../src/session/compaction/labels";
+import { EVAL_STATE_CONTEXT_TYPE } from "../src/eval/state";
+import { SessionManager } from "../src/session/session-manager";
 import { createCompactionMarker } from "../src/session/transcript/idle-compaction-marker";
 import { IdleCompactionMarker } from "../src/ui/transcript/messages/markers";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -65,6 +67,47 @@ describe("idle compaction marker", () => {
 		const painted = paintNode(corpusEnvironment("dark"), node, 100).rows.map(stripEscapes).join("\n");
 		expect(painted).toContain(`── ${formatIdleCompactionLabel(info, currentTheme().symbols)} ──`);
 	});
+	test("a legacy cold-resume marker after an eval snapshot enriches the expandable summary instead of repeating it", async () => {
+		const manager = SessionManager.inMemory();
+		const kept = manager.appendMessage({ role: "user", content: "Earlier prompt", timestamp: 1 });
+		const marker = createCompactionMarker(
+			{ method: "remote", trigger: "cold-resume", tokensBefore: 678603, tokensAfter: 80505 },
+			new Date(2).toISOString(),
+		);
+		manager.appendCompaction("Resume point", undefined, kept, 678603, { method: "remote", tokensAfter: 80505 });
+		manager.appendMessage({
+			role: "custom",
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "state",
+			display: false,
+			timestamp: 2,
+		});
+		manager.appendCustomMessageEntry(marker.customType, marker.content, true, marker.details, "agent", 3, true);
+		const ctx = createInteractiveModeContext();
+		for (const message of manager.buildSessionContext({ transcript: true, collapseCompactedHistory: true })
+			.messages) {
+			if (message.role === "compactionSummary" || message.role === "custom") ctx.presentMessage(message);
+		}
+		await using ui = await nativeShell(ctx.shell);
+		const symbols = currentTheme().symbols;
+		const dividers = ui.surface().main.filter(node => node.p.role === "omp.compaction");
+		expect(dividers).toMatchObject([
+			{
+				p: {
+					collapsible: true,
+					head: [
+						{
+							t: `${symbols.symbol("icon.compact.remote")} Server compacted ${symbols.symbol("icon.compact.cold") || "[cold]"}`.trimStart(),
+						},
+						{ t: " · 679K" },
+						{ t: " → " },
+						{ t: "81K tokens" },
+					],
+				},
+			},
+		]);
+		expect(ui.node("md").p.text).toBe("Resume point");
+	});
 	test("sends consecutive shakes to Tern as standalone compaction dividers, not a packed notice", async () => {
 		const ctx = createInteractiveModeContext();
 		const timestamp = new Date(0).toISOString();
@@ -96,7 +139,7 @@ describe("idle compaction marker", () => {
 					role: "omp.compaction",
 					head: [
 						{
-							t: `${symbols.symbol("icon.compact.spotlight")} Spotlighted · on model switch · 626K → 57K tokens`.trimStart(),
+							t: `${symbols.symbol("icon.compact.spotlight")} Spotlit · on model switch · 626K → 57K tokens`.trimStart(),
 						},
 					],
 				},

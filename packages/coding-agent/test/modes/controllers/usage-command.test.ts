@@ -537,6 +537,7 @@ describe("interactive /usage account visibility", () => {
 				modelRegistry: { authStorage },
 			},
 		} as unknown as InteractiveModeContext;
+		ctx.commandSession = () => ctx.session;
 		const result = new CommandController(ctx).handleAdvisorStatusCommand();
 		const text = stripVTControlCharacters(printRows(report!, 120).join("\n"));
 		expect(text).toMatch(/Reviewer[^\n]*\n[^\n]*"missing-provider\/missing-model:high" is unavailable/);

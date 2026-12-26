@@ -104,6 +104,8 @@ On submit, each first-mentioned model receives a branch-local pseudonym (`m1`, `
 
 Tagging a model never rewrites the model-facing `task` description mid-session: the description lists the pseudonyms baked into the current base prompt, and later tags arrive as a hidden `session-agents` system notice on the next user turn. The notice rides the same channel as the eval-prelude and tool-roster deltas, so the provider cache prefix stays byte-stable. The next base-prompt rebuild absorbs the live set into the description.
 
+A tagged model is never swapped for another. When it is no longer available, or its provider has no usable credentials (an expired sign-in, for example), spawning its pseudonym fails with a message naming the model and the `/login` that restores it; the agent does not run on the session's model instead. A `task.agentModelOverrides` entry, a per-call `model` or a `before_subagent_spawn` reroute that replaces the selector lifts the pin.
+
 Pseudonyms survive `/resume`; rewinding before a model's first mention frees its number. Repeating a selector reuses its pseudonym. Unknown selectors remain literal, as do mentions in `!`/`$` local-execution drafts. Tokens require whitespace boundaries: autocomplete adds the trailing space. When two models share a display name in one draft, the second remains a literal selector to avoid ambiguous expansion.
 
 ### Effort level suffix

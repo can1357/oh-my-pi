@@ -598,16 +598,16 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	const summary = data.reasoning?.summary;
 	if (summary === "none") options.hideThinkingSummary = true;
 	else if (summary != null) options.reasoningSummary = summary;
-	if (data.service_tier !== undefined && isOpenAIServiceTier(data.service_tier)) {
+	if (isOpenAIServiceTier(data.service_tier)) {
 		options.serviceTier = data.service_tier;
 	}
 	if (data.presence_penalty !== undefined) options.presencePenalty = data.presence_penalty;
 	if (data.frequency_penalty !== undefined) options.frequencyPenalty = data.frequency_penalty;
-	if (data.parallel_tool_calls !== undefined) options.parallelToolCalls = data.parallel_tool_calls;
+	if (typeof data.parallel_tool_calls === "boolean") options.parallelToolCalls = data.parallel_tool_calls;
 	if (Array.isArray(data.include)) options.include = data.include.filter(isOpenAIResponseInclude);
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;
-	if (data.previous_response_id !== undefined) options.previousResponseId = data.previous_response_id;
+	if (typeof data.previous_response_id === "string") options.previousResponseId = data.previous_response_id;
 	if (data.user !== undefined) options.user = data.user;
 	if (isRecord(data.metadata)) options.metadata = data.metadata;
 	// `store` is a stateful-storage hint that omp's gateway doesn't honour;
@@ -768,6 +768,14 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 		const item = streamed?.[out.length];
 		return item?.type === type ? item.id : undefined;
 	};
+	// A tool call is matched by its call ID, which the drift cannot move; each streamed item is reused once.
+	const streamedCalls = new Map<string, OutputItem[]>();
+	for (const item of streamed ?? []) {
+		if (!item || item.type === "message" || item.type === "reasoning") continue;
+		const sameId = streamedCalls.get(item.call_id);
+		if (sameId) sameId.push(item);
+		else streamedCalls.set(item.call_id, [item]);
+	}
 	let pendingMessage: MessageOutputItem | null = null;
 	let pendingMessageSignature: { id: string; phase?: AssistantItemPhase } | undefined;
 	const flushMessage = () => {
@@ -802,8 +810,8 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 			out.push(buildReasoningItem(part, streamedId("reasoning")));
 		} else if (part.type === "toolCall") {
 			flushMessage();
-			const finished = streamed?.[out.length];
-			if (finished && "call_id" in finished && finished.call_id === wireCallId(part.id)) {
+			const finished = streamedCalls.get(wireCallId(part.id))?.shift();
+			if (finished) {
 				out.push(finished);
 				continue;
 			}
@@ -874,6 +882,7 @@ function buildResponseEnvelope(
 		created_at: Math.floor(message.timestamp / 1000),
 		status,
 		model: requestedModelId,
+		service_tier: message.provider === "stencil" ? message.serviceTier : undefined,
 		output: items,
 		usage,
 		incomplete_details: incompleteDetailsForStatus(status),
@@ -923,6 +932,12 @@ interface OpenFunctionCall {
 	/** Set when the underlying ToolCall is a custom-tool emission. */
 	customWireName?: string;
 	namespace?: string;
+	/**
+	 * The call's thought signature: the final item's ID, which clients echo back and
+	 * {@link parseRequest} restores as `thoughtSignature`. Gemini's runs to tens of KB, so the added
+	 * item and every argument delta stream under `itemId`; the signature takes over at the done events.
+	 */
+	signature?: string;
 }
 interface OpenComputerCall {
 	kind: "computer_call";
@@ -1075,7 +1090,7 @@ export function encodeStream(
 						? tc.customWireName
 						: undefined;
 				const isCustom = customWireName !== undefined;
-				const itemId = tc?.thoughtSignature ?? (isCustom ? makeCustomCallId() : makeFuncCallId());
+				const itemId = isCustom ? makeCustomCallId() : makeFuncCallId();
 				const callId = wireCallId(tc?.id ?? "");
 				const name = customWireName ?? tc?.name ?? "";
 				const namespace =
@@ -1110,6 +1125,7 @@ export function encodeStream(
 					argsText: "",
 					...(isCustom ? { customWireName } : {}),
 					...(namespace ? { namespace } : {}),
+					...(tc?.thoughtSignature ? { signature: tc.thoughtSignature } : {}),
 				};
 				openToolCalls.set(contentIndex, next);
 				openItemsByContentIndex.set(contentIndex, next);
@@ -1135,7 +1151,7 @@ export function encodeStream(
 
 			const closeFunctionCall = (call: OpenFunctionCall): void => {
 				const common = {
-					id: call.itemId,
+					id: call.signature ?? call.itemId,
 					call_id: call.callId ?? "",
 					...(call.namespace ? { namespace: call.namespace } : {}),
 					status: "completed" as const,
@@ -1190,6 +1206,21 @@ export function encodeStream(
 				const item = openItemForContentIndex(contentIndex);
 				return item?.kind === "function_call" || item?.kind === "computer_call" ? item : undefined;
 			};
+			// Raw custom input cannot show whether the output limit cut it, and clients run a call
+			// whose `.done` arrived. So the `.done` waits for the next event; at a `length` stop the
+			// last call may be the cut one and closes without it.
+			let heldCustomCall: OpenFunctionCall | undefined;
+			const finishHeldCustomCall = (): void => {
+				if (!heldCustomCall) return;
+				emit("response.custom_tool_call_input.done", {
+					item_id: heldCustomCall.signature ?? heldCustomCall.itemId,
+					output_index: heldCustomCall.outputIndex,
+					input: heldCustomCall.argsText,
+					name: heldCustomCall.name,
+				});
+				closeFunctionCall(heldCustomCall);
+				heldCustomCall = undefined;
+			};
 			let finalMessage: AssistantMessage | undefined;
 			let failureMessage: AssistantMessage | undefined;
 			try {
@@ -1199,6 +1230,7 @@ export function encodeStream(
 				}
 				for await (const ev of events) {
 					if (cancelled) return;
+					if (ev.type !== "done" || ev.reason !== "length") finishHeldCustomCall();
 					switch (ev.type) {
 						case "start": {
 							createdAt = Math.floor((ev.partial.timestamp || Date.now()) / 1000);
@@ -1358,38 +1390,27 @@ export function encodeStream(
 							// Promote possibly-late info from the canonical ToolCall.
 							if (tc.customWireName && !cur.customWireName) cur.customWireName = tc.customWireName;
 							if (tc.namespace) cur.namespace = tc.namespace;
-							// A signature that lands after toolcall_start (OpenRouter's encrypted
-							// Gemini details) is the item ID clients echo back; parseRequest
-							// restores it as the ToolCall's thoughtSignature.
-							if (tc.thoughtSignature) cur.itemId = tc.thoughtSignature;
+							// A signature can land only now (OpenRouter's encrypted Gemini details).
+							if (tc.thoughtSignature) cur.signature = tc.thoughtSignature;
 							cur.callId = wireCallId(tc.id);
 							cur.name = cur.customWireName ?? tc.name;
 							if (cur.customWireName) {
 								// Custom tool: raw input string. Streamed deltas accumulated
 								// the wire-level body; fall back to `arguments.input` from
 								// the finalized ToolCall when nothing streamed (rare).
-								const rawInput =
-									cur.argsText ||
-									(typeof tc.arguments?.input === "string" ? (tc.arguments.input as string) : "");
-								cur.argsText = rawInput;
-								emit("response.custom_tool_call_input.done", {
-									item_id: cur.itemId,
-									output_index: cur.outputIndex,
-									input: rawInput,
-									name: cur.name,
-								});
-							} else {
-								// Standard JSON tool: arguments object on the omp side, the
-								// wire wants the JSON string the model emitted (= streamed deltas).
-								const argsJson = cur.argsText || JSON.stringify(tc.arguments ?? {});
-								cur.argsText = argsJson;
-								emit("response.function_call_arguments.done", {
-									item_id: cur.itemId,
-									output_index: cur.outputIndex,
-									arguments: argsJson,
-									name: cur.name,
-								});
+								cur.argsText ||= typeof tc.arguments?.input === "string" ? tc.arguments.input : "";
+								heldCustomCall = cur;
+								break;
 							}
+							// Standard JSON tool: arguments object on the omp side, the
+							// wire wants the JSON string the model emitted (= streamed deltas).
+							cur.argsText ||= JSON.stringify(tc.arguments ?? {});
+							emit("response.function_call_arguments.done", {
+								item_id: cur.signature ?? cur.itemId,
+								output_index: cur.outputIndex,
+								arguments: cur.argsText,
+								name: cur.name,
+							});
 							closeFunctionCall(cur);
 							break;
 						}
@@ -1447,6 +1468,7 @@ export function encodeStream(
 								created_at: createdAt,
 								status,
 								model: requestedModelId,
+								service_tier: message?.provider === "stencil" ? message.serviceTier : undefined,
 								output: items,
 								usage,
 								incomplete_details: incompleteDetailsForStatus(status),

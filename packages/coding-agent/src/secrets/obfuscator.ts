@@ -1,3 +1,4 @@
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { buildLiteralDetector, compileLiteralTest } from "@oh-my-pi/pi-utils/regex/literal-test";
 import { SECRET_ID_RE } from "./id";
 import { isReservedWireReferenceBase } from "../atoms/wire-reference";
@@ -202,13 +203,14 @@ function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpa
 }
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
-const NO_VALUES: readonly string[] = [];
+/** Aggregate input code units held outside explicit batches. */
+const STANDALONE_SCAN_BUDGET = 4 * 1024 * 1024;
 const NON_ASCII_RE = /[^\x00-\x7F]/;
 
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
 
-/** Distinct shared-values contents remembered at once; see `#sharedEpoch`. */
+/** Distinct shared-values contents remembered at once; see {@link SecretObfuscator.sharedEpoch}. */
 const MAX_SHARED_EPOCHS = 64;
 
 /**
@@ -227,15 +229,17 @@ interface TextScan {
 	/** Batch that last read this entry; idle entries are swept. */
 	batch: number;
 	/** Regex values in the raw text (a pure function of the text: regex entries never change). */
-	initialValues: readonly string[];
-	/** Literal-mapping version `literalFree` was computed under. */
+	initialValues: ReadonlySet<string>;
+	/** Entries passing their declared probe gate on the unchanged input (not its expanded view). */
+	redactionEntries: readonly CompiledRegexEntry[];
+	hasPlaceholderCandidate: boolean;
+	/** Literal-mapping version `hasLiteral` was computed under. */
 	literalVersion: number;
-	/** No configured literal and no `$$` occurs (depends on the literal mappings). */
-	literalFree: boolean;
+	hasLiteral: boolean;
 	/** Registry revision `collectedValues` was computed under. */
 	collectedRevision: number;
 	/** Standalone collection result, i.e. after replace simulation; filled on first use. */
-	collectedValues: readonly string[] | undefined;
+	collectedValues: ReadonlySet<string> | undefined;
 	/** Registry revision and shared-values epoch `output` was computed under. */
 	outputRevision: number;
 	outputEpoch: number;
@@ -258,6 +262,11 @@ interface RegexScanMemo {
 	sharedSize: number;
 	ranges: Array<{ start: number; end: number }>;
 	scan: ReplaceRegexScan;
+}
+
+/** Avoid hashing tiny stream deltas or inputs too large to retain. */
+function cacheStandaloneScan(text: string): boolean {
+	return text.length >= 1024 && text.length <= STANDALONE_SCAN_BUDGET;
 }
 
 function isUnicode(regex: RegExp): boolean {
@@ -342,11 +351,10 @@ export class SecretObfuscator {
 	/** Literal-derived data (sorted mappings and detectors), valid for the recorded mapping versions. */
 	#sortedReplaceEntries: [string, string][] | undefined;
 	#sortedPlainEntries: [string, string][] | undefined;
-	#literalDetector: RegExp | undefined;
 	/** Only whitespace-bearing literals can cross a streamed token boundary. */
 	#streamLiterals: readonly string[] | undefined;
 	#cleanDetector: ((text: string) => boolean) | undefined;
-	/** Configured literals only (no `$$`); `null` when there are none. See {@link #isRedactionIdentity}. */
+	/** Configured literals only, excluding the placeholder sentinel. */
 	#configuredLiteralDetector: RegExp | null | undefined;
 	#literalCachePlainVersion = -1;
 	#literalCacheReplaceVersion = -1;
@@ -356,12 +364,21 @@ export class SecretObfuscator {
 	readonly #caselessProbes: readonly string[];
 	readonly #caselessMode: "i" | "iu";
 	readonly #unprobedRegexEntries: readonly CompiledRegexEntry[];
+	/** Derived probes gate raw scans only: placeholder expansion may supply the literal. */
+	readonly #unprobedRedactionEntries: readonly CompiledRegexEntry[];
+	readonly #hasReplaceRegex: boolean;
 	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
 	readonly #rawProbeDetector: RegExp | undefined;
 	readonly #caselessProbeDetector: RegExp | undefined;
 
 	readonly #historyScans: BatchScans = { entries: new Map(), generation: 0 };
 	readonly #transientScans: BatchScans = { entries: new Map(), generation: 0 };
+	/** Tool previews and direct collection/redaction pairs have no batch to own their scans. */
+	readonly #standaloneScans = new LRUCache<string, TextScan>({
+		max: 512,
+		maxSize: STANDALONE_SCAN_BUDGET,
+		sizeCalculation: (_, text) => text.length,
+	});
 	#batchScans: BatchScans | undefined;
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
@@ -468,6 +485,8 @@ export class SecretObfuscator {
 		this.#caselessMode = caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i";
 		this.#caselessProbeDetector = buildLiteralDetector(this.#caselessProbes, this.#caselessMode);
 		this.#unprobedRegexEntries = regexEntries.filter(entry => entry.scanProbe === null);
+		this.#unprobedRedactionEntries = regexEntries.filter(entry => entry.probe === null);
+		this.#hasReplaceRegex = regexEntries.some(entry => entry.mode === "replace");
 		let hasConfiguredSecrets = regexEntries.length > 0;
 		for (const entry of entries) {
 			if (entry.type !== "plain") continue;
@@ -648,7 +667,6 @@ export class SecretObfuscator {
 			return;
 		this.#sortedReplaceEntries = undefined;
 		this.#sortedPlainEntries = undefined;
-		this.#literalDetector = undefined;
 		this.#cleanDetector = undefined;
 		this.#streamLiterals = undefined;
 		this.#configuredLiteralDetector = undefined;
@@ -677,16 +695,12 @@ export class SecretObfuscator {
 		return this.#sortedPlainEntries;
 	}
 
-	/**
-	 * Whether `text` contains nothing the literal phases act on: no configured
-	 * plain/replace secret (including a resolved key) and no `$$` placeholder
-	 * candidate. Together with an empty regex scan this proves obfuscation is
-	 * the identity on `text`.
-	 */
-	#isLiteralFree(text: string): boolean {
+	#hasConfiguredLiteral(text: string): boolean {
 		this.#syncLiteralCaches();
-		this.#literalDetector ??= buildLiteralDetector(["$$", ...this.#configuredLiterals])!;
-		return !this.#literalDetector.test(text);
+		if (this.#configuredLiteralDetector === undefined) {
+			this.#configuredLiteralDetector = buildLiteralDetector(this.#configuredLiterals) ?? null;
+		}
+		return this.#configuredLiteralDetector?.test(text) ?? false;
 	}
 
 	/**
@@ -899,24 +913,23 @@ export class SecretObfuscator {
 
 	/**
 	 * Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace.
-	 * Inside a {@link batch}, the result is reused while the registry and the shared values are unchanged.
+	 * Reuse batch and large standalone results while the registry and shared values are unchanged.
 	 */
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
-		const batch = this.#batchScans;
-		if (!batch) return this.#obfuscateNow(text, sharedValues);
-		const epoch = this.#sharedEpoch(sharedValues);
+		const scan = this.#scanText(text);
 		const revision = this.#revision.value;
-		const memo = batch.entries.get(text);
-		if (memo !== undefined && memo.outputRevision === revision && memo.outputEpoch === epoch) {
-			memo.batch = batch.generation;
-			return memo.output!;
-		}
-		const result = this.#obfuscateNow(text, sharedValues);
+		const epoch = this.#batchScans || cacheStandaloneScan(text) ? this.sharedEpoch(sharedValues) : undefined;
+		if (scan.outputRevision === revision && scan.outputEpoch === epoch) return scan.output!;
+		const result = this.#obfuscateNow(text, sharedValues, scan);
 		// A call that minted is recomputed next time: its result may differ once the mint is known.
-		const scan = batch.entries.get(text);
-		if (scan !== undefined && epoch !== undefined && this.#revision.value === revision) {
+		// Bound standalone output retention relative to the input charged to the cache.
+		if (
+			epoch !== undefined &&
+			this.#revision.value === revision &&
+			(this.#batchScans || result.length <= text.length * 2)
+		) {
 			scan.output = result;
 			scan.outputRevision = revision;
 			scan.outputEpoch = epoch;
@@ -925,10 +938,11 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * Identifies the contents of a shared-values set: 0 when empty, equal for
-	 * equal {@link SecretValueSet}s, undefined (not memoizable) for other sets.
+	 * Identifies the contents of a shared-values set within this obfuscator:
+	 * 0 when empty, equal for equal {@link SecretValueSet}s while cached,
+	 * undefined (not memoizable) for other sets.
 	 */
-	#sharedEpoch(values: ReadonlySet<string>): number | undefined {
+	sharedEpoch(values: ReadonlySet<string>): number | undefined {
 		if (values.size === 0) return 0;
 		if (!(values instanceof SecretValueSet)) return undefined;
 		const key = values.contentKey;
@@ -942,28 +956,28 @@ export class SecretObfuscator {
 		return epoch;
 	}
 
-	#obfuscateNow(text: string, sharedValues: ReadonlySet<string>): string {
-		const { values: currentValues, literalFree } = this.#collectStandalone(text);
-		// Clean (no regex value, no literal, no placeholder candidate) text came
-		// back from collection as the empty raw scan.
-		let clean = currentValues.size === 0 && literalFree;
+	#obfuscateNow(text: string, sharedValues: ReadonlySet<string>, scan: TextScan): string {
+		const currentValues = this.#collectStandalone(text, scan);
 		// Resolve a lazy key before the replace phase whenever this pass will mint
 		// a regex placeholder. The key registers itself as a replace-mode secret;
 		// resolving it later, while processing the regex match, would expose key
 		// bytes already present in this same provider-visible input.
 		if (this.#keyProvider !== undefined && this.#willMintRegexPlaceholder(currentValues, sharedValues)) {
 			this.#getKey();
-			clean &&= this.#isLiteralFree(text);
 		}
+		const hasLiteral =
+			scan.literalVersion === this.#literalVersion ? scan.hasLiteral : this.#hasConfiguredLiteral(text);
 		// Every phase below is the identity on clean text, so skip building origin/scan state.
-		if (clean) return text;
+		if (currentValues.size === 0 && !hasLiteral && !scan.hasPlaceholderCandidate) return text;
 		const previousCurrent = this.#currentRegexSecretValues;
 		const previousShared = this.#sharedRegexSecretValues;
 		this.#currentRegexSecretValues = new SecretValueSet(currentValues);
 		this.#sharedRegexSecretValues = sharedValues;
 		try {
-			if (this.#isRedactionIdentity(text)) return text;
-			return this.#obfuscateDirtyText(text);
+			if (!hasLiteral && scan.hasPlaceholderCandidate && this.#isRedactionIdentity(text, scan.redactionEntries)) {
+				return text;
+			}
+			return this.#obfuscateDirtyText(text, hasLiteral || scan.hasPlaceholderCandidate);
 		} finally {
 			this.#currentRegexSecretValues = previousCurrent;
 			this.#sharedRegexSecretValues = previousShared;
@@ -976,7 +990,7 @@ export class SecretObfuscator {
 	 * text whose only redaction-relevant content is placeholders. Must run with
 	 * the same current/shared values `#obfuscateDirtyText` would see. It holds
 	 * exactly when:
-	 * 1. no configured literal occurs, so both literal phases are no-ops and
+	 * 1. the caller ruled out configured literals, so both literal phases are no-ops and
 	 *    the text and its all-"I" origin reach the regex phase unchanged;
 	 * 2. no placeholder candidate, at any start position, carries a friendly
 	 *    prefix that is secret-shaped now. Prefix stripping is then a no-op,
@@ -987,12 +1001,7 @@ export class SecretObfuscator {
 	 *    on (`#collectRegexMatches` is empty), so the regex phase and the
 	 *    replace-spillover stabilization rewrite nothing.
 	 */
-	#isRedactionIdentity(text: string): boolean {
-		this.#syncLiteralCaches();
-		// `null`: no configured literals at all.
-		this.#configuredLiteralDetector ??= buildLiteralDetector(this.#configuredLiterals) ?? null;
-		if (this.#configuredLiteralDetector?.test(text)) return false;
-
+	#isRedactionIdentity(text: string, entries: readonly CompiledRegexEntry[]): boolean {
 		PLACEHOLDER_RE.lastIndex = 0;
 		for (;;) {
 			const match = PLACEHOLDER_RE.exec(text);
@@ -1010,8 +1019,7 @@ export class SecretObfuscator {
 		PLACEHOLDER_RE.lastIndex = 0;
 
 		let origin: string | undefined;
-		for (const entry of this.#regexEntries) {
-			if (!this.#entryMayMatch(entry, text)) continue;
+		for (const entry of entries) {
 			origin ??= "I".repeat(text.length);
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(text, entry.regex, entry.mode, origin, entry.replacement);
@@ -1084,7 +1092,7 @@ export class SecretObfuscator {
 		return this.#lastRegexScan;
 	}
 
-	#obfuscateDirtyText(text: string): string {
+	#obfuscateDirtyText(text: string, needsLiteralPhases: boolean): string {
 		// `origin` runs parallel to `result` (one tag char per result char): "I" for
 		// bytes carried from the INPUT (placeholders from a PRIOR obfuscate() call)
 		// and "F" for bytes this call freshly inserted. The SDK obfuscates messages
@@ -1094,22 +1102,26 @@ export class SecretObfuscator {
 		// corrupt a prior replacement marker, e.g. REDACTED -> REDACTEDDACTED).
 		// Tracking by RANGE (not token value) keeps a fresh placeholder that happens
 		// to equal a prior one (same secret seen raw again) eligible for cross-match.
-		// 1. Process replace-mode plain secrets
-		let { text: result, origin } = this.#applyReplaceLiteralsCollectingRegexValues(
-			text,
-			this.#currentRegexSecretValues,
-		);
-		({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
+		// 1. Process replace-mode plain secrets. Even on a literal miss, replace-mode
+		// regexes can reveal additional values during simulation.
+		let { text: result, origin } =
+			needsLiteralPhases || this.#hasReplaceRegex
+				? this.#applyReplaceLiteralsCollectingRegexValues(text, this.#currentRegexSecretValues)
+				: { text, origin: "I".repeat(text.length) };
 
-		// 2. Process obfuscate-mode plain secrets
-		for (const [secret, placeholder] of this.#plainEntries) {
-			({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(
-				result,
-				origin,
-				secret,
-				this.#placeholderForCurrentInput(placeholder),
-				"F",
-			));
+		// 2. Without a configured literal or a placeholder to strip, the raw scan
+		// already proved every plain replacement is a no-op.
+		if (needsLiteralPhases) {
+			({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
+			for (const [secret, placeholder] of this.#plainEntries) {
+				({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(
+					result,
+					origin,
+					secret,
+					this.#placeholderForCurrentInput(placeholder),
+					"F",
+				));
+			}
 		}
 
 		// 3. Process regex entries — discover new matches
@@ -1623,17 +1635,24 @@ export class SecretObfuscator {
 	// `"TOKABC123"` could never match against that same case-sensitive
 	// pattern). Any of these means the text is meant to be redacted, not
 	// stamped unredacted onto every use of this secret.
-	/** On a combined detector miss, only regexes without a required literal can match. */
-	#collectRegexSecretValues(text: string, probesPossible = true): ReadonlySet<string> {
+	/**
+	 * On a combined detector miss, only regexes without a required literal can match.
+	 * For placeholder-bearing input, also retain the declared probe decisions for
+	 * the identity check. A derived probe can rule out a raw match but not a match
+	 * in the expanded view, so it must never prune a redaction entry.
+	 */
+	#collectRegexSecretValues(text: string, probesPossible = true, scan?: TextScan): ReadonlySet<string> {
 		const entries = probesPossible ? this.#regexEntries : this.#unprobedRegexEntries;
 		if (!entries.length) return EMPTY_SECRET_VALUES;
 		let values: Set<string> | undefined;
 		const rawHit = probesPossible && this.#rawProbeDetector?.test(text);
 		const caselessHit = probesPossible && this.#caselessProbeDetector?.test(text);
+		const candidates: CompiledRegexEntry[] | undefined =
+			scan?.hasPlaceholderCandidate && (rawHit || caselessHit) ? [] : undefined;
 		for (const entry of entries) {
-			if (entry.scanProbe !== null && !((entry.ignoreCase ? caselessHit : rawHit) && entry.scanProbe.test(text))) {
-				continue;
-			}
+			const passes = !entry.scanProbe || ((entry.ignoreCase ? caselessHit : rawHit) && entry.scanProbe.test(text));
+			if (candidates && (entry.probe === null || passes)) candidates.push(entry);
+			if (!passes) continue;
 			entry.regex.lastIndex = 0;
 			for (;;) {
 				const match = entry.regex.exec(text);
@@ -1646,18 +1665,22 @@ export class SecretObfuscator {
 			}
 			entry.regex.lastIndex = 0;
 		}
+		if (scan && candidates) scan.redactionEntries = candidates;
 		return values ?? EMPTY_SECRET_VALUES;
 	}
 
 	collectRegexSecretValuesForObfuscation(text: string): ReadonlySet<string> {
-		return this.#collectStandalone(text).values;
+		const values = this.#collectStandalone(text, this.#scanText(text));
+		// Never expose a mutable cached set to callers.
+		return values.size ? new Set(values) : EMPTY_SECRET_VALUES;
 	}
 
 	/** Collect shared values and report whether this text could change at the current revision. */
 	collectTextForObfuscation(text: string, shared: SecretValueSet): boolean {
-		const { values, literalFree } = this.#collectStandalone(text);
+		const scan = this.#scanText(text);
+		const values = this.#collectStandalone(text, scan);
 		for (const value of values) shared.add(value);
-		return values.size !== 0 || !literalFree;
+		return values.size !== 0 || scan.hasLiteral || scan.hasPlaceholderCandidate;
 	}
 
 	/**
@@ -1667,30 +1690,33 @@ export class SecretObfuscator {
 	#scanText(text: string): TextScan {
 		const literalVersion = this.#literalVersion;
 		const batch = this.#batchScans;
-		const cached = batch?.entries.get(text);
-		if (batch && cached !== undefined) {
-			cached.batch = batch.generation;
+		const entries = batch?.entries ?? (cacheStandaloneScan(text) ? this.#standaloneScans : undefined);
+		const cached = entries?.get(text);
+		if (cached !== undefined) {
+			if (batch) cached.batch = batch.generation;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
-				cached.literalFree = this.#isLiteralFree(text);
+				cached.hasLiteral = this.#hasConfiguredLiteral(text);
 			}
 			return cached;
 		}
 		// Clean text (the common case) is ruled out in one combined pass.
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
-		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction);
 		const scan: TextScan = {
 			batch: batch?.generation ?? 0,
-			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
+			initialValues: EMPTY_SECRET_VALUES,
+			redactionEntries: this.#unprobedRedactionEntries,
+			hasPlaceholderCandidate: mayNeedRedaction && text.includes("$$"),
 			literalVersion,
-			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
+			hasLiteral: mayNeedRedaction && this.#hasConfiguredLiteral(text),
 			collectedRevision: -1,
 			collectedValues: undefined,
 			outputRevision: -1,
 			outputEpoch: -1,
 			output: undefined,
 		};
-		batch?.entries.set(text, scan);
+		scan.initialValues = this.#collectRegexSecretValues(text, mayNeedRedaction, scan);
+		entries?.set(text, scan);
 		return scan;
 	}
 
@@ -1700,26 +1726,27 @@ export class SecretObfuscator {
 	 * string and registry revision; the simulation can mint (e.g. resolve the
 	 * key), in which case it is not reused.
 	 */
-	#collectStandalone(text: string): { values: ReadonlySet<string>; literalFree: boolean } {
-		const scan = this.#scanText(text);
-		if (scan.initialValues.length === 0 && scan.literalFree)
-			return { values: EMPTY_SECRET_VALUES, literalFree: true };
-		const reusable =
-			this.#batchScans !== undefined &&
-			this.#currentRegexSecretValues.size === 0 &&
-			this.#sharedRegexSecretValues.size === 0;
+	#collectStandalone(text: string, scan: TextScan): ReadonlySet<string> {
+		// With no replacements to simulate, even placeholder-bearing input needs no origin string or rescan.
+		if (
+			!scan.hasLiteral &&
+			(!this.#hasReplaceRegex || (scan.initialValues.size === 0 && !scan.hasPlaceholderCandidate))
+		) {
+			return scan.initialValues;
+		}
+		const reusable = this.#currentRegexSecretValues.size === 0 && this.#sharedRegexSecretValues.size === 0;
 		if (reusable && scan.collectedValues !== undefined && scan.collectedRevision === this.#revision.value) {
-			return { values: new Set(scan.collectedValues), literalFree: scan.literalFree };
+			return scan.collectedValues;
 		}
 		const revision = this.#revision.value;
 		const values = new Set(scan.initialValues);
 		// Add regex values that only appear once replace-mode literals and regexes are applied.
 		this.#applyReplaceLiteralsCollectingRegexValues(text, values);
 		if (reusable && this.#revision.value === revision) {
-			scan.collectedValues = [...values];
+			scan.collectedValues = values;
 			scan.collectedRevision = revision;
 		}
-		return { values, literalFree: scan.literalFree };
+		return values;
 	}
 
 	/**

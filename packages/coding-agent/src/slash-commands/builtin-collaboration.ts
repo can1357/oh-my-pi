@@ -11,6 +11,7 @@ import { shareSession } from "../export/share";
 import type { InteractiveModeContext } from "../modes/types";
 import { feedback } from "../modes/view-model/chrome/status-notice";
 import type { AgentSession } from "../session/agent-session";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "../modes/view-model/overlays/copy-targets";
 import { applyBrowserModeChange } from "../tools/browser";
@@ -170,7 +171,9 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
-			const stats = runtime.ctx.session.getAdvisorStats();
+			const session = runtime.ctx.viewSession;
+			if (!isLocalAgentSession(session)) return undefined;
+			const stats = session.getAdvisorStats();
 			if (stats.active && stats.advisors.length > 1) return `Advisor: on (${stats.advisors.length} advisors)`;
 			if (stats.active && stats.model) return `Advisor: on (${stats.model.provider}/${stats.model.id})`;
 			if (stats.configured) return "Advisor: configured, no model";
@@ -194,7 +197,9 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		handleTui: thenClear(async (ctx, command) => {
 			const { verb, rest } = parseSubcommand(command.args);
 			if (ADVISOR_TOGGLES.includes(verb)) {
-				ctx.showStatus(await toggleAdvisor(verb, ctx.session, text => ctx.showWarning(text)));
+				const session = ctx.commandSession();
+				if (!session) return;
+				ctx.showStatus(await toggleAdvisor(verb, session, text => ctx.showWarning(text)));
 				ctx.statusLine.refresh();
 			} else if (verb === "status") await ctx.handleAdvisorStatusCommand();
 			else if (verb === "dump") await ctx.handleAdvisorDumpCommand(rest.toLowerCase() === "raw");

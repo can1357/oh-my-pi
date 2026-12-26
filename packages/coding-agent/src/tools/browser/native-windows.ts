@@ -591,7 +591,7 @@ export async function withPopupAx<T>(use: (ax: PopupAx) => Promise<T>): Promise<
 		session.setRunDeadline(AX_DEADLINE_MS);
 		return await use({
 			granted: session.capabilities.ax,
-			nodes: windowId => session.axQuery(windowId, { limit: POPUP_NODES }),
+			nodes: async windowId => (await session.axFind(windowId, { limit: POPUP_NODES })).nodes,
 			press: ref => session.axPerform(ref, "press"),
 			escape: async windowId => {
 				await session.keyChord(windowId, ["escape"]);
@@ -621,7 +621,7 @@ function clean(value: string | undefined, max: number): string {
 	return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
 }
 
-/** A popup's title, text and buttons from its accessibility nodes, root first (as `axQuery` lists them). */
+/** A popup's title, text and buttons from its accessibility nodes, root first (as `axFind` lists them). */
 export function popupContent(nodes: readonly AxNode[]): PopupContent {
 	const [root, ...rest] = nodes;
 	const title = clean(root?.title || root?.description, TITLE_CHARS);

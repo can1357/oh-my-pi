@@ -13,7 +13,8 @@ import {
 } from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
-import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
@@ -121,7 +122,7 @@ function renderUsageReports(
 	const grouped = Map.groupBy(displayReports, report => report.provider);
 	for (const provider of [...grouped.keys()].sort((left, right) => left.localeCompare(right))) {
 		const providerReports = grouped.get(provider)!;
-		lines.push("", formatProviderName(provider));
+		lines.push("", providerDisplayName(provider));
 		const reportingModels = usageModelSelectors.filter(selector => selector.startsWith(`${provider}/`));
 		if (reportingModels.length > 0) {
 			lines.push("  Models with usage data", ...reportingModels.map(selector => `    ${sanitizeText(selector)}`));
@@ -183,7 +184,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 		const currentProvider = runtime.session.model?.provider;
 		const unavailable =
 			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
-				? `${formatProviderName(currentProvider)}: ${usageUnavailable(currentProvider)}`
+				? `${providerDisplayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
 				: undefined;
 		if (reports && reports.length > 0) {
 			const activeAccount = currentProvider

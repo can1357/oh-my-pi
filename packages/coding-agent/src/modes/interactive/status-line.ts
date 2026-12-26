@@ -107,6 +107,7 @@ export interface StatusModes {
 	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
+	precise?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
 	stream?: { viewers: number };
@@ -524,6 +525,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
@@ -816,6 +818,7 @@ export class SessionStatusLine implements StatusLineModel {
 					}
 				: {}),
 			...(modes.vibe ? { vibe: true } : {}),
+			...(modes.precise ? { precise: true } : {}),
 			...(modes.loop ? { loop: modes.loop } : {}),
 			...(modes.vim ? { vim: modes.vim } : {}),
 			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
@@ -826,7 +829,9 @@ export class SessionStatusLine implements StatusLineModel {
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
-			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+			...(this.#focusedAgentId === undefined && segments.includes("tree")
+				? { treePosition: this.#treePosition() }
+				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};
@@ -1032,12 +1037,19 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
-		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted, and re-reads
+		// usage for the new key: the switch's own read found this fetch in flight. A turn that ended during
+		// the fetch re-reads too. Release runs once per fetch: after the deadline the slot may already belong
+		// to the next fetch, which the aborted fetch's `finally` must not free.
+		let released = false;
 		const release = (): void => {
+			if (released) return;
+			released = true;
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
-			if (this.#usageAfterTurn) this.#usagePoll.set(this.#usagePoll.peek() + 1);
+			const current = this.#usageKey === key;
+			if (current) this.#usageFetchedAt = Date.now();
+			if ((!current || this.#usageAfterTurn) && !this.#disposed) this.#usagePoll.set(this.#usagePoll.peek() + 1);
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();

@@ -155,6 +155,11 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		return path.join(this.#root, QUARANTINE_DIR);
 	}
 
+	/** Directory holding this destination's outbox state. */
+	get destinationDir(): string {
+		return this.#dir;
+	}
+
 	/**
 	 * Persists one tool call's events, all or none, before resolving. Returns how many
 	 * are new: a retried call has the same ids and publishes nothing again.
@@ -526,9 +531,14 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 		this.#options = options;
 	}
 
+	/** Created on first use: queues that never write touch no disk. */
 	get #box(): MemoryOutbox<E> {
 		this.#outbox ??= this.#options.createOutbox();
 		return this.#outbox;
+	}
+
+	get destinationDir(): string {
+		return this.#box.destinationDir;
 	}
 
 	/** A delivery is running (started by an enqueue, a flush or the retry timer). */

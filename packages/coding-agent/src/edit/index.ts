@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, pathIsWithin, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -59,6 +59,7 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -68,6 +69,7 @@ import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
 import {
@@ -285,6 +287,7 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		oldText: file.oldText,
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
+		...(file.rejection ? { rejected: file.rejection } : {}),
 		meta: outputMeta()
 			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
 			.get(),
@@ -304,9 +307,17 @@ function aggregateDetails(
 	const perFileResults = files.map(file =>
 		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
+	const rejections = files.filter(file => file.rejection);
+	const rejected =
+		rejections.length === 0
+			? undefined
+			: files.length === 1
+				? rejections[0].rejection
+				: rejections.map(file => `${file.displayPath}: ${file.rejection}`).join("\n\n");
 	if (perFileResults.length === 1) {
 		const [file] = perFileResults;
 		return {
+			...(rejected ? { rejected } : {}),
 			diff: file.diff,
 			firstChangedLine: file.firstChangedLine,
 			diagnostics: file.diagnostics,
@@ -322,6 +333,7 @@ function aggregateDetails(
 		};
 	}
 	return {
+		...(rejected ? { rejected } : {}),
 		diff: perFileResults
 			.map(file => file.diff)
 			.filter(Boolean)
@@ -415,6 +427,8 @@ interface OpenEditSession {
 	fetched: Map<string, { url: string; checksum: string }>;
 	/** Remote URLs whose previews were deferred: no mirror existed before the call ran. */
 	deferred: Set<string>;
+	/** Local files this call's internal-URL targets resolved to. */
+	urlFiles: Set<string>;
 }
 
 /** One version of an edit call's arguments, inspected and parsed. */
@@ -483,29 +497,63 @@ function parsePartialArgs(argsJson: string): Record<string, unknown> | undefined
 // the native `*** Begin Patch` parser. `editInspect` already reports deletes and moves as
 // `EditFileOpIntent` (crates/natives/src/edit.rs); once a Rust change reports `create` there
 // too, read creates from `inspection.fileOps` and drop this TS copy.
-const PATCH_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
+// `[^\n]*`, not `.*`: a path the parser trims may end in `\r`, U+2028 or U+2029.
+const PATCH_FILE_HEADER = /^(\s*)\*\*\* (Add|Update|Delete) File: ([^\n]*)$/;
 
-/** The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). */
-function patchFileHeaders(input: string): Array<{ kind: string; path: string }> {
-	if (getPatchInputMode(input) !== "apply_patch") return [];
-	const headers: Array<{ kind: string; path: string }> = [];
-	for (const line of input.split("\n")) {
-		const match = PATCH_FILE_HEADER.exec(line.replace(/\r$/, ""));
-		if (match) headers.push({ kind: match[1], path: match[2] });
+interface PatchFileHeader {
+	kind: string;
+	path: string;
+	/** Index of the header row in `input.split("\n")`. */
+	row: number;
+}
+
+/**
+ * The entry headers of `rows`, read as the apply_patch parser does: it trims an entry header,
+ * but an update body ends only at a column-zero header, so an indented header-shaped row
+ * inside an update is a context line.
+ */
+function* entryHeaders(rows: readonly string[]): Generator<PatchFileHeader> {
+	let inUpdate = false;
+	for (let row = 0; row < rows.length; row++) {
+		const match = PATCH_FILE_HEADER.exec(rows[row]);
+		if (!match || (match[1] && inUpdate)) continue;
+		inUpdate = match[2] === "Update";
+		yield { kind: match[2], path: match[3].trimEnd(), row };
 	}
-	return headers;
+}
+
+/**
+ * The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). Under
+ * `mode` apply_patch the payload is parsed as one even when its start is not recognized.
+ */
+function patchFileHeaders(input: string, mode: EditMode): PatchFileHeader[] {
+	if (mode !== "apply_patch" && getPatchInputMode(input) !== "apply_patch") return [];
+	return Array.from(entryHeaders(input.split("\n")));
+}
+
+/**
+ * The row of the closing `*** End Patch`: like the parser, only the last row (before a heredoc's
+ * `EOF`) closes the envelope; an earlier one is an update context line.
+ */
+function envelopeEndRow(rows: readonly string[]): number {
+	let row = rows.length - 1;
+	while (row >= 0 && (rows[row].trim() === "" || rows[row].trim() === "EOF")) row--;
+	return row >= 0 && rows[row].trim() === "*** End Patch" ? row : -1;
 }
 
 /** `input` without the file sections whose header path `drop` selects. */
 function stripPatchSections(input: string, drop: (path: string) => boolean): string {
+	const rows = input.split("\n");
+	const headers = new Map<number, string>();
+	for (const header of entryHeaders(rows)) headers.set(header.row, header.path);
+	const end = envelopeEndRow(rows);
 	const kept: string[] = [];
 	let skipping = false;
-	for (const line of input.split("\n")) {
-		const bare = line.replace(/\r$/, "");
-		const header = PATCH_FILE_HEADER.exec(bare);
-		if (header) skipping = drop(header[2]);
-		else if (bare.startsWith("*** End Patch")) skipping = false;
-		if (!skipping) kept.push(line);
+	for (let row = 0; row < rows.length; row++) {
+		const path = headers.get(row);
+		if (path !== undefined) skipping = drop(path);
+		else if (row === end) skipping = false;
+		if (!skipping) kept.push(rows[row]);
 	}
 	return kept.join("\n");
 }
@@ -599,6 +647,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/**
+	 * Sloppy payloads are steered by `@@:open`, `@@:find`, `@@:rep` … rows: the model is shown those
+	 * headers defused, and a copy it makes reaches the parser still defused, which keeps it as a
+	 * text row instead of opening the file or starting the operation it names.
+	 */
+	get editPayload(): boolean {
+		return !this.#magic && this.mode === "sloppy";
+	}
+
 	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
 	readonly effect = "write";
 
@@ -636,6 +693,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 		return keys.length > 0 ? keys : undefined;
 	};
+
+	/** Paths named in the edit payload, including move destinations, for approval displays. */
+	readonly approvalTargets = (args: unknown): readonly string[] => this.#writtenTargets(args);
 
 	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
@@ -751,6 +811,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
+			requireOnePlace(magicEditPaths(params.input), this.session.cwd, "`# path` line", "put it in a code fence");
 			return runMagicEdit({
 				session: this.session,
 				input: params.input,
@@ -758,6 +819,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				apply: (path, edits, rawSnapshot) =>
 					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
 			});
+		}
+		if (this.editPayload) {
+			requireOnePlace(this.#writtenTargets(params), this.session.cwd, "`@@:open` row", "prefix that row with `\\`");
 		}
 		return this.#execute(toolCallId, params, signal, context);
 	}
@@ -838,9 +902,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		if (details) details.editedPaths = this.#editedPaths(outcome.files, current);
+		// Rejected operations beside applied ones: the result is an error,
+		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
 			...(details ? { details } : {}),
+			...(details?.rejected ? { isError: true } : {}),
 		};
 		const record = createEditBlackboxRecorder(this.session, this.mode, params);
 		const notes: string[] = [];
@@ -954,14 +1022,40 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			applying: false,
 			fetched: new Map(),
 			deferred: new Set(),
+			urlFiles: new Set(),
 		};
 		const native = new EditSession(
 			getEditStore(this.session),
 			this.#policy(rawInput, resolveContext),
 			onPreview,
-			(_error, url) => this.#resolveUrl(url, call),
+			async (_error, url) => {
+				const resolution = await this.#resolveUrl(url, call);
+				if (resolution.path !== undefined) call.urlFiles.add(resolution.path);
+				return resolution;
+			},
 		);
 		return Object.assign(call, { native });
+	}
+
+	/**
+	 * The changed files among `files`, as compaction file lists name them ({@link EditToolDetails.editedPaths}): not
+	 * the ones behind internal URLs or in a sandbox, which a snapshot tag or an absolute path reaches too.
+	 */
+	#editedPaths(files: readonly EditFileOutcome[], call: EditCall): string[] {
+		// Read now: a sandbox can move between a streamed preview and execution.
+		const sandboxRoots = InternalUrlRouter.instance().sandboxRoots(call.resolveContext);
+		const listed = (file: string) =>
+			!call.urlFiles.has(file) &&
+			// A move or deletion has already removed the source; its parent may be a symlink.
+			!sandboxRoots.some(root => pathIsWithin(root, file, { throughMissing: true }));
+		const edited: string[] = [];
+		for (const file of files) {
+			// An update without a diff changed nothing: its operations were all rejected or no-ops.
+			if (!file.diff && !file.moveTo && file.op === "update") continue;
+			if (listed(file.path)) edited.push(file.displayPath);
+			if (file.moveTo && listed(file.moveTo)) edited.push(formatPathRelativeToCwd(file.moveTo, this.session.cwd));
+		}
+		return edited;
 	}
 
 	#policy(rawInput: boolean, context: ResolveContext): EditPolicy {
@@ -1077,7 +1171,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			if (op.kind === "move" && (names(op.path) || (op.to !== undefined && names(op.to)))) return "move";
 		}
 		if (typeof args?.input === "string") {
-			for (const header of patchFileHeaders(args.input)) {
+			for (const header of patchFileHeaders(args.input, this.mode)) {
 				if (header.kind === "Add" && names(header.path)) return "create";
 			}
 		}
@@ -1114,7 +1208,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (call.deferred.size === 0) return batch;
 		const atomic = batch.files.length === 1 && !batch.files[0]?.diff && this.#isDeferral(batch.files[0]?.error, call);
 		const input = this.#callArgs(call).args?.input;
-		if (!atomic || batch.streaming || typeof input !== "string" || patchFileHeaders(input).length === 0) {
+		if (!atomic || batch.streaming || typeof input !== "string" || patchFileHeaders(input, this.mode).length === 0) {
 			return { ...batch, files: this.#markDeferred(batch.files, call) };
 		}
 		// Every pass that fails again has deferred one more URL; one that defers nothing new ends.
@@ -1123,13 +1217,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const drop = (path: string) => [...deferred].some(url => namesUrl(path, url));
 			const placeholders = [
 				...new Set(
-					patchFileHeaders(input)
+					patchFileHeaders(input, this.mode)
 						.filter(header => drop(header.path))
 						.map(header => header.path),
 				),
 			].map(deferredPlaceholder);
 			const stripped = stripPatchSections(input, drop);
-			if (patchFileHeaders(stripped).length === 0) return { ...batch, files: placeholders };
+			if (patchFileHeaders(stripped, this.mode).length === 0) return { ...batch, files: placeholders };
 			const files = await this.#previewOnce(stripped, call);
 			// The pass failed or never reported: keep the engine's batch, deferrals as placeholders.
 			if (files === undefined) return { ...batch, files: this.#markDeferred(batch.files, call) };
@@ -1325,7 +1419,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			request.content,
 			signal,
 			Bun.file(request.path),
-			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp } : undefined,
+			request.lspBatchId
+				? {
+						id: request.lspBatchId,
+						flush: request.flushLsp,
+						onFormatted: (formattedFrom, formatted) =>
+							journal(request.path, formatted, before && { text: formattedFrom }),
+					}
+				: undefined,
 			destination => {
 				if (destination !== request.path) return undefined;
 				began = true;

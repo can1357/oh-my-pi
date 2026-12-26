@@ -3,15 +3,20 @@ import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
 	ImageContent,
+	Message,
 	MessageAttribution,
+	ModelDoses,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -27,6 +32,13 @@ export const SESSION_TITLE_SLOT_BYTES = 256;
 export const SESSION_TITLE_SLOT_ENTRY_TYPE = "title";
 
 export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
+
+/**
+ * Custom entry holding a folded request head (system prompt and pinned tool specs), written ahead
+ * of the model call that first sends it, so a resumed transcript keeps sending its bytes. Replay
+ * state only: exports leave its data out.
+ */
+export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
 
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
@@ -334,7 +346,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 export type SamplingParameter = "temperature" | "topP" | "topK";
 
 /** A snapshot of session sampling overrides; omitted parameters inherit settings. */
-export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>> & { doses?: ModelDoses }>;
 
 /** Session-wide sampling state, recorded without moving the conversation leaf. */
 export interface SamplingChangeEntry extends SessionEntryBase {
@@ -347,12 +359,24 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 	serviceTier: ServiceTierByFamily | null;
 }
 
+/**
+ * The session's model preset from here on, with its own edits not yet saved back; `preset: null`
+ * when the session is on none (`/modelpreset clear`), with any role edits it made there. Read
+ * through `SessionManager.getModelPreset`, which drops malformed fields.
+ */
+export interface ModelPresetEntry extends SessionEntryBase, Partial<Omit<SessionModelPreset, "preset">> {
+	type: "model_preset";
+	preset: string | null;
+}
+
 export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, SessionEntryBase {
 	type: "compaction";
 	/** Estimated context tokens after the rewrite (display metadata). */
 	tokensAfter?: number;
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
+	/** Idle cause belongs to the summary, not a second display message. */
+	idle?: IdleCompactionInfo;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends CoreBranchSummaryEntry<T>, SessionEntryBase {
@@ -409,6 +433,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
+		modelPreset: ModelPresetEntry;
 	}
 }
 
@@ -472,6 +497,11 @@ export interface PersistedSessionInit {
 	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
 	 */
 	taskEffortCeiling?: boolean;
+	/**
+	 * The spawning session's effective effort, which capped this subagent's thinking; cold revival caps it there
+	 * again. Absent when the parent thought `off` or had no effort surface, and on older files.
+	 */
+	parentEffortCeiling?: Effort;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
@@ -542,7 +572,7 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - false: hidden entirely
  * - true: rendered with distinct styling (different from user messages)
  */
-export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
+export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];
@@ -552,6 +582,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
+	promptPrelude?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -561,6 +593,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| ModelPresetEntry
 	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry

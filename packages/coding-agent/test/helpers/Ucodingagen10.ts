@@ -326,6 +326,7 @@ export function interactiveContext(session: AgentSession): InteractiveModeContex
 		},
 		showWarning: () => {},
 		showStatus: () => {},
+		dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
 		showHookConfirm: async () => true,
 		rebuildChatFromMessages: () => {},
 		// `/tan` draws its Tern card first; these tests run no TUI.

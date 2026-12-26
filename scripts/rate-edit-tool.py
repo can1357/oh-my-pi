@@ -51,7 +51,7 @@ MODELS = [
     "openai-codex/gpt-5.4",
 ]
 
-ORACLE_MODEL = "openrouter/anthropic/claude-opus-4.6"
+ORACLE_MODEL = "openrouter/anthropic/claude-opus-5.6"
 
 PROMPT = textwrap.dedent(
     """\

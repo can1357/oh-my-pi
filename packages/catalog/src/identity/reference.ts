@@ -9,7 +9,7 @@
  * references, both of which would be wrong for canonical coalescing.
  */
 import { collapseVocabulary, discoveryVocabulary, frontierMarkerPlain } from "../compat/taxonomy";
-import type { Api, Model, ThinkingConfig } from "../types";
+import type { Api, InputModality, Model, ThinkingConfig } from "../types";
 import { getBracketStrippedModelIdCandidates, getModelLikeIdSegments, getScopedIdSuffixAlias } from "./id";
 export interface ModelReferenceIndex {
 	exact: Map<string, Model<Api>>;
@@ -102,8 +102,7 @@ function buildSuffixAliasMap(exactReferences: ReadonlyMap<string, Model<Api>>): 
 	return aliases;
 }
 
-function stripReferenceTrailingMarker(candidate: string): string | undefined {
-	const lower = candidate.toLowerCase();
+function stripReferenceTrailingMarker(candidate: string, lower: string): string | undefined {
 	let suffixLength = 0;
 	const discovery = discoveryVocabulary();
 	for (const suffix of discovery.billingVariantSuffixes) {
@@ -143,8 +142,9 @@ export function getReferenceCandidateIds(modelId: string): string[] {
 			queue.push(segment);
 		}
 
+		const lowercased = candidate.toLowerCase();
 		for (const suffix of [":cloud", "-cloud"] as const) {
-			if (candidate.toLowerCase().endsWith(suffix)) {
+			if (lowercased.endsWith(suffix)) {
 				queue.push(candidate.slice(0, -suffix.length));
 			}
 		}
@@ -154,17 +154,15 @@ export function getReferenceCandidateIds(modelId: string): string[] {
 			queue.push(candidate.slice(slashIndex + 1));
 		}
 
-		const colonToDash = candidate.replace(/:/g, "-");
-		if (colonToDash !== candidate) {
-			queue.push(colonToDash);
+		if (candidate.includes(":")) {
+			queue.push(candidate.replaceAll(":", "-"));
 		}
 
-		const lowercased = candidate.toLowerCase();
 		if (lowercased !== candidate) {
 			queue.push(lowercased);
 		}
 
-		const strippedMarker = stripReferenceTrailingMarker(candidate);
+		const strippedMarker = stripReferenceTrailingMarker(candidate, lowercased);
 		if (strippedMarker) {
 			queue.push(strippedMarker);
 		}
@@ -189,6 +187,18 @@ export function inheritReferenceThinking(
 }
 
 /**
+ * The input modalities a model served by `provider` may borrow from `reference`. Whether a host
+ * forwards audio and video is its own contract, so only a same-provider reference lends them.
+ */
+export function inheritReferenceInput(
+	reference: { provider: string; input: InputModality[] },
+	provider: string,
+): InputModality[] {
+	if (reference.provider === provider) return reference.input;
+	return reference.input.filter(modality => modality !== "audio" && modality !== "video");
+}
+
+/**
  * The reference `modelId` may borrow cost from. A serving-route marker (`:tee`, `-maas`) names the
  * base weights at a route-specific price, so only a reference on a marked route lends cost.
  */
@@ -199,15 +209,26 @@ export function costReference<T extends { id: string }>(modelId: string, referen
 	return reference;
 }
 
+function lookupReferenceKey(index: ModelReferenceIndex, key: string): Model<Api> | undefined {
+	return index.exact.get(key) ?? index.suffixAlias.get(key);
+}
+
+function resolveExpandedReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
+	// The trimmed wire id at position zero already missed.
+	const candidates = getReferenceCandidateIds(modelId);
+	for (let i = 1; i < candidates.length; i++) {
+		const reference = lookupReferenceKey(index, normalizeReferenceKey(candidates[i]));
+		if (reference) return reference;
+	}
+	return undefined;
+}
+
 /** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */
 export function resolveModelReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
 	// Portkey/gateway wire ids (`@provider/model`) are opaque; fuzzy matching would
 	// map them to unrelated bundled entries (e.g. `@modal/GLM-5-2-FP8` → devin/glm-5-2).
 	if (modelId.startsWith("@")) return undefined;
-	for (const candidate of getReferenceCandidateIds(modelId)) {
-		const key = normalizeReferenceKey(candidate);
-		const reference = index.exact.get(key) ?? index.suffixAlias.get(key);
-		if (reference) return reference;
-	}
-	return undefined;
+	const key = normalizeReferenceKey(modelId);
+	if (!key) return undefined;
+	return lookupReferenceKey(index, key) ?? resolveExpandedReference(modelId, index);
 }

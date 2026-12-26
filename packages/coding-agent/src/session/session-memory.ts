@@ -55,7 +55,7 @@ export interface SessionMemoryHost {
 	setSupermemorySessionState(state: SupermemorySessionState | undefined): void;
 	/** Restores the base prompt captured before a memory promotion; the committed prompt sources stay. */
 	restoreBaseSystemPromptBeforeMemoryPromotion(prompt: string[]): void;
-	refreshBaseSystemPrompt(): Promise<void>;
+	proposeHeadRefresh(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 }
 
@@ -249,7 +249,7 @@ export class SessionMemory {
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
 		if (resetHindsight || resetMnemopi || resetSupermemory || hadPromotedMemoryPrompt) {
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		}
 	}
 
@@ -330,6 +330,14 @@ export class SessionMemory {
 		await request.done;
 	}
 
+	/**
+	 * Runs the session's initial backend start as a transition, so prompts and
+	 * disposal wait for the state it installs instead of racing it.
+	 */
+	start(work: () => Promise<void>): Promise<void> {
+		return this.#enqueueTransition(work);
+	}
+
 	/** Runs `work` after every earlier transition; its failure does not block later ones. */
 	#enqueueTransition<T>(work: () => Promise<T>): Promise<T> {
 		const transition = this.#memoryBackendTransition.then(work);
@@ -362,7 +370,7 @@ export class SessionMemory {
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {

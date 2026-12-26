@@ -29,6 +29,81 @@ use std::{fmt, path::Path};
 
 use async_trait::async_trait;
 
+/// Implements a single-OS clone-tree [`IsolationBackend`] forwarding to
+/// `mod imp` when `#[cfg($os)]` holds and returning `unavailable($msg)` else.
+macro_rules! os_clone_backend {
+	($ty:ident, $kind:ident, $os:meta, $msg:literal) => {
+		pub struct $ty;
+
+		pub fn backend() -> &'static dyn crate::IsolationBackend {
+			&$ty
+		}
+
+		#[async_trait::async_trait]
+		impl crate::IsolationBackend for $ty {
+			fn kind(&self) -> crate::BackendKind {
+				crate::BackendKind::$kind
+			}
+
+			fn probe(&self) -> crate::ProbeResult {
+				#[cfg($os)]
+				{
+					crate::ProbeResult::available()
+				}
+				#[cfg(not($os))]
+				{
+					crate::ProbeResult::unavailable($msg)
+				}
+			}
+
+			fn start(
+				&self,
+				lower: &std::path::Path,
+				merged: &std::path::Path,
+			) -> crate::IsoResult<()> {
+				#[cfg($os)]
+				{
+					imp::start(lower, merged)
+				}
+				#[cfg(not($os))]
+				{
+					let _ = (lower, merged);
+					Err(crate::IsoError::unavailable($msg))
+				}
+			}
+
+			fn clone_tree(
+				&self,
+				lower: &std::path::Path,
+				merged: &std::path::Path,
+				skip: &[&std::ffi::OsStr],
+			) -> crate::IsoResult<()> {
+				#[cfg($os)]
+				{
+					imp::clone_tree(lower, merged, skip)
+				}
+				#[cfg(not($os))]
+				{
+					let _ = (lower, merged, skip);
+					Err(crate::IsoError::unavailable($msg))
+				}
+			}
+
+			fn stop(&self, merged: &std::path::Path) -> crate::IsoResult<()> {
+				#[cfg($os)]
+				{
+					imp::stop(merged)
+				}
+				#[cfg(not($os))]
+				{
+					let _ = merged;
+					Ok(())
+				}
+			}
+		}
+	};
+}
+
 mod apfs;
 mod btrfs;
 pub mod cow;

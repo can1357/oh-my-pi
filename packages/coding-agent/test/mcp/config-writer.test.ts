@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import mcpSchema from "../../src/config/mcp-schema.json" with { type: "json" };
 import {
 	addMCPServer,
 	readDisabledServers,
@@ -9,11 +11,26 @@ import {
 	validateServerName,
 } from "../../src/mcp/config-writer";
 
-it("validateServerName accepts display labels with spaces (#11731) and colon names, rejecting the rest", () => {
-	for (const ok of ["MaaS Slack", "cloudflare:cloudflare-api"]) expect(validateServerName(ok)).toBeUndefined();
-	for (const bad of ["bad/name", "", " ", " MaaS Slack", "MaaS Slack ", "MaaS  Slack"]) {
-		expect(validateServerName(bad)).toBeDefined();
-	}
+it.each([
+	["normal_name-1.2", true],
+	["cloudflare:cloudflare-api", true],
+	["MaaS Slack", true],
+	["team:demo East Coast", true],
+	["a".repeat(100), true],
+	["a".repeat(101), false],
+	["", false],
+	[" ", false],
+	[" MaaS Slack", false],
+	["MaaS Slack ", false],
+	["MaaS  Slack", false],
+	["MaaS\tSlack", false],
+	["MaaS\n", false],
+	["MaaS\u00a0Slack", false],
+	["bad/name", false],
+] as const)("the MCP config schema and writer agree on server name %j", (name, accepted) => {
+	expect(validateServerName(name) === undefined).toBe(accepted);
+	const config = { mcpServers: { [name]: { type: "stdio", command: "fixture" } } };
+	expect(validateJsonSchemaValue(mcpSchema, config).success).toBe(accepted);
 });
 
 describe("config-writer mutations", () => {

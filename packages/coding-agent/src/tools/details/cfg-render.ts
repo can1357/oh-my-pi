@@ -21,4 +21,8 @@ export interface CfgWriteDetails {
 	outcome: CfgWriteOutcome;
 	/** Effective value after saving when a higher-precedence layer still shadows the saved one. */
 	effective?: string;
+	/** Session model preset a save edited instead of config.yml, for the entries the preset decides. */
+	presetEdit?: string;
+	/** A save became the session's own role edits (on no preset) instead of config.yml, for the entries they decide. */
+	sessionEdit?: true;
 }

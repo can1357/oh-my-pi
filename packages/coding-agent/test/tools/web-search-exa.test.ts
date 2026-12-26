@@ -295,7 +295,7 @@ describe("Exa without an environment key", () => {
 		const content = [
 			{
 				type: "text",
-				text: `Title: Plain Result\nURL: ${url}\nAuthor: Reporter\nPublished Date: 2024-06-01\nText: Plain text body`,
+				text: `Title: Plain Result\nURL: ${url}\nAuthor: Reporter\nPublished Date: 2024-06-01\nText: Plain text body\n\nTitle: Release notes\nHighlights: Faster builds`,
 			},
 		];
 		const result = await searchExa({ query: "q", fetch: fixture(mcpReply({ content })).fetch });
@@ -303,11 +303,42 @@ describe("Exa without an environment key", () => {
 			{
 				title: "Plain Result",
 				url,
-				snippet: "Plain text body",
+				snippet: "Plain text body\n\nTitle: Release notes\nHighlights: Faster builds",
 				publishedDate: "2024-06-01",
 				ageSeconds: expect.any(Number),
 				author: "Reporter",
 			},
+		]);
+	});
+
+	it("keeps snippets and dates from the current Highlights format without reading page text as metadata", async () => {
+		// Shape returned by https://mcp.exa.ai/mcp web_search_exa as of 2026-12.
+		const content = [
+			{
+				type: "text",
+				text: [
+					`Title: Dated Result\nURL: ${url}/a\nPublished: 2026-11-27T00:00:00.000Z\nAuthor: The Release Team\nHighlights:\n## Heading\n\n...\n\nBody line`,
+					`Title: Undated Result\nURL: ${url}/b\nPublished: N/A\nAuthor: N/A\nHighlights:\nChangelog\nPublished Date: 2019-01-01\nAuthor: Quoted Person`,
+					`Title: N/A\nURL: ${url}/c\nPublished: N/A\nAuthor: N/A\nHighlights:\nPage literally titled N/A`,
+				].join("\n\n"),
+			},
+		];
+		const result = await searchExa({ query: "q", fetch: fixture(mcpReply({ content })).fetch });
+		expect(result.sources).toEqual([
+			{
+				title: "Dated Result",
+				url: `${url}/a`,
+				snippet: "## Heading\n\n...\n\nBody line",
+				publishedDate: "2026-11-27T00:00:00.000Z",
+				ageSeconds: expect.any(Number),
+				author: "The Release Team",
+			},
+			{
+				title: "Undated Result",
+				url: `${url}/b`,
+				snippet: "Changelog\nPublished Date: 2019-01-01\nAuthor: Quoted Person",
+			},
+			{ title: "N/A", url: `${url}/c`, snippet: "Page literally titled N/A" },
 		]);
 	});
 

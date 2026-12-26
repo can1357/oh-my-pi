@@ -92,7 +92,7 @@ Top-level keys:
 - `disabledServers` — active-profile user denylist; it hides a discovered server by name regardless of the source entry's `enabled` value
 - `enabledServers` — active-profile user allowlist; it can force-enable a same-named entry whose source says `enabled: false` or that a [built-in transform](#built-in-transforms) would drop, but `disabledServers` still wins
 
-The config writer accepts names up to 100 characters containing letters, numbers, `_`, `-`, `.`, `:`, and single spaces between non-space name segments. The bundled schema omits colons and spaces from its name pattern, so names such as `cloudflare:cloudflare-api` or `MaaS Slack` may be valid at runtime while an editor reports a schema error.
+Server names may be up to 100 characters long. They may contain letters, numbers, `_`, `-`, `.`, `:`, and single spaces between name segments. For example, both `cloudflare:cloudflare-api` and `MaaS Slack` are valid.
 
 ## Supported server fields
 
@@ -120,14 +120,18 @@ Client-generated remote protocol headers take precedence over configured headers
 
 Remote HTTP and SSE transports do not impose an additional socket-idle timeout. Without an applicable MCP deadline, a silent connection can wait indefinitely; cancel the call or close the transport to stop it. A quiet stream alone does not prove that its peer is still reachable.
 
+## Large servers as namespaces
+
+A server with more than `mcp.namespaceThreshold` enabled tools (default `12`; `0` disables) presents as one namespace instead of one tool per entry. While `bash` runs tool commands it is one command, `mcp-<server>` (the sanitized server name, as in `mcp__<server>_<tool>`); while `eval` is active it is one global named like an `mcp.evalNamespaces` global. When at least two prefixes of three or more tools each cover half of the server's tools, and a prefix is not a generic verb such as `get` or `list`, the tools split into groups: `mcp-stencil_admin auth get_user --id …` in bash, `await stencil_admin.auth.get_user({ id })` in eval. `mcp-<server> --help`, `mcp-<server> <group> --help` and `help://eval/<server>.<group>` list the commands on demand; `mcp-<server> auth_get_user` also accepts the server's own tool name. Member tools keep their `mcp__<server>_<tool>` registry names, so `tools.approval` policies written for them still apply.
+
 ## Where servers run, and when they are shared
 
 OMP sessions do not start MCP servers themselves. Every configured server is hosted by the per-user omp daemon and each session attaches to it. With `mcp.shared` off, or when the daemon cannot be reached, the same host runs inside the session and shares only between sessions of that process.
 
-How a server is shared depends on the protocol revision it speaks, which OMP detects once per server and remembers:
+How a server is shared depends on its transport and the protocol revision it speaks, which OMP detects once per server and remembers:
 
 - **MCP 2026-07-28 servers** are stateless by specification. One process (or one remote origin) serves every session whose configuration matches. It starts when a session first needs it and stops after `mcp.idleStopMinutes` (default 5) without use; the next call starts it again.
-- **Servers that require the `initialize` handshake** (2025-11-25 and earlier, and every `sse` server) keep a session inside the process. Each OMP session gets its own process, started on that session's first call and stopped when the session ends.
+- **Servers that require the `initialize` handshake** (2025-11-25 and earlier) keep a session inside the process. A `stdio` server is shared by the sessions attached to it at the same time and stops when the last one disconnects. A remote (`http`/`sse`) server gets one session per OMP session, started on that session's first call and stopped when the session ends.
 
 Tool, prompt and resource lists are cached per server for as long as the server declares them fresh (30 days for handshake-era servers, which declare nothing), so a session that never calls a server starts no process for it. A list past its freshness window is still shown immediately and refreshed in the background.
 
@@ -613,10 +617,6 @@ OMP drops recognized browser-automation servers at config load, before any conne
 The drop is quiet, but not equally visible everywhere: servers from any source other than the two primary files (`~/.omp/agent/mcp.json` and `.omp/mcp.json`) never reach `/mcp list`. Third-party configs, root `mcp.json` / `.mcp.json` fallbacks, and servers from OMP extension packages all vanish once filtered. An entry in one of the two primary files still shows up there as `not connected`, so a missing server with a primary-file entry may have been filtered. No error or warning is recorded either way.
 
 To run a browser MCP server instead of the native browser tool, set `browser.enabled: false` in your settings. `omp read` does not apply this filter.
-
-### A namespaced server works but the editor rejects its name
-
-The runtime/config writer accepts `:` and single internal spaces in names. The bundled JSON schema's `propertyNames` pattern currently does not; this is a schema/runtime mismatch rather than a connection failure.
 
 ### A config file is silently absent from the list
 

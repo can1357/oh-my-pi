@@ -7,6 +7,8 @@ provider "tensorrt-llm" {
 		alias "trtllm" "trtllm-serve"
 		detect owned-by="tensorrt_llm"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// trtllm-serve maps top-level `reasoning_effort` (minimal…max, none) into

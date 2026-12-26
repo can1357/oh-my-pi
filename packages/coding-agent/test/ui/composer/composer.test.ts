@@ -2,7 +2,7 @@
  * Composer behaviour beyond the corpus: submission (atoms expanded, the
  * submit transform), extension hooks, the shape registry, undo and Vim.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -126,6 +126,40 @@ describe("raw field selection", () => {
 		composer.undo();
 		type("!");
 		expect(composer.text()).toBe("draft!");
+	});
+	test("Tab leaves a selected command intact even with a completion already open", async () => {
+		const autocomplete = fixtureProvider({ commands: [{ value: "settings", label: "settings" }], files: [] });
+		const { composer, type } = make({ autocomplete });
+		type("/sett");
+		await settle();
+		expect(composer.completing()).toBe(true);
+		type(SELECT_ALL, "\t");
+		expect(composer.text()).toBe("/sett");
+	});
+	test("hides the alternate prediction hint while Tab cannot open the list", () => {
+		const { composer, type } = make({ text: "test" });
+		composer.setPredictions({ choices: () => ["test", "try again"], shown() {}, accepted() {} });
+		expect(rows(composer).join("")).toContain("1 more");
+		type(SELECT_ALL, "\t");
+		expect(rows(composer).join("")).not.toContain("1 more");
+		expect(composer.completing()).toBe(false);
+		type("\x1b[C");
+		expect(rows(composer).join("")).toContain("1 more");
+	});
+	test("Tab preserves selected text and Right collapses the selection before a ghost can complete it", () => {
+		const { composer, type } = make({ text: "test" });
+		composer.setPredictions({ choices: () => ["testing now"], shown() {}, accepted() {} });
+		composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "ing", wordCompletionFeedback() {} });
+
+		type(SELECT_ALL, "\t");
+		expect(composer.text()).toBe("test");
+		expect(rows(composer).join("")).not.toContain("ing");
+		composer.setPredictions(undefined);
+		type("\t", "\x1b[C");
+		expect(composer.text()).toBe("test");
+		expect(rows(composer).join("")).toContain("ing");
+		type("\t");
+		expect(composer.text()).toBe("testing ");
 	});
 });
 
@@ -617,59 +651,11 @@ describe("btw mode chip", () => {
 	});
 });
 
-describe("pending compaction atom", () => {
+describe("pending compaction", () => {
 	const BACKSPACE = "\x7f";
 	const HOME = "\x01";
 
-	const modeLine = (composer: Composer) => {
-		const line = composer.node.children().find(node => node.key() === "line");
-		const [chip, field] = line?.children() ?? [];
-		return { line, chip, field };
-	};
-
-	test.each([
-		{
-			method: "spotlight",
-			reason: "model-switch",
-			label: "🔦 Spotlight <80k",
-			title: "Spotlight to <80k tokens on send (model switch)",
-		},
-		{
-			method: "shake",
-			reason: "idle-timeout",
-			label: "🫨 Shake ❄️ <80k",
-			title: "Shake to <80k tokens on send (cold resume)",
-		},
-		{
-			method: "remote",
-			reason: undefined,
-			label: "☁️ Server compaction <80k",
-			title: "Server compaction to <80k tokens on send",
-		},
-	] as const)("shows queued $method without changing draft text", ({ method, reason, label, title }) => {
-		const theme = loadThemeSync("dark", { symbolPreset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
-		const { composer } = make({ text: "hello", symbol: key => theme.symbols.symbol(key) });
-		composer.setState({ pendingCompaction: { method, reason, targetTokens: 80_000 } });
-		expect(composer.text()).toBe("hello");
-		expect(rows(composer).some(line => line.includes(`${label} hello`))).toBe(true);
-
-		setNativeRenderingForTest(true);
-		try {
-			const { chip, field } = modeLine(composer);
-			expect(chip?.props()).toMatchObject({
-				role: "omp.composer.mode",
-				tone: "accent",
-				title: `${title} · ⌫ at start or click to cancel`,
-				actions: { click: "compaction.cancel" },
-			});
-			expect(chip?.children()[0]?.props()).toMatchObject({ spans: [{ s: "accent strong", t: label }] });
-			expect(field?.props()).not.toHaveProperty("prompt");
-		} finally {
-			setNativeRenderingForTest(false);
-		}
-	});
-
-	test("Backspace at offset 0 dismisses the pending compaction atom, while Backspace inside text edits normally", () => {
+	test("Backspace at offset 0 cancels the queued compaction, while Backspace inside text edits normally", () => {
 		const cancelled: string[] = [];
 		const { composer, type } = make({ text: "hi" });
 		composer.addActionHandler(act => {
@@ -680,44 +666,21 @@ describe("pending compaction atom", () => {
 		});
 		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
 
-		// Caret at end: Backspace deletes draft text, keeping the compaction atom.
+		// Caret at end: Backspace deletes draft text, keeping the compaction.
 		type(BACKSPACE);
 		expect(composer.text()).toBe("h");
 		expect(cancelled).toEqual([]);
 
-		// Move to start: Backspace deletes the atom (fires compaction.cancel) without deleting `h`.
+		// Move to start: Backspace cancels the compaction without deleting `h`.
 		type(HOME, BACKSPACE);
 		expect(cancelled).toEqual(["compaction.cancel"]);
 		expect(composer.text()).toBe("h");
-		expect(rows(composer).some(line => line.includes("<64k"))).toBe(false);
 
 		// On an empty draft, a single Backspace dismisses it too.
 		composer.setText("");
 		composer.setState({ pendingCompaction: { method: "shake", targetTokens: 80_000 } });
 		type(BACKSPACE);
 		expect(cancelled).toEqual(["compaction.cancel", "compaction.cancel"]);
-	});
-
-	test("clicking the native chip cancels pending compaction", () => {
-		const cancelled: string[] = [];
-		const { composer } = make();
-		composer.addActionHandler(act => {
-			if (act !== "compaction.cancel") return false;
-			cancelled.push(act);
-			composer.setState({});
-			return true;
-		});
-		composer.setState({ pendingCompaction: { method: "spotlight", targetTokens: 64_000 } });
-		const line = composer.node.children().find(node => node.key() === "line")!;
-		const chip = line.children()[0]!;
-		bubbleEvent(pathTo([composer.node], chip)!, {
-			type: "action",
-			key: "line/mode",
-			act: "compaction.cancel",
-			mods: [],
-		});
-		expect(cancelled).toEqual(["compaction.cancel"]);
-		expect(line.children()).toHaveLength(1);
 	});
 });
 
@@ -778,5 +741,77 @@ describe("push-to-talk mic glyph", () => {
 		expect(cursor()).toBeUndefined();
 		composer.setCaretGlyph(undefined);
 		expect(cursor()).toBeDefined();
+	});
+});
+
+describe("push-to-talk where Tern reports holds", () => {
+	function hosted(options: ComposerOptions = {}, keys: readonly string[] = ["space"]) {
+		const made = make(options);
+		const feature = signal(true);
+		const enabled = signal(true);
+		const events: string[] = [];
+		made.composer.setSpaceHold(keys, {
+			enabled: () => enabled(),
+			hosted: () => feature(),
+			onStart: () => events.push("start"),
+			onEnd: () => events.push("end"),
+		});
+		const hold = (on: boolean, key = "space") =>
+			made.composer.field.handlers.onHold?.({ type: "hold", key: "input", held: key, on });
+		const listed = () => (made.composer.field.props() as { hold?: readonly string[] }).hold;
+		return { ...made, feature, enabled, events, hold, listed };
+	}
+
+	test("a held Space takes back the space its press typed and starts; its end stops", () => {
+		const { composer, type, events, hold } = hosted({ text: "hi" });
+		type(" ");
+		expect(composer.text()).toBe("hi ");
+		hold(true);
+		expect(composer.text()).toBe("hi");
+		expect(events).toEqual(["start"]);
+		hold(false);
+		hold(false);
+		expect(events).toEqual(["start", "end"]);
+	});
+
+	test("a hold keeps the space when the draft changed after it was typed", () => {
+		const { composer, type, events, hold } = hosted({ text: "hi" });
+		type(" ", "x");
+		hold(true);
+		expect(composer.text()).toBe("hi x");
+		expect(events).toEqual(["start"]);
+	});
+
+	test("Space presses at auto-repeat cadence keep typing and start nothing; without the feature the cadence does", () => {
+		const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+		const { composer, type, events, feature } = hosted();
+		try {
+			type(" ", " ", " ", " ");
+			expect(composer.text()).toBe("    ");
+			expect(events).toEqual([]);
+			feature.set(false);
+			type(" ", " ", " ", " ");
+			expect(composer.text()).toBe("    ");
+			expect(events).toEqual(["start"]);
+		} finally {
+			composer.setSpaceHold([], undefined);
+			now.mockRestore();
+		}
+	});
+
+	test("the field lists the keys, in Tern's names, exactly while push-to-talk applies", () => {
+		const { type, feature, enabled, listed } = hosted({ vim: true }, ["space", "ctrl+super+pageUp"]);
+		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
+		type("\x1b");
+		expect(listed()).toBeUndefined();
+		type("i");
+		expect(listed()).toEqual(["space", "ctrl+cmd+page_up"]);
+		enabled.set(false);
+		expect(listed()).toBeUndefined();
+		enabled.set(true);
+		feature.set(false);
+		expect(listed()).toBeUndefined();
+		const off = hosted({}, []);
+		expect(off.listed()).toBeUndefined();
 	});
 });

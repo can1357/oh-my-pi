@@ -28,8 +28,8 @@ const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUND
 // Bun 1.3.14 stopped exposing `--compile` extras through any filesystem-style
 // API: `fs.existsSync`, `Bun.file().exists()`, `Bun.resolveSync`, and even
 // `import("/$bunfs/...")` / `import("file:///$bunfs/...")` all fail for the
-// embedded entries. Bun.plugin `onResolve` also no longer fires for transitive
-// imports inside runtime-loaded extensions.
+// embedded entries. Some Bun versions also skip `Bun.plugin`'s `onResolve` for
+// transitive imports inside runtime-loaded extensions.
 //
 // Compiled binaries and npm bundles retain lazy loaders for host packages and
 // serve requested surfaces through `omp-legacy-pi-bundled:<key>` synthetic modules.
@@ -2925,7 +2925,8 @@ const plainModuleLoads = new Map<string, Promise<unknown>>();
  * Each call re-evaluates the module graph so an edited extension is picked up
  * (`reload`, the default). With `reload: false` the entry and its relative
  * imports keep their plain paths, so Bun evaluates them once per process and
- * every importer shares them, as a native `import()` would.
+ * every importer shares them, as a native `import()` would, until
+ * {@link shareLegacyPiModule} replaces what they share.
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
@@ -2943,6 +2944,11 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 		plainModuleLoads.set(entryRealPath, load);
 	}
 	return load;
+}
+
+/** Make a reloaded `module` what later `reload: false` loads of `resolvedPath` share. */
+export async function shareLegacyPiModule(resolvedPath: string, module: unknown): Promise<void> {
+	plainModuleLoads.set(await realpathOrSelf(path.resolve(resolvedPath)), Promise.resolve(module));
 }
 
 async function importLegacyPiModule(entryRealPath: string, reload: boolean): Promise<unknown> {
@@ -2995,6 +3001,13 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 	if (isResolvingLegacyPiSpecifier) {
 		return undefined;
 	}
+	// The host's own imports never need the shim. In an npm bundle the bundled-module
+	// loaders live in this file and import external packages (`@oh-my-pi/pi-natives`) by
+	// their canonical name; answering with the virtual module would make that loader wait
+	// on itself, and the loop drains with the extension import still pending.
+	if (args.importer === import.meta.path) {
+		return undefined;
+	}
 	const remappedSpecifier = remapLegacyPiSpecifier(args.path);
 	if (!remappedSpecifier) {
 		return undefined;
@@ -3012,6 +3025,11 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 		// "file:file:…"` (#12293). Importers whose native resolution differs (a
 		// plugin-local copy) still get the host path.
 		if (resolved && !resolved.namespace && remappedSpecifier === args.path) {
+			// A root shim imports the canonical package to forward its exports.
+			// Redirecting that import back to the shim hides those exports.
+			if (resolved.path === args.importer) {
+				return undefined;
+			}
 			try {
 				if (Bun.resolveSync(args.path, path.dirname(args.importer)) === resolved.path) {
 					return undefined;

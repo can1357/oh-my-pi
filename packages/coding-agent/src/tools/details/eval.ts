@@ -66,6 +66,8 @@ export interface EvalCellResult {
 export interface EvalToolDetails {
 	cells?: EvalCellResult[];
 	images?: ImageContent[];
+	/** Still-running Bash jobs whose handles were returned to this cell, independent of display history. */
+	backgroundJobs?: readonly { id: string; label: string }[];
 	/**
 	 * Call-level status events, written by older builds beside or instead of `cells`; current results
 	 * keep them on each cell only.
@@ -73,8 +75,6 @@ export interface EvalToolDetails {
 	statusEvents?: EvalStatusEvent[];
 	/** Evictable events dropped from the front of `statusEvents` (see {@link recordStatusEvent}). */
 	statusEventsElided?: number;
-	/** Text the cell's tool calls sent to `out://`, oldest first; transcripts draw each as a reply after the call. */
-	replies?: string[];
 	/**
 	 * The files the cell changed outside the edit tools (its own file I/O, `sh()`, `write()`), each as the
 	 * edit or write call that would have made the change; transcripts draw each as that card after the call.

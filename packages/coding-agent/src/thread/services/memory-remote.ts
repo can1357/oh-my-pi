@@ -30,6 +30,7 @@ export class RemoteHindsightClient
 		getDocument: "call",
 		updateDocument: "call",
 		deleteDocument: "call",
+		getOperation: "call",
 		listMentalModels: "call",
 		getMentalModel: "call",
 		createMentalModel: "call",

@@ -8,7 +8,7 @@
  * click. The terminal draws the deck from the model (`../../styles/forms/swipe-deck.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
