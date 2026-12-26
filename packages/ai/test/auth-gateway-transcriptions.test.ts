@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]);
@@ -211,5 +212,33 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		const harness = await boot();
 		expect((await send(harness, form("missing-model"))).status).toBe(404);
 		expect(upstream).toHaveLength(0);
+	});
+});
+
+describe("transcribeOpenAI credential headers", () => {
+	const keylessModel = buildModel({
+		id: "whisper-small",
+		name: "whisper-small",
+		api: "openai-transcriptions",
+		provider: "lan-whisper",
+		baseUrl: "http://127.0.0.1:9/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+		kind: "stt",
+	} satisfies ModelSpec<Api>);
+
+	it("never sends a keyless provider's sentinel as a bearer", async () => {
+		const sent: Array<string | null> = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			sent.push(new Headers(init?.headers).get("authorization"));
+			return Response.json({ text: "ok" });
+		};
+		const request = { audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" } as const;
+		await transcribeAudio(keylessModel, request, { apiKey: "N/A", fetch: fetchImpl });
+		await transcribeAudio(keylessModel, request, { apiKey: "real-secret", fetch: fetchImpl });
+		expect(sent).toEqual([null, "Bearer real-secret"]);
 	});
 });
