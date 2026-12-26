@@ -20,7 +20,6 @@ function createGuard(settings = Settings.isolated({ "edit.streamingAbort": true 
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
-		continueTurn: async () => {},
 	});
 	return { guard, aborts };
 }

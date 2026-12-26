@@ -1107,8 +1107,6 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
-	/** For a queued message, not to go on with a failed turn. Implied by `queuedOnly`. */
-	startsTurn?: boolean;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 };
@@ -1465,21 +1463,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runEnded: PromiseWithResolvers<void> | undefined;
 	#runCheckScheduled = false;
 	/**
-	 * The turn in progress: one object from its prompt's setup, or its loop's start, to its end, kept across tool
-	 * batches and whatever goes on with it after a failure. The run epoch cannot tell turns apart: it counts loops,
-	 * so a retry changes it and a queued message answered in the same loop does not.
+	 * The turn in progress: set as its loop starts, cleared by its final answer, its loop's end or an abort. Never
+	 * handed to a later loop, a retry included: which loop starts next is only certain once it has.
 	 */
 	#turn: AbortController | undefined;
-	/**
-	 * The turn the next loop belongs to, if it is still {@link #turn} by then; any other loop starts a new one. A
-	 * retry claims {@link #stoppedTurn} in the tick it starts its loop: until then another loop may come first.
-	 */
-	#nextLoopTurn: AbortController | undefined;
-	/**
-	 * The turn that stopped without an answer, kept while post-prompt work may still retry it. A retry is a new
-	 * loop; anything else that follows, in its loop or after it, is another turn and ends this one.
-	 */
-	#stoppedTurn: AbortController | undefined;
 	/** In-flight settle-callback flushes; the stranded-message drain after each may still start a loop. */
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -2047,16 +2034,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#beginInFlight(continuesTurn = false): number {
+	#beginInFlight(): number {
 		this.#promptInFlightCount++;
-		// With no loop running, a new prompt leaves the turn before it behind.
-		if (!continuesTurn && !this.agent.state.isStreaming) this.#endTurn(this.#turn);
 		if (this.#promptInFlightCount === 1) {
-			if (!this.agent.state.isStreaming && !this.#turn) {
-				this.#turn = new AbortController();
-				if (continuesTurn) this.#stoppedTurn = this.#turn;
-				else this.#nextLoopTurn = this.#turn;
-			}
 			this.#acquirePowerAssertion();
 			this.#beginComputerTurn();
 		}
@@ -2070,10 +2050,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// finishing has its bracket reset by it and ends here.
 		if (epoch === this.#inFlightEpoch) this.#promptInFlightCount = Math.max(0, this.#promptInFlightCount - 1);
 		if (this.#promptInFlightCount !== 0) return;
-		// An interrupted prompt can unwind late, while a turn whose bracket abort() reset is running. A bracket that
-		// does not wait for recovery leaves a stopped turn to it (see #trackPostPromptTask).
-		const mayRetry = this.#turn === this.#stoppedTurn && this.#postPromptTasks.size > 0;
-		if (!this.agent.state.isStreaming && !mayRetry) this.#endTurn(this.#turn);
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -3212,14 +3188,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
-		// Ahead of the hooks that prepare a request: past a stopped turn, a queued message belongs to another turn,
-		// also when a retry takes it along; so does a further request, unless a retry is starting.
-		this.addDisposer(this.agent.addBeforeQueuedMessageDequeueHook(() => this.#endTurn(this.#stoppedTurn)));
-		this.addDisposer(
-			this.agent.addBeforeModelCallHook(() => {
-				if (this.#nextLoopTurn !== this.#stoppedTurn) this.#endTurn(this.#stoppedTurn);
-			}),
-		);
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
@@ -3329,14 +3297,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// Detached: a memory release must never hold up the loop.
 			void this.#pythonMemory.onTurnEnd();
-			if (!context?.willContinue) {
-				const reply = context?.message;
-				// A reply that was cut off or delivered nothing may be retried: `agent_end` decides.
-				const answered =
-					reply?.role !== "assistant" || (reply.stopReason !== "length" && assistantTurnDelivered(reply));
-				if (answered) this.#endTurn(this.#turn);
-				else this.#stoppedTurn = this.#turn;
-			}
+			if (!context?.willContinue) this.#endTurn();
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -3667,7 +3628,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
-			continueTurn: () => this.#continueStoppedTurn(),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
@@ -6196,12 +6156,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		eventPromptGeneration: number,
 	): CustomMessage<InterruptedThinkingDetails> | undefined {
 		if (event.type === "agent_end") {
+			this.#endTurn();
 			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
-			this.#stoppedTurn = this.#turn;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			this.#endTurn();
+			this.#turn = new AbortController();
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
@@ -6213,10 +6175,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
-			if (this.#turn !== this.#nextLoopTurn) this.#endTurn(this.#turn);
-			this.#turn ??= new AbortController();
-			this.#nextLoopTurn = undefined;
-			this.#stoppedTurn = undefined;
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -6225,6 +6183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") {
 			this.#streamingEditGuard.reset();
+			// Past a final answer, the same loop goes on with a queued message: another turn.
 			this.#turn ??= new AbortController();
 		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
@@ -6400,8 +6359,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
-		const turn = this.#turn;
-		const editRetryScheduled = this.#streamingEditGuard.retryScheduled;
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
 		try {
 			interruptedThinkingMessage = this.#trackAgentEvent(event, eventPromptGeneration);
@@ -6627,10 +6584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// TTSR retry work runs concurrently and clears the live flag before
 			// maintenance can emit agent_end, so preserve the state at settle entry.
 			const ttsrAbortPendingAtAgentEnd = this.#ttsr.abortPending;
-			const endLoop = (options?: LoopEndOptions) => {
-				if (!options?.continuing && !editRetryScheduled) this.#endTurn(turn);
-				this.#endLoop(event, activeMessages, loopEpoch, options);
-			};
+			const endLoop = (options?: LoopEndOptions) => this.#endLoop(event, activeMessages, loopEpoch, options);
 			await this.#goalRuntime.onAgentEnd({ currentUsage: () => this.#goalUsage() });
 			const fallbackAssistant = settledMessages.findLast(
 				(message): message is AssistantMessage => message.role === "assistant",
@@ -7017,8 +6971,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop({ continuing: true });
 				return;
 			}
-			// Nothing retries this turn any more: a hook's answer starts another one.
-			this.#endTurn(turn);
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
 			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
 		}
@@ -7046,8 +6998,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.finally(() => {
 				this.#postPromptTasks.delete(task);
 				if (this.#postPromptTasks.size === 0) {
-					// Nothing is left that could retry a stopped turn.
-					if (!this.agent.state.isStreaming) this.#endTurn(this.#stoppedTurn);
 					this.#resolvePostPromptTasks();
 					// A skipped or failed continuation never starts its loop: the run may be over.
 					this.#scheduleRunCheck();
@@ -7157,12 +7107,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) {
-						onStart?.();
-					}
-					if (request.options.queuedOnly || request.options.startsTurn) {
-						await this.agent.continue(signal, request.options);
-					} else await this.#continueStoppedTurn(signal, request.options);
+					if (!this.agent.state.isStreaming) onStart?.();
+					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -7264,7 +7210,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}
 					}
 
-					const inFlightEpoch = this.#beginInFlight(!options.queuedOnly && !options.startsTurn);
+					const inFlightEpoch = this.#beginInFlight();
 					releasePending(false);
 					const coalescedSources = new Set([options.source]);
 					let observation: TurnObservation | undefined;
@@ -7722,7 +7668,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
-		this.#endTurn(this.#turn);
 		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
@@ -7846,10 +7791,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * A signal that aborts when the turn in progress ends, for UI that belongs to that turn: on the model's final
-	 * answer, an abort, a failure without a retry, or a prompt that settles without reaching the model. Tool batches
-	 * do not end it. The run may outlive it: a queued message or a background result starts another turn, and the
-	 * signal has always aborted by then. Undefined when no turn is in progress, which {@link isStreaming} does not
-	 * tell: it stays true after the final answer, while the prompt settles or the next turn's request is prepared.
+	 * answer, an abort, or the end of its loop, also when a retry follows. Tool batches do not end it. Undefined when
+	 * no turn is in progress, which {@link isStreaming} does not tell: it is also true while a prompt is set up or
+	 * settles, a queued message is prepared or a retry is due.
 	 */
 	watchTurnEnd(): AbortSignal | undefined {
 		return this.#turn?.signal;
@@ -7858,7 +7802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Stop the turn `turnEnd` was handed out for by {@link watchTurnEnd}. False, with nothing stopped, once that turn
 	 * is over. A project move holds aborts, and another turn may start meanwhile, so the check follows that wait;
-	 * `abort()` then runs without awaiting until it has claimed the session.
+	 * `abort()` then stops the agent without awaiting first.
 	 */
 	async abortTurn(turnEnd: AbortSignal): Promise<boolean> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
@@ -7867,24 +7811,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Start a loop that goes on with the stopped turn. The claim is dropped if no loop starts, so none inherits it. */
-	async #continueStoppedTurn(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
-		if (this.agent.state.isStreaming) throw new AgentBusyError();
-		const turn = this.#stoppedTurn;
-		this.#nextLoopTurn = turn;
-		try {
-			await this.agent.continue(signal, options);
-		} catch (error) {
-			if (this.#nextLoopTurn === turn) this.#nextLoopTurn = undefined;
-			throw error;
-		}
-	}
-
-	/** Ends `turn` unless it is over already: work that finishes late must not end the turn after it. */
-	#endTurn(turn: AbortController | undefined): void {
-		if (!turn || turn !== this.#turn) return;
+	#endTurn(): void {
+		const ended = this.#turn;
 		this.#turn = undefined;
-		turn.abort();
+		ended?.abort();
 	}
 
 	subscribeSpeculationState(listener: () => void): () => void {
@@ -15527,8 +15457,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
-		// Ends here rather than with the unwind below, which a new turn may overtake.
-		this.#endTurn(this.#turn);
+		// Transitions detach from the agent before they abort, so its end may go unseen.
+		this.#endTurn();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();

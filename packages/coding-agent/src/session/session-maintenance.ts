@@ -608,8 +608,6 @@ export interface SessionMaintenanceHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
-		/** For a queued message, not to go on with a failed turn. */
-		startsTurn?: boolean;
 		onSkip?: (
 			reason:
 				| "aborted"
@@ -7471,7 +7469,6 @@ export class SessionMaintenance {
 					} else if (!suppressContinuation && this.#host.agent.hasQueuedMessages()) {
 						this.#host.scheduleAgentContinue({
 							source: "frame-rescue-queued-message",
-							startsTurn: true,
 							delayMs: 100,
 							generation,
 							shouldContinue: () => this.#host.agent.hasQueuedMessages(),

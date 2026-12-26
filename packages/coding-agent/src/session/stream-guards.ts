@@ -49,16 +49,12 @@ export interface StreamGuardsHost {
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
-	/** Start a loop that goes on with the turn that stopped; rejects when another one is running. */
-	continueTurn(): Promise<void>;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
 export class StreamingEditGuard {
 	readonly #host: StreamGuardsHost;
 	#abortTriggered = false;
-	/** Prompt generation of the scheduled recovery, until it starts its loop or gives up. */
-	#retryGeneration: number | undefined;
 	/** Prompt sequence the recovery budget below belongs to. */
 	#recoverySequence = -1;
 	/** Recovery continuations already spent for {@link #recoverySequence}. */
@@ -71,14 +67,6 @@ export class StreamingEditGuard {
 	/** Whether the current turn was aborted by streaming edit validation. */
 	get abortTriggered(): boolean {
 		return this.#abortTriggered;
-	}
-
-	/**
-	 * Whether the guard is about to retry the turn it aborted; false once the recovery budget is spent. Outlives
-	 * {@link reset}: a loop aborted between requests opens one more turn to report the abort.
-	 */
-	get retryScheduled(): boolean {
-		return this.#retryGeneration === this.#host.promptGeneration();
 	}
 
 	/** Clears all turn-scoped streaming edit state. */
@@ -165,16 +153,12 @@ export class StreamingEditGuard {
 		const diagnostic = opts.diagnostic;
 		const attempt = this.#recoveryCount;
 		const generation = this.#host.promptGeneration();
-		this.#retryGeneration = generation;
 		this.#host.schedulePostPromptTask(async signal => {
-			const superseded = () =>
-				signal.aborted ||
-				this.#host.isDisposed() ||
-				this.#host.promptGeneration() !== generation ||
-				this.#host.promptSequence() !== sequence;
-			if (!superseded()) await this.#host.agent.waitForIdle();
-			this.#retryGeneration = undefined;
-			if (superseded()) return;
+			if (signal.aborted || this.#host.isDisposed()) return;
+			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
+			await this.#host.agent.waitForIdle();
+			if (signal.aborted || this.#host.isDisposed()) return;
+			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
 			this.#host.agent.appendMessage({
 				role: "custom",
@@ -191,7 +175,7 @@ export class StreamingEditGuard {
 				STREAMING_EDIT_NOTICE_SOURCE,
 			);
 			try {
-				await this.#host.continueTurn();
+				await this.#host.agent.continue();
 			} catch (error) {
 				logger.warn("streaming edit recovery continue failed", { error: String(error) });
 			}
