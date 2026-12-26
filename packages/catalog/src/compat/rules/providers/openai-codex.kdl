@@ -62,8 +62,20 @@ provider "openai-codex" {
 			limits
 			supports-tools #false
 		}
+		// Label only: the ChatGPT sound service picks its own model. Every paid plan has it,
+		// Go included, so it takes no `plan-requirement` ("paid" excludes Go).
+		model "sound" name="OpenAI Sound" api="openai-codex-sound" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 	}
 
+	models "sound" {
+		kind "sound"
+	}
 	models "gpt-image-2" {
 		kind "image"
 	}

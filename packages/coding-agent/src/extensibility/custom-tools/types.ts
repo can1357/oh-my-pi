@@ -232,6 +232,10 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	 *  target, derived from the call's args. Omit it and approvals are never remembered per target. */
 	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
 
+	/** Absolute paths a call touches beyond its working directory, matched against
+	 *  `tools.restrictedFolders` when it reports no `approvalCacheTargets`. */
+	approvalRestrictionPaths?: (args: unknown) => readonly string[] | undefined;
+
 	/** Lines appended after the standard approval prompt header. */
 	formatApprovalDetails?: (args: unknown) => string | string[] | undefined;
 	/**

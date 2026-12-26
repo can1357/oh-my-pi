@@ -24,7 +24,7 @@ const fixtures = [
 	makeModel("chat"),
 	makeModel("explicit-chat", { kind: "chat" }),
 	makeModel("grounded-chat", { webSearch: "gemini" }),
-	...(["tiny", "image", "search", "tts", "judge"] as const).map(kind => makeModel(kind, { kind })),
+	...(["tiny", "image", "search", "tts", "sound", "judge"] as const).map(kind => makeModel(kind, { kind })),
 	makeModel("local-dictation", { api: "local-inference", kind: "stt" }),
 	makeModel("cloud-dictation", { api: "openai-transcriptions", kind: "stt" }),
 ];
@@ -41,6 +41,7 @@ describe("getRoleInfo", () => {
 		expect(acceptedIds("default", settings)).toEqual(chatKinds);
 		for (const role of ["tiny", "memory"]) expect(acceptedIds(role, settings)).toEqual([...chatKinds, "tiny"]);
 		expect(acceptedIds("image", settings)).toEqual(["image"]);
+		expect(acceptedIds("sound", settings)).toEqual(["sound"]);
 		expect(acceptedIds("web", settings)).toEqual(["grounded-chat", "search"]);
 		expect(acceptedIds("speech", settings)).toEqual(["tts"]);
 		expect(acceptedIds("dictation", settings)).toEqual(["local-dictation", "cloud-dictation"]);

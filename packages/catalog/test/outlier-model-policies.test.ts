@@ -24,6 +24,7 @@ test.each([
 	["xai", "grok-tts", "tts"],
 	["xai-oauth", "grok-imagine-image", "image"],
 	["xai-oauth", "grok-tts", "tts"],
+	["openai-codex", "sound", "sound"],
 ] as const)("seed %s/%s builds as kind %s", (provider, id, kind) => {
 	expect(buildModel(seedModels(provider).find(model => model.id === id)!).kind).toBe(kind);
 });

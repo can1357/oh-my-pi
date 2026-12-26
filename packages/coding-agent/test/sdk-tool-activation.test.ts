@@ -31,6 +31,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
 	cfgFindEnabled,
 	cfgSecurityEnabled,
@@ -1089,6 +1090,31 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getTodoPhases()).toMatchObject([
 			{ name: "Worker flow", tasks: [{ content: "Reconcile worker result", status: "completed" }] },
 		]);
+	});
+
+	it("registers generate_sound only when enabled and allowed by the tool list", async () => {
+		const settings = () => Settings.isolated({ "generate_sound.enabled": true });
+		expect((await open()).getAllToolNames()).not.toContain("generate_sound");
+		expect(mountedNames(await open({ settings: settings() }))).toContain("generate_sound");
+		const restricted = await open({ settings: settings(), toolNames: ["read"] });
+		expect(restricted.getAllToolNames()).not.toContain("generate_sound");
+	});
+
+	it("asks before generate_sound touches a restricted folder outside the session directory", async () => {
+		const cwd = makeTempDir();
+		const restricted = makeTempDir();
+		const settings = Settings.isolated({ "generate_sound.enabled": true });
+		const session = await open({ settings, sessionManager: SessionManager.inMemory(cwd) }, cwd);
+		const tool = session.getToolByName("generate_sound")!;
+		const policyFor = (args: Record<string, unknown>) =>
+			resolveApproval(tool, { op: "generate", ...args }, "yolo", {}, undefined, {
+				restrictedFolders: [restricted],
+				cwd,
+			}).policy;
+		expect(policyFor({ output_path: "rain.wav" })).toBe("allow");
+		expect(policyFor({ output_path: path.join(restricted, "rain.wav") })).toBe("prompt");
+		const relative = path.relative(cwd, path.join(restricted, "rain.wav"));
+		expect(policyFor({ output_path: "rain.wav", extend_path: relative })).toBe("prompt");
 	});
 
 	it("registers the xAI TTS tool only when enabled, as a mounted command", async () => {

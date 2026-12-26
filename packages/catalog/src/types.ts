@@ -37,6 +37,7 @@ export const MODEL_KINDS = [
 	"embedding",
 	"rerank",
 	"video",
+	"sound",
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
@@ -72,6 +73,7 @@ export const RUNNER_APIS = [
 	"openrouter-video",
 	"openai-transcriptions",
 	"xai-stt",
+	"openai-codex-sound",
 ] as const;
 /** Kind each single-purpose runner API serves; `local-inference` hosts several kinds. */
 export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "local-inference">, ModelKind> = {
@@ -96,6 +98,7 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"openrouter-video": "video",
 	"openai-transcriptions": "stt",
 	"xai-stt": "stt",
+	"openai-codex-sound": "sound",
 };
 
 const RUNNER_API_KIND_BY_API: ReadonlyMap<Api, ModelKind> = new Map(Object.entries(RUNNER_API_KINDS));

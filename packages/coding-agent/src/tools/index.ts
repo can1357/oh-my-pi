@@ -25,6 +25,7 @@ export * from "./file-mutation-queue";
 export * from "./file-write-fallback";
 export * from "./gh";
 export * from "./gl";
+export * from "./generate-sound";
 export * from "./glob";
 export * from "./grep";
 export * from "./jfind";
