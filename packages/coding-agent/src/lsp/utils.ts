@@ -662,39 +662,48 @@ export function parseSymbolSpec(spec: string): { symbol: string; occurrence: num
 	return { symbol: match[1], occurrence };
 }
 
-export async function resolveSymbolColumn(filePath: string, line: number, symbolSpec?: string): Promise<number> {
-	const lineNumber = Math.max(1, line);
+/** Read source text for position lookup, mapping missing files to `File not found`. */
+async function readSourceText(filePath: string): Promise<string> {
 	try {
-		const fileText = await readTextFromDisk(filePath);
-		const lines = fileText.split("\n");
-		const targetLine = lines[lineNumber - 1] ?? "";
-		if (!symbolSpec) {
-			return firstNonWhitespaceColumn(targetLine);
-		}
-
-		const { symbol, occurrence } = parseSymbolSpec(symbolSpec);
-		const exactIndexes = findSymbolMatchIndexes(targetLine, symbol);
-		const fallbackIndexes = exactIndexes.length > 0 ? exactIndexes : findSymbolMatchIndexes(targetLine, symbol, true);
-		if (fallbackIndexes.length === 0) {
-			const nearest = findNearestSymbolLines(lines, lineNumber, symbol);
-			const hint =
-				nearest.length === 0
-					? "occurs nowhere in the file"
-					: `nearest: ${nearest.length === 1 ? "line" : "lines"} ${nearest.join(", ")}`;
-			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}; ${hint}`);
-		}
-		if (occurrence > fallbackIndexes.length) {
-			throw new Error(
-				`Symbol "${symbol}" occurrence ${occurrence} is out of bounds on line ${lineNumber} (found ${fallbackIndexes.length})`,
-			);
-		}
-		return fallbackIndexes[occurrence - 1];
+		return await readTextFromDisk(filePath);
 	} catch (error) {
-		if (isEnoent(error)) {
-			throw new Error(`File not found: ${filePath}`);
-		}
+		if (isEnoent(error)) throw new Error(`File not found: ${filePath}`);
 		throw error;
 	}
+}
+
+export async function resolveSymbolColumn(filePath: string, line: number, symbolSpec?: string): Promise<number> {
+	const lineNumber = Math.max(1, line);
+	const lines = (await readSourceText(filePath)).split("\n");
+	const targetLine = lines[lineNumber - 1] ?? "";
+	if (!symbolSpec) {
+		return firstNonWhitespaceColumn(targetLine);
+	}
+
+	const { symbol, occurrence } = parseSymbolSpec(symbolSpec);
+	const exactIndexes = findSymbolMatchIndexes(targetLine, symbol);
+	const fallbackIndexes = exactIndexes.length > 0 ? exactIndexes : findSymbolMatchIndexes(targetLine, symbol, true);
+	if (fallbackIndexes.length === 0) {
+		const nearest = findNearestSymbolLines(lines, lineNumber, symbol);
+		const hint =
+			nearest.length === 0
+				? "occurs nowhere in the file"
+				: `nearest: ${nearest.length === 1 ? "line" : "lines"} ${nearest.join(", ")}`;
+		throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}; ${hint}`);
+	}
+	if (occurrence > fallbackIndexes.length) {
+		throw new Error(
+			`Symbol "${symbol}" occurrence ${occurrence} is out of bounds on line ${lineNumber} (found ${fallbackIndexes.length})`,
+		);
+	}
+	return fallbackIndexes[occurrence - 1];
+}
+
+/** Return the first non-whitespace column and UTF-16 end column of 1-indexed `line`, excluding its terminator. */
+export async function readLineBounds(filePath: string, line: number): Promise<{ start: number; end: number }> {
+	const rawLine = (await readSourceText(filePath)).split("\n")[Math.max(1, line) - 1] ?? "";
+	const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+	return { start: firstNonWhitespaceColumn(lineText), end: lineText.length };
 }
 
 /**
@@ -706,13 +715,7 @@ export async function findSymbolInFile(
 	symbolSpec: string,
 ): Promise<{ line: number; character: number }> {
 	const { symbol, occurrence } = parseSymbolSpec(symbolSpec);
-	let fileText: string;
-	try {
-		fileText = await readTextFromDisk(filePath);
-	} catch (error) {
-		if (isEnoent(error)) throw new Error(`File not found: ${filePath}`);
-		throw error;
-	}
+	const fileText = await readSourceText(filePath);
 	const lines = fileText.split("\n");
 	for (const caseInsensitive of [false, true]) {
 		let seen = 0;
