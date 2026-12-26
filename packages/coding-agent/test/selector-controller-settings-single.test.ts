@@ -67,7 +67,7 @@ function shellContext(extra: Record<string, unknown> = {}) {
 		},
 		settings: Settings.instance,
 		keybindings: { keysFor: () => [] },
-		statusLine: { previewSettings: vi.fn() },
+		statusLine: { previewSettings: vi.fn(), updateUsageReports: vi.fn() },
 		...extra,
 	} as unknown as InteractiveModeContext;
 	return { ctx, overlays, focused };

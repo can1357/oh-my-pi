@@ -7,7 +7,7 @@
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import { resolveUsedFraction, RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -118,8 +118,8 @@ export function quotaFromReports(
 		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
-			const fraction = limit.amount.usedFraction;
-			if (typeof fraction !== "number") continue;
+			const fraction = resolveUsedFraction(limit);
+			if (fraction === undefined) continue;
 			const durationMs = typeof limit.window?.durationMs === "number" ? limit.window.durationMs : undefined;
 			const windowClass = windowClassOf(limit.scope.windowId, durationMs, monthlyProvider);
 			if (!windowClass) continue;
