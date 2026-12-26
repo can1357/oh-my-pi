@@ -1,0 +1,100 @@
+// Provider-wire compat for "stepfun-plan" (StepFun Step Plan subscription,
+// global deployment, api.stepfun.ai/step_plan/v1). Step Plan is billed in
+// Credits converted from open-platform pricing, and its model roster differs
+// from pay-as-you-go (Step 5 Preview was retired from Step Plan on 2026-12-18).
+
+provider "stepfun-plan" {
+	default-model "step-5"
+	env "STEPFUN_PLAN_API_KEY" "STEPFUN_API_KEY"
+	// A successful `/step_plan/v1/models` snapshot is the deployment truth, so
+	// it replaces the bundled seed rather than merging.
+	dynamic-models-authoritative #true
+	// Step Plan's endpoint is the deployment truth: relay hosts serve the same
+	// ids with stray output ceilings and broader ladders, so the generator must
+	// not backfill limits or capabilities from same-id rows elsewhere.
+	skip-cross-provider-reference-fills #true
+
+	// Step Plan's OpenAI-compatible chat roster, bundled as the unauthenticated
+	// fallback. Runtime `/step_plan/v1/models` discovery is authoritative and
+	// enriches these rows with the endpoint's positive per-model parameters;
+	// the seed supplies names, list pricing, and fields the endpoint omits or
+	// misreports. Pricing follows StepFun's published list price (Credits convert
+	// at roughly $1 ≈ 7M Credits): https://platform.stepfun.ai/docs/en/step-plan/overview
+	seed api="openai-completions" base-url="https://api.stepfun.ai/step_plan/v1" bundle="always" precedence="seed" {
+		// Model card: 1M context, 64K output, text/image/video input. Video maps
+		// to the catalog's video modality and is sent as a video_url part.
+		model "step-5" name="Step 5" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=64000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+		}
+		model "step-3.7-flash" name="Step 3.7 Flash" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash" name="Step 3.5 Flash" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash-2603" name="Step 3.5 Flash 2603" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		// DeepSeek V4.1 Flash uses up to 10% of the monthly Step Plan Credit
+		// allowance; its off-peak list price is the Step Plan conversion base.
+		// The live roster reports max_input_tokens 0 and enable_reason false, so
+		// the seed owns the documented limits and capability. Chat Completions
+		// video input is not documented for this SKU, so it declares text + image.
+		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.15 output=0.6 cache-read=0.003 cache-write=0
+			limits context=1000000 max-tokens=384000
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "high"
+			reasoning-disable-mode "none-effort"
+		}
+	}
+
+	// StepFun's Chat Completions API documents `max_tokens` (default INF) and
+	// never the `max_completion_tokens` spelling the OpenAI baseline assumes.
+	max-tokens-field "max_tokens"
+	supports-store #false
+	supports-developer-role #false
+
+	class "stepfun" {
+		family "step" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+	}
+	models "step-5" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+	}
+
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				reasoning-disable-mode "none-effort"
+				thinking-default-level "high"
+			}
+		}
+	}
+}

@@ -1,7 +1,10 @@
-// Provider-wire compat for "stepfun" (StepFun Open Platform, api.stepfun.ai).
+// Provider-wire compat for "stepfun" (StepFun Open Platform, global pay-as-you-go,
+// api.stepfun.ai). The Step Plan subscription channel is "stepfun-plan"; China
+// deployments on api.stepfun.com are "stepfun-cn" / "stepfun-plan-cn". Region keys
+// are not interchangeable, and Step Plan uses its own /step_plan/v1 path.
 
 provider "stepfun" {
-	default-model "step-5-preview"
+	default-model "step-5"
 	env "STEPFUN_API_KEY"
 	// A successful `/v1/models` snapshot is the deployment truth, so it replaces
 	// the bundled seed rather than merging: StepFun retiring an id must remove
@@ -14,36 +17,40 @@ provider "stepfun" {
 	discovery label="StepFun"
 
 	// StepFun's OpenAI-compatible chat roster, bundled so the provider is
-	// selectable without a generation-time API key. The provider is not
-	// authoritative, so runtime `/v1/models` discovery merges additively; that
-	// endpoint also serves non-chat SKUs (StepAudio TTS/ASR, image models),
-	// which runtime/behavior.kdl excludes from the chat picker.
-	// Limits and per-model facts follow StepFun's published model cards, as
-	// catalogued on models.dev (`providers/stepfun-ai` + `models/stepfun`). The
-	// API accepts `max_tokens` far above any real cap (2M probes return 200), so
-	// a live probe cannot establish the ceiling, and the docs page's "64k max
-	// output" prose is not a limit the endpoint enforces either.
-	// Pricing is StepFun's published list price:
-	// https://platform.stepfun.ai/docs/en/guides/pricing/details
-	// (models.dev still carries the pre-June step-3.7-flash rates).
-	// A cache miss already covers writing the prefix into the cache ("the
-	// cache-miss input price includes writing new content to the cache"), so
-	// there is no separate cache-write tariff.
-	seed api="openai-completions" base-url="https://api.stepfun.ai/v1" bundle="always" {
-		// 1M context, input, and output. Input is text/image/video; video has no
-		// catalog representation, so the multimodal row declares text + image.
+	// selectable without a generation-time API key. Runtime `/v1/models`
+	// discovery is authoritative and enriches these rows with the endpoint's
+	// positive per-model parameters; the seed supplies names, list pricing, and
+	// the fields /models omits or misreports. The roster also serves non-chat
+	// SKUs (StepAudio TTS/ASR, image models, search), filtered in
+	// runtime/behavior.kdl and by the model's supported_protocols/model_type.
+	// Pricing: https://platform.stepfun.ai/docs/en/guides/pricing/details
+	// A cache miss already covers writing the prefix into the cache, so there is
+	// no separate cache-write tariff.
+	seed api="openai-completions" base-url="https://api.stepfun.ai/v1" bundle="always" precedence="seed" {
+		// 1M context, input, and output. Input is text/image/video; video maps to
+		// the catalog's video modality and is sent as a video_url content part.
+		model "step-5" name="Step 5" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=64000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+		}
+		// Pay-as-you-go still serves Step 5 Preview; Step Plan retired it on
+		// 2026-12-18, so only the pay-as-you-go providers keep this row.
 		model "step-5-preview" name="Step 5 Preview" {
 			reasoning #true
-			input "text" "image"
-			cost input=1.0 output=2.7 cache-read=0.05 cache-write=0
-			limits context=1000000 max-tokens=1000000
+			input "text" "image" "video"
+			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=64000
 			thinking-mode "effort"
 			thinking-efforts "low" "medium" "high"
 		}
 		// Multimodal agent/coding SKU.
 		model "step-3.7-flash" name="Step 3.7 Flash" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "video"
 			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
 			limits context=256000 max-tokens=256000
 			thinking-mode "effort"
@@ -65,31 +72,82 @@ provider "stepfun" {
 			thinking-mode "effort"
 			thinking-efforts "low" "medium" "high"
 		}
+		// DeepSeek V4.1 Flash: 1M context, 384K output, thinking by default
+		// (high); `none` turns thinking off. The live roster reports
+		// max_input_tokens 0 and enable_reason false, so the seed owns the
+		// documented limits and capability. Chat Completions video input is not
+		// documented for this SKU (video is Responses-only), so it declares
+		// text + image only.
+		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.3 output=1.2 cache-read=0.006 cache-write=0
+			limits context=1000000 max-tokens=384000
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "high"
+			reasoning-disable-mode "none-effort"
+		}
 	}
 
 	// StepFun's Chat Completions API documents `max_tokens` (default INF) and
 	// never the `max_completion_tokens` spelling the OpenAI baseline assumes.
 	max-tokens-field "max_tokens"
+	// `/models` has no store concept and the chat API accepts only system/user/
+	// assistant/tool roles.
+	supports-store #false
+	supports-developer-role #false
 
-	// StepFun's own API exposes the three-tier `reasoning_effort` ladder, while
-	// the shared stepfun class ladder (minimal…xhigh) documents relay hosts
-	// (OpenRouter, NanoGPT, NVIDIA, …). The provider scope therefore owns the
-	// exact set for models discovered at runtime, where no seed row declares
-	// thinking explicitly. Scoped by family, not revision: the stepfun taxonomy
-	// extracts no revision, and a family-scoped rule still cannot reach the
-	// class rule's `on` host list.
-	// Verified 2026-09-23 against
-	// `POST https://api.stepfun.ai/v1/chat/completions`: low/medium/high all
-	// return 200 on every model above, and `/v1/models` reports
-	// `reasoning_effort_support_list: ["low","medium","high"]` — the docs page
-	// still claims `step-3.5-flash-2603` accepts low/high only.
-	// Only reasoning models resolve a ladder (`resolveOverIndex` gates thinking
-	// on the target's reasoning fact), so a future non-reasoning StepFun SKU
-	// stays unaffected.
+	// StepFun's own API exposes the three-tier `reasoning_effort` ladder for the
+	// Step family, while the shared stepfun class ladder (minimal…xhigh)
+	// documents relay hosts (OpenRouter, NanoGPT, NVIDIA, …). The provider scope
+	// owns the exact set for models discovered at runtime, where no seed row
+	// declares thinking explicitly. Only reasoning models resolve a ladder, so a
+	// future non-reasoning StepFun SKU stays unaffected.
 	class "stepfun" {
 		family "step" {
 			thinking-mode "effort"
 			thinking-efforts "low" "medium" "high"
+		}
+	}
+	// Step 5 exposes the full five-tier ladder (Step 5 Preview / Step 3.7 stop at
+	// high); the class fallback above covers every other Step SKU.
+	models "step-5" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+	}
+
+	// DeepSeek V4.1 Flash on StepFun accepts `none` to disable thinking and
+	// defaults to `high` when thinking is enabled. Its V4.1 Flash class rule
+	// already owns the low/high/max ladder.
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				reasoning-disable-mode "none-effort"
+				thinking-default-level "high"
+			}
+		}
+	}
+
+	// Standard API prices DeepSeek V4.1 Flash at off-peak and peak rates; peak
+	// hours are Monday–Friday 01:00–04:00 and 06:00–10:00 UTC (excluding Chinese
+	// public holidays, which the catalog cannot encode).
+	// https://platform.stepfun.ai/docs/en/guides/pricing/details
+	models "deepseek-v4.1-flash" {
+		time-based-cost {
+			off-peak-multiplier 0.5
+			peak-windows {
+				morning {
+					weekdays "1,2,3,4,5"
+					start-minute 60
+					end-minute 240
+				}
+				afternoon {
+					weekdays "1,2,3,4,5"
+					start-minute 360
+					end-minute 600
+				}
+			}
 		}
 	}
 }
