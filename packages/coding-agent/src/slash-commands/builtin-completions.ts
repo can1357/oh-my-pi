@@ -12,7 +12,6 @@ import { dosePresets } from "./helpers/dose";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { encodeLocalPath } from "../modes/local-file-editor";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { expandTilde } from "../tools/path-utils";
 import type { SubcommandDef, TuiSlashCommandRuntime } from "./types";
@@ -361,14 +360,14 @@ export function buildLocalFileArgumentCompletions(
 				localProtocolOptions: sessionLocalProtocolOptions(runtime.ctx.sessionManager),
 			});
 			const matches = (files ?? [])
-				.filter(file => file.value.toLowerCase().startsWith(query))
-				// `value` is the inserted argument: encode it as a `local://` URL so names
-				// with whitespace or URL metacharacters survive `parseSlashCommand`
-				// trimming unchanged. `label` is display-only; sanitize it so artifact
-				// names with ANSI/C0 bytes cannot escape into the completion popup.
+				.filter(file => (file.label ?? file.value).toLowerCase().startsWith(query))
+				// `value` is the inserted argument: the handler already percent-encodes it as
+				// a `local://` URL so names with whitespace or URL metacharacters survive
+				// `parseSlashCommand` trimming unchanged. `label` is display-only; sanitize it
+				// so artifact names with ANSI/C0 bytes cannot escape into the completion popup.
 				.map(file => ({
-					value: `local://${encodeLocalPath(file.value)}`,
-					label: replaceTabs(sanitizeText(file.value)),
+					value: `local://${file.value}`,
+					label: replaceTabs(sanitizeText(file.label ?? file.value)),
 				}));
 			return matches.length > 0 ? matches : null;
 		} catch {

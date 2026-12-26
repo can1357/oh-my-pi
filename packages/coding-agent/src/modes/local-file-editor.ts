@@ -2,7 +2,13 @@ import * as fs from "node:fs/promises";
 import { disambiguateDisplayLabels, shortenPath } from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
 import { errorMessage, formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
-import { InternalUrlRouter, type LocalFileEntry, type LocalProtocolOptions, listLocalFiles } from "../internal-urls";
+import {
+	InternalUrlRouter,
+	type LocalFileEntry,
+	type LocalProtocolOptions,
+	encodeLocalPath,
+	listLocalFiles,
+} from "../internal-urls";
 import { getEditorCommand, openEditorOnPath } from "../utils/external-editor";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import type { InteractiveModeContext } from "./types";
@@ -12,14 +18,6 @@ const PICKER_TITLE = "Open local:// file in external editor";
 /** Error text safe for the UI: strips ANSI/C0 bytes and tabs, shortens home paths. */
 function showErrorMessage(error: unknown): string {
 	return shortenPath(replaceTabs(sanitizeText(errorMessage(error))));
-}
-
-/** Encode a filesystem name as `local://` path segments. `/` stays a separator; `%`, `#`, `?` are encoded once. */
-export function encodeLocalPath(name: string): string {
-	return name
-		.split("/")
-		.map(segment => encodeURIComponent(segment))
-		.join("/");
 }
 
 async function locateAndValidateTarget(
