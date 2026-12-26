@@ -64,10 +64,33 @@ describe("fields an MCP tool no longer has", () => {
 		expect(refusal(before, now, args)).toContain(`no longer has ${JSON.stringify(field)}.`);
 	});
 
+	// Argument repair turns each of these into the declared shape, then drops the removed field if the schema is closed.
+	const quoted = { a: "1", '"b"': "2" };
+	it.each<[string, Json, Json, Json, string]>([
+		["an object sent as text", at(point), at(pointX), { at: JSON.stringify(sent.at) }, "at.y"],
+		["an array sent as text", at(list(point)), at(list(pointX)), { at: JSON.stringify([sent.at]) }, "at.y"],
+		["a lone item sent for an array", at(list(point)), at(list(pointX)), sent, "at.y"],
+		["a quoted key", ab, a, quoted, "b"],
+		["a quoted key in an object sent as text", at(ab), at(a), { at: JSON.stringify(quoted) }, "at.b"],
+		["flattened keys", at(list(point)), at(list(pointX)), { "at[0].x": "1", "at[0].y": "2" }, "at.y"],
+		[
+			"an object sent as text beside an invalid value",
+			object({ at: point, n: list(text) }),
+			object({ at: pointX, n: list(text), m: { type: "integer" } }),
+			{ at: JSON.stringify(sent.at), m: "many" },
+			"at.y",
+		],
+		["a field over the size limit", { ...ab, maxProperties: 2 }, { ...a, ...closed, maxProperties: 1 }, quoted, "b"],
+	])("refuses a field removed from %s", (_name, before, now, args, field) => {
+		expect(refusal(before, now, args)).toContain(`no longer has ${JSON.stringify(field)}.`);
+	});
+
 	// Shapes that say too little to refuse by, one for each way the check leaves a value alone.
 	it.each<[string, Json, Json, Json]>([
-		["text sent for an object", at(point), at(pointX), { at: JSON.stringify(sent.at) }],
-		["a lone item sent for an array", at(list(point)), at(list(pointX)), sent],
+		["text where the field was a string before", at(text), at(pointX), { at: JSON.stringify(sent.at) }],
+		["text the current schema takes as a string", at(point), at(text), { at: JSON.stringify(sent.at) }],
+		["text a union branch takes", at(point), at({ anyOf: [text, pointX] }), { at: JSON.stringify(sent.at) }],
+		["an object where a list was one object before", at(point), at(list(pointX)), sent],
 		["a list whose schema has no type", at(list(point)), at({ items: pointX }), { at: [sent.at] }],
 		["a draft-07 tuple", at(list([point])), at(list([pointX])), { at: [{ x: "1" }, { y: "2" }] }],
 		["a nested object without a type", at(point), at({ properties: { x: text } }), sent],

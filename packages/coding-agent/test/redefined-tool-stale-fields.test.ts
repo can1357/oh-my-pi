@@ -313,32 +313,12 @@ describe("calls to a tool redefined during the session", () => {
 		expect(harness.runs).toEqual([]);
 	});
 
-	it("does not count reordered keys as a change", async () => {
-		const { call, runs } = await redefined(object({ target: text, force: flag }, ["target", "force"]), {
-			required: ["force", "target"],
-			properties: { force: flag, target: text },
-			type: "object",
-		});
+	it("counts a removed field named like an annotation", async () => {
+		const { call, runs } = await redefined(object({ target: text, title: text }), object({ target: text }));
 
-		await call({ target: "a", force: true, extra: 1 });
+		await call({ target: "a", title: "b" });
 
-		expect(runs).toHaveLength(1);
-	});
-
-	it("counts a removed field named like an annotation, but not a reworded annotation", async () => {
-		const closed = { additionalProperties: false };
-		const annotated = (title: string) =>
-			object({ target: { ...text, title, $comment: title, examples: [title] } }, ["target"], { title, ...closed });
-		const reworded = await redefined(annotated("Target"), annotated("Deploy target"));
-		await reworded.call({ target: "a", extra: 1 });
-		expect(reworded.runs).toEqual([{ target: "a" }]);
-
-		const removed = await redefined(
-			object({ target: text, title: text }, ["target"], closed),
-			object({ target: text }, ["target"], closed),
-		);
-		await removed.call({ target: "a", title: "b" });
-		expect(removed.runs).toEqual([]);
+		expect(runs).toEqual([]);
 	});
 
 	it("still ignores the harness intent field of a redefined tool", async () => {

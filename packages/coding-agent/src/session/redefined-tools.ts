@@ -4,6 +4,7 @@
  * real. Other tools are not checked: they may handle fields they do not declare.
  */
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { mcpToolRoute } from "../mcp/namespaces";
@@ -36,6 +37,30 @@ const declaredBy = ({ properties, additionalProperties }: Schema): unknown =>
 function isPlaceholder(value: unknown): boolean {
 	if (typeof value === "object") return value === null || Object.keys(value).length === 0;
 	return value === undefined || value === "" || value === "null";
+}
+
+/** `schema` with only what {@link findRemoved} descends into, so repair by it neither drops nor renames a field. */
+function containersOf(schema: unknown, isRoot = false): Schema {
+	if (!isPlain(schema)) return {};
+	const { type, properties, items } = schema;
+	if (type === "array") return { type, items: containersOf(items) };
+	if (type !== "object" && !(isRoot && type === undefined)) return {};
+	const fields = Object.entries(isRecord(properties) ? properties : {});
+	return {
+		type: "object",
+		properties: Object.fromEntries(fields.map(([name, field]) => [name, containersOf(field)])),
+	};
+}
+
+/** `args` in the shape argument repair gives them, with every field kept. */
+function repaired(name: string, args: unknown, now: Schema): unknown {
+	const tool = { name, description: "", parameters: containersOf(now, true) };
+	try {
+		return validateToolArguments(tool, { type: "toolCall", id: "", name, arguments: args as Schema });
+	} catch {
+		// A container of the wrong type: the call fails its own validation too.
+		return args;
+	}
 }
 
 /** Adds to `found` the path of each field sent in `value` that `shown` declares and `now` neither declares nor requires. */
@@ -103,7 +128,8 @@ export function staleCallRefusal(branch: readonly SessionEntry[], tool: AgentToo
 	const now = mcpInputSchemaOf(tool.parameters as object);
 	if (!isPlain(now)) return undefined;
 	const stale = new Set<string>();
-	for (const shown of shownDefinitions(branch, tool.name)) findRemoved(args, shown, now, stale);
+	const sent = repaired(tool.name, args, now);
+	for (const shown of shownDefinitions(branch, tool.name)) findRemoved(sent, shown, now, stale);
 	if (stale.size === 0) return undefined;
 	const required = [now.required ?? []].flat();
 	const listed = [...new Set([...Object.keys(declaredBy(now) as Schema), ...required])]
