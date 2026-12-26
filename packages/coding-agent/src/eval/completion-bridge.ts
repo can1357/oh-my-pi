@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
+import { isValidJsonSchema, validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -41,6 +42,7 @@ import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { Semaphore } from "../task/parallel";
 import type { ToolSession } from "../tools";
+import { formatAllValidationIssues } from "../tools/output-schema-validator";
 import { ToolError } from "../tools/tool-errors";
 import {
 	findRetryFallbackCandidates,
@@ -582,14 +584,26 @@ function responseText(response: AssistantMessage, schema: Record<string, unknown
 		return text;
 	}
 	const call = extractToolCall(response, STRUCTURED_TOOL_NAME);
-	if (call) return JSON.stringify(call.arguments);
+	if (call) return validatedStructuredText(call.arguments, schema);
 	const text = extractTextContent(response);
 	if (!text) throw new ToolError("completion() returned no structured response.");
+	let payload: unknown;
 	try {
-		return JSON.stringify(parseJsonPayload(text));
+		payload = parseJsonPayload(text);
 	} catch {
 		throw new ToolError("completion() did not return a structured response matching the schema.");
 	}
+	return validatedStructuredText(payload, schema);
+}
+
+function validatedStructuredText(value: unknown, schema: Record<string, unknown>): string {
+	const validation = isValidJsonSchema(schema) ? validateJsonSchemaValue(schema, value) : undefined;
+	if (validation && !validation.success) {
+		throw new ToolError(
+			`completion() returned a structured response that violates the schema: ${formatAllValidationIssues(validation.issues)}`,
+		);
+	}
+	return JSON.stringify(value);
 }
 
 /** Start a stateless completion and return its process-local handle immediately. */
