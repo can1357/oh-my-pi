@@ -26,6 +26,8 @@ import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
 import { type AnySetting, all, type Setting } from "../config/registry";
 import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
+import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgMnemopiExcludedDirectories } from "../mnemopi/settings";
 import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
@@ -75,7 +77,7 @@ export interface CfgChangeRequest {
 	value: string;
 	/** Persist to config.yml instead of scoping the change to the session. */
 	save: boolean;
-	/** Higher layer that will keep a `/save` from taking effect here (e.g. `project config`); absent when it applies. */
+	/** Layer or directory policy that keeps a write from taking effect here; absent when it applies. */
 	shadowedBy?: string;
 }
 
@@ -456,6 +458,8 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			value: formatValue(leaf, written),
 			save,
 		};
+		const excluded = leaf === cfgMemoryBackend && written === "mnemopi" && settings.isMnemopiExcluded();
+		if (excluded) request.shadowedBy = cfgMnemopiExcludedDirectories.id;
 		const settingUrl = `${CFG_URL_PREFIX}${leaf.id.replaceAll(".", "/")}`;
 		const saveUrl = `${settingUrl}/${CFG_SAVE_SEGMENT}`;
 		const finish = (
@@ -463,7 +467,8 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			shadow?: { layer: SettingProvenance; scope: Settings },
 			diverted?: { preset: string | undefined; entries: true | string[] },
 		): InternalWriteResult => {
-			const effective = shadow ? shown(leaf.get(shadow.scope)) : undefined;
+			const masked = excluded && outcome === "applied" && cfgMemoryBackend.get(settings) === "off";
+			const effective = shadow ? shown(leaf.get(shadow.scope)) : masked ? shown("off") : undefined;
 			const details: CfgWriteDetails = {
 				...request,
 				outcome,
@@ -488,13 +493,15 @@ export class CfgProtocolHandler implements ProtocolHandler {
 					presetEntries: Array.isArray(diverted?.entries) ? diverted.entries : undefined,
 					preset: diverted?.preset,
 					effective,
-					provenance: shadow ? PROVENANCE_LABELS[shadow.layer] : undefined,
+					provenance: shadow ? PROVENANCE_LABELS[shadow.layer] : request.shadowedBy,
 				})
 				.trim();
 			return { content: [{ type: "text", text }], details: { cfg: details } };
 		};
 
-		if (!save && Bun.deepEquals(previous, value)) return finish("unchanged");
+		// An excluded cwd masks a session selection that would take effect again on /move.
+		const undoMasked = leaf === cfgMemoryBackend && value === "off" && settings.ownOverrideValue(leaf) === "mnemopi";
+		if (!save && !undoMasked && Bun.deepEquals(previous, value)) return finish("unchanged");
 		// Refuse before prompting: approving a session change a non-fallback env var overrides is a no-op.
 		// A fallback env var yields to the override the write adds, so it does not shadow.
 		if (!save && !leaf.envFallback && shadowingLayer(leaf, settings, written, ABOVE_SESSION)) {

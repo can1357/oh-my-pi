@@ -731,18 +731,6 @@ function resolvePathScopedObjects(
 function configuredValue(merged: RawSettings, setting: AnySetting, cwd: string): unknown {
 	const value = getByPath(merged, setting.segments);
 	if (value === undefined || value === null) return undefined;
-	// Resolve before startup so tools, the prompt and cwd moves all see the same backend.
-	if (setting === cfgMemoryBackend && value === "mnemopi") {
-		const excluded = getByPath(merged, cfgMnemopiExcludedDirectories.segments);
-		if (Array.isArray(excluded)) {
-			for (const dir of excluded) {
-				if (typeof dir !== "string" || !dir.trim()) continue;
-				const root = normalizePathPrefix(dir);
-				// The launcher can canonicalize the cwd (e.g. /private/tmp to /tmp on macOS).
-				if (pathIsWithinLexical(root, cwd) || pathIsWithin(root, cwd, { throughMissing: true })) return "off";
-			}
-		}
-	}
 	return resolvePathScopedArray(setting, value, cwd) ?? value;
 }
 
@@ -1309,7 +1297,19 @@ export class Settings {
 	 * says is impossible (#13183).
 	 */
 	rawValue(setting: AnySetting): unknown {
-		return configuredValue(this.#mergedView(), setting, this.#cwd);
+		const value = configuredValue(this.#mergedView(), setting, this.#cwd);
+		// Resolve before startup so tools, the prompt and cwd moves all see the same backend.
+		if (setting === cfgMemoryBackend && value === "mnemopi" && this.isMnemopiExcluded()) return "off";
+		return value;
+	}
+
+	isMnemopiExcluded(): boolean {
+		return cfgMnemopiExcludedDirectories.get(this).some(dir => {
+			if (typeof dir !== "string" || !dir.trim()) return false;
+			const root = normalizePathPrefix(dir);
+			// The launcher can canonicalize the cwd (e.g. /private/tmp to /tmp on macOS).
+			return pathIsWithinLexical(root, this.#cwd) || pathIsWithin(root, this.#cwd, { throughMissing: true });
+		});
 	}
 
 	/**
@@ -1632,6 +1632,24 @@ export class Settings {
 	 * unsubscribe. Consumers observe settings through handles instead.
 	 */
 	onEffectiveChange(sources: readonly AnySetting[], listener: SettingChangeListener): () => void {
+		// A list edit can change the effective backend even in a child that pins its own backend.
+		if (sources.includes(cfgMemoryBackend)) {
+			const watchesList = sources.includes(cfgMnemopiExcludedDirectories);
+			if (!watchesList) sources = [...sources, cfgMnemopiExcludedDirectories];
+			const notify = listener;
+			let backend = cfgMemoryBackend.get(this);
+			listener = changed => {
+				if (changed === cfgMemoryBackend || changed === cfgMnemopiExcludedDirectories) {
+					const next = cfgMemoryBackend.get(this);
+					if (next !== backend) {
+						backend = next;
+						notify(cfgMemoryBackend);
+					}
+					if (changed === cfgMemoryBackend || !watchesList) return;
+				}
+				notify(changed);
+			};
+		}
 		for (const source of sources) (this.#changeListeners[source.slot] ??= new Set()).add(listener);
 		return () => {
 			for (const source of sources) this.#changeListeners[source.slot]?.delete(listener);

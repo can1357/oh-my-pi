@@ -413,6 +413,9 @@ describe("AgentSession memory backend lifecycle", () => {
 		await mkdir(path.join(root, "worker"), { recursive: true });
 		await symlink(root, tempDir.join("alias"), "junction");
 		const sibling = tempDir.join("scratch-project");
+		await mkdir(sibling);
+		const link = path.join(root, "outside");
+		await symlink(sibling, link, "junction");
 		const dbPath = tempDir.join("memory.db");
 		const agentDir = tempDir.join("agent");
 		await Bun.write(
@@ -430,7 +433,7 @@ describe("AgentSession memory backend lifecycle", () => {
 		expect(getMnemopiSessionState(current)).toBeUndefined();
 		expect(current.getAllToolNames()).not.toContain("recall");
 
-		for (const cwd of [sibling, root]) {
+		for (const cwd of [sibling, link, root]) {
 			const before = await memoryBeforeCwdMove(current);
 			current.sessionManager.setCwdWithoutRelocation(cwd);
 			await settings.reloadForCwd(cwd);

@@ -18,6 +18,8 @@ import { cfgAdvisorEnabled, cfgAdvisorSyncBacklog } from "@oh-my-pi/pi-coding-ag
 import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgBashPatterns } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgMnemopiExcludedDirectories } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import type { InternalWriteResult } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 
@@ -186,6 +188,24 @@ describe("CfgProtocolHandler", () => {
 			if (previous === undefined) delete Bun.env.SEARXNG_ENDPOINT;
 			else Bun.env.SEARXNG_ENDPOINT = previous;
 		}
+	});
+
+	it("reports a directory exclusion on memory writes and lets the session undo the masked selection", async () => {
+		const settings = Settings.isolated();
+		cfgMnemopiExcludedDirectories.override(settings, [settings.getCwd()]);
+		const asked = captureApproval(settings);
+		for (const url of ["cfg://memory/backend", "cfg://memory/backend/save"]) {
+			const result = await write(url, "mnemopi", settings);
+			expect(asked.at(-1)?.shadowedBy).toBe("mnemopi.excludedDirectories");
+			expect(result.details?.cfg?.effective).toBe('"off"');
+			expect(textOf(result)).toContain("mnemopi.excludedDirectories");
+			if (!url.endsWith("/save")) {
+				await write(url, "off", settings);
+				expect(settings.ownOverrideValue(cfgMemoryBackend)).toBe("off");
+			}
+		}
+		cfgMnemopiExcludedDirectories.clearOverride(settings);
+		expect(cfgMemoryBackend.get(settings)).toBe("mnemopi");
 	});
 
 	it("writes a record as a patch naming only the entries it changes", async () => {
