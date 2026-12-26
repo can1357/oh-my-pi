@@ -4357,7 +4357,7 @@ class WireClient:
             params["alternatives"] = alternatives
         if expected_leaf_id is not None:
             params["expectedLeafId"] = expected_leaf_id
-        return required(expect_object(self._command("predict_prompt", params), "predict_prompt"), "suggestions", array(decode_str), "predict_prompt")
+        return required(expect_object(self._command("predict_prompt", params, timeout=65), "predict_prompt"), "suggestions", array(decode_str), "predict_prompt")
 
     def btw(self, question: str, *, record_id: str | None = None, inject: bool | None = None) -> BtwHistoryRecord:
         """Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running."""

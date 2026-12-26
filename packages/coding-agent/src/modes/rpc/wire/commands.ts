@@ -445,6 +445,9 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		},
 		result: { suggestions: "string[]" },
 		unwrap: "suggestions",
+		// Server bounds the side turn by `composer.predictionTimeoutMs` (capped at 60 s for RPC);
+		// outlast that so the server's answer or timeout, not the client's, decides.
+		timeoutMs: 65_000,
 	},
 	{
 		name: "btw",

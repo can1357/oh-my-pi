@@ -333,19 +333,31 @@ they typed past it. Feedback tunes the engine's learned state.
 - `{ id?, type: "predict_prompt", alternatives?: boolean, expectedLeafId?: string }` → `data: { suggestions: string[] }`
 
 Predicts the user's likely next message(s) from the active session context via an
-ephemeral side turn that reuses the main session's prompt prefix and cache
-(omitting `tools: false` while still enforcing zero tool rounds), runs with
-`minimizeEffort: true`, and journals usage under `composer-prediction`.
+ephemeral `:side:` turn that preserves the main session's prompt prefix and tool
+catalog (omitting `tools: false` while still enforcing zero tool rounds), so
+providers that support turn-end side-turn caching can reuse the parent cache.
+When the active model declares `sideTurnCache: "never"`, `predict_prompt`
+returns `suggestions: []` without calling the model (matching TUI composer
+predictions). It runs with `minimizeEffort: true` and journals spend under
+`composer-prediction` with `usageOnly` (omitting completion payloads so RPC
+predictions are never restored as TUI ghost text).
 
 - `alternatives`: when `true`, returns up to four distinct suggestions (most likely first); otherwise returns at most one.
 - `expectedLeafId`: optional staleness guard; returns `suggestions: []` without calling the model when the session leaf no longer matches.
 
+The server bounds each prediction with `composer.predictionTimeoutMs` (capped at
+60 seconds over RPC), and the bundled clients/SDKs wait up to 65 seconds by
+default so the server's response or timeout decides.
+
 `predict_prompt` is dispatched concurrently like `predict_word`, so a slow
 prediction never blocks ordinary commands or prompts. A newer `predict_prompt`,
 any new input/abort/session-change command (`prompt`, `steer`, `follow_up`,
-`abort`, `new_session`, `switch_session`, `open_session`, `fork`,
-`navigate_tree`, `clear_context`, `compact`, etc.), `agent_start`, or shutdown
-cancels any in-flight prediction and causes it to return `suggestions: []`.
+`abort`, `abort_and_prompt`, `abort_and_deliver_queue`,
+`abort_and_restore_queue`, `resume`, `new_session`, `switch_session`,
+`open_session`, `branch`, `fork`, `navigate_tree`, `clear_context`, `compact`,
+`handoff`), an in-progress session transition, `agent_start`, shutdown, or stdin
+EOF cancels any in-flight prediction (and prevents new ones from starting
+during transitions or shutdown), causing it to return `suggestions: []`.
 
 ### Side questions
 

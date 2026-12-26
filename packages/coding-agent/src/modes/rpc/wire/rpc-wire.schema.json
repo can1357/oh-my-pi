@@ -843,7 +843,7 @@
 				"result": "PredictPromptResult",
 				"nullable": false,
 				"unwrap": "suggestions",
-				"timeoutMs": null,
+				"timeoutMs": 65000,
 				"completion": null,
 				"clientOmit": []
 			},

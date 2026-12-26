@@ -8134,7 +8134,7 @@ pub struct PredictPromptCommand {
 
 impl Command for PredictPromptCommand {
 	const NAME: &'static str = "predict_prompt";
-	const TIMEOUT_MS: Option<u64> = None;
+	const TIMEOUT_MS: Option<u64> = Some(65000);
 	type Output = Vec<String>;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {

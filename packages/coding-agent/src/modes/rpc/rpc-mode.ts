@@ -507,24 +507,6 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"abort_branch_summary",
 ]);
 
-const PROMPT_PREDICTION_CANCEL_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
-	"prompt",
-	"steer",
-	"follow_up",
-	"abort",
-	"abort_and_prompt",
-	"abort_and_deliver_queue",
-	"abort_and_restore_queue",
-	"resume",
-	"new_session",
-	"switch_session",
-	"open_session",
-	"fork",
-	"navigate_tree",
-	"clear_context",
-	"compact",
-]);
-
 /**
  * Dispatch a single parsed frame from the RPC input stream.
  *
@@ -616,6 +598,16 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 	fork: true,
 	open_session: true,
 };
+
+const PROMPT_PREDICTION_CANCEL_COMMANDS: ReadonlySet<string> = new Set<string>([
+	...Object.keys(USER_INPUT_TYPES),
+	...Object.keys(SESSION_CHANGE_TYPES),
+	"abort",
+	"abort_and_restore_queue",
+	"navigate_tree",
+	"compact",
+	"handoff",
+]);
 
 /**
  * Orders user input and decides whether an accepted frame is still wanted.
@@ -1848,7 +1840,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
-	const promptPredictor = new RpcPromptPredictor(session);
 	const btw = new RpcBtwController(session, output);
 	// Loop mode re-sends its prompt after each yield; an iteration abandoned while waiting re-checks settlement.
 	const loopController = new RpcLoopController(session, {
@@ -1946,8 +1937,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	let sessionChangesInProgress = 0;
+	// Shutdown request flag (wrapped in object to allow mutation with const)
+	const shutdownState = { requested: false };
+	let stdinClosed = false;
+	const promptPredictor = new RpcPromptPredictor(session, {
+		canPredict: () => sessionChangesInProgress === 0 && !shutdownState.requested && !stdinClosed,
+	});
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		promptPredictor.cancel();
 		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
 		const releaseSettle = settleWatcher.hold();
 		try {
@@ -1958,9 +1956,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
-
-	// Shutdown request flag (wrapped in object to allow mutation with const)
-	const shutdownState = { requested: false };
 
 	/**
 	 * Extension UI context that uses the RPC protocol.
@@ -2213,7 +2208,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			{ detachesRun }: { detachesRun: boolean },
 		): Promise<T> =>
 			withSessionChange(async () => {
-				promptPredictor.cancel();
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
@@ -2250,6 +2244,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
+			promptPredictor.cancel();
 			dictationBridge.dispose();
 		},
 		trackAgentInvokingMessage: task => {
@@ -3610,8 +3605,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
 	await inputRead;
 
-	// stdin closed — RPC client is gone. Fail pending side-channel requests
-	// first so active/queued commands can settle, then drain accepted work.
+	// stdin closed — RPC client is gone. Cancel predictions and fail pending
+	// side-channel requests first so active/queued commands can settle quickly,
+	// then drain accepted work.
+	stdinClosed = true;
+	promptPredictor.cancel();
 	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");

@@ -9496,7 +9496,7 @@ type PredictPromptCommand struct {
 // PredictPrompt sends "predict_prompt": Predict the user's likely next message from the current session context; returns an empty list when skipped, busy, stale, or cancelled.
 func (c Commands) PredictPrompt(ctx context.Context, p PredictPromptCommand) ([]string, error) {
 	var out PredictPromptResult
-	err := c.call(ctx, "predict_prompt", p, 0, &out)
+	err := c.call(ctx, "predict_prompt", p, 65*time.Second, &out)
 	return out.Suggestions, err
 }
 

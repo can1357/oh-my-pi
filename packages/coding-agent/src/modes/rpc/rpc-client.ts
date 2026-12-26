@@ -1380,11 +1380,16 @@ export class RpcClient {
 	 * Returns an empty array when skipped, busy, stale, or cancelled.
 	 */
 	async predictPrompt(options: { alternatives?: boolean; expectedLeafId?: string } = {}): Promise<string[]> {
-		const response = await this.#send({
-			type: "predict_prompt",
-			...(options.alternatives === undefined ? {} : { alternatives: options.alternatives }),
-			...(options.expectedLeafId === undefined ? {} : { expectedLeafId: options.expectedLeafId }),
-		});
+		// Server bounds the side turn by `composer.predictionTimeoutMs` (capped at 60 s for RPC);
+		// outlast that so the server's answer or timeout, not the client's, decides.
+		const response = await this.#send(
+			{
+				type: "predict_prompt",
+				...(options.alternatives === undefined ? {} : { alternatives: options.alternatives }),
+				...(options.expectedLeafId === undefined ? {} : { expectedLeafId: options.expectedLeafId }),
+			},
+			65_000,
+		);
 		return this.#getData<{ suggestions: string[] }>(response).suggestions;
 	}
 
