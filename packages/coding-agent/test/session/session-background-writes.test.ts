@@ -9,10 +9,12 @@ import { listRecentSessions, readSessionPaths } from "@oh-my-pi/pi-coding-agent/
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	backgroundSessionWritesSettled,
 	FileSessionStorage,
 	setBackgroundSessionWrites,
 	settleBackgroundSessionWritesIn,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	recordToolApprovalRequested,
 	recordToolApprovalResolved,
@@ -83,6 +85,72 @@ describe.skipIf(process.platform === "win32")("session writes in the background"
 		await saves;
 		expect(probesIn(file)).toEqual(["saved", "first", "second"]);
 		expect(manager.pendingSaves()).toBeUndefined();
+	});
+
+	describe("beside a title change", () => {
+		class TitleStorage extends FileSessionStorage {
+			/** Runs before a title slot update, which waits for it. */
+			before: (() => Promise<void>) | undefined;
+			/** Runs right after one, which does not wait for it. */
+			after: (() => Promise<void>) | undefined;
+			override async updateSessionTitle(filePath: string, update: SessionTitleUpdate): Promise<void> {
+				await this.before?.();
+				await super.updateSessionTitle(filePath, update);
+				void this.after?.();
+			}
+		}
+		const openWithTitleStorage = async (): Promise<TitleStorage> => {
+			await manager.close();
+			const storage = new TitleStorage();
+			manager = SessionManager.create(temp.path(), temp.path(), storage);
+			await manager.ensureOnDisk();
+			held = holdSessionWrites(temp.path());
+			return storage;
+		};
+		/** Whether `wait` is open once every promise that could settle has. */
+		const isPending = (wait: Promise<void>) =>
+			Promise.race([wait.then(() => false), setImmediate().then(() => true)]);
+
+		it("waits for the title after the queued line is saved", async () => {
+			const storage = await openWithTitleStorage();
+			const file = manager.getSessionFile()!;
+			const reached = Promise.withResolvers<void>();
+			const title = Promise.withResolvers<void>();
+			storage.before = () => {
+				reached.resolve();
+				return title.promise;
+			};
+			const rename = manager.setSessionName("Renamed", "user");
+			await reached.promise;
+			probe("during the rename");
+			const saves = manager.pendingSaves()!;
+			held!.release();
+			await backgroundSessionWritesSettled(file);
+			const saved = probesIn(file);
+			const pending = await isPending(saves);
+			title.resolve();
+			await Promise.all([saves, rename]);
+			expect(saved).toEqual(["during the rename"]);
+			expect(pending).toBe(true);
+		});
+
+		// The title counts as pending for a few microtasks after it was saved.
+		it("waits for a line queued just as the title is saved", async () => {
+			const storage = await openWithTitleStorage();
+			const early: number[] = [];
+			for (let ticks = 0; ticks < 20; ticks++) {
+				const recorded = Promise.withResolvers<{ saves: Promise<void> }>();
+				storage.after = async () => {
+					for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+					probe(`tick ${ticks}`);
+					recorded.resolve({ saves: manager.pendingSaves()! });
+				};
+				await manager.setSessionName(`Title ${ticks}`, "user");
+				const { saves } = await recorded.promise;
+				if (!(await isPending(saves))) early.push(ticks);
+			}
+			expect(early).toEqual([]);
+		});
 	});
 
 	/** Another session with one probe entry in its file. */

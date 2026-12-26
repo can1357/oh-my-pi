@@ -129,6 +129,68 @@ async fn no_match_correction_resends_verbatim() {
 }
 
 #[tokio::test]
+async fn a_multi_line_correction_keeps_every_line_and_resends_verbatim() {
+	for (before, find, rep, after) in [
+		// Each line drifted: all of them are corrected, not only the closest.
+		(
+			"\tlet a = one(1);\n\tlet b = two(2);\nend();\n",
+			"let a = one(9);\nlet b = two(9);\n",
+			"\tlet a = 1;\n\tlet b = 2;\n",
+			"\tlet a = 1;\n\tlet b = 2;\nend();\n",
+		),
+		// The fragment beside a `…` keeps the newline that joins them.
+		(
+			"let a = one(1);\nmid();\nend();\n",
+			"let a = one(9);\n…\nend();\n",
+			"let a = 1;\n…\nend();\n",
+			"let a = 1;\nmid();\nend();\n",
+		),
+		// A find that stops inside its last line leaves the rest of that line.
+		(
+			"let a = one(1);\nlet b = two(2); // keep\n",
+			"let a = one(9);\nlet b = two(2);",
+			"let a = 1;\nlet b = 2;",
+			"let a = 1;\nlet b = 2; // keep\n",
+		),
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", before);
+		let writer = DiskWriter::default();
+		let input = format!("@@:open a.ts\n@@:find\n{find}\n@@:rep\n{rep}\n").replace("\n\n", "\n");
+		let message = workspace
+			.apply_json(&json!({ "input": input }), &writer)
+			.await
+			.expect_err("the find drifted")
+			.to_string();
+		let input = copy_ready_payload(&message, "@@:open a.ts");
+		workspace
+			.apply_json(&json!({ "input": input }), &writer)
+			.await
+			.unwrap_or_else(|error| panic!("{input}\n{error}"));
+		assert_eq!(workspace.read("a.ts").unwrap(), after, "{message}");
+	}
+}
+
+#[tokio::test]
+async fn a_multi_line_find_with_no_single_close_match_gets_no_correction() {
+	for before in [
+		"let a = one(1);\nunrelated text\n",
+		"let a = one(1);\nlet b = two(2);\n\nlet a = one(1);\nlet b = two(2);\n",
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", before);
+		let input = "@@:open a.ts\n@@:find\nlet a = one(9);\nlet b = two(9);\n@@:rep\nx\n";
+		let message = workspace
+			.apply_json(&json!({ "input": input }), &DiskWriter::default())
+			.await
+			.expect_err("the find drifted")
+			.to_string();
+		assert!(!message.contains("@@:open a.ts"), "{message}");
+		assert!(message.contains("1: let a = one(1);"), "{message}");
+	}
+}
+
+#[tokio::test]
 async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "┌──────┐\n");

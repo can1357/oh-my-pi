@@ -92,7 +92,7 @@ import {
 	freeAgentIdForSpawn,
 	releaseLaunchAfter,
 } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
 import {
 	type CreateAgentSessionOptions,
@@ -4904,6 +4904,23 @@ function attachDrivingMonitor(monitor: SubagentRunMonitor, session: AgentSession
 	};
 }
 
+/**
+ * Aborts `monitor`'s run when the agent `ref` is killed. A kill (Agent Hub, a cancelled job) bypasses the run's
+ * caller signal, or reaches it only once the session is closed: lifecycle.release() detaches the session and
+ * publishes an `aborted` tombstone directly. Bridging that exact registry generation into the monitor settles the
+ * prompt race and the owning async task job promptly. Returns the unsubscribe.
+ */
+function abortRunOnKill(monitor: SubagentRunMonitor, ref: AgentRef): () => void {
+	const unsubscribe = AgentRegistry.global().onChange(event => {
+		if (event.type === "status_changed" && event.ref === ref && ref.status === "aborted") {
+			monitor.requestAbort("signal");
+		}
+	});
+	// Close the subscribe-after-read race with a kill that landed before this.
+	if (ref.status === "aborted") monitor.requestAbort("signal");
+	return unsubscribe;
+}
+
 /** The follow-up turn itself, on `live`, the subagent's revived local session. */
 async function driveFollowUpTurn(
 	options: FollowUpTurnOptions,
@@ -4989,8 +5006,10 @@ async function driveFollowUpTurn(
 	let releaseIrcWakes: (() => void) | undefined;
 	try {
 		let attemptUnsubscribe: (() => void) | undefined;
+		let killUnsubscribe: (() => void) | undefined;
 		try {
 			monitor.setActiveSession(session);
+			if (ref) killUnsubscribe = abortRunOnKill(monitor, ref);
 			// The batch monitor attaches per attempt; the hook below detaches before each
 			// backoff and reattaches for the retry, so the teardown always releases the
 			// current attempt — including when the drive rejects and no winning attempt
@@ -5043,6 +5062,7 @@ async function driveFollowUpTurn(
 			} catch {
 				// Ignore abort cleanup timeouts; the session stays adopted either way.
 			}
+			killUnsubscribe?.();
 			attemptUnsubscribe?.();
 			const active = monitor.takeActiveSession();
 			if (active) monitor.captureSalvage(active);
@@ -6431,20 +6451,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const bus = IrcBus.existing();
 			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
 			const runRef = registry.get(id);
-			if (runRef) {
-				// Agent Hub kills bypass this run's caller signal: lifecycle.release()
-				// detaches the session and publishes an `aborted` tombstone directly.
-				// Bridge that exact registry generation back into the monitor so the
-				// prompt race and owning async task job settle promptly.
-				registryAbortUnsubscribe = registry.onChange(event => {
-					if (event.type === "status_changed" && event.ref === runRef && event.ref.status === "aborted") {
-						monitor.requestAbort("signal");
-					}
-				});
-				// Close the subscribe-after-read race with a kill that landed while
-				// createAgentSession was returning.
-				if (runRef.status === "aborted") monitor.requestAbort("signal");
-			}
+			if (runRef) registryAbortUnsubscribe = abortRunOnKill(monitor, runRef);
 			// Todos are parent-owned bookkeeping and stripped from subagents —
 			// except under prewalk, whose plan nudge + todo gate require the
 			// subagent to commit its own todo list before the hand-off.
