@@ -41,7 +41,7 @@ afterEach(async () => {
 	publicOrigin?.stop(true);
 	publicOrigin = undefined;
 	await harness.dispose();
-});
+}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 async function daemon(): Promise<DaemonClient> {
 	const client = await daemonClient();

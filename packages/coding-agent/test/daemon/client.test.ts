@@ -41,7 +41,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	await harness.dispose();
-});
+}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 /** Read per call: the harness points `OMP_DAEMON_DIR` at its own dir. */
 function parentEnv(): Record<string, string> {
@@ -55,12 +55,6 @@ function parentEnv(): Record<string, string> {
 
 function shProc(script: string): ProcSpec {
 	return { application: SHELL, args: ["-c", script], env: parentEnv(), cwd: harness.dir, pty: false };
-}
-
-async function client() {
-	const connected = await daemonClient();
-	harness.track(connected.welcome.daemon.pid);
-	return connected;
 }
 
 /** Collects a child's stdout and resolves lines as they arrive. */
@@ -426,14 +420,16 @@ describe("daemon client", () => {
 
 	it.skipIf(process.platform === "win32")("starts the daemon outside the spawning process's tree", async () => {
 		// PPID-walking tree killers (`pgrep -P`) would otherwise take the shared daemon down with one session (#22618).
-		const { pid } = (await client()).welcome.daemon;
+		// The client's own start is the subject: the harness starts its daemon as a child of this process.
+		const { pid } = (await daemonClient()).welcome.daemon;
+		harness.track(pid);
 		const ppid = Process.fromPid(pid)?.ppid;
 		expect(ppid).toBeNumber();
 		expect(ppid).not.toBe(process.pid);
 	});
 
 	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {
-		const daemonPid = (await client()).welcome.daemon.pid;
+		const daemonPid = (await harness.client()).welcome.daemon.pid;
 		// Keeps the daemon from idling out while the shared client is replaced.
 		const keep = (await probeDaemon())!;
 		await closeDaemonClient();
@@ -503,7 +499,7 @@ describe("daemon client", () => {
 	});
 
 	it("rejects an aborted open and releases the lease its late answer grants", async () => {
-		const daemon = await client();
+		const daemon = await harness.client();
 		const key = "abort-open";
 		const controller = new AbortController();
 		const opening = daemon.open(
@@ -536,7 +532,7 @@ describe("daemon client", () => {
 	});
 
 	it("fires onReconnect and redelivers an unacked completion after the daemon is killed", async () => {
-		const daemon = await client();
+		const daemon = await harness.client();
 		const firstPid = daemon.welcome.daemon.pid;
 		let reconnects = 0;
 		const removeReconnect = daemon.onReconnect(() => {
@@ -573,7 +569,7 @@ describe("daemon client", () => {
 	});
 
 	it("tunnels bytes sent immediately after attach to a proc unit and its output back", async () => {
-		const daemon = await client();
+		const daemon = await harness.client();
 		const { unit } = await daemon.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "cat", proc: shProc("exec cat") });
 		harness.track(...unit.pids);
 		const tunnel = await daemon.attach(unit.id);

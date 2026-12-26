@@ -13,7 +13,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	await harness.dispose();
-});
+}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 describe("claimDaemonLaunch", () => {
 	it("admits one of many concurrent launchers", async () => {

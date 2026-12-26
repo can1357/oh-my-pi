@@ -63,7 +63,7 @@ let daemon: IsolatedDaemon;
 beforeAll(async () => {
 	daemon = await IsolatedDaemon.running();
 });
-afterAll(() => daemon.dispose());
+afterAll(() => daemon.dispose(), IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 beforeEach(() => {
 	agentDir = TempDir.createSync("omp-resume-continuation-agent-");
