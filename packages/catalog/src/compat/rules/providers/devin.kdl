@@ -44,9 +44,10 @@ provider "devin" {
 	// (`resource_exhausted`). It relays its upstream's image rules: Claude 600
 	// images, 10 MiB base64 each, 8,000 px edges (3,000 px past 20 images); GPT
 	// 1,500 images; Gemini counts images only against context. On Devin's own
-	// host the byte budget bounds 60 images; a custom baseUrl gets no byte
-	// clamp, so 40 images at the 500 KiB resize target (682,667 B base64 each,
-	// 27.3 MB in all) stay under the limit.
+	// host the byte budget bounds the official count (60; 80 for the Gemini 4
+	// lines below); a custom baseUrl gets no byte clamp, so 40 images at the
+	// 500 KiB resize target (682,667 B base64 each, 27.3 MB in all) stay under
+	// the limit.
 	image-count-budget 40
 	official-image-count-budget 60
 	inline-image-byte-budget 24000000
@@ -359,6 +360,17 @@ provider "devin" {
 			verified #true
 			tokens 1089
 		}
+	}
+	// Devin's own host took 80 snapcompact frames of Gemini 4 Hydrogen and Neon
+	// (snapcompact's own frame ceiling) and 72 of Carbon in one request; other
+	// Gemini lines were not tried past 60. The inline image byte budget still
+	// bounds the bytes, and a custom baseUrl keeps the provider's 40.
+	// residue: same ids as above, without Argon, which was not measured.
+	models "gemini-4-carbon" "gemini-4-carbon-low" "gemini-4-carbon-medium" "gemini-4-carbon-high" \
+		"gemini-4-neon" "gemini-4-neon-low" "gemini-4-neon-medium" "gemini-4-neon-high" "gemini-4-neon-xhigh" \
+		"gemini-4-hydrogen" "gemini-4-hydrogen-low" "gemini-4-hydrogen-medium" "gemini-4-hydrogen-high" \
+		"gemini-4-hydrogen-xhigh" {
+		official-image-count-budget 80
 	}
 	// residue: Gemini 2.5 Pro's legacy uid carries no model identity.
 	models "MODEL_GOOGLE_GEMINI_2_5_PRO" {

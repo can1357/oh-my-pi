@@ -7,6 +7,10 @@
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
+### Changed
+
+- Gemini 4 Carbon, Hydrogen and Neon on Devin's own host now carry up to 80 images per request (`official-image-count-budget`) instead of Devin's 60; other models keep their counts and a custom Devin base URL stays at 40 ([#21881](https://github.com/can1357/oh-my-pi/pull/21881) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
