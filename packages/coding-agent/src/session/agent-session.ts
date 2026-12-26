@@ -1138,6 +1138,16 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
+type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+> & {
+	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
+	keywordSource?: string;
+	queueChipText?: string;
+	queueOnly?: boolean;
+};
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -11380,10 +11390,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return cfgMagicKeywordsEnabled.get(this.settings) && cfgMagicKeyword[keyword].get(this.settings);
 	}
 
-	#createMagicKeywordNotices(text: string): CustomMessage[] {
-		const timestamp = Date.now();
+	#beginTurnBudget(text: string): void {
 		const turnBudget = parseTurnBudget(text);
 		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
+	}
+
+	#createMagicKeywordNotices(text: string): CustomMessage[] {
+		const timestamp = Date.now();
 		const keywordNotices: CustomMessage[] = [];
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
@@ -11811,6 +11824,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
+		if (!options?.synthetic) this.#beginTurnBudget(expandedText);
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
@@ -12042,28 +12056,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
@@ -12113,16 +12113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomPrompt<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options:
-			| (Pick<
-					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-			  > & {
-					queueChipText?: string;
-					queueOnly?: boolean;
-					onPromptQueued?: PromptOptions["onPromptQueued"];
-			  })
-			| undefined,
+		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
@@ -12144,12 +12135,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
 		if (skillDetails) {
-			keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
+			const args = skillDetails.args ?? "";
+			this.#beginTurnBudget(args);
+			keywordNotices = this.#createMagicKeywordNotices(args);
 			const sessionAgentNotice =
 				options?.queueOnly || this.isStreaming
 					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		} else if (options?.keywordSource !== undefined) {
+			keywordNotices = queuedNotices = this.#createMagicKeywordNotices(options.keywordSource);
 		}
 
 		if (options?.queueOnly || this.isStreaming) {
@@ -12311,7 +12306,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				// A rewritten request may have lost the word that its notice still carries.
+				const noticed = messages.some(m => m.role === "custom" && m.customType === "chillax-notice");
+				this.#models.applyChillax(noticed ? "chillax" : promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -12515,6 +12512,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
 		> & {
 			prependMessages?: AgentMessage[];
+			/** See {@link CustomPromptOptions}. */
+			keywordSource?: string;
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
@@ -12704,10 +12703,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-auto sessions are skipped. Never blocks the turn — failures fall
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
+			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
+			const effortText = isUserTurn ? expandedText : options?.keywordSource;
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
+			if (
+				this.isAutoThinking &&
+				effortText !== undefined &&
+				!relaxed &&
+				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
+			) {
+				await this.#models.applyAutoThinkingLevel(effortText, generation, options?.solutionSpace);
 				if (this.#promptGeneration !== generation) {
 					return false;
 				}

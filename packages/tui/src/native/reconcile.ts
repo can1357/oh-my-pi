@@ -164,7 +164,7 @@ interface Rec {
 	rawProps: unknown;
 	rawChildren: readonly UiNode[] | null;
 	revealN: number | undefined;
-	scrollN: number | undefined;
+	scrollN: number;
 	dirty: boolean;
 	childDirty: boolean;
 	/** The children marked dirty since the last visit, when they alone are to be visited (else all are scanned). */
@@ -646,7 +646,7 @@ export class Reconciler {
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
-			scrollN: undefined,
+			scrollN: 0,
 			dirty: true,
 			childDirty: false,
 			marked: undefined,
@@ -822,10 +822,7 @@ export class Reconciler {
 			this.#late.push(["reveal", rec.id, reveal.at]);
 		}
 		const scroll = node.scroll();
-		if (rec.scrollN === undefined) {
-			// A node that replaced a retired one starts from its request, as a new node does.
-			rec.scrollN = scroll?.n ?? 0;
-		} else if (scroll && scroll.n !== rec.scrollN) {
+		if (scroll && scroll.n !== rec.scrollN) {
 			const steps = Math.min(MAX_SCROLL_STEPS, scroll.n - rec.scrollN);
 			rec.scrollN = scroll.n;
 			if (steps > 0 && this.#env.hasFeature("scroll"))
@@ -1214,7 +1211,7 @@ export class Reconciler {
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
-			scrollN: undefined,
+			scrollN: 0,
 			dirty: false,
 			childDirty: false,
 			marked: undefined,
@@ -1241,9 +1238,8 @@ export class Reconciler {
 		rec.node = node;
 		rec.rawProps = undefined;
 		rec.rawChildren = null;
-		// The replacement reveals when its request differs from the one this record last had: a
-		// node rebuilt with the same request (every re-render of it) leaves the scroll alone.
-		rec.scrollN = undefined;
+		// The replacement reveals or scrolls when its request differs from the one this record last had:
+		// a node rebuilt with the same request (every re-render of it) leaves the scroll alone.
 		this.#byNode.set(node, rec);
 		// A settled block is republished by this pass's visit, which describes and watches it afresh.
 		rec.stop = null;

@@ -3476,6 +3476,10 @@ function applyToolSchemaFlavor(
 		// `toolWireSchema` emits for open fields (issue #5914).
 		case "grammar":
 			return sanitizeSchemaForGrammar(parameters);
+		// Tool arguments are always an object, so the added `type` admits the
+		// same calls; the root union stays as the per-variant constraint.
+		case "typed-root":
+			return parameters.type === undefined ? { type: "object", ...parameters } : parameters;
 		default:
 			return parameters;
 	}
@@ -3488,10 +3492,13 @@ function convertTools(
 ): BuiltOpenAICompletionTools {
 	const rejectRootObjectUnion = compat.rejectRootObjectUnion;
 	const adaptedTools = tools.map(tool => {
-		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false;
 		const baseParameters = rejectRootObjectUnion
 			? flattenExclusiveRequiredRootUnion(toolWireSchema(tool))
 			: toolWireSchema(tool);
+		// A root union typed as object has no strict form: strict mode requires
+		// every object to list its properties and close, which would admit only `{}`.
+		const typesRoot = compat.toolSchemaFlavor === "typed-root" && baseParameters.type === undefined;
+		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false && !typesRoot;
 		const adapted = adaptSchemaForStrict(baseParameters, strict);
 		return {
 			tool,
