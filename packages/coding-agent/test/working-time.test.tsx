@@ -68,6 +68,25 @@ describe("the last prompt a run took", () => {
 		expect(session.lastPromptAt).toBeUndefined();
 	});
 
+	it("does not restart when the run takes a queued directive the user did not type", async () => {
+		const seen: (number | undefined)[] = [];
+		const session = sessionWith(
+			[
+				async () => {
+					setSystemTime(START + 5 * MINUTE);
+					// As an approved plan is queued behind a running turn.
+					await session.followUp("execute the plan", undefined, { synthetic: true });
+				},
+				() => void seen.push(session.lastPromptAt),
+			],
+			{},
+		);
+		await session.prompt("first");
+		await session.waitForRunEnd();
+
+		expect(seen).toEqual([START]);
+	});
+
 	it("restarts when the run takes a request spoken in a /live call", async () => {
 		const seen: (number | undefined)[] = [];
 		const session = sessionWith(

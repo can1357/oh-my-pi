@@ -14,6 +14,7 @@
 - The unlabelled widget figure beside the job count is gone ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 - Stopping a running job in Background jobs (`x` or the tab's ×) now asks first, with Keep running preselected ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, the time beside `Working…` counts from the last prompt the run took instead of the run's start, and adds the run's own time (`run 2h 23m`) once that is at least a minute older
+- Replies to `/guided-goal` and `/ratchet` show their turn time in the usage line, counted from when you sent the command
 
 ### Fixed
 

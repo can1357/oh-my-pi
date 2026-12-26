@@ -646,6 +646,8 @@ export interface FollowUpOptions {
 	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
+	/** Whether a synthetic follow-up is a deliberate user action, such as a typed command's kickoff. */
+	userInitiated?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */

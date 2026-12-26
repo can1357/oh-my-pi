@@ -6116,7 +6116,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, ...(richText ? { richText } : {}) };
+			const options = { synthetic: true, userInitiated: true, ...(richText ? { richText } : {}) };
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
 			} else {

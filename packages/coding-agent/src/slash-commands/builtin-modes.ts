@@ -755,15 +755,16 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
+			const options = { synthetic: true, userInitiated: true };
 			if (session.isStreaming) {
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, options);
 				return;
 			}
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				await session.prompt(armed.kickoff, images ? { ...options, images } : options);
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, options);
 			}
 		},
 	},

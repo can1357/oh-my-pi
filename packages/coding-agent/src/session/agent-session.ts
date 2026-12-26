@@ -13057,11 +13057,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "developer",
 			content,
 			attribution: options.attribution ?? "agent",
-			timestamp: Date.now(),
+			timestamp: submittedAt,
 			// Run-initiating synthetic prompt (e.g. approved-plan execution queued
 			// behind a busy turn): replay uses the marker to clear the preceding
 			// user's prompt anchor, matching the live agent_start clear.
 			synthetic: true,
+			userInitiated: options.userInitiated === true ? true : undefined,
 		};
 		this.agent.followUp(directive);
 		options.onPromptQueued?.([directive]);

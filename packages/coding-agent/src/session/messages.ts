@@ -1667,9 +1667,10 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
 
 /**
  * A message that gives a session new work, which the working row's time counts from: the user's
- * prompt, steer, continue or spoken `/live` request (sent as the agent's) and, for a subagent, its
- * assignment or a message from its parent.
- * Results, notices, reminders and an executor's own steers (`steering` without `parentIrc`) are not.
+ * prompt, steer, continue, typed command with a hidden kickoff (`/guided-goal`, `/ratchet`) or spoken
+ * `/live` request (sent as the agent's) and, for a subagent, its assignment or a message from its parent.
+ * Results, notices, reminders, an approved plan's directive (the user answered a review, they sent no
+ * prompt) and an executor's own steers (`steering` without `parentIrc`) are not.
  */
 export function isRunPrompt(message: AgentMessage, subagent: boolean): boolean {
 	if (message.role === "developer") return message.synthetic === true && message.userInitiated === true;

@@ -4,7 +4,7 @@
  * whatever else takes it down: the paused prompt's own submission returning, an error, or a
  * maintenance step such as `/wt`. A gap the run did not yield in gets no wait label.
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -12,6 +12,7 @@ import type { EventController } from "../src/modes/controllers/event-controller"
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../src/thread/remote-agent-session";
 import { cfgDisplayWorkingTime } from "../src/modes/settings";
+import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { assistantMessage } from "./helpers/tcodingagen17";
@@ -35,6 +36,7 @@ describe("InteractiveMode live working label", () => {
 		},
 	});
 	afterEach(async () => {
+		setSystemTime();
 		jobGate.resolve("done");
 		jobs.cancelAll();
 		await jobs.dispose();
@@ -124,6 +126,53 @@ describe("InteractiveMode live working label", () => {
 		const guest = spyOn(h.mode, "collabGuest", "get").mockReturnValue({ state } as typeof h.mode.collabGuest);
 		expect(times()).toEqual([start + 2_000_000, start + 1_000_000]);
 		guest.mockRestore();
+	});
+
+	it.each([
+		["/guided-goal ship the release", "streams"],
+		["/guided-goal ship the release", "waits on a job"],
+		["/ratchet speed up the parser", "streams"],
+		["/ratchet speed up the parser", "waits on a job"],
+	])("restarts the time when a run takes %s typed while it %s", async (command, state) => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		// What `/ratchet` asks of the session before it sends its kickoff.
+		const enabled = h.session.getEnabledToolNames();
+		spyOn(h.session, "getEnabledToolNames").mockReturnValue([...enabled, "eval", "task"]);
+		spyOn(h.session, "getEvalPreludes").mockReturnValue([{ name: "ratchet", documentation: "hillclimb" }] as never);
+		const start = Date.now();
+		const typedAt = start + 2 * 3_600_000;
+		setSystemTime(start);
+		const type = async () => {
+			setSystemTime(typedAt);
+			await executeBuiltinSlashCommand(command, { ctx: h.mode });
+		};
+		const taken = Promise.withResolvers<void>();
+		h.session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "user") taken.resolve();
+		});
+		mock = createMockModel({
+			responses: [
+				async () => {
+					await taken.promise;
+					if (state === "streams") await type();
+					return { content: ["job started"] };
+				},
+				{ content: ["on it"] },
+			],
+		});
+		// The job keeps the run open after each answer.
+		jobs.register("bash", "sleep 150", async () => await jobGate.promise);
+		await h.session.prompt("start the long job");
+		await h.session.waitForIdle();
+		if (state !== "streams") {
+			expect(shownTimes()).toEqual([start, undefined]);
+			await type();
+			await h.session.waitForIdle();
+		}
+		await h.mode.eventController.runSerialized(async () => {});
+
+		expect(mock.calls).toHaveLength(2);
+		expect(shownTimes()).toEqual([typedAt, start]);
 	});
 
 	it.each(["as its event arrives", "while the focus replay draws it"] as const)(
