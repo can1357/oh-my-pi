@@ -131,6 +131,10 @@
 - Turn off the new `aside.holdLatest` setting to keep every mid-turn aside in the transcript where you sent its message, rather than the latest one at the bottom.
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes ([#22748](https://github.com/can1357/oh-my-pi/pull/22748) by [@m4ul3r](https://github.com/m4ul3r)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes

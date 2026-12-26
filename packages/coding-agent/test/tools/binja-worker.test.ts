@@ -5,12 +5,18 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { binjaPythonDir, locateBinjaInstall } from "@oh-my-pi/pi-coding-agent/binja/install";
 import { BINJA_PROBE, BINJA_PROBE_TIMEOUT_MS, buildBinjaEnv } from "@oh-my-pi/pi-coding-agent/binja/runtime";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DISASM_BACKENDS, type WorkerRuntime } from "@oh-my-pi/pi-coding-agent/disasm/backend";
+import { createDsmPrelude, releaseDsmReferences } from "@oh-my-pi/pi-coding-agent/disasm/prelude-definition";
 import type { DatabaseLocation } from "@oh-my-pi/pi-coding-agent/disasm/store";
 import { DisasmWorker, type WorkerRequestOptions } from "@oh-my-pi/pi-coding-agent/disasm/supervisor";
+import { resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { acquireFileLock, TempDir } from "@oh-my-pi/pi-utils";
-import { waitFor } from "../fixtures/daemon-harness";
+import { acquireFileLock, getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const BACKEND = DISASM_BACKENDS.binja;
 /** A small dynamically linked ELF: analysis takes well under a second. */
@@ -341,8 +347,9 @@ missing`;
 			expect(worker.needsSave).toBe(false);
 			// No input file sits beside an in-place database: it reports the digests of the file it was created from.
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
-			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 2)).toEqual([
+			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 3)).toEqual([
 				expect.stringMatching(new RegExp(`^// omp_kept @ 0x${edited[0]}-0x[0-9a-f]+$`)),
+				"/// omp note",
 				"int32_t omp_kept(int32_t a, char* b)",
 			]);
 			const persisted = await exec(
@@ -363,6 +370,139 @@ missing`;
 			// Patched bytes do not change them: they stay the analyzed file's.
 			expect((await exec(worker, "bv.write(bv.start + 0x40, b'\\x90')")).error).toBeNull();
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"preserves entry documentation when both JS and Python eval write a local note at the entry",
+		async () => {
+			await using daemon = await IsolatedDaemon.create();
+			const previous = getAgentDir();
+			const sessionId = `binja-scopes-${crypto.randomUUID()}`;
+			const session = toolSession({
+				cwd: tmp.path(),
+				settings: Settings.isolated({ "disassembler.backend": "binja", "binja.python": runtime?.pythonPath }),
+			});
+			const prelude = createDsmPrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			const readEntry = JSON.stringify("f = func('_start'); (f.comment, f.get_comment_at(f.start))");
+			await Bun.write(tmp.join("sample"), Bun.file(INPUT));
+			setAgentDir(daemon.dir);
+			try {
+				const js = await executeJs(
+					`const db = await dsm.open("sample");
+try {
+    await db.comment("_start", "documentation");
+    await db.comment("_start", "JS note", { scope: "local" });
+    print((await db.exec(${readEntry})).value);
+} finally { await db.close(); }`,
+					{ cwd: session.cwd, sessionId, session },
+				);
+				expect(js.exitCode, js.output).toBe(0);
+				expect(js.output).toContain("('documentation', 'JS note')");
+				const py = await executePython(
+					`db = await dsm.open("sample")
+try:
+    await db.comment("_start", "Python note", scope="local")
+    print((await db.exec(${readEntry}))["value"])
+finally:
+    await db.close()`,
+					{ cwd: session.cwd, sessionId, toolSession: session, kernelMode: "per-call" },
+				);
+				expect(py.exitCode, py.output).toBe(0);
+				expect(py.output).toContain("('documentation', 'Python note')");
+			} finally {
+				setAgentDir(previous);
+				await releaseDsmReferences(session);
+				await resetVmContext(sessionId);
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"edits and clears only the selected comment scope, including at a function entry",
+		async () => {
+			const { worker, reopen } = await store();
+			expect(worker.info.scopedComments).toBe(true);
+			const target = "_start";
+			const readEntry = [
+				"f = func('_start')",
+				"f.comment, f.get_comment_at(f.start), bv.get_comment_at(f.start)",
+			].join("\n");
+			await worker.request("comment", { target, scope: "global", text: "view" });
+			await worker.request("comment", { target, scope: "local", text: "instruction" });
+			await worker.request("comment", { target, text: "documentation" });
+			expect((await exec(worker, readEntry)).value).toBe("('documentation', 'instruction', 'view')");
+			await worker.request("comment", { target, scope: "function", text: "first line\n\nsecond line" });
+			const text = await view(worker, "pseudocode", target);
+			expect(text.split("\n").slice(1, 4)).toEqual(["/// first line", "///", "/// second line"]);
+			await worker.request("comment", { target, scope: "function", text: "" });
+			expect(await view(worker, "pseudocode", target)).not.toContain("first line");
+			expect((await exec(worker, readEntry)).value).toBe("('', 'instruction', 'view')");
+			const changed = await exec(
+				worker,
+				[
+					"comment('_start', 'updated')",
+					"comment('_start', '', scope='local')",
+					"inside = f.start + bv.get_instruction_length(f.start)",
+					"comment(inside, 'second instruction')",
+					"data = bv.sections['.data'].start",
+					"comment(data, 'data note')",
+					"f.get_comment_at(inside), bv.get_comment_at(data)",
+				].join("\n"),
+			);
+			expect(changed.error).toBeNull();
+			expect(changed.value).toBe("('second instruction', 'data note')");
+			expect((await exec(worker, readEntry)).value).toBe("('updated', '', 'view')");
+			await worker.request("comment", { target, scope: "function", text: "final" });
+			await worker.request("comment", { target, scope: "global", text: "" });
+			await expect(worker.request("comment", { target, scope: "both", text: "bad" })).rejects.toThrow(/scope/);
+			expect((await exec(worker, "comment(inside, 'bad', scope='function')")).error).toContain("function entry");
+			expect((await exec(worker, "comment(data, 'bad', scope='local')")).error).toContain("containing");
+			await finish(worker, true);
+			const saved = await reopen();
+			expect((await exec(saved, readEntry)).value).toBe("('final', '', '')");
+			await finish(saved);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(!cc || process.arch !== "x64")(
+		"reads and clears a local note on code two functions share, whichever Binary Ninja lists first",
+		async () => {
+			if (!cc) throw new Error("no C compiler on PATH");
+			const src = tmp.join("src");
+			const branch = (name: string, register: string, value: number) =>
+				`".type ${name}, @function\\n${name}: test %${register}, %${register}\\n je .Lshared\\n mov $${value}, %eax\\n ret\\n.size ${name}, .-${name}\\n"`;
+			await Bun.write(
+				path.join(src, "shared.c"),
+				`int main(void) { return 0; }
+__asm__(".text\\n" ${branch("left", "edi", 1)} ${branch("right", "esi", 2)}
+	".Lshared: mov $3, %eax\\n add $4, %eax\\n ret\\n");
+`,
+			);
+			await $`${cc} -O0 -o shared shared.c`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "shared"));
+			const setup = await exec(
+				worker,
+				`starts = lambda name: {block.start for block in func(name).basic_blocks}
+shared, = starts('left') & starts('right')
+print(hex(shared))`,
+			);
+			expect(setup.error).toBeNull();
+			const target = setup.output.trim();
+			await worker.request("comment", { target, text: "note" });
+			// Reopening the database can reverse this order.
+			await exec(
+				worker,
+				"listed = bv.get_functions_containing\nbv.get_functions_containing = lambda ea: list(listed(ea))[::-1]",
+			);
+			expect((await exec(worker, "func(shared).get_comment_at(shared)")).value).toBe("'note'");
+			await worker.request("comment", { target, text: "" });
+			expect((await exec(worker, "[f.name for f in listed(shared) if f.get_comment_at(shared)]")).value).toBe("[]");
 			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
@@ -472,14 +612,16 @@ missing`;
 		async () => {
 			const { worker } = await store();
 			const skip = [
+				"comment('_start', 'startup documentation')",
 				"from binaryninja.enums import FunctionAnalysisSkipOverride",
 				"func('_start').analysis_skip_override = FunctionAnalysisSkipOverride.AlwaysSkipFunctionAnalysis",
 				"wait_analysis()",
 			].join("\n");
 			expect((await exec(worker, skip)).error).toBeNull();
 
-			const [header, reason, ...body] = (await view(worker, "pseudocode", "_start")).split("\n");
+			const [header, doc, reason, ...body] = (await view(worker, "pseudocode", "_start")).split("\n");
 			expect(header).toStartWith("// _start @ 0x");
+			expect(doc).toBe("/// startup documentation");
 			expect(reason).toContain("AlwaysSkipReason");
 			expect(body.join("\n")).toBe(await view(worker, "asm", "_start"));
 			await finish(worker);
