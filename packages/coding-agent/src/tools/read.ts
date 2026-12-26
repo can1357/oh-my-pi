@@ -44,7 +44,6 @@ import {
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
-import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { McpResourceNotFoundError } from "../internal-urls/mcp-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
@@ -117,6 +116,7 @@ import {
 } from "./path-utils";
 import { type LineRange } from "./line-ranges";
 import { resolveArchiveReadPath } from "./read-archive-path";
+import { getReadDocTopics } from "./read-doc-topics";
 import {
 	appendReadBoundsNotice,
 	appendReadNotice,
@@ -1655,15 +1655,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * `help://read/urls`: internal-URL grammar the system prompt's one-line entries leave out.
 	 */
 	docTopics(): Record<string, string> {
-		return {
-			sources: prompt.render(readSourcesDoc, {
-				BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
-			}),
-			urls: InternalUrlRouter.instance()
-				.reference()
-				.map(line => `- ${line}`)
-				.join("\n"),
-		};
+		return getReadDocTopics(this.session.settings, InternalUrlRouter.instance().reference());
 	}
 	readonly parameters = readSchema;
 	readonly strict = true;
