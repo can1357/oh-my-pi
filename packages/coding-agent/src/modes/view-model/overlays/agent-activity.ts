@@ -139,6 +139,14 @@ export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = D
 			source: "live",
 		});
 	}
+	const status =
+		progress.status === "completed"
+			? "success"
+			: progress.status === "failed"
+				? "error"
+				: progress.status === "aborted"
+					? "aborted"
+					: "pending";
 	rows.push({
 		id: `live:${progress.id}:lifecycle`,
 		agentId: progress.id,
@@ -146,14 +154,7 @@ export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = D
 		kind: "lifecycle",
 		title: progress.status ?? "running",
 		summary: progress.assignment ?? progress.task ?? progress.description ?? "Agent activity",
-		status:
-			progress.status === "completed"
-				? "success"
-				: progress.status === "failed"
-					? "error"
-					: progress.status === "aborted"
-						? "aborted"
-						: "pending",
+		status,
 		source: "live",
 	});
 	const response = activityOneLine((progress.recentOutput ?? []).join(" "));
@@ -165,7 +166,7 @@ export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = D
 			kind: "response",
 			title: "Response",
 			summary: response,
-			status: progress.status === "failed" ? "error" : progress.status === "aborted" ? "aborted" : "pending",
+			status,
 			source: "live",
 		});
 	}
