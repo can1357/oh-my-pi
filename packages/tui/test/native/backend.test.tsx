@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import {
 	createSurface,
 	For,
@@ -27,7 +27,7 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
-import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
+import type { TspEvent, TspFrame, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
 
 interface Harness {
@@ -1817,5 +1817,73 @@ describe("native events", () => {
 			["text", "main/0", "replace", "A"],
 			["text", "main/1", "replace", "B"],
 		]);
+	});
+});
+
+describe("an elapsed start time", () => {
+	afterEach(() => {
+		setSystemTime();
+	});
+
+	it("goes out as its age at each send, never as `at`, and alone sends nothing again", async () => {
+		setSystemTime(1_000_000);
+		const tone = signal("a");
+		const h = await mount(() => ({
+			main: <elapsed key="t" at={700_000} role={tone} format="ago" />,
+		}));
+		const sent = () => h.doc().nodes.get("main/t")?.p;
+		expect(sent()).toMatchObject({ age: 300_000, format: "ago" });
+		expect(sent()).not.toHaveProperty("at");
+		setSystemTime(1_060_000);
+		expect(h.run(() => tone.set("b"))).toEqual([["set", "main/t", { role: "b" }]]);
+		// A host clock set back past the start: now, not the future.
+		setSystemTime(600_000);
+		const early = await mount(() => ({ main: <elapsed key="t" at={700_000} format="ago" /> }));
+		expect(early.doc().nodes.get("main/t")?.p).toMatchObject({ age: 0 });
+	});
+
+	it("ages to the frame that carries it when a split reconciliation waits for the terminal", async () => {
+		setSystemTime(1_000_000);
+		const logged: TspFrame[] = [];
+		const filled = signal(false);
+		const start = signal(100_000);
+		const block = "x".repeat(400 * 1024);
+		const kept = (
+			<row key="kept">
+				<elapsed key="t" at={start} format="ago" />
+			</row>
+		);
+		// Too large to share a frame, so it is already encoded when the frame before it goes out.
+		const nested = (
+			<col key="nested">
+				<elapsed key="t" at={940_000} format="ago" />
+				<text>{block}</text>
+			</col>
+		);
+		const [b, c] = ["b", "c"].map(key => <text key={key}>{block}</text>);
+		const h = await mount(
+			() => ({ main: () => (filled() ? [nested, b, c, kept] : [kept]) }),
+			{ credits: 1, autoAck: false },
+			{ onFrame: frame => logged.push(frame) },
+		);
+		h.tern.ackAll();
+		h.settle();
+		const before = h.frames();
+		h.run(() => {
+			filled.set(true);
+			start.set(200_000);
+		});
+		expect(h.frames()).toBe(before + 1);
+		// A hidden pane acknowledges nothing: each further batch waits for the credits to reset.
+		for (let batch = 0; batch < 2; batch++) {
+			setSystemTime(Date.now() + STALLED_ACK_MS);
+			h.clock.advance(STALLED_ACK_MS);
+			h.settle();
+		}
+		expect(h.frames()).toBe(before + 3);
+		expect(h.doc().nodes.get("main/nested/t")?.p).toEqual({ age: 70_000, format: "ago" });
+		expect(h.doc().nodes.get("main/kept/t")?.p).toEqual({ age: 810_000, format: "ago" });
+		// The debug log holds what was sent, not what was queued.
+		expect(logged).toEqual(h.tern.frames);
 	});
 });

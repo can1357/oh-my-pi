@@ -75,7 +75,8 @@ describe("usage row turn elapsed", () => {
 			turnElapsedMs: 60_000,
 			items: ALL_USAGE,
 		});
-		expect(metrics.slice(0, 2)).toEqual([{ value: "2026-01-02 03:04:05" }, { value: TURN_ELAPSED_LABEL }]);
+		expect(metrics[0]?.value).toMatch(/^2026-01-02 03:04:05 \S+$/);
+		expect(metrics[1]).toEqual({ value: TURN_ELAPSED_LABEL });
 		expect(metrics).toContainEqual({ icon: "icon.time", value: "6.7s" });
 	});
 

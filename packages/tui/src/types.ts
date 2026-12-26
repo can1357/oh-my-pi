@@ -70,6 +70,15 @@ export interface MdAttributes {
 	prepared?: Reactive<boolean | undefined>;
 }
 
+/** `elapsed` attributes that never travel as props. */
+export interface ElapsedAttributes {
+	/**
+	 * When it started (epoch ms), in place of `age`: natively the age goes out as of each send, so a resend never
+	 * looks new; terminal rows count on from it.
+	 */
+	at?: Reactive<number | undefined>;
+}
+
 /** Attributes of a lowercase tag: its props, each possibly reactive, plus {@link NodeAttributes}. */
 export type KindAttributes<P> = { [Name in keyof P]?: Reactive<P[Name]> } & NodeAttributes;
 
@@ -86,6 +95,7 @@ export declare namespace JSX {
 	type IntrinsicElements = { [K in Exclude<TspKind, "overlay">]: KindAttributes<TspProps<K>> } & {
 		overlay: KindAttributes<Omit<TspProps<"overlay">, "anchor">> & OverlayAttributes;
 		md: KindAttributes<TspProps<"md">> & MdAttributes;
+		elapsed: KindAttributes<TspProps<"elapsed">> & ElapsedAttributes;
 		canvas: Omit<KindAttributes<CanvasProps>, "paint" | "onMouse"> & Pick<CanvasProps, "paint" | "onMouse">;
 	};
 }

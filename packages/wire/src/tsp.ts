@@ -741,7 +741,11 @@ export interface TspElapsedProps {
 	age: number;
 	/** Freeze at this many milliseconds. */
 	stopped?: number;
-	format?: "short" | "clock";
+	/**
+	 * `ago`: a past moment in the viewer's own time zone (`5m ago`, `14:32`); needs the terminal feature `ago`.
+	 * A Tern window without it draws `short`, a running timer.
+	 */
+	format?: "short" | "clock" | "ago";
 }
 export interface TspProgressProps {
 	/** 0–1, or null for indeterminate. */

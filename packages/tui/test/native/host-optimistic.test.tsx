@@ -12,6 +12,7 @@ import {
 	type Host,
 	type HostOptions,
 	nativeRendering,
+	pinnedNativeFeature,
 	type Surface,
 	signal,
 	startHost,
@@ -118,6 +119,19 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		]);
 		expect(h.out()).toBe(before);
 		expect(before).not.toContain("\x1b[?1049h");
+	});
+
+	it("keeps a row's form when an older window joining takes its feature away; new rows follow", async () => {
+		const reply = { r: "hello", v: 1, term: "tern", kinds: ["col", "text"] };
+		const h = await start(TERN);
+		const drawn = pinnedNativeFeature("ago");
+		expect(drawn()).toBe(false);
+		h.feed(encodeTspJson("r", { ...reply, features: ["ago"] }) + DA1.repeat(3));
+		await Bun.sleep(5);
+		expect(drawn()).toBe(true);
+		h.feed(encodeTspJson("e", { ev: "features", features: [] }));
+		await Bun.sleep(5);
+		expect([drawn(), pinnedNativeFeature("ago")()]).toEqual([true, false]);
 	});
 
 	it("renders natively before the hello reply and stays native once it arrives", async () => {
