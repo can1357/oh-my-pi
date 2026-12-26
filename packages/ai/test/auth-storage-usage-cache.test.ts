@@ -510,6 +510,123 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 		expect(calls).toBe(2);
 	});
 
+	/** A provider that refuses every token but `token`, and counts the probes each token got. */
+	function refusingAllBut(token: string) {
+		const probes: string[] = [];
+		const provider = fakeProvider("anthropic", async params => {
+			const sent = params.credential.accessToken ?? "";
+			probes.push(sent);
+			if (sent !== token) throw new ProviderHttpError("forbidden", 403);
+			return makeReport(params.credential.email ?? "");
+		});
+		return { provider, probesOf: (sent: string) => probes.filter(probe => probe === sent).length };
+	}
+
+	it.each([
+		[0, 60],
+		[0.5, 67.5],
+	])("asks a rejected login again after an hour, never sooner (jitter %d: %d minutes)", async (jitter, minutes) => {
+		const start = 1_800_000_000_000;
+		let now = start;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Math, "random").mockReturnValue(jitter);
+		const { provider, probesOf } = refusingAllBut("oat-1");
+		const rows = [1, 2].map(id => oauthRow(id, `${id}@example.com`, now + 7 * 86_400_000));
+		const { storage } = await setup({ provider }, rows);
+
+		// Five-minute polls: the working login refreshes, the refused one is asked once.
+		for (let poll = 0; poll < 7; poll++) {
+			expect(await storage.usage.reports()).toHaveLength(1);
+			now += 5 * 60_000;
+		}
+		expect(probesOf("oat-1")).toBeGreaterThan(3);
+		expect(probesOf("oat-2")).toBe(1);
+		expect(storage.usage.authRejection("anthropic", 2)).toBe(403);
+
+		now = start + minutes * 60_000 - 1;
+		await storage.usage.reports();
+		expect(probesOf("oat-2")).toBe(1);
+		now += 1;
+		await storage.usage.reports();
+		expect(probesOf("oat-2")).toBe(2);
+	});
+
+	it("asks a re-login at once, however late in the old token's cooldown", async () => {
+		const start = 1_800_000_000_000;
+		let now = start;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		// The old token is held for 67.5 minutes.
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		const { provider, probesOf } = refusingAllBut("oat-1");
+		const rows = [1, 2].map(id => oauthRow(id, `${id}@example.com`, now + 7 * 86_400_000));
+		const { storage } = await setup({ provider }, rows);
+		expect(await storage.usage.reports()).toHaveLength(1);
+
+		// Minute 65 (final five minutes of the 67.5-minute hold): a new token for the same account, which is refused too.
+		now = start + 65 * 60_000;
+		const relogin = rows[1].credential;
+		if (relogin.type !== "oauth") throw new Error("expected an OAuth login");
+		relogin.access = "oat-2b";
+		await storage.credentials.reload();
+		await storage.usage.reports();
+		expect(probesOf("oat-2b")).toBe(1);
+		// Its own cooldown starts now, so the old token's expiry does not release it.
+		now = start + 70 * 60_000;
+		await storage.usage.reports();
+		expect(probesOf("oat-2b")).toBe(1);
+	});
+
+	it("stops reporting a rejection once a re-login is accepted", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const probes: string[] = [];
+		const provider = fakeProvider("anthropic", async params => {
+			const token = params.credential.accessToken ?? "";
+			probes.push(token);
+			if (token === "oat-2") throw new ProviderHttpError("forbidden", 403);
+			return makeReport(params.credential.email ?? "");
+		});
+		const rows = [1, 2].map(id => oauthRow(id, `${id}@example.com`, now + 7 * 86_400_000));
+		const { storage } = await setup({ provider }, rows);
+		expect(await storage.usage.reports()).toHaveLength(1);
+		expect(storage.usage.authRejection("anthropic", 2)).toBe(403);
+
+		now += 35 * 60_000;
+		const relogin = rows[1].credential;
+		if (relogin.type !== "oauth") throw new Error("expected an OAuth login");
+		relogin.access = "oat-2b";
+		await storage.credentials.reload();
+		expect(await storage.usage.reports()).toHaveLength(2);
+		expect(probes.filter(probe => probe === "oat-2b")).toHaveLength(1);
+		expect(storage.usage.authRejection("anthropic", 2)).toBeUndefined();
+	});
+
+	it("holds the token a probe refreshed to when that token is the one refused", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const { provider, probesOf } = refusingAllBut("none");
+		// The login expires within the refresh skew, so the probe refreshes it first.
+		const { storage } = await setup(
+			{
+				provider,
+				refreshOAuthCredential: async () => ({
+					access: "oat-1b",
+					refresh: "refresh-1b",
+					expires: now + 7 * 86_400_000,
+				}),
+			},
+			[oauthRow(1, "a@example.com", now + 1_000)],
+		);
+		await storage.usage.reports();
+		expect(probesOf("oat-1b")).toBe(1);
+
+		// The stored login now carries the refused token: it is not a replacement.
+		now += 5 * 60_000;
+		await storage.usage.reports();
+		expect(probesOf("oat-1b")).toBe(1);
+		expect(probesOf("oat-1")).toBe(0);
+	});
+
 	/** Storage over `rows` whose store deletes by prefix (SQLite) or clears key by key. */
 	async function openOver(sqlite: boolean, provider: UsageProvider, rows: StoredAuthCredential[]) {
 		if (!sqlite) return (await setup({ provider }, rows)).storage;

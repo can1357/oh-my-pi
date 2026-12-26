@@ -12,7 +12,7 @@ import {
 	type SnapshotStreamEvent,
 	RemoteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
+import { AuthBrokerError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import * as utils from "@oh-my-pi/pi-utils";
@@ -218,6 +218,34 @@ describe("auth-broker wire surface", () => {
 		expect(await fx.storage.usage.reports({ provider })).toHaveLength(1);
 		expect((await client.fetchUsage({ provider })).reports).toEqual([]);
 		expect(probes).toBe(1);
+	});
+
+	test("GET /v1/usage asks a refused login once, and again at once after a re-login", async () => {
+		const provider = "anthropic";
+		const expires = Date.now() + 3_600_000;
+		await fx.storage.credentials.upsert(provider, mintOAuthCredential("refused", expires));
+		const probes: string[] = [];
+		fx.storage.usage.setProvider(provider, {
+			id: provider,
+			supports: params => params.provider === provider,
+			async fetchUsage(params) {
+				const token = params.credential.accessToken ?? "";
+				if (token !== "access-refused" && token !== "access-relogin") return null;
+				probes.push(token);
+				throw new ProviderHttpError("forbidden", 403);
+			},
+		});
+		const client = fx.client();
+		for (let poll = 0; poll < 3; poll++) await client.fetchUsage({ provider });
+		expect(probes).toEqual(["access-refused"]);
+
+		await fx.storage.credentials.upsert(provider, {
+			...mintOAuthCredential("refused", expires),
+			access: "access-relogin",
+		});
+		await client.fetchUsage({ provider });
+		await client.fetchUsage({ provider });
+		expect(probes).toEqual(["access-refused", "access-relogin"]);
 	});
 
 	test("GET /v1/usage outlives the base timeout for a serialized account batch", async () => {

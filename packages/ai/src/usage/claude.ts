@@ -311,6 +311,8 @@ interface ClaudeUsagePayloadResult {
 	payload: ClaudeUsageResponse | null;
 	/** The host answered, but does not serve subscription usage at this path. */
 	endpointAbsent: boolean;
+	/** The host refused this login's usage read (403). */
+	forbidden?: boolean;
 }
 
 /**
@@ -334,6 +336,7 @@ async function fetchUsagePayload(
 	url: string,
 	headers: Record<string, string>,
 	ctx: UsageFetchContext,
+	account: Pick<UsageCredential, "accountId" | "email">,
 	signal?: AbortSignal,
 ): Promise<ClaudeUsagePayloadResult> {
 	if (signal?.aborted) return { payload: null, endpointAbsent: false };
@@ -354,9 +357,11 @@ async function fetchUsagePayload(
 					statusText: response.statusText,
 					attempt,
 					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
+					accountId: account.accountId,
+					email: account.email,
 				});
 				if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
-				if (!retryable) return { payload: null, endpointAbsent: absent };
+				if (!retryable) return { payload: null, endpointAbsent: absent, forbidden: response.status === 403 };
 				const retryAfter = response.headers.get("retry-after");
 				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;
 				continue;
@@ -765,7 +770,11 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 	let baseUrl: string | undefined;
 	let payload: ClaudeUsageResponse | null = null;
 	for (const candidate of claudeOAuthBaseUrls(params.baseUrl)) {
-		const result = await fetchUsagePayload(`${candidate}/usage`, headers, ctx, params.signal);
+		const result = await fetchUsagePayload(`${candidate}/usage`, headers, ctx, credential, params.signal);
+		// A refused login stays refused on every poll. Reporting the rejection lets the
+		// caller stop asking for this token instead of spending the endpoint's shared
+		// per-IP allowance on it.
+		if (result.forbidden) throw new AIError.ProviderHttpError("Claude usage read forbidden", 403);
 		if (result.payload && hasUsageData(result.payload)) {
 			baseUrl = candidate;
 			payload = result.payload;
