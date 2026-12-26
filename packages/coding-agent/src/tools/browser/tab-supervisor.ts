@@ -1009,7 +1009,7 @@ async function navigateOpenedTab(
 				callChain: [{ method: "goto", args: [url, { waitUntil: opts.waitUntil ?? "load" }] }],
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
-				replyBy: Date.now() + remainingMs,
+				replyBy: Date.now() + opts.timeoutMs - (performance.now() - startedAt),
 				signal: opts.signal,
 			},
 			{ cwd: getProjectDir() },
