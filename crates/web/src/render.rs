@@ -91,8 +91,7 @@ pub struct Rendered {
 	pub summary:                Option<String>,
 	/// Facts collected from the document.
 	pub facts:                  Facts,
-	/// Document to probe based on the reader selection, with a whole-page
-	/// fallback when both the reader selection and requested output are empty.
+	/// First document to probe if the requested output has no usable content.
 	pub(crate) linked_document: Option<Url>,
 }
 
@@ -141,28 +140,10 @@ pub(crate) fn render_for_read(
 	};
 	let base = facts.base.as_ref().or(page_url);
 	let output = render_selection(&nodes, &facts, base, options);
-	let links = &facts.document_links;
-	let linked_document = if !probe_documents || links.is_empty() {
-		None
+	let linked_document = if probe_documents && output.renders_to_nothing() {
+		facts.document_links.first().cloned()
 	} else {
-		let reader_output;
-		let reader = if options.mode == Mode::Reader {
-			&output
-		} else {
-			let reader_options = Options { mode: Mode::Reader, ..*options };
-			reader_output = render_selection(&nodes, &facts, base, &reader_options);
-			&reader_output
-		};
-		// A short reader selection must not let a link it dropped replace
-		// useful full output.
-		if reader.renders_to_nothing()
-			&& (options.mode == Mode::Reader || output.renders_to_nothing())
-		{
-			links.first()
-		} else {
-			strategy::wrapped_document(&reader.content, links)
-		}
-		.cloned()
+		None
 	};
 	let Rendering { content, verdict, strategy, summary } = output;
 	Rendered {

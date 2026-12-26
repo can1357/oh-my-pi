@@ -2047,6 +2047,45 @@ mod tests {
 	}
 
 	#[test]
+	fn a_short_product_page_keeps_its_pdf_link_without_fetching_it() {
+		let url = "https://x.test/shirt";
+		let product = r#"<main><h1>Aster Hiking Shirt</h1>
+<p>Price: $38</p><p>Sizes: XS to XL</p><p>Material: recycled nylon</p>
+<p>Color: forest green</p><p>Fit: regular</p><p>Weight: 120 g</p>
+<p>Sleeve: short</p><p>Neck: crew</p><p>Hem: straight</p>
+<p>Care: machine wash</p><p>Drying: line dry</p>
+<p><a href="/sizes.pdf">Size chart</a></p></main>"#;
+		let runs = [render::Mode::Reader, render::Mode::Full].map(|mode| {
+			let render = render::Options { mode, ..render::Options::default() };
+			pump(
+				Options { render, ..Options::default() },
+				url,
+				|request| match request.purpose {
+					Purpose::Page => html(product),
+					Purpose::LinkedDoc => response(200, "application/pdf", "%PDF-1.7"),
+					_ => not_found(),
+				},
+				no_browser,
+			)
+		});
+		let pdf_requests = runs.each_ref().map(|run| {
+			run.requests
+				.iter()
+				.any(|(purpose, ..)| *purpose == Purpose::LinkedDoc)
+		});
+		assert_eq!(pdf_requests, [false, false], "reader and full modes must not fetch the PDF");
+		for run in &runs {
+			let page = run.page();
+			assert_eq!(page.url, url);
+			let content = &page.content;
+			assert!(content.contains("Price: $38"));
+			assert!(content.contains("Sizes: XS to XL"));
+			assert!(content.contains("Material: recycled nylon"));
+			assert!(content.contains("[Size chart](https://x.test/sizes.pdf)"));
+		}
+	}
+
+	#[test]
 	fn a_page_specific_markdown_alternate_is_preferred() {
 		let page = format!(
 			r#"<html><head><link rel="alternate" type="text/markdown" href="/guide/index.txt"></head><body>{ARTICLE}</body></html>"#
