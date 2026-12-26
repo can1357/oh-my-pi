@@ -4,7 +4,13 @@ import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
-import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
+import {
+	type CustomMessage,
+	readBtwInjectRichText,
+	readQueueChipText,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	type SkillPromptDetails,
+} from "./messages";
 
 function queuedTextContent(message: AgentMessage): string | undefined {
 	if (!("content" in message)) return undefined;
@@ -143,6 +149,8 @@ export function isUserCompanionNotice(message: Pick<CustomMessage, "customType" 
 /** Read an authored document without interpreting older text encodings. */
 export function readMessageRichText(message: AgentMessage): readonly RichTextPart[] | undefined {
 	if (message.role === "user") return message.richText;
+	if (message.role === "custom" && message.customType !== SKILL_PROMPT_MESSAGE_TYPE)
+		return readBtwInjectRichText(message);
 	if (
 		message.role !== "custom" ||
 		message.customType !== SKILL_PROMPT_MESSAGE_TYPE ||

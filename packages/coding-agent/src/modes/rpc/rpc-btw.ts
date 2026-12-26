@@ -18,6 +18,7 @@ import {
 	getBtwRecordInject,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
+import { composeMentionedText, mentionTokensForBtwTurn } from "../../session/mention-submission";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
@@ -41,7 +42,7 @@ function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHist
 }
 
 export class RpcBtwController {
-	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">;
+	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager" | "resolveModelMention">;
 	readonly #output: (frame: RpcBtwOutputFrame) => void;
 	#store: BtwHistoryStore | undefined;
 	/** `sessionId \0 artifactsDir` the store was opened for. */
@@ -57,7 +58,7 @@ export class RpcBtwController {
 	readonly #unsaved = new Map<string, RunningBtw>();
 
 	constructor(
-		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">,
+		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager" | "resolveModelMention">,
 		output: (frame: RpcBtwOutputFrame) => void,
 	) {
 		this.#session = session;
@@ -251,7 +252,18 @@ export class RpcBtwController {
 		this.#output({
 			type: "btw_record",
 			record: toRpcRecord(running.record),
-			...(inject === undefined ? {} : { inject }),
+			...(inject === undefined
+				? {}
+				: {
+						inject: composeMentionedText(
+							inject,
+							mentionTokensForBtwTurn(
+								running.record,
+								-1,
+								selector => this.#session.resolveModelMention(selector) !== undefined,
+							),
+						).content,
+					}),
 		});
 		const write = running.store.upsert(running.record).then(
 			() => {

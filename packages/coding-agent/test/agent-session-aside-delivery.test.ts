@@ -13,10 +13,15 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	BTW_INJECT_MESSAGE_TYPE,
+	convertToLlm,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -909,7 +914,7 @@ describe("AgentSession aside delivery", () => {
 	});
 
 	/** A session whose first model call blocks until `release`, with `^openai/gpt-test` taggable. */
-	function createMentionSession() {
+	function createMentionSession(config?: Partial<AgentSessionConfig>) {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const created = createSession({
@@ -920,6 +925,7 @@ describe("AgentSession aside delivery", () => {
 					return { content: ["done"] };
 				},
 			],
+			config,
 		});
 		spyOn(modelRegistry, "getAvailable").mockReturnValue([created.mock]);
 		return { ...created, started, release };
@@ -939,6 +945,71 @@ describe("AgentSession aside delivery", () => {
 		await session.waitForIdle();
 		return { session, mock, texts: mock.calls.at(-1)!.context.messages.map(llmText) };
 	}
+
+	it("won't authorize a refused or agent-authored BTW message", async () => {
+		const { session, release } = createMentionSession();
+		release.resolve();
+		await expect(session.promptCustomMessage(inject, { queueOnly: true })).rejects.toThrow();
+		await session.promptCustomMessage({ ...inject, attribution: "agent" });
+		expect(session.modelMentions).toHaveLength(0);
+	});
+
+	it("withdraws the notice with a queue-only BTW prompt and reannounces on reuse", async () => {
+		const { session, texts } = await queueWhileBusy(async busy => {
+			await busy.promptCustomMessage(inject, { queueOnly: true, streamingBehavior: "followUp" });
+			expect(busy.clearQueue().followUp).toHaveLength(1);
+			await busy.promptCustomMessage(inject, { streamingBehavior: "steer" });
+		});
+		expect(texts.filter(text => text.includes("Now available:"))).toHaveLength(1);
+		expect(session.modelMentions).toHaveLength(1);
+	});
+
+	const inject = {
+		customType: BTW_INJECT_MESSAGE_TYPE,
+		content: "use ^openai/gpt-test, not ^invented",
+		display: true,
+		attribution: "user" as const,
+		details: { richText: ["use ", { type: "model", selector: "openai/gpt-test" }, ", not ^invented"] },
+	};
+
+	it.each(["steer", "followUp", "aside"] as const)("announces a queued BTW inject on %s", async streamingBehavior => {
+		const { texts } = await queueWhileBusy(session => session.promptCustomMessage(inject, { streamingBehavior }));
+		const index = texts.findIndex(text => text.includes('use <MDL id="1" agent="m1"'));
+		expect(index).toBeGreaterThan(0);
+		expect(texts[index]).toContain(", not ^invented");
+		expect(texts[index - 1]).toContain("Now available:");
+		expect(texts.filter(text => text.includes("Now available:"))).toHaveLength(1);
+	});
+
+	it("announces an idle BTW inject once and reuses its alias", async () => {
+		const { session, mock, release } = createMentionSession();
+		release.resolve();
+		await session.promptCustomMessage(inject);
+		await session.promptCustomMessage(inject);
+		const texts = mock.calls.at(-1)!.context.messages.map(llmText);
+		expect(texts.filter(text => text.includes('use <MDL id="1" agent="m1"'))).toHaveLength(2);
+		expect(texts.filter(text => text.includes("Now available:"))).toHaveLength(1);
+	});
+
+	it("keeps the model tag when the BTW inject also carries a secret", async () => {
+		const secret = "hunter2-secret-value";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const token = obfuscator.obfuscate(secret);
+		const { session, mock, release } = createMentionSession({ obfuscator });
+		release.resolve();
+		await session.promptCustomMessage({
+			customType: BTW_INJECT_MESSAGE_TYPE,
+			content: `use ^openai/gpt-test with ${token}`,
+			display: true,
+			attribution: "user",
+			details: { richText: ["use ", { type: "model", selector: "openai/gpt-test" }, ` with ${token}`] },
+		});
+		const texts = mock.calls.at(-1)!.context.messages.map(llmText);
+		const text = texts.find(candidate => candidate.includes("use "))!;
+		expect(text).toContain('use <MDL id="1" agent="m1"');
+		expect(text).not.toContain("^openai/gpt-test");
+		expect(text).not.toContain(secret);
+	});
 
 	// The TUI's `->` queue shorthand while busy, messages held during compaction, RPC
 	// steer/follow_up, ACP steering, and extensions' queued sendUserMessage reach the

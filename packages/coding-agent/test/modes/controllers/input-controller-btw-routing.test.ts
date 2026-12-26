@@ -29,6 +29,18 @@ function streaming(
 }
 
 describe("Enter while main works", () => {
+	it("renders restored model chips as selectors without changing the handback draft", async () => {
+		const t = streaming();
+		const chip = { type: "model", name: "Test", selector: "openai/gpt-test:high", agent: "m9" } as const;
+		await t.editor.onSubmit?.('ask <MDL id="1" agent="m9" name="Test"/>', ["ask ", chip]);
+		expect(t.askBtwWhileWorking.mock.calls[0]![0]).toMatchObject({
+			question: "ask ^openai/gpt-test:high",
+			mentions: [{ selector: chip.selector, name: chip.name }],
+			draft: { richText: ["ask ", chip] },
+		});
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
 	it("with aside, hands a plain message to the side conversation as typed, and main gets nothing", async () => {
 		const t = streaming();
 		await t.submit("also add new arrivals");
