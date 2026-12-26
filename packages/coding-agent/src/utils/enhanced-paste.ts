@@ -11,6 +11,11 @@ const TEXT_MIME_TYPE = "text/plain";
 const HTML_MIME_TYPE = "text/html";
 /** Kitty's "give me the list of available MIME types" sentinel — see `TARGETS_MIME` in `kitty/clipboard.py`. */
 const MIME_LISTING_TARGET = ".";
+/**
+ * Longest a read may go without a packet before the paste is given up: the terminal may never
+ * answer, and a packet torn in transit (its DONE included) is lost.
+ */
+const READ_STALL_MS = 30_000;
 
 type PasteReadKind = "image" | "text" | "html" | "richText";
 
@@ -54,6 +59,8 @@ export interface EnhancedPasteHandlers {
 	pasteRichText?(json: string): void | Promise<void>;
 	acceptsRichText?(): boolean;
 	showStatus(message: string): void;
+	/** The terminal stopped answering a read; the paste is dropped next. */
+	readStalled(): void;
 	/**
 	 * Paste from the system clipboard when the terminal's regular clipboard listing offers no
 	 * supported MIME type (e.g. macOS TIFF-only screenshots). Returns false
@@ -114,6 +121,8 @@ function choosePasteMime(
 
 export class EnhancedPasteController {
 	#state: PasteState | undefined;
+	/** Gives up on the read in progress ({@link READ_STALL_MS}). */
+	#stallTimer: NodeJS.Timeout | undefined;
 	#handlers: EnhancedPasteHandlers;
 
 	constructor(handlers: EnhancedPasteHandlers) {
@@ -126,13 +135,24 @@ export class EnhancedPasteController {
 
 	disable(): void {
 		this.#handlers.write("\x1b[?5522l");
-		this.#abandon();
+		this.abandon();
 	}
 
 	/** Drop the paste in progress; an image already handed over gets none. */
-	#abandon(): void {
+	abandon(): void {
+		clearTimeout(this.#stallTimer);
 		if (this.#state?.phase === "reading") this.#state.image?.resolve(null);
 		this.#state = undefined;
+	}
+
+	/** Wait {@link READ_STALL_MS} from now for the read's next packet. */
+	#awaitPacket(): void {
+		clearTimeout(this.#stallTimer);
+		this.#stallTimer = setTimeout(() => {
+			this.#handlers.readStalled();
+			this.abandon();
+		}, READ_STALL_MS);
+		this.#stallTimer.unref();
 	}
 
 	handleInput(data: string): boolean {
@@ -160,13 +180,16 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (status) {
-			this.#abandon();
+			this.abandon();
 			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
 		}
 	}
 
 	#handleOk(packet: Osc5522Packet): void {
-		if (this.#state?.phase === "reading") return;
+		if (this.#state?.phase === "reading") {
+			this.#awaitPacket();
+			return;
+		}
 		const loc = packet.metadata.get("loc");
 		this.#state = {
 			phase: "listing",
@@ -204,10 +227,16 @@ export class EnhancedPasteController {
 				}
 				return;
 			}
+			// A listing names a type without data: this is the late answer to a read already given up on.
+			if (packet.payload) {
+				this.#state = undefined;
+				return;
+			}
 			state.mimes.push(mimeType);
 			return;
 		}
 
+		this.#awaitPacket();
 		if (state.mimeType === mimeType && packet.payload) {
 			state.chunks.push(packet.payload);
 		}
@@ -221,6 +250,7 @@ export class EnhancedPasteController {
 			return;
 		}
 		this.#state = undefined;
+		clearTimeout(this.#stallTimer);
 		const bytes = Buffer.concat(state.chunks.map(chunk => Buffer.from(chunk, "base64")));
 		if (bytes.byteLength === 0) {
 			state.image?.resolve(null);
@@ -264,6 +294,7 @@ export class EnhancedPasteController {
 			chunks: [],
 		};
 		this.#state = reading;
+		this.#awaitPacket();
 		if (selected.kind === "image") {
 			reading.image = Promise.withResolvers<ImageContent | null>();
 			void this.#handlers.pasteImage(reading.image.promise, selected.mimeType);

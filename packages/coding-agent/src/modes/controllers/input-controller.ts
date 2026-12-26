@@ -415,6 +415,8 @@ export class InputController {
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
 	readonly #imagePasteAborts = new Set<AbortController>();
+	/** Every image paste not settled yet, its chip in the draft or not: cancelling the wait for the chips aborts them. */
+	readonly #unsettledPastes = new Set<AbortController>();
 	#secretPastes = 0;
 	#copiedRichText:
 		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
@@ -1079,21 +1081,53 @@ export class InputController {
 
 	/**
 	 * Holds key and paste input while an image paste is not yet in the draft (see
-	 * {@link #trackImagePaste}), and while a submission waits for the draft's attachments.
+	 * {@link #trackImagePaste}), and while a submission waits for the draft's attachments. Esc or
+	 * Ctrl+C is never held: it cancels what the input waits for, which may never come.
 	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
-		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
-			const id = event.key.id;
-			if (id === "escape" || id === "ctrl+c") {
+		if (
+			event.type === "key" &&
+			event.key.kind === "press" &&
+			(event.key.id === "escape" || event.key.id === "ctrl+c")
+		) {
+			if (this.#imagePasteAborts.size > 0) {
 				// Cancels the pastes that hold input: unloaded paths land as text, and held input
 				// (keys, bracketed and enhanced pastes alike) resumes.
 				for (const abort of this.#imagePasteAborts) abort.abort();
 				return true;
 			}
+			const inDialog = this.#secretPastes > 0 && this.#hookDialogFocused();
+			if (!inDialog && this.ctx.composer.waitingForAttachments()) {
+				this.#cancelWaitingSubmission("Paste cancelled; message not sent");
+				return true;
+			}
 		}
 		return this.#holdIfHeld(event);
 	};
+
+	/**
+	 * Take back a submission waiting for attachments that may never load: they leave the draft, the
+	 * rest of it stays unsent, and the input held behind the submission resumes.
+	 */
+	#cancelWaitingSubmission(status: string): void {
+		// Enter pressed again during the wait must not send the draft without its attachment.
+		const { keybindings, composer } = this.ctx;
+		const resumed = this.#heldInput.filter(
+			entry =>
+				typeof entry === "function" ||
+				entry.type !== "key" ||
+				!(
+					keybindings.matches(entry.key, "tui.input.submit") ||
+					keybindings.matches(entry.key, "app.message.followUp")
+				),
+		);
+		this.#heldInput.splice(0, this.#heldInput.length, ...resumed);
+		composer.cancelAttachments();
+		for (const abort of this.#unsettledPastes) abort.abort();
+		this.#enhancedPaste?.abandon();
+		this.ctx.showStatus(status);
+	}
 
 	/**
 	 * Hand a completed enhanced paste over now, or after the input held before it: it lands in
@@ -1148,6 +1182,7 @@ export class InputController {
 		let holding = true;
 		const abort = new AbortController();
 		this.#imagePasteAborts.add(abort);
+		this.#unsettledPastes.add(abort);
 		const hold: PasteHold = {
 			release: () => {
 				if (!holding) return;
@@ -1160,7 +1195,11 @@ export class InputController {
 		};
 		abort.signal.addEventListener("abort", hold.release, { once: true });
 		const pasted = paste(hold);
-		pasted.then(hold.release, hold.release);
+		const settled = (): void => {
+			this.#unsettledPastes.delete(abort);
+			hold.release();
+		};
+		pasted.then(settled, settled);
 		return pasted;
 	}
 
@@ -1527,6 +1566,12 @@ export class InputController {
 						if (rich !== undefined) void this.#pasteClipboardDocument(rich);
 					}),
 				showStatus: message => this.ctx.showStatus(message),
+				readStalled: () => {
+					const status = "Paste timed out: the terminal stopped sending it";
+					if (this.ctx.composer.waitingForAttachments()) {
+						this.#cancelWaitingSubmission(`${status}; message not sent`);
+					} else this.ctx.showStatus(status);
+				},
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
 					// Read the clipboard now: a copy made before the queued placement runs must not replace it.

@@ -113,6 +113,10 @@
 - Turn off the new `aside.holdLatest` setting to keep every mid-turn aside in the transcript where you sent its message, rather than the latest one at the bottom.
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Sending a message while a pasted image never finishes loading no longer locks the composer: Esc or Ctrl+C takes the message back unsent, and a paste the terminal stops sending is given up after 30 seconds ([#24111](https://github.com/can1357/oh-my-pi/pull/24111) by [@taylorsmithgg](https://github.com/taylorsmithgg)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes

@@ -217,14 +217,92 @@ describe("Enter while a file attachment is loading", () => {
 });
 
 describe("an image the terminal pastes (OSC 5522)", () => {
-	it("shows its chip while the bytes arrive, keeps typing, and holds Enter and what follows until it lands", async () => {
-		const { ctx, term, submitted, enter } = setup();
-		const png = Buffer.from("image/png").toString("base64");
+	const png = Buffer.from("image/png").toString("base64");
+
+	function pasting() {
+		const harness = setup();
+		const { ctx, submitted } = harness;
 		const osc = (metadata: string, payload?: string) =>
 			ctx.shell.input({
 				type: "osc",
 				raw: `\x1b]5522;type=read:${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`,
 			});
+		/** The terminal announces an image; omp asks for it and shows its chip. */
+		const announce = () => {
+			osc("status=OK");
+			osc(`status=DATA:mime=${png}`);
+			osc("status=DONE");
+		};
+		const deliver = () => {
+			osc("status=OK");
+			osc(`status=DATA:mime=${png}`, PNG_1X1.toString("base64"));
+			osc("status=DONE");
+		};
+		const press = (id: string, raw: string) => ctx.shell.input({ type: "key", key: { id, kind: "press", raw } });
+		/** Paste again and send: the image arrives this time. */
+		const pasteAndSend = async () => {
+			announce();
+			harness.enter(false);
+			const attached = ctx.composer.whenAttached();
+			deliver();
+			await attached;
+			expect(submitted).toHaveLength(1);
+		};
+		return { ...harness, osc, announce, deliver, press, pasteAndSend };
+	}
+
+	it.each([
+		["Escape", "escape", "\x1b"],
+		["Ctrl+C", "ctrl+c", "\x03"],
+	])("that never arrives gives the draft back on %s, sending nothing", async (_name, id, raw) => {
+		const { ctx, term, submitted, enter, announce, deliver, press, pasteAndSend } = pasting();
+		announce();
+		term.type("look");
+		enter(false);
+		// Enter pressed again and typing while nothing seems to happen.
+		enter(false);
+		term.type(" here");
+		expect(ctx.composer.text()).not.toContain("here");
+
+		press(id, raw);
+		await Promise.resolve();
+		expect(submitted).toEqual([]);
+		expect(ctx.composer.richText()).toEqual(["look here"]);
+
+		// The cancelled image's bytes come after all: they are not a new paste.
+		deliver();
+		expect(ctx.composer.richText()).toEqual(["look here"]);
+		await pasteAndSend();
+		expect(submitted[0]).toMatch(/^look here ?<IMG id="1"/);
+	});
+
+	it("that stops arriving is given up on, handing back the draft unsent", async () => {
+		vi.useFakeTimers();
+		try {
+			const { ctx, term, submitted, enter, osc, announce } = pasting();
+			announce();
+			term.type("look");
+			enter(false);
+			term.type(" here");
+			// A slow transfer that keeps coming is not given up on.
+			osc("status=OK");
+			for (let i = 0; i < 4; i++) {
+				vi.advanceTimersByTime(20_000);
+				osc(`status=DATA:mime=${png}`, "AAAA");
+			}
+			expect(ctx.composer.chips()).toHaveLength(1);
+
+			vi.advanceTimersByTime(30_000);
+			await Promise.resolve();
+			expect(submitted).toEqual([]);
+			expect(ctx.composer.richText()).toEqual(["look here"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("shows its chip while the bytes arrive, keeps typing, and holds Enter and what follows until it lands", async () => {
+		const { ctx, term, submitted, enter, osc } = pasting();
 		osc("status=OK");
 		osc(`status=DATA:mime=${png}`);
 		osc("status=DONE");
@@ -245,5 +323,24 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		expect(submitted[0]).toMatch(/^<IMG id="1" size="\d+x\d+"[^>]*\/> hi$/);
 		// The key typed after Enter starts the next draft.
 		expect(ctx.composer.text()).toBe("x");
+	});
+});
+
+describe("a system clipboard read that never settles", () => {
+	it("leaves the draft sendable once cancelled", async () => {
+		const { ctx, term, submitted, enter } = setup(() => Promise.withResolvers<null>().promise);
+		const escape = () => ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+		// The terminal offers no type omp reads (a TIFF-only screenshot): the system clipboard is read instead.
+		const tiff = Buffer.from("image/tiff").toString("base64");
+		for (const metadata of ["status=OK", `status=DATA:mime=${tiff}`, "status=DONE"])
+			ctx.shell.input({ type: "osc", raw: `\x1b]5522;type=read:${metadata}\x1b\\` });
+		escape();
+		await Promise.resolve();
+		term.type("hi");
+		enter(false);
+		escape();
+		await Promise.resolve();
+		enter(false);
+		expect(submitted).toEqual(["hi"]);
 	});
 });

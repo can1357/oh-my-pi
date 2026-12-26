@@ -27,6 +27,7 @@ function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } =
 			pasted.push(`html:${html}`);
 		},
 		showStatus: message => pasted.push(`status:${message}`),
+		readStalled: () => pasted.push("stalled"),
 		pasteNative: () => {
 			pasted.push("native");
 			return options.nativeAvailable ?? false;
