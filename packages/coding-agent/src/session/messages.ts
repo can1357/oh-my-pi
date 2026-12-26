@@ -1666,6 +1666,24 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
 }
 
 /**
+ * A message that gives a session new work, which the working row's time counts from: the user's
+ * prompt, steer, continue or spoken `/live` request (sent as the agent's) and, for a subagent, its
+ * assignment or a message from its parent.
+ * Results, notices, reminders and an executor's own steers (`steering` without `parentIrc`) are not.
+ */
+export function isRunPrompt(message: AgentMessage, subagent: boolean): boolean {
+	if (message.role === "developer") return message.synthetic === true && message.userInitiated === true;
+	if (message.role === "custom") {
+		if (isUserTurnInitiator(message) || message.customType === LIVE_DELEGATION_MESSAGE_TYPE) return true;
+		if (!subagent || message.customType !== "irc:incoming") return false;
+		const details = message.details as { fromParent?: boolean; progress?: boolean } | undefined;
+		return details?.fromParent === true && details.progress !== true;
+	}
+	if (message.role !== "user" || message.synthetic) return false;
+	return message.attribution !== "agent" || (subagent && (message.parentIrc !== undefined || !message.steering));
+}
+
+/**
  * Transform AgentMessages (including custom types) to LLM-compatible Messages.
  * A saved interrupted-thinking quote replays only for a known, eligible reader.
  *

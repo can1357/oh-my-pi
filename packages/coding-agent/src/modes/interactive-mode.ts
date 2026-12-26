@@ -342,6 +342,7 @@ import {
 	cfgDisplayUsageItems,
 	cfgDisplaySubagentLivePreview,
 	cfgDisplayToolActivity,
+	cfgDisplayWorkingTime,
 	cfgGitChildRepoDiscovery,
 	cfgGitEnabled,
 	cfgLoopConditionTimeoutMs,
@@ -591,6 +592,7 @@ const cfgLiveUiSettings = combine({
 	"display.stepSummaries": cfgDisplayStepSummaries,
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
+	"display.workingTime": cfgDisplayWorkingTime,
 	"display.requestStatusDelaySeconds": cfgDisplayRequestStatusDelaySeconds,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
@@ -1887,7 +1889,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			shimmer: () => cfgMotionResolved.get(this.settings).shimmer,
 			trailer: () => this.#workingRowTrailer(),
-			runStartedAt: () => this.viewSession.runStartedAt,
+			// A collab guest's main run is the host's, known only from its state frames.
+			run: () => {
+				const view = this.viewSession;
+				return (view === this.session && this.collabGuest?.state) || view;
+			},
+			timeOrigin: () => cfgDisplayWorkingTime.get(this.settings),
 			retryHintWanted: () =>
 				!this.collabGuest && !this.viewSession.isStreaming && this.viewSession.hasAbortedToolCallTail,
 			retryKey: () => this.keybindings.keysFor("app.retry")[0] ?? "f5",
@@ -3900,6 +3907,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("composer.shape")) this.syncComposerShape();
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
+		if (any("display.workingTime") && this.#working.kind === "turn") this.#working.ensureTurn();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		else if (any("display.subagentLivePreview", "task.showResolvedModelBadge")) this.#renderSubagentList();
 		const composerPrediction = this.#eventController.composerPrediction;

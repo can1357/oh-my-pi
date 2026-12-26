@@ -130,6 +130,8 @@ export interface AgentSessionHandle {
 	readonly isStreaming: boolean;
 	/** When the current run started; undefined between runs. */
 	readonly runStartedAt: number | undefined;
+	/** When the current run took its last prompt; undefined between runs or when no prompt started it. */
+	readonly lastPromptAt: number | undefined;
 	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
 	readonly ircWakesPending: boolean;
 	/**

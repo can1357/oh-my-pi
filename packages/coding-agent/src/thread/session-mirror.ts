@@ -245,6 +245,7 @@ export function meteredDelta(event: AgentSessionEvent): string | undefined {
 export interface SessionMirrorState {
 	isStreaming: boolean;
 	runStartedAt: number | undefined;
+	lastPromptAt: number | undefined;
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
@@ -547,6 +548,7 @@ export const SESSION_STATE_READERS: {
 } = {
 	isStreaming: session => session.isStreaming,
 	runStartedAt: session => session.runStartedAt,
+	lastPromptAt: session => session.lastPromptAt,
 	ircWakesPending: session => session.ircWakesPending,
 	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,

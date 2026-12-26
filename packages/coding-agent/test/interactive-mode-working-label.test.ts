@@ -4,11 +4,14 @@
  * whatever else takes it down: the paused prompt's own submission returning, an error, or a
  * maintenance step such as `/wt`. A gap the run did not yield in gets no wait label.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EventController } from "../src/modes/controllers/event-controller";
+import { AgentRegistry } from "../src/registry/agent-registry";
+import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../src/thread/remote-agent-session";
+import { cfgDisplayWorkingTime } from "../src/modes/settings";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { assistantMessage } from "./helpers/tcodingagen17";
@@ -80,6 +83,11 @@ describe("InteractiveMode live working label", () => {
 		expect(statusRows()).toEqual(waiting);
 	});
 
+	const shownTimes = () => {
+		const row = h.mode.hud.status.row.peek();
+		return row?.kind === "working" ? [row.spec.startedAt, row.spec.runStartedAt] : undefined;
+	};
+
 	it("names no wait when a row comes down in a gap the run did not yield in", async () => {
 		await runOnJob(false);
 		h.mode.showWorking("compaction", { label: "Auto context-full maintenance…", startedAt: Date.now() });
@@ -87,6 +95,100 @@ describe("InteractiveMode live working label", () => {
 		h.mode.clearWorking("compaction");
 		expect(statusRows()).toEqual([]);
 	});
+
+	it("times the viewed subagent, a collab guest's host, and follows display.workingTime live", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const start = Date.now() - 3_600_000;
+		const times = () => {
+			h.mode.ensureWorkingRow();
+			return shownTimes();
+		};
+		const run: Record<PropertyKey, unknown> = { runStartedAt: start, lastPromptAt: start + 600_000 };
+		const worker = new Proxy(h.session, {
+			get(session, key) {
+				if (key in run) return run[key];
+				const value: unknown = Reflect.get(session, key, session);
+				return typeof value === "function" ? value.bind(session) : value;
+			},
+		});
+		const view = spyOn(h.mode, "viewSession", "get").mockReturnValue(worker);
+		expect(times()).toEqual([start + 600_000, start]);
+		cfgDisplayWorkingTime.set(h.session.settings, "run");
+		// Setting changes arrive on a microtask.
+		await Bun.sleep(0);
+		expect(shownTimes()).toEqual([start, undefined]);
+		cfgDisplayWorkingTime.set(h.session.settings, "both");
+		view.mockRestore();
+
+		const state = { runStartedAt: start + 1_000_000, lastPromptAt: start + 2_000_000 };
+		const guest = spyOn(h.mode, "collabGuest", "get").mockReturnValue({ state } as typeof h.mode.collabGuest);
+		expect(times()).toEqual([start + 2_000_000, start + 1_000_000]);
+		guest.mockRestore();
+	});
+
+	it.each(["as its event arrives", "while the focus replay draws it"] as const)(
+		"restarts a viewed worker subagent's time on a prompt taken after the run started: %s",
+		async when => {
+			await h.mode.init({ suppressWelcomeIntro: true });
+			const start = Date.now() - 3_600_000;
+			const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...mirrored } = emptyMirrorState();
+			const remote = new RemoteAgentSession({
+				key: "w1:1",
+				home: "w1" as RemoteAgentSession["home"],
+				agentId: "W1",
+				host: new SessionHostClient({ notify() {}, call: async () => undefined } as never),
+				state: {
+					...mirrored,
+					pendingWake: hasPendingWake,
+					ownSessionStats: sessionStats,
+					extensionRoots: effectiveExtensionRoots,
+					isStreaming: true,
+					runStartedAt: start,
+				},
+				messages: [],
+			});
+			const registry = AgentRegistry.global();
+			registry.register({ id: "W1", displayName: "W1", kind: "sub", session: remote, status: "running" });
+			const message = {
+				role: "user" as const,
+				content: "from the parent",
+				attribution: "agent" as const,
+				timestamp: start + 600_000,
+			};
+			/** The worker takes a prompt: what its publisher sends, in its order. */
+			const takePrompt = () => {
+				remote.applyPatch({ lastPromptAt: start + 600_000 });
+				remote.applyEvent({ type: "message_start", message }, undefined);
+			};
+			try {
+				if (when === "while the focus replay draws it") {
+					const replay = h.mode.renderInitialMessages.bind(h.mode);
+					spyOn(h.mode, "renderInitialMessages").mockImplementationOnce(async options => {
+						expect(shownTimes()).toEqual([start, undefined]);
+						takePrompt();
+						const timestamp = new Date(message.timestamp).toISOString();
+						remote.applyEntries({
+							kind: "append",
+							entries: [{ type: "message", id: "prompt", parentId: null, timestamp, message }],
+						});
+						remote.applyViewPatch({ leafId: "prompt" });
+						await replay(options);
+					});
+					await h.mode.focusAgentSession("W1");
+				} else {
+					await h.mode.focusAgentSession("W1");
+					expect(shownTimes()).toEqual([start, undefined]);
+					takePrompt();
+				}
+				await h.mode.eventController.runSerialized(async () => {});
+				expect(h.mode.viewSession).toBe(remote);
+				expect(shownTimes()).toEqual([start + 600_000, start]);
+			} finally {
+				await h.mode.unfocusSession();
+				registry.unregister("W1");
+			}
+		},
+	);
 
 	/** Drive a loop whose parallel calls start and finish; returns the row reader. */
 	async function finishedParallelTools(...intents: string[]) {

@@ -556,6 +556,7 @@ import {
 	isInterruptReason,
 	titleContextWordCount,
 	isUserAuthoredMessage,
+	isRunPrompt,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
 	logTurnError,
@@ -1450,6 +1451,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
+	/** Epoch ms the current run took its last prompt; undefined while idle or when none started it. */
+	#lastPromptAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
@@ -5299,8 +5302,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
-		if (state === "idle") this.#runStartedAt = undefined;
-		else this.#runStartedAt ??= Date.now();
+		if (state === "idle") {
+			this.#runStartedAt = undefined;
+			this.#lastPromptAt = undefined;
+		} else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
 			try {
 				listener(state);
@@ -5690,6 +5695,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+		}
+		if (
+			event.type === "message_start" &&
+			this.#runStartedAt !== undefined &&
+			isRunPrompt(event.message, this.#agentKind === "sub")
+		) {
+			this.#lastPromptAt = Date.now();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -7777,6 +7789,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get runStartedAt(): number | undefined {
 		return this.#runStartedAt;
+	}
+
+	/** Epoch ms the current run took its last prompt (see {@link isRunPrompt}), not when that was queued. */
+	get lastPromptAt(): number | undefined {
+		return this.#lastPromptAt;
 	}
 
 	/**

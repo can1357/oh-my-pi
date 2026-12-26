@@ -25,6 +25,9 @@ export type CollabSessionState = SessionState & {
 	model?: Model;
 	/** Host status-line context numbers (guest system prompt/tools differ, so local estimates drift). */
 	contextUsage?: ContextUsage;
+	/** Epoch ms (host clock) the host's run started and took its last prompt; absent while idle or from an older host. */
+	runStartedAt?: number;
+	lastPromptAt?: number;
 };
 
 export interface StatusLineSegmentOptions {

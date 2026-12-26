@@ -60,3 +60,7 @@
 .omp-working-label .sf-icon:empty {
 	display: none;
 }
+/* The whole run's time keeps its width where the row is narrow: the label gives way, not the word naming the time. */
+.omp-working-run {
+	flex: none;
+}

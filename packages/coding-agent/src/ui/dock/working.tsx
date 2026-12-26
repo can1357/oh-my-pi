@@ -4,9 +4,10 @@
  * `status` slot.
  *
  * - Natively (role `omp.working`): a `starburst` spinner (a countdown ring
- *   while a retry waits), the elapsed time, a `·`, the label shimmering, a
- *   spacer, an indeterminate bar while compacting, and the stop control
- *   (`kbd` + Stop/Cancel) whose click sends `interrupt`.
+ *   while a retry waits), the elapsed time (then `· run` and the whole run's
+ *   time when that is given), a `·`, the label shimmering, a spacer, an
+ *   indeterminate bar while compacting, and the stop control (`kbd` +
+ *   Stop/Cancel) whose click sends `interrupt`.
  * - In a text terminal (`src/ui/styles/dock/working.ts`): a blank row, then
  *   the interrupt key where a spinner would stand (the status line already
  *   spins) and the label shimmering; maintenance runs (compaction, a retry
@@ -74,6 +75,8 @@ export interface WorkingSpec {
 	readonly label: string | (() => string | WorkText);
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
+	/** Epoch ms the whole run started, shown as a second time when set. */
+	readonly runStartedAt?: number;
 	readonly variant?: WorkingVariant;
 	/** Key that interrupts (`escape`); undefined hides the stop control and the cancel hint. */
 	readonly interruptKey?: string;
@@ -92,6 +95,8 @@ export interface WorkingRowProps {
 	/** Wall clock (ms); the native elapsed age and countdown read it. */
 	readonly now?: () => number;
 	readonly nodeKey?: string;
+	/** Key of the time's node: a new one restarts Tern's count and leaves the rest of the row alone. */
+	readonly timeKey?: string;
 }
 
 /** Native label palette: the default sweep, or the session accent's. */
@@ -196,6 +201,15 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		return `omp-working-label${accent() ? " accent" : ""}${still ? "" : ` sweep ${shimmer}`}`;
 	};
 	const age = Math.max(0, untrack(now) - spec.startedAt);
+	const runAge = spec.runStartedAt === undefined ? undefined : Math.max(0, untrack(now) - spec.runStartedAt);
+	// A row of its own: Tern draws an `omp.working.sep` as a line without its text, and on a phone shows only the first time.
+	const run = runAge !== undefined && (
+		<row key="times" gap="sm" align="baseline">
+			<text key="sep" text="·" role="omp.working.sep" />
+			<text key="word" spans={[{ t: "run", s: "muted" }]} wrap="none" />
+			<elapsed key="run-elapsed" age={runAge} format="short" />
+		</row>
+	);
 	const countdown: Accessor<number> = computed(() => {
 		tick();
 		if (variant?.kind !== "retry" || variant.delayMs <= 0) return 0;
@@ -235,7 +249,16 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			) : (
 				<spinner key="spinner" style="starburst" tone="accent" />
 			)}
-			<elapsed key="elapsed" age={age} format="short" />
+			<elapsed key={props.timeKey ?? "elapsed"} age={age} format="short" />
+			{run &&
+				(() =>
+					nativeSupports("el") && nativeFeature("styles") ? (
+						<el key="run" tag="span" class="omp-working-run">
+							{run}
+						</el>
+					) : (
+						run
+					))}
 			<text key="sep" text="·" role="omp.working.sep" />
 			{() =>
 				draws() ? (

@@ -929,6 +929,24 @@ export const cfgDisplayShimmer = register({
 	},
 });
 
+export const cfgDisplayWorkingTime = register({
+	id: "display.workingTime",
+	type: "enum",
+	values: ["prompt", "run", "both"] as const,
+	default: "both",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Working Time",
+		description: "What the time beside Working… counts from in Tern (a plain terminal's row shows no time)",
+		options: [
+			{ value: "prompt", label: "Last prompt", description: "Since the run took your last prompt" },
+			{ value: "run", label: "Whole run", description: "Since the run started, waits and queued prompts included" },
+			{ value: "both", label: "Both", description: "Since the last prompt, plus the run's time once it is older" },
+		],
+	},
+});
+
 export const cfgTuiMotion = register({
 	id: "tui.motion",
 	type: "enum",

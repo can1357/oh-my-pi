@@ -13,6 +13,20 @@ import type { WorkingKind } from "../types";
 /** The turn row's label until something more specific is set. */
 export const DEFAULT_WORKING_MESSAGE = "Working…";
 
+/** How much older than its last prompt a run must be for the row to show its time too. */
+const RUN_TIME_GAP_MS = 60_000;
+/** A turn row's start moves only past this: a submitted prompt starts its run a moment later. */
+const START_SLACK_MS = 1000;
+
+/** What `display.workingTime` counts from. */
+export type WorkingTimeOrigin = "prompt" | "run" | "both";
+
+/** When a run started and took its last prompt (epoch ms). */
+export interface WorkingRun {
+	readonly runStartedAt?: number;
+	readonly lastPromptAt?: number;
+}
+
 /** What the working rows read from the app. */
 export interface WorkingHost {
 	readonly status: StatusHudModel;
@@ -24,12 +38,16 @@ export interface WorkingHost {
 	shimmer(): WorkingSpec["shimmer"];
 	/** The turn's right-docked trailer (tok/s, the band composer's title). */
 	trailer(): string | undefined;
-	/** Epoch ms the viewed session's run started. */
-	runStartedAt(): number | undefined;
+	/** The viewed session's run. */
+	run(): WorkingRun;
+	/** `display.workingTime`. */
+	timeOrigin(): WorkingTimeOrigin;
 	/** Whether the idle row should offer a retry (the last turn died on a tool call). */
 	retryHintWanted(): boolean;
 	retryKey(): string;
 }
+
+type TurnTimes = Pick<WorkingSpec, "startedAt" | "runStartedAt">;
 
 /** See the module docs. */
 export class WorkingRows {
@@ -38,6 +56,8 @@ export class WorkingRows {
 	#message: WorkingSpec["label"] = DEFAULT_WORKING_MESSAGE;
 	/** A message set before the turn row exists; applied when it shows. */
 	#pending: WorkingSpec["label"] | undefined;
+	/** The times the turn row last showed. */
+	#times: TurnTimes | undefined;
 
 	constructor(host: WorkingHost) {
 		this.#host = host;
@@ -76,16 +96,34 @@ export class WorkingRows {
 		return true;
 	}
 
-	/** The turn's row, unless a row already shows. */
+	/** The turn's row, unless another row shows; one already up is shown again only when its times moved. */
 	ensureTurn(): void {
-		if (this.#kind === undefined) {
+		const times = this.#turnTimes();
+		const shown = this.#times;
+		const moved =
+			times !== undefined &&
+			(shown === undefined ||
+				Math.abs(times.startedAt - shown.startedAt) >= START_SLACK_MS ||
+				times.runStartedAt !== shown.runStartedAt);
+		if (this.#kind === undefined || (this.#kind === "turn" && moved)) {
+			this.#times = times ?? { startedAt: Date.now() };
 			this.show("turn", {
 				label: () => (typeof this.#message === "function" ? this.#message() : this.#message),
-				startedAt: this.#host.runStartedAt() ?? Date.now(),
+				...this.#times,
 				...(this.#host.interruptKey() ? { interruptKey: this.#host.interruptKey() } : {}),
 			});
 		}
 		this.applyPending();
+	}
+
+	/** The open run's times as `display.workingTime` shows them; undefined before the run starts. */
+	#turnTimes(): TurnTimes | undefined {
+		const { runStartedAt, lastPromptAt } = this.#host.run();
+		if (runStartedAt === undefined) return undefined;
+		const origin = this.#host.timeOrigin();
+		if (origin === "run" || lastPromptAt === undefined) return { startedAt: runStartedAt };
+		const showRun = origin === "both" && lastPromptAt - runStartedAt >= RUN_TIME_GAP_MS;
+		return { startedAt: lastPromptAt, ...(showRun ? { runStartedAt } : {}) };
 	}
 
 	/** The turn row's label (no argument: the default); kept until the row shows when none does. */

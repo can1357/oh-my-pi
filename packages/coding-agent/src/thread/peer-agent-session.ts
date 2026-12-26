@@ -117,6 +117,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("isStreaming");
 	}
 
+	get lastPromptAt(): number | undefined {
+		return this.#field("lastPromptAt");
+	}
+
 	get runStartedAt(): number | undefined {
 		return this.#field("runStartedAt");
 	}

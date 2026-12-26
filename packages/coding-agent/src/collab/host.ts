@@ -1467,6 +1467,8 @@ export class CollabHost {
 			},
 			participants: this.participants,
 			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
+			runStartedAt: session.runStartedAt,
+			lastPromptAt: session.lastPromptAt,
 		};
 	}
 
