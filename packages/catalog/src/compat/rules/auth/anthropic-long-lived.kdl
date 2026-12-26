@@ -1,7 +1,7 @@
 // `anthropic` login that mints a 1-year access token, like `claude setup-token`
 // but with `user:profile` so identity, `/api/oauth/usage` and the plan probe
 // keep working. The account skips the 30-day re-login of the refreshing grant
-// (`ANTHROPIC_OAUTH_GRANT_TTL_MS`). A year is granted only for this narrow
+// (`grant-ttl-ms` in `anthropic.kdl`). A year is granted only for this narrow
 // scope set; the full Claude Code set with `expires_in` is refused (400
 // invalid_request), so claude.ai sessions, MCP connectors, file upload and API
 // key creation stay with the regular login. Rows are stored and matched as
