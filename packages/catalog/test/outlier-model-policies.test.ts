@@ -16,6 +16,8 @@ test.each([
 	["local", "whisper-large-v3-turbo", "stt"],
 	["local", "lfm2.5-230m", "tiny"],
 	// Hosted seeds keep the kinds their dedicated runners require.
+	["liquid", "d1.3", "judge"],
+	["liquid", "d1.3-ultra", "judge"],
 	["openai-codex", "gpt-image-2", "image"],
 	["deepinfra", "black-forest-labs/FLUX-2-pro", "image"],
 	["deepinfra", "hexgrad/Kokoro-82M", "tts"],
