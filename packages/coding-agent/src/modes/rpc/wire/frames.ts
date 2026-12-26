@@ -6,6 +6,17 @@ import { absentAs, doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
 const UI = "'extension_ui_request'";
+/** When a dictation frame's words were spoken. */
+const DICTATION_TIMING = {
+	"words?": doc(
+		"DictationWord[]",
+		"Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown.",
+	),
+	"elapsed?": doc(
+		"number",
+		"Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`.",
+	),
+};
 
 export const frameDefs = {
 	ReadyEvent: doc(
@@ -115,8 +126,12 @@ export const frameDefs = {
 		{ type: "'dictation_state'", captureId: "string", state: "'starting' | 'recording' | 'transcribing'" },
 		"State of one draft-only microphone capture.",
 	),
+	DictationWord: {
+		text: "string",
+		from: doc("number", "When the word began, in ms after the capture's first audio sample."),
+	},
 	DictationTranscriptEvent: doc(
-		{ type: "'dictation_transcript'", captureId: "string", text: "string" },
+		{ type: "'dictation_transcript'", captureId: "string", text: "string", ...DICTATION_TIMING },
 		"Full accumulated draft preview; replaces the previous preview for this capture.",
 	),
 	DictationLevelsEvent: doc(
@@ -124,7 +139,7 @@ export const frameDefs = {
 		"Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.",
 	),
 	DictationEndEvent: doc(
-		{ type: "'dictation_end'", captureId: "string", text: "string", "error?": "string" },
+		{ type: "'dictation_end'", captureId: "string", text: "string", ...DICTATION_TIMING, "error?": "string" },
 		"Exactly one terminal frame per capture; text is the accumulated result.",
 	),
 	BtwDeltaEvent: doc(

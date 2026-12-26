@@ -5578,6 +5578,22 @@
 			],
 			"description": "State of one draft-only microphone capture."
 		},
+		"DictationWord": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string"
+				},
+				"from": {
+					"type": "number",
+					"description": "When the word began, in ms after the capture's first audio sample."
+				}
+			},
+			"required": [
+				"text",
+				"from"
+			]
+		},
 		"DictationTranscriptEvent": {
 			"type": "object",
 			"properties": {
@@ -5589,6 +5605,17 @@
 				},
 				"text": {
 					"type": "string"
+				},
+				"words": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/DictationWord"
+					},
+					"description": "Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown."
+				},
+				"elapsed": {
+					"type": "number",
+					"description": "Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`."
 				}
 			},
 			"required": [
@@ -5629,6 +5656,17 @@
 				},
 				"text": {
 					"type": "string"
+				},
+				"words": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/DictationWord"
+					},
+					"description": "Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown."
+				},
+				"elapsed": {
+					"type": "number",
+					"description": "Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`."
 				},
 				"error": {
 					"type": "string"

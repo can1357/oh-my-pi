@@ -1,8 +1,8 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
-import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
+import { STTController, type SttCallbacks, type SttTarget, type SttWord } from "../../stt";
 import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
-import type { RpcDictationFrame } from "./rpc-types";
+import type { RpcDictationFrame, RpcDictationTiming } from "./rpc-types";
 
 /** The controller surface used by RPC; tests can substitute the microphone boundary. */
 export type RpcDictationController = Pick<STTController, "state" | "start" | "stop" | "dispose">;
@@ -13,7 +13,15 @@ interface Capture {
 	controller: RpcDictationController;
 	committed: string;
 	volatile: string;
+	/** The timed words of `committed` and `volatile`; fewer than their words when some have no time. */
+	committedWords: SttWord[];
+	volatileWords: readonly SttWord[];
+	/** Length of the audio captured so far, in ms. */
+	audioMs: number;
+	/** Estimated `performance.now()` at the first audio sample; Infinity until audio arrives. */
+	audioStart: number;
 	lastPreview: string;
+	lastPreviewWords: SttWord[] | undefined;
 	/** Throttles this capture's `dictation_levels`, so no level crosses into another capture. */
 	levels: RpcLevelsThrottle<number>;
 	error?: string;
@@ -21,6 +29,19 @@ interface Capture {
 	ended: boolean;
 	startDone: Promise<void>;
 	stopPromise?: Promise<{ text: string }>;
+}
+
+/** The timed words of `capture`: undefined unless they are exactly the words of `text`. */
+function timedWords(capture: Capture, text: string): SttWord[] | undefined {
+	if (capture.audioStart === Infinity) return undefined;
+	const words = [...capture.committedWords, ...capture.volatileWords];
+	if (words.length === 0 || words.map(word => word.text).join(" ") !== text) return undefined;
+	return words;
+}
+
+/** The timing fields for a frame of `capture` created now with `words`. */
+function timing(capture: Capture, words: SttWord[] | undefined): RpcDictationTiming {
+	return words ? { words, elapsed: Math.round(performance.now() - capture.audioStart) } : {};
 }
 
 /** Owns one draft-only native microphone capture for an RPC session. */
@@ -67,7 +88,12 @@ export class RpcDictationBridge {
 			controller: this.#createController(this.#session),
 			committed: "",
 			volatile: "",
+			committedWords: [],
+			volatileWords: [],
+			audioMs: 0,
+			audioStart: Infinity,
 			lastPreview: "",
+			lastPreviewWords: undefined,
 			levels: new RpcLevelsThrottle(this.#levelsIntervalMs, level =>
 				this.#output({ type: "dictation_levels", captureId: id, level }),
 			),
@@ -79,25 +105,32 @@ export class RpcDictationBridge {
 		const preview = () => {
 			if (capture.ended) return;
 			const text = capture.committed + capture.volatile;
-			if (text === capture.lastPreview) return;
+			const words = timedWords(capture, text);
+			// A commit can correct the times of a preview without changing its text.
+			if (text === capture.lastPreview && Bun.deepEquals(words, capture.lastPreviewWords)) return;
 			capture.lastPreview = text;
-			this.#output({ type: "dictation_transcript", captureId: id, text });
+			capture.lastPreviewWords = words;
+			this.#output({ type: "dictation_transcript", captureId: id, text, ...timing(capture, words) });
 		};
 		const target: SttTarget = {
-			setVolatileText: text => {
+			setVolatileText: (text, words = []) => {
 				if (capture.ended) return;
 				capture.volatile = text;
+				capture.volatileWords = words;
 				preview();
 			},
 			clearVolatileText: () => {
 				if (capture.ended) return;
 				capture.volatile = "";
+				capture.volatileWords = [];
 				preview();
 			},
-			commitVolatileText: text => {
+			commitVolatileText: (text, words = []) => {
 				if (capture.ended) return;
 				capture.committed += text;
+				capture.committedWords.push(...words);
 				capture.volatile = "";
+				capture.volatileWords = [];
 				preview();
 			},
 			submit: () => {
@@ -117,6 +150,11 @@ export class RpcDictationBridge {
 			onLevel: level => {
 				// Levels describe an open microphone, so none are sent outside `recording`.
 				if (!capture.ended && capture.controller.state === "recording") capture.levels.queue(level);
+			},
+			onAudio: ms => {
+				capture.audioMs += ms;
+				// A chunk arrives some time after its last sample, so the earliest estimate is the closest.
+				capture.audioStart = Math.min(capture.audioStart, performance.now() - capture.audioMs);
 			},
 			onStateChange: state => {
 				if (capture.ended) return;
@@ -191,10 +229,12 @@ export class RpcDictationBridge {
 		capture.levels.cancel();
 		capture.controller.dispose();
 		if (this.#capture === capture) this.#capture = undefined;
+		const text = capture.committed + capture.volatile;
 		const frame: RpcDictationFrame = {
 			type: "dictation_end",
 			captureId: capture.id,
-			text: capture.committed + capture.volatile,
+			text,
+			...timing(capture, timedWords(capture, text)),
 			...(capture.error ? { error: capture.error } : {}),
 		};
 		this.#output(frame);

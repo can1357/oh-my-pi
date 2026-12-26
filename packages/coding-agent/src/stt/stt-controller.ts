@@ -9,6 +9,7 @@ import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleCha
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
+import type { SttWord } from "./asr-protocol";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
@@ -27,18 +28,23 @@ export interface SttCallbacks {
 	onStateChange(state: SttState): void;
 	/** The microphone's loudness (RMS, 0–1) for each captured chunk while recording. */
 	onLevel?(level: number): void;
+	/** The length in ms of each chunk of live audio, as it arrives: the clock of the words' times. */
+	onAudio?(ms: number): void;
 	/** Keep this capture as a draft, without interpreting submit commands. */
 	manualSubmit?: boolean;
 }
 
-/** The slice of a text input the controller dictates into. */
+/** The slice of a text input the controller dictates into. `words` are the words of `text`, when their times are known. */
 export interface SttTarget {
-	setVolatileText(text: string): void;
+	setVolatileText(text: string, words?: readonly SttWord[]): void;
 	clearVolatileText(): void;
-	commitVolatileText(text: string): void;
+	commitVolatileText(text: string, words?: readonly SttWord[]): void;
 	submit(): void;
 	deleteBeforeCursor(count: number): void;
 }
+
+/** The microphone captures 16 kHz mono. */
+const SAMPLES_PER_MS = 16_000 / 1000;
 
 interface CaptureHandle {
 	stop(): void;
@@ -503,9 +509,9 @@ export class STTController {
 		const stream = sttClient.startStream(modelKey, {
 			language: language || undefined,
 			signal: this.#streamAbort.signal,
-			onPartial: text => {
+			onPartial: (text, words) => {
 				if (this.#disposed || this.#state !== "recording") return;
-				this.#streamEditor?.setVolatileText(this.#prefixed(text));
+				this.#streamEditor?.setVolatileText(this.#prefixed(text), words);
 			},
 			onDeviceFallback: ({ device, fallbackDevice, error }) => {
 				if (this.#disposed || this.#deviceFallbackWarned) return;
@@ -514,11 +520,11 @@ export class STTController {
 					`Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`,
 				);
 			},
-			onSegment: text => {
+			onSegment: (text, _index, words) => {
 				if (this.#disposed) return;
 				const prefixed = this.#prefixed(text);
 				if (prefixed) {
-					this.#streamEditor?.commitVolatileText(prefixed);
+					this.#streamEditor?.commitVolatileText(prefixed, words);
 					this.#streamCommitted = true;
 					this.#streamUtterance += prefixed;
 				} else {
@@ -551,6 +557,7 @@ export class STTController {
 					return;
 				}
 				options.onLevel?.(rmsLevel(samples));
+				options.onAudio?.(samples.length / SAMPLES_PER_MS);
 				stream.pushAudio(samples);
 			}, signal);
 		} catch (err) {

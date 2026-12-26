@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { type DetectedSpeech, type SpeechDetector, StreamEndpointer } from "../src/stt/endpointer";
+import {
+	type DetectedSpeech,
+	type EndpointerEvent,
+	type SpeechDetector,
+	StreamEndpointer,
+} from "../src/stt/endpointer";
 
 /** Reports scripted utterances `[start, end)` once `hangover` samples of silence follow them, like Silero's end-of-speech delay. */
 class ScriptedDetector implements SpeechDetector {
@@ -61,16 +66,18 @@ describe("StreamEndpointer", () => {
 		// Unique ramp so any reorder, drop, or stale offset after released audio shows up.
 		const input = Float32Array.from({ length: 58000 }, (_, i) => i + 1);
 		const chunkSizes = [137, 911, 53, 1600, 2203, 7];
-		const segments: Float32Array[] = [];
+		const events: EndpointerEvent[] = [];
 		for (let offset = 0, k = 0; offset < input.length; k += 1) {
 			const end = Math.min(input.length, offset + chunkSizes[k % chunkSizes.length]!);
-			for (const event of endpointer.push(input.subarray(offset, end))) {
-				if (event.kind === "segment") segments.push(event.audio);
-			}
+			events.push(...endpointer.push(input.subarray(offset, end)));
 			offset = end;
 		}
-		for (const event of endpointer.flush()) if (event.kind === "segment") segments.push(event.audio);
+		events.push(...endpointer.flush());
 
+		// Each event says where its audio begins, across the silence between utterances.
+		expect(events.filter(event => event.kind === "partial").length).toBeGreaterThan(0);
+		for (const { from, audio } of events) expect(from).toBe(audio[0]! - 1);
+		const segments = events.filter(event => event.kind === "segment").map(event => event.audio);
 		const ranges = segments.map(audio => [audio[0]! - 1, audio[audio.length - 1]!] as const);
 		expect(ranges).toEqual([
 			[4160, 17920],
@@ -91,8 +98,11 @@ describe("StreamEndpointer", () => {
 			expect(endpointer.push(input.subarray(offset, offset + 320))).toEqual([]);
 		}
 
-		const segments = endpointer.flush().map(event => Array.from(event.audio));
-		expect(segments).toEqual([Array.from(input.subarray(0, 16000)), Array.from(input.subarray(16000, 32000))]);
+		const segments = endpointer.flush().map(event => [event.from, Array.from(event.audio)]);
+		expect(segments).toEqual([
+			[0, Array.from(input.subarray(0, 16000))],
+			[16000, Array.from(input.subarray(16000, 32000))],
+		]);
 	});
 
 	it("turns slow previews off within an utterance and back on for the next one", () => {

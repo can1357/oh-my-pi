@@ -5,12 +5,22 @@ import * as path from "node:path";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
+import {
+	decodeMessage,
+	encodeMessage,
+	FrameDecoder,
+	SPEECH_MODULE_KIND,
+} from "@oh-my-pi/pi-coding-agent/daemon/modules/speech-frames";
+import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcDictationBridge, type RpcDictationController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
+import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import type { RpcDictationFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { STTController, type SttCallbacks, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import * as asr from "@oh-my-pi/pi-coding-agent/stt/asr-client";
+import type { SttWorkerInbound, SttWorkerOutbound } from "@oh-my-pi/pi-coding-agent/stt/asr-protocol";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { readLines, removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -91,6 +101,62 @@ function sttHarness(
 	return { ...harness(controller, session), model, registry };
 }
 
+/** Puts `receive` in place of the daemon's speech worker; returns the function that sends its replies. */
+function fakeSpeechWorker(receive: (message: SttWorkerInbound) => void): (reply: SttWorkerOutbound) => void {
+	let deliver!: (data: Uint8Array) => void;
+	const decoder = new FrameDecoder();
+	const tunnel: DaemonTunnel = {
+		unit: {
+			id: "speech",
+			kind: SPEECH_MODULE_KIND,
+			scope: GLOBAL_SCOPE,
+			key: "stt",
+			label: "stt worker",
+			generation: "1",
+			state: "running",
+			pids: [],
+			createdAt: 0,
+			startedAt: 0,
+			restartCount: 0,
+			outputBytes: 0,
+			leases: 1,
+			policy: { hold: "leases", idleMs: 0, onIdle: "flush-stop", restart: "no", survive: "none" },
+			supervised: true,
+		},
+		send: data => {
+			if (typeof data === "string") throw new Error("speech frames are binary");
+			decoder.push(data, frame => receive(decodeMessage(frame)));
+			return true;
+		},
+		drained: async () => {},
+		start: onData => {
+			deliver = onData;
+		},
+		close: () => {},
+		ref: () => {},
+		unref: () => {},
+	};
+	const unused = async (): Promise<never> => {
+		throw new Error("unused by the speech fixture");
+	};
+	const noSubscription = () => () => {};
+	const daemon: DaemonClient = {
+		welcome: { v: 1, daemon: { pid: process.pid, build: "test", startedAt: 0 }, caps: { [SPEECH_MODULE_KIND]: 1 } },
+		request: unused,
+		open: async () => ({ unit: tunnel.unit, lease: "speech-lease", created: true }),
+		release: async () => {},
+		call: unused,
+		attach: async () => tunnel,
+		onCompletion: noSubscription,
+		onNotify: noSubscription,
+		onUnit: noSubscription,
+		onReconnect: noSubscription,
+		close: () => {},
+	};
+	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(daemon);
+	return reply => deliver(encodeMessage(reply));
+}
+
 const state = (captureId: string, state: "starting" | "recording" | "transcribing") => ({
 	type: "dictation_state" as const,
 	captureId,
@@ -105,7 +171,11 @@ const end = (captureId: string, text: string, error?: string) => ({
 	...(error ? { error } : {}),
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(async () => {
+	vi.restoreAllMocks();
+	// Drops a connection to `fakeSpeechWorker`, also when its test failed.
+	await asr.sttClient.terminate();
+});
 
 describe("RpcDictationBridge", () => {
 	test("throttles microphone levels per capture and sends none after recording ends", async () => {
@@ -273,6 +343,130 @@ describe("RpcDictationBridge", () => {
 		expect(frames.filter(frame => frame.type === "dictation_transcript")).toEqual(
 			["hel", "hello", "hello wor", "hello world"].map(text => transcript("local", text)),
 		);
+	});
+
+	test("streaming STT frames time every word, or none when a segment's times are missing", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		let now = 1000;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const started = Promise.withResolvers<string>();
+		const reply = fakeSpeechWorker(message => {
+			if (message.type === "stream_start") started.resolve(message.id);
+			if (message.type !== "stream_stop") return;
+			// Decoding the rest takes 700 ms in which no audio arrives.
+			now += 700;
+			const words = [
+				{ text: "wide", from: 210 },
+				{ text: "world", from: 300 },
+			];
+			reply({ type: "segment", id: message.id, index: 1, text: "wide  world", words });
+			reply({ type: "stream_done", id: message.id, text: "hello wide world" });
+		});
+		let audio!: (error: Error | null, samples: Float32Array) => void;
+		const openMic = async (onAudio: typeof audio) => {
+			audio = onAudio;
+			return { stop: () => {} };
+		};
+		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", openMic);
+		await bridge.start("timed");
+		const id = await started.promise;
+		// Three 100 ms chunks: the second is delivered on time, the others 40 and 50 ms late.
+		for (const at of [5140, 5200, 5350]) {
+			now = at;
+			audio(null, new Float32Array(1600));
+		}
+		reply({ type: "partial", id, text: "hell", words: [{ text: "hell", from: 50 }] });
+		reply({ type: "segment", id, index: 0, text: "hello", words: [{ text: "hello", from: 40 }] });
+		reply({ type: "partial", id, text: "untimed" });
+		reply({ type: "partial", id, text: "wide", words: [{ text: "white", from: 210 }] });
+		await bridge.stop();
+		expect(frames.filter(frame => frame.type === "dictation_transcript" || frame.type === "dictation_end")).toEqual([
+			{ ...transcript("timed", "hell"), words: [{ text: "hell", from: 50 }], elapsed: 350 },
+			{ ...transcript("timed", "hello"), words: [{ text: "hello", from: 40 }], elapsed: 350 },
+			transcript("timed", "hello untimed"),
+			transcript("timed", "hello wide"),
+			{
+				...transcript("timed", "hello wide world"),
+				words: [
+					{ text: "hello", from: 40 },
+					{ text: "wide", from: 210 },
+					{ text: "world", from: 300 },
+				],
+				elapsed: 1050,
+			},
+			{
+				...end("timed", "hello wide world"),
+				words: [
+					{ text: "hello", from: 40 },
+					{ text: "wide", from: 210 },
+					{ text: "world", from: 300 },
+				],
+				elapsed: 1050,
+			},
+		]);
+		// Absent, not `undefined`: an old client gets the frame it always got.
+		expect(Object.keys(frames.find(frame => "text" in frame && frame.text === "hello untimed")!)).toEqual([
+			"type",
+			"captureId",
+			"text",
+		]);
+	});
+
+	test("publishes corrected word times when a commit keeps the preview's text, but not a newer `elapsed` alone", async () => {
+		let now = 1000;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const { bridge, frames, controller } = harness(new FakeController());
+		await bridge.start("c");
+		controller.callbacks.onAudio?.(100);
+		const preview = [
+			{ text: "hello", from: 3740 },
+			{ text: "world", from: 4300 },
+		];
+		const final = [
+			{ text: "hello", from: 3000 },
+			{ text: "world", from: 3560 },
+		];
+		controller.target.setVolatileText("hello world", preview);
+		now += 50;
+		controller.target.setVolatileText("hello world", structuredClone(preview));
+		now += 50;
+		controller.target.commitVolatileText("hello world", final);
+		expect(frames.filter(frame => frame.type === "dictation_transcript")).toEqual([
+			{ ...transcript("c", "hello world"), words: preview, elapsed: 100 },
+			{ ...transcript("c", "hello world"), words: final, elapsed: 200 },
+		]);
+		await bridge.stop();
+	});
+
+	test("a v1 frame too large with its word times keeps its text and drops them; v2 delivers them", async () => {
+		const { bridge, frames, controller } = harness(new FakeController());
+		await bridge.start("long");
+		controller.callbacks.onAudio?.(100);
+		const words = Array.from({ length: 40_000 }, (_, i) => ({ text: "word", from: i * 500 }));
+		const text = words.map(word => word.text).join(" ");
+		controller.target.commitVolatileText(text, words);
+		controller.callbacks.showWarning("microphone disconnected");
+		await bridge.stop().catch(() => {});
+		const sent = frames.filter(frame => frame.type === "dictation_transcript" || frame.type === "dictation_end");
+		expect(sent.map(frame => frame.words?.length)).toEqual([40_000, 40_000]);
+
+		const v1 = new RpcFrameEncoder();
+		expect(sent.map(frame => JSON.parse(v1.encode(frame)))).toEqual([
+			transcript("long", text),
+			end("long", text, "microphone disconnected"),
+		]);
+		const v2 = new RpcFrameEncoder();
+		v2.setProtocolVersion(2);
+		const decoder = new RpcFrameDecoder();
+		const received = sent.flatMap(frame =>
+			v2
+				.encode(frame)
+				.trimEnd()
+				.split("\n")
+				.flatMap(line => decoder.push(JSON.parse(line)) ?? []),
+		);
+		expect(received).toEqual(sent);
 	});
 
 	test("cancels the real STT preflight before it can open the microphone", async () => {

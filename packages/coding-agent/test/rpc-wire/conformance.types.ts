@@ -71,6 +71,7 @@ import type * as Wire from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.ge
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BtwHistoryTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { SttWord } from "@oh-my-pi/pi-coding-agent/stt/asr-protocol";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
@@ -225,6 +226,7 @@ export type Frames = Assert<
 		dictationState: Outbound<RpcDictationStateFrame, Wire.DictationStateEvent>;
 		dictationTranscript: Outbound<RpcDictationTranscriptFrame, Wire.DictationTranscriptEvent>;
 		dictationEnd: Outbound<RpcDictationEndFrame, Wire.DictationEndEvent>;
+		dictationWord: Outbound<SttWord, Wire.DictationWord>;
 		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
 		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
 		loopUpdated: Outbound<RpcLoopUpdatedFrame, Wire.LoopUpdatedEvent>;

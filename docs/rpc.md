@@ -1732,9 +1732,29 @@ by `captureId` rather than response order.
 These unsolicited frames bypass `set_event_filter`:
 
 - `{ type: "dictation_state", captureId, state: "starting" | "recording" | "transcribing" }`
-- `{ type: "dictation_transcript", captureId, text }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
+- `{ type: "dictation_transcript", captureId, text, words?, elapsed? }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
 - `{ type: "dictation_levels", captureId, level: number }` — microphone RMS in `[0, 1]` while the capture is `recording`, at most one frame per 100 ms. Intermediate values are dropped. A value still pending when recording ends is dropped, so no level follows `transcribing` or `dictation_end`.
-- `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
+- `{ type: "dictation_end", captureId, text, words?, elapsed?, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
+
+`words` tells when each word of `text` was spoken: `[{ text, from }]`, the whole
+list on every frame, where `from` is in milliseconds after the capture's first
+audio sample. Joined with spaces, the words are exactly `text`. A later frame can
+change earlier words, or only move their times, by several hundred milliseconds;
+`dictation_end` has the final ones. Both fields are absent when `text` is empty,
+when the time of any of its words is unknown, or when a protocol v1 frame would
+exceed the 1 MiB limit with them. Local Fluid Speech Pro, Parakeet, GigaAM and
+Nemotron models time their words, Whisper and cloud models do not. Nemotron
+streams and times a word when it recognizes it, usually up to a second after it
+was said.
+
+`elapsed` is the estimated time from that first sample to the moment omp created
+the frame. With `now` read when the frame is received, `now - elapsed + from`
+estimates when a word began on the client's clock. It is not an exact clock
+mapping or annotation timestamp. Besides the model's own error in `from`, the
+estimate is late by:
+
+- microphone delivery: omp places the first sample by when audio chunks reach it, not by a hardware timestamp;
+- output delay: `elapsed` is set before the frame is queued, so time spent in omp's output queue, in transit and in the client before it reads `now` is not included. A slow reader can make this arbitrarily large.
 
 Session changes stop and flush dictation before changing sessions, including
 extension-initiated transitions. A transcription failure is reported in the

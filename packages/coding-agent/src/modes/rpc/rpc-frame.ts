@@ -274,6 +274,13 @@ function compactTerminalFrame(
 	};
 }
 
+/** An oversized dictation frame without its optional word times, whose shrunken list strict clients would reject. */
+function dropDictationTiming(frame: object): object {
+	if (!isRecord(frame) || (frame.type !== "dictation_transcript" && frame.type !== "dictation_end")) return frame;
+	const { words: _words, elapsed: _elapsed, ...rest } = frame;
+	return rest;
+}
+
 function overflowFrame(frame: object): object {
 	if (!isRecord(frame)) return { type: "rpc_frame_error", error: "RPC frame exceeded the transport limit" };
 	if (frame.type === "response") {
@@ -310,7 +317,7 @@ function encodeRpcFrameFromJson(
 		return `${stringifyJsonLine(overflowFrame(frame))}\n`;
 	}
 
-	const compacted = compactTerminalFrame(frame, streamedMessageCount, streamedMessages);
+	const compacted = dropDictationTiming(compactTerminalFrame(frame, streamedMessageCount, streamedMessages));
 	json = stringifyJsonLine(compacted);
 	if (serializedFrameBytes(json) <= MAX_RPC_FRAME_BYTES) return `${json}\n`;
 

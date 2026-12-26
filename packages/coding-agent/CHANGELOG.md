@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC dictation frames now tell when each word was spoken: `dictation_transcript` and `dictation_end` carry `words` and `elapsed` with local speech models other than Whisper ([#24122](https://github.com/can1357/oh-my-pi/pull/24122) by [@tn-17](https://github.com/tn-17)).
 ### Fixed
 
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))

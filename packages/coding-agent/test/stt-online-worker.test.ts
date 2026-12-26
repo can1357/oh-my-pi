@@ -15,6 +15,8 @@ import * as workerRuntime from "../src/subprocess/worker-runtime";
 class OnlineStream implements runtime.SherpaOnlineStream {
 	pending: number[] = [];
 	words: string[] = [];
+	/** Set by a test whose recognizer reports token times. */
+	times: Omit<runtime.SherpaOnlineResult, "text"> = {};
 	endpoint = false;
 	finished = false;
 	finishCalls = 0;
@@ -57,8 +59,8 @@ class OnlineRecognizer implements runtime.SherpaOnlineRecognizer {
 		else if (token > 0) stream.words.push(vocabulary[token]!);
 	}
 
-	getResult(stream: OnlineStream): { text: string } {
-		return { text: stream.words.join(" ") };
+	getResult(stream: OnlineStream): runtime.SherpaOnlineResult {
+		return { text: stream.words.join(" "), ...stream.times };
 	}
 
 	isEndpoint(stream: OnlineStream): boolean {
@@ -81,7 +83,7 @@ class OfflineStream {
 
 const offlineRecognizer = {
 	createStream: () => new OfflineStream(),
-	decodeAsync: async (stream: OfflineStream) => ({
+	decodeAsync: async (stream: OfflineStream): Promise<{ text: string; tokens?: string[]; timestamps?: number[] }> => ({
 		text: Array.from(stream.samples, sample => vocabulary[sample] ?? "").join(" "),
 	}),
 };
@@ -209,8 +211,22 @@ function holdModelLoad() {
 	};
 }
 
+/** The transcripts without their word times, which have their own tests. */
 function transcriptEvents(events: SttWorkerOutbound[]) {
-	return events.filter(event => ["partial", "segment", "stream_done", "error"].includes(event.type));
+	return events
+		.filter(event => ["partial", "segment", "stream_done", "error"].includes(event.type))
+		.map(event => ("words" in event ? { ...event, words: undefined } : event));
+}
+
+function timedWords(events: SttWorkerOutbound[], type: "partial" | "segment") {
+	return events.filter(event => event.type === type).map(event => ("words" in event ? event.words : undefined));
+}
+
+/** A chunk of `seconds` that starts with `samples`; the rest is silence. */
+function timedChunk(seconds: number, ...samples: number[]) {
+	const audio = new Float32Array(seconds * 16_000);
+	audio.set(samples);
+	return audio;
 }
 
 // Flush promise continuations, including the worker's shared inference chain.
@@ -270,7 +286,7 @@ describe("native online STT worker", () => {
 		h.stop("endpoint");
 		h.audio("endpoint", 1);
 		expect(await h.done("endpoint")).toBe("hello world tail");
-		expect(h.events.filter(event => event.type === "segment")).toEqual([
+		expect(transcriptEvents(h.events).filter(event => event.type === "segment")).toEqual([
 			{ type: "segment", id: "endpoint", index: 0, text: "hello" },
 			{ type: "segment", id: "endpoint", index: 1, text: "world tail" },
 		]);
@@ -388,6 +404,131 @@ describe("native online STT worker", () => {
 		expect(h.events.filter(event => event.type === "partial")).toHaveLength(2);
 		h.stop("slow");
 		expect(await h.done("slow")).toBe("hello");
+	});
+});
+
+describe("word times", () => {
+	it("times each utterance's words from the start of the recording, across silence", async () => {
+		spyOn(offlineRecognizer, "decodeAsync").mockImplementation(async stream =>
+			// Both utterances decode to "hello world", whose tokens are 0.24 s and 0.8 s into the padded audio.
+			stream.samples.length > 0
+				? { text: " hello world", tokens: [" hel", "lo", " world"], timestamps: [0.24, 0.4, 0.8] }
+				: { text: "" },
+		);
+		const h = harness();
+		h.start("times", offlineKey);
+		const speech = new Float32Array(16_000).fill(0.1);
+		h.send({ type: "stream_audio", id: "times", audio: timedChunk(3) });
+		h.send({ type: "stream_audio", id: "times", audio: speech });
+		await h.waitFor("partial", "times");
+		// A preview's audio begins 500 ms before the detector reported speech, here at 4 s.
+		expect(timedWords(h.events, "partial")).toEqual([
+			[
+				{ text: "hello", from: 3740 },
+				{ text: "world", from: 4300 },
+			],
+		]);
+		h.send({ type: "stream_audio", id: "times", audio: timedChunk(3) });
+		h.send({ type: "stream_audio", id: "times", audio: speech });
+		h.stop("times");
+		expect(await h.done("times")).toBe("hello world hello world");
+		// Speech begins at 3 s and 7 s, and its audio 240 ms of pre-roll earlier.
+		expect(timedWords(h.events, "segment")).toEqual([
+			[
+				{ text: "hello", from: 3000 },
+				{ text: "world", from: 3560 },
+			],
+			[
+				{ text: "hello", from: 7000 },
+				{ text: "world", from: 7560 },
+			],
+		]);
+	});
+
+	it("sends no times it would have to guess", async () => {
+		const decode = spyOn(offlineRecognizer, "decodeAsync");
+		const h = harness();
+		const cases: [id: string, times: { tokens?: string[]; timestamps?: number[] }][] = [
+			["untimed", {}],
+			["mismatch", { tokens: [" hello"], timestamps: [0.24] }],
+		];
+		for (const [id, times] of cases) {
+			decode.mockResolvedValue({ text: "hello world", ...times });
+			h.start(id, offlineKey);
+			h.send({ type: "stream_audio", id, audio: new Float32Array(16_000).fill(0.1) });
+			h.stop(id);
+			expect(await h.done(id)).toBe("hello world");
+		}
+		expect(timedWords(h.events, "segment")).toEqual([undefined, undefined]);
+	});
+
+	it("times the words of every window when audio is longer than the model's input limit", async () => {
+		// GigaAM marks a word with a token of its own, a space, timed before the word's first letters.
+		spyOn(offlineRecognizer, "decodeAsync")
+			.mockResolvedValueOnce({ text: "hello", tokens: [" ", "hel", "lo"], timestamps: [0.2, 0.24, 0.4] })
+			.mockResolvedValueOnce({ text: "tail", tokens: [" ", "tail"], timestamps: [0.4, 0.48] });
+		const h = harness();
+		h.start("long", limitedKey);
+		h.send({ type: "stream_audio", id: "long", audio: new Float32Array(31 * 16_000).fill(0.1) });
+		h.stop("long");
+		expect(await h.done("long")).toBe("hello tail");
+		// Evenly loud audio is cut 10 ms before the 30 s limit.
+		expect(timedWords(h.events, "segment")).toEqual([
+			[
+				{ text: "hello", from: 240 },
+				{ text: "tail", from: 30_470 },
+			],
+		]);
+	});
+
+	it("offsets a streaming model's tokens by where its recognizer last reset", async () => {
+		const h = harness();
+		h.start("online");
+		h.audio("online", 1);
+		await h.waitFor("partial", "online");
+		const stream = OnlineRecognizer.instances[0]!.streams[0]!;
+		stream.times = { tokens: [" hello", " world"], timestamps: [0.32, 0.64], start_time: 0 };
+		h.send({ type: "stream_audio", id: "online", audio: timedChunk(2.5, 2, -1) });
+		await h.waitFor("segment", "online");
+		const first = [
+			{ text: "hello", from: 320 },
+			{ text: "world", from: 640 },
+		];
+		// The preview of "hello" came before the recognizer had times for it.
+		expect(timedWords(h.events, "partial")).toEqual([undefined, first]);
+		stream.times = { tokens: [" wor", "ld", " tail"], timestamps: [0.16, 0.24, 0.8], start_time: 2.5 };
+		h.send({ type: "stream_audio", id: "online", audio: timedChunk(1.5, 2, 3) });
+		h.stop("online");
+		expect(await h.done("online")).toBe("hello world world tail");
+		expect(timedWords(h.events, "segment")).toEqual([
+			first,
+			[
+				{ text: "world", from: 2660 },
+				{ text: "tail", from: 3300 },
+			],
+		]);
+	});
+
+	it("times no word after the end of the recording", async () => {
+		const h = harness();
+		h.start("padded");
+		h.send({ type: "stream_audio", id: "padded", audio: timedChunk(0.5, 1) });
+		await h.waitFor("partial", "padded");
+		// Stopped at 1 s, in the middle of "tail": it is only recognized in the silence added after Stop.
+		OnlineRecognizer.instances[0]!.streams[0]!.times = {
+			tokens: [" hello", " tail"],
+			timestamps: [0.32, 1.28],
+			start_time: 0,
+		};
+		h.send({ type: "stream_audio", id: "padded", audio: timedChunk(0.5, 3) });
+		h.stop("padded");
+		expect(await h.done("padded")).toBe("hello tail");
+		expect(timedWords(h.events, "segment")).toEqual([
+			[
+				{ text: "hello", from: 320 },
+				{ text: "tail", from: 1000 },
+			],
+		]);
 	});
 });
 

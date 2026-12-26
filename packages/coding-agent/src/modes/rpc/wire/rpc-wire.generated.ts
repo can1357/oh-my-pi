@@ -1405,11 +1405,21 @@ export interface DictationStateEvent {
 	state: "starting" | "recording" | "transcribing";
 }
 
+export interface DictationWord {
+	text: string;
+	/** When the word began, in ms after the capture's first audio sample. */
+	from: number;
+}
+
 /** Full accumulated draft preview; replaces the previous preview for this capture. */
 export interface DictationTranscriptEvent {
 	type: "dictation_transcript";
 	captureId: string;
 	text: string;
+	/** Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown. */
+	words?: DictationWord[];
+	/** Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`. */
+	elapsed?: number;
 }
 
 /** Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends. */
@@ -1424,6 +1434,10 @@ export interface DictationEndEvent {
 	type: "dictation_end";
 	captureId: string;
 	text: string;
+	/** Every word of `text`, in order (joined with spaces they are `text`); absent when any of their times is unknown. */
+	words?: DictationWord[];
+	/** Estimated ms from the capture's first audio sample to the creation of this frame, before output queueing and transit. Sent with `words`. */
+	elapsed?: number;
 	error?: string;
 }
 

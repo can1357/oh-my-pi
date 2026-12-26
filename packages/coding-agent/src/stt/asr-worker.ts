@@ -19,7 +19,7 @@ import {
 import { resolveTinyModelDevicePreference, type TinyModelDevice, tinyModelDeviceLoadOrder } from "../tiny/device";
 import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "../tiny/dtype";
 import { runFramedStdioWorker } from "../daemon/modules/speech-frames";
-import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
+import type { SttTransport, SttWord, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
 import {
 	getSttModelSpec,
@@ -35,11 +35,13 @@ import {
 	SHERPA_VERSION,
 	type SherpaOfflineRecognizer,
 	type SherpaOnlineRecognizer,
+	type SherpaOnlineResult,
 	type SherpaOnlineStream,
 	type SherpaRuntime,
 	type SherpaVadConfig,
 } from "./sherpa-runtime";
 import { resolveWhisperPrompt, WhisperLanguageDetector, type WhisperLanguageIdModel } from "./whisper-language";
+import { wordTimes } from "./word-times";
 
 const ASR_TASK = "automatic-speech-recognition";
 // Whisper long-form decoding: split into 30s windows with 5s overlap so audio of
@@ -49,6 +51,7 @@ const STRIDE_LENGTH_S = 5;
 // The client always resamples to 16 kHz mono float32 before sending; sherpa-onnx
 // is told the true input rate (it resamples internally to its feature config).
 const ASR_SAMPLE_RATE = 16_000;
+const SAMPLES_PER_MS = ASR_SAMPLE_RATE / 1000;
 const ONLINE_TERMINAL_PADDING = new Float32Array(ASR_SAMPLE_RATE * 0.6);
 // Audio past a model's input limit is cut at the quietest 20 ms frame in the
 // last 5 s before the limit, so a window ends between words, not inside one.
@@ -502,13 +505,17 @@ function quietestCut(audio: Float32Array, from: number, limit: number): number {
 /** A decoded utterance and the source language it was decoded as (detected when none was configured). */
 interface DecodedSegment {
 	text: string;
+	/** The words of `text`, timed from the capture's first sample; absent when not requested or the model does not time them. */
+	words?: SttWord[];
 	language: string | undefined;
 }
 
+/** Decodes `audio`. Its words are timed only when `start`, the index of its first sample in the capture, is given. */
 async function decodeSegment(
 	model: LoadedModel,
 	audio: Float32Array,
 	language: string | undefined,
+	start?: number,
 ): Promise<DecodedSegment> {
 	if (model.engine === "sherpa") {
 		if (model.mode === "online") {
@@ -522,15 +529,25 @@ async function decodeSegment(
 		// Graphs with an input limit decode longer audio in consecutive windows, cut at pauses, so no tail is dropped.
 		const window = model.maxInputSamples ?? audio.length;
 		const texts: string[] = [];
+		let words: SttWord[] | undefined = start === undefined ? undefined : [];
 		for (let from = 0; from < audio.length;) {
 			const to = audio.length - from <= window ? audio.length : quietestCut(audio, from, from + window);
 			const stream = model.recognizer.createStream();
 			stream.acceptWaveform({ samples: audio.subarray(from, to), sampleRate: ASR_SAMPLE_RATE });
-			const text = ((await model.recognizer.decodeAsync(stream)).text ?? "").trim();
-			if (text.length > 0) texts.push(text);
+			const result = await model.recognizer.decodeAsync(stream);
+			const text = (result.text ?? "").trim();
+			if (text.length > 0) {
+				texts.push(text);
+				// One untimed window leaves the whole text untimed, so later ones are not timed either.
+				if (words && start !== undefined) {
+					const timed = wordTimes(text, (start + from) / SAMPLES_PER_MS, result);
+					if (timed) words.push(...timed);
+					else words = undefined;
+				}
+			}
 			from = to;
 		}
-		return { text: texts.join(" "), language };
+		return { text: texts.join(" "), words, language };
 	}
 	// English-only Whisper checkpoints reject `language`/`task`; multilingual ones
 	// take the configured source language, or detect it within this same decode.
@@ -588,11 +605,13 @@ interface StreamingSession {
 	/** Captured audio not yet consumed by the online stream or the endpointer. */
 	audioQueue: Float32Array[];
 	onlineStream?: SherpaOnlineStream;
+	/** Captured samples the online stream has taken, without its terminal padding. */
+	onlineSamples: number;
 	lastPartial: string;
 	/** Finalized segments awaiting decode, in order. */
-	segmentQueue: Float32Array[];
+	segmentQueue: EndpointerEvent[];
 	/** Latest in-progress segment audio awaiting a volatile partial decode (coalesced). */
-	pendingPartial: Float32Array | null;
+	pendingPartial: EndpointerEvent | null;
 	/** Committed segment transcripts, joined for the final result. */
 	committed: string[];
 	segmentIndex: number;
@@ -635,6 +654,7 @@ function startStreamingSession(
 			? runtimeLoaded.then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
 			: undefined,
 		audioQueue: [],
+		onlineSamples: 0,
 		lastPartial: "",
 		segmentQueue: [],
 		pendingPartial: null,
@@ -652,15 +672,22 @@ function startStreamingSession(
 
 function ingestStreamEvents(session: StreamingSession, events: EndpointerEvent[]): void {
 	for (const event of events) {
-		if (event.kind === "segment") session.segmentQueue.push(event.audio);
-		else session.pendingPartial = event.audio;
+		if (event.kind === "segment") session.segmentQueue.push(event);
+		else session.pendingPartial = event;
 	}
 }
 
-function commitOnlineSegment(session: StreamingSession, transport: SttTransport, text: string): void {
+function commitOnlineSegment(session: StreamingSession, transport: SttTransport, result: SherpaOnlineResult): void {
+	const text = result.text.trim();
 	if (text.length > 0) {
 		session.committed.push(text);
-		transport.send({ type: "segment", id: session.id, index: session.segmentIndex++, text });
+		transport.send({
+			type: "segment",
+			id: session.id,
+			index: session.segmentIndex++,
+			text,
+			words: wordTimes(text, 0, result, session.onlineSamples / SAMPLES_PER_MS),
+		});
 	}
 	session.lastPartial = "";
 }
@@ -674,13 +701,14 @@ function decodeOnlineStream(
 ): void {
 	while (recognizer.isReady(stream)) {
 		recognizer.decode(stream);
-		const text = recognizer.getResult(stream).text.trim();
+		const result = recognizer.getResult(stream);
+		const text = result.text.trim();
 		if (!final && text !== session.lastPartial) {
 			session.lastPartial = text;
-			transport.send({ type: "partial", id: session.id, text });
+			transport.send({ type: "partial", id: session.id, text, words: wordTimes(text, 0, result) });
 		}
 		if (!final && recognizer.isEndpoint(stream)) {
-			commitOnlineSegment(session, transport, text);
+			commitOnlineSegment(session, transport, result);
 			recognizer.reset(stream);
 		}
 	}
@@ -696,6 +724,7 @@ async function pumpOnlineSession(
 		const stream = (session.onlineStream ??= recognizer.createStream());
 		for (const audio of session.audioQueue) {
 			stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
+			session.onlineSamples += audio.length;
 			decodeOnlineStream(session, transport, recognizer, stream, false);
 		}
 		session.audioQueue.length = 0;
@@ -703,7 +732,7 @@ async function pumpOnlineSession(
 		stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
 		stream.inputFinished();
 		decodeOnlineStream(session, transport, recognizer, stream, true);
-		commitOnlineSegment(session, transport, recognizer.getResult(stream).text.trim());
+		commitOnlineSegment(session, transport, recognizer.getResult(stream));
 		transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
 		sessions.delete(session.id);
 	});
@@ -743,33 +772,35 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				continue;
 			}
 			if (session.segmentQueue.length > 0) {
-				const audio = session.segmentQueue.shift()!;
+				const { audio, from } = session.segmentQueue.shift()!;
 				// A fresh segment supersedes any queued preview for the prior one.
 				session.pendingPartial = null;
-				const { text, language } = await runOnModel(() => decodeSegment(model, audio, session.language));
+				const { text, words, language } = await runOnModel(() =>
+					decodeSegment(model, audio, session.language, from),
+				);
 				if (session.cancelled) return;
 				if (text.length > 0) {
 					// Detect once per session: the first utterance with words pins the language
 					// (a breath or noise segment transcribes empty and must not decide it).
 					session.language = language;
 					session.committed.push(text);
-					transport.send({ type: "segment", id: session.id, index: session.segmentIndex++, text });
+					transport.send({ type: "segment", id: session.id, index: session.segmentIndex++, text, words });
 				}
 				continue;
 			}
 			if (session.pendingPartial) {
-				const audio = session.pendingPartial;
+				const { audio, from } = session.pendingPartial;
 				session.pendingPartial = null;
 				const startedAt = performance.now();
 				// Until a segment pins the language, each preview detects it within its own
 				// decode (no extra pass); a fragment never pins it.
-				const { text } = await runOnModel(() => decodeSegment(model, audio, session.language));
+				const { text, words } = await runOnModel(() => decodeSegment(model, audio, session.language, from));
 				if (session.cancelled) return;
 				endpointer.notePartialDecode(performance.now() - startedAt);
 				if (!endpointer.partialsEnabled) session.pendingPartial = null;
 				// Skip a now-stale preview if a segment finalized mid-decode.
 				if (text.length > 0 && session.segmentQueue.length === 0) {
-					transport.send({ type: "partial", id: session.id, text });
+					transport.send({ type: "partial", id: session.id, text, words });
 				}
 				continue;
 			}
