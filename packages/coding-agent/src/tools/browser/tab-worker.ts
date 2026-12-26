@@ -208,7 +208,6 @@ import {
 	composedContains,
 	clickQueryHandlerText,
 	dragBetween,
-	type FieldNotice,
 	fillViaHandle,
 	focusElement,
 	focusKeyTarget,
@@ -236,7 +235,6 @@ import {
 	wheel,
 	withLiveElement,
 } from "./interactions";
-import type { FormattedField } from "./field-format";
 import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
@@ -1110,8 +1108,8 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
  * `tab.fill()`: focus, clear any existing value, then type, or set the value of a
  * colour, date, time or range input directly. `queryGuard` runs the handle's reads (`text()`, `value()`, …)
  * when they must not run under `guard`, which marks an action for the tab's next look. `notice` shows the caller a
- * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call, and the
- * value a page formatted.
+ * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call, and says when
+ * the page formatted the value.
  */
 export function toActionableHandle(
 	handle: ElementHandle,
@@ -1119,7 +1117,7 @@ export function toActionableHandle(
 	invalidate?: () => Promise<void>,
 	uploads?: HandleUploads,
 	queryGuard: HandleOpGuard | undefined = guard,
-	notice?: FieldNotice,
+	notice?: (text: string) => void,
 ): ActionableHandle {
 	// The same object as `handle`, typed for the methods assigned below: its `select()` and `type()` resolve to more
 	// than Puppeteer's, so the two types do not overlap. Calls that take a Puppeteer handle get `handle`.
@@ -3306,7 +3304,6 @@ export class WorkerCore {
 			fn: (sig: AbortSignal) => Promise<T>,
 			selectorOpts?: OpOptions,
 		): Promise<T> => op(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
-		const fieldNotice: FieldNotice = (text, field) => void this.#notice(text, field);
 		// Hand user-facing handles the fail-fast per-op guard so their interactive
 		// methods (`.click()`, `.type()`, …) can't outrun the cell budget (issue #9535).
 		// Only the interactive methods count as actions for the next look's settle.
@@ -3336,7 +3333,7 @@ export class WorkerCore {
 					deliverGuard: (label, fn) => op(label, budgetBound, fn),
 				},
 				(label, fn) => op(label, actionOpMs, fn),
-				fieldNotice,
+				text => this.#notice(text),
 			);
 		// A fill's warning (nothing the form submits changed) prints at once, and resolves the call for code to check.
 		const reportFill = (warning: string | undefined): string | undefined => {
@@ -3455,7 +3452,9 @@ export class WorkerCore {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
 							const label = `tab.type(${JSON.stringify(selector)})`;
-							return reportFill(await typeIntoElement(handle, text, label, sig, undefined, fieldNotice));
+							return reportFill(
+								await typeIntoElement(handle, text, label, sig, undefined, notice => this.#notice(notice)),
+							);
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}
@@ -3470,7 +3469,7 @@ export class WorkerCore {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
 							const label = `tab.fill(${JSON.stringify(selector)})`;
-							return reportFill(await fillViaHandle(handle, value, label, sig, fieldNotice));
+							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}
@@ -3768,7 +3767,7 @@ export class WorkerCore {
 						act: input,
 						captureScreenshot: (target, selector, screenshotSignal) =>
 							captureFrameScreenshot(target, selector, screenshotSignal, normalizeSelector, shots),
-						notice: fieldNotice,
+						notice: text => this.#notice(text),
 					});
 				}),
 			dialog: () =>
@@ -4760,10 +4759,10 @@ export class WorkerCore {
 	 * Tell the active run's caller `text` now, ahead of the run's result: it reaches the calling cell's output even
 	 * when the run later fails, hangs or loses its worker. False with no run in flight, for the caller to keep it.
 	 */
-	#notice(text: string, field?: FormattedField): boolean {
+	#notice(text: string): boolean {
 		const active = this.#active;
 		if (!active) return false;
-		this.#transport.send({ type: "notice", id: active.id, text, field });
+		this.#transport.send({ type: "notice", id: active.id, text });
 		return true;
 	}
 }

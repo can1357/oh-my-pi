@@ -448,7 +448,8 @@ const entriesKey = (state: SubmittedState): string => JSON.stringify(state.entri
  * them either, return a warning naming what stayed behind. Undefined when the submitted values followed, or when
  * nothing ties the control to one. The page may have navigated or replaced the control in answer to the input, which
  * leaves nothing to check. `formatted` is the value when the page formatted it in the control: the host gets it as asked
- * for, without the separators, unless only its case changed.
+ * for, without the separators, unless only its case changed. The warning then leaves the value out, and a page error
+ * that may quote it: secrets are masked by their exact text, which a formatted copy lacks.
  */
 export async function checkSubmittedValues(
 	handle: ElementHandle,
@@ -480,10 +481,11 @@ export async function checkSubmittedValues(
 			attempt =
 				native.set === null
 					? ` Its text is not a date <${after.host}> takes; give the date as yyyy-mm-dd.`
-					: ` Setting <${after.host}>.value to ${JSON.stringify(native.set)} did not change them either.`;
+					: ` Setting <${after.host}>.value${formatted ? "" : ` to ${JSON.stringify(native.set)}`} did not change them either.`;
 		} catch (error) {
 			if (signal?.aborted) throw error;
-			attempt = ` Setting <${after.host}>.value failed (${error instanceof Error ? error.message : String(error)}).`;
+			const reason = formatted ? "" : ` (${error instanceof Error ? error.message : String(error)})`;
+			attempt = ` Setting <${after.host}>.value failed${reason}.`;
 		}
 	}
 	const kept = after.watched.map(name => JSON.stringify(name)).join(", ");

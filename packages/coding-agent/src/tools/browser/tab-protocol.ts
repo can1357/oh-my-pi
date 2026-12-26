@@ -3,7 +3,6 @@ import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokeni
 import type { CursorAppearance } from "../cursor-appearance";
 import { ToolError } from "../tool-errors";
 import type { Viewport } from "puppeteer-core";
-import type { FormattedField } from "./field-format";
 import type { FrontTabSource, NativeTabWindow } from "./native-windows";
 import type { HiddenFrame } from "./relay/protocol";
 import type { WithheldPage } from "./relay/withheld";
@@ -264,11 +263,8 @@ export type WorkerOutbound =
 	| { type: "init-failed"; error: RunErrorPayload }
 	| ({ type: "result"; id: string } & RunOutcome)
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
-	/**
-	 * Something the tab raised while run `id` goes on, for its caller at once rather than with the run's result.
-	 * `field` is a value the page formatted, which the host adds to `text` unless the requested one holds a secret.
-	 */
-	| { type: "notice"; id: string; text: string; field?: FormattedField }
+	/** Something the tab raised while run `id` goes on, for its caller at once rather than with the run's result. */
+	| { type: "notice"; id: string; text: string }
 	/** Where the tab's browser window is on screen, whenever its worker locates it anew; for `browser.chromeDialogs()`. */
 	| { type: "native-window"; window?: NativeTabWindow }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }

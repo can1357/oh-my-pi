@@ -2766,12 +2766,7 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 		return;
 	}
 	if (msg.type === "notice") {
-		const pending = tab.pending.get(msg.id);
-		if (!pending?.onNotice) return;
-		const { text, field } = msg;
-		// The session masks a secret by its exact text, which a formatted copy of it no longer has.
-		const secret = field && (pending.session.obfuscate?.(field.requested) ?? field.requested) !== field.requested;
-		pending.onNotice(field && !secret ? `${text}; the field now shows ${JSON.stringify(field.shown)}` : text);
+		tab.pending.get(msg.id)?.onNotice?.(msg.text);
 		return;
 	}
 	if (msg.type === "native-window") {

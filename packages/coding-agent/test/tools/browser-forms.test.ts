@@ -238,13 +238,19 @@ await tab.fill("fake-amount .shown", "1234567");
 const filled = await submitted();
 // The field now holds the page's own separators, so what this leaves in it is no value anyone asked for.
 const onto = await tab.type("fake-amount .shown", ".5").then(() => "", error => error.message);
-return { filled, onto, shown: await tab.value("fake-amount .shown"), after: await submitted() };`);
+const [shown, after] = [await tab.value("fake-amount .shown"), await submitted()];
+await tab.evaluate(() => Object.defineProperty(document.querySelector("fake-amount"), "value", { get: () => "", set() {} }));
+const stuck = await tab.fill("fake-amount .shown", "7654321");
+return { filled, onto, shown, after, stuck };`);
 		expect(value).toEqual({
 			filled: "1234567",
 			onto: expect.stringContaining("did not retain the requested value"),
 			shown: "1,234,567.50",
 			after: "1234567",
+			stuck: expect.stringContaining("nothing the form submits changed"),
 		});
-		expect(printed).not.toContain("1,234,567.50");
+		// Neither the notice nor the warning quotes a formatted value, which secret masking would not recognise.
+		expect(printed).toContain(value.stuck);
+		expect(printed).not.toMatch(/\d/);
 	}, 60_000);
 });

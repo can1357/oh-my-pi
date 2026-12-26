@@ -1125,7 +1125,7 @@ return {
 		});
 	}, 30_000);
 
-	test("accepts a value the page only formatted and prints it, but not one it changed", async () => {
+	test("accepts a value the page only formatted and says how to read it, but not one it changed", async () => {
 		// `data-to` is the script each field runs on its text (`v`) and digits (`d`) at every input.
 		const html = `<!doctype html>
 <input id="card" data-to="d.replace(/(.{4})(?=.)/g, '$1 ')">
@@ -1136,7 +1136,7 @@ return {
 <input id="brl" data-to="Number(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })">
 <input id="code" data-to="v.toUpperCase()">
 <input id="mail" type="email" data-to="v.toLowerCase()">
-<input id="key" data-to="v.toUpperCase()">
+<input id="passport" data-to="v.replace(/^R(....)/, 'R $1 ')">
 <input id="cents" data-to="(Number(d) / 100).toFixed(2)">
 <input id="thousandths" data-to="(Number(d) / 1000).toFixed(3)">
 <input id="undotted" data-to="Number(d).toLocaleString('en-US')">
@@ -1157,24 +1157,32 @@ for (const field of document.querySelectorAll("[data-to]")) {
   field.addEventListener("input", () => { field.value = to(field.value, field.value.replace(/\\D/g, "")); });
 }
 </script>`;
-		const code = `await tab.fill("#card", "4242424242424242");
-await (await tab.waitFor("#phone")).type("415-555-0123");
-await tab.type("#date", "25122026");
-await tab.fill("#date", "010203");
-await tab.fill("#dotted", "4155550123");
-await tab.fill("#usd", "1234567.5");
-await (await tab.waitFor("#brl")).fill("1234.5");
-await (await tab.frame("#inner")).fill("#amount", "70000");
-await tab.type("#code", "sw1a1aa");
-await tab.fill("#mail", "Ann@Example.com");
-await tab.fill("#key", "topsecret");
+		const code = `const phone = await tab.waitFor("#phone");
+const frame = await tab.frame("#inner");
+const shown = [];
+for (const [enter, read] of [
+  [() => tab.fill("#card", "4242424242424242"), () => tab.value("#card")],
+  [() => phone.type("415-555-0123"), () => phone.value()],
+  [() => tab.type("#date", "25122026"), () => tab.value("#date")],
+  [() => tab.fill("#date", "010203"), () => tab.value("#date")],
+  [() => tab.fill("#dotted", "4155550123"), () => tab.value("#dotted")],
+  [() => tab.fill("#usd", "1234567.5"), () => tab.value("#usd")],
+  [() => tab.fill("#brl", "1234.5"), () => tab.value("#brl")],
+  [() => frame.fill("#amount", "70000"), () => frame.value("#amount")],
+  [() => tab.type("#code", "sw1a1aa"), () => tab.value("#code")],
+  [() => tab.fill("#mail", "Ann@Example.com"), () => tab.value("#mail")],
+  [() => tab.fill("#passport", "R12345678"), () => tab.value("#passport")],
+]) {
+  await enter();
+  shown.push(await read());
+}
 const changed = {};
 for (const [id, value] of Object.entries({
   cents: "1000", thousandths: "1234", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
   country: "4155550123", cut: "4242424242424242", secret: "hunter",
 })) changed[id] = await tab.fill("#" + id, value).then(() => "", error => error.message);
-return changed;`;
-		const session = { ...makeSession(), obfuscate: (text: string) => text.replaceAll("topsecret", "#SECRET#") };
+return { shown, changed };`;
+		const session = makeSession();
 		const prelude = createBrowserPrelude(session);
 		const printed: string[] = [];
 		const context = {
@@ -1187,41 +1195,54 @@ return changed;`;
 		try {
 			const result = await prelude.invoke({ name, action: "run", code, timeout: 25 }, context);
 			const mismatch = expect.stringContaining("did not retain the requested value");
-			expect(valueFrom<Record<string, string>>(result)).toEqual({
-				cents: mismatch,
-				thousandths: mismatch,
-				undotted: mismatch,
-				points: mismatch,
-				commas: mismatch,
-				month: mismatch,
-				range: mismatch,
-				unsigned: mismatch,
-				negative: mismatch,
-				minus: mismatch,
-				country: mismatch,
-				cut: mismatch,
-				secret: mismatch,
+			expect(valueFrom<{ shown: string[]; changed: Record<string, string> }>(result)).toEqual({
+				shown: [
+					"4242 4242 4242 4242",
+					"(415) 555-0123",
+					"25.12.2026",
+					"01.02.03",
+					"415.555.0123",
+					"$1,234,567.50",
+					"R$\u00a01.234,50",
+					"70,000",
+					"SW1A1AA",
+					"ann@example.com",
+					"R 1234 5678",
+				],
+				changed: {
+					cents: mismatch,
+					thousandths: mismatch,
+					undotted: mismatch,
+					points: mismatch,
+					commas: mismatch,
+					month: mismatch,
+					range: mismatch,
+					unsigned: mismatch,
+					negative: mismatch,
+					minus: mismatch,
+					country: mismatch,
+					cut: mismatch,
+					secret: mismatch,
+				},
 			});
 		} finally {
 			await prelude.invoke({ name, action: "close", kill: true }, context).catch(() => undefined);
 		}
-		const notices = printed.join("").trimEnd().split("\n");
-		expect(notices).toEqual(
+		// Each notice names the call that reads its own field.
+		expect(printed).toEqual(
 			[
-				"4242 4242 4242 4242",
-				"(415) 555-0123",
-				"25.12.2026",
-				"01.02.03",
-				"415.555.0123",
-				"$1,234,567.50",
-				"R$\u00a01.234,50",
-				"70,000",
-				"SW1A1AA",
-				"ann@example.com",
-			]
-				.map(shown => expect.stringContaining(JSON.stringify(shown)))
-				// The value holds a configured secret, which the session could not mask in its formatted form.
-				.concat(expect.not.stringContaining("TOPSECRET")),
+				'tab.value("#card")',
+				"handle.value()",
+				'tab.value("#date")',
+				'tab.value("#date")',
+				'tab.value("#dotted")',
+				'tab.value("#usd")',
+				'tab.value("#brl")',
+				'frame.value("#amount")',
+				'tab.value("#code")',
+				'tab.value("#mail")',
+				'tab.value("#passport")',
+			].map(read => expect.stringContaining(read)),
 		);
 	}, 40_000);
 

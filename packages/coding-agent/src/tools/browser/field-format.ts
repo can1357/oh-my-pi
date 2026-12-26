@@ -123,9 +123,11 @@ export function isFormattedValue(kind: string, { requested, shown }: FormattedFi
 		case "search": {
 			const wanted = readAmount(requested);
 			const actual = wanted && readAmount(shown);
-			// An amount with a currency compares as an amount only, as two amounts do: as text, the minus in `CHF-50` or
-			// `CHF - 50` would pass for a separator.
-			return actual ? isSameAmount(wanted, actual) : !wanted?.unit && isSameText(requested, shown);
+			if (actual) return isSameAmount(wanted, actual);
+			// Behind a currency only blanks and case may differ (`R12345678`, an id, as `R 1234 5678`): as text, the minus
+			// in `CHF - 50` would pass for a separator.
+			const [asked, now] = [requested, shown].map(text => text.replace(/\s/g, "").toLowerCase());
+			return (!wanted?.unit || asked === now) && isSameText(requested, shown);
 		}
 		case "email":
 			return shown !== "" && shown.toLowerCase() === requested.toLowerCase();

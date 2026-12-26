@@ -14,7 +14,6 @@ import {
 } from "./aria/aria-snapshot";
 import {
 	clickElement,
-	type FieldNotice,
 	fillViaHandle,
 	focusKeyTarget,
 	pressKey,
@@ -100,7 +99,7 @@ export interface FrameApiHooks {
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
 	/** Show the caller `text` (a fill's warning, or that the page formatted its value) at once. */
-	notice: FieldNotice;
+	notice(text: string): void;
 }
 
 /** Run `use` on `handle`, then dispose it whatever happened. */

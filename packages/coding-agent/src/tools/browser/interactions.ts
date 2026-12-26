@@ -887,8 +887,13 @@ function isNumberText(text: string): boolean {
 	return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim());
 }
 
-/** Shows the caller `text` at once; `field` is the value a page formatted, for the host to add ({@link FormattedField}). */
-export type FieldNotice = (text: string, field?: FormattedField) => void;
+/**
+ * What the caller is told when the page formatted the value `label` (`tab.fill("#card")`) entered. It names the read
+ * (`tab.value("#card")`) and leaves the value out: secrets are masked by their exact text, which a formatted copy lacks.
+ */
+function formattedNotice(label: string): string {
+	return `${label}: the page formatted the value; read it with ${label.replace(/\.(?:fill|type)\(/, ".value(")}`;
+}
 
 type FieldValueState = { state: "matched" | "replaced" } | { state: "mismatch"; shown: string };
 
@@ -1158,13 +1163,13 @@ export async function typeIntoElement(
 	label: string,
 	signal?: AbortSignal,
 	options?: Readonly<KeyboardTypeOptions>,
-	notice?: FieldNotice,
+	notice?: (text: string) => void,
 ): Promise<string | undefined> {
 	const { selection, customHost } = await focusTextEntryTarget(handle, "type into", label, signal);
 	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
 	await typeKeys(handle.frame.page(), text, signal, options);
 	const formatted = await confirmTypedText(handle, text, selection, label, signal);
-	if (formatted) notice?.(`${label}: the page formatted the value`, formatted);
+	if (formatted) notice?.(formattedNotice(label));
 	return before && (await checkSubmittedValues(handle, before, label, signal, formatted));
 }
 
@@ -1254,12 +1259,12 @@ export async function fillViaHandle(
 	value: string,
 	label: string,
 	signal?: AbortSignal,
-	notice?: FieldNotice,
+	notice?: (text: string) => void,
 ): Promise<string | undefined> {
 	const { customHost } = await focusTextEntryTarget(handle, "fill", label, signal);
 	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
 	const formatted = await fillFocusedTarget(handle, value, label, signal);
-	if (formatted) notice?.(`${label}: the page formatted the value`, formatted);
+	if (formatted) notice?.(formattedNotice(label));
 	return before && (await checkSubmittedValues(handle, before, label, signal, formatted));
 }
 
