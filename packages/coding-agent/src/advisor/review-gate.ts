@@ -31,7 +31,7 @@ import { cfgAdvisorJudgeGate } from "./settings";
  * the advisor. Deliberately low: a skipped risky update costs more than a
  * spent review, and calibrated is not correct per call.
  */
-// ponytail: one global band; per-question thresholds fit on labeled __advisor.jsonl data if this misfires.
+// One band for all four questions keeps this simple; if it misfires, fit per-question thresholds on labeled __advisor.jsonl data.
 const REVIEW_THRESHOLD = 0.2;
 
 /** Prompt body is the question; frontmatter `true`/`false` spell out what yes and no mean. */
