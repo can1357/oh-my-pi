@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import {
+	listDirectChildRepos,
 	resolveActiveRepoContext,
 	resolveActiveRepoContextSync,
 } from "@oh-my-pi/pi-coding-agent/utils/active-repo-context";
@@ -19,6 +20,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	resetSettingsForTest();
 	fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
@@ -50,6 +52,29 @@ async function expectResolvers(dir: string, relativeRepoRoot: string | null): Pr
 }
 
 describe("resolveActiveRepoContext", () => {
+	it.each(["tmpdir", "homedir"] as const)(
+		"leaves a sole checkout at the %s root for explicit selection",
+		async root => {
+			vi.spyOn(os, root).mockReturnValue(cwd);
+			const repo = path.join(cwd, "incidental");
+			createGitDirectory(repo);
+			await expectResolvers(cwd, null);
+			expect(await listDirectChildRepos(cwd)).toEqual([repo]);
+
+			const wrapper = path.join(cwd, "workspace");
+			createGitDirectory(path.join(wrapper, "project"));
+			await expectResolvers(wrapper, "project");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("recognizes a temporary root reached through a symlink", async () => {
+		const alias = path.join(tempRoot, "tmp-link");
+		fs.symlinkSync(cwd, alias, "dir");
+		vi.spyOn(os, "tmpdir").mockReturnValue(cwd);
+		createGitDirectory(path.join(cwd, "incidental"));
+		await expectResolvers(alias, null);
+	});
+
 	it("returns null when cwd is already inside a repository", async () => {
 		createGitDirectory(cwd);
 		fs.mkdirSync(path.join(cwd, "nested"));

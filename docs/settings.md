@@ -478,6 +478,11 @@ and repository lookups use the session cwd. Sessions started inside a checkout,
 subdirectory, or linked worktree keep normal git detection either way. An
 explicit `/review` with no target still lists child checkouts to pick from.
 
+`omp` skips automatic adoption in your home directory and at temporary directory
+roots (the OS temp directory and, on Unix, `/tmp` and `/var/tmp`). A checkout
+created there by another process won't become your active project. Discovery
+still works in workspace folders under those roots.
+
 ## Settings catalog
 
 The catalog below highlights common settings; it is not the complete schema. `omp config list` is the authoritative reference for every key, current value, type, and description. Defaults and enum values shown here come from the schema. Settings that accept an env or flag override are noted; those overrides are process-local and not persisted.
