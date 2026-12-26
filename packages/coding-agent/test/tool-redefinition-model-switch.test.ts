@@ -81,20 +81,15 @@ describe("tool definitions on the wire across model switches", () => {
 	const sessions: AgentSession[] = [];
 	const stores: AuthStorage[] = [];
 	let tempDir: TempDir;
-	const threads = Bun.env.PI_ANTHROPIC_MESSAGE_THREADS;
 
 	beforeEach(() => {
 		tempDir = TempDir.createSync("tool-redefinition-model-switch-");
-		// A message-thread turn sends only its new messages; these read full replays.
-		Bun.env.PI_ANTHROPIC_MESSAGE_THREADS = "0";
 	});
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const store of stores.splice(0)) store.close();
 		tempDir.removeSync();
-		if (threads === undefined) delete Bun.env.PI_ANTHROPIC_MESSAGE_THREADS;
-		else Bun.env.PI_ANTHROPIC_MESSAGE_THREADS = threads;
 	});
 
 	async function open({
@@ -120,7 +115,9 @@ describe("tool definitions on the wire across model switches", () => {
 				messages: sessionManager.buildSessionContext().messages,
 			},
 			convertToLlm,
-			streamFn: (model, context, options) => streamSimple(model, context, { ...options, fetch }),
+			// A stateful turn sends only its new messages; these read full replays.
+			streamFn: (model, context, options) =>
+				streamSimple(model, context, { ...options, statefulResponses: false, fetch }),
 		});
 		const session = new AgentSession({
 			agent,
