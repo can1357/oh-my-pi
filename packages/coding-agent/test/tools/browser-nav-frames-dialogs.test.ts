@@ -7,6 +7,7 @@ import { noFrameError } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
 import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
@@ -32,9 +33,12 @@ const server = Bun.serve({
 			);
 		}
 		if (pathname === "/unstyled") {
-			return new Response(`<!doctype html><link rel="stylesheet" href="/never-ends"><p>Unstyled</p>`, {
-				headers: { "content-type": "text/html" },
-			});
+			return new Response(
+				`<!doctype html><link rel="stylesheet" href="/never-ends"><div style="position:fixed;inset:0;background:green">Unstyled</div>`,
+				{
+					headers: { "content-type": "text/html" },
+				},
+			);
 		}
 		if (pathname === "/stuck-frame") {
 			return new Response(`<!doctype html><title>stuck</title><iframe src="/never-ends"></iframe>`, {
@@ -180,13 +184,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await tab.run(loads)).toBe(before + 1);
 	}, 30_000);
 
-	test("takes a screenshot of a page whose stylesheet never arrives", async () => {
+	test("keeps a tab's screenshots working after a page whose stylesheet never arrives", async () => {
 		const tab = await open("unstyled", "one");
 		await tab.call("goto", url("unstyled"), { waitUntil: "domcontentloaded" });
-		expect(await tab.call("screenshot", { silent: true })).toEqual(expect.any(String));
-		expect(await tab.call("text")).toBe("Unstyled");
-		await tab.call("goto", url("one"));
-		expect(await tab.call("screenshot", { silent: true })).toEqual(expect.any(String));
+		expect(String(await rejectionOf(tab.call("screenshot", { silent: true })))).toContain("drawn nothing yet");
+		// What the error suggests, on the tab whose capture failed.
+		await tab.call("evaluate", "window.stop()");
+		const { pixels } = await decodePng(
+			await Bun.file(await tab.call<string>("screenshot", { silent: true })).bytes(),
+		);
+		expect([...pixels.subarray(0, 3)]).toEqual([0, 128, 0]);
 	}, 30_000);
 
 	test("navigates while a child frame never finishes loading", async () => {
