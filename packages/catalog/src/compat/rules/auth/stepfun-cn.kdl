@@ -1,0 +1,10 @@
+auth "stepfun-cn" {
+	name "StepFun (China)"
+	logo "stepfun"
+	login "api-key" {
+		auth-url "https://platform.stepfun.com/interface-key"
+		instructions "Copy your China pay-as-you-go API key from platform.stepfun.com (not a global platform.stepfun.ai key)"
+		prompt "Paste your StepFun China API key" placeholder="..."
+		validate "models-endpoint" label="StepFun (China)" url="https://api.stepfun.com/v1/models" optional=#true
+	}
+}

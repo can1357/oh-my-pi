@@ -3801,30 +3801,145 @@ export function yoloAutoModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
-/** Whether a StepFun `/v1/models` id is a routable chat model (exclusions live in `runtime/behavior.kdl`). */
-export function isStepfunChatModelId(id: string): boolean {
+/** StepFun deployments: global/China × pay-as-you-go/Step Plan. */
+export type StepfunProviderId = "stepfun" | "stepfun-cn" | "stepfun-plan" | "stepfun-plan-cn";
+
+/** Model types StepFun reports for chat-capable entries (`路由模型` is a router SKU). */
+const STEPFUN_CHAT_MODEL_TYPES: Readonly<Record<string, true>> = {
+	大语言模型: true,
+	路由模型: true,
+};
+
+/**
+ * Whether a StepFun `/v1/models` id is a routable chat model. Legacy
+ * non-chat SKUs are excluded by `runtime/behavior.kdl`; current roster rows
+ * carry `supported_protocols`/`model_type` and are filtered in
+ * {@link isStepfunChatModelRecord}.
+ */
+export function isStepfunChatModelId(id: string, providerId: StepfunProviderId = "stepfun"): boolean {
 	const normalized = id.trim().toLowerCase();
-	return normalized !== "" && !isExcludedModel("stepfun", normalized);
+	return normalized !== "" && !isExcludedModel(providerId, normalized);
 }
 
-/** StepFun: a `/v1/models` snapshot is authoritative over the bundled seed rows. */
-export function stepfunModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+function isStepfunChatModelRecord(entry: OpenAICompatibleModelRecord, providerId: StepfunProviderId): boolean {
+	const id = typeof entry.id === "string" ? entry.id.trim() : "";
+	if (!isStepfunChatModelId(id, providerId)) return false;
+	const protocols = entry.supported_protocols;
+	if (Array.isArray(protocols) && protocols.length > 0) {
+		return protocols.some(protocol => typeof protocol === "string" && protocol.trim().toLowerCase() === "chat");
+	}
+	const modelType = typeof entry.model_type === "string" ? entry.model_type.trim() : "";
+	return modelType.length === 0 || STEPFUN_CHAT_MODEL_TYPES[modelType] === true;
+}
+
+function mapStepfunEfforts(value: unknown): Effort[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return knownEffortLadder(value.map(effort => (typeof effort === "string" ? effort.trim().toLowerCase() : effort)));
+}
+
+/**
+ * StepFun's `enable_vision_input` is the authoritative image flag, while a
+ * known row's seed may also declare video input that the flag does not carry.
+ */
+function mapStepfunInput(entry: OpenAICompatibleModelRecord, fallback: InputModality[]): InputModality[] {
+	const vision = typeof entry.enable_vision_input === "boolean" ? entry.enable_vision_input : undefined;
+	const modalities = new Set<InputModality>(fallback);
+	if (vision === true) modalities.add("image");
+	else if (vision === false) modalities.delete("image");
+	if (modalities.size === 0) modalities.add("text");
+	const order: readonly InputModality[] = ["text", "image", "video", "audio"];
+	return order.filter(modality => modalities.has(modality));
+}
+
+/**
+ * Map a StepFun `/models` row onto the bundled reference. Live positive
+ * `max_input_tokens` / `max_output_tokens`, `enable_vision_input`,
+ * `enable_reason`, and `reasoning_effort_support_list` are authoritative;
+ * names, list pricing, and fields the endpoint omits or misreports come from
+ * the provider's seeded/bundled rule row.
+ */
+function mapStepfunModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference);
+	const apiReasoning = typeof entry.enable_reason === "boolean" ? entry.enable_reason : undefined;
+	const liveEfforts = mapStepfunEfforts(entry.reasoning_effort_support_list);
+	// A live effort ladder or capability flag is authoritative, including an
+	// explicit false; the bundled reference only fills an omitted field.
+	const reasoning = liveEfforts !== undefined ? true : (apiReasoning ?? model.reasoning);
+	let thinking: ThinkingConfig | undefined = model.thinking;
+	if (liveEfforts !== undefined) {
+		const referenceThinking = model.thinking;
+		const base = referenceThinking ? { ...referenceThinking } : {};
+		if ("defaultLevel" in base) delete base.defaultLevel;
+		thinking = {
+			...base,
+			mode: referenceThinking?.mode ?? "effort",
+			efforts: liveEfforts,
+			...(referenceThinking?.defaultLevel !== undefined && liveEfforts.includes(referenceThinking.defaultLevel)
+				? { defaultLevel: referenceThinking.defaultLevel }
+				: {}),
+		};
+	}
+	const { thinking: _referenceThinking, ...base } = model;
+	return {
+		...base,
+		contextWindow: toPositiveNumber(entry.max_input_tokens, model.contextWindow),
+		maxTokens: toPositiveNumber(entry.max_output_tokens, model.maxTokens),
+		input: mapStepfunInput(entry, model.input),
+		...(reasoning !== undefined ? { reasoning } : {}),
+		...(thinking !== undefined && reasoning !== false ? { thinking } : {}),
+	};
+}
+
+/**
+ * StepFun model manager: plain OpenAI-compatible chat completions for one
+ * deployment. A successful `/models` snapshot is authoritative over the
+ * bundled seed rows, so a retired model leaves the picker while new models
+ * become selectable without an omp release.
+ */
+function createStepfunModelManagerOptions(
+	providerId: StepfunProviderId,
+	config?: ProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "stepfun",
-		defaultBaseUrl: "https://api.stepfun.ai/v1",
+		providerId,
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl(providerId)!,
 		config,
 		requireApiKey: true,
-		filterModel: (_entry, model) => isStepfunChatModelId(model.id),
-		mapModel: (entry, model, reference) => {
-			const mapped = mapWithBundledReference(entry, model, reference);
-			// Unreferenced ids take the advertised tiers, so no unsupported `reasoning_effort` is sent.
-			const efforts = reference ? undefined : knownEffortLadder(entry.reasoning_effort_support_list);
-			return efforts ? { ...mapped, reasoning: true, thinking: { mode: "effort", efforts } } : mapped;
-		},
+		filterModel: entry => isStepfunChatModelRecord(entry, providerId),
+		mapModel: mapStepfunModel,
 		// `createModelManager()` prunes the bundled slice from this flag.
 		dynamicModelsAuthoritative: true,
+		// `enable_vision_input` and `enable_reason` describe the deployment's
+		// current capabilities; a live text-only or non-reasoning row must not
+		// regain the bundled copy's image support or effort selector on merge.
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
 	});
+}
+
+/** StepFun global pay-as-you-go (`https://api.stepfun.ai/v1`). */
+export function stepfunModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createStepfunModelManagerOptions("stepfun", config);
+}
+
+/** StepFun China pay-as-you-go (`https://api.stepfun.com/v1`). */
+export function stepfunCnModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createStepfunModelManagerOptions("stepfun-cn", config);
+}
+
+/** StepFun global Step Plan subscription (`https://api.stepfun.ai/step_plan/v1`). */
+export function stepfunPlanModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createStepfunModelManagerOptions("stepfun-plan", config);
+}
+
+/** StepFun China Step Plan subscription (`https://api.stepfun.com/step_plan/v1`). */
+export function stepfunPlanCnModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createStepfunModelManagerOptions("stepfun-plan-cn", config);
 }
 
 export function qwenPortalModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {

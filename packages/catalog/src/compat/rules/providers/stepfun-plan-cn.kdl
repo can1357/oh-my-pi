@@ -1,0 +1,142 @@
+// Provider-wire compat for "stepfun-plan-cn" (StepFun Step Plan subscription,
+// China deployment, api.stepfun.com/step_plan/v1). China and global keys are
+// region-scoped; Step Plan has its own /step_plan/v1 path and model roster
+// (Step 5 Preview was retired from Step Plan on 2026-12-18).
+
+provider "stepfun-plan-cn" {
+	default-model "step-5"
+	env "STEPFUN_PLAN_CN_API_KEY" "STEPFUN_CN_API_KEY"
+	base-url "https://api.stepfun.com/step_plan/v1"
+	// A successful `/step_plan/v1/models` snapshot is the deployment truth, so
+	// it replaces the bundled seed rather than merging.
+	dynamic-models-authoritative #true
+	// Step Plan's endpoint is the deployment truth: relay hosts serve the same
+	// ids with stray output ceilings and broader ladders, so the generator must
+	// not backfill limits or capabilities from same-id rows elsewhere.
+	skip-cross-provider-reference-fills #true
+
+	// China deployment of Step Plan's OpenAI-compatible chat roster, bundled as
+	// the unauthenticated fallback. Runtime `/step_plan/v1/models` discovery is
+	// authoritative; this seed mirrors the global Step Plan roster.
+	seed api="openai-completions" base-url="https://api.stepfun.com/step_plan/v1" bundle="always" precedence="seed" {
+		// The card is the peak rate; off-peak hour accounting is 50% per the
+		// `time-based-cost` rule below.
+		model "step-5" name="Step 5" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=2.0 output=5.4 cache-read=0.2 cache-write=0
+			limits context=1000000 max-tokens=64000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+		}
+		model "step-3.7-flash" name="Step 3.7 Flash" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash" name="Step 3.5 Flash" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash-2603" name="Step 3.5 Flash 2603" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		// The card is the peak rate; off-peak hour accounting is 50% per the
+		// `time-based-cost` rule below. The live roster reports
+		// max_input_tokens 0 and enable_reason false, so the seed owns the
+		// documented limits and the reviewed `thinking-upgrade-neutral` rule
+		// repairs the stale live false.
+		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.3 output=1.2 cache-read=0.006 cache-write=0
+			limits context=1000000 max-tokens=384000
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "high"
+			reasoning-disable-mode "none-effort"
+		}
+	}
+
+	// StepFun's Chat Completions API documents `max_tokens` (default INF) and
+	// never the `max_completion_tokens` spelling the OpenAI baseline assumes.
+	max-tokens-field "max_tokens"
+	supports-store #false
+	supports-developer-role #false
+
+	class "stepfun" {
+		family "step" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+	}
+	models "step-5" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+		// Step Plan charges 2x Credits for Step 5 during peak hours
+		// (UTC+8 Mon–Fri 09:00–12:00 and 14:00–18:00 = UTC 01:00–04:00 and
+		// 06:00–10:00); the scalar card is the peak rate.
+		// https://platform.stepfun.com/docs/zh/step-plan/pricing.md#分时段扣减
+		time-based-cost {
+			off-peak-multiplier 0.5
+			peak-windows {
+				morning {
+					weekdays "1,2,3,4,5"
+					start-minute 60
+					end-minute 240
+				}
+				afternoon {
+					weekdays "1,2,3,4,5"
+					start-minute 360
+					end-minute 600
+				}
+			}
+		}
+	}
+
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				reasoning-disable-mode "none-effort"
+				thinking-default-level "high"
+			}
+		}
+	}
+
+	// DeepSeek V4.1 Flash shares Step Plan's 2x peak-hour Credit rate; peak
+	// windows follow UTC+8 and exclude Chinese public holidays, which the
+	// catalog cannot encode. The live StepFun roster misreports this SKU as
+	// non-reasoning (`enable_reason: false`), so the reviewed
+	// `thinking-upgrade-neutral` rule repairs that stale flag.
+	// https://platform.stepfun.com/docs/zh/step-plan/pricing.md#分时段扣减
+	models "deepseek-v4.1-flash" {
+		thinking-upgrade-neutral #true
+		time-based-cost {
+			off-peak-multiplier 0.5
+			peak-windows {
+				morning {
+					weekdays "1,2,3,4,5"
+					start-minute 60
+					end-minute 240
+				}
+				afternoon {
+					weekdays "1,2,3,4,5"
+					start-minute 360
+					end-minute 600
+				}
+			}
+		}
+	}
+}

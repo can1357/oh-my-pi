@@ -1,0 +1,129 @@
+// Provider-wire compat for "stepfun-cn" (StepFun Open Platform, China
+// pay-as-you-go, api.stepfun.com). China and global keys are region-scoped:
+// `.com` keys work against api.stepfun.com, `.ai` keys against api.stepfun.ai.
+
+provider "stepfun-cn" {
+	default-model "step-5"
+	env "STEPFUN_CN_API_KEY"
+	base-url "https://api.stepfun.com/v1"
+	// A successful `/v1/models` snapshot is the deployment truth, so it replaces
+	// the bundled seed rather than merging: StepFun retiring an id must remove
+	// it from the picker instead of leaving a dead seed row selectable.
+	dynamic-models-authoritative #true
+	// StepFun's own endpoint is the deployment truth: relay hosts serve the same
+	// ids with stray output ceilings and broader ladders, so the generator must
+	// not backfill limits or capabilities from same-id rows elsewhere.
+	skip-cross-provider-reference-fills #true
+
+	// China deployment of StepFun's OpenAI-compatible chat roster. Runtime
+	// `/v1/models` discovery is authoritative; this seed mirrors the global
+	// pay-as-you-go roster as the offline fallback, with names and list pricing
+	// that the endpoint omits. Non-chat SKUs are filtered in
+	// runtime/behavior.kdl and by supported_protocols/model_type.
+	// Pricing: https://platform.stepfun.com/docs/zh/guides/pricing/details
+	seed api="openai-completions" base-url="https://api.stepfun.com/v1" bundle="always" precedence="seed" {
+		model "step-5" name="Step 5" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=64000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+		}
+		// Pay-as-you-go still serves Step 5 Preview; Step Plan retired it on
+		// 2026-12-18, so only the pay-as-you-go providers keep this row.
+		model "step-5-preview" name="Step 5 Preview" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=64000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.7-flash" name="Step 3.7 Flash" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash" name="Step 3.5 Flash" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash-2603" name="Step 3.5 Flash 2603" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.3 output=1.2 cache-read=0.006 cache-write=0
+			limits context=1000000 max-tokens=384000
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "high"
+			reasoning-disable-mode "none-effort"
+		}
+	}
+
+	// StepFun's Chat Completions API documents `max_tokens` (default INF) and
+	// never the `max_completion_tokens` spelling the OpenAI baseline assumes.
+	max-tokens-field "max_tokens"
+	supports-store #false
+	supports-developer-role #false
+
+	class "stepfun" {
+		family "step" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+	}
+	models "step-5" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+	}
+
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				reasoning-disable-mode "none-effort"
+				thinking-default-level "high"
+			}
+		}
+	}
+
+	// Standard API prices DeepSeek V4.1 Flash at off-peak and peak rates; peak
+	// hours are Monday–Friday 01:00–04:00 and 06:00–10:00 UTC (excluding Chinese
+	// public holidays, which the catalog cannot encode).
+	models "deepseek-v4.1-flash" {
+		// The live StepFun roster misreports this SKU as non-reasoning
+		// (`enable_reason: false`); its documented low/high/max ladder is the
+		// reviewed exception to the live capability flag.
+		thinking-upgrade-neutral #true
+		time-based-cost {
+			off-peak-multiplier 0.5
+			peak-windows {
+				morning {
+					weekdays "1,2,3,4,5"
+					start-minute 60
+					end-minute 240
+				}
+				afternoon {
+					weekdays "1,2,3,4,5"
+					start-minute 360
+					end-minute 600
+				}
+			}
+		}
+	}
+}
