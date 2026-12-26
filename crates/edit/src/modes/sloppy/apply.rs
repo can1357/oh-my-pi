@@ -2085,6 +2085,12 @@ fn apply_operations(
 			 operation {earlier} left it."
 		)
 	};
+	let with_overlap_note = |number: usize, error: EditError, earlier: Option<usize>| match earlier {
+		Some(earlier) => {
+			remessage(error, |message| format!("{}\n{message}", overlap_note(number, earlier)))
+		},
+		None => error,
+	};
 	let mut text = content.to_owned();
 	let mut notes = Vec::new();
 	let mut rejected = BTreeMap::new();
@@ -2102,13 +2108,7 @@ fn apply_operations(
 	while !pending.is_empty() {
 		let mut plan = plan_operations(&text, &operations, &pending, context.path, &noop, &written);
 		for (number, error) in plan.rejected.drain(..) {
-			let error = match overlapped.get(&number) {
-				Some(&earlier) => {
-					remessage(error, |message| format!("{}\n{message}", overlap_note(number, earlier)))
-				},
-				None => error,
-			};
-			rejected.insert(number, error);
+			rejected.insert(number, (error, overlapped.get(&number).copied()));
 		}
 		already.extend(plan.applied.drain(..));
 		last_match.get_or_insert(plan.last_match);
@@ -2146,7 +2146,8 @@ fn apply_operations(
 		for edit in merged.iter().rev() {
 			text.replace_range(edit.start..edit.end, &edit.replacement);
 		}
-		let applied = |number: &usize| !deferred.contains_key(number);
+		let applied =
+			|number: &usize| !deferred.contains_key(number) && !rejected.contains_key(number);
 		notes.extend(plan.notes.into_iter().filter(|(number, _)| applied(number)));
 		notes.extend(
 			overlapped
@@ -2159,9 +2160,14 @@ fn apply_operations(
 	}
 	if text == content {
 		for (number, message) in already {
-			rejected.insert(number, EditError::rejected(Rejection::NoChange, message));
+			rejected.insert(number, (EditError::rejected(Rejection::NoChange, message), None));
 		}
-		let error = join_failures(rejected.into_values()).unwrap_or_else(|| {
+		let error = join_failures(
+			rejected
+				.into_iter()
+				.map(|(number, (error, earlier))| with_overlap_note(number, error, earlier)),
+		)
+		.unwrap_or_else(|| {
 			no_op_error(
 				context.path,
 				&noop,
@@ -2180,11 +2186,12 @@ fn apply_operations(
 	// Re-locate each failure in the final text so its report quotes the file
 	// as written; a rejected operation that would now apply keeps the failure
 	// it hit.
-	let rejected = join_failures(rejected.into_iter().map(|(number, error)| {
-		plan_operations(&text, &operations, &[number - 1], context.path, &noop, &[])
+	let rejected = join_failures(rejected.into_iter().map(|(number, (error, earlier))| {
+		let error = plan_operations(&text, &operations, &[number - 1], context.path, &noop, &[])
 			.rejected
 			.pop()
-			.map_or(error, |(_, error)| error)
+			.map_or(error, |(_, error)| error);
+		with_overlap_note(number, error, earlier)
 	}));
 	context.store.reset_noop(context.canonical);
 	context
