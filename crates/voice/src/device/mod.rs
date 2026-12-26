@@ -12,6 +12,7 @@
 //! - Windows: the WASAPI endpoint id string.
 //! - Linux: `pulse:<sink or source name>` when a `PulseAudio` (or
 //!   `PipeWire`-pulse) server is reachable, otherwise `alsa:<PCM name>`.
+//! - Android: always `android:default`, the route the system picks.
 //!
 //! Opening an id the backend does not list fails with an error naming it.
 //!
@@ -20,9 +21,16 @@
 //! the OS audio API directly: `CoreAudio` `AudioQueue` on macOS, shared-mode
 //! WASAPI with automatic format conversion on Windows, and the `PulseAudio`
 //! simple API with an ALSA fallback (both loaded via `dlopen`) on Linux.
+//! The Android backend uses `AAudio`.
 //! Every backend delegates format conversion, channel mixing, and resampling
 //! to the OS so the engine keeps a single mono `f32` contract at the
 //! requested logical sample rate.
+//!
+//! The supported minimum on Android is Android 9 (API 28). A binary that
+//! imports the backend's API 28 `AAudio` functions does not load on older
+//! versions, even if it never opens a stream. An app must hold `RECORD_AUDIO`
+//! before a call opens the microphone; the backend never asks for the
+//! permission.
 //!
 //! # Backend contract
 //! - [`PlaybackDevice::start`] opens the speaker and invokes `fill` with a mono
@@ -51,14 +59,31 @@ mod wasapi;
 #[cfg(target_os = "windows")]
 use wasapi as imp;
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+use android as imp;
+#[cfg(any(target_os = "android", test))]
+mod recover;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+	target_os = "macos",
+	target_os = "android",
+	target_os = "windows",
+	target_os = "linux"
+)))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+	target_os = "macos",
+	target_os = "android",
+	target_os = "windows",
+	target_os = "linux"
+)))]
 use unsupported as imp;
 
 use crate::VoiceResult;
@@ -183,7 +208,8 @@ impl PlaybackDevice {
 /// at three for backends with a hardware/API-enforced queue depth
 /// (`CoreAudio` `AudioQueue` buffer count, WASAPI padding cap); `PulseAudio`
 /// scales this with the widened remote/`PULSE_LATENCY_MSEC` backlog before
-/// the stream even opens (see `linux::playback_drain_periods`).
+/// the stream even opens (see `linux::playback_drain_periods`). `AAudio` also
+/// uses three; its worker enforces the bound itself.
 #[cfg(target_os = "linux")]
 pub(crate) fn playback_drain_periods(config: DeviceConfig) -> u32 {
 	imp::playback_drain_periods(config)
