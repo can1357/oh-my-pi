@@ -9,7 +9,8 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { extractSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -196,6 +197,48 @@ it("loads an autoloaded skill the allowlist leaves out, unlisted but still resol
 			loaded: ["beta"],
 			registry: [{ name: "beta", hidden: true }],
 		});
+	} finally {
+		await parent.close();
+	}
+}, 60_000);
+
+// If this regresses, `/reload tree` hands a subagent skills its agent's allowlist leaves out, or a subagent parked
+// after the reload comes back with the skills of its spawn.
+it("narrows skills handed down by a reload to the allowlist and keeps them through a warm revive", async () => {
+	const parent = await skillParent();
+	try {
+		const child = (id: string) => localSession(AgentRegistry.global().get(id)?.session);
+		const held = (id: string) =>
+			child(id).skills.map(({ name, description, hide }) => (hide ? `${name} hidden` : `${name}: ${description}`));
+		const skills = ["alpha", "beta", "review-added"].map(name => ({
+			...parent.session.skills![0]!,
+			name,
+			description: "edited",
+		}));
+		await spawnTask(parent, "some-skills", "Reloaded");
+		await spawnTask(parent, "autoloads", "ReloadedAutoload");
+		const rules = [{ name: "added", path: "added.md", content: "Added.", alwaysApply: true }];
+		const contextFiles = [{ path: workspace.join("CLAUDE.md"), content: "Added context." }];
+		const parentSession = { inheritableContext: async () => ({ skills, rules, contextFiles }) };
+		const get = AgentRegistry.prototype.get;
+		vi.spyOn(AgentRegistry.global(), "get").mockImplementation(function (this: AgentRegistry, id: string) {
+			const ref = get.call(this, id);
+			// The spawning ToolSession is a stub without a registered session, so its answer is supplied here.
+			if (id.startsWith("Reloaded")) return ref && Object.assign(ref, { parentId: "Parent" });
+			return id === "Parent" ? ({ id, session: parentSession } as unknown as AgentRef) : ref;
+		});
+		await child("Reloaded").reloadContext();
+		await child("ReloadedAutoload").reloadContext();
+		const narrowed = ["alpha: edited", "review-added: edited"];
+		expect(held("Reloaded")).toEqual(narrowed);
+		expect(held("ReloadedAutoload")).toEqual(["beta hidden"]);
+
+		await AgentLifecycleManager.global().park("Reloaded");
+		await AgentLifecycleManager.global().ensureLive("Reloaded");
+		expect(held("Reloaded")).toEqual(narrowed);
+		const revived = await child("Reloaded").inheritableContext();
+		expect(revived.rules?.map(rule => rule.name)).toEqual(["added"]);
+		expect(revived.contextFiles).toEqual(contextFiles);
 	} finally {
 		await parent.close();
 	}

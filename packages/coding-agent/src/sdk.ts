@@ -251,6 +251,7 @@ import {
 	type PlanYolo,
 	type Prewalk,
 } from "./session/agent-session";
+import type { InheritedContext } from "./session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
@@ -1015,6 +1016,11 @@ export interface CreateAgentSessionOptions {
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
 	skillPaths?: string[];
+	/**
+	 * @internal Set for a task subagent: picks what it takes from its parent's current context on a reload.
+	 * A returned field replaces the explicit `rules`, `contextFiles` or `skills` this session was created with.
+	 */
+	inheritContext?: (parent: InheritedContext) => InheritedContext;
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -2368,7 +2374,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
-	const pinnedContextFiles = options.contextFiles
+	let pinnedRules = options.rules;
+	let pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
 		: options.noContextFiles
 			? []
@@ -5016,7 +5023,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					pinnedContextFiles === undefined
 						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, disabledExtensions)
 						: undefined,
-					options.rules ??
+					pinnedRules ??
 						logger
 							.time("rediscoverRules", () =>
 								// Rebuilds run outside the creation-time invocation scope; pass the
@@ -6377,6 +6384,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			customCommands: customCommandsResult.commands,
 			skills,
 			publishesSkills: bindsProcessState,
+			inheritance: {
+				current: () => ({ rules: toolSession.rules, contextFiles: toolSession.contextFiles }),
+				adopt: parent => {
+					const taken = options.inheritContext?.(parent);
+					// The prompt rebuild that follows buckets the rules and renders both.
+					if (taken?.rules) pinnedRules = taken.rules;
+					if (taken?.contextFiles) {
+						pinnedContextFiles = contextFileFilter(taken.contextFiles);
+						contextFiles = pinnedContextFiles;
+						toolSession.contextFiles = contextFiles;
+						session.setAdvisorContextPrompt(formatAdvisorContextPrompt(contextFiles));
+					}
+					return taken?.skills;
+				},
+			},
 			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
