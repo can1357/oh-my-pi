@@ -10,6 +10,7 @@ import {
 	localObfuscator,
 } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
+import { standsAtLeaf } from "../../session/model-usage-journal";
 import {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
@@ -374,7 +375,7 @@ export class BtwController {
 		if (!request.leafId) return "the session has no branch point";
 		if (
 			request.sessionId !== this.ctx.sessionManager.getSessionId() ||
-			request.leafId !== this.ctx.sessionManager.getLeafId()
+			!standsAtLeaf(this.ctx.sessionManager, request.leafId)
 		)
 			return "the session changed since /btw started";
 		if (this.ctx.session.isStreaming) return "a turn is still running";
@@ -2069,6 +2070,13 @@ export class BtwController {
 				this.#injectsChanged(request.record);
 			}
 			if (this.#isActiveRequest(request)) {
+				// Before the panel completes: its key hints are worked out then, and ask whether the answer can branch.
+				if (isCopyableRecord(request.record)) {
+					request.completed = {
+						copyText: replaceTabs(replyText).trim(),
+						assistantMessage: assistantMessageWithReplyText(assistantMessage, replyText),
+					};
+				}
 				request.panel?.setAnswer(replyText);
 				request.panel?.markComplete();
 				// Tern: an answer folded away or left only in history says it is ready. An aside shows in its own card.
@@ -2076,12 +2084,6 @@ export class BtwController {
 					const card = this.#cards.get(request.record.id);
 					if (!card) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
 					else if (card.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
-				}
-				if (isCopyableRecord(request.record)) {
-					request.completed = {
-						copyText: replaceTabs(replyText).trim(),
-						assistantMessage: assistantMessageWithReplyText(assistantMessage, replyText),
-					};
 				}
 			}
 		} catch (error) {

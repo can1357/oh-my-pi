@@ -918,9 +918,10 @@ export async function parseSessionFile(
 			return;
 		}
 		if (isAssistantMessage(entry)) {
-			const msgStats = inheritedCall
-				? null
-				: extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
+			const msgStats =
+				inheritedCall || entry.billedElsewhere
+					? null
+					: extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
 			if (msgStats) stats.push(msgStats);
 			// The copied calls are the parent's too, joined to its request rows by entry id.
 			if (inheritedCall) return;

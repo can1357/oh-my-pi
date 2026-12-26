@@ -4756,8 +4756,9 @@ export class SessionManager {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		options?: Pick<SessionMessageEntry, "billedElsewhere">,
 	): string {
-		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message, ...options };
 		this.#recordEntry(entry);
 		return entry.id;
 	}
