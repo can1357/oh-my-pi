@@ -25,6 +25,7 @@ import type {
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
+	HeadReload,
 	PromptOptions,
 	SessionStats,
 	SteerOptions,
@@ -238,7 +239,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("setWorkPoolYieldItems", this, items);
 	}
 
-	reloadContext(keepCache?: boolean): Promise<boolean> {
+	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return mainBridge().remote.call("reloadContext", this, keepCache);
 	}
 

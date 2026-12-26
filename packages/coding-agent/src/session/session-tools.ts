@@ -10,11 +10,11 @@ import {
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
 import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { sameActiveTools } from "@oh-my-pi/pi-agent-core/wire-tools";
 import {
 	isRecord,
 	logger,
 	prompt,
-	stableStringifyJson,
 	stringProperty,
 	structuredCloneJSON,
 	untilAborted,
@@ -108,7 +108,7 @@ import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
-import { carriesToolChanges, sendsAdditionalTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
+import { carriesToolChanges, redefinableTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { cfgApplyToolChangesImmediately } from "./context-settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -403,21 +403,6 @@ export function samePromptBlocks(left: readonly string[], right: readonly string
 	return left.length === right.length && left.every((block, index) => block === right[index]);
 }
 
-/** Whether two lists of unique tool names hold the same names, in any order. */
-function sameToolNames(left: readonly string[], right: readonly string[]): boolean {
-	if (left.length !== right.length) return false;
-	const names = new Set(right);
-	return left.every(name => names.has(name));
-}
-
-/** Starts the input-schema segment, the last one, of an applied-tool signature. */
-const SIGNATURE_SCHEMAS = "\u000b";
-
-/** An applied-tool signature without the tools' input schemas. */
-function signatureWithoutSchemas(signature: string | undefined): string | undefined {
-	return signature?.slice(0, signature.lastIndexOf(SIGNATURE_SCHEMAS));
-}
-
 /** Tool names added/removed by one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message. */
 interface ToolRosterNoticeDetails {
 	added: string[];
@@ -438,7 +423,7 @@ function parameterHash(tool: AgentTool): string {
 	let hash = parameterHashes.get(parameters);
 	if (hash === undefined) {
 		try {
-			hash = Bun.hash(stableStringifyJson(toolWireSchema(tool))).toString(36);
+			hash = Bun.hash(JSON.stringify(toolWireSchema(tool))).toString(36);
 		} catch {
 			hash = "";
 		}
@@ -711,6 +696,8 @@ export class SessionTools {
 	#headDrift = false;
 	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
 	readonly #carryRefused = new Set<string>();
+	/** Models whose provider refused to redefine a declared tool, as `provider\0id`. */
+	readonly #redefinitionRefused = new Set<string>();
 	/**
 	 * {@link SessionToolsHost.forcedSeq} when the heads were last started over (construction or
 	 * {@link restartHeads}): the fold sequence of a head the branch persisted before then.
@@ -1984,9 +1971,9 @@ export class SessionTools {
 
 		this.#notifyToolCommandMountDelta(previousPresented);
 		const currentTools = this.#host.agent.state.tools;
-		if (currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index])) {
-			this.#host.agent.setTools(tools);
-		}
+		const replaced =
+			currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index]);
+		if (replaced) this.#host.agent.setTools(tools);
 		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, validToolNames));
 		if (rendered) {
 			this.#commitHead(rendered, foldCause ?? "roster");
@@ -1995,12 +1982,10 @@ export class SessionTools {
 			this.#headSignature = signature;
 			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
 			this.#commitHead(undefined, foldCause ?? "roster");
-		} else {
+		} else if (changed || replaced) {
 			if (changed) this.#headDrift = true;
-			// A carried removal moves the head's roster but not its signature, so a tool that returns matches it again.
-			// Changed schemas alone move no roster either, so a removal that lands with them is still told.
-			if (signatureWithoutSchemas(signature) === signatureWithoutSchemas(this.#headSignature)) this.#carryRoster();
-			else this.#commitHead(undefined, "tool-change", true);
+			// A replaced tool may differ only in its schema, which the signature leaves out.
+			this.#commitHead(undefined, "tool-change", true);
 		}
 		this.#stepNoticesDue = true;
 	}
@@ -2122,32 +2107,39 @@ export class SessionTools {
 	 * against. The only writer of a fold.
 	 *
 	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
-	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): declared tools keep
-	 * their pinned specs, and the prompt, the held drift and the fold sequence stay as they are. The head keeps
-	 * naming the removed tools in `kept`, so the roster notice tells them.
+	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): the prompt, the
+	 * held drift and the fold sequence stay as they are. A declared tool whose spec moved is redefined where the
+	 * API allows ({@link redefinableTools}) and keeps its pinned spec elsewhere. A no-op when nothing moved.
 	 */
-	#commitHead(
-		rendered: RenderedHead | undefined,
-		cause: string,
-		toolsOnly = false,
-		kept: readonly string[] = [],
-	): void {
+	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false): void {
 		const model = this.#host.model();
 		const previous = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		if (toolsOnly) {
 			if (!model || !previous || previous.modelKey !== this.#headModelKey || !this.#carries(model)) return;
-			const wire = this.#host.agent.carryWireTools();
-			// Declared tools keep their pinned specs, so they keep the parameters they were declared with.
+			const redefines = this.#redefinitionRefused.has(`${model.provider}\0${model.id}`)
+				? () => false
+				: redefinableTools(model, this.#host.agent.state.messages);
+			const wire = this.#host.agent.carryWireTools(redefines);
+			const { toolsHash } = headHashes(previous.systemPrompt, wire);
+			if (toolsHash === previous.toolsHash) return;
+			// Where declared tools keep their pinned specs, they keep the parameters they were declared with.
 			const head: CommittedHead = {
 				...previous,
 				wire,
-				activeToolNames: [...this.getActiveToolNames(), ...kept],
-				parameterHashes: this.#declaredParameterHashes(previous),
-				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
+				activeToolNames: this.getActiveToolNames(),
+				// A withdrawn tool stays declared: its hash is kept for when it comes back reshaped.
+				parameterHashes: new Map([
+					...previous.parameterHashes,
+					...this.#liveParameterHashes(name => (redefines(name) ? undefined : previous.parameterHashes.get(name))),
+				]),
+				toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			// The carry declares the roster. A told removal, or a declared tool's changed parameters, still hold.
-			this.#rosterAdvertised = { ...this.#rosterAdvertised, added: [] };
+			// The carry declares the roster; changed parameters it could not redefine, once told, still hold.
+			this.#rosterAdvertised = {
+				...NO_ROSTER_DIFFERENCE,
+				changed: this.#rosterAdvertised.changed.filter(name => !redefines(name)),
+			};
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -2178,47 +2170,9 @@ export class SessionTools {
 		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
 	}
 
-	/**
-	 * Carries the live roster onto the current head when it declares other tools, on a model that takes tool
-	 * changes mid-conversation; a no-op on any other model. OpenAI keeps declaring a removed tool, so there only
-	 * tools the head lacks are carried and a removal is left for the roster notice.
-	 */
-	#carryRoster(): void {
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		const live = this.getActiveToolNames();
-		if (!head || sameToolNames(head.activeToolNames, live)) return;
-		const model = this.#host.model();
-		const keepsRemoved = model !== undefined && sendsAdditionalTools(model);
-		if (keepsRemoved && live.every(name => head.activeToolNames.includes(name))) return;
-		const kept = keepsRemoved ? head.activeToolNames.filter(name => !live.includes(name)) : [];
-		this.#commitHead(undefined, "tool-change", true, kept);
-	}
-
-	/**
-	 * {@link #carryRoster} for a roster that moved while another model was current, or before a resume. OpenAI's
-	 * `additional_tools` cannot take a tool back, so there the difference stays held and the roster notice tells it.
-	 */
-	#carryMissedRoster(): void {
-		const model = this.#host.model();
-		if (model && !sendsAdditionalTools(model)) this.#carryRoster();
-	}
-
-	/**
-	 * Schema hashes of each live tool; names `kept` declares keep the hashes they were declared with, also while
-	 * withdrawn: a carried removal leaves the tool declared, so it returns with that schema.
-	 */
-	#declaredParameterHashes(kept?: CommittedHead): Map<string, string> {
-		const hashes = new Map(kept?.parameterHashes);
-		for (const tool of this.#host.agent.state.tools) {
-			if (!hashes.has(tool.name)) hashes.set(tool.name, parameterHash(tool));
-		}
-		return hashes;
-	}
-
-	/** Whether `tool`'s live parameters differ, in more than key order, from those `head` declares under its name. */
-	#parametersChanged(head: CommittedHead, tool: AgentTool): boolean {
-		const declared = head.parameterHashes.get(tool.name);
-		return declared !== undefined && declared !== parameterHash(tool);
+	/** {@link parameterHash} of each live tool; a name `kept` answers for keeps the hash it was declared with. */
+	#liveParameterHashes(kept?: (name: string) => string | undefined): Map<string, string> {
+		return new Map(this.#host.agent.state.tools.map(tool => [tool.name, kept?.(tool.name) ?? parameterHash(tool)]));
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
@@ -2259,7 +2213,7 @@ export class SessionTools {
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
-				: this.#declaredParameterHashes(),
+				: this.#liveParameterHashes(),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2316,7 +2270,7 @@ export class SessionTools {
 
 	/**
 	 * Folds held drift when that has become allowed: called before each model call, after a model
-	 * change and after a forced event. While the change must stay held, only the roster is carried.
+	 * change and after a forced event. A no-op while the head is current or the change must stay held.
 	 */
 	reconcileHead(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -2335,10 +2289,7 @@ export class SessionTools {
 				this.#commitHead(undefined, "start");
 				return;
 			}
-			if (!this.#headDrift || !this.#headFoldAllowed(false)) {
-				this.#carryMissedRoster();
-				return;
-			}
+			if (!this.#headDrift || !this.#headFoldAllowed(false)) return;
 			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
 		});
 	}
@@ -2552,13 +2503,11 @@ export class SessionTools {
 	 * difference.
 	 */
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head) return undefined;
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
 		// request's model call: it declares the live roster itself, so there is nothing to tell.
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
-		// A roster the reconcile before this request's model call would carry is no news either.
-		this.#carryMissedRoster();
-		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head) return undefined;
 		const declared = new Set(head.activeToolNames);
 		const liveTools = this.#host.agent.state.tools;
 		const live = liveTools.map(tool => tool.name);
@@ -2566,38 +2515,30 @@ export class SessionTools {
 		const added = live.filter(name => !declared.has(name));
 		// Calls are checked against the live schema while the model still sees the declared one.
 		const changed = liveTools
-			.filter(tool => declared.has(tool.name) && this.#parametersChanged(head, tool))
+			.filter(tool => {
+				const declaredHash = head.parameterHashes.get(tool.name);
+				return declaredHash !== undefined && declaredHash !== parameterHash(tool);
+			})
 			.map(tool => tool.name);
-		const changedSet = new Set(changed);
 		const advertised = this.#rosterAdvertised;
 		// A tool announced as enabled and disabled again before a fold is withdrawn like a declared one.
 		const removed = [
 			...head.activeToolNames.filter(name => !liveSet.has(name)),
 			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
 		];
-		// Likewise a told removal the head no longer names, until the tool returns.
-		const toldRemoved = [
-			...new Set([
-				...advertised.removed.filter(name => removed.includes(name) || !(declared.has(name) || liveSet.has(name))),
-				...removed,
-			]),
-		];
-		// A changed tool a carry withdrew keeps its notice in mind, so its return as declared supersedes it. Names
-		// already told keep their order: a withdrawal or a return alone is no new difference.
-		const told = advertised.changed.filter(name => changedSet.has(name) || !declared.has(name));
-		for (const name of changed) if (!told.includes(name)) told.push(name);
 		if (
 			samePromptBlocks(added, advertised.added) &&
-			samePromptBlocks(toldRemoved, advertised.removed) &&
-			samePromptBlocks(told, advertised.changed)
+			samePromptBlocks(removed, advertised.removed) &&
+			samePromptBlocks(changed, advertised.changed)
 		) {
 			return undefined;
 		}
+		const changedSet = new Set(changed);
 		const restored = [...advertised.removed, ...advertised.changed].filter(
 			(name, index, names) =>
 				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
 		);
-		this.#rosterAdvertised = { added, removed: toldRemoved, changed: told };
+		this.#rosterAdvertised = { added, removed, changed };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
 			return undefined;
 		}
@@ -3320,6 +3261,7 @@ export class SessionTools {
 	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (!this.#headFoldAllowed(false)) {
+				this.#commitHead(undefined, "tool-change", true);
 				// Held only when it would change what the head sends: a theme or keybinding change
 				// renders the same bytes, and reverting a setting clears what it held.
 				this.#headDrift = await this.#liveHeadDiffers();
@@ -3355,12 +3297,31 @@ export class SessionTools {
 		this.#carryRefused.add(`${provider}\0${modelId}`);
 	}
 
+	/** The provider refused to redefine a declared tool for a model: later changes to one wait for a fold. */
+	noteToolRedefinitionRefused(provider: string, modelId: string): void {
+		this.#redefinitionRefused.add(`${provider}\0${modelId}`);
+	}
+
 	/** Whether live state differs from the committed head and the change is held for a warm cache. */
 	get headChangeHeld(): boolean {
 		return this.#headDrift;
 	}
 
-	/** Whether committing now would change what the current model's head sends. Renders; commits nothing. */
+	/** Whether the current model's provider carries tool changes after the cached prefix. */
+	get carriesToolChanges(): boolean {
+		const model = this.#host.model();
+		return model !== undefined && this.#carries(model);
+	}
+
+	/** Moves the head's tools to the live ones without a fold, as far as the current model's provider carries that. */
+	carryLiveTools(): Promise<void> {
+		return this.runToolRegistryMutation(async () => this.#commitHead(undefined, "tool-change", true));
+	}
+
+	/**
+	 * Whether a fold now would change what the model gets: its prompt, its tools or their form. Specs a
+	 * carried head merely keeps declared do not count. Renders; commits nothing.
+	 */
 	liveHeadDiffers(): Promise<boolean> {
 		return this.runToolRegistryMutation(() => this.#liveHeadDiffers());
 	}
@@ -3379,9 +3340,8 @@ export class SessionTools {
 		}
 		const live = headHashes(prepared?.systemPrompt ?? this.#baseSystemPrompt, wire);
 		if (live.promptHash !== head.promptHash) return true;
-		if (live.toolsHash === head.toolsHash) return false;
-		// Schemas that only list their keys in another order are no change to hold or fold for.
-		return !wire || !head.wire || stableStringifyJson(wire) !== stableStringifyJson(head.wire);
+		if (model && wire && head.wire && this.#carries(model)) return !sameActiveTools(head.wire, wire);
+		return live.toolsHash !== head.toolsHash;
 	}
 
 	/** Renders the base prompt for the live tools; committing it folds the head. */
@@ -3483,16 +3443,15 @@ export class SessionTools {
 	 *
 	 * The signature covers:
 	 *   1. Active tool names in order (the prompt renders them in this order).
-	 *   2. Active tool labels, descriptions, input schemas, wire-visible names, and `skill://`
-	 *      read capability — all but the schemas are rendered into the prompt body (see
+	 *   2. Active tool labels, descriptions, wire-visible names, and `skill://`
+	 *      read capability — all are rendered into the prompt body (see
 	 *      `system-prompt.md` `{{label}}: \`{{name}}\`` and `toolPromptNames` in
 	 *      `buildSystemPrompt`). The wire name comes from `tool.customWireName` and
 	 *      overrides the internal name on the model wire (e.g. `edit` exposes itself
 	 *      as `apply_patch` to GPT-5 in apply_patch mode); a stale wire name would
 	 *      desync prompt guidance from actual tool routing. Likewise a flipped
 	 *      `readsSkillUris` changes skill catalog/URI guidance with identical
-	 *      names and descriptions, so it must rebuild too. A schema is declared with
-	 *      the tool, so a server that changes only that still moves the head.
+	 *      names and descriptions, so it must rebuild too.
 	 *   3. The bounded mounted-MCP projection: escaped original-name labels,
 	 *      command names, and the omission flag in catalog order. These are
 	 *      the exact values rendered by the global command guidance; catalog
@@ -3512,7 +3471,7 @@ export class SessionTools {
 	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describeTool`
 	 * to cache per-tool strings without preserving this property.
 	 *
-	 * Inputs NOT covered: other settings-driven render inputs
+	 * Inputs NOT covered: tool input schemas and other settings-driven render inputs
 	 * (their setting listeners propose through {@link proposeHeadRefresh}); memory
 	 * instructions read from disk; and SDK-init-time closure constants in `sdk.ts`.
 	 * A fold re-renders everything regardless of the signature.
@@ -3533,7 +3492,6 @@ export class SessionTools {
 		const describeTool = (tool: AgentTool): string =>
 			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
 		const descriptionSegment = tools.map(describeTool).join("\u0002");
-		const schemaSegment = tools.map(parameterHash).join("\u0002");
 		// MCP inputs come from the surface in scope, so a trigger can hold the committed ones.
 		const surface = this.#promptSurfaceScope.getStore() ?? this.#promptSurface;
 		const mountedMCPRouteSegment = surface.mcpRoutes;
@@ -3555,7 +3513,7 @@ export class SessionTools {
 			.sort()
 			.join("\u0002");
 		const securitySegment = surface.securityEnabled ? "1" : "0";
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}${SIGNATURE_SCHEMAS}${schemaSegment}`;
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
 	}
 
 	/**
