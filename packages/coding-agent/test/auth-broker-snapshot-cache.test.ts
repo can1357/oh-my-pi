@@ -25,7 +25,22 @@ const ENV_KEYS = [
 const PROVIDER = "unit-auth-broker-cache";
 const TOKEN = "coding-agent-cache-token";
 
-function makeSnapshot(urlTime: number): SnapshotResponse {
+type FetchInput = string | URL | Request;
+
+/** Typed like the global so `DiscoverAuthStorageOptions.fetch` accepts it without touching `globalThis.fetch`. */
+function fakeFetch(handler: (input: FetchInput, init?: RequestInit) => Promise<Response>): typeof fetch {
+	return Object.assign(handler, { preconnect: fetch.preconnect });
+}
+
+/** Rejects with the signal's reason once it aborts, like a stalled proxy that never answers. */
+function stallUntilAbort(signal: AbortSignal | null | undefined): Promise<Response> {
+	const { promise, reject } = Promise.withResolvers<Response>();
+	if (signal?.aborted) reject(signal.reason);
+	else signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+	return promise;
+}
+
+function makeSnapshot(urlTime: number, apiKey = "cached-api-key"): SnapshotResponse {
 	return {
 		generation: 11,
 		generatedAt: urlTime,
@@ -40,7 +55,7 @@ function makeSnapshot(urlTime: number): SnapshotResponse {
 			{
 				id: 1,
 				provider: PROVIDER,
-				credential: { type: "api_key", key: "cached-api-key" },
+				credential: { type: "api_key", key: apiKey },
 				identityKey: null,
 				rotatesInMs: null,
 			},
@@ -307,6 +322,133 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 			vi.advanceTimersByTime(30_000);
 			hang.resolve(new Response(null, { status: 503 }));
 			server.stop(true);
+		}
+	});
+
+	test("rejects a fresh cache when the broker rejects its bearer token", async () => {
+		const cachePath = path.join(tempDir, "snapshot.enc");
+		using server = Bun.serve({
+			port: 0,
+			fetch: () => new Response("unauthorized", { status: 401 }),
+		});
+		const url = server.url.toString();
+		brokerEnv(url, cachePath);
+		await writeAuthBrokerSnapshotCache({
+			path: cachePath,
+			token: TOKEN,
+			url,
+			snapshot: makeSnapshot(Date.now()),
+		});
+
+		await expect(discoverAuthStorage(tempDir)).rejects.toMatchObject({ status: 401, kind: "unauthorized", url });
+	});
+
+	test("prefers a reachable broker snapshot over a fresh cached snapshot", async () => {
+		const cachePath = path.join(tempDir, "snapshot.enc");
+		await using broker = await startBroker(tempDir);
+		brokerEnv(broker.url, cachePath);
+		await writeAuthBrokerSnapshotCache({
+			path: cachePath,
+			token: TOKEN,
+			url: broker.url,
+			snapshot: makeSnapshot(Date.now()),
+		});
+
+		const storage = await discoverAuthStorage(tempDir);
+		try {
+			expect(await storage.keys.get(PROVIDER)).toBe("broker-api-key");
+		} finally {
+			storage.close();
+		}
+	});
+
+	test("uses the proxy-aware client transport for cached-broker reachability", async () => {
+		const cachePath = path.join(tempDir, "snapshot.enc");
+		const brokerUrl = "https://broker.proxy-only.invalid";
+		const requests: string[] = [];
+		const transport = fakeFetch(async input => {
+			const requestedUrl = input instanceof Request ? input.url : String(input);
+			requests.push(requestedUrl);
+			const pathname = new URL(requestedUrl).pathname;
+			if (pathname === "/v1/healthz") return Response.json({ ok: true });
+			if (pathname === "/v1/snapshot") return Response.json(makeSnapshot(Date.now(), "broker-api-key"));
+			return new Response("not found", { status: 404 });
+		});
+
+		brokerEnv(brokerUrl, cachePath);
+		await writeAuthBrokerSnapshotCache({
+			path: cachePath,
+			token: TOKEN,
+			url: brokerUrl,
+			snapshot: makeSnapshot(Date.now()),
+		});
+
+		const storage = await discoverAuthStorage(tempDir, { fetch: transport });
+		try {
+			expect(await storage.keys.get(PROVIDER)).toBe("broker-api-key");
+			expect(requests.slice(0, 2)).toEqual([`${brokerUrl}/v1/healthz`, `${brokerUrl}/v1/snapshot`]);
+		} finally {
+			storage.close();
+		}
+	});
+
+	test("healthz and the snapshot fetch share one revalidation deadline", async () => {
+		const cachePath = path.join(tempDir, "snapshot.enc");
+		const brokerUrl = "https://broker.stalled-snapshot.invalid";
+		// No clock: the test owns the deadline and releases each request itself.
+		const deadline = new AbortController();
+		const budgetExhausted = new Error("revalidation budget exhausted");
+		const healthzRequested = Promise.withResolvers<AbortSignal | null | undefined>();
+		const healthzRelease = Promise.withResolvers<void>();
+		const snapshotRequested = Promise.withResolvers<AbortSignal | null | undefined>();
+		const snapshotSettled = Promise.withResolvers<unknown>();
+		const transport = fakeFetch(async (input, init) => {
+			const requestedUrl = input instanceof Request ? input.url : String(input);
+			const pathname = new URL(requestedUrl).pathname;
+			if (pathname === "/v1/healthz") {
+				healthzRequested.resolve(init?.signal);
+				await healthzRelease.promise;
+				return Response.json({ ok: true });
+			}
+			// The store's background `/v1/snapshot/stream` also lands here and
+			// stalls until close; only the startup `/v1/snapshot` is observed.
+			if (pathname !== "/v1/snapshot") return stallUntilAbort(init?.signal);
+			snapshotRequested.resolve(init?.signal);
+			try {
+				return await stallUntilAbort(init?.signal);
+			} catch (reason) {
+				snapshotSettled.resolve(reason);
+				throw reason;
+			}
+		});
+
+		brokerEnv(brokerUrl, cachePath);
+		await writeAuthBrokerSnapshotCache({
+			path: cachePath,
+			token: TOKEN,
+			url: brokerUrl,
+			snapshot: makeSnapshot(Date.now()),
+		});
+
+		const discovery = discoverAuthStorage(tempDir, { fetch: transport, revalidationSignal: deadline.signal });
+		const healthzSignal = await healthzRequested.promise;
+		healthzRelease.resolve();
+		const snapshotSignal = await snapshotRequested.promise;
+		expect(snapshotSignal?.aborted).toBeFalse();
+
+		// Exhausting the one injected deadline after healthz already answered
+		// must cut the in-flight snapshot off with that same reason; a fresh
+		// per-request budget would leave it stalled on the client's timeout.
+		deadline.abort(budgetExhausted);
+		const settledReason = await snapshotSettled.promise;
+		const storage = await discovery;
+		try {
+			expect(settledReason).toBe(budgetExhausted);
+			expect(healthzSignal?.aborted).toBeTrue();
+			expect(healthzSignal?.reason).toBe(budgetExhausted);
+			expect(await storage.keys.get(PROVIDER)).toBe("cached-api-key");
+		} finally {
+			storage.close();
 		}
 	});
 });
