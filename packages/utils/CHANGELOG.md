@@ -7,6 +7,10 @@
 
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- `turndown` no longer leaves whitespace-only lines at the start of its output ([#24310](https://github.com/can1357/oh-my-pi/pull/24310) by [@brainage04](https://github.com/brainage04)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
