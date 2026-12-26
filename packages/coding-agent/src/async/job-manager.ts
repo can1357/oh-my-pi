@@ -466,6 +466,12 @@ export interface AsyncJobFilter {
 	ownerId: string | undefined;
 }
 
+/** Specific job run identity used when an operation must not touch a reused id. */
+export interface AsyncJobMatch {
+	ownerId: string | undefined;
+	generation: number;
+}
+
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
 export interface AsyncJobRunContext {
 	jobId: string;
@@ -530,8 +536,8 @@ export interface AsyncJobManagerApi {
 		errorText: string,
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string;
-	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
-	cancel(id: string, filter?: AsyncJobFilter): boolean;
+	/** Cancel one running job; a filter whose owner or `generation` does not match reads as not-found. */
+	cancel(id: string, filter?: AsyncJobFilter, generation?: number): boolean;
 	getJob(id: string): AsyncJob | undefined;
 	/** Running background jobs; foreground-backed jobs stay hidden until promoted. */
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
@@ -555,6 +561,8 @@ export interface AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number;
 	/** Mark settled job results as recovered by a foreground snapshot. */
 	consumeJobResults(jobIds: string[]): number;
+	/** Mark one specific job run (live row or pending delivery) as recovered by a foreground snapshot. */
+	consumeJobResult(id: string, match: AsyncJobMatch): boolean;
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
@@ -579,7 +587,7 @@ export interface AsyncJobManagerApi {
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
 	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult>;
 	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean>;
-	isDeliverySuppressed(jobId: string): boolean;
+	isDeliverySuppressed(jobId: string, generation?: number): boolean;
 	/** True while a settled job's completion is queued or in flight — its push is on the way. */
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
@@ -643,6 +651,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #deliveries: AsyncJobDelivery[] = [];
 	readonly #inFlightDeliveries: AsyncJobDelivery[] = [];
 	readonly #suppressedDeliveries = new Set<string>();
+	/** Per-generation suppression for in-flight deliveries whose id was reused or evicted. */
+	readonly #suppressedDeliveryGenerations = new Map<string, Set<number>>();
 	/**
 	 * Settled jobs whose completion push a foreground snapshot superseded: the
 	 * snapshot consumed the result, so the push it raced will not reach the owner
@@ -1042,10 +1052,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * match the job's owner, the call is treated as not-found (returns false)
 	 * so cross-agent cancellation is rejected at the manager level.
 	 */
-	cancel(id: string, filter?: AsyncJobFilter): boolean {
+	cancel(id: string, filter?: AsyncJobFilter, generation?: number): boolean {
 		const job = this.#jobs.get(id);
 		if (!job) return false;
 		if (filter && job.ownerId !== filter.ownerId) return false;
+		if (generation !== undefined && job.generation !== generation) return false;
 		if (job.status !== "running") return false;
 		job.status = "cancelled";
 		job.abortController.abort();
@@ -1217,6 +1228,72 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (this.#consumeJobResult(jobId)) consumed += 1;
 		}
 		return consumed;
+	}
+
+	/**
+	 * Mark one specific job run as recovered by a foreground snapshot.
+	 *
+	 * Guards live rows and pending deliveries by `(ownerId, generation)` so a
+	 * follow-up job reusing the same id is never consumed or dismissed.
+	 */
+	consumeJobResult(id: string, match: AsyncJobMatch): boolean {
+		const jobId = id.trim();
+		if (jobId.length === 0) return false;
+		const matchesRun = (entry: AsyncJobDelivery) =>
+			entry.jobId === jobId && entry.ownerId === match.ownerId && entry.jobSnapshot?.generation === match.generation;
+		const current = this.#jobs.get(jobId);
+		if (current) {
+			if (current.generation !== match.generation || current.ownerId !== match.ownerId) {
+				// A live follow-up now owns this id, so #staleJobDelivery rejects the
+				// old parked receipt while it lives; also suppress its generation so
+				// it cannot replay if the follow-up later expires before draining.
+				if (
+					this.#inFlightDeliveries.some(matchesRun) &&
+					this.#suppressDeliveryGeneration(jobId, match.generation)
+				) {
+					this.#notifyDeliveryQueueChanged();
+					this.#notifyDeliverySettled();
+					return true;
+				}
+				return false;
+			}
+			if (current.status === "running") return false;
+			return this.consumeJobResults([jobId]) > 0;
+		}
+		const matchesCurrentRun = (entry: AsyncJobDelivery) => matchesRun(entry) && this.#currentDelivery(entry);
+		const otherPending = (entry: AsyncJobDelivery) =>
+			entry.jobId === jobId &&
+			this.#currentDelivery(entry) &&
+			(entry.ownerId !== match.ownerId || entry.jobSnapshot?.generation !== match.generation);
+		const hasQueuedMatch = this.#deliveries.some(matchesCurrentRun);
+		const hasInFlightMatch = this.#inFlightDeliveries.some(matchesCurrentRun);
+		if (!hasQueuedMatch && !hasInFlightMatch) return false;
+		if (this.#deliveries.some(otherPending) || this.#inFlightDeliveries.some(otherPending)) {
+			// Another run of this id also has a pending delivery: drop queued
+			// entries and suppress only the matched generation in flight without
+			// suppressing the other run.
+			let changed = false;
+			if (hasQueuedMatch) {
+				this.#deliveries.splice(
+					0,
+					this.#deliveries.length,
+					...this.#deliveries.filter(entry => !matchesCurrentRun(entry)),
+				);
+				changed = true;
+			}
+			if (hasInFlightMatch && this.#suppressDeliveryGeneration(jobId, match.generation)) {
+				changed = true;
+			}
+			if (changed) {
+				this.#notifyDeliveryQueueChanged();
+				this.#notifyDeliverySettled();
+			}
+			return changed;
+		}
+		if (hasInFlightMatch) this.#suppressDeliveryGeneration(jobId, match.generation);
+		this.#supersededDeliveries.add(jobId);
+		this.acknowledgeDeliveries([jobId]);
+		return true;
 	}
 
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
@@ -1487,6 +1564,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#notifyDeliveryQueueChanged();
 		this.#inFlightDeliveries.length = 0;
 		this.#suppressedDeliveries.clear();
+		this.#suppressedDeliveryGenerations.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
@@ -1808,7 +1886,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				(!filter || delivery.ownerId === filter.ownerId) &&
 				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
 				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
+				!this.isDeliverySuppressed(delivery.jobId, delivery.jobSnapshot?.generation),
 		);
 	}
 
@@ -1818,7 +1896,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				(!filter || delivery.ownerId === filter.ownerId) &&
 				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
 				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
+				!this.isDeliverySuppressed(delivery.jobId, delivery.jobSnapshot?.generation),
 		);
 	}
 
@@ -1827,7 +1905,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			let selected: AsyncJobDelivery | undefined;
 			for (const delivery of this.#deliveries) {
 				if (delivery.ownerId !== filter.ownerId) continue;
-				if (this.isDeliverySuppressed(delivery.jobId)) continue;
+				if (this.isDeliverySuppressed(delivery.jobId, delivery.jobSnapshot?.generation)) continue;
 				if (!selected || delivery.nextAttemptAt < selected.nextAttemptAt) {
 					selected = delivery;
 				}
@@ -1850,14 +1928,36 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (index === -1) continue;
 			this.#deliveries.splice(index, 1);
 			this.#notifyDeliveryQueueChanged();
-			if (this.isDeliverySuppressed(selected.jobId)) continue;
+			if (this.isDeliverySuppressed(selected.jobId, selected.jobSnapshot?.generation)) continue;
 
 			return this.#waitForDeliveryPromise(this.#deliverDelivery(selected), deadline);
 		}
 	}
 
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#suppressedDeliveries.has(jobId) || this.#watchedJobs.has(jobId);
+	#suppressDeliveryGeneration(jobId: string, generation: number): boolean {
+		let generations = this.#suppressedDeliveryGenerations.get(jobId);
+		if (!generations) {
+			generations = new Set();
+			this.#suppressedDeliveryGenerations.set(jobId, generations);
+		}
+		if (generations.has(generation)) return false;
+		generations.add(generation);
+		return true;
+	}
+
+	#clearSuppressedDeliveryGeneration(jobId: string, generation: number): void {
+		const generations = this.#suppressedDeliveryGenerations.get(jobId);
+		if (!generations) return;
+		generations.delete(generation);
+		if (generations.size === 0) this.#suppressedDeliveryGenerations.delete(jobId);
+	}
+
+	isDeliverySuppressed(jobId: string, generation?: number): boolean {
+		return (
+			this.#suppressedDeliveries.has(jobId) ||
+			this.#watchedJobs.has(jobId) ||
+			(generation !== undefined && (this.#suppressedDeliveryGenerations.get(jobId)?.has(generation) ?? false))
+		);
 	}
 
 	/**
@@ -2020,7 +2120,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	async #runDeliveryLoop(): Promise<void> {
 		while (this.#deliveries.length > 0) {
 			const delivery = this.#deliveries[0];
-			if (this.isDeliverySuppressed(delivery.jobId)) {
+			if (this.isDeliverySuppressed(delivery.jobId, delivery.jobSnapshot?.generation)) {
 				this.#deliveries.shift();
 				continue;
 			}
@@ -2032,7 +2132,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (this.#deliveries[0] !== delivery) {
 				continue;
 			}
-			if (this.isDeliverySuppressed(delivery.jobId)) {
+			if (this.isDeliverySuppressed(delivery.jobId, delivery.jobSnapshot?.generation)) {
 				this.#deliveries.shift();
 				continue;
 			}
@@ -2101,7 +2201,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
-				const suppressed = this.isDeliverySuppressed(delivery.jobId);
+				const suppressed = this.isDeliverySuppressed(delivery.jobId, delivery.jobSnapshot?.generation);
 				const retrying =
 					!suppressed &&
 					delivery.lastError !== CLOSED_ASYNC_DELIVERY &&
@@ -2126,6 +2226,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			} finally {
 				const index = this.#inFlightDeliveries.indexOf(delivery);
 				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);
+				const generation = delivery.jobSnapshot?.generation;
+				if (
+					generation !== undefined &&
+					!this.#inFlightDeliveries.some(
+						entry => entry.jobId === delivery.jobId && entry.jobSnapshot?.generation === generation,
+					) &&
+					!this.#deliveries.some(
+						entry => entry.jobId === delivery.jobId && entry.jobSnapshot?.generation === generation,
+					)
+				) {
+					this.#clearSuppressedDeliveryGeneration(delivery.jobId, generation);
+				}
 				if (this.#deliveries.length > 0) this.#ensureDeliveryLoop();
 			}
 			// A normally delivered result is consumed only after the attempt left
