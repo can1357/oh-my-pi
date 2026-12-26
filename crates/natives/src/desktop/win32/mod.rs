@@ -331,8 +331,8 @@ mod tests {
 				CW_USEDEFAULT, CreateWindowExW, DispatchMessageW, ES_AUTOHSCROLL, FindWindowW,
 				GetForegroundWindow, GetMessageW, MSG, PostMessageW, SPI_GETWHEELSCROLLCHARS,
 				SPI_GETWHEELSCROLLLINES, SendMessageW, SetForegroundWindow, SystemParametersInfoW,
-				TranslateMessage, WM_APP, WM_CHAR, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT,
-				WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+				TranslateMessage, WM_APP, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT, WS_OVERLAPPEDWINDOW,
+				WS_VISIBLE,
 			},
 		},
 	};
@@ -506,7 +506,11 @@ mod tests {
 						return_to = message.wParam as HWND;
 						continue;
 					}
-					if matches!(message.message, WM_KEYDOWN | WM_CHAR) && hang != 0 {
+					let key = matches!(
+						message.message,
+						WM_KEYDOWN | windows_sys::Win32::UI::WindowsAndMessaging::WM_CHAR
+					);
+					if key && hang != 0 {
 						std::thread::sleep(Duration::from_millis(hang));
 						hang = 0;
 					}
