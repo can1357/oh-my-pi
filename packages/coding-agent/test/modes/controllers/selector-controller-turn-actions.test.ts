@@ -3,6 +3,7 @@ import { scheduler } from "node:timers/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { cfgEditStreamingAbort } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -421,6 +422,92 @@ describe("Fork from here", () => {
 		expect(s.forked()).toBe(true);
 	});
 
+	it.each<[string, MockResponse]>([
+		["nothing", { content: [] }],
+		["reasoning alone", { content: [{ type: "thinking", thinking: "hm", thinkingSignature: "sig" }] }],
+	])("keeps the question while a stop with %s is retried, and Yes still stops it", async (_content, stop) => {
+		const reply = Promise.withResolvers<MockResponse>();
+		replies = [{ content: ["one"] }, reply.promise];
+		const s = await start();
+		const { turn } = await run("second prompt");
+		const calls = model.calls.length;
+
+		const fork = s.fork();
+		await questionOpens();
+		reply.resolve(stop);
+		await modelReached(calls);
+		await h.term.settle();
+		expect(asked(h.term.screen())).toBe(true);
+		h.term.press("enter");
+		await fork;
+		await turn;
+
+		expect(h.session.isStreaming).toBe(false);
+		expect(s.forked()).toBe(true);
+	});
+
+	/** Fails the running request's streamed edit preview, which aborts it and has the edit guard retry the turn. */
+	const failEditPreview = () =>
+		h.session.agent.emitExternalEvent({
+			type: "tool_stream_update",
+			toolCallId: "call-edit",
+			toolName: "edit",
+			update: { streaming: false, files: [{ path: "a.ts", error: "anchor mismatch" }] },
+		});
+
+	it.each(["while the reply streams", "once the reply's tools run"])(
+		"keeps the question while an edit preview that failed %s is retried, and Yes still stops it",
+		async failed => {
+			const reply = Promise.withResolvers<MockResponse>();
+			replies = [{ content: ["one"] }, reply.promise];
+			const s = await start();
+			cfgEditStreamingAbort.set(h.session.settings, true);
+			h.session.agent.setTools([
+				stubTool("probe", async () => {
+					failEditPreview();
+					return { content: [] };
+				}),
+			]);
+			const { turn } = await run("second prompt");
+			const calls = model.calls.length;
+
+			const fork = s.fork();
+			await questionOpens();
+			if (failed === "while the reply streams") failEditPreview();
+			else reply.resolve({ content: [{ type: "toolCall", name: "probe", arguments: {} }] });
+			await modelReached(calls);
+			await h.term.settle();
+			expect(asked(h.term.screen())).toBe(true);
+			h.term.press("enter");
+			await fork;
+			await turn;
+
+			expect(h.session.isStreaming).toBe(false);
+			expect(s.forked()).toBe(true);
+		},
+	);
+
+	it("takes the question down once failed edit previews are no longer retried", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		cfgEditStreamingAbort.set(h.session.settings, true);
+		const { turn } = await run("second prompt");
+		for (let retry = 0; retry < 2; retry++) {
+			const calls = model.calls.length;
+			failEditPreview();
+			await modelReached(calls);
+		}
+
+		const fork = s.fork();
+		await questionOpens();
+		failEditPreview();
+		await questionCloses();
+		await fork;
+		await turn;
+
+		expect(s.forked()).toBe(false);
+	});
+
 	it("takes the question down when an extension's turn starts ahead of the failed turn's retry", async () => {
 		const reply = Promise.withResolvers<MockResponse>();
 		replies = [{ content: ["one"] }, reply.promise];
@@ -526,6 +613,121 @@ describe("Fork from here", () => {
 		expect(s.forked()).toBe(true);
 	});
 
+	/** Hands the session a background result: an idle session starts a turn for it, a running one takes it along. */
+	function deliverBackgroundResult() {
+		h.session.yieldQueue.register<string>("test-result", {
+			build: ([content]) => ({ role: "custom", customType: "test-result", content, display: false, timestamp: 1 }),
+		});
+		h.session.yieldQueue.enqueue("test-result", "done");
+	}
+
+	it.each(["a background result", "a message queued as the last run ended"])(
+		"keeps the question while the failed turn of %s is retried, and Yes still stops it",
+		async source => {
+			const reply = Promise.withResolvers<MockResponse>();
+			replies = [{ content: ["one"] }, reply.promise];
+			const s = await start();
+			cfgRetryBaseDelayMs.set(h.session.settings, 1);
+			const calls = model.calls.length;
+			if (source === "a background result") deliverBackgroundResult();
+			else {
+				replies.unshift({ content: ["two"] });
+				const unsubscribe = h.session.subscribe(event => {
+					if (event.type !== "agent_end") return;
+					unsubscribe();
+					h.session.agent.followUp(prompt("queued prompt", 30));
+				});
+				await h.session.prompt("second prompt");
+			}
+			await until(() => replies.length === 0, "the turn's request never reached the model", 2000);
+			const reached = model.calls.length;
+			expect(reached).toBeGreaterThan(calls);
+
+			const fork = s.fork();
+			await questionOpens();
+			reply.resolve({ stopReason: "error", errorMessage: "overloaded_error" });
+			await modelReached(reached);
+			await h.term.settle();
+			expect(asked(h.term.screen())).toBe(true);
+			h.term.press("enter");
+			await fork;
+
+			expect(h.session.isStreaming).toBe(false);
+			expect(s.forked()).toBe(true);
+		},
+	);
+
+	it.each(["is not retried", "breaks its maintenance"])(
+		"takes the question down when a background result's turn fails and %s, while a job keeps the run open",
+		async failure => {
+			const reply = Promise.withResolvers<MockResponse>();
+			replies = [{ content: ["one"] }, reply.promise];
+			const s = await start();
+			const calls = model.calls.length;
+			deliverBackgroundResult();
+			await modelReached(calls);
+			jobs.register("bash", "sleep 150", () => job.promise);
+			if (failure === "breaks its maintenance") {
+				vi.spyOn(h.session.goalRuntime, "onAgentEnd").mockRejectedValueOnce(new Error("broken"));
+			}
+
+			const fork = s.fork();
+			await questionOpens();
+			reply.resolve({ stopReason: "error", errorMessage: "invalid request" });
+			await questionCloses();
+			await fork;
+
+			expect(h.session.isRunActive).toBe(true);
+			expect(s.forked()).toBe(false);
+		},
+	);
+
+	it.each(["a queued message", "a message queued as it stops", "a background result"])(
+		"takes the question down after an empty stop, while the request for %s is prepared",
+		async next => {
+			const reply = Promise.withResolvers<MockResponse>();
+			replies = [{ content: ["one"] }, reply.promise];
+			const s = await start();
+			const reached = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const hold = () => {
+				reached.resolve();
+				return gate.promise;
+			};
+			let requests = 0;
+			if (next === "a background result") {
+				h.session.agent.addBeforeModelCall(() => (++requests === 2 ? hold() : undefined));
+			}
+			await run("second prompt");
+			const calls = model.calls.length;
+			if (next === "a background result") deliverBackgroundResult();
+			else {
+				h.session.agent.addBeforeQueuedMessageDequeueHook(hold);
+				if (next === "a queued message") await h.session.followUp("queued prompt");
+				else {
+					h.session.agent.subscribe(event => {
+						if (event.type === "turn_end") h.session.agent.followUp(prompt("queued prompt", 30));
+					});
+				}
+			}
+
+			const fork = s.fork();
+			await questionOpens();
+			reply.resolve({ content: [] });
+			await reached.promise;
+			try {
+				await questionCloses();
+			} finally {
+				gate.resolve();
+			}
+			await fork;
+			await modelReached(calls);
+
+			expect(s.forked()).toBe(false);
+			expect(h.session.isStreaming).toBe(true);
+		},
+	);
+
 	/** Starts "second prompt" while the last turn, one that a background message started, is still in its maintenance. */
 	async function runDuringMaintenance() {
 		const reached = Promise.withResolvers<void>();
@@ -534,10 +736,7 @@ describe("Fork from here", () => {
 			reached.resolve();
 			return gate.promise;
 		});
-		h.session.yieldQueue.register<string>("test-result", {
-			build: ([content]) => ({ role: "custom", customType: "test-result", content, display: false, timestamp: 1 }),
-		});
-		h.session.yieldQueue.enqueue("test-result", "done");
+		deliverBackgroundResult();
 		await reached.promise;
 		await until(() => !h.session.isStreaming, "the background turn kept the session", 2000);
 		return { ...(await run("second prompt")), finishMaintenance: gate.resolve };
