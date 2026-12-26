@@ -218,15 +218,9 @@ pub fn read_zsh_script(
 	env: &[(BString, BString)],
 ) -> Result<(BString, Vec<u8>), ScriptError> {
 	let usable = |p: &[u8]| fs::metadata(os_path(p)).is_ok_and(|m| !m.is_dir());
-	let pathscript = args
-		.zsh_options
-		.iter()
-		.rev()
-		.find(|(opt, _)| *opt == ZshOpt::Pathscript)
-		.map_or(args.mode != ModeId::Zsh, |&(_, on)| on);
 	let path = if usable(script) {
 		Some(BString::from(script))
-	} else if pathscript && !script.contains(&b'/') {
+	} else if args.searches_script_path() && !script.contains(&b'/') {
 		search_path(env).split(|&c| c == b':').find_map(|dir| {
 			let mut cand = BString::from(dir);
 			cand.push(b'/');
@@ -241,11 +235,7 @@ pub fn read_zsh_script(
 	{
 		return Ok((path, text));
 	}
-	let mut text = args.shell_name.to_vec();
-	text.extend_from_slice(b": can't open input file: ");
-	text.extend_from_slice(script);
-	text.push(b'\n');
-	Err(ScriptError { text, status: 127 })
+	Err(ScriptError { text: args.zsh_script_open_error(script), status: 127 })
 }
 
 /// What the command line `args` runs: the `-c` command, the script operand

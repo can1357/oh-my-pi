@@ -763,18 +763,8 @@ pub fn candidates(
 		name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
 	});
 	let suffixes = if has_extension { &[] } else { extensions };
-	let windows = platform == Platform::Windows;
 	let mut out = Vec::new();
-	for dir in path.split(|&c| c == path_separator(platform)) {
-		let mut base = if dir.is_empty() {
-			BString::from(cwd)
-		} else {
-			absolute_on(cwd, dir, platform)
-		};
-		if !(base.ends_with(b"/") || windows && base.ends_with(b"\\")) {
-			base.push(b'/');
-		}
-		base.extend_from_slice(name);
+	for base in path_candidates(path, name, cwd, platform) {
 		// The bare name first, then its PATHEXT spellings.
 		let at = out.len();
 		out.push(base);
@@ -787,6 +777,29 @@ pub fn candidates(
 		}
 	}
 	out
+}
+
+/// Absolute paths for the bare name in each `PATH` entry, in search order.
+pub(super) fn path_candidates<'a>(
+	path: &'a [u8],
+	name: &'a [u8],
+	cwd: &'a [u8],
+	platform: Platform,
+) -> impl Iterator<Item = BString> + 'a {
+	path
+		.split(move |&c| c == path_separator(platform))
+		.map(move |dir| {
+			let mut base = if dir.is_empty() {
+				BString::from(cwd)
+			} else {
+				absolute_on(cwd, dir, platform)
+			};
+			if !(base.ends_with(b"/") || platform == Platform::Windows && base.ends_with(b"\\")) {
+				base.push(b'/');
+			}
+			base.extend_from_slice(name);
+			base
+		})
 }
 
 /// The shell's `PATHEXT` suffixes, normalized as the exec check reads them
