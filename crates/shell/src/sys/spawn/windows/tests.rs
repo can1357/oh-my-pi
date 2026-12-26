@@ -141,7 +141,7 @@ fn on_our_console() -> Vec<u32> {
 
 const SLEEP: &str = "ping -n 30 127.0.0.1 >NUL";
 
-const RELEASED: Lineage = Lineage { label: 0, detached: true, unit: None };
+const RELEASED: Lineage = Lineage { label: 0, detached: true, unit: None, background: false };
 
 /// Still running after a moment: a command that failed to start would make
 /// every console and signal assertion vacuous.

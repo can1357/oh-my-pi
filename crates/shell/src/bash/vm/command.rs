@@ -2396,6 +2396,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				vpid: vp.vpid,
 				umask,
 				jobs: &jobs,
+				background_job: vp.lineage.background || vp.lineage.unit.is_some(),
 			};
 			match cx.host.start(&native, inv) {
 				Ok(task) => {

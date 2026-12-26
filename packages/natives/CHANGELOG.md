@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shell session command handlers now receive `backgroundJob`, which marks a command running in a background job that outlives the call that started it ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+- A shell session command request now includes `signal`, aborted when that command is cancelled, so one stopped job does not leave its tool running or stop a sibling ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+
+### Fixed
+
+- A shell command that finishes successfully no longer reports that it was cancelled ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 ### Fixed
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).

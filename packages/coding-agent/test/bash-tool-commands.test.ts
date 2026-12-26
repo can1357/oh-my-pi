@@ -107,6 +107,14 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext, 
 	return { result, text };
 }
 
+/** Settles once `signal` aborts; never without one. */
+function untilAborted(signal: AbortSignal | undefined): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (signal?.aborted) resolve();
+	else signal?.addEventListener("abort", () => resolve(), { once: true });
+	return promise;
+}
+
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
 	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
 		const daemon = await IsolatedDaemon.create();
@@ -343,6 +351,187 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 
 		expect(await Bun.file(out).text()).toBe("fake:job\ns=0\n");
 		expect(prompts).toEqual([undefined, expect.stringContaining("background job")]);
+	});
+
+	it("records the tools of background jobs the call waits on, which may ask for approval", async () => {
+		const prompts: (string | undefined)[] = [];
+		const tool: AgentTool<typeof flagSchema> = {
+			...flagTool("fake"),
+			async execute(_id, args, _signal, _update, context) {
+				prompts.push(context?.approvalUnavailable);
+				return { content: [{ type: "text", text: `fake:${args.flag}` }] };
+			},
+		};
+		const { result, text } = await run(
+			new BashTool(bashSession([tool])),
+			"fake --flag a & fake --flag b & wait",
+			agentContext(),
+		);
+		expect(text).toContain("fake:a");
+		expect(text).toContain("fake:b");
+		expect(prompts).toEqual([undefined, undefined]);
+		const records = result.details?.toolCommands ?? [];
+		expect(records.map(record => (record.args as { flag: string }).flag).sort()).toEqual(["a", "b"]);
+		expect(records.every(record => record.tool === "fake" && record.exitCode === 0)).toBe(true);
+	});
+
+	it("keeps a background job's tool command that starts before its call returned", async () => {
+		const seen: { approvalUnavailable: string | undefined; aborted: boolean }[] = [];
+		const started = path.join(cwd, "started");
+		const release = Promise.withResolvers<void>();
+		const slow: AgentTool<typeof flagSchema> = {
+			...flagTool("slow"),
+			async execute(_id, args, signal, _update, context) {
+				const snapshot = () => ({
+					approvalUnavailable: context?.approvalUnavailable,
+					aborted: signal?.aborted ?? false,
+				});
+				seen.push(snapshot());
+				await fs.writeFile(started, "");
+				await release.promise;
+				seen.push(snapshot());
+				return { content: [{ type: "text", text: `slow:${args.flag}` }] };
+			},
+		};
+		const manager = new AsyncJobManager({});
+		const bash = new BashTool(bashSession([slow], { settings: Settings.isolated(), asyncJobManager: manager }));
+		const out = path.join(cwd, "job-out");
+		try {
+			const { text } = await run(
+				bash,
+				`{ slow --flag job > '${out}' 2>&1; echo "s=$?" >> '${out}'; } & while [ ! -e '${started}' ]; do sleep 0.01; done`,
+				agentContext(),
+			);
+			try {
+				expect(text).not.toContain("slow:");
+				expect(seen).toEqual([{ approvalUnavailable: undefined, aborted: false }]);
+			} finally {
+				release.resolve();
+			}
+			await waitFor(
+				async () => (await Bun.file(out).exists()) && (await Bun.file(out).text()).includes("s="),
+				"the background job's tool command",
+				5_000,
+			);
+			expect(await Bun.file(out).text()).toBe("slow:job\ns=0\n");
+			expect(seen).toEqual([
+				{ approvalUnavailable: undefined, aborted: false },
+				{ approvalUnavailable: undefined, aborted: false },
+			]);
+		} finally {
+			release.resolve();
+			await manager.dispose();
+		}
+	});
+
+	it("keeps an untracked background job's tool command running after the call returned", async () => {
+		const seen: { approvalUnavailable: string | undefined; aborted: boolean }[] = [];
+		const started = path.join(cwd, "started");
+		const release = Promise.withResolvers<void>();
+		const slow: AgentTool<typeof flagSchema> = {
+			...flagTool("slow"),
+			async execute(_id, args, signal, _update, context) {
+				const snapshot = () => ({
+					approvalUnavailable: context?.approvalUnavailable,
+					aborted: signal?.aborted ?? false,
+				});
+				seen.push(snapshot());
+				await fs.writeFile(started, "");
+				await release.promise;
+				seen.push(snapshot());
+				return { content: [{ type: "text", text: `slow:${args.flag}` }] };
+			},
+		};
+		const bash = new BashTool(bashSession([slow]));
+		const out = path.join(cwd, "job-out");
+
+		const { text } = await run(
+			bash,
+			`{ slow --flag job > '${out}' 2>&1; echo "s=$?" >> '${out}'; } & while [ ! -e '${started}' ]; do sleep 0.01; done`,
+			agentContext(),
+		);
+		try {
+			expect(text).not.toContain("slow:");
+			expect(seen).toEqual([{ approvalUnavailable: undefined, aborted: false }]);
+		} finally {
+			release.resolve();
+		}
+		await waitFor(
+			async () => (await Bun.file(out).exists()) && (await Bun.file(out).text()).includes("s="),
+			"the background job's tool command",
+			5_000,
+		);
+		expect(await Bun.file(out).text()).toBe("slow:job\ns=0\n");
+		expect(seen).toEqual([
+			{ approvalUnavailable: undefined, aborted: false },
+			{ approvalUnavailable: undefined, aborted: false },
+		]);
+	});
+
+	it("stops a background tool when the bash call times out", async () => {
+		let aborted = false;
+		const slow: AgentTool<typeof flagSchema> = {
+			...flagTool("slow"),
+			async execute(_id, _args, signal) {
+				await untilAborted(signal);
+				aborted = true;
+				return { content: [{ type: "text", text: "slow:late" }] };
+			},
+		};
+		const manager = new AsyncJobManager({});
+		const bash = new BashTool(bashSession([slow], { settings: Settings.isolated(), asyncJobManager: manager }));
+		try {
+			await run(bash, "{ slow --flag job; } & wait", agentContext(), 1);
+			await waitFor(() => aborted, "the timed-out background tool", 5_000);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("stops a background job's tool command when that job is cancelled", async () => {
+		let aborted = false;
+		const started = path.join(cwd, "started");
+		const slow: AgentTool<typeof flagSchema> = {
+			...flagTool("slow"),
+			async execute(_id, _args, signal) {
+				await fs.writeFile(started, "");
+				await untilAborted(signal);
+				aborted = true;
+				return { content: [{ type: "text", text: "slow:late" }] };
+			},
+		};
+		const manager = new AsyncJobManager({});
+		const bash = new BashTool(bashSession([slow], { settings: Settings.isolated(), asyncJobManager: manager }));
+		try {
+			await run(bash, `{ slow --flag job; } & while [ ! -e '${started}' ]; do sleep 0.01; done`, agentContext());
+			await waitFor(
+				() => manager.getRunningJobs().some(job => job.origin === "shellChild"),
+				"the published background job",
+				5_000,
+			);
+			const job = manager.getRunningJobs().find(row => row.origin === "shellChild");
+			expect(job && manager.cancel(job.id)).toBe(true);
+			await waitFor(() => aborted, "the cancelled job's tool command", 5_000);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("stops a foreground tool abandoned by timeout before the rest of the line finishes", async () => {
+		let aborted = false;
+		const slow: AgentTool<typeof flagSchema> = {
+			...flagTool("slow"),
+			async execute(_id, _args, signal) {
+				await untilAborted(signal);
+				aborted = true;
+				return { content: [{ type: "text", text: "slow:v" }] };
+			},
+		};
+		const bash = new BashTool(bashSession([slow]));
+		const { text } = await run(bash, "timeout 1 slow --flag v; echo done", agentContext(), 10);
+		expect(text).toContain("done");
+		expect(text).not.toContain("slow:v");
+		await waitFor(() => aborted, "the abandoned foreground tool", 5_000);
 	});
 
 	it("refuses pty for a line naming a tool command before running anything", async () => {

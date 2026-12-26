@@ -742,7 +742,7 @@ impl Child {
 			.collect();
 		self.status = None;
 		let detached = placement != Placement::Attached;
-		let lineage = Lineage { label: self.label, detached, unit: None };
+		let lineage = Lineage { label: self.label, detached, unit: None, background: false };
 		self.run = Some(match placement {
 			Placement::Exec => api.exec_subshell_in(script, lineage),
 			Placement::Attached | Placement::Fork => api.run_subshell_in(script, lineage),

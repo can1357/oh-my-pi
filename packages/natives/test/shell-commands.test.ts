@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
 	Shell,
 	type ShellCommandRequest,
@@ -168,6 +169,59 @@ describe("Shell session commands", () => {
 		const after = await run(shell, "probe after", { names: ["probe"], handler: async () => ok("after") });
 		expect(after.result.exitCode).toBe(0);
 		expect(after.output).toBe("after");
+	});
+
+	it("does not abort a command signal after the handler returns successfully", async () => {
+		const shell = new Shell();
+		let aborted = false;
+		const second = Promise.withResolvers<boolean>();
+		const { result, output } = await run(shell, "{ probe one; probe two; } & echo started", {
+			names: ["probe"],
+			handler: async request => {
+				if (request.argv[0] === "one") {
+					request.signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					return ok("one\n");
+				}
+				// The first command's task has been dropped. Give its cancel notice a turn to arrive.
+				await nextTurn();
+				await nextTurn();
+				second.resolve(aborted);
+				return ok("two\n");
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(output).toContain("started");
+		expect(await second.promise).toBe(false);
+		await nextTurn();
+		expect(aborted).toBe(false);
+	});
+
+	it("aborts a command signal when the shell abandons the call", async () => {
+		const started = Promise.withResolvers<void>();
+		let aborted = false;
+		const active = run(
+			new Shell(),
+			"probe pending",
+			{
+				names: ["probe"],
+				handler: request => {
+					request.signal.addEventListener("abort", () => {
+						aborted = true;
+					});
+					started.resolve();
+					return never();
+				},
+			},
+			{ timeoutMs: 50 },
+		);
+		await started.promise;
+		const { result } = await active;
+		expect(result.timedOut).toBeTrue();
+		await nextTurn();
+		await nextTurn();
+		expect(aborted).toBe(true);
 	});
 
 	it("cancels a pending call when the run's signal aborts", async () => {

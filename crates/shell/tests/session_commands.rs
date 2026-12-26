@@ -24,7 +24,11 @@ impl<F> SessionCommandHandler for FnHandler<F>
 where
 	F: Fn(SessionCommandRequest) -> SessionCommandFuture + Send + Sync,
 {
-	fn call(&self, request: SessionCommandRequest) -> SessionCommandFuture {
+	fn call(
+		&self,
+		request: SessionCommandRequest,
+		_cancel: tokio_util::sync::CancellationToken,
+	) -> SessionCommandFuture {
 		(self.0)(request)
 	}
 }
@@ -476,4 +480,62 @@ async fn background_jobs_keep_their_runs_commands() {
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	assert_eq!(output, "fg=127\nlate,-\nstatus=0\n");
 	assert_eq!(calls.load(Ordering::Acquire), 1);
+}
+
+/// Requests from a background job are flagged so the host keeps their
+/// commands out of the call that started the job; the foreground's are not.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_job_requests_are_flagged() {
+	let log = Log::default();
+	let (tx, rx) = flume::unbounded::<String>();
+	let result = Shell::new(None)
+		.run(
+			ShellRunOptions {
+				command: "omp_probe bg & wait; omp_probe fg".to_owned(),
+				commands: Some(echoing(&["omp_probe"], &log)),
+				observe_jobs: true,
+				..Default::default()
+			},
+			Some(tx),
+			CancelToken::new(Some(10_000)),
+		)
+		.await
+		.expect("run");
+	let output: String = rx.drain().collect();
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	assert_eq!(output, "omp_probe|bg|\nomp_probe|fg|\n");
+	let log = log.lock().expect("log");
+	let flagged: Vec<(Vec<&str>, bool)> = log
+		.iter()
+		.map(|request| (request.argv.iter().map(String::as_str).collect(), request.background_job))
+		.collect();
+	assert_eq!(flagged, [(vec!["bg"], true), (vec!["fg"], false)]);
+}
+
+/// A background job is flagged even when the host does not track jobs: the
+/// mark is the launch, not the optional tracking token.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_job_requests_are_flagged_without_tracking() {
+	let log = Log::default();
+	let (tx, rx) = flume::unbounded::<String>();
+	let result = Shell::new(None)
+		.run(
+			ShellRunOptions {
+				command: "omp_probe bg & wait; omp_probe fg".to_owned(),
+				commands: Some(echoing(&["omp_probe"], &log)),
+				..Default::default()
+			},
+			Some(tx),
+			CancelToken::new(Some(10_000)),
+		)
+		.await
+		.expect("run");
+	let output: String = rx.drain().collect();
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	let log = log.lock().expect("log");
+	let flagged: Vec<(Vec<&str>, bool)> = log
+		.iter()
+		.map(|request| (request.argv.iter().map(String::as_str).collect(), request.background_job))
+		.collect();
+	assert_eq!(flagged, [(vec!["bg"], true), (vec!["fg"], false)]);
 }
