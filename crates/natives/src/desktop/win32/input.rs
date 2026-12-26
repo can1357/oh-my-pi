@@ -195,7 +195,7 @@ mod background {
 				CS_DBLCLKS, GCL_STYLE, GetClassLongW, IsChild, IsWindow, PostMessageW,
 				SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
 				WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-				WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK,
+				WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONDBLCLK,
 				WM_RBUTTONDOWN, WM_RBUTTONUP,
 			},
 		},
@@ -213,7 +213,7 @@ mod background {
 			non_client_drag_region, posts_double_click, text_input_unsupported, text_units,
 			would_be_silently_dropped,
 		},
-		window,
+		value_write, window,
 	};
 
 	include!("../gesture/windows.rs");
@@ -838,7 +838,9 @@ mod background {
 	/// Types `text` into window `id`: into `element`, one of its control
 	/// windows, when given, else into its focused control. Once the last
 	/// unit is out the waits after it settle: a cancel then stops the next
-	/// call, not this one.
+	/// call, not this one. When the control's thread answers no message by
+	/// then ([`unanswered`]), the call succeeds with the reason recorded by
+	/// [`control::report_text_unconfirmed`].
 	pub(super) fn type_text(id: &str, text: &str, element: Option<HWND>) -> CoreResult<()> {
 		control::check()?;
 		let root = hwnd(id)?;
@@ -870,7 +872,33 @@ mod background {
 				}
 			}
 		}
+		if !text.is_empty() && unanswered(emitter.hwnd) {
+			control::report_text_unconfirmed(format!(
+				"window {id} is not responding; text it has not read yet waits in its queue and goes \
+				 in once it responds, so check the window before typing the text again"
+			));
+		}
 		Ok(())
+	}
+
+	/// Whether the thread of `hwnd` answers no sent message: posted text then
+	/// waits in its queue. A thread reading messages answers at once, ahead of
+	/// the text; one Windows reports as hung is not waited for. An answer shows
+	/// only that the thread handles sent messages: one blocked in a wait that
+	/// pumps them (.NET's `Thread.Join`) answers with the text still queued. A
+	/// window that is gone is not unanswered.
+	fn unanswered(hwnd: HWND) -> bool {
+		matches!(
+			value_write::send_message_within(
+				hwnd,
+				WM_NULL,
+				0,
+				0,
+				false,
+				value_write::operation_wait_ms(),
+			),
+			Err(value_write::Unanswered::NoAnswer)
+		)
 	}
 
 	#[cfg(test)]
