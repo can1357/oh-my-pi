@@ -3,8 +3,9 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type KeyId } from "../../../config/keybindings/key-id";
 import type { ModelSpeed } from "../../../config/service-tier";
-import { AUTO_THINKING } from "../../../thinking/levels";
+import { AUTO_THINKING, canTurnThinkingOff } from "../../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
+import type { PreferredModel } from "../../../session/retry-fallback-chains";
 import type { ScopedModelItem } from "./model-hub";
 
 /** Configured role resolved to a concrete model. */
@@ -53,6 +54,8 @@ export interface ModelPickerOptions {
 	currentContextTokens?: number;
 	/** `provider/id` of the session's active model; highlighted and preselected. */
 	currentSelector?: string;
+	/** The model a usage fallback on the current model stands in for; the head names it. */
+	preferred?: PreferredModel;
 	/** Resolved role models in the same order used by the ctrl+p quick-role cycle. */
 	quickRoles?: ReadonlyArray<ResolvedRoleModel>;
 	/** Complete ctrl+p order, including unavailable roles, to preserve segment colors. */
@@ -88,10 +91,16 @@ export interface ThinkingSlider {
 	disabled?: string;
 }
 
-/** `model`'s slider steps (auto, off, its efforts), frozen when it has no effort to pick. */
+/** `model`'s slider steps (auto, off where it can stop thinking, its efforts), frozen when it has no effort to pick. */
 function thinkingSteps(model: Model): { steps: readonly ConfiguredThinkingLevel[]; disabled?: string } {
 	const efforts = getSupportedEfforts(model);
-	if (efforts.length > 0) return { steps: [AUTO_THINKING, ThinkingLevel.Off, ...efforts] };
+	if (efforts.length > 0) {
+		return {
+			steps: canTurnThinkingOff(model)
+				? [AUTO_THINKING, ThinkingLevel.Off, ...efforts]
+				: [AUTO_THINKING, ...efforts],
+		};
+	}
 	return {
 		steps: FROZEN_THINKING_STEPS,
 		disabled: model.reasoning ? `${model.name} picks its own effort` : `${model.name} does not reason`,
@@ -109,7 +118,9 @@ function thinkingStep(
 			? (model.thinking?.defaultLevel ?? ThinkingLevel.Off)
 			: level;
 	if (steps.includes(wanted)) return wanted;
-	if (wanted === AUTO_THINKING || wanted === ThinkingLevel.Off) return ThinkingLevel.Off;
+	if (wanted === AUTO_THINKING || wanted === ThinkingLevel.Off) {
+		return canTurnThinkingOff(model) ? ThinkingLevel.Off : (getSupportedEfforts(model)[0] ?? ThinkingLevel.Off);
+	}
 	return clampThinkingLevelForModel(model, wanted) ?? ThinkingLevel.Off;
 }
 

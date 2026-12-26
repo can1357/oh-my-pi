@@ -437,9 +437,16 @@ async function executeSearch(
 				continue;
 			}
 			lastProvider = provider;
-			const available = candidate.explicit
-				? await provider.isExplicitlyAvailable(authStorage, model)
-				: await provider.isAvailable(authStorage, model);
+			// An extension may own the request for its provider's grounded models: it can search wherever that provider
+			// has a credential, whatever api the grounding backend itself serves. Standalone engines (`web/*`) keep their
+			// own backend checks.
+			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
+			const available =
+				extensionSearch && modelKind(model) !== "search"
+					? authStorage.keys.source(model.provider) !== undefined
+					: candidate.explicit
+						? await provider.isExplicitlyAvailable(authStorage, model)
+						: await provider.isAvailable(authStorage, model);
 			if (!available && !candidate.explicit) continue;
 			if (!available && candidate.explicit) {
 				throw new SearchProviderError(
@@ -470,8 +477,6 @@ async function executeSearch(
 				keylessAllowed,
 				sessionId,
 			};
-			// An extension may own the request for its provider's models; availability stays the backend's.
-			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
 			const response = await (extensionSearch ? extensionSearch(searchParams) : provider.search(searchParams));
 			// Before any rejection below: a response a later check discards was still billed.
 			const billed = searchUsageMessage(model, response, Date.now() - sentAt);

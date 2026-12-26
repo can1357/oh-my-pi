@@ -9,6 +9,7 @@ import { createSpotlightClient, spotlightAllowed } from "./access";
 import type { SpotlightClient } from "./client";
 import {
 	cfgSpotlightExperimentEnabled,
+	cfgSpotlightExperimentFind,
 	cfgSpotlightExperimentHoldout,
 	cfgSpotlightExperimentScoreFree,
 	cfgSpotlightExperimentTools,
@@ -76,7 +77,7 @@ export const NO_CREDENTIAL_NOTICE =
 
 /** The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402). */
 export function accessDeniedNotice(reason: string): string {
-	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
+	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; Spotlight resumes within a minute of the account getting an active plan, otherwise omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
 }
 
 /**
@@ -219,11 +220,11 @@ export function startSpotlightExperiment(
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed}, else undefined
- * (the judge ranks). Nothing is journaled, since no session exists.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed} and
+ * `spotlight.experiment.find` is on, else undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
-	if (!spotlightAllowed(settings)) return undefined;
+	if (!spotlightAllowed(settings) || !cfgSpotlightExperimentFind.get(settings)) return undefined;
 	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 

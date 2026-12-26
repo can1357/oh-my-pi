@@ -164,3 +164,56 @@ export function applyCodexResidencyHeader(headers: Headers | Record<string, stri
 	const residency = getCodexResidency(accessToken);
 	if (residency) headers[headerName] = residency;
 }
+
+function setHeader(headers: Headers | Record<string, string>, name: string, value: string): void {
+	if (headers instanceof Headers) headers.set(name, value);
+	else headers[name] = value;
+}
+
+function setOrDeleteHeader(headers: Headers | Record<string, string>, name: string, value: string | undefined): void {
+	if (value !== undefined) setHeader(headers, name, value);
+	else if (headers instanceof Headers) headers.delete(name);
+	else delete headers[name];
+}
+
+/**
+ * Apply the shared Codex wire headers (account id, workspace residency, attestation,
+ * routing hint, originator, session correlation, beta feature, and Responses Lite)
+ * onto either a `Headers` instance or a plain header record.
+ */
+export function applyCodexRequestHeaders(
+	headers: Headers | Record<string, string>,
+	options: {
+		accessToken: string;
+		accountId?: string;
+		attestation?: string;
+		sessionId?: string;
+		affinitySessionId?: string;
+		routing?: { model: string; serviceTier?: string | null };
+		betaFeature?: string;
+		responsesLite?: boolean;
+	},
+): void {
+	const accountId = options.accountId ?? getCodexAccountId(options.accessToken);
+	if (accountId) setHeader(headers, OPENAI_HEADERS.ACCOUNT_ID, accountId);
+	setOrDeleteHeader(
+		headers,
+		OPENAI_HEADERS.ROUTING_HINT,
+		options.routing ? codexRoutingHint(options.routing.model, options.routing.serviceTier) : undefined,
+	);
+	applyCodexResidencyHeader(headers, options.accessToken);
+	setOrDeleteHeader(headers, OPENAI_HEADERS.ATTESTATION, options.attestation);
+	setHeader(headers, OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
+	if (options.betaFeature !== undefined) {
+		setHeader(headers, OPENAI_HEADERS.CODEX_BETA_FEATURES, options.betaFeature);
+	}
+	if ("sessionId" in options) {
+		setOrDeleteHeader(
+			headers,
+			OPENAI_HEADERS.SESSION_ID,
+			options.sessionId ? (options.affinitySessionId ?? options.sessionId) : undefined,
+		);
+		setOrDeleteHeader(headers, "x-client-request-id", options.sessionId);
+	}
+	setOrDeleteHeader(headers, OPENAI_HEADERS.RESPONSES_LITE, options.responsesLite ? "true" : undefined);
+}

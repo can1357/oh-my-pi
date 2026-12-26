@@ -56,7 +56,7 @@ import { notifyProviderRetry } from "../utils/retry-wait";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
-import { isThinkingPrefixBindingError, logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
+import { logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
 import type { AnthropicMessagesClientLike, AnthropicRequestOptions } from "./anthropic-client";
 import { supportsBedrockConverseCompaction } from "./anthropic-compaction";
 import { isAnthropicNarrationSignature } from "./anthropic-signature";
@@ -1010,7 +1010,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				if (
 					!prefixBindingRetryAttempted &&
 					options.anthropicPrefixMismatchBehavior !== "error" &&
-					isThinkingPrefixBindingError(errorMessage)
+					AIError.isThinkingPrefixBindingError(errorMessage)
 				) {
 					prefixBindingRetryAttempted = true;
 					logger.warn("bedrock: thinking prefix changed, stripping bound thinking and retrying", {
@@ -1814,6 +1814,7 @@ function buildAdditionalModelRequestFields(
 		if (model.compat.disabledThinking === "disabled") {
 			return { thinking: { type: "disabled" }, output_config: { effort: "low" } };
 		}
+		if (model.compat.disabledThinking === "low-effort") return { output_config: { effort: "low" } };
 		return undefined;
 	}
 

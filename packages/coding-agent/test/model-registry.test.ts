@@ -1363,9 +1363,11 @@ describe("ModelRegistry", () => {
 					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
 					{ useDefaults: true },
 				).cost;
-			// Only the base model's row matches: its price is not the route's.
-			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
-			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// Closed weights never gain a bundled marked route, so only the base model's row matches:
+			// its price is not the route's.
+			expect(cost("claude-opus-4-5").input).toBeGreaterThan(0);
+			expect(cost("claude-opus-4-5:tee").input).toBe(0);
+			expect(cost("claude-opus-4-5-maas").input).toBe(0);
 			// A bundled row on the same route still prices it.
 			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
 		});

@@ -32,6 +32,7 @@ on:
          # release retagged onto such a commit never triggered its run.
          - "bun.lock"
          - "bunfig.toml"
+         - ".bun-version"
          - "package.json"
          - "patches/**"
          - ".github/**"
@@ -63,6 +64,7 @@ on:
          - "types/**"
          - "bun.lock"
          - "bunfig.toml"
+         - ".bun-version"
          - "package.json"
          - "patches/**"
          - ".github/**"
@@ -248,7 +250,7 @@ jobs:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
          - name: Check crate_universe entry
            run: bun scripts/gen-bazel-lock.ts --check
          - name: Refresh MODULE.bazel.lock
@@ -425,6 +427,10 @@ jobs:
               echo "::notice title=Bazel build summary::${summary:-no process summary found}"
 
          # ---- both paths ----
+         # Load the addons with the bun every test job runs, on either runner.
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version-file: .bun-version
          # A corrupt download or cache entry must fail here, not as a
          # confusing dlopen error in every downstream test shard.
          - name: Smoke native addons
@@ -432,8 +438,8 @@ jobs:
            run: |
               set -euo pipefail
               # NOTE: `bun -e 'require("./x.node")'` swallows dlopen failures
-              # (exit 0 on a bogus addon); a script file enforces them in
-              # both bun and node. Verified against a corrupt .node fixture.
+              # (exit 0 on a bogus addon); a script file enforces them.
+              # Verified against a corrupt .node fixture.
               cat > "$RUNNER_TEMP/smoke-addons.js" <<'EOF'
               for (const f of process.argv.slice(2)) {
                const m = require(f);
@@ -443,9 +449,7 @@ jobs:
                }
               }
               EOF
-              loader=node
-              if command -v bun >/dev/null 2>&1; then loader=bun; fi
-              "$loader" "$RUNNER_TEMP/smoke-addons.js" \
+              bun "$RUNNER_TEMP/smoke-addons.js" \
                 "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
          # that ref alone yet counts against the shared 10 GB repo quota,
@@ -844,7 +848,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -869,13 +873,6 @@ jobs:
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
            run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
-         - name: Upload embedded Windows native addon
-           if: matrix.platform == 'win32'
-           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-           with:
-              name: natives-release-${{ matrix.target_id }}
-              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
-              if-no-files-found: error
          # macOS native addons must be Developer ID-signed and notarized
          # before being embedded: the standalone binary extracts the addon to
          # disk at runtime, and a browser-spawned native host can be the
@@ -893,6 +890,14 @@ jobs:
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
               APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
            run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+         # The npm leaves ship these exact signed bytes (release_native_leaves).
+         - name: Upload embedded native addon
+           if: matrix.platform != 'linux'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: natives-release-${{ matrix.target_id }}
+              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
+              if-no-files-found: error
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
@@ -1156,11 +1161,13 @@ jobs:
       permissions:
          id-token: write
          contents: read
+      env:
+         MACOS_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '' && secrets.APPLE_API_KEY != '' }}
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
          - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
            with:
               node-version: "24"
@@ -1196,14 +1203,27 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
-         # The exact addons release_binary's Windows legs embedded: signed there
-         # after the same stamp, when signing succeeded.
-         - name: Install the embedded Windows native addons
+         # The exact addons release_binary's Windows and macOS legs embedded:
+         # signed there after the same stamp, when signing succeeded.
+         - name: Install the embedded Windows and macOS native addons
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
-              pattern: natives-release-win32-*
+              pattern: natives-release-*
               path: packages/natives/native
               merge-multiple: true
+         # release_smoke checks the signature itself on macOS; this only catches
+         # the unsigned build of the addon reaching npm. A Developer ID signature
+         # embeds its certificate, whose name an ad-hoc one lacks.
+         - name: Assert the macOS addons are the signed ones
+           if: ${{ env.MACOS_SIGNING == 'true' }}
+           run: |
+              for tag in darwin-x64 darwin-arm64; do
+                addon="packages/natives/native/pi_natives.$tag.node"
+                if ! grep -qaF 'Developer ID Application: ' "$addon"; then
+                  echo "::error::$addon carries no Developer ID signature"
+                  exit 1
+                fi
+              done
          - name: Publish native leaf packages
            env:
               # Fallback auth: setup-node wrote an .npmrc referencing
@@ -1270,7 +1290,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
          - name: Generate release notes from CHANGELOGs
            env:
               # `gh release list` (used to find the latest published GitHub
@@ -1323,6 +1343,31 @@ jobs:
               body_path: release-notes.md
               generate_release_notes: true
 
+   # Publish independently so a branch permission failure cannot block npm or
+   # build.stencil.so. Serialize publishers and never move the branch backwards.
+   release_nix:
+      name: Update prebuilt Nix flake
+      if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
+         needs.release_github.result == 'success' &&
+         needs.release_metadata.outputs.channel == 'stable' }}
+      needs: [release_metadata, release_github]
+      runs-on: ubuntu-22.04
+      timeout-minutes: 10
+      concurrency:
+         group: nix-release
+         cancel-in-progress: false
+      permissions:
+         contents: write
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - name: Publish nix-release from release checksums
+           env:
+              GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              RELEASE_TAG: ${{ needs.release_metadata.outputs.release-tag }}
+           run: |
+              gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt
+              bash nix/release.sh "$RELEASE_TAG" SHA256SUMS.txt
+
    # Publishes the release binaries to build.stencil.so, which serves them
    # (with binary patches between releases) to `omp update`, the install
    # scripts' binary mode, and the Homebrew formula. Canary tags upload to the
@@ -1348,7 +1393,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
          - name: Download release binaries
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
@@ -1375,7 +1420,10 @@ jobs:
          !inputs.skip_npm }}
       # release_native_leaves must finish first: the core package lists the
       # leaf packages as lockstep-versioned optionalDependencies, so installs
-      # resolve them the moment the core version is live. release_build too:
+      # resolve them the moment the core version is live. Job success is not
+      # enough — npm can list a large leaf minutes after `npm publish` returns —
+      # so ci:release:publish also holds the core until the registry serves
+      # every leaf (waitUntilServed). release_build too:
       # binary updates install what build.stencil.so published (update-cli.ts),
       # and HTML exports load its pinned viewer, so the build service must lead npm.
       needs: [release_metadata, release_binary, release_smoke, release_build, release_native_leaves]
@@ -1391,7 +1439,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
          - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
            with:
               node-version: "24"
@@ -1461,7 +1509,7 @@ jobs:
            if: env.HAS_TAP_KEY == 'true'
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.5.0
+              bun-version-file: .bun-version
            if: env.HAS_TAP_KEY == 'true'
          - name: Check out the Homebrew tap
            if: env.HAS_TAP_KEY == 'true'

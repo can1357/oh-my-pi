@@ -8,6 +8,7 @@ import {
 	useEffect,
 	useImperativeHandle,
 	useLayoutEffect,
+	useMemo,
 	useRef,
 	useState,
 } from "react";
@@ -32,7 +33,8 @@ function onGlobalKeyDown(event: KeyboardEvent): void {
 export function useEscape(active: boolean, close: () => void): void {
 	const latest = useRef(close);
 	latest.current = close;
-	useEffect(() => {
+	// Layout timing: a layer is on the stack before any passive effect decides whether focus is free.
+	useLayoutEffect(() => {
 		if (!active) return;
 		const handler = (): void => latest.current();
 		escapeStack.push(handler);
@@ -71,6 +73,87 @@ export function useOutsidePress(ref: { current: HTMLElement | null }, active: bo
 		document.addEventListener("pointerdown", onDown, true);
 		return () => document.removeEventListener("pointerdown", onDown, true);
 	}, [active, ref]);
+}
+
+/** True while a menu, sheet, lightbox, or other Esc-dismissed layer is open. */
+function hasOpenLayer(): boolean {
+	return escapeStack.length > 0;
+}
+
+/** Whether `active` holds no real focus: none, the document itself, or a detached node being removed. */
+function hasNoFocus(active: Element | null): boolean {
+	return (
+		active === null ||
+		active === document.body ||
+		active === document.documentElement ||
+		!active.isConnected
+	);
+}
+
+/**
+ * Whether focus is free to move: it rests on the document (or on `allowed`, a control whose focus the caller is
+ * about to hand off), and no open layer owns it.
+ */
+export function focusIsIdle(allowed: Element | null = null): boolean {
+	if (hasOpenLayer()) return false;
+	const active = document.activeElement;
+	return hasNoFocus(active) || (allowed !== null && active === allowed);
+}
+
+/** Focus captured by a layer and handed back when it closes. */
+export interface FocusReturn {
+	/** Remember the focused control; call immediately before focusing the layer. */
+	capture(): void;
+	/** Keep the layer's dismissal from restoring focus (pointer presses outside, or chat navigation). */
+	suppress(): void;
+	/** Hand focus back to the captured control even when focus is currently on something else. */
+	focusInvoker(): void;
+}
+
+/**
+ * Returns focus to the element that held it when a layer took focus, unless the layer was dismissed by a pointer
+ * press aimed elsewhere. Call `capture()` immediately before focusing the layer.
+ */
+export function useFocusReturn(): FocusReturn {
+	const invoker = useRef<HTMLElement | null>(null);
+	const suppressed = useRef(false);
+	const captured = useRef(false);
+	const actions = useMemo<FocusReturn & { restore(): void }>(() => {
+		const focusInvoker = (): void => {
+			if (suppressed.current) return;
+			const target = invoker.current;
+			if (target !== null && target.isConnected) target.focus();
+		};
+		return {
+			capture(): void {
+				if (captured.current) return;
+				captured.current = true;
+				const active = document.activeElement;
+				invoker.current =
+					active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+						? active
+						: null;
+			},
+			suppress(): void {
+				suppressed.current = true;
+			},
+			focusInvoker,
+			restore(): void {
+				if (!hasNoFocus(document.activeElement)) return;
+				focusInvoker();
+			},
+		};
+	}, []);
+	useEffect(
+		() => () => {
+			// Passive cleanup runs after the layer's DOM is removed, so focus has already fallen to the
+			// document and the invoker (which may live in a still-open parent sheet) can take it back.
+			// It also runs before a replacement sheet's mount effect captures its own invoker.
+			actions.restore();
+		},
+		[actions],
+	);
+	return actions;
 }
 
 // ---- buttons ---------------------------------------------------------------------
@@ -314,6 +397,7 @@ export function Menu(props: {
 	const { entries, onClose, search, onActiveChange } = props;
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const searchRef = useRef<HTMLInputElement | null>(null);
+	const focusReturn = useFocusReturn();
 	const items = selectable(entries);
 	const [activeId, setActiveId] = useState<string | null>(items[0]?.id ?? null);
 	const [submenu, setSubmenu] = useState<{ parent: string; activeId: string | null } | null>(null);
@@ -334,9 +418,14 @@ export function Menu(props: {
 		if (submenu !== null) setSubmenu(null);
 		else onClose();
 	});
-	useOutsidePress(rootRef, true, onClose);
+	useOutsidePress(rootRef, true, () => {
+		focusReturn.suppress();
+		onClose();
+	});
 	useEffect(() => {
-		if (props.autoFocus) (searchRef.current ?? rootRef.current)?.focus();
+		if (!props.autoFocus) return;
+		focusReturn.capture();
+		(searchRef.current ?? rootRef.current)?.focus();
 	}, [props.autoFocus]);
 
 	const pick = (item: MenuItem): void => {
@@ -345,6 +434,8 @@ export function Menu(props: {
 			setSubmenu({ parent: item.id, activeId: selectable(item.submenu)[0]?.id ?? null });
 			return;
 		}
+		// Hand focus back before the action runs, so a sheet it opens captures this control as its invoker.
+		focusReturn.focusInvoker();
 		item.onSelect?.();
 		onClose();
 	};
@@ -471,14 +562,22 @@ export function Sheet(props: {
 	const { onClose, onSubmit } = props;
 	useEscape(true, onClose);
 	const ref = useRef<HTMLDivElement | null>(null);
+	const focusReturn = useFocusReturn();
 	useEffect(() => {
 		// Focus the first field so the sheet is usable from the keyboard right away.
+		focusReturn.capture();
 		const first = ref.current?.querySelector<HTMLElement>("[data-autofocus]");
 		(first ?? ref.current)?.focus();
 	}, []);
 	return (
 		<div className="pn-sheet-layer">
-			<div className="pn-sheet-backdrop" onClick={onClose} />
+			<div
+				className="pn-sheet-backdrop"
+				onClick={() => {
+					focusReturn.suppress();
+					onClose();
+				}}
+			/>
 			<div
 				ref={ref}
 				className={`pn-sheet${props.full ? " pn-sheet--full" : ""}`}

@@ -21,7 +21,7 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
-import { loadSkills, type Skill } from "../extensibility/skills";
+import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
@@ -39,6 +39,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	agentSpotlightSettings,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -268,17 +269,25 @@ async function narrowedSkills(
 	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
-	const kept = new Set(names);
-	const unlisted = new Set(hidden);
 	const { skills } = await loadSkills({
 		...cfgSkills.get(discovery.settings),
 		cwd: discovery.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
 		extensionRoots: discovery.extensionRoots,
 	});
-	return skills
-		.filter(skill => kept.has(skill.name))
-		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+	return selectNarrowedSkills(skills, names, hidden);
+}
+
+function selectNarrowedSkills(
+	skills: readonly Skill[],
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+): Skill[] {
+	const kept = new Set(names);
+	return inheritableSkills(
+		skills.filter(skill => kept.has(skill.name)),
+		new Set(hidden),
+	);
 }
 
 /**
@@ -422,6 +431,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
+		// Like the experiment switch itself, read live: a resumed session follows the current settings.
+		...agentSpotlightSettings(spec.settings, init.agent),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
@@ -535,6 +546,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
+			// The narrowed skill list is fixed; rules and context files are rediscovered here.
+			inheritContext: parent => ({
+				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
+			}),
 			systemPrompt: () => [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
@@ -553,8 +568,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
+						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
+						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,

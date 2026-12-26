@@ -18,6 +18,7 @@ const OPTION_TIERS = {
 	topP: "client",
 	topK: "client",
 	minP: "client",
+	doses: "client",
 	presencePenalty: "client",
 	frequencyPenalty: "client",
 	repetitionPenalty: "client",
@@ -31,6 +32,7 @@ const OPTION_TIERS = {
 	hideThinkingSummary: "client",
 	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
+	thinkingTitles: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
 	taskBudget: "client",
@@ -39,6 +41,8 @@ const OPTION_TIERS = {
 	anthropicCompaction: "client",
 	anthropicPrefixMismatchBehavior: "client",
 	sessionId: "client",
+	// Local host-lifecycle hint: never accepted from the wire.
+	oneOff: "server",
 	promptCacheKey: "client",
 	promptCache: "client",
 	statefulResponses: "client",
@@ -47,6 +51,7 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
+	textVerbosity: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -89,7 +94,9 @@ const OPTION_TIERS = {
 	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
+	cacheAffinitySessionId: "server",
 	parentSessionId: "server",
+	cursorRole: "server",
 	parentProviderSessionState: "server",
 	forkEffortControls: "server",
 	minimizeEffort: "server",
@@ -112,11 +119,11 @@ const OPTION_TIERS = {
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",
-	textVerbosity: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
 	textToolCalls: "server",
+	textCallLacksIntent: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

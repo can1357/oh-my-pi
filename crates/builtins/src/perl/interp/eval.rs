@@ -513,7 +513,7 @@ impl Interp<'_> {
 				}
 				Value::str(name.strip_suffix("::").unwrap_or(name))
 			}
-			ExprKind::Special(Special::File) => Value::str(&e.location.file),
+			ExprKind::Special(Special::File) => Value::native(&e.location.file),
 			ExprKind::Special(Special::Line) => Value::Int(i64::from(e.location.line)),
 			ExprKind::Special(Special::Package(pkg)) => Value::str(pkg),
 			ExprKind::Special(Special::Sub) => self.active_subs.last().map_or(Value::Undef, |(cv, _, _)| Value::Ref(Ref::Code(cv.clone()))),

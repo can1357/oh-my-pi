@@ -63,6 +63,7 @@ function createRuntime() {
 		isStreaming: false,
 		sessionFile: undefined as string | undefined,
 		sessionId: "fake-session-id",
+		sessionName: undefined as string | undefined,
 		titleGenerationSignal: new AbortController().signal,
 		// A typed title passes through uncarded; a bare /rename has nothing to generate from.
 		renameTitle: async (title?: string) => title || null,
@@ -136,7 +137,7 @@ function createRuntime() {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: (async () => {}) as SlashCommandRuntime["reloadPlugins"],
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -146,6 +147,7 @@ function createRuntime() {
 interface Fake {
 	session: {
 		isStreaming: boolean;
+		sessionName: string | undefined;
 		model: FakeModel | undefined;
 		_todoPhases: TodoPhase[];
 		exportToHtml(): Promise<string>;
@@ -187,10 +189,23 @@ const emptySnapshot = () => ({
 });
 
 /** Commands whose observable effect is their result and the text they print. */
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+const outputCases: Array<{
+	cmd: string;
+	failed?: boolean;
+	out: Array<string | RegExp>;
+	/** Substrings the output must not contain. */
+	absent?: string[];
+	setup?: (t: Fake) => void;
+}> = [
 	{
 		cmd: "/session info",
 		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+		absent: ["Title:"],
+	},
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
@@ -267,6 +282,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/marketplace help", out: ["Marketplace commands", "install"] },
 	{ cmd: "/marketplace install", failed: true, out: ["TUI-only"] },
 	{ cmd: "/marketplace uninstall", failed: true, out: ["TUI-only"] },
+	{ cmd: "/loop 3 x", failed: true, out: ["Loop mode is not available in this mode."] },
 ];
 
 describe("ACP builtin slash commands", () => {
@@ -274,11 +290,12 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
 		const t = createRuntime();
 		setup?.(t);
 		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
+		for (const text of absent) expect(t.output[0]).not.toContain(text);
 	});
 
 	// Unknown, legacy, and TUI-only commands fall through to the model.
@@ -290,7 +307,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/loop",
 		"/hotkeys",
 		"/extensions",
 		"/agents",
@@ -305,30 +321,66 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reloads without folding on /reload keep and reports what stays for a restart", async () => {
+	it("reloads without folding on /reload keep", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
 		runtime.reloadPlugins = async () => {
 			reloads++;
 		};
-		let folds = 0;
+		const kept: (boolean | undefined)[] = [];
 		Object.assign(runtime.session, {
 			agentKind: "main",
 			headChangeHeld: true,
-			foldHead: async () => {
-				folds++;
-				return true;
+			reloadAll: async (reload: () => Promise<void>, keepCache?: boolean) => {
+				await reload();
+				kept.push(keepCache);
+				return { head: "unchanged", errors: [] };
 			},
 		});
 		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
-		expect(folds).toBe(0);
-		expect(output).toEqual([
-			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
-		]);
+		expect(kept).toEqual([true]);
+		expect(output).toEqual(["Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."]);
 	});
 
-	it("toggles extended context with explicit controls and reports state", async () => {
+	it("returns at once from a /reload during a reply and reports it when it ran", async () => {
+		const { output, runtime } = createRuntime();
+		const yielded = Promise.withResolvers<void>();
+		const reported = Promise.withResolvers<void>();
+		const emit = runtime.output;
+		runtime.output = async (text, ...rest) => {
+			await emit(text, ...rest);
+			if (output.length === 2) reported.resolve();
+		};
+		Object.assign(runtime.session, {
+			reloadWouldWait: true,
+			reloadAll: async () => {
+				await yielded.promise;
+				return { head: "unchanged", errors: [{ path: "/ext/broken.ts", error: "no" }] };
+			},
+		});
+		expect(await run("/reload", runtime)).toEqual(CONSUMED);
+		expect(output).toEqual(["Reload queued; it runs once the agent yields."]);
+		yielded.resolve();
+		await reported.promise;
+		expect(output[1]).toContain("/ext/broken.ts");
+	});
+
+	it("restarts extensions on /reload, folds them in and reports the cache break", async () => {
+		const { output, runtime } = createRuntime();
+		const reload = spyOn(runtime, "reloadPlugins");
+		Object.assign(runtime.session, {
+			reloadAll: async (reloadState: () => Promise<void>) => {
+				await reloadState();
+				return { head: "folded", errors: [] };
+			},
+		});
+		expect(await run("/reload", runtime)).toEqual(CONSUMED);
+		expect(reload.mock.calls).toEqual([[true]]);
+		expect(output).toEqual(["Reloaded. The next request rewrites the cached prompt (one cache break)."]);
+	});
+
+	it("toggles extended context for the session without changing the saved setting", async () => {
 		const { output, runtime } = createRuntime();
 		const states: boolean[] = [];
 		for (const cmd of ["/extended-context off", "/extended-context on", "/extended-context"]) {
@@ -337,10 +389,11 @@ describe("ACP builtin slash commands", () => {
 		}
 		await run("/extended-context status", runtime);
 		expect(states).toEqual([false, true, false]);
+		expect(runtime.settings.globalValue(cfgExtendedContext)).toBeUndefined();
 		expect(output).toEqual([
-			"Extended context disabled.",
-			"Extended context enabled.",
-			"Extended context disabled.",
+			"Extended context disabled for this session.",
+			"Extended context enabled for this session.",
+			"Extended context disabled for this session.",
 			"Extended context is off.",
 		]);
 	});
@@ -1262,4 +1315,15 @@ describe("/plan in text-mode hosts", () => {
 		expect(await run("/plan on", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("not available");
 	});
+});
+
+describe("/goal in text-mode hosts", () => {
+	it.each(["/goal ship it", "/guided-goal ship it"])(
+		"reports %s as unavailable where the host has no goal controller",
+		async text => {
+			const { runtime, output } = createRuntime();
+			expect(await run(text, runtime)).toEqual(FAILED);
+			expect(output[0]).toContain("not available");
+		},
+	);
 });
