@@ -1462,7 +1462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
 	#runEnded: PromiseWithResolvers<void> | undefined;
 	#runCheckScheduled = false;
-	/** Handed out by {@link watchTurnEnd} for the current turn; undefined while nobody watches it. */
+	/** Handed out by {@link watchTurnEnd} for the current turn; undefined while nobody watches it and once it ended. */
 	#turnEnd: AbortController | undefined;
 	/** The latest turn ended, though its prompt may still be in flight: the next `turn_start` belongs to another turn. */
 	#turnEnded = false;
@@ -2754,7 +2754,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
 		this.#clientRunClaimed = false;
-		this.#endTurn();
+		// A turn begun while abort() was finishing is still running: only its bracket is reset.
+		if (!this.agent.state.isStreaming) this.#endTurn();
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -6184,8 +6185,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// can otherwise queue validation that a delayed turn-start reset erases.
 		if (event.type === "turn_start") {
 			this.#streamingEditGuard.reset();
-			// A question asked after the answer, while the prompt was still settling, ends here.
-			if (this.#turnEnded) this.#endTurn();
 			this.#turnEnded = false;
 		}
 		// Step the mid-run todo counter synchronously, BEFORE any await in this
@@ -7797,9 +7796,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A signal that aborts when the turn in progress ends, for UI that belongs to that turn: on the model's final
 	 * answer, an abort, a failure without a retry, or a prompt that settles without reaching the model. Tool batches
 	 * do not end it. The run may outlive it: a queued message or a background result starts another turn, and the
-	 * signal has always aborted by then. Call while {@link isStreaming}.
+	 * signal has always aborted by then. Undefined when no turn is in progress, which {@link isStreaming} does not
+	 * tell: it stays true after the final answer, while the prompt settles or the next turn's request is prepared.
 	 */
-	watchTurnEnd(): AbortSignal {
+	watchTurnEnd(): AbortSignal | undefined {
+		if (this.#turnEnded) return undefined;
 		this.#turnEnd ??= new AbortController();
 		return this.#turnEnd.signal;
 	}
@@ -15451,6 +15452,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
+		// Ends here rather than with the unwind below, which a new turn may overtake.
+		this.#endTurn();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();

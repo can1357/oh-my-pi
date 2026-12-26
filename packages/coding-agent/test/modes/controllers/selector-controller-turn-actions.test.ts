@@ -9,6 +9,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { initTheme } from "../../../src/ui/theme/service";
 import { stubTool } from "../../helpers/agent-session-setup";
 import { useModeHarness } from "../../helpers/tcodingagen19";
+import { until } from "../../helpers/tcodingagen21";
 
 beforeAll(() => {
 	initTheme();
@@ -150,6 +151,9 @@ describe("Fork from here", () => {
 				? [typeof m.content === "string" ? m.content : m.content.map(c => "text" in c && c.text).join("")]
 				: [],
 		);
+	/** Resolves once the model has a request past its first `calls`; bounded like the question's waits. */
+	const modelReached = (calls: number) =>
+		until(() => model.calls.length > calls, "no further request reached the model", 2000);
 
 	/** One answered turn, then `Fork from here` on its prompt as `fork()`. */
 	async function start() {
@@ -167,7 +171,7 @@ describe("Fork from here", () => {
 	async function run(text: string): Promise<{ turn: Promise<unknown> }> {
 		const calls = model.calls.length;
 		const turn = h.session.prompt(text);
-		while (model.calls.length === calls) await Bun.sleep(1);
+		await modelReached(calls);
 		return { turn };
 	}
 
@@ -200,7 +204,10 @@ describe("Fork from here", () => {
 		expect(userTexts()).toEqual(["first prompt"]);
 	});
 
-	it("leaves the turn, the queue and the draft alone on No", async () => {
+	it.each([
+		["No", ["down", "enter"]],
+		["Esc", ["escape"]],
+	])("leaves the turn, the queue and the draft alone on %s", async (_answer, keys) => {
 		const reply = Promise.withResolvers<MockResponse>();
 		replies = [{ content: ["one"] }, reply.promise, { content: ["three"] }];
 		const s = await start();
@@ -211,7 +218,7 @@ describe("Fork from here", () => {
 
 		const fork = s.fork();
 		await questionOpens();
-		h.term.press("escape");
+		for (const key of keys) h.term.press(key);
 		await fork;
 
 		expect(h.session.isStreaming).toBe(true);
@@ -236,7 +243,7 @@ describe("Fork from here", () => {
 		const fork = s.fork();
 		await questionOpens();
 		reply.resolve({ content: [{ type: "toolCall", name: "probe", arguments: {} }] });
-		while (model.calls.length === calls) await Bun.sleep(1);
+		await modelReached(calls);
 		await h.term.settle();
 		expect(asked(h.term.screen())).toBe(true);
 		h.term.press("enter");
@@ -279,7 +286,7 @@ describe("Fork from here", () => {
 		const fork = s.fork();
 		await questionOpens();
 		reply.resolve({ content: ["two"] });
-		while (model.calls.length === calls) await Bun.sleep(1);
+		await modelReached(calls);
 		await questionCloses();
 		await fork;
 
@@ -287,6 +294,77 @@ describe("Fork from here", () => {
 		expect(s.forked()).toBe(false);
 		expect(h.session.isStreaming).toBe(true);
 		expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
+	});
+
+	it.each(["is still queued", "has its request prepared"])(
+		"asks nothing after the final answer, while the next message %s",
+		async gap => {
+			const reply = Promise.withResolvers<MockResponse>();
+			replies = [{ content: ["one"] }, reply.promise];
+			const s = await start();
+			const reached = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const hold = () => {
+				reached.resolve();
+				return gate.promise;
+			};
+			let requests = 0;
+			if (gap === "is still queued") h.session.agent.addBeforeQueuedMessageDequeueHook(hold);
+			else h.session.agent.addBeforeModelCall(() => (++requests === 2 ? hold() : undefined));
+			const status = vi.spyOn(h.mode, "showStatus");
+			await run("second prompt");
+			await h.session.followUp("queued prompt");
+			const calls = model.calls.length;
+			reply.resolve({ content: ["two"] });
+			await reached.promise;
+			expect(h.session.isStreaming).toBe(true);
+
+			const abort = vi.spyOn(h.session, "abort");
+			const fork = s.fork();
+			await h.term.settle();
+			// A question here would be about a turn that is over: its Yes must not reach the queued message.
+			if (asked(h.term.screen())) {
+				h.term.press("enter");
+				await questionCloses();
+			}
+			gate.resolve();
+			await fork;
+			expect(abort).not.toHaveBeenCalled();
+			expect(s.forked()).toBe(false);
+			await modelReached(calls);
+
+			expect(status).toHaveBeenCalledWith("The turn just ended. Choose Fork from here again in a moment");
+			expect(userTexts()).toEqual(["first prompt", "second prompt", "queued prompt"]);
+			// The queued message's own turn can be asked about.
+			const again = s.fork();
+			await questionOpens();
+			h.term.press("escape");
+			await again;
+			expect(h.session.isStreaming).toBe(true);
+		},
+	);
+
+	it("asks about a turn begun while an earlier abort was finishing", async () => {
+		replies = [{ content: ["one"] }];
+		const s = await start();
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(h.session.goalRuntime, "onTaskAborted").mockImplementationOnce(() => {
+			reached.resolve();
+			return gate.promise;
+		});
+		const aborting = h.session.abort();
+		await reached.promise;
+		const { turn } = await run("second prompt");
+		gate.resolve();
+		await aborting;
+
+		const fork = s.fork();
+		await questionOpens();
+		h.term.press("enter");
+		await fork;
+		await turn;
+		expect(s.forked()).toBe(true);
 	});
 
 	it("takes the question down when the turn ends but its run waits for a background job", async () => {
@@ -316,7 +394,7 @@ describe("Fork from here", () => {
 		const key = Promise.withResolvers<string | undefined>();
 		vi.spyOn(h.modelRegistry, "getApiKey").mockReturnValue(key.promise);
 		const turn = h.session.prompt("second prompt").catch((error: Error) => error);
-		while (!h.session.isStreaming) await Bun.sleep(1);
+		await until(() => h.session.isStreaming, "the prompt never started", 2000);
 
 		const fork = s.fork();
 		await questionOpens();
