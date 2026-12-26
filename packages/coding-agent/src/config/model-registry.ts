@@ -316,6 +316,7 @@ function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 		options.modelsDev?.additiveOnly,
 		options.modelsDev !== undefined,
 		options.fetchDynamicModels !== undefined,
+		options.skipDynamicFetch,
 	]);
 }
 
@@ -324,13 +325,10 @@ function startupModelCacheFresh(state: ProviderDiscoveryState, options: ModelMan
 	return age >= 0 && age <= (options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
 }
 
-/** Registry-only policy for a manager that should replay its bundled/cached catalog without networking. */
-type BuiltInModelManagerOptions = ModelManagerOptions<Api> & { offlineOnly?: boolean };
-
 /** A built-in provider's model manager; its options are absent when the provider has no usable credential. */
 interface BuiltInDiscoverySource {
 	providerId: string;
-	options: BuiltInModelManagerOptions | Promise<BuiltInModelManagerOptions | undefined>;
+	options: ModelManagerOptions<Api> | Promise<ModelManagerOptions<Api> | undefined>;
 }
 
 /** What a discovery pass lands against the current configuration. */
@@ -603,6 +601,8 @@ interface EndpointProbeTarget {
 export interface ModelRegistryRefreshOptions {
 	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
+	/** Allow public endpoint discovery for a deliberately requested provider, not background selection or credential minting. */
+	explicitProviderRefresh?: boolean;
 	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
 	keepSuppressedSelectors?: boolean;
 }
@@ -1728,9 +1728,9 @@ export class ModelRegistry {
 		options?: ModelRegistryRefreshOptions,
 	): Promise<void> {
 		if (this.#owner) return this.#owner.refreshProvider(providerId, strategy, options);
-		// Hover / auto-refresh uses `"online"` for a live catalog. Only F5 (and
-		// other explicit callers) pass refreshCommandCredentials to re-mint
-		// `!command` keys and headers for this provider.
+		// Hover / auto-refresh uses `"online"` for permitted catalogs. F5 and an
+		// exact CLI provider refresh can also permit that provider's public
+		// endpoint and independently re-mint its `!command` keys and headers.
 		this.#reloadStaticModelsForRefresh(options, providerId);
 		for (const selector of this.#suppressedSelectors.keys()) {
 			if (selector.startsWith(`${providerId}/`)) {
@@ -1742,18 +1742,22 @@ export class ModelRegistry {
 			new Set([providerId]),
 			undefined,
 			options?.refreshCommandCredentials === true,
+			options?.explicitProviderRefresh === true,
 		);
 		// #reloadStaticModels above may have rebuilt #models from static sources,
 		// dropping models previously discovered by OTHER runtime providers (their
 		// fetchDynamicModels results live only in #models + the SQLite cache, not
 		// in #loadModels' static inputs). Restore them from cache with the default
-		// online-if-uncached strategy: no network while their cached row is
-		// fresh, so the scoped refresh above stays the only forced fetch.
+		// online-if-uncached strategy (or offline for a deliberately scoped
+		// user refresh, where unrelated extension endpoints must not be probed).
 		const otherRuntimeProviderIds = new Set(
 			[...this.#runtimeModelManagers.keys()].filter(runtimeId => runtimeId !== providerId),
 		);
 		if (otherRuntimeProviderIds.size > 0) {
-			await this.#refreshRuntimeDiscoveries("online-if-uncached", otherRuntimeProviderIds);
+			await this.#refreshRuntimeDiscoveries(
+				options?.explicitProviderRefresh ? "offline" : "online-if-uncached",
+				otherRuntimeProviderIds,
+			);
 		}
 	}
 
@@ -3385,9 +3389,16 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialScoped?: CredentialScopedCacheDiscovery,
 		forceLocalProbe = false,
+		explicitProviderRefresh = false,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
+			await this.#runRuntimeDiscoveries(
+				strategy,
+				providerFilter,
+				credentialScoped,
+				forceLocalProbe,
+				explicitProviderRefresh,
+			);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -3482,6 +3493,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		forceLocalProbe: boolean,
+		explicitProviderRefresh: boolean,
 	): Promise<void> {
 		// Credential-scoped hydration composes a separate runtime layer. It may
 		// precede getAll(), but cannot replace a synchronous standard-cache input.
@@ -3527,7 +3539,7 @@ export class ModelRegistry {
 				providerFilter,
 				credentialScoped,
 				partial,
-				forceLocalProbe && providerFilter?.size === 1,
+				explicitProviderRefresh && providerFilter?.size === 1,
 			),
 		]);
 		const landing = partial?.close();
@@ -4258,7 +4270,7 @@ export class ModelRegistry {
 
 	/** Reads every manager's cached rows, reusing the launch's hits where nothing changed since. */
 	#discoverBuiltInSourcesOffline(
-		managerOptions: readonly BuiltInModelManagerOptions[],
+		managerOptions: readonly ModelManagerOptions<Api>[],
 		strategy: ModelRefreshStrategy,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 	): Promise<BuiltInDiscoveryResult[]> {
@@ -4383,7 +4395,7 @@ export class ModelRegistry {
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
 		explicitProviderRefresh = false,
-	): BuiltInModelManagerOptions {
+	): ModelManagerOptions<Api> {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
@@ -4400,18 +4412,20 @@ export class ModelRegistry {
 		const options = modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
 		const { providerId } = descriptor;
 		// A public endpoint accepting anonymous requests is not consent to contact it.
-		// Keep its offline manager (including prior cache rows) rather than dropping
-		// discovery metadata or writing a shared-catalog-only freshness marker.
+		// Continue shared-catalog discovery and retain the endpoint's prior cache
+		// without updating the endpoint's freshness on a shared-only refresh.
+		// An extension-supplied discovery callback is explicit configuration.
 		if (
 			options.fetchDynamicModels &&
 			!isAuthenticated(apiKey) &&
 			!this.#hasStartupDiscoveryAuth(providerId) &&
+			!this.#runtimeDiscoveries.has(providerId) &&
 			!this.#runtimeProviderOverrides.has(providerId) &&
 			!this.#providerOverrides.has(providerId) &&
 			!explicitProviderRefresh &&
 			!getUnauthenticatedModelDiscoveryProviders(this.#settings).has(providerId)
 		) {
-			return { ...options, offlineOnly: true };
+			return { ...options, skipDynamicFetch: true };
 		}
 		return options;
 	}
@@ -4637,13 +4651,11 @@ export class ModelRegistry {
 	}
 
 	async #discoverWithModelManager(
-		options: BuiltInModelManagerOptions,
+		options: ModelManagerOptions<Api>,
 		strategy: ModelRefreshStrategy,
 		snapshots: ReadonlyMap<string, CacheEntry<Api>> | undefined,
 		startup: StartupModelCachePass | undefined,
 	): Promise<BuiltInDiscoveryResult> {
-		// Enforce the policy for startup, background, scoped and full refreshes alike.
-		if (options.offlineOnly) strategy = "offline";
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		let failure: string | undefined;
 		try {
@@ -4658,7 +4670,7 @@ export class ModelRegistry {
 			const status =
 				result.source === "cache"
 					? "cached"
-					: result.source === "bundled" && result.stale && strategy !== "offline"
+					: result.source === "bundled" && result.stale && strategy !== "offline" && !options.skipDynamicFetch
 						? "unavailable"
 						: result.source === "bundled"
 							? "idle"
@@ -5715,6 +5727,17 @@ export class ModelRegistry {
 		return this.#discoverableProviders
 			.filter(provider => !disabledProviders.has(provider.provider))
 			.map(provider => provider.provider);
+	}
+
+	/** Exact provider id for user-requested refresh, including discovery-only built-ins. */
+	getRefreshProviderId(requestedId: string): string | undefined {
+		const normalized = requestedId.toLowerCase();
+		const configured = this.getDiscoveryProviderId(requestedId);
+		if (configured) return configured;
+		return (
+			PROVIDER_DESCRIPTORS.find(descriptor => descriptor.providerId.toLowerCase() === normalized)?.providerId ??
+			this.#knownStaticProviders().find(provider => provider.toLowerCase() === normalized)
+		);
 	}
 
 	/** Canonical id of a configured or extension-backed discovery provider. */

@@ -2358,7 +2358,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zenm
 
 - **API Key Resolution**: `ZENMUX_API_KEY` is registered in `descriptors.ts` (`packages/catalog/src/compat/rules/providers/zenmux.kdl`) and resolved via `getEnvApiKey("zenmux")` in `packages/ai/src/stream.ts`.
 - **Key Validation & Login**: Declared in `packages/catalog/src/compat/rules/auth/zenmux.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`), directing users to `https://zenmux.ai/settings/keys` and validating credentials via `validate "models-endpoint"` against `https://zenmux.ai/api/v1/models`.
-- **Unauthenticated Discovery**: `allowUnauthenticated: true` in `descriptors.ts` enables model catalog discovery without requiring an API key.
+- **Unauthenticated Discovery**: the descriptor permits listing models without an API key, but automatic requests to the ZenMux endpoint require credentials, explicit provider configuration, or `modelDiscovery.unauthenticatedProviders: [zenmux]`. A manual `omp models refresh zenmux` or model-hub F5 on ZenMux also permits one explicit refresh. Shared catalog metadata and cached ZenMux rows remain available without opting in.
 
 ### Catalog model handling
 

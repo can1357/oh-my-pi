@@ -444,11 +444,15 @@ Native project `modelRoles` are also read directly from `.omp/config.yml`; disab
 
 ### Public remote catalog discovery
 
-OMP refreshes live provider-specific model catalogs when the provider is configured, authenticated,
-or explicitly selected for a manual per-provider refresh. Unconfigured remote providers with public
-listing endpoints (such as ZenMux) use their bundled and cached catalogs instead of contacting
-those endpoints automatically. Local engine discovery and explicitly configured keyless endpoints
-continue to work as before.
+OMP refreshes live provider-specific model catalogs when the provider has credentials, explicit
+transport/discovery configuration, an extension-supplied discovery callback, or a manual
+per-provider refresh. A metadata-only `modelOverrides` entry does not authorize a network request.
+Unconfigured remote providers with public listing endpoints use bundled and cached provider rows and
+the shared model-metadata catalog instead of contacting their own endpoints automatically. Local
+engine discovery and explicitly configured keyless endpoints continue to work as before.
+
+The providers currently affected are `alibaba-coding-plan`, `charm-hyper`, `commandcode`, `kilo`,
+`venice`, and `zenmux`.
 
 To opt in to background refresh of selected public catalogs, add their provider IDs to the global
 profile's config (or a trusted `--config` overlay):
@@ -460,9 +464,11 @@ modelDiscovery:
 ```
 
 The default list is empty. Project settings cannot opt a provider into this list. A disabled
-provider still cannot be refreshed. An explicit provider refresh from the model hub (F5) may
-contact that provider without adding it to the list. This setting is not an offline mode: the shared
-model-metadata catalog and configured providers can still be refreshed over the network.
+provider still cannot be refreshed. An explicit provider refresh from the model hub (F5) or
+`omp models refresh <exact-provider-id>` may contact that provider without adding it to the list.
+A substring filter or a global refresh does not opt in any otherwise unconfigured provider.
+This is not an offline mode: the shared metadata catalog and configured providers can still refresh
+over the network. A shared-only refresh does not mark the provider's own endpoint cache fresh.
 
 ### Paused providers
 

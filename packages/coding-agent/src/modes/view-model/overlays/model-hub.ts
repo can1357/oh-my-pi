@@ -35,7 +35,7 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 	refreshProvider(
 		provider: string,
 		strategy: "online",
-		options?: { refreshCommandCredentials?: boolean },
+		options?: { refreshCommandCredentials?: boolean; explicitProviderRefresh?: boolean },
 	): Promise<void>;
 }
 

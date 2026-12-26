@@ -98,6 +98,12 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>;
+	/**
+	 * Skip the provider-specific endpoint, but allow the shared catalog to refresh.
+	 * A shared-only result must not rewrite the provider's cache: it cannot
+	 * attest to the endpoint's freshness or roster authority.
+	 */
+	skipDynamicFetch?: boolean;
 	/** Optional stencil.so fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
 	/** Clock override for deterministic tests. */
@@ -332,10 +338,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const hasDynamicFetcher = typeof dynamicFetcher === "function";
 	const hasModelsDevFetcher = options.modelsDev !== undefined;
 	const hasRemoteFetcher = hasDynamicFetcher || hasModelsDevFetcher;
+	const skipDynamicFetch = hasDynamicFetcher && options.skipDynamicFetch === true;
 	const hasAuthoritativeCache = ((cache?.authoritative ?? false) && hasUsableFreshCache) || !hasRemoteFetcher;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
 	const shouldFetchFromNetwork =
-		hasRemoteFetcher && shouldFetchRemoteSources(strategy, hasUsableFreshCache, hasAuthoritativeCache, cacheAgeMs);
+		(hasModelsDevFetcher || (hasDynamicFetcher && !skipDynamicFetch)) &&
+		shouldFetchRemoteSources(strategy, hasUsableFreshCache, hasAuthoritativeCache, cacheAgeMs);
 
 	// Cold-start fast path: when a fresh, authoritative cache exists, the network
 	// fetch is skipped, AND the static catalog slice is byte-identical to what
@@ -376,7 +384,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const [fetchedModelsDevModels, dynamicFetch] = shouldFetchFromNetwork
 		? await Promise.all([
 				fetchModelsDev(options, signal),
-				dynamicFetcher ? fetchDynamicModels(dynamicFetcher, signal) : undefined,
+				dynamicFetcher && !skipDynamicFetch ? fetchDynamicModels(dynamicFetcher, signal) : undefined,
 			])
 		: [null, undefined];
 	throwIfAborted(signal);
@@ -449,7 +457,10 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
-	if (shouldFetchFromNetwork) {
+	// The shared catalog maintains its own ETag copy. Do not create or
+	// renew a provider snapshot when its endpoint was deliberately skipped,
+	// even when the shared data succeeded (or both sources were unavailable).
+	if (shouldFetchFromNetwork && !skipDynamicFetch) {
 		throwIfAborted(signal);
 		if (anyRemoteFetchSucceeded) {
 			await writeModelCacheAsync(

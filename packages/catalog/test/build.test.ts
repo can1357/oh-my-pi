@@ -973,6 +973,51 @@ describe("model cache materialized round trip", () => {
 		}
 	});
 
+	cacheTest("shared-only refreshes retain the prior authoritative endpoint roster and its freshness", async dbPath => {
+		const live = chatSpec({ id: "live-authoritative-model", provider: PROVIDER });
+		const shared = chatSpec({ id: "shared-only-model", provider: PROVIDER });
+		const source = discovery<ModelSpec[] | null>([live]);
+		let currentTime = 1_000_000;
+		let sharedFetches = 0;
+		const options = {
+			...authoritative(dbPath, source, () => currentTime),
+			modelsDev: {
+				fetch: async () => {
+					sharedFetches++;
+					return [shared];
+				},
+				map: (rows: ModelSpec[]) => rows,
+			},
+		};
+		const gated = { ...options, skipDynamicFetch: true };
+		const cache = () => readModelCache(PROVIDER, Infinity, () => currentTime, dbPath);
+		expect(await resolveProviderModels(gated, "online")).toMatchObject({ source: "models.dev", stale: true });
+		expect([source.fetches, sharedFetches]).toEqual([0, 1]);
+		expect(cache()).toBeNull();
+
+		// A cold opt-in must fetch immediately; the shared-only pass was not a
+		// successful (or failed) endpoint attempt.
+		expect(ids((await resolveProviderModels(options, "online-if-uncached")).models)).toEqual([live.id]);
+		const original = cache()!;
+		expect(original).toMatchObject({ authoritative: true, payloadAuthoritative: true });
+		currentTime += 7_200_000 + 1;
+
+		const resolution = await resolveProviderModels(gated, "online");
+		expect(ids(resolution.models)).toEqual([live.id]);
+		expect([source.fetches, sharedFetches]).toEqual([1, 3]);
+		expect(cache()).toMatchObject({
+			updatedAt: original.updatedAt,
+			authoritative: original.authoritative,
+			payloadAuthoritative: original.payloadAuthoritative,
+			payloadIdentity: original.payloadIdentity,
+		});
+
+		// Reopening the endpoint after a stale shared-only pass must not
+		// inherit that pass's freshness or prune the last genuine roster.
+		expect(ids((await resolveProviderModels(options, "online-if-uncached")).models)).toEqual([live.id]);
+		expect([source.fetches, sharedFetches]).toEqual([2, 4]);
+	});
+
 	cacheTest("refreshes an existing empty cache row when discovery fails to preserve retry backoff", async dbPath => {
 		const recovered = chatSpec({ id: "recovered-model", provider: PROVIDER });
 		const source = discovery<ModelSpec[] | null>([]);
