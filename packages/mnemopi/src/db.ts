@@ -158,6 +158,22 @@ export function transaction<T>(db: Database, fn: () => T): T {
 	}
 }
 
+/** Keep the string entries of a JSON array column, treating missing or malformed data as an empty list. */
+export function decodeStringArray(value: string | null): string[] {
+	if (value === null || value === "") return [];
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (!Array.isArray(parsed)) return [];
+		const strings: string[] = [];
+		for (const item of parsed) {
+			if (typeof item === "string") strings.push(item);
+		}
+		return strings;
+	} catch {
+		return [];
+	}
+}
+
 export function closeQuietly(db: Database | undefined | null): void {
 	if (db === undefined || db === null) return;
 	try {
