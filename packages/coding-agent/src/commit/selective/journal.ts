@@ -19,7 +19,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ShellFileChange } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, parseJsonlLenient, withFileLock } from "@oh-my-pi/pi-utils";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
 import { changedRegionsWithin, fromLines, toLines } from "./attribution";
 
@@ -182,6 +182,8 @@ export class ChangeJournal {
 	#queue: Promise<void> = Promise.resolve();
 	#dirReady = false;
 	#storedBlobs = new Set<string>();
+	/** Byte size of the journal after the last sync or append in this instance. */
+	#journalSize: number | undefined;
 	/**
 	 * Content the latest record of each path left (`null`: absent), least recently written first.
 	 * The next write of a path is stored as changes against it; a path without one stores a `base`.
@@ -210,35 +212,40 @@ export class ChangeJournal {
 	recordChange(input: ChangeInput): void {
 		if (input.before === input.after) return;
 		const at = Date.now();
-		this.#enqueue(async () => {
-			const record: ChangeRecord = {
-				type: "change",
-				at,
-				agent: input.agent,
-				parent: input.parent,
-				tool: input.tool,
-				path: input.path,
-			};
-			// The tip returns only once this record is in the file: after a failed or unstored
-			// record the next one carries a base instead of changes against content nobody can replay.
-			const tip = this.#takeTip(input.path);
-			// Oversized and binary snapshots are not stored; drafts commit such files whole anyway.
-			const stored = [input.before, input.after].every(
-				text => text === null || (text.length <= MAX_SNAPSHOT_CHARS && !text.includes("\0")),
-			);
-			if (stored) {
-				const before = toLines(input.before);
-				if (tip === undefined) {
-					record.base = input.before === null ? null : await this.#storeBlob(input.before);
-				} else if (tip !== input.before) {
-					record.gap = await this.#storeDelta(lineDelta(toLines(tip), before));
+		this.#enqueue(async () =>
+			this.#withLock(async () => {
+				// A journal can be written by several Bun worker threads. Refresh from disk
+				// while holding the lock so a thread-local tip never describes an old chain.
+				await this.#syncTip(input.path);
+				const record: ChangeRecord = {
+					type: "change",
+					at,
+					agent: input.agent,
+					parent: input.parent,
+					tool: input.tool,
+					path: input.path,
+				};
+				// The tip returns only once this record is in the file: after a failed or unstored
+				// record the next one carries a base instead of changes against content nobody can replay.
+				const tip = this.#takeTip(input.path);
+				// Oversized and binary snapshots are not stored; drafts commit such files whole anyway.
+				const stored = [input.before, input.after].every(
+					text => text === null || (text.length <= MAX_SNAPSHOT_CHARS && !text.includes("\0")),
+				);
+				if (stored) {
+					const before = toLines(input.before);
+					if (tip === undefined) {
+						record.base = input.before === null ? null : await this.#storeBlob(input.before);
+					} else if (tip !== input.before) {
+						record.gap = await this.#storeDelta(lineDelta(toLines(tip), before));
+					}
+					record.edit = await this.#storeDelta(lineDelta(before, toLines(input.after)));
+					record.sum = contentSum(input.after);
 				}
-				record.edit = await this.#storeDelta(lineDelta(before, toLines(input.after)));
-				record.sum = contentSum(input.after);
-			}
-			await this.#append(record);
-			if (stored) this.#setTip(input.path, input.after);
-		});
+				await this.#append(record);
+				if (stored) this.#setTip(input.path, input.after);
+			}),
+		);
 	}
 
 	/** Resolve once every queued record is on disk. */
@@ -321,6 +328,43 @@ export class ChangeJournal {
 		return lines && { lines, text: fromLines(lines) };
 	}
 
+	async #withLock<T>(task: () => Promise<T>): Promise<T> {
+		await this.#ensureDir();
+		return withFileLock(path.join(this.dir, CHANGE_JOURNAL_FILE), task, { retries: 200, retryDelayMs: 50 });
+	}
+
+	async #syncTip(file: string): Promise<void> {
+		let text: string;
+		let size: number;
+		try {
+			const journal = path.join(this.dir, CHANGE_JOURNAL_FILE);
+			const stat = await fs.stat(journal);
+			size = stat.size;
+			if (size === this.#journalSize) return;
+			text = await Bun.file(journal).text();
+		} catch (error) {
+			if (isEnoent(error)) {
+				this.#journalSize = 0;
+				return;
+			}
+			throw error;
+		}
+		const records = parseJsonlLenient<ChangeRecord | null>(text).filter(
+			(record): record is ChangeRecord => record?.type === "change" && record.path === file,
+		);
+		const writes = await this.snapshots(records);
+		const last = writes?.at(-1);
+		// The journal may also have grown with records for other paths (another context or
+		// thread). Those paths' cached tips no longer describe their current chain, so drop
+		// them: their next write stores a base instead of changes against stale content.
+		for (const other of this.#tips.keys()) {
+			if (other !== file) this.#takeTip(other);
+		}
+		this.#takeTip(file);
+		if (last) this.#setTip(file, last.after);
+		this.#journalSize = size;
+	}
+
 	#enqueue(task: () => Promise<void>): void {
 		this.#queue = this.#queue.then(task).catch(error => {
 			logger.warn("Change journal append failed", { dir: this.dir, error: String(error) });
@@ -329,7 +373,9 @@ export class ChangeJournal {
 
 	async #append(record: ChangeRecord): Promise<void> {
 		await this.#ensureDir();
-		await fs.appendFile(path.join(this.dir, CHANGE_JOURNAL_FILE), `${JSON.stringify(record)}\n`);
+		const journal = path.join(this.dir, CHANGE_JOURNAL_FILE);
+		await fs.appendFile(journal, `${JSON.stringify(record)}\n`);
+		this.#journalSize = (await fs.stat(journal)).size;
 	}
 
 	async #ensureDir(): Promise<void> {
