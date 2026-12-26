@@ -325,8 +325,9 @@ pub struct DesktopDragResult {
 pub struct DesktopTypeResult {
 	/// Why the text was sent but the target may not have read it: Windows
 	/// takeover typing did not see it read before focus went back, or the
-	/// target of Windows background typing is not responding. Absent
-	/// otherwise, and on backends that check neither.
+	/// target of Windows background typing did not answer, or could not be
+	/// asked before the run ended. Absent otherwise, and on backends that
+	/// check neither.
 	pub unconfirmed:  Option<String>,
 	/// Where focus ended when typing ran in takeover; see
 	/// [`DesktopFocusReturn`].

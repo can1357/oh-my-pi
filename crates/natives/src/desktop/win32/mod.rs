@@ -353,9 +353,9 @@ mod tests {
 	/// Set for the copy of this test binary that hosts the windows.
 	const HOST: &str = "OMP_TAKEOVER_TEST_WINDOWS";
 
-	/// Posted to the target window: once its thread reads the next key-down or
-	/// character, it stops reading messages for `wParam` milliseconds, as a busy
-	/// app's does, and the rest of the keys wait in its queue.
+	/// Posted to the target window: once its thread reads the next key-down,
+	/// it stops reading messages for `wParam` milliseconds, as a busy app's
+	/// does, and the rest of the keys wait in its queue.
 	const HANG: u32 = WM_APP;
 	/// The target's Return moves the foreground to `wParam`.
 	const RETURN_TO: u32 = WM_APP + 1;
@@ -490,7 +490,7 @@ mod tests {
 			}
 		}
 		/// Pumps this thread's messages; [`HANG`] stops it for a while at the
-		/// next key-down or character.
+		/// next key-down.
 		fn pump() {
 			let mut hang = 0;
 			let mut return_to = std::ptr::null_mut();
@@ -506,11 +506,7 @@ mod tests {
 						return_to = message.wParam as HWND;
 						continue;
 					}
-					let key = matches!(
-						message.message,
-						WM_KEYDOWN | windows_sys::Win32::UI::WindowsAndMessaging::WM_CHAR
-					);
-					if key && hang != 0 {
+					if message.message == WM_KEYDOWN && hang != 0 {
 						std::thread::sleep(Duration::from_millis(hang));
 						hang = 0;
 					}
@@ -747,30 +743,21 @@ mod tests {
 		})
 	}
 
-	/// Types [`long_text`] into the emptied target, whose thread stops reading
-	/// messages for `hang` at the first key, starting with the user's window in
-	/// front, or in background mode the target, which holds its focus only in
-	/// front; returns the call's result and its unconfirmed report.
-	fn type_into_busy_target(
-		windows: &Windows,
-		hang: Duration,
-		mode: DeliveryMode,
-	) -> (CoreResult<()>, Option<String>) {
+	/// Types [`long_text`] in takeover into the emptied target, whose thread
+	/// stops reading messages for `hang` at the first key, starting with the
+	/// user's window in front; returns the call's result and its unconfirmed
+	/// report.
+	fn type_into_busy_target(windows: &Windows, hang: Duration) -> (CoreResult<()>, Option<String>) {
 		let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();
 		let empty = wide("");
-		let front = if mode == DeliveryMode::Background {
-			windows.target
-		} else {
-			windows.user
-		};
 		// SAFETY: WM_SETTEXT copies the NUL-terminated string before it
 		// returns; the handles are windows this test's host created.
 		unsafe {
 			SendMessageW(windows.target, WM_SETTEXT, 0, empty.as_ptr() as isize);
-			SetForegroundWindow(front);
+			SetForegroundWindow(windows.user);
 		}
 		assert!(
-			window::wait_for_foreground(front, Duration::from_secs(2)).unwrap(),
+			window::wait_for_foreground(windows.user, Duration::from_secs(2)).unwrap(),
 			"this process cannot take the foreground; run it from a focused terminal"
 		);
 		// SAFETY: posts a plain message to a window this test's host created.
@@ -780,7 +767,7 @@ mod tests {
 		let result = backend.type_text(
 			&Target::Window((windows.target as usize).to_string()),
 			&long_text(),
-			mode,
+			DeliveryMode::ForegroundReturnFocus,
 			&token,
 		);
 		(result, control::take_text_unconfirmed())
@@ -791,11 +778,7 @@ mod tests {
 	            terminal in a signed-in desktop session"]
 	fn takeover_typing_hands_the_foreground_back_once_a_busy_target_read_the_text() {
 		let windows = Windows::open();
-		let (result, unconfirmed) = type_into_busy_target(
-			&windows,
-			Duration::from_millis(1500),
-			DeliveryMode::ForegroundReturnFocus,
-		);
+		let (result, unconfirmed) = type_into_busy_target(&windows, Duration::from_millis(1500));
 		result.unwrap();
 		assert_eq!(unconfirmed, None);
 		// SAFETY: no preconditions.
@@ -862,32 +845,12 @@ mod tests {
 	            terminal in a signed-in desktop session"]
 	fn takeover_typing_into_a_hung_target_says_the_text_is_unconfirmed() {
 		let windows = Windows::open();
-		let (result, unconfirmed) = type_into_busy_target(
-			&windows,
-			Duration::from_secs(8),
-			DeliveryMode::ForegroundReturnFocus,
-		);
+		let (result, unconfirmed) = type_into_busy_target(&windows, Duration::from_secs(8));
 		result.unwrap();
 		// The 5 s wait runs out, or Windows puts a ghost window in front of
 		// the hung one first.
 		let reason = unconfirmed.expect("the call reported the text unconfirmed");
 		assert!(reason.contains("read all the typed text"), "{reason}");
-	}
-
-	#[test]
-	#[ignore = "moves the foreground between windows it opens; run with --ignored from a focused \
-	            terminal in a signed-in desktop session"]
-	fn background_typing_reports_a_target_that_stopped_reading() {
-		let windows = Windows::open();
-		let (result, unconfirmed) =
-			type_into_busy_target(&windows, Duration::ZERO, DeliveryMode::Background);
-		result.unwrap();
-		assert_eq!(unconfirmed, None);
-		let (result, unconfirmed) =
-			type_into_busy_target(&windows, Duration::from_secs(8), DeliveryMode::Background);
-		result.unwrap();
-		let reason = unconfirmed.expect("the call reported the text unconfirmed");
-		assert!(reason.contains("not responding"), "{reason}");
 	}
 
 	const MARK: u32 = WM_APP + 7;

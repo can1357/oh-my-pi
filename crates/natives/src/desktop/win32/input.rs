@@ -838,8 +838,8 @@ mod background {
 	/// Types `text` into window `id`: into `element`, one of its control
 	/// windows, when given, else into its focused control. Once the last
 	/// unit is out the waits after it settle: a cancel then stops the next
-	/// call, not this one. When the control's thread answers no message by
-	/// then ([`unanswered`]), the call succeeds with the reason recorded by
+	/// call, not this one. When the text may still be unread by then
+	/// ([`maybe_unread`]), the call succeeds with the reason recorded by
 	/// [`control::report_text_unconfirmed`].
 	pub(super) fn type_text(id: &str, text: &str, element: Option<HWND>) -> CoreResult<()> {
 		control::check()?;
@@ -872,37 +872,44 @@ mod background {
 				}
 			}
 		}
-		if !text.is_empty() && unanswered(emitter.hwnd) {
-			control::report_text_unconfirmed(format!(
-				"window {id} is not responding; text it has not read yet waits in its queue and goes \
-				 in once it responds, so check the window before typing the text again"
-			));
+		if !text.is_empty()
+			&& let Some(reason) = maybe_unread(id, emitter.hwnd)
+		{
+			control::report_text_unconfirmed(reason);
 		}
 		Ok(())
 	}
 
-	/// Whether the thread of `hwnd` answers no sent message: posted text then
-	/// waits in its queue. A thread reading messages answers at once, ahead of
-	/// the text; one Windows reports as hung is not waited for. An answer shows
-	/// only that the thread handles sent messages: one blocked in a wait that
-	/// pumps them (.NET's `Thread.Join`) answers with the text still queued. A
-	/// window that is gone is not unanswered.
-	fn unanswered(hwnd: HWND) -> bool {
-		matches!(
-			value_write::send_message_within(
-				hwnd,
-				WM_NULL,
-				0,
-				0,
-				false,
-				value_write::operation_wait_ms(),
-			),
+	/// Why text just posted to `hwnd` of window `id` may still be unread, or
+	/// `None` once its thread answered an empty message. A thread reading
+	/// messages answers at once, ahead of the text; one Windows reports as hung
+	/// is not waited for. Near the run's deadline there is no time to ask, which
+	/// says nothing about the window. An answer shows only that the thread
+	/// handles sent messages: one blocked in a wait that pumps them (.NET's
+	/// `Thread.Join`) answers with the text still queued. A window found gone is
+	/// not reported.
+	fn maybe_unread(id: &str, hwnd: HWND) -> Option<String> {
+		let wait_ms = value_write::operation_wait_ms();
+		let reason = if wait_ms == 0 {
+			format!("the run was about to end, so omp did not check that window {id} read it")
+		} else if matches!(
+			value_write::send_message_within(hwnd, WM_NULL, 0, 0, false, wait_ms),
 			Err(value_write::Unanswered::NoAnswer)
-		)
+		) {
+			format!("window {id} has not answered since")
+		} else {
+			return None;
+		};
+		Some(format!(
+			"{reason}; some or all of the text may still be queued and may arrive later, so check \
+			 the window before typing it again"
+		))
 	}
 
 	#[cfg(test)]
 	mod tests {
+		use std::{sync::mpsc, time::Instant};
+
 		use windows_sys::Win32::{
 			Graphics::Gdi::ClientToScreen,
 			UI::{
@@ -931,6 +938,41 @@ mod background {
 				count:     1,
 				modifiers: Modifiers::default(),
 			}
+		}
+
+		#[test]
+		fn typed_text_is_unconfirmed_unless_its_window_answered() {
+			let fixture = ButtonThread::new();
+			let (parent, field) = fixture.run(|| {
+				let parent = button_parent();
+				(parent as usize, button(parent, "STATIC", 0) as usize)
+			});
+			let type_with = |time_left: Duration| {
+				let source = control::CancellationSource::default();
+				source.set_deadline(Some(Instant::now() + control::DEADLINE_MARGIN + time_left));
+				control::with_token_for_test(&source.token(), || {
+					type_text(&parent.to_string(), "hi", Some(field as HWND)).unwrap();
+				});
+				control::take_text_unconfirmed()
+			};
+			assert_eq!(type_with(Duration::from_secs(60)), None);
+			// The window is fine, but there is no time left to ask it.
+			let unasked = type_with(Duration::ZERO).expect("nothing saw the text read");
+			assert!(unasked.contains("the run was about to end"), "{unasked}");
+			std::thread::scope(|scope| {
+				let (stalled, stall) = mpsc::channel();
+				let (_wake, asleep) = mpsc::channel::<()>();
+				let fixture = &fixture;
+				scope.spawn(move || {
+					fixture.run(move || {
+						stalled.send(()).unwrap();
+						let _ = asleep.recv();
+					});
+				});
+				stall.recv().unwrap();
+				let unanswered = type_with(Duration::from_secs(1)).expect("the thread is stalled");
+				assert!(unanswered.contains("has not answered"), "{unanswered}");
+			});
 		}
 
 		#[test]
