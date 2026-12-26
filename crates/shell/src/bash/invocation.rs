@@ -680,6 +680,27 @@ impl ShellArgs {
 		self.dollar0.clone()
 	}
 
+	/// Whether a bare script operand can fall back to `PATH` when absent from
+	/// the cwd.
+	pub(crate) fn searches_script_path(&self) -> bool {
+		self.mode.dialect() != Dialect::Zsh
+			|| self
+				.zsh_options
+				.iter()
+				.rev()
+				.find(|(opt, _)| *opt == ZshOpt::Pathscript)
+				.map_or(self.mode != ModeId::Zsh, |&(_, on)| on)
+	}
+
+	/// zsh's `setupshin` diagnostic when it cannot read the script operand.
+	pub(crate) fn zsh_script_open_error(&self, script: &[u8]) -> Vec<u8> {
+		let mut text = self.shell_name.to_vec();
+		text.extend_from_slice(b": can't open input file: ");
+		text.extend_from_slice(script);
+		text.push(b'\n');
+		text
+	}
+
 	/// Every option the new shell starts with, in the order bash applies
 	/// them: the flags and `-o` names, `-O` names, then the options named by
 	/// an imported `SHELLOPTS` and `BASHOPTS` (which only turn options on),

@@ -6,8 +6,8 @@
 
 use super::run;
 use crate::{
-	bash::SpawnSpec,
-	testkit::{FakeHost, Fault, MemFs, run_script},
+	bash::{EngineConfig, Platform, Script, ShellInit, SpawnSpec},
+	testkit::{FakeHost, Fault, MemFs, Rig, run_script},
 };
 
 /// The OS's "exec format error".
@@ -62,6 +62,102 @@ fn nested_script_resolves_its_own_directory() {
 		(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), out.status),
 		("loaded\n".into(), "".into(), 0)
 	);
+}
+
+#[test]
+fn nested_bash_and_sh_search_the_command_path() {
+	let fs = MemFs::with_latency(0, 1.0, 0);
+	fs.add_dir("/first/probe.sh");
+	fs.add_file(
+		"/tools/probe.sh",
+		br#"echo "$0:${BASH_SOURCE[0]}"; . "${BASH_SOURCE[0]%/*}/helper.sh""#,
+		0o644,
+	);
+	fs.add_file("/tools/helper.sh", b"echo loaded\n", 0o644);
+	fs.add_file("/later/probe.sh", b"echo wrong-path-entry\n", 0o644);
+	fs.add_file("/local.sh", b"echo local\n", 0o644);
+	fs.add_file("/tools/local.sh", b"echo wrong-directory\n", 0o644);
+	let mut rig = nested_rig(fs, Platform::Linux);
+	let status = rig.run(
+		Script::command(
+			b"PATH=/first:tools:/later bash probe.sh && PATH=tools sh probe.sh &&
+			  PATH=tools bash local.sh && PATH=tools bash ./probe.sh"
+				.to_vec(),
+		),
+		Fault::None,
+	);
+	assert_eq!(status, 127);
+	assert_eq!(
+		rig.host.stdout.bytes().as_slice(),
+		b"probe.sh:tools/probe.sh\nloaded\nprobe.sh:tools/probe.sh\nloaded\nlocal\n"
+	);
+	assert_eq!(rig.host.stderr.bytes().as_slice(), b"bash: ./probe.sh: No such file or directory\n");
+}
+
+#[test]
+fn nested_zsh_searches_only_with_pathscript() {
+	let fs = MemFs::new();
+	fs.add_dir("/probe.sh");
+	fs.add_file("/tools/probe.sh", b"echo found\n", 0o644);
+	let mut rig = nested_rig(fs, Platform::Linux);
+	let status = rig.run(
+		Script::command(
+			b"export PATH=/tools
+			  zsh -o pathscript probe.sh &&
+			  zsh --emulate sh probe.sh &&
+			  zsh --emulate ksh probe.sh &&
+			  zsh probe.sh
+			  echo default=$?
+			  zsh -o pathscript +o pathscript probe.sh
+			  echo disabled=$?
+			  zsh -o pathscript ./probe.sh"
+				.to_vec(),
+		),
+		Fault::None,
+	);
+	assert_eq!(status, 127);
+	assert_eq!(
+		rig.host.stdout.bytes().as_slice(),
+		b"found\nfound\nfound\ndefault=127\ndisabled=127\n"
+	);
+	assert_eq!(
+		rig.host.stderr.bytes().as_slice(),
+		b"zsh: can't open input file: probe.sh\nzsh: can't open input file: probe.sh\n\
+		  zsh: can't open input file: ./probe.sh\n"
+	);
+}
+
+#[test]
+fn nested_script_lookup_uses_windows_path_entries_and_default() {
+	let fs = MemFs::new();
+	fs.add_file("C:/tools/probe.sh", br#"echo "$0:${BASH_SOURCE[0]}""#, 0o644);
+	fs.add_file("C:/tools/zprobe.sh", b"echo zsh-found\n", 0o644);
+	fs.add_file("/usr/local/sbin/default.sh", b"echo default-path\n", 0o644);
+	let mut rig = nested_rig(fs, Platform::Windows);
+	let status = rig.run(
+		Script::command(
+			b"PATH='D:/missing;/c/tools;D:/later' bash probe.sh &&
+			  PATH='C:/tools;D:/later' sh probe.sh &&
+			  PATH='/c/tools;D:/later' zsh -o pathscript zprobe.sh &&
+			  unset PATH && bash default.sh &&
+			  PATH= bash default.sh"
+				.to_vec(),
+		),
+		Fault::None,
+	);
+	assert_eq!(status, 127);
+	assert_eq!(
+		rig.host.stdout.bytes().as_slice(),
+		b"probe.sh:C:/tools/probe.sh\nprobe.sh:C:/tools/probe.sh\nzsh-found\ndefault-path\n"
+	);
+	assert_eq!(rig.host.stderr.bytes().as_slice(), b"bash: default.sh: No such file or directory\n");
+}
+
+/// Drive nested invocations in the tool profile on a selected platform.
+fn nested_rig(fs: MemFs, platform: Platform) -> Rig {
+	let init = ShellInit { profile: crate::bash::Profile::Tool, ..ShellInit::default() };
+	let cfg = EngineConfig { platform, ..EngineConfig::default() };
+	Rig::with_config(FakeHost::new().with_fs(fs), init, cfg)
 }
 
 /// The nested shell's exit status (after its EXIT trap) is the command's;
