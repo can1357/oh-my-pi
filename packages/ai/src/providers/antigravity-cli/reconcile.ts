@@ -37,16 +37,28 @@ export interface LedgerEntry {
 	/** Tool results may be pruned locally while agy keeps the original. */
 	toolResult?: { id: string; name: string; isError: boolean };
 }
+/** Native store high-water marks recorded when a parked ledger was committed. */
+export interface LedgerCheckpoint {
+	checkpoint: AntigravityCliCheckpoint;
+	digest: string;
+}
+
 /** The leading transcript represented by the live conversation, one entry per message. */
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	bound?: LedgerCheckpoint;
 	/** Owning omp session id recorded when the ledger was written; only that session may resume in place. */
 	ownerSessionId?: string;
 }
 
 /** New user-side input for agy. */
 export type InputMessage = UserMessage | DeveloperMessage;
+
+/** Checkpoint bound and trailing messages for a side request forking a parked ledger. */
+export interface LedgerFork extends LedgerCheckpoint {
+	replay: Message[];
+}
 
 export type TurnPlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
@@ -58,6 +70,31 @@ export type TurnPlan =
 			replay: Message[];
 	  }
 	| { kind: "fresh"; replay: Message[] };
+
+/**
+ * Checkpoint bound and trailing messages for a side request that arrived while the saved
+ * conversation was parked on a tool call, or after the tool result was delivered before the
+ * next ledger commit. Requires the checkpoint recorded when the parked ledger was committed:
+ * truncating the fork to that bound ensures the fork ends at `ledger.entries.length` (dropping
+ * any steered tool result or partial turn written to the live store afterwards), so replaying
+ * only `replay` neither loses the prefix nor duplicates post-park steps. Returns undefined
+ * without a recorded park checkpoint, when the prefix no longer holds, or when the tail is a
+ * plain resume.
+ */
+export function ledgerForkReplay(messages: readonly Message[], ledger: Ledger | undefined): LedgerFork | undefined {
+	if (!ledger || ledger.pendingToolCallId === undefined || !ledger.bound) return undefined;
+	if (messages.length <= ledger.entries.length) return undefined;
+	if (!ledger.entries.every((entry, index) => holds(entry, messages[index]!))) return undefined;
+	const tail = messages.slice(ledger.entries.length);
+	const first = tail[0]!;
+	if (
+		first.role === "toolResult" &&
+		first.toolCallId === ledger.pendingToolCallId &&
+		tail.slice(1).every(isInputMessage)
+	)
+		return undefined;
+	return { ...ledger.bound, replay: tail };
+}
 
 /**
  * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
