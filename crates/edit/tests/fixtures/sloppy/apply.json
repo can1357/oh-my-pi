@@ -413,6 +413,34 @@
    }
   },
   {
+   "name": "replaces leading spaces when a raw single-line rewrite starts at column zero",
+   "files": {
+    "a.ts": "    oldCall();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n  oldCall();\n@@:rep\noldCall();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "oldCall();\n"
+    }
+   }
+  },
+  {
+   "name": "replaces leading tabs when a raw single-line rewrite starts at column zero",
+   "files": {
+    "a.ts": "\t\toldCall();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n\toldCall();\n@@:rep\noldCall();\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "oldCall();\n"
+    }
+   }
+  },
+  {
    "name": "never fuzzy-matches different operator sequences",
    "files": {
     "a.ts": "const shouldRun = left || right;\n"
