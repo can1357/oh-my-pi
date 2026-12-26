@@ -1299,6 +1299,7 @@ export class BtwController {
 			span && turnIndex !== undefined
 				? { images: options?.images, span, turnIndex, onQueued: message => (queuedMessage = message) }
 				: undefined,
+			getBtwTurns(record).at(turnIndex ?? -1)?.question,
 		);
 	}
 
@@ -1403,6 +1404,8 @@ export class BtwController {
 			readonly turnIndex: number;
 			readonly onQueued?: (message: AgentMessage) => void;
 		},
+		/** The question a side answer's text rewrites, whose magic keywords still apply. */
+		keywordSource?: string,
 	): Promise<void> {
 		const session = this.ctx.session;
 		if (session.hasPendingDeferredExtensions) {
@@ -1477,7 +1480,7 @@ export class BtwController {
 						display: true,
 						attribution: "user",
 					},
-					{ ...delivery, queueChipText: text },
+					{ ...delivery, queueChipText: text, keywordSource },
 				);
 			}
 			// A drop while queueing resolves without admission: nothing was sent.
