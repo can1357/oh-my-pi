@@ -2925,7 +2925,8 @@ const plainModuleLoads = new Map<string, Promise<unknown>>();
  * Each call re-evaluates the module graph so an edited extension is picked up
  * (`reload`, the default). With `reload: false` the entry and its relative
  * imports keep their plain paths, so Bun evaluates them once per process and
- * every importer shares them, as a native `import()` would.
+ * every importer shares them, as a native `import()` would, until
+ * {@link shareLegacyPiModule} replaces what they share.
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
@@ -2943,6 +2944,11 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 		plainModuleLoads.set(entryRealPath, load);
 	}
 	return load;
+}
+
+/** Make a reloaded `module` what later `reload: false` loads of `resolvedPath` share. */
+export async function shareLegacyPiModule(resolvedPath: string, module: unknown): Promise<void> {
+	plainModuleLoads.set(await realpathOrSelf(path.resolve(resolvedPath)), Promise.resolve(module));
 }
 
 async function importLegacyPiModule(entryRealPath: string, reload: boolean): Promise<unknown> {
