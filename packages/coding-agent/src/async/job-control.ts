@@ -16,6 +16,7 @@ import {
 	type EvictedJob,
 } from "./job-manager";
 
+import { agentOwnerId } from "../registry/agent-registry";
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
 import type { StructuredSubagentOutput } from "../task/task-details";
@@ -733,7 +734,8 @@ export async function stopAgentRun(
 	id: string,
 	reason: InterruptReason,
 ): Promise<CancelOutcome> {
-	const outcome = await cancelAgentRegistration(scope, scope.agentRegistry?.get(id)?.parentId, id, reason);
+	const ref = scope.agentRegistry?.get(id);
+	const outcome = await cancelAgentRegistration(scope, ref && agentOwnerId(ref), id, reason);
 	let cancelledJob = false;
 	for (const job of manager?.getRunningJobs() ?? []) {
 		if (agentRunOf(job) === id && manager?.cancel(job.id, { ownerId: job.ownerId })) cancelledJob = true;
@@ -767,7 +769,7 @@ export async function cancelAgentRegistration(
 	if (id === ownerId) {
 		return { id, status: "not_found", message: `Cannot cancel yourself (${id}).` };
 	}
-	if (ref.parentId !== ownerId) {
+	if (agentOwnerId(ref) !== ownerId) {
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
 	}
 	const lifecycle = session.agentLifecycle?.();

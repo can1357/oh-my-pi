@@ -12,6 +12,8 @@ import type {
 	ExtensionAgentStarted,
 	ExtensionContext,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
@@ -39,6 +41,8 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { projectAgentTree } from "@oh-my-pi/pi-coding-agent/ui/overlays/pickers/agent-hub-model";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -136,7 +140,11 @@ describe("ExtensionContext.startAgent", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function start(settings = Settings.isolated(), storage?: SessionStorage): Promise<void> {
+	async function start(
+		settings = Settings.isolated(),
+		storage?: SessionStorage,
+		sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
+	): Promise<void> {
 		const authStorage = createInMemoryAuthStorage();
 		authStorages.push(authStorage);
 		let seen: ExtensionContext | undefined;
@@ -146,7 +154,7 @@ describe("ExtensionContext.startAgent", () => {
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
 			settings,
-			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
+			sessionManager,
 			eventBus,
 			disableExtensionDiscovery: true,
 			extensions: [
@@ -170,6 +178,20 @@ describe("ExtensionContext.startAgent", () => {
 		await session!.extensionRunner!.emitBeforeAgentStart("hi", undefined, []);
 		ctx = seen!;
 	}
+
+	/** The session's agent killing `id` with a `proc://<id>/kill` write. */
+	const kill = (id: string) =>
+		new ProcProtocolHandler().write(parseInternalUrl(`proc://${id}/kill`), "", {
+			session: {
+				cwd: tempDir,
+				hasUI: false,
+				getAgentId: () => "Main",
+				asyncJobManager: session!.asyncJobManager,
+				agentRegistry: AgentRegistry.global(),
+				agentLifecycle: () => AgentLifecycleManager.global(),
+				settings: Settings.isolated({ "launch.enabled": false }),
+			} as unknown as ToolSession,
+		});
 
 	function deliveries(count: number): Promise<AsyncResultEntry[]> {
 		const entries: AsyncResultEntry[] = [];
@@ -575,6 +597,79 @@ describe("ExtensionContext.startAgent", () => {
 		expect(second.id).toBe("Twin-2");
 	});
 
+	it("nests agents in the Agent Hub's tree under the parent they name, still owned by the session", async () => {
+		await start();
+		const work = await ctx.startAgent!({ name: "Work" }, gated().run);
+		const reviewer = await ctx.startAgent!({ name: "Reviewer", parent: work.id }, gated().run);
+		const helper = await ctx.startAgent!({ name: "Helper", parent: reviewer.id }, gated().run);
+
+		const agents = AgentRegistry.global()
+			.list()
+			.filter(ref => ref.kind === "sub");
+		const { rows, depthById } = projectAgentTree(agents, () => false);
+		expect(rows.map(ref => [ref.id, depthById.get(ref.id)])).toEqual([
+			[work.id, 0],
+			[reviewer.id, 1],
+			[helper.id, 2],
+		]);
+		const folder = session!.sessionManager.getSessionFile()!.slice(0, -6);
+		expect(agents.map(ref => path.dirname(ref.sessionFile!))).toEqual([folder, folder, folder]);
+		expect(session!.asyncJobManager!.getJob(helper.jobId)?.ownerId).toBe("Main");
+	});
+
+	it("rejects a parent the session did not start with startAgent, and leaves the name free", async () => {
+		await start();
+		const registry = AgentRegistry.global();
+		const folder = session!.sessionManager.getSessionFile()!.slice(0, -6);
+		const foreign = { kind: "sub", session: null, status: "running" } as const;
+		const register = (id: string, parentId: string, dir: string, runsElsewhere?: true) =>
+			registry.register({
+				...foreign,
+				id,
+				displayName: id,
+				parentId,
+				sessionFile: path.join(dir, `${id}.jsonl`),
+				runsElsewhere,
+			});
+		register("TaskSpawn", "Main", folder);
+		register("SubagentOwned", "TaskSpawn", path.join(folder, "TaskSpawn"), true);
+		register("OtherSession", "Main", path.join(tempDir, "sessions", "other"), true);
+
+		for (const parent of ["Nobody", "Main", "TaskSpawn", "SubagentOwned", "OtherSession"]) {
+			await expect(ctx.startAgent!({ name: "Refused", parent }, gated().run)).rejects.toThrow(`"${parent}"`);
+		}
+		expect(registry.get("Refused")).toBeUndefined();
+		expect(fs.existsSync(path.join(folder, "Refused.jsonl"))).toBe(false);
+		expect((await ctx.startAgent!({ name: "Refused" }, gated().run)).id).toBe("Refused");
+	});
+
+	it("keeps agents nested after a restart, and nests new ones under a parent from before it", async () => {
+		await start();
+		const settled = deliveries(2);
+		const run = async (agent: ExtensionAgentRunContext) => {
+			agent.append(assistant("Finished."));
+			return "done";
+		};
+		const work = await ctx.startAgent!({ name: "Work" }, run);
+		const reviewer = await ctx.startAgent!({ name: "Reviewer", parent: work.id }, run);
+		await settled;
+		await Promise.all([untilClosed(work.id), untilClosed(reviewer.id)]);
+		const sessionFile = session!.sessionManager.getSessionFile()!;
+		await session!.sessionManager.ensureOnDisk();
+		await session!.dispose();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+
+		await start(undefined, undefined, await SessionManager.open(sessionFile));
+		const registry = AgentRegistry.global();
+		const helper = await ctx.startAgent!({ name: "Helper", parent: work.id }, gated().run);
+		expect(registry.get(helper.id)?.parentId).toBe(work.id);
+		expect(registry.get(reviewer.id)).toMatchObject({ parentId: work.id, status: "parked" });
+		const checker = await ctx.startAgent!({ name: "Checker", parent: reviewer.id }, gated().run);
+		expect(registry.get(checker.id)?.parentId).toBe(reviewer.id);
+	});
+
 	it("takes a plain value or a synchronous throw from an untyped run", async () => {
 		await start();
 		const settled = deliveries(2);
@@ -898,6 +993,36 @@ describe("ExtensionContext.startAgent", () => {
 			await untilClosed(id);
 			expect(session!.asyncJobManager!.getJob(jobId)?.status).toBe("cancelled");
 			expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
+		});
+
+		it("leaves nested agents running when their parent is killed, and lets the session cancel them idle", async () => {
+			await start();
+			const work = await followUpAgent("Work");
+			const reviewer = await followUpAgent("Reviewer", { parent: work.id });
+
+			await kill(work.id);
+			await untilClosed(work.id);
+			expect(AgentRegistry.global().get(work.id)?.status).toBe("aborted");
+			expect(AgentRegistry.global().get(reviewer.id)).toMatchObject({ parentId: work.id, status: "idle" });
+
+			await kill(reviewer.id);
+			await untilClosed(reviewer.id);
+			expect(AgentRegistry.global().get(reviewer.id)?.status).toBe("aborted");
+		});
+
+		it("parks nested agents, idle or running, when the session ends", async () => {
+			await start();
+			const work = await followUpAgent("Work");
+			const idle = await followUpAgent("Idle", { parent: work.id });
+			const running = await ctx.startAgent!({ name: "Running", parent: work.id }, gated().run);
+
+			await session!.dispose();
+			session = undefined;
+			await untilStatus(running.id, "parked");
+			for (const id of [idle.id, running.id]) {
+				expect(AgentRegistry.global().get(id)).toMatchObject({ parentId: work.id, status: "parked" });
+				expect(IrcBus.global().hasReceiver(id)).toBe(false);
+			}
 		});
 
 		it("parks an idle agent without a kill when the session ends", async () => {

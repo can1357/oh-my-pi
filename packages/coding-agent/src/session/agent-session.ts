@@ -319,6 +319,7 @@ import {
 	type AgentRef,
 	AgentRegistry,
 	type AgentRegistryApi,
+	agentOwnerId,
 	agentTranscriptStorage,
 } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
@@ -3705,7 +3706,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const agentId = this.#agentId;
 			this.#disposers.push(
 				registry.onChange(event => {
-					if (event.ref.parentId === agentId) this.#notifyWakeState();
+					if (agentOwnerId(event.ref) === agentId) this.#notifyWakeState();
 				}),
 				registry.awaits.onChange(() => this.#notifyWakeState()),
 			);
@@ -16179,7 +16180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				ref.session === this ||
 				!(
 					ref.parentSessionKey === this.instanceKey ||
-					(this.#agentId && ref.parentId === this.#agentId) ||
+					(this.#agentId && agentOwnerId(ref) === this.#agentId) ||
 					ref.history?.rootSessionId === this.sessionId
 				)
 			)

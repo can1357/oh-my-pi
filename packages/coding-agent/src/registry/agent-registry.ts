@@ -89,6 +89,8 @@ export interface AgentRef {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** Who started and controls it when `parentId` only says where it is shown; read through {@link agentOwnerId}. */
+	ownerId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
 	status: AgentStatus;
@@ -109,6 +111,11 @@ export interface AgentRef {
 	 */
 	runsElsewhere?: true;
 	[kTranscriptStorage]?: SessionStorage;
+}
+
+/** Id of the agent `ref` belongs to: the one that may cancel it, waits for it, and cannot move project while it is live. */
+export function agentOwnerId(ref: Pick<AgentRef, "ownerId" | "parentId">): string | undefined {
+	return ref.ownerId ?? ref.parentId;
 }
 
 /**
@@ -165,6 +172,8 @@ export interface RegisterInput {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** See {@link AgentRef.ownerId}. */
+	ownerId?: string;
 	/** Live identity of the session that spawned this agent. */
 	parentSessionKey?: string;
 	session: AgentSessionHandle | null;
@@ -292,6 +301,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
+			ownerId: input.ownerId,
 			parentSessionKey: input.parentSessionKey,
 			status: input.status ?? "running",
 			session: input.session,
@@ -355,6 +365,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: current.displayName,
 			kind: current.kind,
 			parentId: current.parentId,
+			ownerId: current.ownerId,
 			parentSessionKey: current.parentSessionKey,
 			session: null,
 			sessionFile: current.sessionFile,
