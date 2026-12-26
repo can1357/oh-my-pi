@@ -176,11 +176,11 @@ function perCallReminderControl(control: Message): Message {
 /** Trailing `#n` that tells apart turns of one request that would otherwise share a key. */
 const ORDINAL_SUFFIX = /#(\d+)$/;
 
-/** A reminder already sent with one user turn, and the copy carrying it. */
+/** A reminder already sent with one user turn. Strings only: the state outlives the messages. */
 interface Injection {
 	reminder: string;
-	source: UserMessage;
-	injected: UserMessage;
+	/** On a conversation's first turn: its {@link firstTurnDigest}. */
+	digest?: string;
 }
 
 /** A developer reminder and the key of the turn it was placed after. */
@@ -239,6 +239,8 @@ const MAX_ROOTS = 8;
  */
 export class DateCwdReminderInjector {
 	#states = new Map<string, RootState>();
+	/** The copy sent for each user turn the caller still holds, so a replay sends the same object. */
+	#copies = new WeakMap<UserMessage, { reminder: string; injected: UserMessage }>();
 	readonly #journal: DateCwdReminderJournal | undefined;
 	#scope: string | undefined;
 
@@ -379,8 +381,7 @@ export class DateCwdReminderInjector {
 		const recreated =
 			predecessor !== undefined &&
 			previousFirst !== undefined &&
-			previousFirst.source.attribution === firstUser.attribution &&
-			Bun.deepEquals(previousFirst.source.content, firstUser.content);
+			previousFirst.digest === firstTurnDigest(firstUser);
 		const state: RootState = {
 			conversation: recreated ? predecessor.state.conversation : root,
 			reminder: recreated ? predecessor.state.reminder : reminder,
@@ -399,18 +400,14 @@ export class DateCwdReminderInjector {
 		}
 		state.controls = state.controls.filter(control => present.has(control.anchor));
 		if (recreated) {
-			state.injections.set(root, {
-				reminder: previousFirst.reminder,
-				source: firstUser,
-				injected: injectReminder(firstUser, previousFirst.reminder),
-			});
+			state.injections.set(root, { reminder: previousFirst.reminder });
 			state.reminder = this.#carriedReminder(state, keys) ?? previousFirst.reminder;
 			// One conversation under a new first-turn key: the old key is never sent again.
 			this.#states.delete(predecessor.root);
 			return state;
 		}
 		if (!state.injections.has(root) && !messageStartsWithReminder(firstUser, reminder)) {
-			state.injections.set(root, { reminder, source: firstUser, injected: injectReminder(firstUser, reminder) });
+			state.injections.set(root, { reminder });
 		}
 		if (this.#journal) {
 			for (const [turn, injection] of state.injections) {
@@ -490,11 +487,7 @@ export class DateCwdReminderInjector {
 			if (index === undefined) continue;
 			const source = messages[index]!;
 			if (source.role !== "user") continue;
-			state.injections.set(turn, {
-				reminder: placement.reminder,
-				source,
-				injected: injectReminder(source, placement.reminder),
-			});
+			state.injections.set(turn, { reminder: placement.reminder });
 		}
 		state.controls = state.controls.filter(control => indexOf.has(control.anchor));
 		for (let index = 0; index <= lastSent; index++) state.seen.add(keys[index]!);
@@ -616,12 +609,7 @@ export class DateCwdReminderInjector {
 			}
 			const turnIndex = newUser ?? (lastTurn >= 0 ? lastTurn : messages.length - 1);
 			if (newUser !== undefined) {
-				const message = messages[newUser] as UserMessage;
-				state.injections.set(keys[newUser]!, {
-					reminder,
-					source: message,
-					injected: injectReminder(message, reminder),
-				});
+				state.injections.set(keys[newUser]!, { reminder });
 			} else {
 				state.controls.push({ anchor: keys[turnIndex]!, message: createReminderControl(reminder) });
 			}
@@ -659,11 +647,17 @@ export class DateCwdReminderInjector {
 			const injection = state.injections.get(key);
 			if (injection && message.role === "user") {
 				// A new copy of an injected turn gets the reminder that turn was first sent with.
-				if (injection.source !== message) {
-					injection.source = message;
-					injection.injected = injectReminder(message, injection.reminder);
+				let copy = this.#copies.get(message);
+				const fresh = copy?.reminder !== injection.reminder;
+				if (!copy || fresh) {
+					copy = { reminder: injection.reminder, injected: injectReminder(message, injection.reminder) };
+					this.#copies.set(message, copy);
 				}
-				out.push(injection.injected);
+				// Replaced, never mutated: conversations share these entries.
+				if (key === root && (fresh || injection.digest === undefined)) {
+					state.injections.set(key, { reminder: injection.reminder, digest: firstTurnDigest(message) });
+				}
+				out.push(copy.injected);
 				changed = true;
 			} else {
 				out.push(message);

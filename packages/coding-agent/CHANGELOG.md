@@ -46,6 +46,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- Fixed the date/cwd reminder keeping the first message, images included, of compacted-away conversations in memory ([#23896](https://github.com/can1357/oh-my-pi/issues/23896), [#24110](https://github.com/can1357/oh-my-pi/pull/24110) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
