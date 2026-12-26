@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `Host.nativePending?.()` to delay sending content to scrollback until Tern confirms native rendering or the host switches to terminal rows ([#22973](https://github.com/can1357/oh-my-pi/pull/22973) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).

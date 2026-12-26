@@ -18,6 +18,8 @@ const REPLAY_TICK_MS = 80;
 /** See the module docs. */
 export class ShellVizState {
 	readonly preferences: Signal<ShellVizPreferences> = signal(defaultShellVizPreferences());
+	/** An open inspector still needs frames when the card itself folds. */
+	readonly inspector = signal<{ close(): void } | undefined>(undefined);
 	/** Bumped when the replay restarts from another position (reset, live, a seek, play from the end). */
 	readonly replayEpoch: Signal<number> = signal(0);
 	readonly #trace: () => ShellTrace | undefined;
