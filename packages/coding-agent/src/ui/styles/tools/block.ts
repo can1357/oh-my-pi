@@ -244,7 +244,9 @@ function linkImagePlaceholders(node: UiNode, cx: PaintContext, block: Block): Bl
 			if (at < 0) continue;
 			const text = rows[index]!;
 			rows[index] =
-				text.slice(0, at) + imageLink(cx, link.text, link.blob, link.source) + text.slice(at + link.text.length);
+				text.slice(0, at) +
+				imageLink(cx, link.text, link.blob, link.source, link.image) +
+				text.slice(at + link.text.length);
 			row = index + 1;
 			break;
 		}

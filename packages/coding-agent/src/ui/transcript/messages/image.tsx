@@ -8,8 +8,9 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
+import { resolveBlob, type BlobUse } from "../../blob";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
@@ -21,15 +22,46 @@ export interface ImagePart {
 
 const blobIds = new Map<string, string>();
 
-/** The blob id of a base64 payload (registered once). */
-export function imageBlob(image: ImagePart): string {
-	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
-	let id = blobIds.get(cacheKey);
-	if (id === undefined || !getBlob(id)) {
-		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-		blobIds.set(cacheKey, id);
-	}
+function imageCacheKey(image: ImagePart): string {
+	return `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
+}
+
+function ensureImageBlob(image: ImagePart, use: BlobUse): string {
+	const cacheKey = imageCacheKey(image);
+	const id = resolveBlob(blobIds.get(cacheKey), () => Buffer.from(image.data, "base64"), image.mimeType, use);
+	blobIds.set(cacheKey, id);
 	return id;
+}
+
+/** The content address of a base64 payload, without registering or caching its bytes. */
+export function imageBlobId(image: ImagePart): string {
+	const cacheKey = imageCacheKey(image);
+	const known = blobIds.get(cacheKey);
+	if (known !== undefined) return known;
+	const id = blobId(Buffer.from(image.data, "base64"));
+	blobIds.set(cacheKey, id);
+	return id;
+}
+
+/** The blob id of a base64 payload (cached without holding a reference). */
+export function imageBlob(image: ImagePart): string {
+	return ensureImageBlob(image, "cache");
+}
+
+/**
+ * Hold a base64 payload's blob for the current reactive owner until it reruns or is disposed, or
+ * cache it as an evictable blob when called outside any owner.
+ */
+export function holdImageBlob(image: ImagePart): string {
+	return ensureImageBlob(image, "hold");
+}
+
+/**
+ * Hold `bytes` for the current reactive owner until it reruns or is disposed, or cache them as an
+ * evictable blob when called outside any owner.
+ */
+export function holdImageBytes(bytes: Uint8Array, mime: string): string {
+	return resolveBlob(undefined, () => bytes, mime, "hold");
 }
 
 interface ImageSource extends ImagePart {
@@ -141,13 +173,20 @@ export function ImageNode(props: {
 }): JSXNode {
 	const { image } = props;
 	let source = imageSources.get(image);
-	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
-		const blob = imageBlob(image);
+	let blob: string;
+	if (source && source.data === image.data && source.mimeType === image.mimeType) {
+		blob = resolveBlob(source.blob, () => Buffer.from(image.data, "base64"), image.mimeType, "hold");
+		if (blob !== source.blob) {
+			source = { data: image.data, mimeType: image.mimeType, blob, size: source.size };
+			imageSources.set(image, source);
+		}
+	} else {
+		blob = holdImageBlob(image);
 		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
 		source = { data: image.data, mimeType: image.mimeType, blob, size };
 		imageSources.set(image, source);
 	}
-	const { blob, size } = source;
+	const { size } = source;
 	return (
 		<image
 			key={props.nodeKey}

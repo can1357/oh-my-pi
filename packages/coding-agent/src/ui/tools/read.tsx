@@ -13,7 +13,6 @@
  */
 import { formatBytes, sanitizeText, splitPathAndSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { type ReadToolDetails, readSelectorRangeStart } from "../../tools/details/read";
 import {
@@ -27,7 +26,7 @@ import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolV
 import { resultText } from "./default";
 import { fileHref, pendingLinkPath } from "./file-common";
 import { READ_IMAGE_ROLE } from "../transcript/image-links";
-import { InlineMedia, inlineImageTerm } from "../transcript/messages/image";
+import { holdImageBytes, InlineMedia, inlineImageTerm } from "../transcript/messages/image";
 import { imageSize } from "../transcript/tool-block";
 import { isReadableUrlPath, readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
@@ -357,7 +356,7 @@ function readPicture(image: { readonly data: string; readonly mimeType: string }
 	const size = imageSize(bytes);
 	return (
 		<image
-			blob={registerBlob(bytes, image.mimeType)}
+			blob={holdImageBytes(bytes, image.mimeType)}
 			alt={alt}
 			w={size?.w}
 			h={size?.h}

@@ -93,7 +93,8 @@ interface SvgDraw {
 
 /**
  * The raster of one draft `<svg>` as it grows: one draw at a time, the newest markup next, at most every
- * {@link REDRAW_MS}. A prefix that does not draw keeps the last raster; a superseded raster's blob is released.
+ * {@link REDRAW_MS}. A prefix that does not draw keeps the last raster; superseded, late, and disposed
+ * rasters release their blobs.
  */
 class DraftRaster {
 	readonly #raster = signal<FigureRaster | undefined>(undefined);
@@ -101,6 +102,9 @@ class DraftRaster {
 	#drawn: SvgDraw | undefined;
 	#drawnAt = 0;
 	#drawing = false;
+	#disposed = false;
+	/** The blob reference this preview currently holds, released at most once. */
+	#held: string | undefined;
 
 	constructor(first: SvgDraw) {
 		this.#wanted = first;
@@ -114,6 +118,7 @@ class DraftRaster {
 
 	/** Draw `next` once the running draw lands, unless it repeats the newest draw asked for. */
 	want(next: SvgDraw): void {
+		if (this.#disposed) return;
 		const wanted = this.#wanted;
 		if (
 			next.markup === wanted.markup &&
@@ -126,12 +131,23 @@ class DraftRaster {
 		if (!this.#drawing) void trackFigureWork(this.#draw());
 	}
 
+	/** Stop drawing and drop the held reference to the last raster, if any. */
+	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		const blob = this.#held;
+		if (blob === undefined) return;
+		this.#held = undefined;
+		releaseBlob(blob);
+	}
+
 	async #draw(): Promise<void> {
 		this.#drawing = true;
 		try {
-			while (this.#wanted !== this.#drawn) {
+			while (!this.#disposed && this.#wanted !== this.#drawn) {
 				const wait = this.#drawnAt + REDRAW_MS - Date.now();
 				if (wait > 0) await Bun.sleep(wait);
+				if (this.#disposed) return;
 				const draw = this.#wanted;
 				this.#drawn = draw;
 				this.#drawnAt = Date.now();
@@ -141,9 +157,16 @@ class DraftRaster {
 						draw.cell,
 						MAX_PICTURE_ROWS,
 					);
-					const old = this.#raster.peek();
+					if (this.#disposed) {
+						// Disposed while this draw ran: nothing shows this raster.
+						releaseBlob(raster.blob);
+						return;
+					}
+					const previous = this.#held;
+					this.#held = raster.blob;
 					this.#raster.set(raster);
-					if (old && old.blob !== raster.blob) releaseBlob(old.blob);
+					// The raster it replaces is drawn no more (the same bytes drawn again keep the newer registration).
+					if (previous !== undefined) releaseBlob(previous);
 				} catch {
 					// A prefix that does not draw yet keeps the last raster.
 				}
@@ -159,6 +182,14 @@ const kRasters = Symbol("omp.ask.draftRasters");
 /** A streaming ask's tool node, holding its `<svg>` rasters by content key (`c<section>.<block>`, `k<card>.<block>`). */
 interface RasterHolder {
 	[kRasters]?: Map<string, DraftRaster>;
+}
+
+/** Dispose every draft raster on `holder`, releasing its held blobs. */
+function releaseRasters(holder: RasterHolder): void {
+	const rasters = holder[kRasters];
+	if (!rasters || rasters.size === 0) return;
+	for (const slot of rasters.values()) slot.dispose();
+	rasters.clear();
 }
 
 /** The draft form's rows `width` cells wide, as the ask panel parts them, and where each drawn picture's rows run. */
@@ -181,8 +212,10 @@ function draftRows(
 	const lines: string[] = [];
 	const pictures: { start: number; end: number }[] = [];
 	const cell = cx.images?.cell();
+	const seen = rasters ? new Set<string>() : undefined;
 	const contentLines = (key: string, block: FormBlock): string[] => {
 		if (block.kind !== "svg" || !rasters || !cell) return blockLines(cx, block, width, undefined, 0);
+		seen?.add(key);
 		const draw = { markup: block.markup, cell, theme };
 		let slot = rasters.get(key);
 		if (slot) slot.want(draw);
@@ -226,6 +259,13 @@ function draftRows(
 		});
 		lines.push(`${theme.fg("error", `← ${card.no}`)}   ${theme.fg("success", `${card.yes} →`)}`);
 	});
+	if (rasters && seen) {
+		for (const [key, slot] of rasters) {
+			if (seen.has(key)) continue;
+			slot.dispose();
+			rasters.delete(key);
+		}
+	}
 	return { lines, pictures };
 }
 
@@ -241,9 +281,19 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
 	const term = props.term as Partial<AskTerm> | undefined;
 	const theme = cx.theme;
+	const holder: UiNode & RasterHolder = node;
 	if (term?.draft) {
-		const holder: UiNode & RasterHolder = node;
-		const rasters = cx.images && props.term?.showImages !== false ? (holder[kRasters] ??= new Map()) : undefined;
+		let rasters: Map<string, DraftRaster> | undefined;
+		if (cx.images && props.term?.showImages !== false && !holder.disposed) {
+			rasters = holder[kRasters];
+			if (!rasters) {
+				rasters = new Map();
+				holder[kRasters] = rasters;
+				holder.onDispose(() => releaseRasters(holder));
+			}
+		} else {
+			releaseRasters(holder);
+		}
 		const draft = draftRows(cx, term.draft, frameInner(cx.width), rasters);
 		return {
 			rows: frameRows(theme, cx.width, {
@@ -255,6 +305,7 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 			}),
 		};
 	}
+	releaseRasters(holder);
 	if (term?.fallback !== undefined) {
 		const head = statusLine(theme, { glyph: statusIcon(cx, "warning"), title: "Ask" });
 		const text = term.fallback ? `${head}\n${theme.fg("dim", term.fallback)}` : head;

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
-import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { type PaintImages, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/ask";
 import { askPresenter } from "../../../src/ui/tools/ask";
-import { figureWorkSettled } from "../../../src/ui/transcript/figures/svg";
+import { MAX_PICTURE_ROWS, standaloneSvg } from "../../../src/ui/forms/html-form/media";
+import { figureWorkSettled, rasterizeFigure } from "../../../src/ui/transcript/figures/svg";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { plainToolRows } from "./screens";
 
@@ -69,6 +70,46 @@ test("a streaming ask's svg fence only grows, so Tern keeps drawing it on instea
 	});
 });
 
+test("closing a streaming ask releases a draw that lands late", async () => {
+	const theme = loadThemeSync("dark");
+	const images: PaintImages = {
+		cell: () => ({ w: 8, h: 16 }),
+		rasterCell: () => ({ w: 8, h: 16 }),
+		rows: (source, request) => ({
+			rows: Array.from({ length: Math.ceil(source.heightPx / 16) }, () => `IMG ${source.key}`),
+			columns: request.maxColumns ?? 10,
+			state: "image",
+		}),
+	};
+	const env = staticEnvironment(theme, { images });
+	const markup = '<svg width="64" height="32" aria-label="Late"><rect width="64" height="32" fill="#123456"/></svg>';
+	const call = new ToolCall({
+		id: "ask-late-svg",
+		name: "ask",
+		presenter: askPresenter,
+		args: { html: `<form><p>Mockup</p>${markup}</form>` },
+	});
+	const { node, dispose } = createRoot(dispose => {
+		const node = ToolBlock({ call });
+		if (!isUiNode(node)) throw new Error("Expected a transcript tool node");
+		return { node, dispose };
+	});
+	try {
+		paintNode(env, node, 80);
+	} finally {
+		dispose();
+	}
+	try {
+		const expected = await rasterizeFigure(standaloneSvg(markup, theme), { w: 8, h: 16 }, MAX_PICTURE_ROWS);
+		const id = expected.blob;
+		releaseBlob(id);
+		await figureWorkSettled();
+		expect(getBlob(id)).toBeUndefined();
+	} finally {
+		call.dispose();
+	}
+});
+
 test("a streaming ask draws its svg on a terminal with images, redrawing it as it grows", async () => {
 	// Each picture row names the blob it shows.
 	const images: PaintImages = {
@@ -105,8 +146,12 @@ test("a streaming ask draws its svg on a terminal with images, redrawing it as i
 			expect(grown).toHaveLength(1);
 			expect(grown).not.toEqual(first);
 			expect(getBlob(first[0] ?? "")).toBeUndefined();
+			const latest = grown[0]!;
+			dispose();
+			expect(getBlob(latest)).toBeUndefined();
 		} finally {
 			dispose();
+			call.dispose();
 		}
 	});
 });

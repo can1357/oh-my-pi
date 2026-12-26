@@ -17,6 +17,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { HubRecentLine } from "../pickers/agent-hub";
+import type { ImagePart } from "../../transcript/messages/image";
 
 /** Terminal-only facts on a `tool` node's `term` prop (the tool block's plus the view's). */
 export interface ToolTerm {
@@ -54,6 +55,7 @@ export interface ToolTerm {
 		readonly text: string;
 		readonly blob: string;
 		readonly source?: string;
+		readonly image?: ImagePart;
 	}[];
 	readonly [fact: string]: unknown;
 }

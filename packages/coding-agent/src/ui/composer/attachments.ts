@@ -1,6 +1,6 @@
 import type { AudioContent } from "@oh-my-pi/pi-ai";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
+import { resolveBlob, type BlobUse } from "../blob";
 
 /** An image the draft carries (base64 bytes). */
 export interface DraftImage {
@@ -16,14 +16,27 @@ interface DraftImageWithBlob extends DraftImage {
 	[kBlob]?: string;
 }
 
+function ensureDraftImageBlob(image: DraftImage, use: BlobUse): string {
+	const tagged = image as DraftImageWithBlob;
+	const id = resolveBlob(tagged[kBlob], () => Buffer.from(image.data, "base64"), image.mimeType, use);
+	tagged[kBlob] = id;
+	return id;
+}
+
 /**
- * The blob id of a draft image, its bytes registered so a terminal can be sent them: what the
- * chip's token in the field and the picture on its card name.
+ * The blob id of a draft image, cached without holding a reference so a terminal can be sent them:
+ * what the chip's token in the field names.
  */
 export function draftImageBlob(image: DraftImage): string {
-	const tagged = image as DraftImageWithBlob;
-	tagged[kBlob] ??= registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
-	return tagged[kBlob];
+	return ensureDraftImageBlob(image, "cache");
+}
+
+/**
+ * The blob id of a draft image, holding one reference for the current reactive owner until it
+ * reruns or is disposed (falling back to an evictable cache entry outside any owner).
+ */
+export function holdDraftImageBlob(image: DraftImage): string {
+	return ensureDraftImageBlob(image, "hold");
 }
 
 export type PixelSize = RichTextPixelSize;

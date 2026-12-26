@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
+import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -27,6 +28,7 @@ import { ToolBlock, ToolCall, type ToolCallResult } from "../../../src/ui/transc
 import { withLargeMetadata } from "../../helpers/jpeg-metadata";
 
 const RED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const SHELL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 const caps: TerminalCapabilities = {
 	truecolor: true,
 	colors: 16_777_216,
@@ -80,6 +82,23 @@ function mount(build: () => unknown): UiNode {
 		if (!isUiNode(node)) throw new Error("expected a UI node");
 		return node;
 	});
+}
+
+function mountClosable(build: () => unknown): { node: UiNode; dispose: () => void } {
+	let dispose: () => void = () => {};
+	const node = createRoot(d => {
+		dispose = d;
+		cleanups.push(d);
+		const node = build();
+		if (!isUiNode(node)) throw new Error("expected a UI node");
+		return node;
+	});
+	return { node, dispose };
+}
+
+function evaluateTree(node: UiNode): void {
+	void (node.props() as Record<string, unknown>).term;
+	for (const child of node.children()) evaluateTree(child);
 }
 
 function nativeRenderingOn(): void {
@@ -240,6 +259,40 @@ test("a native file preview has a height limit but its fallback blob has no max 
 		k: "image",
 		p: { role: "omp.tool.read.image", alt: expect.any(String), blob: expect.any(String), w: 1, h: 1 },
 	});
+});
+
+test("closing a tool result releases its image bytes", () => {
+	const id = blobId(Buffer.from(RED_PNG, "base64"));
+	let call: ToolCall | undefined;
+	const { node, dispose } = mountClosable(() => {
+		call = new ToolCall({ id: "close-tool-image", name: "custom", args: {} });
+		call.updateResult({ content: [{ type: "image", data: RED_PNG, mimeType: "image/png" }] }, false);
+		return ToolBlock({ call });
+	});
+	try {
+		evaluateTree(node);
+		expect(getBlob(id)).toBeDefined();
+		dispose();
+		expect(getBlob(id)).toBeUndefined();
+	} finally {
+		dispose();
+		call?.dispose();
+	}
+});
+
+test("closing a shell result releases its image bytes", () => {
+	const id = blobId(Buffer.from(SHELL_PNG, "base64"));
+	const run = new ExecRun({ kind: "bash", source: "shot" });
+	run.setComplete(0, false, { images: [{ data: SHELL_PNG, mimeType: "image/png" }] });
+	const { node, dispose } = mountClosable(() => ExecRunBlock({ run }));
+	try {
+		evaluateTree(node);
+		expect(getBlob(id)).toBeDefined();
+		dispose();
+		expect(getBlob(id)).toBeUndefined();
+	} finally {
+		dispose();
+	}
 });
 
 test("a native read puts the capped non-image file preview before its content and footer", () => {
