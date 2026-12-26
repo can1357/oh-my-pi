@@ -24,10 +24,12 @@ const IDLE_EXIT_GRACE_MS = 300;
 
 let daemon: TestDaemon | undefined;
 
+// dispose() can wait on a 5 s hello, a 1 s stop per running unit and the shutdown, up to 5 s for the daemon to exit
+// and a 10 s sweep of leftover processes; without --timeout, Bun gives a hook only 5 s.
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 30_000);
 
 async function startDaemon(
 	env?: Record<string, string>,

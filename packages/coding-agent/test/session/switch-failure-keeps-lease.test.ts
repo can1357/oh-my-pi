@@ -77,30 +77,36 @@ function gatedHook<T>(): { hook: () => Promise<T>; reached: Promise<void>; answe
 }
 
 describe("switchSession failure keeps the current session's lease", () => {
-	let shared: TempDir;
-	let daemon: IsolatedDaemon;
-	let authStorage: AuthStorage;
+	let shared: TempDir | undefined;
+	let daemon: IsolatedDaemon | undefined;
+	let authStorage: AuthStorage | undefined;
 	let modelRegistry: ModelRegistry;
 	const sessions: AgentSession[] = [];
 	const temps: TempDir[] = [];
 
+	// IsolatedDaemon.running() starts a real daemon process, which can outlast Bun's 5 s hook default under load.
 	beforeAll(async () => {
 		daemon = await IsolatedDaemon.running();
 		shared = TempDir.createSync("omp-switch-lease-shared-");
 		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
-	});
+	}, 30_000);
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const temp of temps.splice(0)) temp.removeSync();
 	});
 
+	// dispose() waits up to 10 s for the daemon to exit; without --timeout, Bun gives a hook only 5 s. It runs even
+	// when setup failed after the daemon started.
 	afterAll(async () => {
-		authStorage.close();
-		shared.removeSync();
-		await daemon.dispose();
-	});
+		try {
+			authStorage?.close();
+			shared?.removeSync();
+		} finally {
+			await daemon?.dispose();
+		}
+	}, 15_000);
 
 	async function createOwnedSession(
 		cwd: string,

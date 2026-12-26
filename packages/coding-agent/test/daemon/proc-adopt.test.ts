@@ -12,13 +12,15 @@ import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from 
 let daemon: TestDaemon | undefined;
 let child: Bun.Subprocess | undefined;
 
+// dispose() can wait on a 5 s hello, a 1 s stop per running unit and the shutdown, up to 5 s for the daemon to exit
+// and a 10 s sweep of leftover processes; without --timeout, Bun gives a hook only 5 s.
 afterEach(async () => {
 	child?.kill("SIGKILL");
 	await child?.exited;
 	child = undefined;
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 30_000);
 
 /** Start a daemon and a foreign `sh -c script` child whose stdout goes to `root/<out>` (when given). */
 async function startWithChild(

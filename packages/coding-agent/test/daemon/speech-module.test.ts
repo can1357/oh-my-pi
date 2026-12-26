@@ -62,11 +62,12 @@ describe("daemon speech module", () => {
 		logPath = path.join(tempDir, "frames.jsonl");
 	});
 
+	// dispose() waits up to 10 s for the daemon to exit; without --timeout, Bun gives a hook only 5 s.
 	afterEach(async () => {
 		for (const tunnel of tunnels.splice(0)) tunnel.close();
 		await daemon.dispose();
 		await fs.rm(tempDir, { recursive: true, force: true });
-	});
+	}, 15_000);
 
 	/** Start the isolated daemon, open the speech unit `key`, and return a way to attach tunnels to it. */
 	async function openSpeech(key: string): Promise<() => Promise<SpeechTunnel>> {

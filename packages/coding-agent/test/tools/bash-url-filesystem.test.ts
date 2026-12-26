@@ -206,6 +206,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 		expect(await listingError(id)).toContain("No streams kept:");
 	});
 
+	// dispose() at the end can wait up to 10 s for the daemon to exit, on top of a body that takes a few seconds.
 	it("omits ambiguous job and service IDs from proc:// shell traversal", async () => {
 		cfgLaunchEnabled.override(session.settings, true);
 		const daemon = await IsolatedDaemon.create();
@@ -242,7 +243,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 		} finally {
 			await daemon.dispose();
 		}
-	});
+	}, 30_000);
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
 		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });

@@ -59,11 +59,13 @@ const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let agentDir: TempDir;
 let tempDir: TempDir;
 // Session ownership is a daemon lease; this process and every holder share one isolated daemon.
-let daemon: IsolatedDaemon;
+let daemon: IsolatedDaemon | undefined;
+// IsolatedDaemon.running() starts a real daemon process, which can outlast Bun's 5 s hook default under load.
 beforeAll(async () => {
 	daemon = await IsolatedDaemon.running();
-});
-afterAll(() => daemon.dispose());
+}, 30_000);
+// dispose() waits up to 10 s for the daemon to exit; without --timeout, Bun gives a hook only 5 s.
+afterAll(() => daemon?.dispose(), 15_000);
 
 beforeEach(() => {
 	agentDir = TempDir.createSync("omp-resume-continuation-agent-");

@@ -203,6 +203,8 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	expect(getRow(composer, "SELECT project,value FROM entries")).toEqual({ project: newCwd, value: "preferences" });
 });
 
+// TestDaemon's dispose() at the end can wait about 21 s (a 5 s hello, the shutdown, a 5 s exit race and a 10 s sweep
+// of leftover processes), on top of a body that takes a few seconds.
 test("refuses a move when another operation holds a journal but cannot pause it", async () => {
 	const id = crypto.randomUUID();
 	const journal = sessionFile(source, id);
@@ -228,8 +230,10 @@ test("refuses a move when another operation holds a journal but cannot pause it"
 	} finally {
 		await daemon.dispose();
 	}
-});
+}, 30_000);
 
+// TestDaemon's dispose() at the end can wait about 21 s (a 5 s hello, the shutdown, a 5 s exit race and a 10 s sweep
+// of leftover processes), on top of a body that takes a few seconds.
 test("a reachable daemon rejecting the move client is not an offline move", async () => {
 	const { daemon } = await TestDaemon.start();
 	daemonDir = daemon.dir;
@@ -247,7 +251,7 @@ test("a reachable daemon rejecting the move client is not an offline move", asyn
 	} finally {
 		await daemon.dispose();
 	}
-});
+}, 30_000);
 
 test("a live RPC host keeps its session and writes the next turn only at the moved path", async () => {
 	const { daemon } = await TestDaemon.start();

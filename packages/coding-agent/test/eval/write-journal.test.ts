@@ -59,11 +59,13 @@ describe("eval write() journaling", () => {
 		for (const cleanup of cleanups.splice(0)) await cleanup();
 		await cleanupTempDirs();
 	});
+	// Closing the JS contexts and Python kernels can take about 5 s, then dispose() waits up to 10 s for the daemon to
+	// exit. Without --timeout, Bun gives a hook only 5 s; 30 s also keeps CI's --timeout=30000.
 	afterAll(async () => {
 		await disposeAllVmContexts();
 		await disposeAllKernelSessions();
 		await daemon?.dispose();
-	});
+	}, 30_000);
 
 	for (const language of ["js", "py"] as const) {
 		it.skipIf(language === "py" && !PY_KERNEL)(

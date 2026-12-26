@@ -11,9 +11,10 @@ beforeEach(async () => {
 	harness = await IsolatedDaemon.create();
 });
 
+// dispose() waits up to 10 s for the daemon to exit; without --timeout, Bun gives a hook only 5 s.
 afterEach(async () => {
 	await harness.dispose();
-});
+}, 15_000);
 
 describe("claimDaemonLaunch", () => {
 	it("admits one of many concurrent launchers", async () => {

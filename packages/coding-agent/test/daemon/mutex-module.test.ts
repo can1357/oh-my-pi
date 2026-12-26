@@ -113,9 +113,10 @@ describe("hint single-flight through the daemon", () => {
 		harness = await IsolatedDaemon.create();
 	});
 
+	// dispose() waits up to 10 s for the daemon to exit; without --timeout, Bun gives a hook only 5 s.
 	afterEach(async () => {
 		await harness.dispose();
-	});
+	}, 15_000);
 
 	it("asks the model once per hint when two processes condense the same hints at once", async () => {
 		// Up before either child dials, so neither goes ahead without it.
