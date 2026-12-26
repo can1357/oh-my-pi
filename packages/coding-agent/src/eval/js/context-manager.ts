@@ -129,6 +129,8 @@ interface PendingRun {
 	toolSession: ToolSession;
 	/** The cell's `timeout` in ms, handed to prelude calls as their default budget. */
 	cellTimeoutMs?: number;
+	/** Readiness waiter captured at cell start for internal-URL schemes with pending copies. */
+	awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 	resolve(value: { value: unknown }): void;
 	reject(error: Error): void;
 	toolCalls: Map<string, BridgeCall>;
@@ -222,6 +224,8 @@ export async function executeInVmContext(options: {
 	cwd: string;
 	session: ToolSession;
 	localRoots?: Record<string, string>;
+	pendingUrlRoots?: readonly string[];
+	awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 	/** Selected package directory consulted only after the importing file's project. */
 	packageRoot?: string;
 	/** Model-visible description of the selected package environment. */
@@ -247,6 +251,7 @@ export async function executeInVmContext(options: {
 			cwd: options.cwd,
 			sessionId: options.sessionId,
 			localRoots: options.localRoots,
+			pendingUrlRoots: options.pendingUrlRoots,
 			packageRoot: options.packageRoot,
 			packageEnvironment: options.packageEnvironment,
 		},
@@ -557,6 +562,8 @@ async function runOnce(
 		cwd: string;
 		session: ToolSession;
 		localRoots?: Record<string, string>;
+		pendingUrlRoots?: readonly string[];
+		awaitUrlRoot?: (scheme: string, signal?: AbortSignal) => Promise<string>;
 		packageRoot?: string;
 		packageEnvironment?: string;
 		code: string;
@@ -573,6 +580,7 @@ async function runOnce(
 		runState: options.runState,
 		toolSession: options.session,
 		cellTimeoutMs: options.timeoutMs ?? 0,
+		awaitUrlRoot: options.awaitUrlRoot,
 		resolve,
 		reject,
 		toolCalls: new Map(),
@@ -622,6 +630,7 @@ async function runOnce(
 			cwd: options.cwd,
 			sessionId: options.sessionId,
 			localRoots: options.localRoots,
+			pendingUrlRoots: options.pendingUrlRoots,
 			preludes: javascriptPreludeSources(options.session),
 			packageRoot: session.packageRoot,
 			packageEnvironment: session.packageEnvironment,
@@ -871,6 +880,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			parentToolCallId: pending.runState.parentToolCallId,
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
+			awaitUrlRoot: pending.awaitUrlRoot,
 			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
 			touchLog: pending.runState.touchLog,

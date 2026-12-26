@@ -16,6 +16,8 @@ export interface SessionSnapshot {
 	 * accept `local://…` paths instead of writing a literal `local:/` directory.
 	 */
 	localRoots?: Record<string, string>;
+	/** Schemes whose helper `read()`/`write()` must await `__url_root__` before touching disk. */
+	pendingUrlRoots?: readonly string[];
 	/** Enabled host-capability snippets projected for this JavaScript cell. */
 	preludes?: EvalPreludeSource[];
 	/** Selected package directory consulted only after the importing file's project. */

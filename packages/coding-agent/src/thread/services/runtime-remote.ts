@@ -52,6 +52,7 @@ export type ArtifactManagerProtocol = {
 	allocatePath: RpcMethod<[], { id: string; path: string }>;
 	exists: RpcMethod<[id: string], boolean>;
 	getPath: RpcMethod<[id: string], string | null>;
+	ready: RpcMethod<[], void>;
 };
 
 /** Protocol of kind {@link AGENT_STORAGE_KIND}. */
@@ -228,7 +229,7 @@ export class RemoteEventBus extends EventBus {
 
 /** Worker-side {@link ArtifactManagerApi}: ids and paths come from main; content is written here. */
 export class RemoteArtifactManager
-	extends remoteClass<ArtifactManagerProtocol>()({ exists: "call", getPath: "call" })
+	extends remoteClass<ArtifactManagerProtocol>()({ exists: "call", getPath: "call", ready: "call" })
 	implements ArtifactManagerApi
 {
 	readonly #remote: RemoteObject<ArtifactManagerProtocol>;
