@@ -2027,6 +2027,7 @@ export class TurnRecovery {
 
 		const id = AIError.classifyMessage({
 			api: activeModel.api,
+			provider: activeModel.provider,
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,

@@ -300,6 +300,53 @@ describe("error-id classification", () => {
 		expect(AIError.isAuthRetryableError(typedError)).toBe(true);
 	});
 
+	it("enforces provider and 403 guards for Anthropic permission_error account-policy classification", async () => {
+		const captured = {
+			status: 403,
+			bodyText: '{"error":{"message":"Access denied","type":"permission_error"}}',
+			bodyJson: { error: { message: "Access denied", type: "permission_error" } },
+		};
+		const openaiError = new AIError.OpenAIHttpError("403 Access denied", captured, "permission_error");
+		const finalizedOpenAI = await AIError.finalize(openaiError, {
+			api: "openai-responses",
+			provider: "openai",
+			capturedErrorResponse: captured,
+		});
+		expect(AIError.is(finalizedOpenAI.id, AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.is(finalizedOpenAI.id, AIError.Flag.AuthFailed)).toBe(true);
+		expect(AIError.isAccountPolicyError(openaiError, "openai-responses", "openai")).toBe(false);
+
+		const openaiMessage = message({
+			api: "openai-responses",
+			provider: "openai",
+			errorStatus: 403,
+			errorMessage: `403 ${captured.bodyText}`,
+		});
+		expect(AIError.is(AIError.classifyMessage(openaiMessage), AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.isAccountPolicyError({ ...openaiMessage, errorId: undefined })).toBe(false);
+
+		const badRequest = new AIError.ProviderHttpError("Bad request", 400, { code: "permission_error" });
+		expect(AIError.isAccountPolicyError(badRequest)).toBe(false);
+		expect(AIError.isAccountPolicyError(badRequest, "anthropic-messages", "anthropic")).toBe(false);
+		expect(AIError.isAuthRetryableError(badRequest)).toBe(false);
+		expect(AIError.is(AIError.classify({ code: "permission_error", status: 400 }), AIError.Flag.AccountPolicy)).toBe(
+			false,
+		);
+		expect(
+			AIError.is(
+				AIError.classify({ code: "permission_error", status: 403 }, "openai-responses", "openai"),
+				AIError.Flag.AccountPolicy,
+			),
+		).toBe(false);
+
+		const captured500 = await AIError.finalize(new Error("permission_error"), {
+			api: "anthropic-messages",
+			provider: "anthropic",
+			capturedErrorResponse: { status: 500, bodyText: "permission_error" },
+		});
+		expect(AIError.is(captured500.id, AIError.Flag.AccountPolicy)).toBe(false);
+	});
+
 	it("classifies only Cursor plan-gate resource exhaustion as account policy", () => {
 		for (const errorMessage of [
 			'Connect error resource_exhausted: Error [details: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Named models unavailable","detail":"Free plans can only use Auto."}}]',

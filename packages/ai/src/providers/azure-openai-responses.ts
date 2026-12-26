@@ -220,7 +220,12 @@ const streamAzureOpenAIResponsesOnce = (
 
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
-			const result = await AIError.finalize(error, { api: model.api, abortTracker, rawRequestDump });
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				provider: model.provider,
+				abortTracker,
+				rawRequestDump,
+			});
 			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();

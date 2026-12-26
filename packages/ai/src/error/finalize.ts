@@ -15,7 +15,7 @@ import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 export interface FinalizeOptions {
 	/** Wire API, for api-specific text classification (e.g. stale-responses items). */
 	api?: Api;
-	/** Provider id; forwarded to the message formatter for copilot rewrites. */
+	/** Provider id; forwarded to error classification and the message formatter for copilot rewrites. */
 	provider?: string;
 	/** Requested model id; paired with provider for model-entitlement classification. */
 	model?: string;
@@ -93,7 +93,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		api: opts.api,
 		provider: opts.provider,
 		model: opts.model,
-		errorId: classify(classificationError, opts.api),
+		errorId: classify(classificationError, opts.api, opts.provider),
 		errorMessage: message,
 		errorStatus: currentStatus,
 	});

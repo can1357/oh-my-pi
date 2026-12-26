@@ -2335,12 +2335,13 @@ export class SessionAdvisors {
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
 					api: currentModel.api,
+					provider: currentModel.provider,
 					errorId: assistantFailure.errorId,
 					errorMessage: message,
 					errorStatus: assistantFailure.errorStatus,
 					errorRequiresCompaction: assistantFailure.errorRequiresCompaction,
 				})
-			: AIError.classify(error, currentModel.api);
+			: AIError.classify(error, currentModel.api, currentModel.provider);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = currentModel.contextWindow ?? 0;

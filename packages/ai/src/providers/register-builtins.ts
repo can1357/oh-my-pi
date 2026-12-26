@@ -180,7 +180,7 @@ function createProviderStreamError<TApi extends Api>(
 ): AssistantMessage {
 	const abortReason = stopReason === "aborted" ? AIError.callerAbortReason(callerSignal) : undefined;
 	let errorId: number | undefined;
-	if (stopReason === "error") errorId = AIError.classify(error, model.api) || undefined;
+	if (stopReason === "error") errorId = AIError.classify(error, model.api, model.provider) || undefined;
 	else
 		errorId =
 			AIError.classify(callerSignal?.reason) || (abortReason ? undefined : AIError.create(AIError.Flag.Abort));

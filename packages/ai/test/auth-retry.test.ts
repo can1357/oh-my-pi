@@ -387,7 +387,7 @@ describe("withOAuthAccess", () => {
 	});
 
 	it("propagates non-auth errors immediately and surfaces the last auth error when exhausted", async () => {
-		for (const error of [new Error("syntax error"), authError()]) {
+		for (const error of [new Error("syntax error"), new Error("permission_error"), authError()]) {
 			const { pending, attempts } = attempt(fakeStorage({ initial: stale }), [error]);
 			await expect(pending).rejects.toBe(error);
 			expect(attempts).toEqual(["stale"]);

@@ -1207,7 +1207,12 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					diagnostics = `\n[thinking-diag] ${JSON.stringify(thinkingBlocks)}`;
 				}
 			}
-			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				provider: model.provider,
+				signal: options.signal,
+				rawRequestDump,
+			});
 			const contextWindow = model.contextWindow ?? 0;
 			// Converse uses the same diagnostic for unrelated validation failures. Only
 			// turn it into a compaction signal on an opted-in model near its effective window.
