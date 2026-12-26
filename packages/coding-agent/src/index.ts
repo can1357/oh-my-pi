@@ -50,7 +50,7 @@ export * from "./ui/theme/service";
 export * from "./sdk";
 export * from "./session/agent-session";
 // Auth and model registry
-export * from "./auto-thinking/classifier";
+export * from "./auto-thinking/resolver";
 export * from "./session/auth-storage";
 export * from "./session/indexed-session-storage";
 export * from "./session/messages";
