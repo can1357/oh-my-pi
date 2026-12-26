@@ -325,6 +325,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 			return editorAreaDialog;
 		}),
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
+		refusePickerOverDialog: vi.fn(() => false),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
 		syncComposerState: vi.fn(),

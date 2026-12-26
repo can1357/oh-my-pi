@@ -47,6 +47,7 @@ describe("SelectorController.showHistorySearch", () => {
 		const ctx = {
 			historyStorage: storage,
 			editorAreaDialogOpen: () => false,
+			refusePickerOverDialog: () => false,
 			composer,
 			promptPasteTarget: prompt,
 			shell: { focused: () => (focusedPrompt ? promptNode : null) },

@@ -213,6 +213,8 @@ export class ExtensionUiController {
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
+	/** The last dialog that waited for an answer in the composer's place; see `refusePickerOverDialog`. */
+	#editorAreaDialog: OverlayHandle | undefined;
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
@@ -1530,10 +1532,23 @@ export class ExtensionUiController {
 		return typeof result.value === "string" ? { kind: "answered", value: result.value } : { kind: "cancelled" };
 	}
 
-	/** A dialog in the composer's place, the link browser closed first. */
+	/** A dialog that waits for the user's answer in the composer's place, the link browser closed first. */
 	#showEditorAreaDialog(view: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.ctx.closeLinkBrowser();
-		return this.ctx.showEditorAreaDialog(view, options);
+		this.#editorAreaDialog = this.ctx.showEditorAreaDialog(view, options);
+		return this.#editorAreaDialog;
+	}
+
+	/**
+	 * Whether a dialog here holds the composer's place, which a picker must then leave alone (the user is told
+	 * why): taking it would drop the dialog unanswered, and every later dialog and approval would wait unseen
+	 * behind it. Asks and approvals have their own place, so a picker may open under those; nothing queues
+	 * behind a `ctx.ui.custom` view, so a picker may replace one.
+	 */
+	refusePickerOverDialog(): boolean {
+		if (!this.#editorAreaDialog || this.#editorAreaDialog.closed) return false;
+		this.ctx.showStatus("Answer or cancel the open dialog first");
+		return true;
 	}
 
 	/**
@@ -1773,7 +1788,8 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
+					this.ctx.closeLinkBrowser();
+					handle = this.ctx.showEditorAreaDialog(view, { focus: ownKeys });
 					return;
 				}
 				const fullscreen = options.fullscreen === true;

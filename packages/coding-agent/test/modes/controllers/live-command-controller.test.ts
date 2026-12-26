@@ -25,6 +25,7 @@ function createContext(settings: Record<string, unknown> = {}) {
 		keybindings: { keysFor: vi.fn(() => ["ctrl+l"]) },
 		session: {},
 		extractAssistantText: vi.fn(() => ""),
+		refusePickerOverDialog: () => false,
 		showEditorAreaDialog: (factory: () => JSXNode) => {
 			const handle = shell.overlays.show(factory);
 			dialogs.push(handle);

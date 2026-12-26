@@ -468,6 +468,7 @@ export class SelectorController {
 	 * does on a click outside it, instead of staying open where Esc no longer reaches it.
 	 */
 	#showInEditorArea(build: (done: () => void) => JSXNode, focus: OverlayOptions["focus"] = pickerFocus): void {
+		if (this.ctx.refusePickerOverDialog()) return;
 		const done = (): void => handle.close();
 		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus, onClose: () => stopDismiss() });
 		const { shell, composer } = this.ctx;
@@ -2572,6 +2573,7 @@ export class SelectorController {
 	 */
 	async #handleOAuthLogin(providerId: string): Promise<boolean> {
 		const { getOAuthCredentialProvider, getOAuthProviders, PASTE_CODE_LOGIN_PROVIDERS } = await loadProviderAuthUi();
+		if (this.ctx.refusePickerOverDialog()) return false;
 		const provider = getOAuthProviders().find(candidate => candidate.id === providerId);
 		this.ctx.showStatus(provider ? `Starting sign-in: ${provider.name}…` : "Starting sign-in…");
 		const useManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(providerId);

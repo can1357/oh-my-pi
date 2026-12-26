@@ -1143,7 +1143,8 @@ export interface ExtensionContext {
 	/**
 	 * Start a live voice session (`live.provider`) bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
-	 * normal turns of this session. Rejects while another live session is active.
+	 * normal turns of this session. Rejects while another live session is active, and while a `select`, `confirm`,
+	 * `input` or `editor` dialog or an ask's answer editor waits for the user.
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
 	 */
 	startLive?(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
