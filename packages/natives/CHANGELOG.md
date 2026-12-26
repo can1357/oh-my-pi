@@ -6,6 +6,7 @@
 
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- Fixed `computer` shortcuts on Windows under other keyboard layouts: `ctrl+c` no longer fails on Russian, Greek, Hebrew or Arabic, and `ctrl+/` on Hebrew no longer arrives as Ctrl+Q ([#24475](https://github.com/can1357/oh-my-pi/pull/24475) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
