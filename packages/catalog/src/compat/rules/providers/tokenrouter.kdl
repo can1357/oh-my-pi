@@ -1,0 +1,11 @@
+// Provider-wire compat and catalog entry for "tokenrouter": an OpenAI-compatible
+// multi-model gateway at https://api.tokenrouter.com/v1.
+// Docs: https://www.tokenrouter.com/docs
+
+provider "tokenrouter" {
+	default-model "openai/gpt-6-sol"
+	env "TOKENROUTER_API_KEY"
+	base-url "https://api.tokenrouter.com/v1"
+	dynamic-models-authoritative #true
+	discovery label="TokenRouter"
+}

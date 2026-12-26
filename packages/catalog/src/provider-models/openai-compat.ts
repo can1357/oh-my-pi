@@ -6388,3 +6388,37 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 		},
 	});
 }
+
+// ---------------------------------------------------------------------------
+// TokenRouter
+// ---------------------------------------------------------------------------
+
+function isTokenRouterOpenAIChatEntry(entry: Record<string, unknown>): boolean {
+	const endpoints = entry.supported_endpoint_types;
+	if (!Array.isArray(endpoints)) return true;
+	return endpoints.includes("openai");
+}
+
+/**
+ * TokenRouter model manager: OpenAI-compatible chat completions at
+ * `https://api.tokenrouter.com/v1`. `/v1/models` requires Bearer auth and
+ * returns `supported_endpoint_types` per model; keep only models supporting the
+ * `"openai"` chat-completions endpoint (excluding Responses-only, Anthropic-only,
+ * Gemini-only, video, image, embedding, audio, and system-one rows).
+ */
+export function tokenRouterModelManagerOptions(
+	config?: SimpleProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("tokenrouter")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "tokenrouter",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("tokenrouter", { baseUrl: config?.baseUrl ?? defaultBaseUrl }),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) => isTokenRouterOpenAIChatEntry(entry) && !isExcludedModel("tokenrouter", model.id),
+		mapModel: mapWithBundledReference,
+	});
+}
