@@ -1748,3 +1748,15 @@ Use the right surface:
 - **Custom-tools** (`src/extensibility/custom-tools/*`): tool-focused modules; when loaded alongside extensions they are adapted and still pass through extension interception wrappers.
 
 If you need one package that owns policy, tools, command UX, and rendering together, use extensions.
+
+## Policy guardrail example
+
+[`examples/extensions/kaizen-guardrail.ts`](../packages/coding-agent/examples/extensions/kaizen-guardrail.ts) shows an end-to-end policy extension:
+
+- `before_agent_start` appends a short policy to `event.systemPrompt` for the main session and every subagent (`{ systemPrompt: string[] }`).
+- `tool_call` blocks obvious verification shortcuts (`git --no-verify`, `#[ignore]`, `.skip(` …) and can ask a TypeSafe System One battery about the command or the edit. A battery is one request with several `Noul` questions over the same `state`; each answer is a probability in `[0, 1]`, routed by two thresholds (review `0.35`, block `0.70`).
+- `tool_result` keeps the last error and the last commands with their exit codes, so the next edit and the final report are judged with real context.
+- `session_stop` (main session only) assesses the final report against the owner's prompts and the execution evidence, blocking once per turn and then degrading to an advisory continuation.
+- Decisions are logged (masked) and the TypeSafe responses are cached by `hash(model + masked state + questions)`.
+
+The event payloads used above match `ToolCallEvent`, `ToolResultEvent`, `BeforeAgentStartEvent` and `SessionStopEventResult`; run the example with `omp -p -e packages/coding-agent/examples/extensions/kaizen-guardrail.ts "…"` and a `TYPESAFE_API_KEY` in the environment.
