@@ -45,6 +45,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- Fixed the eval state reminder listing a released Python or JavaScript kernel as alive after `/new` then `/resume` ([#24024](https://github.com/can1357/oh-my-pi/issues/24024), [#24117](https://github.com/can1357/oh-my-pi/pull/24117) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
