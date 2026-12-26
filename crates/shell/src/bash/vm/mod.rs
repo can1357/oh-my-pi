@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 /// zsh/newuser's startup check, for the process shell's startup files.
 pub use self::builtins::zsh_mod_newuser::startup_scripts as newuser_startup_scripts;
+pub(crate) use self::probe::path_separator;
 pub use self::{
 	api::ShellApi,
 	arith::Cache as ArithCache,
