@@ -1,0 +1,10 @@
+auth "bitdeer" {
+	name "Bitdeer AI"
+	login "api-key" {
+		auth-url "https://www.bitdeer.ai/en/model/apikeys"
+		instructions "Create an API key in the Bitdeer AI console (Models → API Keys) and paste it here"
+		prompt "Paste your Bitdeer AI API key" placeholder="..."
+		// `/v1/models` answers 401 to a missing or wrong key, so validation spends no tokens.
+		validate "models-endpoint" label="Bitdeer AI" url="https://api-inference.bitdeer.ai/v1/models"
+	}
+}

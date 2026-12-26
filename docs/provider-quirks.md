@@ -2594,6 +2594,26 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Modalities**: image input follows Scaleway's model table: DeepSeek V4.1 Flash, Qwen 3.8/3.6/3.5, Gemma 4, Mistral Medium 3.5, and Mistral Small 3.2 take images; GLM, DeepSeek V4 Flash 0731, Qwen3 235B Instruct, and Llama 3.3 are text-only.
 - Runtime manager: `scalewayModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## Bitdeer AI (`bitdeer`)
+
+### Special casings
+- Chat uses `openai-completions` at `https://api-inference.bitdeer.ai/v1`. `/v1/models` rows carry only ids, so names, prices, limits and modalities come from the authored seed in `packages/catalog/src/compat/rules/providers/bitdeer.kdl` (`bundle="always" precedence="seed"`). The live roster is authoritative (`dynamic-models-authoritative`), so models Bitdeer retires drop out.
+- Bitdeer also publishes embedding, rerank, image and decision models; exclusions in `runtime/behavior.kdl` keep them out of the chat model list.
+- Prices are the discounted rates on Bitdeer's pricing page as of 2026-12-25. The model pages give no end date for the discounts, and `/v1/models` carries no prices, so the seed needs an edit when they change.
+- Nemotron 3.5 Super VL is seeded with a 131,072-token output cap, the top of its `max_tokens` range. Its page lists 1,048,576, the whole context window.
+
+### Auth & usage
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/bitdeer.kdl`. Environment key: `BITDEER_API_KEY`. `/v1/models` answers 401 to a wrong key, so login validates there without spending tokens.
+
+### Catalog model handling
+- **Provider entry (`bitdeer`)**: default model `zai-org/GLM-5.3`.
+- **Thinking controls** (from the model pages, 2026-12-25), sent as `reasoning_effort`:
+  - GLM 5.3, 5.3 Flash and 5.4: low/high/max. The pages report that reasoning cannot be disabled, and GLM 5.3 answers `none` with a 400 (verified live 2026-12-25), so off sends the lowest tier.
+  - DeepSeek V4.1 Flash 1017 and 1214: low/high/max; off sends `none`.
+  - Qwen 3.8 27B: low/medium/xhigh; Qwen4 35B A3B: low/high/xhigh; off sends `none`.
+  - Nemotron 3.5 Super VL: no effort levels listed, so the ladder is a single `high` tier; off sends `none`.
+- Runtime manager: `bitdeerModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
 ## Sarvam (`sarvam`)
 
 ### Special casings

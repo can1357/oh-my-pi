@@ -5947,6 +5947,20 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
+/** Bitdeer: id-only `/v1/models` rows merged onto the authored KDL seed; a successful fetch is the complete roster. */
+export function bitdeerModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "bitdeer",
+		defaultBaseUrl: "https://api-inference.bitdeer.ai/v1",
+		config,
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (_entry, model) => !isExcludedModel("bitdeer", model.id),
+		mapModel: mapWithBundledReference,
+	});
+}
+
 /** Verda: authoritative per-project roster; the KDL seed is each live row's reference. */
 export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("verda")!;
