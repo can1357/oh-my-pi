@@ -42,8 +42,8 @@ provider "stencil" {
 	// The Messages route serves Claude's 5-minute cache and takes the
 	// `max_tokens: 0` pre-warm, which reads the entry and bills no output. The
 	// OpenAI wires have no such request: a refresh there is a full generation.
-	class "anthropic" {
-		on-api "anthropic-messages" {
+	on-api "anthropic-messages" {
+		models "anthropic/claude-*" {
 			prompt-cache {
 				short 300
 			}
