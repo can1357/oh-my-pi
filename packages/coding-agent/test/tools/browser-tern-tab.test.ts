@@ -215,6 +215,84 @@ describe("TernTab", () => {
 		expect(fake.requests.find(request => request.op.op === "nav")?.op).toMatchObject({ go: "reload", block: 7 });
 		expect(opsOf(fake)).not.toContain("goto");
 	});
+	it("ends a reload of a page whose requests outgrow the event log", async () => {
+		const requests = Array.from({ length: 4_100 }, (_, id) => ({ type: "requestFinished", id }));
+		const fake = await startPage({
+			eventBatches: [
+				[],
+				[],
+				[{ type: "committed", url: "https://example.test/" }, ...requests],
+				[{ type: "loaded" }],
+			],
+		});
+		const tab = await openTab(fake);
+		await tab.readyInfo();
+		await tab.goto("https://example.test");
+		expect(tab.url()).toBe("https://example.test/");
+	});
+
+	it("does not take the load of the page a goto leaves for the new page's", async () => {
+		// An unfinished frame is cut off as its page is left, so that page loads now, under the new address.
+		const next = `${URL}next`;
+		const log: Record<string, unknown>[] = [...BLANK_LOAD];
+		const arrival = [
+			{ type: "committed", url: next },
+			{ type: "loaded", url: next },
+		];
+		const fake = await startFakeDaemon((op): FakeAnswer => {
+			if (op.op === "open") return OPEN;
+			if (op.op === "eval") return { ok: { value: "interactive" } };
+			if (op.op === "state") return { ok: { url: URL, loading: true, width: 800, height: 600 } };
+			if (op.op === "goto") {
+				if (op.url === next) log.push({ type: "url", url: next }, { type: "loaded", url: next });
+				else log.push({ type: "committed", url: URL });
+			}
+			if (op.op !== "events") return { ok: {} };
+			const after = Number(op.after ?? 0);
+			if (after === log.length && log.at(-1)?.url === next) log.push(...arrival.splice(0, 1));
+			const events = log.map((event, index) => ({ seq: index + 1, ...event })).slice(after);
+			return { ok: { events, next: log.length, dropped: 0 } };
+		});
+		daemon = fake;
+		const tab = await openTab(fake, { url: URL, waitUntil: "domcontentloaded" });
+		await tab.goto(next);
+		expect(arrival).toEqual([]);
+	});
+
+	it.each(["event", "state"])("does not take a load its page's redirect cut off, by its %s", async route => {
+		const next = `${URL}next`;
+		const log: Record<string, unknown>[] = [...BLANK_LOAD];
+		const arrival = [
+			{ type: "request", url: next, id: 2, main: true },
+			{ type: "committed", url: next },
+			{ type: "loaded", url: next },
+		];
+		let redirecting = false;
+		const fake = await startFakeDaemon(
+			(op): FakeAnswer => {
+				if (op.op === "open") return OPEN;
+				if (op.op === "goto") {
+					log.push({ type: "committed", url: URL });
+					if (route === "event") log.push({ type: "requestFailed", id: 1 }, { type: "loaded", url: URL });
+					redirecting = route === "event";
+				}
+				if (op.op === "state") {
+					const stopped = route === "state" && log.at(-1)?.url === URL;
+					redirecting ||= stopped;
+					return { ok: { url: URL, loading: !stopped, width: 800, height: 600 } };
+				}
+				if (op.op !== "events") return { ok: {} };
+				const after = Number(op.after ?? 0);
+				if (redirecting && after === log.length) log.push(...arrival.splice(0, 1));
+				const events = log.map((event, index) => ({ seq: index + 1, ...event })).slice(after);
+				return { ok: { events, next: log.length, dropped: 0 } };
+			},
+			{ welcome: { ops: ["browser", "network"] } },
+		);
+		daemon = fake;
+		await openTab(fake, { url: URL });
+		expect(arrival).toEqual([]);
+	});
 
 	it("fails a navigation Tern reports as failed", async () => {
 		const fake = await startPage({
