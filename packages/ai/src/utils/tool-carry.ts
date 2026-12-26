@@ -48,12 +48,19 @@ export function carriesToolChanges(model: Model): boolean {
 }
 
 /**
- * The catalog's `tool-redefinition` for `model` where it carries tool changes, at the provider's own
- * endpoint: a proxy could drop the new definition with a 200 and leave the model on the old one,
- * which no rejection latch would notice.
+ * The catalog's `tool-redefinition` for `model` where it carries tool changes and the request reaches the
+ * provider's own endpoint: a proxy could drop the new definition with a 200 and leave the model on the old
+ * one, which no rejection latch would notice. Configuring a proxy to take tool changes
+ * ({@link sendsAnthropicToolChanges}) vouches for references only, not for definitions.
  */
 export function toolRedefinition(model: Model): "any" | "added" | undefined {
-	if (!carriesToolChanges(model) || (model.baseUrl && !isCatalogEndpointUrl(model, model.baseUrl))) return undefined;
+	if (!carriesToolChanges(model)) return undefined;
+	const ownEndpoint =
+		// `ANTHROPIC_BASE_URL` or Foundry can reroute the `anthropic` provider away from its `baseUrl`.
+		model.provider === "anthropic"
+			? reachesOfficialEndpoint(model)
+			: !model.baseUrl || isCatalogEndpointUrl(model, model.baseUrl);
+	if (!ownEndpoint) return undefined;
 	return (model.compat as { toolRedefinition?: "any" | "added" } | undefined)?.toolRedefinition;
 }
 

@@ -1634,9 +1634,7 @@ const streamAnthropicOnce = (
 			);
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
-			// A reroute to another endpoint keeps the model's compat: hold it to the same rule as `toolRedefinition`.
-			let disableInlineTools =
-				(providerSessionState?.inlineToolsUnsupported ?? false) || !isOfficialAnthropicApiUrl(baseUrl);
+			let disableInlineTools = providerSessionState?.inlineToolsUnsupported ?? false;
 			let dropFastMode = providerSessionState?.fastModeDisabled ?? false;
 			let forceDemoteUnsignedThinking = providerSessionState?.replayUnsignedThinkingDisabled ?? false;
 			let droppedAllThinkingForSignature = providerSessionState?.thinkingReplayDisabled ?? false;
@@ -3923,6 +3921,34 @@ function searchedToolNames(messages: readonly AnthropicMessageParam[]): Set<stri
 }
 
 /**
+ * `tools` with the definitions a caller's own tool changes carry, for a request that cannot send them by value:
+ * the latest one replaces the declared tool of that name, and a tool only the changes define is added deferred,
+ * since the change that adds it is what makes it active.
+ */
+function declareCallerDefinitions(tools: Tool[] | undefined, messages: readonly Message[]): Tool[] | undefined {
+	let definitions: Map<string, Tool> | undefined;
+	for (const message of messages) {
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
+		for (const change of message.providerPayload.toolChanges ?? []) {
+			if (change.type !== "tool_addition" || !change.definition) continue;
+			definitions ??= new Map();
+			definitions.set(change.name, change.definition);
+		}
+	}
+	if (!definitions) return tools;
+	const declared: Tool[] = [];
+	for (const tool of tools ?? []) {
+		const definition = definitions.get(tool.name);
+		definitions.delete(tool.name);
+		declared.push(definition ? { ...definition, deferLoading: tool.deferLoading } : tool);
+	}
+	// The API rejects a declaration whose tools are all deferred.
+	const deferLoading = declared.some(tool => !tool.deferLoading) || undefined;
+	for (const definition of definitions.values()) declared.push({ ...definition, deferLoading });
+	return declared;
+}
+
+/**
  * The plain list for a request that sends no tool-change blocks. Without changes a caller wrote itself (an
  * Anthropic Messages client of the auth gateway) it is `tools` as declared, deferred ones included: a tool search
  * can still find those. With changes it is the tools they and the deferrals leave active, in declaration order.
@@ -4339,10 +4365,21 @@ function buildParams(
 		effectiveBaseUrl,
 		claudeCodeTurn,
 	} = buildOptions;
-	// A session-learned unsigned-thinking demotion, without mutating the shared model.
+	const definesInline = toolRedefinition(model) === "any" && !disableInlineTools;
+	// What this request may replay, without mutating the shared model: a session-learned unsigned-thinking
+	// demotion, and tool definitions only where the endpoint takes them.
+	const demotesUnsignedThinking = forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking;
+	const dropsDefinitions = !definesInline && model.compat.toolRedefinition !== undefined;
 	const effectiveModel =
-		forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking
-			? { ...model, compat: { ...model.compat, replayUnsignedThinking: false } }
+		demotesUnsignedThinking || dropsDefinitions
+			? {
+					...model,
+					compat: {
+						...model.compat,
+						...(demotesUnsignedThinking && { replayUnsignedThinking: false }),
+						...(dropsDefinitions && { toolRedefinition: undefined }),
+					},
+				}
 			: model;
 	const resolvedCacheControl = dropCacheControl
 		? undefined
@@ -4380,7 +4417,7 @@ function buildParams(
 				context,
 				records,
 				model.compat.supportsMidConversationToolChanges === true,
-				toolRedefinition(model) === "any" && !disableInlineTools,
+				definesInline,
 				!compactionRequest,
 				name =>
 					compactedDefinitions?.has(
@@ -4482,7 +4519,11 @@ function buildParams(
 		conversion,
 	);
 
-	if (toolPlan.tools && !model.compat.supportsMidConversationToolChanges) {
+	if (!suppressToolsForNone && !definesInline) {
+		toolPlan.tools = declareCallerDefinitions(toolPlan.tools, context.messages);
+	}
+	let foldedToNone = false;
+	if (toolPlan.tools?.length && !model.compat.supportsMidConversationToolChanges) {
 		toolPlan.tools = foldCallerToolChanges(
 			toolPlan.tools,
 			context.messages,
@@ -4491,6 +4532,7 @@ function buildParams(
 			name =>
 				encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, useUmansGatewayWebSearch),
 		);
+		foldedToNone = toolPlan.tools.length === 0;
 	}
 	const tools = suppressToolsForNone
 		? undefined
@@ -4594,7 +4636,6 @@ function buildParams(
 	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
 	// `tool_choice` without tools is a 400: folding the caller's removals can leave none.
-	const foldedToNone = !!context.tools?.length && toolPlan.tools?.length === 0;
 	const toolChoice = suppressToolsForNone || foldedToNone ? undefined : options?.toolChoice;
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
