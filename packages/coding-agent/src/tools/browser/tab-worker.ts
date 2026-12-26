@@ -1108,7 +1108,8 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
  * `tab.fill()`: focus, clear any existing value, then type, or set the value of a
  * colour, date, time or range input directly. `queryGuard` runs the handle's reads (`text()`, `value()`, …)
  * when they must not run under `guard`, which marks an action for the tab's next look. `notice` shows the caller a
- * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call.
+ * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call, and says when
+ * the page formatted the value.
  */
 export function toActionableHandle(
 	handle: ElementHandle,
@@ -1203,7 +1204,7 @@ export function toActionableHandle(
 					originals,
 					"handle.type()",
 					signal,
-					() => typeIntoElement(handle, text, "handle.type()", signal, options),
+					() => typeIntoElement(handle, text, "handle.type()", signal, options, notice),
 					invalidate,
 				),
 			),
@@ -1216,7 +1217,7 @@ export function toActionableHandle(
 					originals,
 					"handle.fill()",
 					signal,
-					() => fillViaHandle(handle, value, "handle.fill()", signal),
+					() => fillViaHandle(handle, value, "handle.fill()", signal, notice),
 					invalidate,
 				),
 			),
@@ -3450,8 +3451,9 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
+							const label = `tab.type(${JSON.stringify(selector)})`;
 							return reportFill(
-								await typeIntoElement(handle, text, `tab.type(${JSON.stringify(selector)})`, sig),
+								await typeIntoElement(handle, text, label, sig, undefined, notice => this.#notice(notice)),
 							);
 						} finally {
 							await disposeActionHandle(handle, sig);
@@ -3466,9 +3468,8 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							return reportFill(
-								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
-							);
+							const label = `tab.fill(${JSON.stringify(selector)})`;
+							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}

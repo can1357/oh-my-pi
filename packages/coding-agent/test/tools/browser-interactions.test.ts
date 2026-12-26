@@ -1125,6 +1125,127 @@ return {
 		});
 	}, 30_000);
 
+	test("accepts a value the page only formatted and says how to read it, but not one it changed", async () => {
+		// `data-to` is the script each field runs on its text (`v`) and digits (`d`) at every input.
+		const html = `<!doctype html>
+<input id="card" data-to="d.replace(/(.{4})(?=.)/g, '$1 ')">
+<input id="phone" type="tel" data-to="d.length > 6 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : d">
+<input id="date" data-to="d.replace(/^(..)(..)/, '$1.$2.')">
+<input id="dotted" type="tel" data-to="d.replace(/^(...)(...)/, '$1.$2.')">
+<input id="usd" data-to="'$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2 })">
+<input id="brl" data-to="Number(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })">
+<input id="code" data-to="v.toUpperCase()">
+<input id="mail" type="email" data-to="v.toLowerCase()">
+<input id="passport" data-to="v.replace(/^R(....)/, 'R $1 ')">
+<input id="cents" data-to="(Number(d) / 100).toFixed(2)">
+<input id="thousandths" data-to="(Number(d) / 1000).toFixed(3)">
+<input id="undotted" data-to="Number(d).toLocaleString('en-US')">
+<input id="points" data-to="d.replace(/^(.)(...)/, '$1.$2.')">
+<input id="commas" data-to="d.replace(/^(.)(...)/, '$1,$2,')">
+<input id="month" data-to="d.replace(/^(..)(..)/, '$1/$2/')">
+<input id="range" data-to="v.replaceAll('.', '-')">
+<input id="unsigned" data-to="v.replace('-', '')">
+<input id="negative" data-to="'(' + v + ')'">
+<input id="minus" data-to="v.replace('CHF', 'CHF-')">
+<input id="country" type="tel" data-to="'+' + d.replace(/^(..)/, '$1 ')">
+<input id="cut" data-to="v.slice(0, 8).replace(/^(.{4})/, '$1 ')">
+<input id="secret" type="password" data-to="v.toUpperCase()">
+<iframe id="inner" srcdoc="<input id='amount' oninput='this.value = Number(this.value).toLocaleString(&quot;en-US&quot;)'>"></iframe>
+<script>
+for (const field of document.querySelectorAll("[data-to]")) {
+  const to = new Function("v", "d", "return " + field.dataset.to);
+  field.addEventListener("input", () => { field.value = to(field.value, field.value.replace(/\\D/g, "")); });
+}
+</script>`;
+		const code = `const phone = await tab.waitFor("#phone");
+const frame = await tab.frame("#inner");
+const shown = [];
+for (const [enter, read] of [
+  [() => tab.fill("#card", "4242424242424242"), () => tab.value("#card")],
+  [() => phone.type("415-555-0123"), () => phone.value()],
+  [() => tab.type("#date", "25122026"), () => tab.value("#date")],
+  [() => tab.fill("#date", "010203"), () => tab.value("#date")],
+  [() => tab.fill("#dotted", "4155550123"), () => tab.value("#dotted")],
+  [() => tab.fill("#usd", "1234567.5"), () => tab.value("#usd")],
+  [() => tab.fill("#brl", "1234.5"), () => tab.value("#brl")],
+  [() => frame.fill("#amount", "70000"), () => frame.value("#amount")],
+  [() => tab.type("#code", "sw1a1aa"), () => tab.value("#code")],
+  [() => tab.fill("#mail", "Ann@Example.com"), () => tab.value("#mail")],
+  [() => tab.fill("#passport", "R12345678"), () => tab.value("#passport")],
+]) {
+  await enter();
+  shown.push(await read());
+}
+const changed = {};
+for (const [id, value] of Object.entries({
+  cents: "1000", thousandths: "1234", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
+  country: "4155550123", cut: "4242424242424242", secret: "hunter",
+})) changed[id] = await tab.fill("#" + id, value).then(() => "", error => error.message);
+return { shown, changed };`;
+		const session = makeSession();
+		const prelude = createBrowserPrelude(session);
+		const printed: string[] = [];
+		const context = {
+			session,
+			toolCallId: `browser-${crypto.randomUUID()}`,
+			print: (text: string) => void printed.push(text),
+		};
+		const name = `formatted-${crypto.randomUUID()}`;
+		await prelude.invoke({ name, action: "open", url: `data:text/html,${encodeURIComponent(html)}` }, context);
+		try {
+			const result = await prelude.invoke({ name, action: "run", code, timeout: 25 }, context);
+			const mismatch = expect.stringContaining("did not retain the requested value");
+			expect(valueFrom<{ shown: string[]; changed: Record<string, string> }>(result)).toEqual({
+				shown: [
+					"4242 4242 4242 4242",
+					"(415) 555-0123",
+					"25.12.2026",
+					"01.02.03",
+					"415.555.0123",
+					"$1,234,567.50",
+					"R$\u00a01.234,50",
+					"70,000",
+					"SW1A1AA",
+					"ann@example.com",
+					"R 1234 5678",
+				],
+				changed: {
+					cents: mismatch,
+					thousandths: mismatch,
+					undotted: mismatch,
+					points: mismatch,
+					commas: mismatch,
+					month: mismatch,
+					range: mismatch,
+					unsigned: mismatch,
+					negative: mismatch,
+					minus: mismatch,
+					country: mismatch,
+					cut: mismatch,
+					secret: mismatch,
+				},
+			});
+		} finally {
+			await prelude.invoke({ name, action: "close", kill: true }, context).catch(() => undefined);
+		}
+		// Each notice names the call that reads its own field.
+		expect(printed).toEqual(
+			[
+				'tab.value("#card")',
+				"handle.value()",
+				'tab.value("#date")',
+				'tab.value("#date")',
+				'tab.value("#dotted")',
+				'tab.value("#usd")',
+				'tab.value("#brl")',
+				'frame.value("#amount")',
+				'tab.value("#code")',
+				'tab.value("#mail")',
+				'tab.value("#passport")',
+			].map(read => expect.stringContaining(read)),
+		);
+	}, 40_000);
+
 	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
 		const html = `<!doctype html>
 <input id="number" type="number"><input id="text"><input id="email" type="email" multiple>
