@@ -795,6 +795,13 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				result.maxInFlight = value;
 				break;
 			}
+			case "max-in-flight-default": {
+				const value = singleInt(child);
+				if (value < 1) malformed(child);
+				if (result.maxInFlight !== undefined && value > result.maxInFlight) malformed(child);
+				result.maxInFlightDefault = value;
+				break;
+			}
 			case "oauth-token-env":
 				result.oauthTokenEnv = stringList(child);
 				break;

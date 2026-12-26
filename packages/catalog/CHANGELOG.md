@@ -7,6 +7,10 @@
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
+### Changed
+
+- CoralBricks Subscription queues a second concurrent request by default again: the base plan carries one lane and the two-lane ceiling is opt-in through a `providers.maxInFlightRequests` entry for accounts with the add-on ([#24442](https://github.com/can1357/oh-my-pi/pull/24442) by [@koeria](https://github.com/koeria))
+
 ### Fixed
 
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).

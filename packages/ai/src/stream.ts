@@ -192,12 +192,13 @@ function normalizeInFlightLimit(value: unknown): number | undefined {
 function resolveProviderInFlightLimit(
 	provider: string,
 	plan: number | undefined,
+	planDefault: number | undefined,
 	options?: Pick<StreamOptions, "maxInFlightRequests">,
 ): number | undefined {
 	const configured = normalizeInFlightLimit(
 		(options?.maxInFlightRequests ?? configuredProviderMaxInFlightRequests)[provider],
 	);
-	if (configured === undefined) return plan;
+	if (configured === undefined) return planDefault ?? plan;
 	return plan === undefined ? configured : Math.min(configured, plan);
 }
 
@@ -207,7 +208,7 @@ function resolveProviderInFlightLimit(
  */
 export function providerHasInFlightLimit(provider: string, limits: Record<string, number>): boolean {
 	return (
-		resolveProviderInFlightLimit(provider, authPolicyFor(provider)?.maxInFlight, { maxInFlightRequests: limits }) !==
+		resolveProviderInFlightLimit(provider, authPolicyFor(provider)?.maxInFlight, authPolicyFor(provider)?.maxInFlightDefault, { maxInFlightRequests: limits }) !==
 		undefined
 	);
 }
@@ -375,7 +376,12 @@ function withProviderInFlightLimit<
 	// on the model flag instead would also exempt raw `stream()` calls that
 	// dispatch upstream directly.
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
-	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
+	const limit = resolveProviderInFlightLimit(
+		model.provider,
+		policy?.maxInFlight,
+		policy?.maxInFlightDefault,
+		options,
+	);
 	if (limit === undefined) {
 		options?.beforeDispatch?.();
 		return healLeakedThinking(model, context, dispatch(false));

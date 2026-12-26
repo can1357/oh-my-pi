@@ -6,6 +6,10 @@
 
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
+### Changed
+
+- An auth rule's plan cap can now grant a smaller default through `max-in-flight-default`, so a plan's extra concurrent lanes stay opt-in via `providers.maxInFlightRequests` ([#24442](https://github.com/can1357/oh-my-pi/pull/24442) by [@koeria](https://github.com/koeria))
+
 ### Fixed
 
 - Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
