@@ -77,6 +77,7 @@ import {
 	MAX_IMAGE_INPUT_BYTES,
 	webpExclusionForModel,
 } from "../utils/image-input";
+import { resolveImageQuestionRouting } from "../utils/image-fallback-routing";
 import { askImageQuestion, resolveImageQuestionModel } from "../utils/image-question";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
@@ -229,7 +230,6 @@ import { toolResult } from "./tool-result";
 
 import {
 	cfgFetchEnabled,
-	cfgImagesQuestionRouting,
 	cfgReadDefaultLimit,
 	cfgReadRenderMarkdown,
 	cfgReadSummarizeEnabled,
@@ -2132,7 +2132,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						: "- Alpha: unknown",
 			];
 			// Under `images.questionRouting: active` a text-only active model cannot answer `?q=` either.
-			if (cfgImagesQuestionRouting.get(this.session.settings) !== "active") {
+			if (resolveImageQuestionRouting(this.session.settings) !== "active") {
 				metadataLines.push(
 					"",
 					`To analyze the image, read \`${imageQuestionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
@@ -2146,7 +2146,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			throw new ToolError(`Image file too large: ${sizeStr} exceeds ${maxStr} limit.`);
 		}
 		try {
-			const resolved = question ? resolveImageQuestionModel(this.session) : undefined;
+			const resolved = question ? await resolveImageQuestionModel(this.session) : undefined;
 			const imageLoadOptions = {
 				path: readPath,
 				cwd: this.session.cwd,

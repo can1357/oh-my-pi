@@ -9,7 +9,7 @@ import { cfgImagesNoAutoResize } from "@oh-my-pi/pi-coding-agent/modes/settings"
 import type { ImageAttachmentEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as pdfRead from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -184,6 +184,41 @@ describe("read image questions", () => {
 		expect(render).toHaveBeenCalledWith(expect.anything(), pdfPath, 2, undefined);
 	});
 
+	it("sends no read ?q= request when persisted YAML keeps active questions and describe-on attachments", async () => {
+		using dir = TempDir.createSync("omp-legacy-image-yaml-");
+		const agentDir = path.join(dir.path(), "agent");
+		const projectDir = path.join(dir.path(), "project");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			"images:\n  questionRouting: active\n  describeForTextModels: true\n",
+		);
+		const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+		cfgImagesNoAutoResize.set(settings, true);
+		settings.setModelRole("vision", `${visionModel.provider}/${visionModel.id}`);
+		const session: ToolSession = {
+			cwd: testDir,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getModelString: () => `${textOnlyModel.provider}/${textOnlyModel.id}`,
+			getActiveModelString: () => `${textOnlyModel.provider}/${textOnlyModel.id}`,
+			getActiveModel: () => textOnlyModel,
+			settings,
+			modelRegistry: {
+				getAvailable: () => [textOnlyModel, visionModel],
+				getAvailableForProviders: (providers: ReadonlySet<string>) =>
+					[textOnlyModel, visionModel].filter(model => providers.has(model.provider)),
+				getApiKey: async () => "test-key",
+				resolver: () => async () => "test-key",
+			} as unknown as NonNullable<ToolSession["modelRegistry"]>,
+		};
+		const stub = completion(null);
+		await expect(
+			new ReadTool(session, stub.fn).execute("call", { path: `${imagePath}?q=What is visible?` }),
+		).rejects.toThrow(/images.questionRouting=active/);
+		expect(stub.calls).toHaveLength(0);
+	});
+
 	it("rasterizes selected SVGs before asking the vision model", async () => {
 		const svgPath = path.join(testDir, "diagram.svg");
 		fs.writeFileSync(svgPath, TINY_SVG);
@@ -241,7 +276,11 @@ describe("read image questions", () => {
 
 	it.each<[string, SessionOptions, RegExp]>([
 		["image submission is disabled", { settings: { "images.blockImages": true } }, /Image submission is disabled/],
-		["the registry holds only text-only models", { vision: textOnlyModel }, /does not support image input/],
+		[
+			"the registry holds only text-only models",
+			{ vision: textOnlyModel },
+			/vision capabilities|does not support image input/,
+		],
 		[
 			"active-only routing would cross providers",
 			{

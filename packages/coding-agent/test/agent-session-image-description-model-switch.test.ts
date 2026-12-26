@@ -41,7 +41,7 @@ describe("image descriptions follow the receiving model", () => {
 		vi.spyOn(harness.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => model);
 		const descriptions = createTestImageDescriptions({
 			modelRegistry: harness.modelRegistry,
-			settings: Settings.isolated(),
+			settings: Settings.isolated({ "images.fallbackRouting": "auto" }),
 			// Descriptions are cached per artifacts dir; each test describes afresh.
 			artifactsDir: path.join(harness.cwd, String(++fixtures)),
 			description: options.description ?? DESCRIPTION,

@@ -719,6 +719,7 @@ describe("AskTool option note images", () => {
 				getActiveModel: () => model,
 				getArtifactsDir: () => tempDir.path(),
 				getSessionId: () => "session",
+				settings: Settings.isolated({ "ask.notify": "off", "images.fallbackRouting": "auto" }),
 				modelRegistry: {
 					getAvailable: () => [visionModel],
 					getApiKey,

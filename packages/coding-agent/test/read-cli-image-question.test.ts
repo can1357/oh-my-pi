@@ -34,7 +34,10 @@ const MODELS_YML = `providers:
 
 it("omp read resolves a vision model for image questions", async () => {
 	await withReadProject(async ({ projectDir, agentDir, read }) => {
-		await Bun.write(path.join(projectDir, ".omp", "config.yml"), "images:\n  questionTimeoutMs: 200\n");
+		await Bun.write(
+			path.join(projectDir, ".omp", "config.yml"),
+			"images:\n  questionTimeoutMs: 200\n  fallbackRouting: auto\n",
+		);
 		await Bun.write(path.join(agentDir, "models.yml"), MODELS_YML);
 		const png = path.join(projectDir, "test.png");
 		await Bun.write(png, Buffer.from(PNG_1X1, "base64"));

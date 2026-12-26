@@ -1010,7 +1010,7 @@ describe("AgentSession message pipeline", () => {
 			getAvailable: () => [vision],
 			getAvailableForProviders: () => [vision],
 		} as never;
-		const settings = isolated();
+		const settings = isolated({ "images.fallbackRouting": "auto" });
 		const artifacts = TempDir.createSync("pi-ephemeral-image-");
 		cleanups.push(() => artifacts.removeSync());
 		const descriptions = createTestImageDescriptions({
