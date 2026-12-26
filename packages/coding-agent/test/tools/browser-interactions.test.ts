@@ -561,34 +561,33 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 		const html = `<!doctype html><meta charset="utf-8"><style>dialog button { text-transform: uppercase }</style>
 <script>window.clicked = []; addEventListener("click", event => clicked.push(event.composedPath()[0].id));</script>
 <button id="under">Under</button>
-<dialog><button id="styled">Not now</button><br><button id="spaced">Save&nbsp;and&nbsp;exit</button><x-more></x-more></dialog>
+<dialog><button id="styled">Not now</button><br><button id="spaced">Save&nbsp;and&nbsp;exit</button><button id="tabbed" style="white-space: pre">Save&#9;draft</button><x-more></x-more>
+<table><tr><td>Keep</td><td>all</td></tr></table></dialog>
 <script>
 const dialog = document.querySelector("dialog");
 dialog.querySelector("x-more").attachShadow({ mode: "open" }).innerHTML = '<button id="shadowed" style="text-transform: uppercase">Learn&nbsp;more</button>';
 dialog.showModal();
 </script>`;
-		const code = `const refusal = await tab.click("#under", { timeout: 1000 }).then(() => "clicked", error => error.message);
+		const code = `const refusal = await tab.click("#under").then(() => "clicked", error => error.message);
 const named = JSON.parse("[" + /its buttons: ((?:"[^"]*"(?:, )?)+)/.exec(refusal)[1] + "]");
 for (const label of named) await tab.click("text/" + label);
 const counts = {};
-for (const query of ["NOT NOW", "Not now", "not now", " OT NOW", "NOT NOW SAVE"]) counts[query] = await tab.count("text/" + query);
-const gone = timeout => tab.waitForSelector("text/NOT NOW", { state: "hidden", timeout }).then(() => true, () => false);
-const goneWhileShown = await gone(300);
-await tab.evaluate(() => { document.getElementById("styled").hidden = true; });
-const goneOnceHidden = await gone(10_000);
-// An element whose own text is the query wins over an earlier one that only shows it.
-await tab.evaluate(() => {
-	document.getElementById("styled").hidden = false;
-	dialog.insertAdjacentHTML("beforeend", '<button id="exact">NOT NOW</button>');
-});
+for (const query of ["NOT NOW", "Not now", "not now", " OT NOW", "NOT NOW SAVE", "Keep all"]) counts[query] = await tab.count("text/" + query);
+// An element whose own text is the query wins over an earlier one that only shows it, which keeps waits going after it.
+await tab.evaluate(() => { dialog.insertAdjacentHTML("beforeend", '<button id="exact">NOT NOW</button>'); });
 await tab.click("text/NOT NOW");
+await tab.evaluate(() => { document.getElementById("exact").remove(); });
+const gone = (state, timeout) => tab.waitForSelector("text/NOT NOW", { state, timeout }).then(() => true, () => false);
+const goneWhileShown = [await gone("hidden", 300), await gone("detached", 300)];
+await tab.evaluate(() => { document.getElementById("styled").hidden = true; });
+const goneOnceHidden = [await gone("hidden", 10_000), await gone("detached", 10_000)];
 return { named, counts, goneWhileShown, goneOnceHidden, clicked: await tab.evaluate(() => window.clicked) };`;
 		expect(await runInTab(html, code)).toEqual({
-			named: ["NOT NOW", "SAVE AND EXIT", "LEARN MORE"],
-			counts: { "NOT NOW": 1, "Not now": 1, "not now": 0, " OT NOW": 0, "NOT NOW SAVE": 0 },
-			goneWhileShown: false,
-			goneOnceHidden: true,
-			clicked: ["styled", "spaced", "shadowed", "exact"],
+			named: ["NOT NOW", "SAVE AND EXIT", "SAVE DRAFT", "LEARN MORE"],
+			counts: { "NOT NOW": 1, "Not now": 1, "not now": 0, " OT NOW": 0, "NOT NOW SAVE": 0, "Keep all": 0 },
+			goneWhileShown: [false, false],
+			goneOnceHidden: [true, true],
+			clicked: ["styled", "spaced", "tabbed", "shadowed", "exact"],
 		});
 	}, 30_000);
 

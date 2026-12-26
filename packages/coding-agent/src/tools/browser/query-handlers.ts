@@ -102,53 +102,59 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
 	);
 }
 
-/** A page node as {@link queryByShownText} reads it; a document or shadow root has only the first three members. */
-interface ShownNode {
-	nodeType: number;
-	firstElementChild: ShownNode | null;
-	textContent: string | null;
-	nextElementSibling: ShownNode | null;
-	shadowRoot: ShownNode | null;
+/** An element with the members {@link queryByShownText} reads that this package's DOM types leave out. */
+type ShownElement = Element & {
+	shadowRoot: QueryNode | null;
 	/** Absent on SVG and MathML elements. */
 	innerText?: string;
 	checkVisibility(): boolean;
 	ownerDocument: {
-		createRange(): { selectNodeContents(node: ShownNode): void; getClientRects(): { length: number } };
+		createRange(): { selectNodeContents(node: QueryNode): void; getClientRects(): { length: number } };
+		defaultView: { getComputedStyle(element: Element): { getPropertyValue(name: string): string } };
 	};
-}
+};
 
 /**
  * The `text/` match on Chromium when no element's DOM text contains the query: the deepest elements that show it, read
- * from `innerText` (`text-transform` applied, hidden text left out) with each run of spaces, no-break spaces included,
- * as one space. Line breaks stay, so a query never spans two blocks.
+ * from `innerText` (`text-transform` applied, hidden text left out) with each run of spaces, no-break spaces and tabs
+ * included, as one space. Line breaks stay, so a query never spans two blocks.
  */
-function queryByShownText(node: QueryNode, selector: string): QueryNode[] {
+function queryByShownText(node: QueryNode, selector: string): Element[] {
 	const wanted = selector.replace(/\s+/g, " ");
-	const result: QueryNode[] = [];
+	const result: Element[] = [];
 	if (!wanted.trim()) return result;
-	const shows = (element: ShownNode): boolean => {
-		const text = element.innerText ?? element.textContent ?? "";
-		if (!text.replace(/[^\S\n\t]+/g, " ").includes(wanted)) return false;
+	const isElement = (child: QueryNode): child is ShownElement => child.nodeType === 1;
+	const reads = (element: ShownElement, spaces: RegExp): boolean =>
+		(element.innerText ?? element.textContent ?? "").replace(spaces, " ").includes(wanted);
+	const shows = (element: ShownElement): boolean => {
+		if (!reads(element, /[^\S\n]+/g)) return false;
 		if (element.checkVisibility()) return true;
 		// Either `display: contents`, whose text has boxes, or not rendered, where `innerText` is the raw DOM text.
 		const range = element.ownerDocument.createRange();
 		range.selectNodeContents(element);
 		return range.getClientRects().length > 0;
 	};
+	// `innerText` also puts a tab between two table cells, which a query must not span.
+	const joinsCells = (element: ShownElement): boolean =>
+		!reads(element, /[^\S\n\t]+/g) &&
+		Array.from(element.querySelectorAll("*")).some(
+			child =>
+				element.ownerDocument.defaultView.getComputedStyle(child).getPropertyValue("display") === "table-cell",
+		);
 	// `innerText` stops at shadow roots, so every element is visited for its own; text is read only below a match.
-	const visit = (root: ShownNode, within: boolean): boolean => {
-		const isElement = root.nodeType === 1;
-		const shown = !isElement || (within && shows(root));
+	const visit = (root: QueryNode, within: boolean): boolean => {
+		const element = isElement(root) ? root : undefined;
+		const shown = !element || (within && shows(element));
 		let found = false;
-		for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
-			if (visit(child, shown)) found = true;
+		for (let child: QueryNode | null = root.firstChild; child; child = child.nextSibling) {
+			if (isElement(child) && visit(child, shown)) found = true;
 		}
-		if (root.shadowRoot && visit(root.shadowRoot, true)) found = true;
-		if (found || !isElement || !shown) return found;
-		result.push(root as unknown as QueryNode);
+		if (element?.shadowRoot && visit(element.shadowRoot, true)) found = true;
+		if (found || !element || !shown || joinsCells(element)) return found;
+		result.push(element);
 		return true;
 	};
-	visit(node as unknown as ShownNode, true);
+	visit(node, true);
 	return result;
 }
 
@@ -951,9 +957,9 @@ interface QueryHandlerRegistry {
 
 /** What the page-side `PuppeteerUtil` (`@internal` upstream) gives the `text/` handler. */
 interface PageTextQueries {
-	textQuerySelectorAll(node: QueryNode, selector: string): Iterable<QueryNode>;
+	textQuerySelectorAll(node: QueryNode, selector: string): Iterable<Element>;
 	customQuerySelectors: {
-		get(name: "text"): { querySelectorAll(node: QueryNode, selector: string): Iterable<QueryNode> };
+		get(name: "text"): { querySelectorAll(node: QueryNode, selector: string): Iterable<Element> };
 	};
 }
 
@@ -973,7 +979,7 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 	if (!registered.has("text")) {
 		Puppeteer.registerCustomQueryHandler("text", { queryAll: queryByShownText });
 		Object.assign(registry.get("text")!, {
-			*querySelectorAll(node: QueryNode, selector: string, util: PageTextQueries): Iterable<QueryNode> {
+			*querySelectorAll(node: QueryNode, selector: string, util: PageTextQueries): Iterable<Element> {
 				let found = false;
 				for (const element of util.textQuerySelectorAll(node, selector)) {
 					found = true;
