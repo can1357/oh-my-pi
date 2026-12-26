@@ -162,5 +162,17 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		await session.prompt("continue", { synthetic: true });
 		await session.waitForIdle();
 		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1]);
+
+		// A non-synthetic prompt explicitly marked userInitiated:false does not re-arm.
+		await session.prompt("scripted continuation", { userInitiated: false });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1]);
+
+		// Settling every task to completed forgets the reminder even if recreated identically.
+		session.setTodoPhases([{ name: "Ship", tasks: [{ content: "Build\npending:Test", status: "completed" }] }]);
+		session.setTodoPhases([{ name: "Ship", tasks: [{ content: "Build\npending:Test", status: "in_progress" }] }]);
+		await session.prompt("continue", { synthetic: true });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
 	});
 });

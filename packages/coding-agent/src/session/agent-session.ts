@@ -1298,6 +1298,7 @@ function isDeliveredUserTurn(message: AgentMessage): boolean {
 	return (
 		isUserAuthoredMessage(message) &&
 		!("attribution" in message && message.attribution === "agent") &&
+		!("userInitiated" in message && message.userInitiated === false) &&
 		!(message.role === "user" && message.synthetic === true)
 	);
 }
@@ -5733,7 +5734,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A delivered user turn re-arms the unchanged todo completion reminder, including
 			// a queued steer/follow-up that reached the model; an entry removed before
 			// delivery emits no message_start and leaves the reminder cycle untouched.
-			this.#todo.resetCycle();
+			this.#todo.rearmReminder();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -11976,6 +11977,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
+					...(options?.userInitiated === false ? { userInitiated: false } : {}),
 					timestamp: submittedAt,
 				};
 

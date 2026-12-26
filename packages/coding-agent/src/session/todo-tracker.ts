@@ -146,8 +146,7 @@ export class TodoTracker {
 				phase.tasks.some(task => task.status === "pending" || task.status === "in_progress"),
 			)
 		) {
-			this.#remindedOpenKey = undefined;
-			this.#reminderArmed = true;
+			this.#forgetOpenSet();
 		}
 		// Every state write lands here — the native tool, a Cursor sync, or a
 		// bridged call — so the nudge budget re-arms on the progress it
@@ -162,10 +161,17 @@ export class TodoTracker {
 	}
 
 	/**
-	 * Forget the open-set identity and reminder cycle after a history rewrite may
-	 * have dropped the reminder message from the transcript (compaction, session
-	 * switch, rewind, tree navigation). In-place stale-tool prune does not call this.
+	 * Re-arms only the completion reminder for a delivered user turn, preserving the
+	 * mid-run nudge and goal-pause budgets of the cycle already running.
 	 */
+	rearmReminder(): void {
+		this.#reminderCount = 0;
+		this.#reminderAwaitingProgress = false;
+		this.#reminderArmed = true;
+		this.#toolProgressRearms = true;
+	}
+
+	/** Forgets the open-set identity and re-arms after a rewrite may have dropped its reminder. */
 	resetReminderMemory(): void {
 		this.#remindedOpenKey = undefined;
 		this.#reminderArmed = true;
@@ -332,8 +338,7 @@ export class TodoTracker {
 		if (phases.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
-			this.#remindedOpenKey = undefined;
-			this.#reminderArmed = true;
+			this.#forgetOpenSet();
 			return false;
 		}
 		const incompleteByPhase = phases
@@ -351,8 +356,7 @@ export class TodoTracker {
 		if (incomplete.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
-			this.#remindedOpenKey = undefined;
-			this.#reminderArmed = true;
+			this.#forgetOpenSet();
 			return false;
 		}
 		if (isAwaitingUserAnswer(message)) {
@@ -476,6 +480,12 @@ export class TodoTracker {
 			name: phase.name,
 			tasks: phase.tasks.map(task => ({ content: task.content, status: task.status })),
 		}));
+	}
+
+	/** Clears the remembered open set and re-arms once the list has no open task. */
+	#forgetOpenSet(): void {
+		this.#remindedOpenKey = undefined;
+		this.#reminderArmed = true;
 	}
 }
 
