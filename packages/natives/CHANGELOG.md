@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed slow repeated `listApplications` calls on macOS by skipping installed directory walks when `runningOnly` is true, caching installed `.app` metadata by mutable directory `mtime`, and caching per-PID Launch Services lookups by live kernel process identity ([#24533](https://github.com/can1357/oh-my-pi/pull/24533) by [@osamahbeig](https://github.com/osamahbeig)).
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
 

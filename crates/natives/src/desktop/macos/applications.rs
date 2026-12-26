@@ -1,10 +1,12 @@
 use std::{
 	cell::RefCell,
-	collections::{HashMap, HashSet},
+	collections::{HashMap, HashSet, hash_map::DefaultHasher},
 	ffi::c_void,
+	hash::Hasher,
+	mem::MaybeUninit,
 	path::{Path, PathBuf},
 	ptr::{self, NonNull},
-	time::{Duration, Instant},
+	time::{Duration, Instant, SystemTime},
 };
 
 use block2::{DynBlock, RcBlock};
@@ -13,6 +15,7 @@ use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfigurat
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSFileManager, NSString, NSURL, ns_string};
+use parking_lot::Mutex;
 
 use super::{
 	super::{
@@ -46,9 +49,211 @@ const SETTLE_POLLS: u32 = 10;
 /// own launches are given 30 s ([`launch_services`]).
 const FINDER_LAUNCH_WAIT: Duration = Duration::from_secs(30);
 
+const PROC_PIDTBSDINFO: i32 = 3;
+const PROC_PIDTSHORTBSDINFO: i32 = 13;
+const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+const SZOMB: u32 = 5;
+
+/// `struct proc_bsdshortinfo` from `<sys/proc_info.h>`, readable across UIDs
+/// without task ports so root and system daemons can be fingerprinted too.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcBsdShortInfo {
+	pid:    u32,
+	ppid:   u32,
+	pgid:   u32,
+	status: u32,
+	comm:   [u8; 16],
+	flags:  u32,
+	uid:    u32,
+	gid:    u32,
+	ruid:   u32,
+	rgid:   u32,
+	svuid:  u32,
+	svgid:  u32,
+	rfu:    u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PidIdentity {
+	ppid:          u32,
+	pgid:          u32,
+	uid:           u32,
+	comm:          [u8; 16],
+	start_seconds: u64,
+	start_micros:  u64,
+	path_hash:     Option<u64>,
+}
+
+struct InstalledInventoryCache {
+	roots:        Vec<PathBuf>,
+	mutable_dirs: Vec<(PathBuf, Option<SystemTime>)>,
+	apps:         HashMap<String, Application>,
+}
+
+static INSTALLED_CACHE: Mutex<Option<InstalledInventoryCache>> = Mutex::new(None);
+static NON_BUNDLE_PIDS: Mutex<Option<HashMap<libc::pid_t, PidIdentity>>> = Mutex::new(None);
+static BUNDLE_PIDS: Mutex<Option<HashMap<libc::pid_t, (PidIdentity, Application)>>> =
+	Mutex::new(None);
+
 #[link(name = "proc")]
 unsafe extern "C" {
 	fn proc_listpids(kind: u32, info: u32, buffer: *mut c_void, bytes: i32) -> i32;
+	fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, buffersize: i32) -> i32;
+	fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
+}
+
+fn pid_path_hash(pid: libc::pid_t) -> Option<u64> {
+	let mut path_buf = [0_u8; PROC_PIDPATHINFO_MAXSIZE];
+	// SAFETY: `path_buf` is a writable stack buffer of `path_buf.len()` bytes.
+	let path_len = unsafe {
+		proc_pidpath(
+			pid,
+			path_buf.as_mut_ptr().cast(),
+			u32::try_from(path_buf.len()).unwrap_or(4096),
+		)
+	};
+	if path_len <= 0 {
+		return None;
+	}
+	let len = usize::try_from(path_len).ok()?.min(path_buf.len());
+	let mut hasher = DefaultHasher::new();
+	hasher.write(&path_buf[..len]);
+	Some(hasher.finish())
+}
+
+fn pid_identity(pid: libc::pid_t) -> Option<PidIdentity> {
+	let mut short = MaybeUninit::<ProcBsdShortInfo>::uninit();
+	let short_size = i32::try_from(size_of::<ProcBsdShortInfo>()).ok()?;
+	// SAFETY: `short` is an exclusively owned `ProcBsdShortInfo` buffer.
+	let written = unsafe {
+		proc_pidinfo(pid, PROC_PIDTSHORTBSDINFO, 0, short.as_mut_ptr().cast(), short_size)
+	};
+	if written != short_size {
+		return None;
+	}
+	// SAFETY: `written == short_size` guarantees `proc_pidinfo` initialized `short`.
+	let short = unsafe { short.assume_init() };
+	if short.status == SZOMB {
+		return None;
+	}
+	let mut start_seconds = 0_u64;
+	let mut start_micros = 0_u64;
+	let mut full = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+	if let Ok(full_size) = i32::try_from(size_of::<libc::proc_bsdinfo>()) {
+		// SAFETY: `full` is an exclusively owned `proc_bsdinfo` buffer.
+		let full_written =
+			unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, full.as_mut_ptr().cast(), full_size) };
+		if full_written == full_size {
+			// SAFETY: `full_written == full_size` guarantees `full` is initialized.
+			let full = unsafe { full.assume_init() };
+			start_seconds = full.pbi_start_tvsec;
+			start_micros = full.pbi_start_tvusec;
+		}
+	}
+	Some(PidIdentity {
+		ppid: short.ppid,
+		pgid: short.pgid,
+		uid: short.uid,
+		comm: short.comm,
+		start_seconds,
+		start_micros,
+		path_hash: pid_path_hash(pid),
+	})
+}
+
+fn is_localization_dir(path: &Path) -> bool {
+	path
+		.extension()
+		.is_some_and(|extension| extension.as_encoded_bytes().eq_ignore_ascii_case(b"lproj"))
+}
+
+fn is_immutable_system_dir(path: &Path) -> bool {
+	path.starts_with("/System/Applications") || path.starts_with("/System/Library/CoreServices")
+}
+
+fn dir_modified(path: &Path) -> Option<SystemTime> {
+	std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn default_roots() -> Vec<PathBuf> {
+	let mut roots = vec![
+		PathBuf::from("/Applications"),
+		PathBuf::from("/System/Applications"),
+		PathBuf::from("/System/Library/CoreServices"),
+		PathBuf::from("/Network/Applications"),
+	];
+	if let Some(home) = std::env::var_os("HOME") {
+		roots.push(PathBuf::from(home).join("Applications"));
+	}
+	roots
+}
+
+fn installed_applications_from(
+	cache_slot: &Mutex<Option<InstalledInventoryCache>>,
+	roots: Vec<PathBuf>,
+) -> CoreResult<HashMap<String, Application>> {
+	let cached = cache_slot
+		.lock()
+		.as_ref()
+		.filter(|cache| {
+			cache.roots == roots
+				&& cache
+					.mutable_dirs
+					.iter()
+					.all(|(dir, mtime)| dir_modified(dir) == *mtime)
+		})
+		.map(|cache| cache.apps.clone());
+	if let Some(apps) = cached {
+		control::check()?;
+		return Ok(apps);
+	}
+
+	let mut apps = HashMap::<String, Application>::new();
+	let mut mutable_dirs = Vec::new();
+	let mut recorded_mutable = HashSet::new();
+	for root in &roots {
+		if !is_immutable_system_dir(root) && recorded_mutable.insert(root.clone()) {
+			mutable_dirs.push((root.clone(), dir_modified(root)));
+		}
+	}
+	let mut stack = roots.clone();
+	let mut visited = HashSet::new();
+	while let Some(directory) = stack.pop() {
+		control::check()?;
+		let Ok(canonical) = directory.canonicalize() else {
+			continue;
+		};
+		if !visited.insert(canonical.clone()) {
+			continue;
+		}
+		if !is_immutable_system_dir(&canonical) && recorded_mutable.insert(canonical.clone()) {
+			mutable_dirs.push((canonical.clone(), dir_modified(&canonical)));
+		}
+		let Ok(entries) = std::fs::read_dir(&canonical) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			control::check()?;
+			let path = entry.path();
+			if super::is_app_bundle(&path) {
+				if let Ok(app) = read_bundle(&path) {
+					apps.entry(app.path.clone()).or_insert(app);
+				}
+			} else if !is_localization_dir(&path)
+				&& entry.file_type().is_ok_and(|kind| kind.is_dir())
+				&& !entry.file_name().to_string_lossy().starts_with('.')
+			{
+				stack.push(path);
+			}
+		}
+	}
+	*cache_slot.lock() = Some(InstalledInventoryCache {
+		roots,
+		mutable_dirs,
+		apps: apps.clone(),
+	});
+	Ok(apps)
 }
 
 fn running_pids() -> CoreResult<Vec<libc::pid_t>> {
@@ -87,66 +292,68 @@ fn running_pids() -> CoreResult<Vec<libc::pid_t>> {
 }
 
 pub(super) fn list() -> CoreResult<Vec<Application>> {
+	list_filtered(false)
+}
+
+pub(super) fn list_filtered(running_only: bool) -> CoreResult<Vec<Application>> {
 	autoreleasepool(|_| {
-		let mut apps = HashMap::<String, Application>::new();
-		let mut roots = vec![
-			PathBuf::from("/Applications"),
-			PathBuf::from("/System/Applications"),
-			PathBuf::from("/System/Library/CoreServices"),
-			PathBuf::from("/Network/Applications"),
-		];
-		if let Some(home) = std::env::var_os("HOME") {
-			roots.push(PathBuf::from(home).join("Applications"));
-		}
-		let mut visited = HashSet::new();
-		while let Some(directory) = roots.pop() {
-			control::check()?;
-			let Ok(canonical) = directory.canonicalize() else {
-				continue;
-			};
-			if !visited.insert(canonical.clone()) {
-				continue;
-			}
-			let Ok(entries) = std::fs::read_dir(canonical) else {
-				continue;
-			};
-			for entry in entries.flatten() {
-				control::check()?;
-				let path = entry.path();
-				if path
-					.extension()
-					.is_some_and(|extension| extension.as_encoded_bytes().eq_ignore_ascii_case(b"app"))
-				{
-					if let Ok(app) = read_bundle(&path) {
-						apps.entry(app.path.clone()).or_insert(app);
-					}
-				} else if entry.file_type().is_ok_and(|kind| kind.is_dir())
-					&& !entry.file_name().to_string_lossy().starts_with('.')
-				{
-					roots.push(path);
-				}
-			}
-		}
+		let mut apps = if running_only {
+			HashMap::new()
+		} else {
+			installed_applications_from(&INSTALLED_CACHE, default_roots())?
+		};
 		// Running apps outside standard installation roots (including development
 		// fixtures) are part of the inventory too. Preserve real process
 		// identity. NSWorkspace's runningApplications cache depends on its
 		// main run loop. Desktop requests run on a native worker, so query
 		// current process IDs instead of returning a stale pre-launch
-		// inventory.
-		for pid in running_pids()? {
+		// inventory. Cache per-PID Launch Services lookups keyed by live kernel
+		// identity (PID, start time, and executable path hash) so unchanged
+		// processes avoid repeated XPC round trips while new launches, PID
+		// reuse, and exec transitions are observed immediately.
+		let known_non_bundle = NON_BUNDLE_PIDS.lock().clone().unwrap_or_default();
+		let known_bundle = BUNDLE_PIDS.lock().clone().unwrap_or_default();
+		let pids = running_pids()?;
+		let mut next_non_bundle = HashMap::with_capacity(pids.len());
+		let mut next_bundle = HashMap::new();
+		for pid in pids {
 			control::check()?;
-			let Some(running) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+			let ident = pid_identity(pid);
+			if let Some(id) = ident {
+				if known_non_bundle.get(&pid) == Some(&id) {
+					next_non_bundle.insert(pid, id);
+					continue;
+				}
+				if let Some((cached_id, cached_app)) = known_bundle.get(&pid)
+					&& *cached_id == id
+				{
+					apps.insert(cached_app.path.clone(), cached_app.clone());
+					next_bundle.insert(pid, (id, cached_app.clone()));
+					continue;
+				}
+			}
+			let Some(running) =
+				NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
 			else {
+				if let Some(id) = ident {
+					next_non_bundle.insert(pid, id);
+				}
 				continue;
 			};
 			if running.isTerminated() {
 				continue;
 			}
-			let Some(app) = running_application(&running) else {
-				continue;
-			};
-			apps.insert(app.path.clone(), app);
+			if let Some(app) = running_application_with_known(&running, &apps) {
+				if let Some(id) = ident {
+					next_bundle.insert(pid, (id, app.clone()));
+				}
+				apps.insert(app.path.clone(), app);
+			} else if let Some(id) = ident {
+				next_non_bundle.insert(pid, id);
+			}
 		}
+		*NON_BUNDLE_PIDS.lock() = Some(next_non_bundle);
+		*BUNDLE_PIDS.lock() = Some(next_bundle);
 		Ok(apps.into_values().collect())
 	})
 }
@@ -246,13 +453,20 @@ pub(super) fn is_helper(path: &Path) -> bool {
 	})
 }
 
-fn running_application(running: &NSRunningApplication) -> Option<Application> {
-	let path = running.bundleURL()?.path()?.to_string();
-	let path = Path::new(&path)
-		.canonicalize()
-		.ok()
-		.and_then(|path| path.into_string().ok())
-		.unwrap_or(path);
+fn running_application_with_known(
+	running: &NSRunningApplication,
+	known_installed: &HashMap<String, Application>,
+) -> Option<Application> {
+	let raw_path = running.bundleURL()?.path()?.to_string();
+	let path = if known_installed.contains_key(&raw_path) {
+		raw_path
+	} else {
+		Path::new(&raw_path)
+			.canonicalize()
+			.ok()
+			.and_then(|path| path.into_string().ok())
+			.unwrap_or(raw_path)
+	};
 	let name = running.localizedName().map_or_else(
 		|| {
 			Path::new(&path)
@@ -275,6 +489,10 @@ fn running_application(running: &NSRunningApplication) -> Option<Application> {
 		running: !running.isTerminated(),
 		pid,
 	})
+}
+
+fn running_application(running: &NSRunningApplication) -> Option<Application> {
+	running_application_with_known(running, &HashMap::new())
 }
 
 pub(super) fn from_path(path: &Path) -> CoreResult<Application> {
@@ -1462,5 +1680,63 @@ mod tests {
 		assert_eq!(in_front_of(true, &|| Some(app("Vault", 700))), None, "it was in front already");
 		let unread = || -> Option<Application> { panic!("an open asking for the front reads none") };
 		assert_eq!(in_front_of(false, &unread), None);
+	}
+
+	#[test]
+	fn mutable_application_directory_cache_invalidates_on_add_and_remove() {
+		use std::os::unix::fs::PermissionsExt;
+
+		fn write_bundle(root: &Path, name: &str, id: &str) {
+			let macos = root.join(format!("{name}.app/Contents/MacOS"));
+			std::fs::create_dir_all(&macos).unwrap();
+			let exe = macos.join(name);
+			std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+			std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+			let plist = format!(
+				"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+				 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+				 \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\
+				 <plist version=\"1.0\"><dict>\
+				 <key>CFBundleExecutable</key><string>{name}</string>\
+				 <key>CFBundleIdentifier</key><string>{id}</string>\
+				 <key>CFBundleDisplayName</key><string>{name}</string>\
+				 </dict></plist>"
+			);
+			std::fs::write(root.join(format!("{name}.app/Contents/Info.plist")), plist).unwrap();
+		}
+
+		let tmp = tempfile::tempdir().unwrap();
+		let slot = Mutex::new(None);
+		let roots = vec![tmp.path().join("Applications")];
+		assert!(
+			installed_applications_from(&slot, roots.clone())
+				.unwrap()
+				.is_empty()
+		);
+
+		write_bundle(&roots[0], "Alpha", "com.example.Alpha");
+		let first = installed_applications_from(&slot, roots.clone()).unwrap();
+		assert_eq!(first.len(), 1);
+
+		let nested = roots[0].join("Utilities");
+		write_bundle(&nested, "Beta", "com.example.Beta");
+		assert_eq!(
+			installed_applications_from(&slot, roots.clone())
+				.unwrap()
+				.len(),
+			2
+		);
+
+		std::fs::remove_dir_all(nested.join("Beta.app")).unwrap();
+		assert_eq!(installed_applications_from(&slot, roots).unwrap().len(), 1);
+	}
+
+	#[test]
+	fn pid_identity_reads_live_process_and_rejects_nonexistent_pid() {
+		let me = libc::pid_t::try_from(std::process::id()).unwrap();
+		let ident = pid_identity(me).expect("current process identity");
+		assert!(ident.start_seconds > 0);
+		assert!(ident.path_hash.is_some());
+		assert!(pid_identity(libc::pid_t::MAX).is_none());
 	}
 }
