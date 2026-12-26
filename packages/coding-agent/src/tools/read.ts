@@ -2923,19 +2923,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 
-			// Resolve media first: `:0-30` and the last `:00` of `:1:00` aren't line numbers.
-			literalSplit = await this.#applyVideoSelectorFallback(literalSplit, readPath);
-
-			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
-			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			if (question === undefined && !isVideoPath(literalSplit.path) && !isAudioPath(literalSplit.path)) {
-				const binaryParsed = parseSel(literalSplit.sel);
-				if (!isRawSelector(binaryParsed)) {
-					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
-					if (binaryView) return readBinary(this.session, binaryView, binaryParsed, signal);
-				}
-			}
-
 			const pdfCandidate = literalSplit.sel === undefined ? splitPdfImageReadPath(readPath) : null;
 			pdfImageRead =
 				pdfCandidate && (await probeLiteralPathExists(readPath, this.session.cwd)) === "missing"
@@ -2943,7 +2930,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					: null;
 		}
 
-		const localTarget = pdfImageRead ? { path: pdfImageRead.pdfPath, sel: undefined } : literalSplit;
+		const localTarget = pdfImageRead
+			? { path: pdfImageRead.pdfPath, sel: undefined }
+			: await this.#applyVideoSelectorFallback(literalSplit, readPath);
 		const localReadPath = localTarget.path;
 		// Video frame selectors (`:412`, `:1h5m42s`, `:0:05`) are not line selectors;
 		// keep them out of the line parser so they reach the video reader intact.
@@ -2953,6 +2942,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			(isAudioPath(localTarget.path) && parseMediaRange(localTarget.sel) !== null)
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
+
+		// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
+		// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
+		if (
+			!rawPathIsLiteral &&
+			!pdfImageRead &&
+			question === undefined &&
+			!isVideoPath(localReadPath) &&
+			!isRawSelector(parsed)
+		) {
+			const binaryView = await resolveBinaryViewPath(this.session, localReadPath);
+			if (binaryView) return readBinary(this.session, binaryView, parsed, signal);
+		}
 
 		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
