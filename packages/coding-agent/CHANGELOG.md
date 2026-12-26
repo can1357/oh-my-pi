@@ -19,6 +19,7 @@
 ### Fixed
 
 - Background jobs offered to stop jobs a subagent started, which did nothing ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- `/guided-goal` and `/ratchet` sent right after Esc, while the run was still stopping, waited for your next prompt instead of starting ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 

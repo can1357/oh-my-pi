@@ -176,17 +176,21 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(reminders()).toBe(1);
 	});
 
-	it("a refused plan is reminded again once the user's feedback arrives as a follow-up", async () => {
+	it.each([
+		["is reminded again once the user's feedback arrives as a follow-up", undefined, 1],
+		["is reminded again after a follow-up a user's command queued", { synthetic: true, userInitiated: true }, 1],
+		["is not reminded after a hidden follow-up the user did not set off", { synthetic: true }, 0],
+	])("a refused plan %s", async (_case, options, expected) => {
 		const { session } = createPlanSession([call("propose", { title: "test-reset" }), say("I'll wait.")], {
 			onPropose: refused => refused.awaitUserBeforePlanDecision(),
 		});
 		await run(session, "make a plan");
-		await session.followUp("split step 2");
+		await session.followUp("split step 2", undefined, options);
 		await session.waitForIdle();
 		const reminders = session.agent.state.messages.filter(
 			m => m.role === "developer" && JSON.stringify(m.content).includes(REMINDER_FRAGMENT),
 		);
-		expect(reminders).toHaveLength(1);
+		expect(reminders).toHaveLength(expected);
 	});
 
 	it("accepts a proposal while plan mode is active without an installed handler", async () => {

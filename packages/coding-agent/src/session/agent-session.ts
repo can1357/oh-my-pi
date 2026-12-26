@@ -13019,7 +13019,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Set `options.synthetic` to enqueue a hidden developer message (agent-attributed
 	 * by default) instead of a user-attributed follow-up; the plan-approval flow
 	 * uses this to land its execution directive behind a queued user turn without
-	 * flipping advisor auto-resume.
+	 * flipping advisor auto-resume. With `options.userInitiated` as well (a typed
+	 * command's kickoff), it resumes after a user interrupt like a typed follow-up.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
 		if (text.startsWith("/")) {
@@ -13043,10 +13044,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return;
 		}
-		// Synthetic branch: agent-initiated hidden developer message. Bypass
-		// #queueUserMessage (which clears advisor auto-resume suppression and
-		// enqueues as a user-role message) and place the developer message
-		// directly on the follow-up queue.
+		// Synthetic branch: hidden developer message. Bypass #queueUserMessage (which
+		// clears advisor auto-resume suppression and enqueues as a user-role message)
+		// and place the developer message directly on the follow-up queue. One the user
+		// set off clears what a typed follow-up clears, and no more: #noteUserTurn would
+		// also reset the plan-mode reminder of the turn it queues behind.
+		if (options.userInitiated) {
+			this.#planDecisionAwaitsUser = false;
+			this.#advisors.autoResumeSuppressed = false;
+		}
 		const normalizedImages = await this.#normalizeImagesForModel(images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
