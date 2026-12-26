@@ -3,7 +3,12 @@
  * tool, @mentions and composer paste share this contract — a bare `:90` stays a frame, never 90s.
  */
 import { describe, expect, it } from "bun:test";
-import { parseVideoSelector, parseVideoTimestamp, splitVideoReadTarget } from "@oh-my-pi/pi-coding-agent/utils/video";
+import {
+	formatMediaTimestamp,
+	parseVideoSelector,
+	parseVideoTimestamp,
+	splitVideoReadTarget,
+} from "@oh-my-pi/pi-coding-agent/utils/video";
 
 describe("video selectors", () => {
 	it.each([
@@ -25,6 +30,10 @@ describe("video selectors", () => {
 		[undefined, null],
 	] as const)("parses selector %p", (selector, parsed) => {
 		expect(parseVideoSelector(selector)).toEqual(parsed);
+	});
+
+	it.each([74.6, 4503.2])("labels %p seconds as a selector for that frame", seconds => {
+		expect(parseVideoSelector(formatMediaTimestamp(seconds))).toMatchObject({ kind: "time", seconds });
 	});
 
 	it.each([

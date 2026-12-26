@@ -1,7 +1,15 @@
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	type AssistantMessage,
+	type AudioContent,
+	completeSimple,
+	type ImageContent,
+	type Model,
+	type Usage,
+} from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -21,8 +29,8 @@ import type { LoadedImageInput } from "./image-loading";
 import { cfgImagesBlockImages } from "../modes/settings";
 import { cfgImagesQuestionRouting, cfgImagesQuestionTimeoutMs } from "../tools/settings";
 
-/** Vision-capable model selected for an explicit image question. */
-export interface ResolvedImageQuestionModel {
+/** Model selected to read media for the session. */
+export interface ResolvedMediaModel {
 	model: Model<Api>;
 	selectedPattern: string | undefined;
 }
@@ -34,23 +42,50 @@ export interface ImageQuestionResult {
 	usage: Usage;
 }
 
+/** One kind of media request: which models can take it, and the words its errors use. */
+export interface MediaRequestKind {
+	accepts: (model: Model<Api>) => boolean;
+	/** What the request is, capitalized: `Image question`. */
+	label: string;
+	input: "image" | "audio";
+	/** Adjective for a model that can take it. */
+	capable: string;
+	/** What gives the user such a model. */
+	remedy: string;
+}
+
+const IMAGE_QUESTION: MediaRequestKind = {
+	accepts: sendsImageInputOnWire,
+	label: "Image question",
+	input: "image",
+	capable: "vision-capable",
+	remedy: "Configure a vision-capable model for modelRoles.vision.",
+};
+
+/** Resolve the vision model used by `read <image>?q=<question>`. */
+export function resolveImageQuestionModel(session: ToolSession): ResolvedMediaModel {
+	return resolveMediaModel(session, IMAGE_QUESTION);
+}
+
 /**
- * Resolve the vision model used by `read <image>?q=<question>`. Offline mode
- * (`models.offline`) keeps every candidate on the active model's provider;
+ * Resolve the model a media request goes to. Offline mode (`models.offline`)
+ * keeps every candidate on the active model's provider;
  * `images.questionRouting: active` allows only the active model.
  */
-export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQuestionModel {
+export function resolveMediaModel(session: ToolSession, kind: MediaRequestKind): ResolvedMediaModel {
+	const { accepts, input } = kind;
+	const requests = `${kind.label.toLowerCase()}s`;
 	const activeModelPattern = session.getActiveModelString?.() ?? session.getModelString?.();
 	if (cfgImagesQuestionRouting.get(session.settings) === "active") {
 		const active = session.getActiveModel?.();
 		if (!active) {
 			throw new ToolError(
-				"Image questions are limited to the active model (images.questionRouting=active), and it could not be resolved.",
+				`${kind.label}s are limited to the active model (images.questionRouting=active), and it could not be resolved.`,
 			);
 		}
-		if (!sendsImageInputOnWire(active)) {
+		if (!accepts(active)) {
 			throw new ToolError(
-				`Active model ${active.provider}/${active.id} does not support image input, and images.questionRouting=active keeps image questions on the active model.`,
+				`Active model ${active.provider}/${active.id} does not support ${input} input, and images.questionRouting=active keeps ${requests} on the active model.`,
 			);
 		}
 		return { model: active, selectedPattern: activeModelPattern };
@@ -58,7 +93,7 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) {
-		throw new ToolError("Model registry is unavailable for image questions.");
+		throw new ToolError(`Model registry is unavailable for ${requests}.`);
 	}
 
 	// Offline mode reads only the active provider's catalog; an empty one reaches the offline error below.
@@ -68,7 +103,7 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	if (!offline) {
 		availableModels = modelRegistry.getAvailable();
 		if (availableModels.length === 0) {
-			throw new ToolError("No models available for image questions.");
+			throw new ToolError(`No models available for ${requests}.`);
 		}
 	} else if (offlineProvider) {
 		availableModels = modelRegistry.getAvailableForProviders(new Set([offlineProvider]));
@@ -85,7 +120,7 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	let selectedPattern: string | undefined;
 	for (const pattern of ["@vision", "@default", activeModelPattern]) {
 		const resolved = resolvePattern(pattern);
-		if (resolved && sendsImageInputOnWire(resolved)) {
+		if (resolved && accepts(resolved)) {
 			model = resolved;
 			selectedPattern = pattern;
 			break;
@@ -93,22 +128,20 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	}
 
 	const activeProvider = resolvePattern(activeModelPattern)?.provider;
-	model ??= availableModels.find(
-		candidate => candidate.provider === activeProvider && sendsImageInputOnWire(candidate),
-	);
-	model ??= availableModels.find(candidate => sendsImageInputOnWire(candidate));
+	model ??= availableModels.find(candidate => candidate.provider === activeProvider && accepts(candidate));
+	model ??= availableModels.find(accepts);
 	if (!model && offline) {
 		throw new ToolError(
 			offlineProvider
-				? `Offline mode (models.offline) keeps image questions on the active model's provider (${offlineProvider}), which has no image-capable model.`
-				: "Offline mode (models.offline) keeps image questions on the active model's provider, and there is no active model.",
+				? `Offline mode (models.offline) keeps ${requests} on the active model's provider (${offlineProvider}), which has no ${input}-capable model.`
+				: `Offline mode (models.offline) keeps ${requests} on the active model's provider, and there is no active model.`,
 		);
 	}
 	if (!model) {
-		const textOnly = resolvePattern("@vision") ?? resolvePattern("@default") ?? resolvePattern(activeModelPattern);
-		if (!textOnly) throw new ToolError("Unable to resolve a model for image questions.");
+		const unable = resolvePattern("@vision") ?? resolvePattern("@default") ?? resolvePattern(activeModelPattern);
+		if (!unable) throw new ToolError(`Unable to resolve a model for ${requests}.`);
 		throw new ToolError(
-			`Resolved model ${textOnly.provider}/${textOnly.id} does not support image input. Configure a vision-capable model for modelRoles.vision.`,
+			`Resolved model ${unable.provider}/${unable.id} does not support ${input} input. ${kind.remedy}`,
 		);
 	}
 
@@ -118,7 +151,7 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 /** Ask the resolved vision model a question about an already-loaded image. */
 export async function askImageQuestion(
 	session: ToolSession,
-	resolved: ResolvedImageQuestionModel,
+	resolved: ResolvedMediaModel,
 	image: LoadedImageInput,
 	question: string,
 	signal: AbortSignal | undefined,
@@ -130,10 +163,53 @@ export async function askImageQuestion(
 		);
 	}
 
-	const { model, selectedPattern } = resolved;
+	const response = await completeMediaRequest(
+		session,
+		resolved,
+		{
+			kind: IMAGE_QUESTION,
+			media: { type: "image", data: image.data, mimeType: image.mimeType },
+			systemPrompt: prompt.render(imageQuestionSystemPromptTemplate),
+			question,
+			journal: { purpose: "image-question", prompt: question },
+			oneshotKind: "image_question",
+		},
+		signal,
+		completeImpl,
+	);
+
+	const text = extractTextContent(response);
+	if (!text) {
+		throw new ToolError("Vision model returned no text output.");
+	}
+
+	return {
+		text,
+		model: `${resolved.model.provider}/${resolved.model.id}`,
+		usage: response.usage,
+	};
+}
+
+/** Send one media block and a question to the resolved model, under the session's cost cap and usage journal. */
+export async function completeMediaRequest(
+	session: ToolSession,
+	{ model, selectedPattern }: ResolvedMediaModel,
+	request: {
+		kind: MediaRequestKind;
+		media: ImageContent | AudioContent;
+		systemPrompt: string;
+		question: string;
+		/** `prompt` is the caller's own text; a static prompt is named by `purpose` alone. */
+		journal: { purpose: string; prompt?: string };
+		oneshotKind: string;
+	},
+	signal: AbortSignal | undefined,
+	completeImpl: typeof completeSimple,
+): Promise<AssistantMessage> {
+	const { label, capable } = request.kind;
 	const useSessionKey = cfgImagesQuestionRouting.get(session.settings) === "active" && session.getApiKey;
 	if (!useSessionKey && !session.modelRegistry) {
-		throw new ToolError("Model registry is unavailable for image questions.");
+		throw new ToolError(`Model registry is unavailable for ${label.toLowerCase()}s.`);
 	}
 	const apiKey = useSessionKey
 		? await useSessionKey(model)
@@ -142,7 +218,7 @@ export async function askImageQuestion(
 		typeof apiKey === "function" ? await apiKey({ lastChance: false, error: undefined, signal }) : apiKey;
 	if (!resolvedApiKeyBearer(initialKey)) {
 		throw new ToolError(
-			`No API key available for ${model.provider}/${model.id}. Configure credentials for this provider or choose another vision-capable model.`,
+			`No API key available for ${model.provider}/${model.id}. Configure credentials for this provider or choose another ${capable} model.`,
 		);
 	}
 
@@ -154,7 +230,7 @@ export async function askImageQuestion(
 	const timedOut = (): boolean => Boolean(timeoutSignal?.aborted) && !signal?.aborted;
 	const formatTimeoutMessage = (): string => {
 		const seconds = timeoutMs % 1000 === 0 ? `${timeoutMs / 1000}` : (timeoutMs / 1000).toFixed(1);
-		return `Image question timed out after ${seconds}s. Increase images.questionTimeoutMs (currently ${timeoutMs}ms; 0 disables) or check the vision model provider.`;
+		return `${label} timed out after ${seconds}s. Increase images.questionTimeoutMs (currently ${timeoutMs}ms; 0 disables) or check the ${model.provider} provider.`;
 	};
 
 	const configuredThinking = concreteThinkingLevel(
@@ -168,20 +244,17 @@ export async function askImageQuestion(
 	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking));
 
 	session.costGate?.admit();
-	const journal = journalCompletion(session.sessionManager, { purpose: "image-question" });
+	const journal = journalCompletion(session.sessionManager, { purpose: request.journal.purpose });
 	let response: AssistantMessage;
 	try {
 		response = await instrumentedCompleteSimple(
 			model,
 			{
-				systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
+				systemPrompt: [request.systemPrompt],
 				messages: [
 					{
 						role: "user",
-						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-							{ type: "text", text: question },
-						],
+						content: [request.media, { type: "text", text: request.question }],
 						timestamp: Date.now(),
 					},
 				],
@@ -191,10 +264,10 @@ export async function askImageQuestion(
 				signal: effectiveSignal,
 				reasoning,
 			},
-			{ telemetry, oneshotKind: "image_question", completeImpl },
+			{ telemetry, oneshotKind: request.oneshotKind, completeImpl },
 		);
 		session.costGate?.record(response.usage.cost.total);
-		journal?.(response, question);
+		journal?.(response, request.journal.prompt);
 	} catch (error) {
 		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
 			if (timedOut()) throw new ToolError(formatTimeoutMessage());
@@ -203,21 +276,11 @@ export async function askImageQuestion(
 	}
 
 	if (response.stopReason === "error") {
-		throw new ToolError(response.errorMessage ?? "Image question request failed.");
+		throw new ToolError(response.errorMessage ?? `${label} request failed.`);
 	}
 	if (response.stopReason === "aborted") {
 		if (timedOut()) throw new ToolError(formatTimeoutMessage());
-		throw new ToolError("Image question request aborted.");
+		throw new ToolError(`${label} request aborted.`);
 	}
-
-	const text = extractTextContent(response);
-	if (!text) {
-		throw new ToolError("Vision model returned no text output.");
-	}
-
-	return {
-		text,
-		model: `${model.provider}/${model.id}`,
-		usage: response.usage,
-	};
+	return response;
 }

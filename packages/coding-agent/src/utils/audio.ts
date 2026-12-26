@@ -17,6 +17,7 @@ import {
 	formatDurationLong,
 	type MediaRange,
 	rangeInputArgs,
+	requireMediaBinary,
 	runFfmpeg,
 	VideoError,
 	waitForMediaProcess,
@@ -347,6 +348,32 @@ export async function extractAudioWaveform(
 }
 
 /**
+ * Seconds of the recording a request would carry, or undefined when its length is unknown.
+ * Throws when `range` starts past the end, or when that is over the per-request limit;
+ * `clipSelector` is the shorter read the error suggests.
+ */
+export function checkedAudioDuration(
+	absolutePath: string,
+	meta: AudioMetadata,
+	range: MediaRange | undefined,
+	clipSelector: string,
+): number | undefined {
+	const end = Math.min(range?.end ?? Infinity, meta.durationSec ?? Infinity);
+	const durationSec = Number.isFinite(end) ? end - (range?.start ?? 0) : undefined;
+	if (durationSec !== undefined && durationSec <= 0) {
+		throw new AudioError(
+			`The clip starts after '${path.basename(absolutePath)}' ends (${formatDurationLong(meta.durationSec ?? 0)}).`,
+		);
+	}
+	if (durationSec !== undefined && durationSec > MAX_AUDIO_DURATION_SEC) {
+		throw new AudioError(
+			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit. Read a shorter clip with ${clipSelector}.`,
+		);
+	}
+	return durationSec;
+}
+
+/**
  * Prepare a local audio file as an inline `AudioContent` block ready for Responses API input.
  * Validates the 20-minute duration cap and 50 MiB inline data URL cap, transcoding non-native
  * formats, oversized uncompressed files and clips to MP3 via ffmpeg.
@@ -368,18 +395,7 @@ export async function prepareAudioContent(
 	const signal = options?.signal;
 	const meta = options?.meta ?? (await probeAudio(absolutePath, signal));
 	const range = options?.range;
-	const end = Math.min(range?.end ?? Infinity, meta.durationSec ?? Infinity);
-	const durationSec = Number.isFinite(end) ? end - (range?.start ?? 0) : undefined;
-	if (durationSec !== undefined && durationSec <= 0) {
-		throw new AudioError(
-			`The clip starts after '${path.basename(absolutePath)}' ends (${formatDurationLong(meta.durationSec ?? 0)}).`,
-		);
-	}
-	if (durationSec !== undefined && durationSec > MAX_AUDIO_DURATION_SEC) {
-		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit. Read a shorter clip with :start-end (e.g. :0-1200).`,
-		);
-	}
+	const durationSec = checkedAudioDuration(absolutePath, meta, range, ":start-end (e.g. :0-1200)");
 
 	const detectedMime = options?.mimeType ?? audioMimeForPath(absolutePath);
 	const file = Bun.file(absolutePath);
@@ -440,6 +456,34 @@ export async function prepareAudioContent(
 		meta,
 		transcoded: true,
 		...(waveform ? { waveform } : {}),
+	};
+}
+
+/**
+ * Decode a recording, or the `range` of it, for what its header may not say: how many seconds it
+ * lasts and its loudest sample in dBFS. Either is undefined when ffmpeg reports none.
+ */
+export async function measureAudio(
+	absolutePath: string,
+	range: MediaRange | undefined,
+	signal: AbortSignal | undefined,
+): Promise<{ durationSec: number | undefined; peakDb: number | undefined }> {
+	let stderr: string;
+	try {
+		const ffmpeg = requireMediaBinary("ffmpeg");
+		const args = [...rangeInputArgs(range), "-i", absolutePath, "-vn", "-af", "volumedetect", "-f", "null", "-"];
+		const child = Bun.spawn([ffmpeg, "-nostdin", "-hide_banner", ...args], { stdout: "pipe", stderr: "pipe" });
+		[, stderr] = await waitForMediaProcess(child, signal);
+	} catch (error) {
+		if (error instanceof VideoError) throw new AudioError(error.message);
+		throw error;
+	}
+	const peak = /max_volume: (-?[\d.]+) dB/.exec(stderr)?.[1];
+	// Progress lines repeat; the last one is the end of the recording.
+	const time = [...stderr.matchAll(/time=(\d+):(\d+):([\d.]+)/g)].at(-1);
+	return {
+		durationSec: time && Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3]),
+		peakDb: peak === undefined ? undefined : Number(peak),
 	};
 }
 
