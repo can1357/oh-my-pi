@@ -593,6 +593,16 @@ Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips 
 | `STENCIL_SPOTLIGHT_URL`      | Overrides `spotlight.url`, the Spotlight ranking endpoint (default `<STENCIL_CLOUD_URL>/v1/spotlight`, see [Stencil Cloud](#stencil-cloud-omp-pass))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `OMP_DAEMON_IDLE_GRACE_MS`   | Milliseconds the per-user daemon lingers, once no `omp` client is connected and no unit holds it, before it exits (default `3000`). Every unit that has not stopped holds the daemon, detached ones excepted: a persistent service, and a unit waiting out its own idle timeout after its last client left; text prediction and speech engines stay warm, and keep the daemon running, for up to 15 minutes after their last use. Restored units are also held for the 15 second reconnect lease grace after a daemon restart, so a client that was upgrading can come back. Read by the daemon when an `omp` process launches it, as a JavaScript number (`2.5` reads as `2.5`, `1e6` as `1000000`, `5s` is not a number); `-1` keeps the daemon running indefinitely (no idle exit), and `0`, other negative, blank, non-finite, and non-numeric values use the default. The daemon starts without the launching project's `.env` values, so set this in the shell environment |
 
+### OpenRecall memory backend
+
+| Variable                     | Setting overridden          | Accepted value / built-in default                                  |
+| ---------------------------- | --------------------------- | ------------------------------------------------------------------ |
+| `OPENRECALL_URL`             | `openrecall.url`            | Non-empty string; default `http://127.0.0.1:8080`                  |
+| `OPENRECALL_NAMESPACE`       | `openrecall.namespace`      | Non-empty string; default `user:default`                           |
+| `OPENRECALL_PASSPHRASE_FILE` | `openrecall.passphraseFile` | Path to the passphrase file; unset by default                      |
+| `OPENRECALL_API_KEY`         | `openrecall.apiKey`         | Optional bearer token; unset by default                            |
+| `OPENRECALL_PASSPHRASE`      | —                           | Direct passphrase override; takes precedence over the file       |
+
 ### Hindsight memory backend
 
 Each supported environment variable overrides the corresponding `hindsight.*` setting, which in

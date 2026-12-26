@@ -1,6 +1,6 @@
 # Autonomous Memory
 
-omp supports five memory modes. Memory is disabled by default; select one backend via `/settings` or `config.yml`:
+omp supports six memory modes. Memory is disabled by default; select one backend via `/settings` or `config.yml`:
 
 | `memory.backend` | Storage and behavior                                                                               | Guide                                                   |
 | ---------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
@@ -9,6 +9,7 @@ omp supports five memory modes. Memory is disabled by default; select one backen
 | `hindsight`      | Remote, bank-scoped Hindsight memory                                                               | [Hindsight](#hindsight-remote-backend)                  |
 | `mnemopi`        | Local Mnemopi SQLite memory                                                                        | [Mnemopi memory backend](./mnemosyne-memory-backend.md) |
 | `sharpshooter`   | Friction-gated project decision files (architecture/product/style), consolidated in the background | [Sharpshooter](#sharpshooter-backend)                   |
+| `openrecall`     | Shared client-side-encrypted OpenRecall memory server (URL/namespace/passphrase file)              | [OpenRecall](#openrecall-backend)                       |
 
 Enable the local summary pipeline:
 
@@ -169,6 +170,30 @@ Tool-initiated `retain` and `learn` writes go through a durable outbox: each mem
 Recall is injected as background context, not instructions, and recalled memory is also available as extra context during compaction. The first-turn recall is stored in the session file, so resuming, switching to, or forking the session sends it unchanged instead of recalling again; a context reset, a different bank or tag filter, or a branch that edits the first prompt recalls afresh. If the first-turn recall fails or times out, the session continues without it and later prompts do not retry, so the system prompt stays the same; a resumed session recalls afresh. Hindsight memories cannot be looked up by id, so changes to them since the recall are not reported. Mental models are still reloaded when a new process starts. Selecting Hindsight exposes `recall`, `retain`, and `reflect`; `memory_edit` is not available because upstream Hindsight memories are not edited through this backend.
 
 `/memory view`, `/memory stats`, `/memory diagnose`, and `/memory enqueue` operate through the active Hindsight state. `/memory clear` first drains pending retains, then clears only the local session state and recall cache. It **does not delete the server-side bank**; delete that bank with the Hindsight UI or API.
+
+## OpenRecall backend
+
+OpenRecall stores markdown entries as client-side-encrypted blobs on a shared HTTP server and exposes them through the `recall`, `retain`, `reflect`, and `learn` tools. It decrypts both the current `openrecall:` salt and the legacy `memlawb:` salt, and both the canonical tag-middle and Python-provider tag-last ciphertext layouts. New writes use the canonical current-salt layout.
+
+```yaml
+memory:
+   backend: openrecall
+openrecall:
+   url: http://127.0.0.1:8080
+   namespace: user:j_kro
+   passphraseFile: ~/.openrecall-passphrase.txt
+```
+
+The passphrase is read from `openrecall.passphraseFile` / `OPENRECALL_PASSPHRASE_FILE`, or from `OPENRECALL_PASSPHRASE`; it is never written to settings or logs. `openrecall.apiKey` / `OPENRECALL_API_KEY` supplies an optional bearer token. `/memory view` shows the backend instructions, `/memory stats` and `/memory diagnose` report entry/decrypt counts and server health, `/memory clear` deletes every entry in the configured namespace, and `/memory enqueue` is a no-op because writes are synchronous.
+
+| Setting                     | Default                 | Description                                                   |
+| --------------------------- | ----------------------- | ------------------------------------------------------------- |
+| `memory.backend`            | `off`                   | Set to `openrecall` to enable this backend                    |
+| `openrecall.url`            | `http://127.0.0.1:8080` | OpenRecall server URL (`OPENRECALL_URL` overrides)            |
+| `openrecall.namespace`      | `user:default`          | Encrypted namespace (`OPENRECALL_NAMESPACE` overrides)        |
+| `openrecall.passphraseFile` | unset                   | Passphrase file path (`OPENRECALL_PASSPHRASE_FILE` overrides) |
+| `openrecall.apiKey`         | unset                   | Optional bearer token (`OPENRECALL_API_KEY` overrides)        |
+| `openrecall.timeoutMs`      | `15000`                 | Per-request timeout in milliseconds                           |
 
 ## Sharpshooter backend
 

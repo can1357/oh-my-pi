@@ -6,7 +6,13 @@ import retainDescription from "../prompts/tools/retain.md" with { type: "text" }
 import type { ToolSession } from ".";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	createSessionOpenRecallClient,
+	hasRecallBackend,
+	rememberToolFact,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const retainItem = {
 	content: type("string").describe("information to remember"),
@@ -84,6 +90,31 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 				}
 			}
 			return { content: [{ type: "text", text: `${formatCount("memory", count)} stored.` }], details: { count } };
+		}
+		if (cfgMemoryBackend.get(this.session.settings) === "openrecall") {
+			const client = await createSessionOpenRecallClient(this.session);
+			const storedIds: string[] = [];
+			for (const [index, item] of items.entries()) {
+				try {
+					storedIds.push(
+						await client.save({ content: item.content, context: item.context, source: "coding-agent-retain" }),
+					);
+				} catch (error) {
+					const reason = error instanceof Error ? error.message : String(error);
+					const kept =
+						storedIds.length === 0
+							? "Nothing was stored."
+							: `Stored before the failure and kept: ${storedIds.map((id, i) => `item ${i + 1} (id ${id})`).join(", ")}.`;
+					const untried = index + 1 < count ? " Later items were not attempted." : "";
+					throw new Error(`OpenRecall did not store item ${index + 1} of ${count}: ${reason}. ${kept}${untried}`, {
+						cause: error,
+					});
+				}
+			}
+			return {
+				content: [{ type: "text", text: `${formatCount("memory", storedIds.length)} stored.` }],
+				details: { count: storedIds.length },
+			};
 		}
 
 		const state = requireHindsight(this.session);

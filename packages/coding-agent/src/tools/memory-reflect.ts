@@ -4,8 +4,15 @@ import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { formatOpenRecallHits } from "../openrecall/client";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	createSessionOpenRecallClient,
+	hasRecallBackend,
+	logFailure,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
@@ -41,7 +48,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		});
 	}
 
-	#reflect({ query, context }: MemoryReflectParams): Promise<string> {
+	async #reflect({ query, context }: MemoryReflectParams): Promise<string> {
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
@@ -51,6 +58,15 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 				);
 				if (results.length === 0) return NOTHING_FOUND;
 				return `Based on recalled memories:\n\n${await state.formatContextScoped(results)}`;
+			});
+		}
+		if (cfgMemoryBackend.get(this.session.settings) === "openrecall") {
+			const client = await createSessionOpenRecallClient(this.session);
+			return logFailure("reflect", { backend: "openrecall", namespace: client.namespace }, async () => {
+				const queryText = context?.trim() ? `${query.trim()}\n\nAdditional context:\n${context.trim()}` : query;
+				const hits = await client.recall(queryText, 10);
+				if (hits.length === 0) return NOTHING_FOUND;
+				return `Based on recalled memories:\n\n${formatOpenRecallHits(hits)}`;
 			});
 		}
 		const state = requireHindsight(this.session);
