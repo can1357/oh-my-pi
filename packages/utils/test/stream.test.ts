@@ -271,6 +271,18 @@ describe("readSseJson", () => {
 });
 
 describe("readSseJsonOrText", () => {
+	it("skips buffered frames and [DONE] when aborted mid-chunk", async () => {
+		const controller = new AbortController();
+		const stream = streamOf(["data: 1\n\ndata: 2\n\ndata: [DONE]\n\n"], false);
+		let done = false;
+		const frames = readSseJsonOrText<number>(stream, controller.signal, undefined, () => {
+			done = true;
+		});
+		expect((await frames.next()).value).toBe(1);
+		controller.abort();
+		expect({ remaining: await collect(frames), done }).toEqual({ remaining: [], done: false });
+	});
+
 	// A proxy that already committed to the stream may answer with a plain-text throttle line or an nginx page (SSE
 	// joins its `data:` lines with \n). A JSON-wrapped text page parses, so it arrives as the decoded string: the
 	// lanes are indistinguishable by type, the safe direction for a consumer classifying strings.

@@ -7,6 +7,10 @@
 
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- `readSseEvents` no longer delivers buffered SSE frames or invokes the `[DONE]` callback after the abort signal fires ([#23000](https://github.com/can1357/oh-my-pi/pull/23000) by [@Yahiro025](https://github.com/Yahiro025)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

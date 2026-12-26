@@ -593,6 +593,7 @@ export async function* readSseEvents(
 			if (text === undefined) continue;
 			let start = 0;
 			while (start < text.length) {
+				if (signal?.aborted) return;
 				let lineEnd = start;
 				while (lineEnd < text.length) {
 					const code = text.charCodeAt(lineEnd);
