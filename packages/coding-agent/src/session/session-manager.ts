@@ -34,7 +34,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
-import { sessionHeaderFromPrefix } from "./session-header-id";
+import { parseSessionFileName, sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -129,7 +129,6 @@ import {
 	listSessions,
 	listSessionsForPicker,
 	movesConversation,
-	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
 	type SessionContinuation,
