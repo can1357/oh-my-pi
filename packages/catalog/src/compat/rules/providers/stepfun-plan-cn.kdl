@@ -1,0 +1,90 @@
+// Provider-wire compat for "stepfun-plan-cn" (StepFun Step Plan subscription,
+// China deployment, api.stepfun.com/step_plan/v1). China and global keys are
+// region-scoped; Step Plan has its own /step_plan/v1 path and model roster
+// (Step 5 Preview was retired from Step Plan on 2026-12-18).
+
+provider "stepfun-plan-cn" {
+	default-model "step-5"
+	env "STEPFUN_PLAN_CN_API_KEY" "STEPFUN_CN_API_KEY"
+	// A successful `/step_plan/v1/models` snapshot is the deployment truth, so
+	// it replaces the bundled seed rather than merging.
+	dynamic-models-authoritative #true
+	// Step Plan's endpoint is the deployment truth: relay hosts serve the same
+	// ids with stray output ceilings and broader ladders, so the generator must
+	// not backfill limits or capabilities from same-id rows elsewhere.
+	skip-cross-provider-reference-fills #true
+
+	// China deployment of Step Plan's OpenAI-compatible chat roster, bundled as
+	// the unauthenticated fallback. Runtime `/step_plan/v1/models` discovery is
+	// authoritative; this seed mirrors the global Step Plan roster.
+	seed api="openai-completions" base-url="https://api.stepfun.com/step_plan/v1" bundle="always" precedence="seed" {
+		model "step-5" name="Step 5" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=64000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+		}
+		model "step-3.7-flash" name="Step 3.7 Flash" {
+			reasoning #true
+			input "text" "image" "video"
+			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash" name="Step 3.5 Flash" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "step-3.5-flash-2603" name="Step 3.5 Flash 2603" {
+			reasoning #true
+			input "text"
+			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
+			limits context=256000 max-tokens=256000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.15 output=0.6 cache-read=0.003 cache-write=0
+			limits context=1000000 max-tokens=384000
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-default-level "high"
+			reasoning-disable-mode "none-effort"
+		}
+	}
+
+	// StepFun's Chat Completions API documents `max_tokens` (default INF) and
+	// never the `max_completion_tokens` spelling the OpenAI baseline assumes.
+	max-tokens-field "max_tokens"
+	supports-store #false
+	supports-developer-role #false
+
+	class "stepfun" {
+		family "step" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+	}
+	models "step-5" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+	}
+
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				reasoning-disable-mode "none-effort"
+				thinking-default-level "high"
+			}
+		}
+	}
+}

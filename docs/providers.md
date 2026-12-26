@@ -149,6 +149,9 @@ The variables below supply credentials after runtime/config overrides and stored
 | `kiro`                           | `KIRO_API_KEY` (`ksk_…`); `KIRO_API_REGION` pins its region                         |
 | `moonshot`                       | `MOONSHOT_API_KEY`                                                                  |
 | `stepfun`                        | `STEPFUN_API_KEY`                                                                   |
+| `stepfun-plan`                   | `STEPFUN_PLAN_API_KEY`, then `STEPFUN_API_KEY`                                      |
+| `stepfun-cn`                     | `STEPFUN_CN_API_KEY`                                                                |
+| `stepfun-plan-cn`                | `STEPFUN_PLAN_CN_API_KEY`, then `STEPFUN_CN_API_KEY`                                |
 | `helmcode`                       | `HELMCODE_API_KEY`                                                                  |
 | `meta`                           | `MODEL_API_KEY`, then `META_API_KEY`                                                |
 | `nanogpt`                        | `NANO_GPT_API_KEY`                                                                  |
