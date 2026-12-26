@@ -131,7 +131,7 @@ Important edge behavior from runtime:
 
 ### Prompting
 
-- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
+- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" | "aside", source?: { kind: "agent", from: string } }`
 - `{ id?, type: "steer", message: string, images?: ImageContent[] }`
 - `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
@@ -144,6 +144,8 @@ Important edge behavior from runtime:
 - `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
 - `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
+
+`source` marks a `prompt` that another agent sent through the host, such as a supervisor driving several sessions. `from` is that agent's id or label, any non-blank string; the model sees it with whitespace collapsed, backticks replaced and harness tags escaped, cut to 128 characters, while `details.from` keeps it as sent. The message reaches the model as that agent's message (an `irc:incoming` message from `from`, attributed to the agent), not as a user prompt: native `input` handlers do not see it, its text never runs as a slash command or skill, `@path` mentions in it are not read into context, and while queued it is not listed in `queuedMessages`. It never becomes the prompt of a waiting or paused `/loop`. `from` is not an `agent://` address, so the model is told to answer in its own output; the host relays that output to the sending agent. An aside that a host `abort` leaves undelivered is recorded in the transcript without starting a turn, as a user's aside is. The host's own user omits `source`. A `prompt` with an unknown `streamingBehavior`, a `source.kind` other than `"agent"`, or a blank or non-string `source.from` fails with an error response; `null` for either field reads as omitted.
 
 ### Protocol
 
@@ -369,7 +371,7 @@ Data payloads are command-specific and defined in `rpc-types.ts`.
 
 - `agentInvoked: false`: the prompt finished locally (an extension or custom command that started no turn) or failed before reaching the agent.
 - `agentInvoked: true`: the prompt was dispatched or queued for agent work. Normal completion reports when the agent **yielded** — see [Yield vs settled](#yield-vs-settled). An abort that wins before dispatch can still report `true` with `status: "aborted"`. A prompt dispatched as a fresh turn reports the first run that started after it was accepted, at that run's own yield. A late `agent_end` from an earlier run never completes it. A later run never completes it either, also when a steer or follow-up is still queued at its yield. A prompt queued into a live run (`streamingBehavior`) reports at the first yield after its own message left the queue. Other queued messages do not delay it. If `remove_queued_message` or `abort_and_restore_queue` takes its message back before the agent reads it, it reports `status: "aborted"`. After a plain `abort`, a queued prompt whose message stays held waits until that message runs or the host takes it back. An `agent_end` with `yielded: false` (the agent is retrying, compacting, or answering a stop-time reminder) never completes a prompt.
-- `status`: `"completed"`, `"aborted"` (interrupted by `abort`, `abort_and_prompt`, or a session transition, dropped by an abort before dispatch, or taken back from the queue by `remove_queued_message` or `abort_and_restore_queue` before the agent read it), or `"error"`.
+- `status`: `"completed"`, `"aborted"` (interrupted by `abort`, `abort_and_prompt`, or a session transition, dropped by an abort before dispatch, taken back from the queue by `remove_queued_message` or `abort_and_restore_queue` before the agent read it, or recorded in the transcript with no turn coming to read it), or `"error"`.
 - `error` (only with `status: "error"`): `{ message, provider?, model?, httpStatus?, retryable, code? }`. `message` is the provider's error text with OMP-local diagnostics (such as saved request-dump paths) removed. `retryable` marks a transient failure; OMP's own automatic retries have already been exhausted. `code: "cost_cap"` means the session reached `session.maxCost` and OMP did not send the next request; the server keeps running, and later prompts end the same way until the cap is raised. A prompt that fails before reaching the agent also gets the legacy error response with the same `id` before its `prompt_result`.
 - `sessionSettled`: whether the session is already done when the result is written — see [Yield vs settled](#yield-vs-settled). `false` means background work can still wake the agent, another submission is live, admitted, queued or scheduled, or a session change is still running; a `session_settled` frame follows once the session is done, even when no run starts.
 
@@ -379,7 +381,7 @@ Local-only slash commands may emit `command_output` frames before completing. Th
 
 ### Yield vs settled
 
-For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**: it finished its turn (`agent_end` with `yielded: true`), the prompt was aborted before dispatch or by a session transition, or the host took its queued message back before the agent read it. Local-only results and pre-dispatch errors do not require an `agent_end`. The **session is done** only when nothing can wake it again — no run is live or admitted, no steer/follow-up is queued, and no background job (auto-backgrounded `bash`, async `task`, `eval`) or pending delivery will inject its result and start a follow-up turn. A `prompt_result` always comes before the `session_settled` that closes the same stretch.
+For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**: it finished its turn (`agent_end` with `yielded: true`), the prompt was aborted before dispatch or by a session transition, the host took its queued message back before the agent read it, or its queued message was recorded in the transcript with no turn coming to read it. Local-only results and pre-dispatch errors do not require an `agent_end`. The **session is done** only when nothing can wake it again: no run is live or admitted, no steer, follow-up or aside is queued, and no background job (auto-backgrounded `bash`, async `task`, `eval`) or pending delivery will inject its result and start a follow-up turn. A `prompt_result` always comes before the `session_settled` that closes the same stretch.
 
 - `session_settled` is written once per stretch of agent activity, when the session becomes done. A stretch opens at `agent_start`, and also at any `get_state.isSettled` or `prompt_result.sessionSettled` that reported `false`, so a busy report is always closed, even when the work it saw ends before dispatch (an admitted prompt that is dropped, fails or completes locally). If background work was pending at the yield, OMP waits it out; any follow-up runs it triggers stream normally (`agent_start` … `agent_end`) before `session_settled`. It always follows the `prompt_result` frames of the final yield. A prompt that never reached the agent emits no `session_settled` when no stretch was open.
 - `prompt_result.sessionSettled` answers the same question at the yield, so a host can tear down immediately when it is `true`.
@@ -473,7 +475,7 @@ Before aborting, the server withdraws every user-authored steering and follow-up
 
 The response always succeeds, even when the withdrawn input is too large for one response under the negotiated protocol (1 MiB per frame on v1, 64 MiB reassembled on v2). Instead of failing with a transport-limit error, which would lose the already-withdrawn input, the server first omits every entry's `images` and sets `data.imagesDropped: true`, keeping all texts. If the texts alone still do not fit, it returns only the oldest entries that fit (steering first, then follow-ups) and sets `data.truncated: true`; entries after the last one listed are gone. Neither flag is present when the full result fits.
 
-A queued RPC `prompt` whose message this command takes back reports `status: "aborted"`. A prompt whose own run the abort ends reports `aborted` at that run's `agent_end`.
+A queued RPC `prompt` whose message this command takes back, or records in the transcript without starting a turn, reports `status: "aborted"`. A prompt whose own run the abort ends reports `aborted` at that run's `agent_end`.
 
 ### `abort_and_deliver_queue` and `resume` payloads
 
@@ -486,7 +488,7 @@ The TUI's empty Enter and its `.`/`c` continue shortcut:
 {"id":"req_6","type":"response","command":"resume","success":true}
 ```
 
-`abort_and_deliver_queue` interrupts a streaming run that has queued user input (or steering the in-flight response took live) and continues it with that input. With no run streaming or nothing queued it does nothing and answers `aborted: false`.
+`abort_and_deliver_queue` interrupts a streaming run that has queued input from the user or another agent (or steering the in-flight response took live) and continues it with that input. With no run streaming or nothing queued it does nothing and answers `aborted: false`.
 
 `resume` continues the agent. A running turn is interrupted first; when input is queued, that input continues the run instead of the continue directive. A prompt the model has not answered yet runs again as is. It answers once the continuation is under way, or fails with `Nothing to resume` when the session has no conversation to continue.
 
@@ -705,9 +707,9 @@ When the agent completes the goal, the goal tool is removed again and
 
 Prompting `/loop` runs loop mode as in the interactive TUI: after every yield the loop prompt is sent again as a normal user message (a `/skill:` prompt runs as its skill each time), bounded by a count or duration or gated by a `--while`/`--until` command, with `loop.mode` deciding whether the session is compacted first. The `reset` loop mode is not supported over RPC: `/loop` is refused while it is set, and a loop ends if it is set while the loop runs.
 
-- `/loop` with no prompt turns the loop on and waits: the next host prompt that reaches the agent becomes the loop prompt (a prompt an extension or custom command handles locally does not, and one refused before its turn runs, or taken back from a queue with `remove_queued_message`, is given back). `/loop <prompt>` turns it on and sends the prompt. On an active loop, `/loop <prompt>` replaces the prompt and a bare `/loop` ends it. `/loop off` always ends it.
+- `/loop` with no prompt turns the loop on and waits: the next host prompt that reaches the agent becomes the loop prompt. A prompt an extension or custom command handles locally does not, and neither does a `prompt` with an agent `source`. A prompt that ends without a turn reading it (refused before its turn runs, taken back from a queue with `remove_queued_message`, or reported `aborted` before any turn read it) is given back, and the loop waits again. `/loop <prompt>` turns it on and sends the prompt. On an active loop, `/loop <prompt>` replaces the prompt and a bare `/loop` ends it. `/loop off` always ends it.
 - `get_state.loop` is `null` when the loop is off, otherwise `{ state: "waiting" | "running" | "paused", limit?, condition? }`. Every change is also sent as `{ type: "loop_updated", loop }`. Why a loop ended (limit reached, condition halted or failed, session changed) is sent as a `notice` with `source: "loop"`.
-- `abort`, `abort_and_restore_queue` and `abort_and_prompt` pause the loop; the next host prompt becomes the loop prompt and resumes it. A provider error also pauses it, and so does a repeat that fails before its turn starts, with a `notice` saying why.
+- `abort`, `abort_and_restore_queue` and `abort_and_prompt` pause the loop; the next host prompt without an agent `source` becomes the loop prompt and resumes it. A provider error also pauses it, and so does a repeat that fails before its turn starts, with a `notice` saying why.
 - An iteration waits for any turn, compaction or session change in progress, and is counted only once. While it is decided but not yet started, the session is not reported as settled.
 - A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
 - Goal continuation waits while a loop is on.
@@ -1362,8 +1364,11 @@ That means:
 
 - `"steer"` => queued steering message (interrupt path)
 - `"followUp"` => queued follow-up message (post-turn path)
+- `"aside"` => delivered at the next agent step boundary without interrupting the current tool batch or waiting for the run to end; it is not listed in `queuedMessages`. If the run ends before reading it, its `prompt_result` waits for the turn that does, or reports `aborted` once it is recorded in the transcript and no turn is coming to read it (an abort, or a prompt that failed before its turn started). On an idle session it starts a turn, as an omitted `streamingBehavior` does.
 
 If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
+
+While the agent works, `streamingBehavior: "aside"` delivers the message to the main agent at its next step boundary. It does not open a side conversation, unlike the interactive setting `steeringTarget: aside`. For a side conversation, use [`btw`](#side-questions-btw); with `inject: true`, it can also draft a message for the main agent, which the host sends itself.
 
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.

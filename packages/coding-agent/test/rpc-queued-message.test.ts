@@ -8,7 +8,12 @@ import {
 	fitAbortAndRestoreQueueResponse,
 	fitRemoveQueuedMessageResponse,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcPromptResultFrame, RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type {
+	RpcPromptResultFrame,
+	RpcPromptSource,
+	RpcResponse,
+	RpcSessionState,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isRecord, readJsonl, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
@@ -18,7 +23,22 @@ describe("RPC queued-message editing", () => {
 	let directory: string;
 
 	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
-	type FirstCallScript = "hold" | "until-steer" | "internal-steer" | "live-steer" | "paused-job";
+	type FirstCallScript =
+		| "hold"
+		| "slow-revoke"
+		| "hold-then-fail"
+		| "hold-delivery"
+		| "until-steer"
+		| "internal-steer"
+		| "live-steer"
+		| "paused-job"
+		| "until-aside"
+		| "fail-on-aside"
+		| "agent-run"
+		| "setup-hold"
+		| "setup-no-key"
+		| "setup-until-aside"
+		| "no-key-after-aside";
 	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
@@ -238,6 +258,503 @@ describe("RPC queued-message editing", () => {
 			unsubscribeResults();
 		}
 	}, 30_000);
+
+	describe("prompt from an agent source", () => {
+		const supervisor: RpcPromptSource = { kind: "agent", from: "supervisor" };
+		const fromSupervisor = (message: string) => ({
+			role: "custom",
+			customType: "irc:incoming",
+			attribution: "agent",
+			details: { from: "supervisor", message },
+		});
+
+		/** Sends a prompt and waits for its own `prompt_result`. */
+		async function promptResultOf(send: () => Promise<string>): Promise<RpcPromptResultFrame> {
+			const results: RpcPromptResultFrame[] = [];
+			const reported = Promise.withResolvers<void>();
+			let id: string | undefined;
+			const unsubscribe = client.onPromptResult(result => {
+				results.push(result);
+				if (result.id === id) reported.resolve();
+			});
+			try {
+				id = await send();
+				if (!results.some(result => result.id === id)) {
+					await withTimeout(reported.promise, 10_000, "The prompt never reported its result");
+				}
+				return results.find(result => result.id === id)!;
+			} finally {
+				unsubscribe();
+			}
+		}
+
+		test("an aside joins the running turn at its next step boundary as that agent's message", async () => {
+			// The first model call answers only once an aside is queued: a steer or follow-up never ends it.
+			const firstId = await startStreamingTurn("until-aside");
+			const results: RpcPromptResultFrame[] = [];
+			const bothReported = Promise.withResolvers<void>();
+			const unsubscribe = client.onPromptResult(result => {
+				results.push(result);
+				if (results.length === 2) bothReported.resolve();
+			});
+			try {
+				const asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+				await withTimeout(bothReported.promise, 10_000, "Prompts never reported their results");
+				expect(results.map(result => result.id).sort()).toEqual([firstId, asideId].sort());
+				for (const result of results) expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			} finally {
+				unsubscribe();
+			}
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test.each([
+			["an agent's", supervisor],
+			["the user's", undefined],
+		])(
+			"%s aside a failed run never read reports the turn that answers it",
+			async (_label, source) => {
+				const firstId = await startStreamingTurn("fail-on-aside");
+				const results: RpcPromptResultFrame[] = [];
+				const bothReported = Promise.withResolvers<void>();
+				const unsubscribe = client.onPromptResult(result => {
+					results.push(result);
+					if (results.length === 2) bothReported.resolve();
+				});
+				try {
+					const asideId = await client.prompt("check the build", undefined, "aside", source);
+					await withTimeout(bothReported.promise, 10_000, "Prompts never reported their results");
+					expect(results).toMatchObject([
+						{ id: firstId, status: "error" },
+						{ id: asideId, status: "completed" },
+					]);
+				} finally {
+					unsubscribe();
+				}
+				const messages = await client.getMessages();
+				expect(messages.map(message => message.role)).toEqual([
+					"user",
+					"assistant",
+					source ? "custom" : "user",
+					"assistant",
+				]);
+			},
+			30_000,
+		);
+
+		test.each([
+			["the next prompt's turn when that prompt takes it along", "prompt", "completed"],
+			["aborted when a host abort records it", "abort", "aborted"],
+		] as const)(
+			"an aside a failed run never read reports %s",
+			async (_label, next, status) => {
+				await startStreamingTurn("fail-on-aside");
+				const failed = Promise.withResolvers<void>();
+				const unsubscribe = client.onEvent(event => {
+					if (event.type === "turn_end") failed.resolve();
+				});
+				try {
+					const result = await promptResultOf(async () => {
+						const id = await client.prompt("check the build", undefined, "aside", supervisor);
+						await withTimeout(failed.promise, 10_000, "The first turn never failed");
+						// Still inside the idle delivery window, so no wake turn has taken the aside yet.
+						if (next === "abort") await client.abort();
+						else await client.prompt("carry on", undefined, "followUp");
+						return id;
+					});
+					expect(result).toMatchObject({ agentInvoked: true, status });
+				} finally {
+					unsubscribe();
+				}
+			},
+			30_000,
+		);
+
+		test.each([
+			["an abort drops that prompt", "setup-hold", "abort", "aborted", "aborted", ["custom"]],
+			["abort_and_restore_queue drops that prompt", "setup-hold", "restore", "aborted", "aborted", ["custom"]],
+			["that prompt's setup fails", "setup-no-key", undefined, "error", "aborted", ["custom"]],
+			[
+				"that prompt's run reads it",
+				"setup-until-aside",
+				undefined,
+				"completed",
+				"completed",
+				["custom", "user", "assistant"],
+			],
+		] as const)(
+			"an aside sent while another prompt is in turn setup reports once when %s",
+			async (_label, script, stop, promptStatus, asideStatus, roles) => {
+				client = createClient(script);
+				await client.start();
+				const results: RpcPromptResultFrame[] = [];
+				const bothReported = Promise.withResolvers<void>();
+				const unsubscribe = client.onPromptResult(result => {
+					results.push(result);
+					if (results.length === 2) bothReported.resolve();
+				});
+				try {
+					const promptId = await client.prompt("start a turn");
+					const asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+					if (stop === "abort") await client.abort();
+					else if (stop === "restore") await client.abortAndRestoreQueue();
+					await withTimeout(bothReported.promise, 10_000, "Prompts never reported their results");
+					await client.waitForSettled(10_000);
+					const byId = (a: RpcPromptResultFrame, b: RpcPromptResultFrame) =>
+						String(a.id).localeCompare(String(b.id), "en", { numeric: true });
+					expect(results.toSorted(byId)).toMatchObject([
+						{ id: promptId, status: promptStatus },
+						{ id: asideId, status: asideStatus, agentInvoked: true },
+					]);
+				} finally {
+					unsubscribe();
+				}
+				expect((await client.getMessages()).map(message => message.role)).toEqual([...roles]);
+			},
+			30_000,
+		);
+
+		test("an aside sent while another prompt is in turn setup reports the run of the prompt that replaces it", async () => {
+			client = createClient("setup-hold");
+			await client.start();
+			const results: RpcPromptResultFrame[] = [];
+			const unsubscribe = client.onPromptResult(result => results.push(result));
+			let asideId: string | undefined;
+			try {
+				await client.prompt("start a turn");
+				const result = await promptResultOf(async () => {
+					asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+					await client.abortAndPrompt("do this instead");
+					return asideId;
+				});
+				expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+				await client.waitForSettled(10_000);
+			} finally {
+				unsubscribe();
+			}
+			expect(results.filter(result => result.id === asideId)).toHaveLength(1);
+			expect((await client.getMessages()).map(message => message.role)).toEqual(["custom", "user", "assistant"]);
+		}, 30_000);
+
+		test.each([
+			["another prompt's failed setup recorded", "setup-no-key"],
+			["clear_context dropped", "fail-on-aside"],
+		] as const)(
+			"a waiting loop gives back an aside that %s, and takes the next prompt",
+			async (_label, script) => {
+				client = createClient(script);
+				await client.start();
+				const failed = Promise.withResolvers<void>();
+				client.onEvent(event => {
+					if (event.type === "turn_end") failed.resolve();
+				});
+				const loops: unknown[] = [];
+				const ended = Promise.withResolvers<void>();
+				client.onLoopUpdated(loop => {
+					loops.push(loop?.state ?? null);
+					if (loop === null) ended.resolve();
+				});
+				await client.promptAndWait("/loop 1");
+				await client.prompt("check the build", undefined, undefined, supervisor);
+				const result = await promptResultOf(async () => {
+					const id = await client.prompt("task", undefined, "aside");
+					if (script === "fail-on-aside") {
+						await withTimeout(failed.promise, 10_000, "The first turn never failed");
+						// Still inside the idle delivery window, so no wake turn has taken the aside yet.
+						await client.clearContext();
+					}
+					return id;
+				});
+				expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+				expect((await client.getState()).loop).toMatchObject({ state: "waiting" });
+				expect(loops).toEqual(["waiting", "running", "waiting"]);
+
+				await client.prompt("other");
+				await withTimeout(ended.promise, 10_000, "The loop never ended");
+				await client.waitForSettled(10_000);
+				const recorded = script === "setup-no-key" ? ["task"] : [];
+				expect(userTexts(await client.getMessages())).toEqual(turns(...recorded, "other", "other"));
+			},
+			30_000,
+		);
+
+		test("on an idle session it starts a turn with that agent's message and never runs it as a command", async () => {
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("/skill:reviewer check the build", undefined, "aside", supervisor),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
+			expect(messages[0]).toMatchObject(fromSupervisor("/skill:reviewer check the build"));
+		}, 30_000);
+
+		test("on an idle session it does not read a file the agent's text mentions into context", async () => {
+			await Bun.write(path.join(directory, "notes.txt"), "NOTES_FILE_BODY");
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("compare with @notes.txt", undefined, undefined, supervisor),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
+			expect(JSON.stringify(messages)).not.toContain("NOTES_FILE_BODY");
+		}, 30_000);
+
+		test("on an idle session its image is resized before it enters the transcript", async () => {
+			const seed = Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+				"base64",
+			);
+			const large = await new Bun.Image(seed).resize(3840, 2160, { filter: "nearest" }).png().bytes();
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt(
+					"look at this",
+					[{ type: "image", mimeType: "image/png", data: Buffer.from(large).toBase64() }],
+					undefined,
+					supervisor,
+				),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const [message] = await client.getMessages();
+			const content = message && "content" in message && Array.isArray(message.content) ? message.content : [];
+			const stored = content.find(part => part.type === "image");
+			if (!stored) throw new Error("The prompt's image never reached the transcript");
+			const { width, height } = await new Bun.Image(Buffer.from(stored.data, "base64")).metadata();
+			expect(Math.max(width, height)).toBe(1568);
+		}, 30_000);
+
+		test("without a streamingBehavior it waits out a run the agent started on its own and takes the next turn", async () => {
+			client = createClient("agent-run");
+			await client.start();
+			await withTimeout(
+				(async () => {
+					while (!(await client.getState()).isStreaming);
+				})(),
+				10_000,
+				"The agent-started run never streamed",
+			);
+			const result = await promptResultOf(() => client.prompt("check the build", undefined, undefined, supervisor));
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("while its turn runs, a prompt without a streamingBehavior fails busy and a steer still reaches it", async () => {
+			client = createClient("until-steer");
+			await client.start();
+			const turnStarted = Promise.withResolvers<void>();
+			const unsubscribe = client.onEvent(event => {
+				if (event.type === "turn_start") turnStarted.resolve();
+			});
+			try {
+				await client.prompt("check the build", undefined, undefined, supervisor);
+				await withTimeout(turnStarted.promise, 10_000, "The agent-source turn never started streaming");
+			} finally {
+				unsubscribe();
+			}
+			const refused = rejectionOf(client.prompt("too early"));
+			expect(await withTimeout(refused, 5_000, "The second prompt was held instead of refused")).toMatchObject({
+				command: "prompt",
+			});
+			await client.steer("redirect");
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant", "user", "assistant"]);
+			expect(userTexts(messages)).toEqual(turns("redirect"));
+		}, 30_000);
+
+		test("a host abort records an undelivered aside without starting a turn for it", async () => {
+			await startStreamingTurn();
+			const result = await promptResultOf(async () => {
+				const id = await client.prompt("check the build", undefined, "aside", supervisor);
+				await client.abort();
+				return id;
+			});
+			expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test.each([
+			["starts its own turn", false, "completed", ["custom", "assistant"]],
+			["is recorded without a turn by a host abort", true, "aborted", ["custom"]],
+		] as const)(
+			"an aside left waiting by a prompt that failed keeps the session unsettled until it %s",
+			async (_label, abort, status, roles) => {
+				client = createClient("no-key-after-aside");
+				await client.start();
+				const frames: unknown[] = [];
+				const failed = Promise.withResolvers<void>();
+				const settled = Promise.withResolvers<void>();
+				const unsubscribes = [
+					client.onPromptResult(result => {
+						frames.push({ id: result.id, status: result.status, sessionSettled: result.sessionSettled });
+						failed.resolve();
+					}),
+					client.onSessionSettled(() => {
+						frames.push("session_settled");
+						settled.resolve();
+					}),
+				];
+				try {
+					const promptId = await client.prompt("start a turn");
+					const asideId = await client.prompt("check the build", undefined, "aside", supervisor);
+					await withTimeout(failed.promise, 10_000, "The first prompt never failed");
+					// Inside the idle delivery window: no run is open, and the aside's turn has not started.
+					if (abort) await client.abort();
+					else expect((await client.getState()).isSettled).toBe(false);
+					await withTimeout(settled.promise, 10_000, "The session never settled");
+					expect(frames).toEqual([
+						{ id: promptId, status: "error", sessionSettled: false },
+						{ id: asideId, status, sessionSettled: true },
+						"session_settled",
+					]);
+				} finally {
+					for (const unsubscribe of unsubscribes) unsubscribe();
+				}
+				const messages = await client.getMessages();
+				expect(messages.map(message => message.role)).toEqual([...roles]);
+				expect(messages[0]).toMatchObject(fromSupervisor("check the build"));
+			},
+			30_000,
+		);
+
+		test("a follow-up an abort holds reports aborted when abort_and_restore_queue records it", async () => {
+			await startStreamingTurn();
+			const result = await promptResultOf(async () => {
+				const id = await client.prompt("check the build", undefined, "followUp", supervisor);
+				await client.abort();
+				expect((await client.getState()).queuedMessageCount).toBe(1);
+				expect(await client.abortAndRestoreQueue()).toEqual({ steering: [], followUp: [] });
+				return id;
+			});
+			expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("a held follow-up reports before session_settled when the abort that records it takes long to unwind", async () => {
+			await startStreamingTurn("slow-revoke");
+			const frames: unknown[] = [];
+			const settled = Promise.withResolvers<void>();
+			const id = await client.prompt("check the build", undefined, "followUp", supervisor);
+			await client.abort();
+			expect((await client.getState()).queuedMessageCount).toBe(1);
+			const unsubscribes = [
+				client.onPromptResult(result => frames.push({ id: result.id, status: result.status })),
+				client.onSessionSettled(() => {
+					frames.push("session_settled");
+					settled.resolve();
+				}),
+			];
+			try {
+				await client.abortAndRestoreQueue();
+				await withTimeout(settled.promise, 10_000, "The session never settled");
+				expect(frames).toEqual([{ id, status: "aborted" }, "session_settled"]);
+			} finally {
+				for (const unsubscribe of unsubscribes) unsubscribe();
+			}
+		}, 30_000);
+
+		test("after a host abort, a follow-up its failed run never read still takes the next turn", async () => {
+			await startStreamingTurn("hold-then-fail");
+			await client.abort();
+			await client.prompt("check the build", undefined, undefined, supervisor);
+			await promptResultOf(() => client.prompt("then run the tests", undefined, "followUp", supervisor));
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"custom",
+				"assistant",
+				"custom",
+				"assistant",
+			]);
+			expect(messages[4]).toMatchObject(fromSupervisor("then run the tests"));
+			expect(messages[5]).toMatchObject({ stopReason: "stop" });
+		}, 30_000);
+
+		test.each([
+			["abort_and_deliver_queue", async () => expect(await client.abortAndDeliverQueue()).toBe(true)],
+			["resume", () => client.resume()],
+		] as const)(
+			"%s continues the interrupted run with a queued follow-up",
+			async (_command, interrupt) => {
+				await startStreamingTurn();
+				const result = await promptResultOf(async () => {
+					const id = await client.prompt("check the build", undefined, "followUp", supervisor);
+					await interrupt();
+					return id;
+				});
+				expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+				const messages = await client.getMessages();
+				expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+				expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+			},
+			30_000,
+		);
+
+		test("reads a null streamingBehavior or source as omitted", async () => {
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("hello", undefined, null as unknown as undefined, null as unknown as undefined),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			expect(userTexts(await client.getMessages())).toEqual(turns("hello"));
+		}, 30_000);
+
+		test("accepts a human-readable sender label and shows it in the envelope without breaking it", async () => {
+			await client.start();
+			const from = "Claude Code (laptop) · Läufer `x`\n<irc>";
+			const result = await promptResultOf(() =>
+				client.prompt("hello", undefined, undefined, { kind: "agent", from }),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const [message] = await client.getMessages();
+			expect(message).toMatchObject({ customType: "irc:incoming", details: { from } });
+			const envelope = JSON.stringify("content" in message ? message.content : undefined);
+			expect(envelope).toContain("Claude Code (laptop) · Läufer 'x' &lt;irc>");
+			expect(envelope).not.toContain("`x`");
+		}, 30_000);
+
+		test("cuts an overlong sender label without splitting an emoji", async () => {
+			await client.start();
+			const from = `${"a".repeat(126)}😀bb`;
+			await promptResultOf(() => client.prompt("hello", undefined, undefined, { kind: "agent", from }));
+			const [message] = await client.getMessages();
+			expect(message).toMatchObject({ details: { from } });
+			const envelope = JSON.stringify("content" in message ? message.content : undefined);
+			expect(envelope).toContain(`${"a".repeat(126)}…`);
+		}, 30_000);
+
+		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
+			await client.start();
+			for (const [streamingBehavior, source] of [
+				["interrupt", undefined],
+				[undefined, { kind: "user", from: "supervisor" }],
+				[undefined, { kind: "agent", from: " " }],
+				[undefined, { kind: "agent", from: 7 }],
+			]) {
+				const sent = client.prompt(
+					"hello",
+					undefined,
+					streamingBehavior as unknown as "aside",
+					source as unknown as RpcPromptSource,
+				);
+				expect(await rejectionOf(sent)).toMatchObject({ command: "prompt" });
+			}
+			expect(await client.getMessages()).toEqual([]);
+		}, 30_000);
+	});
 
 	describe("abort_and_restore_queue", () => {
 		/** Re-reads session state until `check` holds. The fixture changes these queues inside
@@ -467,6 +984,7 @@ describe("RPC queued-message editing", () => {
 		type Frame = RpcPromptResultFrame | { type: "session_settled" };
 		const FOLLOW_UP = "keep me queued";
 		const QUEUED = "queued own";
+		const DELIVERING = "on its way";
 		const SKILL = "/skill:reviewer go";
 
 		/** Records `prompt_result` and `session_settled` frames in arrival order, for the rest of the test. */
@@ -588,6 +1106,47 @@ describe("RPC queued-message editing", () => {
 			await frames.untilResult(promptId, 10_000);
 			expect(frames.resultsOf(qId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
 			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "completed" }]);
+		}, 30_000);
+
+		/** Queues DELIVERING, waits until it is on its way into a held request, then queues QUEUED behind it. */
+		async function holdDelivery() {
+			await startStreamingTurn("hold-delivery");
+			const frames = recordFrames();
+			const held = Promise.withResolvers<void>();
+			client.onSessionEvent(event => {
+				if (event.type === "notice" && event.message === "delivery held") held.resolve();
+			});
+			const deliveringId = await client.prompt(DELIVERING, undefined, "followUp");
+			await withTimeout(held.promise, 10_000, "The follow-up was never taken for a request");
+			const queuedId = await client.prompt(QUEUED, undefined, "followUp");
+			return { deliveringId, queuedId, frames };
+		}
+
+		test("remove_queued_message leaves a prompt already on its way to the model to the run that reads it", async () => {
+			const { deliveringId, queuedId, frames } = await holdDelivery();
+			expect(await client.removeQueuedMessage(QUEUED, "followUp")).toEqual({ removed: true });
+			await frames.untilResult(queuedId, 2_000);
+			// The steer releases the held request.
+			await client.steer("go");
+			await frames.untilResult(deliveringId, 10_000);
+			await client.waitForSettled(10_000);
+			expect(frames.resultsOf(queuedId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			expect(frames.resultsOf(deliveringId)).toMatchObject([{ status: "completed", agentInvoked: true }]);
+			expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn", DELIVERING, "go"));
+		}, 30_000);
+
+		test("abort_and_restore_queue reports aborted both the prompt on its way to the model and the one behind it", async () => {
+			const { deliveringId, queuedId, frames } = await holdDelivery();
+			expect(await client.abortAndRestoreQueue()).toMatchObject({
+				followUp: [{ text: DELIVERING }, { text: QUEUED }],
+			});
+			await frames.untilResult(deliveringId, 2_000);
+			await frames.untilResult(queuedId, 2_000);
+			await client.getState();
+			for (const id of [deliveringId, queuedId]) {
+				expect(frames.resultsOf(id)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			}
+			expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn"));
 		}, 30_000);
 	});
 });

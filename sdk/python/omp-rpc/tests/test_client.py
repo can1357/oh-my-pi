@@ -26,6 +26,7 @@ from omp_rpc import (
     LivePhaseEvent,
     OpenSessionResult,
     PromptResultEvent,
+    PromptSource,
     QueueUpdateEvent,
     RpcClient,
     RpcCommandError,
@@ -337,6 +338,7 @@ FAKE_SERVER = textwrap.dedent(
     session_name = "Scratchpad"
     last_assistant_text = None
     last_ui_response = None
+    prompt_frames = []
     goal_state = None
 
     for raw_line in sys.stdin:
@@ -544,6 +546,8 @@ FAKE_SERVER = textwrap.dedent(
             respond(request_id, command_type, {})
         elif command_type == "debug_last_ui_response":
             respond(request_id, command_type, last_ui_response)
+        elif command_type == "debug_prompt_frames":
+            respond(request_id, command_type, {"frames": prompt_frames})
         elif command_type == "goal":
             if command["op"] == "create":
                 goal_state = {
@@ -568,6 +572,7 @@ FAKE_SERVER = textwrap.dedent(
             time.sleep(0.6)
             respond(request_id, command_type, {"suffix": "ld"})
         elif command_type in {"prompt", "abort_and_prompt"}:
+            prompt_frames.append(command)
             message = command["message"]
             if message == "/local":
                 respond(request_id, command_type, {"agentInvoked": False})
@@ -1502,6 +1507,24 @@ class RpcClientTests(unittest.TestCase):
             turn = client.prompt_and_wait("say hello", timeout=2.0)
             self.assertEqual(turn.require_assistant_text(), "pong")
             self.assertGreaterEqual(len(turn.events), 3)
+
+    def test_prompt_sends_an_agent_source_and_aside_delivery(self) -> None:
+        source = PromptSource(from_="supervisor")
+        with self.make_client() as client:
+            request_id = client.prompt("check the build", streaming_behavior="aside", source=source)
+            client.wait_for_idle(timeout=2.0)
+            turn = client.prompt_and_wait("and the tests", streaming_behavior="aside", source=source, timeout=2.0)
+            frames = client.request_raw("debug_prompt_frames")["frames"]
+
+        assert turn.result is not None
+        wire_source = {"kind": "agent", "from": "supervisor"}
+        self.assertEqual(
+            frames,
+            [
+                {"id": request_id, "type": "prompt", "message": "check the build", "streamingBehavior": "aside", "source": wire_source},
+                {"id": turn.result.id, "type": "prompt", "message": "and the tests", "streamingBehavior": "aside", "source": wire_source},
+            ],
+        )
 
     def test_prompt_and_wait_ignores_stale_run_until_own_prompt_result(self) -> None:
         results: list[PromptResultEvent] = []

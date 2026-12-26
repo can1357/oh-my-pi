@@ -23,7 +23,7 @@ let options = LaunchOptions { session_id: Some(host_id), ..LaunchOptions::defaul
 let (client, events) = Client::spawn(options.process(), ClientOptions::default())?; // waits for `ready`, negotiates v2
 let state = client.call(&GetStateCommand {})?;
 let turn = client.prompt_and_wait(
-    &PromptCommand { message: "say hi".into(), images: None, streaming_behavior: None },
+    &PromptCommand { message: "say hi".into(), images: None, streaming_behavior: None, source: None },
     DEFAULT_PROMPT_TIMEOUT,
 )?;
 println!("{:?} {:?}", turn.assistant_text, turn.result.map(|result| result.status));

@@ -39,6 +39,9 @@ export class IrcBridge {
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/** Records {@link deliver} built from a bus message, as opposed to agent messages a host queued
+	 *  as asides (an RPC `prompt` with an agent `source`), whose host decides their delivery. */
+	readonly #busMessages = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -69,6 +72,11 @@ export class IrcBridge {
 		return this.#peerMessages.has(record);
 	}
 
+	/** Whether `record` arrived over the IRC bus (see {@link #busMessages}). */
+	isBusMessage(record: AgentMessage): boolean {
+		return this.#busMessages.has(record);
+	}
+
 	/** Whether an incoming message can interrupt a wait: anything queued but a peer
 	 *  broadcast or progress note. */
 	hasInterrupts(): boolean {
@@ -92,6 +100,16 @@ export class IrcBridge {
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
+	}
+
+	/** Whether `record` itself is still queued for a turn yet to read it. */
+	isQueued(record: AgentMessage): boolean {
+		return (
+			this.#asides.includes(record) ||
+			this.#idleWakes.includes(record) ||
+			this.#deferredWakes.includes(record) ||
+			this.#interrupts.includes(record)
+		);
 	}
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
@@ -300,6 +318,7 @@ export class IrcBridge {
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
+		this.#busMessages.add(record);
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {

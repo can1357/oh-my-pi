@@ -1516,8 +1516,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const wake of this.#queueDrainWaiters) wake();
 		this.#queueDrainWaiters.clear();
 	}
-	/** Queued messages a session path took out of the agent queues to put back later (follow-ups
-	 *  parked behind an IRC wake turn, a session switch's rollback snapshot), in queue order. */
+	/** Queued messages a session path took out of the agent queues to put back or record later
+	 *  (follow-ups parked behind an IRC wake turn, a session switch's rollback snapshot, agent work
+	 *  an abort records once it has unwound), in queue order. */
 	readonly #heldQueuedMessages = new Set<AgentMessage>();
 	/** Held messages the editor took back meanwhile; their holder does not put them back. */
 	readonly #withdrawnHeldMessages = new WeakSet<AgentMessage>();
@@ -1650,7 +1651,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #startIrcWake}). */
-	#ircWakesAwaitingCompaction = 0;
+	readonly #ircWakesAwaitingCompaction = new Set<readonly AgentMessage[]>();
+	/** Messages prompts queued, or an abort recorded, that no run has read yet (see {@link unreadMessage}). */
+	readonly #unreadMessages = new Set<AgentMessage>();
+	#unreadSettled: (() => void) | undefined;
 	/** Signal of the task that closes the open idle delivery window (see {@link #openIdleDeliveryWindow}). */
 	#idleDeliveryWindow: AbortSignal | undefined;
 	/** The yield queue's pending idle flush, run as the window closes unless an IRC wake takes its deliveries. */
@@ -1864,7 +1868,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
 	readonly #inFlightDrainWaiters = new Set<() => void>();
 	/**
-	 * Brackets owned by a client-submitted prompt (`#prompt`) only: claimed
+	 * Brackets owned by a client-submitted prompt (`#prompt`, or a custom prompt with
+	 * `clientPrompt`) only: claimed
 	 * synchronously at submission, before any dispatch preprocessing await, and
 	 * released when the dispatched turn settles. Autonomous in-flight runs —
 	 * IRC wakes (`#wakeForIrc`), idle yield injections, scheduler continuations,
@@ -2085,6 +2090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Parks a prompt that asked for a turn of its own while only agent-started work streams (an
 	 * IRC wake, a background delivery, a continuation), so it takes the next turn instead of
 	 * failing busy. Returns at once while another client prompt is in flight: that stays busy.
+	 * The caller is itself a client prompt and holds one claim ({@link #claimClientPrompt}).
 	 */
 	async #waitOutAgentStartedRuns(): Promise<void> {
 		while (this.isStreaming && this.#clientPromptInFlightCount <= 1 && !this.#isDisposed) {
@@ -2242,12 +2248,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A user interrupt is still in effect (it reclaimed advisor cards, and an
 			// editor-restoring one recorded the visible agent work it withdrew, to keep the run
 			// the user stopped from auto-resuming). Only a real peer IRC message justifies waking a fresh
-			// turn here; extension/user asides fold into context like the plan-mode branch above,
-			// staying user-driven until the next deliberate prompt.
+			// turn here; extension/user asides, and agent messages the host queued, fold into context like
+			// the plan-mode branch above, staying user-driven until the next deliberate prompt.
 			const wake: AgentMessage[] = [];
 			const fold: AgentMessage[] = [];
 			for (const record of records) {
-				if (record.role === "custom" && record.customType === "irc:incoming") wake.push(record);
+				if (this.#irc.isBusMessage(record)) wake.push(record);
 				else fold.push(record);
 			}
 			this.#recordWithoutTurn(fold);
@@ -2457,7 +2463,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (contextReplacement) {
 			const promptGeneration = this.#promptGeneration;
 			const sessionGeneration = this.#sessionGeneration;
-			this.#ircWakesAwaitingCompaction++;
+			this.#ircWakesAwaitingCompaction.add(wakeRecords);
 			this.#notifyWakeState();
 			void contextReplacement
 				.then(async () => {
@@ -2492,7 +2498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				})
 				.catch(error => logger.warn("IRC wake after compaction failed", { error: String(error) }))
 				.finally(() => {
-					this.#ircWakesAwaitingCompaction--;
+					this.#ircWakesAwaitingCompaction.delete(wakeRecords);
 					this.#notifyWakeState();
 				});
 			return false;
@@ -2722,7 +2728,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return extracted;
 	}
 
-	/** Move forced user follow-ups and their adjacent hidden companions behind existing steers.
+	/** Move forced follow-ups and their adjacent hidden companions behind existing steers: every
+	 *  displayable one, whoever sent it, since {@link hasInterruptibleInput} counts them all.
 	 *  A continuation polls steers before its first model call; follow-ups are otherwise
 	 *  polled only after that call, and a user interrupt suppresses their idle drain. */
 	#promoteForcedFollowUps(): void {
@@ -2732,7 +2739,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const remaining: AgentMessage[] = [];
 		let cursor = 0;
 		for (let i = 0; i < followUp.length; i++) {
-			if (!isUserAuthoredQueuedMessage(followUp[i])) continue;
+			if (!isDisplayableQueuedMessage(followUp[i])) continue;
 			const start = this.#queuedUserGroupStart(followUp, i);
 			remaining.push(...followUp.slice(cursor, start));
 			promoted.push(...followUp.slice(start, i + 1));
@@ -3448,7 +3455,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
-			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
+			const records = this.#irc.drainPending({ keepPeerMessages });
+			for (const record of records) this.#unreadMessages.delete(record);
+			const queued: AsideMessage[] = records.map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
@@ -4767,7 +4776,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.#irc.hasWakeable() ||
-			this.#ircWakesAwaitingCompaction > 0
+			this.#ircWakesAwaitingCompaction.size > 0
 		);
 	}
 
@@ -6196,6 +6205,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// so every subscriber sees it before the next loop.
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
+			// This run reads every message that already left the queue for its prompt or the transcript.
+			for (const message of this.#unreadMessages) {
+				if (!this.#isAsideQueued(message)) this.#unreadMessages.delete(message);
+			}
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -7606,9 +7619,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Re-check the open run on the next microtask; triggers coalesce. */
+	/** Re-check the open run, or the messages no run has read, on the next microtask; triggers coalesce. */
 	#scheduleRunCheck(): void {
-		if (this.#runCheckScheduled || !this.#runActive) return;
+		if (this.#runCheckScheduled || (!this.#runActive && this.#unreadMessages.size === 0)) return;
 		this.#runCheckScheduled = true;
 		queueMicrotask(() => {
 			this.#runCheckScheduled = false;
@@ -7631,14 +7644,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A source that goes away without waking the run (a cancelled job, a delivery
 	 * that started no turn, a child that finished without writing) therefore ends
 	 * it here.
+	 *
+	 * With no run open, the same quiet moment tells the host that no run is coming for a
+	 * message recorded without one ({@link setUnreadSettled}).
 	 */
 	#checkRun(): void {
-		if (!this.#runActive || this.#isDisposed) return;
+		if (this.#isDisposed) return;
 		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return;
 		if (this.#admittedSubmissionCount > 0 || this.#settleCallbackFlushes > 0) return;
 		// Transitions and `/compact` detach the agent while they abort and rebuild; the
 		// reconnect re-checks.
 		if (this.#unsubscribeAgent === undefined) return;
+		if (!this.#runActive) {
+			if (!this.#wakeSources()) this.#unreadSettled?.();
+			return;
+		}
 		// The live loop ended while the agent was detached, so its `agent_end` never routed.
 		this.#loopEnd ??= {
 			event: { type: "agent_end", messages: [] },
@@ -7667,6 +7687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		void this.#notifyExtensionsLoopEnd(end.activeMessages);
+		this.#scheduleRunCheck();
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -11534,18 +11555,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
 		const submittedAt = options?.submittedAt ?? Date.now();
-		// Client-ownership reservation: claimed before the first await so a
-		// steer landing anywhere in dispatch preprocessing (maintenance wait,
-		// command expansion, image normalization) parks instead of being
-		// declined — before this, the claim first appeared in
-		// #promptWithMessage, past those awaits. Released when the dispatched
-		// turn settles (this bracket spans dispatch + run, matching
-		// #promptWithMessage's awaited lifetime) or on every path that never
-		// starts a turn. The epoch guard keeps an aborted prompt's finally
-		// from eating a later prompt's claim after #resetInFlight zeroed the
-		// count.
-		const claimEpoch = this.#inFlightEpoch;
-		this.#clientPromptInFlightCount++;
+		const releaseClientPrompt = this.#claimClientPrompt();
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -11567,19 +11577,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
 			throw error;
 		} finally {
-			if (claimEpoch === this.#inFlightEpoch) {
-				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
-				// Dropped after the settle wake inside #endInFlight (this
-				// frame settles after #promptWithMessage returns): wake the
-				// parked steers again so they re-check against zero and
-				// refuse (keeping their content) instead of admitting after
-				// settle, mirroring #resetInFlight's wake.
-				if (this.#clientPromptInFlightCount === 0) {
-					this.#clientRunClaimed = false;
-					this.#wakeDispatchLiveWaiters();
-				}
-			}
+			releaseClientPrompt();
 		}
+	}
+
+	/**
+	 * Client-ownership reservation for a client-submitted prompt: claimed before its first await so a
+	 * steer landing anywhere in dispatch preprocessing (maintenance wait, command expansion, image
+	 * normalization) parks instead of being declined. The caller releases it once the dispatched turn
+	 * settles (its bracket spans dispatch + run, matching #promptWithMessage's awaited lifetime) or on
+	 * every path that never starts a turn. The epoch guard keeps an aborted prompt's release from
+	 * eating a later prompt's claim after #resetInFlight zeroed the count.
+	 */
+	#claimClientPrompt(): () => void {
+		const claimEpoch = this.#inFlightEpoch;
+		this.#clientPromptInFlightCount++;
+		return () => {
+			if (claimEpoch !== this.#inFlightEpoch) return;
+			this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+			// Dropped after the settle wake inside #endInFlight (the caller's
+			// frame settles after #promptWithMessage returns): wake the
+			// parked steers again so they re-check against zero and
+			// refuse (keeping their content) instead of admitting after
+			// settle, mirroring #resetInFlight's wake.
+			if (this.#clientPromptInFlightCount === 0) {
+				this.#clientRunClaimed = false;
+				this.#wakeDispatchLiveWaiters();
+			}
+		};
 	}
 
 	/** Recognize explicit user shortcuts without granting permissions to strings inside a collapsed paste. */
@@ -12037,8 +12062,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
 	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop during image preparation or aside queueing resolves `true`, and a
-	 * drop during turn setup resolves `false`.
+	 * a drop while waiting out an agent-started run, during image preparation or during
+	 * aside queueing resolves `true`, and a drop during turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
@@ -12049,6 +12074,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			/** A client sent this prompt, so its turn is client work, as prompt()'s is: a later prompt with no
+			 *  `streamingBehavior` fails busy while it runs. With none of its own, it waits out a run the agent
+			 *  started on its own (an IRC wake, a background delivery, a continuation) and takes the next turn. */
+			clientPrompt?: boolean;
+			/** The text is another agent's, not the user's: `@path` mentions in it are not read into context. */
+			skipFileMentions?: boolean;
 		},
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
@@ -12063,8 +12094,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
+			clientPrompt?: boolean;
+			skipFileMentions?: boolean;
 		},
 	): Promise<boolean> {
+		const releaseClientPrompt = options?.clientPrompt ? this.#claimClientPrompt() : undefined;
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -12083,6 +12117,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Setup threw before the prompt went live: its follow-ups go back with it.
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			throw error;
+		} finally {
+			releaseClientPrompt?.();
 		}
 	}
 
@@ -12121,11 +12157,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
+					clientPrompt?: boolean;
+					skipFileMentions?: boolean;
 			  })
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
+		const waitsForOwnTurn = options?.clientPrompt === true && !options.streamingBehavior && !options.queueOnly;
+		if (waitsForOwnTurn) {
+			const parkedGeneration = this.#promptGeneration;
+			await this.#waitOutAgentStartedRuns();
+			// Same drop as #dispatchPrompt: abort() while parked must not start a turn afterwards.
+			if (this.#promptGeneration !== parkedGeneration) {
+				outcome.sessionClaimed = false;
+				this.#reportDroppedCustomPrompt(message, options, followUps);
+				if (options.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
+		}
+		// A client's prompt is explicit input, so it resumes what a user interrupt held, as #noteUserTurn
+		// does for a typed prompt. An aside into a live run leaves the interrupt in force.
+		if (options?.clientPrompt && (options.streamingBehavior !== "aside" || !this.isStreaming)) {
+			this.#advisors.autoResumeSuppressed = false;
+		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -12152,6 +12207,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 		}
 
+		// An abort() while a queued message's images are prepared drops a client's prompt or an aside;
+		// any other steer or follow-up still queues.
+		const dropsOnAbort =
+			options?.throwOnDrop === true && (options.clientPrompt === true || options.streamingBehavior === "aside");
 		if (options?.queueOnly || this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
@@ -12167,8 +12226,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				promptGeneration: dropsOnAbort ? this.#promptGeneration : undefined,
 			});
-			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
+			// Still held only if the message was not queued (dropped while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
@@ -12188,19 +12248,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
-		const hasSkillImages =
-			isUserInvokedSkillPrompt(customMessage) &&
+		let preparedMessage = customMessage;
+		if (
+			(options?.clientPrompt || isUserInvokedSkillPrompt(customMessage)) &&
 			Array.isArray(customMessage.content) &&
-			customMessage.content.some(part => part.type === "image");
-		const preparationGeneration = this.#promptGeneration;
-		const preparedMessage = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
-		// Same drop as #dispatchPrompt: abort() during normalization must not publish
-		// the skill or start a turn afterwards.
-		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
-			outcome.sessionClaimed = false;
-			this.#reportDroppedCustomPrompt(message, options, followUps);
-			if (options?.throwOnDrop) throw new PromptDroppedError();
-			return true;
+			customMessage.content.some(part => part.type === "image")
+		) {
+			const preparationGeneration = this.#promptGeneration;
+			preparedMessage = await this.#normalizeAgentMessageImages(customMessage);
+			// An agent-started run may have begun during the await above.
+			if (waitsForOwnTurn) await this.#waitOutAgentStartedRuns();
+			// Same drop as #dispatchPrompt: abort() during normalization must not publish
+			// the message or start a turn afterwards.
+			if (this.#promptGeneration !== preparationGeneration || this.#isDisposed) {
+				outcome.sessionClaimed = false;
+				this.#reportDroppedCustomPrompt(message, options, followUps);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			}
 		}
 
 		// Image normalization suspends after the
@@ -12220,8 +12285,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				promptGeneration: dropsOnAbort ? this.#promptGeneration : undefined,
 			});
-			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
+			// Still held only if the message was not queued (dropped while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
@@ -12233,6 +12299,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
+			clientOwned: options?.clientPrompt,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
 		outcome.sessionClaimed = dispatchResult === true;
@@ -12516,10 +12583,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
+			/** `expandedText` is not the user's: its `@path` mentions are not auto-read. */
+			skipFileMentions?: boolean;
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
-			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
+			/** The client prompt's own run ({@link #claimClientPrompt}): its claim admits parked steers. */
 			clientOwned?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
@@ -12667,7 +12736,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
-			const fileMentions = extractFileMentions(expandedText);
+			const fileMentions = options?.skipFileMentions ? [] : extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
 				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
@@ -13467,6 +13536,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
+			this.#unreadMessages.add(userMessage);
+			options?.onPromptQueued?.(records);
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
@@ -14013,7 +14084,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return [message, ...preparedMessages];
 	}
 
-	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
+	/**
+	 * Queue a custom message without starting a turn; returns false when it is dropped: a session
+	 * change under an aside, or an abort during image preparation (see `promptGeneration`).
+	 */
 	async #queueCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
@@ -14027,6 +14101,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			/**
+			 * `#promptGeneration` captured when the prompt was dispatched, as in `#queueUserMessage`: an
+			 * abort() while images are being prepared then drops the message instead of queuing it.
+			 * Without it the message is queued regardless.
+			 */
+			promptGeneration?: number;
 		},
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -14058,12 +14138,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
+		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) return false;
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
-			this.#irc.queueAside([...prependMessages, normalizedAppMessage]);
+			const records = [...prependMessages, normalizedAppMessage];
+			this.#irc.queueAside(records);
+			this.#unreadMessages.add(normalizedAppMessage);
+			onPromptQueued?.(records);
 			onPromptAdmitted?.();
 			// The image-normalization await above can span the run's settle, so the run may
 			// already be idle by the time the record lands in the aside queue with no loop
@@ -14576,8 +14660,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	dropQueuedMessages(messages: Iterable<AgentMessage>): void {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
-		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
+		for (const queue of ["steering", "followUp"] as const) {
+			const pending = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
+			const kept = pending.filter(message => !dropped.has(message));
+			if (kept.length !== pending.length) this.agent.replaceQueue(queue, kept);
+		}
 		this.#reconcileQueuedMessageDrain();
 	}
 
@@ -14670,21 +14757,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fromSteer = lastUserIndex(steering);
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
-			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
+			this.agent.replaceQueue("steering", this.#withoutQueuedUserMessage(steering, fromSteer));
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "steering" };
 		}
 		const fromFollowUp = lastUserIndex(followUp);
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
-			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			this.agent.replaceQueue("followUp", this.#withoutQueuedUserMessage(followUp, fromFollowUp));
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
 		}
 		return undefined;
 	}
 
-	/** Queued messages currently held out of the agent queues to be put back later, in queue order. */
+	/** Queued messages currently held out of the agent queues to be put back or recorded later, in queue order. */
 	get heldQueuedMessages(): ReadonlySet<AgentMessage> {
 		return this.#heldQueuedMessages;
 	}
@@ -15500,6 +15587,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
+	/** Install the host hook called when the session is quiet with no run open and none about to start
+	 *  while a message may still be `recorded` ({@link unreadMessage}): no run is coming to read it. */
+	setUnreadSettled(handler: (() => void) | undefined): void {
+		this.#unreadSettled = handler;
+	}
+
+	/** Repeat the {@link setUnreadSettled} check after the host gave up a turn it was about to start. */
+	recheckUnread(): void {
+		this.#scheduleRunCheck();
+	}
+
 	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */
 	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
@@ -15536,7 +15634,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
-		/** Force queued user follow-ups into the continuation after a user interrupt. */
+		/** Force queued follow-ups into the continuation after a user interrupt. */
 		deliverQueuedMessages?: boolean;
 		/**
 		 * Let running tools that can (auto-background bash/eval) move into background jobs instead
@@ -15553,11 +15651,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
 		// stopping it ends the wait, so the jobs it awaited fold their results into context.
-		const pausedRun = this.#runActive && !this.isStreaming;
-		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
+		// So does an aside waiting to start a turn: it is recorded without one.
+		const stopsWaitingWork =
+			!this.isStreaming &&
+			(this.#runActive || Array.from(this.#unreadMessages).some(message => this.#isAsideQueued(message)));
+		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || stopsWaitingWork)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || stopsWaitingWork) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
@@ -15566,6 +15667,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// before any await so the post-abort stranded-message drain can't auto-resume the run on
 		// them. They are recorded in the transcript once the agent settles (below).
 		const strandedMessages = this.#extractInterruptedQueuedMessages(userInterrupt);
+		// Until then no run has read them: a host must not take their prompts for done.
+		this.#holdQueuedMessages(strandedMessages);
 		// Session switch/compact paths disconnect first; explicit aborts should
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
@@ -15656,9 +15759,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Requeued as ordinary work: a later abort must not take it out again.
 					this.#interruptWithdrawnMessages.delete(message);
 					this.agent.followUp(message);
-				} else this.#recordWithoutTurn([message]);
+				} else {
+					this.#unreadMessages.add(message);
+					this.#recordWithoutTurn([message]);
+				}
 			}
 		} finally {
+			this.#releaseHeldQueuedMessages(strandedMessages);
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();
 			if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount--;
@@ -17477,6 +17584,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasQueuedFrom(from);
 	}
 
+	/**
+	 * Where a prompt's message is while no run has read it: `queued` as an aside, or `recorded` once it left
+	 * the queue for the transcript or a wake that has not started. Undefined once a run read it.
+	 */
+	unreadMessage(message: AgentMessage): "queued" | "recorded" | undefined {
+		if (this.#isAsideQueued(message)) return "queued";
+		return this.#unreadMessages.has(message) ? "recorded" : undefined;
+	}
+
+	#isAsideQueued(message: AgentMessage): boolean {
+		if (this.#irc.isQueued(message)) return true;
+		for (const records of this.#ircWakesAwaitingCompaction) if (records.includes(message)) return true;
+		return false;
+	}
+
 	/** Senders with an IRC message still queued here for a turn of its own. */
 	queuedIrcSenders(): string[] {
 		return this.#irc.queuedSenders();
@@ -17604,7 +17726,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * yet, since parking would drop them.
 	 */
 	get ircWakesPending(): boolean {
-		return this.#ircWakeHolds > 0 || this.#ircWakesAwaitingCompaction > 0 || this.#irc.hasPending();
+		return this.#ircWakeHolds > 0 || this.#ircWakesAwaitingCompaction.size > 0 || this.#irc.hasPending();
 	}
 
 	/** Emits an IRC relay observation for UI rendering without persisting it. */

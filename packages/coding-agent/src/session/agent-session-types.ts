@@ -630,11 +630,10 @@ export interface PromptOptions {
 	 */
 	onPromptReachedAgent?: () => void;
 	/**
-	 * Called synchronously when this prompt is pushed onto the steer or
-	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
+	 * Called synchronously when this prompt is pushed onto the steer, follow-up
+	 * or aside queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
-	 * from other queued work. Not called when the prompt starts its own turn or
-	 * is queued as an aside.
+	 * from other queued work. Not called when the prompt starts its own turn.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**

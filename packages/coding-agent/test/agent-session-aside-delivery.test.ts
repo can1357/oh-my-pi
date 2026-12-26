@@ -323,6 +323,147 @@ describe("AgentSession aside delivery", () => {
 		expect(sent(mock, 1)).toContain("CLIENT_PROMPT");
 	});
 
+	it("drops a custom prompt waiting out an agent-started run when that run is aborted", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const { session, mock } = createSession({ responses: [stall(wakeStarted)], config: { agentId: "Main" } });
+		await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", "PING_FROM_PEER"));
+		await wakeStarted.promise;
+		const parked = session
+			.promptCustomMessage(extAside("PARKED_PROMPT"), { clientPrompt: true, throwOnDrop: true })
+			.then(
+				() => "started a turn",
+				(error: unknown) => error,
+			);
+		// The prompt is parked behind the wake run before the abort lands.
+		await setImmediate();
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		expect(await parked).toBeInstanceOf(PromptDroppedError);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(transcriptCount(session, "PARKED_PROMPT")).toBe(0);
+	});
+
+	it.each([
+		{ streamingBehavior: "steer", clientPrompt: true },
+		{ streamingBehavior: "followUp", clientPrompt: true },
+		{ streamingBehavior: "aside", clientPrompt: true },
+		{ streamingBehavior: "aside", clientPrompt: false },
+	] as const)(
+		"drops a custom $streamingBehavior (client prompt: $clientPrompt) when the run is aborted while its image is prepared",
+		async ({ streamingBehavior, clientPrompt }) => {
+			const running = Promise.withResolvers<void>();
+			const { session, mock } = createSession({ responses: [stall(running), { content: ["unexpected"] }] });
+			const run = session.prompt("start");
+			await running.promise;
+			const { started, release } = holdNormalize();
+			const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+			const queued = session
+				.promptCustomMessage(
+					{
+						customType: "ext-aside",
+						content: [{ type: "text", text: "LATE_PROMPT" }, image],
+						display: true,
+						attribution: "agent",
+					},
+					{ streamingBehavior, clientPrompt, throwOnDrop: true },
+				)
+				.then(
+					() => "queued",
+					(error: unknown) => error,
+				);
+			await started.promise;
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			expect(await queued).toBeInstanceOf(PromptDroppedError);
+			await run.catch(() => {});
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			expect(session.queuedMessageCount).toBe(0);
+			expect(transcriptCount(session, "LATE_PROMPT")).toBe(0);
+		},
+	);
+
+	it.each(["steer", "followUp"] as const)(
+		"still queues a custom %s that is no client prompt when the run is aborted while its image is prepared",
+		async streamingBehavior => {
+			const running = Promise.withResolvers<void>();
+			const { session } = createSession({ responses: [stall(running), { content: ["late reply"] }] });
+			const run = session.prompt("start");
+			await running.promise;
+			const { started, release } = holdNormalize();
+			const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+			const pushed: AgentMessage[] = [];
+			const queued = session.promptCustomMessage(
+				{
+					customType: "ext-aside",
+					content: [{ type: "text", text: "LATE_PROMPT" }, image],
+					display: true,
+					attribution: "user",
+				},
+				{ streamingBehavior, throwOnDrop: true, onPromptQueued: messages => pushed.push(...messages) },
+			);
+			await started.promise;
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			expect(await queued).toBe(true);
+			expect(JSON.stringify(pushed)).toContain("LATE_PROMPT");
+			await run.catch(() => {});
+			await session.waitForIdle();
+		},
+	);
+
+	it("sends an idle custom prompt that is no client prompt with its image as given", async () => {
+		const { session } = createSession({ responses: [{ content: ["reply"] }] });
+		spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images =>
+			images?.map(image => ({ ...image, data: "RESIZED" })),
+		);
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+		const content = [{ type: "text" as const, text: "GUEST_PROMPT" }, image];
+		await session.promptCustomMessage(
+			{ customType: "collab-prompt", content, display: true, attribution: "user" },
+			{ streamingBehavior: "steer" },
+		);
+		expect(session.messages.at(0)).toMatchObject({ role: "custom", content });
+	});
+
+	it("takes the next turn when an agent-started run begins while a custom prompt's image is prepared", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					wakeStarted.resolve();
+					await wakeReply.promise;
+					return { content: ["wake reply"] };
+				},
+				{ content: ["prompt reply"] },
+			],
+			config: { agentId: "Main" },
+		});
+		const { started, release } = holdNormalize();
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+		const prompted = session.promptCustomMessage(
+			{
+				customType: "ext-aside",
+				content: [{ type: "text", text: "IMAGE_PROMPT" }, image],
+				display: true,
+				attribution: "agent",
+			},
+			{ clientPrompt: true, throwOnDrop: true },
+		);
+		await started.promise;
+		const wake = session.agent.prompt("AGENT_STARTED");
+		await wakeStarted.promise;
+		release.resolve();
+		await setImmediate();
+		wakeReply.resolve();
+		expect(await prompted).toBe(true);
+		await wake;
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 0)).not.toContain("IMAGE_PROMPT");
+		expect(sent(mock, 1)).toContain("IMAGE_PROMPT");
+	});
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });

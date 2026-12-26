@@ -12,7 +12,20 @@ const JSON_OBJECT = "Record<string, unknown>";
 export const stateDefs = {
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
-	StreamingBehavior: "'steer' | 'followUp'",
+	StreamingBehavior: doc(
+		"'steer' | 'followUp' | 'aside'",
+		"How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting.",
+	),
+	PromptSource: doc(
+		{
+			kind: "'agent'",
+			from: doc(
+				"string",
+				"Id or label of the sending agent, shown to the model as the sender: any non-blank string.",
+			),
+		},
+		"Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill.",
+	),
 	QueuedMessageQueue: "'steering' | 'followUp'",
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
 	MessageUpdates: doc(
