@@ -135,12 +135,25 @@ export interface TabActOptions {
 }
 
 /** Budget-sharing runner for the tab calls one helper makes. */
-function tabCaller(session: ToolSession, name: string, timeoutMs: number, signal: AbortSignal | undefined) {
+function tabCaller(
+	session: ToolSession,
+	name: string,
+	timeoutMs: number,
+	signal: AbortSignal | undefined,
+	onNotice?: (text: string) => void,
+) {
 	const deadline = Date.now() + timeoutMs;
 	return async (callChain: TabCallStep[], settle?: boolean): Promise<unknown> => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Tab helper timed out after ${timeoutMs}ms`);
-		const { returnValue } = await runInTab(name, { callChain, timeoutMs: remaining, signal, session, settle });
+		const { returnValue } = await runInTab(name, {
+			callChain,
+			timeoutMs: remaining,
+			signal,
+			session,
+			settle,
+			onNotice,
+		});
 		return returnValue;
 	};
 }
@@ -274,7 +287,8 @@ export async function actInTab(
 }
 
 /**
- * Judge whether tab `name` satisfies `condition`, from its URL, title and a viewport screenshot.
+ * Judge whether tab `name` satisfies `condition`, from its URL, title and a viewport screenshot. `onNotice` hears what
+ * the tab raised meanwhile, such as a dialog the step before opened.
  * @throws {ToolError} when the screenshot cannot be taken or loaded.
  */
 export async function expectInTab(
@@ -284,8 +298,9 @@ export async function expectInTab(
 	options: { threshold?: number },
 	timeoutMs: number,
 	signal?: AbortSignal,
+	onNotice?: (text: string) => void,
 ): Promise<ExpectVerdict> {
-	const call = tabCaller(session, name, timeoutMs, signal);
+	const call = tabCaller(session, name, timeoutMs, signal, onNotice);
 	const url = String(await call([{ method: "url", args: [] }], true));
 	const title = String(await call([{ method: "title", args: [] }]));
 	const shot = await call([{ method: "screenshot", args: [{ silent: true }] }]);

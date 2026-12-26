@@ -346,6 +346,7 @@ export async function invokeBrowser(
 					parsed.threshold === undefined ? {} : { threshold: parsed.threshold },
 					timeoutMs,
 					context.signal,
+					noticePrinter(context.print),
 				);
 				details.value = verdict.pass;
 				return toolResult(details).text(describeExpectVerdict(parsed.condition, verdict)).done();
@@ -1078,6 +1079,11 @@ function resolveBrowserRunCode(params: BrowserParams): string {
 	return code ?? "";
 }
 
+/** Prints what a tab raises during a call to the calling cell, a line each. */
+function noticePrinter(print: EvalPreludeContext["print"]): ((text: string) => void) | undefined {
+	return print && (text => print(`${text}\n`));
+}
+
 async function runBrowser(
 	session: ToolSession,
 	name: string,
@@ -1100,7 +1106,7 @@ async function runBrowser(
 		details.url = tab.info.url;
 	}
 
-	const onNotice = print && ((text: string) => print(`${text}\n`));
+	const onNotice = noticePrinter(print);
 	const { displays, returnValue, screenshots } = await runInTab(
 		name,
 		callChain !== undefined

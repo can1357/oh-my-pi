@@ -3,7 +3,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as judgmentBridge from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
 import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import { actInTab, expectInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
+import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { actInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { acquireTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -100,8 +101,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser menus", () => {
 		]);
 	}, 45_000);
 
-	it("tab.expect judges what the click before it brought", async () => {
+	it("tab.expect judges what the click before it brought and reports the dialog it opened", async () => {
 		let judged: unknown;
+		let printed = "";
 		spyOn(judgmentBridge, "sessionJudge").mockReturnValue({
 			judge: async ({ state, images }: { state: { page: unknown }; images: ImageContent[] }) => {
 				const { pixels } = await decodePng(Buffer.from(images[0]!.data, "base64"));
@@ -115,7 +117,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser menus", () => {
 				new URL(request.url).pathname === "/save"
 					? new Response("Saved")
 					: new Response(
-							`<title>Editing</title><button onclick="fetch('/save').then(r => r.text()).then(t => { history.pushState(null, '', '/done'); document.title = t; document.body.style.background = '#000'; })">Save</button>`,
+							`<title>Editing</title><button onclick="fetch('/save').then(r => r.text()).then(t => { history.pushState(null, '', '/done'); document.title = t; document.body.style.background = '#000'; done.showModal(); })">Save</button><dialog id="done">Saved to archive <button>OK</button></dialog>`,
 							{ headers: { "content-type": "text/html" } },
 						),
 		});
@@ -126,9 +128,20 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser menus", () => {
 					await tab.click("button");
 				`;
 				await runInTab(name, { code, timeoutMs: 10_000, session });
-				await expectInTab(session, name, "the form is saved", {}, 20_000);
+				const acting = { ...session, settings: Settings.isolated({ "act.enabled": "on" }) };
+				await createBrowserPrelude(acting).invoke(
+					{ action: "expect", name, condition: "the form is saved" },
+					{
+						session: acting,
+						toolCallId: "expect",
+						print: text => {
+							printed += text;
+						},
+					},
+				);
 			});
 			expect(judged).toEqual({ page: { url: `${server.url.origin}/done`, title: "Saved" }, corner: [0, 0, 0] });
+			expect(printed).toContain("Saved to archive");
 		} finally {
 			server.stop(true);
 		}
