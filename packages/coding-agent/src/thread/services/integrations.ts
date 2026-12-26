@@ -25,6 +25,7 @@
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
  */
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
@@ -120,6 +121,35 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Host tool views
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Main side: the cross-thread form of a host tool the parent forwards to a subagent. Its adapter is
+ * a class instance, which cannot cross a link, so the child gets its data fields and an `execute`
+ * that runs the parent's adapter here; the child then registers it like any other tool.
+ */
+export function toWorkerHostTool<TParameters extends TSchema, TDetails>(
+	tool: AgentTool<TParameters, TDetails>,
+): AgentTool<TParameters, TDetails> {
+	return {
+		name: tool.name,
+		label: tool.label,
+		description: tool.description,
+		parameters: tool.parameters,
+		...(tool.strict === undefined ? {} : { strict: tool.strict }),
+		...(tool.hidden === undefined ? {} : { hidden: tool.hidden }),
+		...(tool.loadMode === undefined ? {} : { loadMode: tool.loadMode }),
+		...(tool.deferrable === undefined ? {} : { deferrable: tool.deferrable }),
+		...(tool.readsSkillUris === undefined ? {} : { readsSkillUris: tool.readsSkillUris }),
+		...(typeof tool.intent === "string" ? { intent: tool.intent } : {}),
+		execute(toolCallId, params, signal, onUpdate, context) {
+			return tool.execute.call(tool, toolCallId, params, signal, onUpdate, context);
+		},
+	};
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Executor options
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -130,6 +160,7 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  *
  * - `extensionRoots`: called synchronously by the child → `rpcSync`.
  * - `customTools`: {@link toWorkerCustomTool} views.
+ * - `hostTools`: {@link toWorkerHostTool} views (the adapters are class instances).
  * - `parentTelemetry`: `toWorkerTelemetryConfig` (captures the active span as the child's parent, so
  *   call this inside the parent's `execute_tool task` context).
  *
@@ -142,6 +173,7 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
 	if (options.customTools) bridged.customTools = options.customTools.map(tool => toWorkerCustomTool(tool));
+	if (options.hostTools) bridged.hostTools = options.hostTools.map(tool => toWorkerHostTool(tool));
 	if (options.parentTelemetry) bridged.parentTelemetry = toWorkerTelemetryConfig(options.parentTelemetry);
 	return bridged;
 }
