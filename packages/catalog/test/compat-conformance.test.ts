@@ -19,7 +19,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"synthetic-search",
 	"openai-codex-device",
 	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
-	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
+	// charmHyper/singularityapi/otari/bifrost/modal/fluence ModelManagerOptions.
 	"charm-hyper",
 	"singularityapi-dev",
 	"singularityapi-tech",
@@ -28,6 +28,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"neuralwatt",
 	"bifrost",
 	"modal",
+	"fluence",
 	// Stencil Cloud's account-authenticated omp pass roster; its judges are `bundle="never"` seeds.
 	"stencil",
 	// KDL seeds served at runtime (they gain rows at the next regen).

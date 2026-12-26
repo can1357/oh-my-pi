@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `/login fluence` and `FLUENCE_API_KEY` support ([#22889](https://github.com/can1357/oh-my-pi/pull/22889) by [@danielsdlv](https://github.com/danielsdlv))
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed

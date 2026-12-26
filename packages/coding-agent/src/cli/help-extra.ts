@@ -63,6 +63,7 @@ export function getExtraHelpText(): string {
   OTARI_API_KEY              - Otari AI gateway (workspace models)
   OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
   VERDA_INFERENCE_API_KEY    - Verda Inference models
+  FLUENCE_API_KEY            - Fluence Inference (multi-provider router)
   SARVAM_API_KEY             - Sarvam Token Factory models
 
   ${chalk.dim("# Cloud Providers")}
