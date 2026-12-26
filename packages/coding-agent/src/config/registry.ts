@@ -168,6 +168,11 @@ export interface ArrayDefinition<T = unknown> extends DefinitionBase {
 	default: readonly T[];
 	env?: SettingEnv<readonly T[]>;
 	/**
+	 * Maps the stored list to the list readbacks show (`omp config get|list`, `cfg://`). Omit it when a
+	 * readback is the stored value. Enforcement keeps reading {@link Setting.get}.
+	 */
+	readback?(value: T[], settings: Settings): T[];
+	/**
 	 * How higher-precedence config layers (`project`, `--config` overlay) combine with lower
 	 * layers (`global`):
 	 *  - `"replace"` (default): a configured array replaces lower layers wholesale.
@@ -568,6 +573,15 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	/** Whether the value is a credential (explicit marker or legacy `ui.secret`). */
 	get isCredential(): boolean {
 		return this.definition.credential === true || this.ui?.secret === true;
+	}
+
+	/**
+	 * The value readbacks show in `scope`: {@link get}, passed through the definition's `readback` hook.
+	 */
+	readback(scope: ScopeLike): T {
+		const value = this.get(scope);
+		if (this.definition.type !== "array" || !this.definition.readback) return value;
+		return this.definition.readback(value as unknown[], settingsOf(scope)) as T;
 	}
 
 	/** Value supplied by the environment variable, or `undefined` when unset or unparseable. */
