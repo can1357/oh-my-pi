@@ -101,6 +101,7 @@ describe("task sibling prompt-cache routing", () => {
 		}
 		const online = options.online;
 		const modelRegistry = new ModelRegistry(authStorage, directory.join("models.yml"), {
+			settings: Settings.isolated(),
 			fetch: async () =>
 				Response.json({ data: [{ id: online?.[1], object: "model", created: 0, owned_by: "meta" }] }),
 		});

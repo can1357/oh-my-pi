@@ -1,6 +1,7 @@
 import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -22,7 +23,7 @@ it("stores SDK task transcripts in the parent backend and revives them without a
 	authStorage.keys.setRuntime("mock", "test-key");
 	const reply = "durable child reply";
 	const model = createMockModel({ handler: () => ({ content: [reply] }) });
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
 	mockDiscovery([{ name: "task", description: "Test task", systemPrompt: "Reply directly.", source: "bundled" }]);
 	const settings = quietWorkerSettings({

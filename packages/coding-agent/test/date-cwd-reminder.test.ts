@@ -746,7 +746,9 @@ describe("date-cwd reminder on the provider wire", () => {
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		cleanups.push(() => authStorage.close());
 		authStorage.keys.setRuntime(model.provider, "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings: Settings.isolated(),
+		});
 		const open = async (options: CreateAgentSessionOptions = {}) => {
 			({ session } = await createAgentSession({
 				cwd: tempDir.path(),

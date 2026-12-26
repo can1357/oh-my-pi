@@ -201,8 +201,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 	): Promise<string> {
 		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
 		const { session } = open(sessionManager, tools, responses);
-		const running = session.prompt(prompt).catch(() => {});
-		await started;
+		const running = session.prompt(prompt);
+		// A prompt refused before its request rejects here instead of leaving `started` pending.
+		await Promise.race([started, running]);
 		await stop(session);
 		await running;
 		return sessionManager.getSessionFile()!;

@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -84,7 +85,9 @@ async function skillParent(): Promise<SkillParent> {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const model = createMockModel({ handler });
-	const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
+	const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"), {
+		settings: Settings.isolated(),
+	});
 	const find = modelRegistry.find.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
 		provider === "mock" && id === model.id ? model : find(provider, id),

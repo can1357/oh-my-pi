@@ -33,7 +33,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
 authStorage.keys.setRuntime("mock", "test-key");
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 
 afterAll(() => {
 	authStorage.close();

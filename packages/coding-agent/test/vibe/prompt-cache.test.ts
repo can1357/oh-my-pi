@@ -35,6 +35,7 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 	authStorage.keys.setRuntime("muse-code", JSON.stringify({ oauthAccessToken: "test-oauth", apiKey: "test-key" }));
 	const modelId = "muse-spark-1.3-contributor";
 	const modelRegistry = new ModelRegistry(authStorage, directory.join("models.yml"), {
+		settings: Settings.isolated(),
 		fetch: async () => Response.json({ data: [{ id: modelId, object: "model", created: 0, owned_by: "meta" }] }),
 	});
 	await modelRegistry.refreshProvider("muse-code", "online");

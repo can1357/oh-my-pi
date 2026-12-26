@@ -8,7 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -211,7 +211,9 @@ describe("AgentSession auto-prewalk", () => {
 		vi.spyOn(authStorage.keys, "source").mockImplementation((provider, sourceOptions) =>
 			credentialed.includes(provider) ? source(provider, sourceOptions) : undefined,
 		);
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"prewalk.enabled": false,
@@ -308,6 +310,22 @@ describe("AgentSession auto-prewalk", () => {
 			role: "prewalk",
 		});
 		expect(f.nudges.at(-1)).toContain("prewalk-checklist");
+	});
+
+	it("prompts the primary model when the process-wide settings disable its provider", async () => {
+		resetSettingsForTest();
+		try {
+			// What an earlier file leaves behind once a Bash run has loaded such a home config.
+			await Settings.init({ inMemory: true, overrides: { disabledProviders: ["anthropic"] } });
+			stubJudge([DIRECT]);
+			const f = createFixture([done("one")], { auto: "on" });
+
+			await f.session.prompt(TASK);
+
+			expect(f.requested).toEqual([f.primary.id]);
+		} finally {
+			resetSettingsForTest();
+		}
 	});
 
 	it("keeps a same-model, same-effort retry fallback route on the next task", async () => {

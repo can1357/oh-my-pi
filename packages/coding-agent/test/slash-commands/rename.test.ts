@@ -47,7 +47,7 @@ function createRuntime(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() }),
 		autoTitle: true,
 	});
 	if (topic !== null) {

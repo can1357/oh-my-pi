@@ -54,7 +54,9 @@ it("journals an empty completion the retry replaced, counting it and the deliver
 	const { session } = await createAgentSession({
 		...bareSessionOptions(dir.path()),
 		authStorage,
-		modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		}),
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		model: getBundledModel("github-copilot", "claude-sonnet-4.5"),
 		cacheWarming: "off",

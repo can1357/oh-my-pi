@@ -33,7 +33,7 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 			agentDir: dir.path(),
 			additionalDirectories: [cliDir],
 			authStorage: auth,
-			modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { settings: Settings.isolated() }),
 			model,
 			settings,
 			sessionManager,

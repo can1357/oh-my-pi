@@ -68,7 +68,7 @@ describe("advisor advise-only turn terminates the review", () => {
 			}),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() }),
 			advisorTools: fixedAdvisorTools(readTool),
 			advisorStreamFn: advisorMock.stream,
 		});
@@ -120,7 +120,7 @@ describe("advisor silent review on Gemini", () => {
 		const temp = TempDir.createSync("pi-advisor-gemini-silent-review-");
 		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 		auth.keys.setRuntime("google", "test-key");
-		const registry = new ModelRegistry(auth);
+		const registry = new ModelRegistry(auth, undefined, { settings: Settings.isolated() });
 		const model = getBundledModel("google", "gemini-3.6-flash");
 		if (!model) throw new Error("missing bundled model");
 		const bodies: unknown[] = [];

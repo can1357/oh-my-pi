@@ -147,7 +147,7 @@ describe("AgentSession aside delivery", () => {
 		tempDir = TempDir.createSync("pi-aside-delivery-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	});
 
 	afterEach(async () => {

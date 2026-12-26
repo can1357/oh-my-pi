@@ -148,7 +148,7 @@ describe("AgentSession shake", () => {
 			agent,
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": true, "compaction.autoContinue": false }),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() }),
 		});
 		session.subscribe(event => events.push(event));
 	});
