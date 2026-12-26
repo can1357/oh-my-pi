@@ -347,7 +347,11 @@ Final stored summary is merged as:
 5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
-Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
+History summaries use windows that normally end between messages. If a single history message is too large, the next window resumes at the exact cut, including any whitespace. Each request makes room for the preceding summary, new text and the output allowance.
+
+When a provider or configured endpoint rejects a history request for exceeding its context, compaction retries the same text with a smaller input or output budget. If a previous summary still cannot fit, it can be summarized in parts once before resuming the unfinished message. An empty or length-limited response cannot replace the history summary.
+
+The prefix of a split turn goes to the local summarizer in one request. An overflow reaches the caller so automatic compaction can try its next configured method.
 
 Prompt selection:
 

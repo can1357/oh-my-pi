@@ -75,6 +75,7 @@ import {
 	remoteCompactionPolicyModel,
 } from "./compaction-v2-streaming";
 import contextWindowTruncatedOutputPrompt from "./prompts/context-window-truncated-output.md" with { type: "text" };
+import { incompleteOutputError } from "./utils";
 
 export * from "./compaction-v2-streaming";
 
@@ -1234,23 +1235,7 @@ export async function requestOpenAiRemoteCompaction(
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 
-	if (!response.ok) {
-		const cause = await captureOpenAIHttpError(response);
-		logger.warn("OpenAI remote compaction failed", {
-			endpoint,
-			status: response.status,
-			statusText: response.statusText,
-			errorText: cause.captured.bodyText ?? "",
-		});
-		throw new ProviderHttpError(
-			`Remote compaction failed (${response.status} ${response.statusText})`,
-			response.status,
-			{
-				headers: response.headers,
-				cause,
-			},
-		);
-	}
+	if (!response.ok) throw await remoteCompactionError(endpoint, response);
 
 	const data = (await response.json()) as { output?: unknown[]; usage?: unknown } | undefined;
 	const rawOutput = data?.output ?? [];
@@ -1349,33 +1334,21 @@ export async function requestRemoteCompaction(
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 
-	if (!response.ok) {
-		const errorText = await response.text().catch(() => "");
-		logger.warn("Remote compaction failed", {
-			endpoint,
-			status: response.status,
-			statusText: response.statusText,
-			errorText,
-		});
-		throw new ProviderHttpError(
-			`Remote compaction failed (${response.status} ${response.statusText})`,
-			response.status,
-			{
-				headers: response.headers,
-			},
-		);
-	}
+	if (!response.ok) throw await remoteCompactionError(endpoint, response);
 
 	if (isChatCompletions) {
 		type ChatCompletionsResponse = {
 			choices?: Array<{
+				finish_reason?: string | null;
 				message?: {
 					content?: string | Array<{ type?: string; text?: string }> | null;
 				};
 			}>;
 		};
 		const data = (await response.json()) as ChatCompletionsResponse | undefined;
-		const choice = data?.choices?.[0]?.message?.content;
+		const first = data?.choices?.[0];
+		if (first?.finish_reason === "length") throw new Error(incompleteOutputError("Remote compaction failed"));
+		const choice = first?.message?.content;
 		let summary: string | undefined;
 		if (typeof choice === "string") {
 			summary = choice;
@@ -1397,4 +1370,23 @@ export async function requestRemoteCompaction(
 	}
 
 	return data;
+}
+
+/** Preserve the endpoint's error code and message. Only a context overflow warrants a smaller window. */
+async function remoteCompactionError(endpoint: string, response: Response): Promise<ProviderHttpError> {
+	const cause = await captureOpenAIHttpError(response);
+	logger.warn("Remote compaction failed", {
+		endpoint,
+		status: response.status,
+		statusText: response.statusText,
+		errorText: cause.captured.bodyText ?? "",
+	});
+	return new ProviderHttpError(
+		`Remote compaction failed (${response.status} ${response.statusText})`,
+		response.status,
+		{
+			headers: response.headers,
+			cause,
+		},
+	);
 }

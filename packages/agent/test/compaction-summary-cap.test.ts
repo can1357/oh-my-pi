@@ -7,7 +7,15 @@ import {
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { captureFetch, makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import {
+	captureFetch,
+	makePreparation,
+	SPLIT_TURN,
+	sonnet,
+	spyComplete,
+	textReply,
+	TURN_PREFIX_TEXT,
+} from "./helpers/tagent2";
 
 const messages: AgentMessage[] = [{ role: "user", content: "start work", timestamp: 1 }, textReply("started")];
 
@@ -82,5 +90,34 @@ describe("compaction summary output budget", () => {
 		for (const call of spy.mock.calls) {
 			expect(JSON.stringify(call[1].messages)).toContain(extraContext);
 		}
+	});
+
+	test("a failed remote display request leaves the complete local turn prefix intact", async () => {
+		const local = spyComplete(textReply("local prefix summary"));
+		const remote: string[] = [];
+		const result = await compact(
+			makePreparation(
+				{ ...SPLIT_TURN, messagesToSummarize: [] },
+				{
+					remoteEnabled: true,
+					remoteEndpoint: "https://compaction.example.test/summarize",
+				},
+			),
+			sonnet(),
+			"test-key",
+			undefined,
+			undefined,
+			{
+				fetch: async (_url, init) => {
+					remote.push(String(init?.body));
+					return Response.json({ error: "unavailable" }, { status: 503 });
+				},
+			},
+		);
+		expect(local).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(local.mock.calls[0][1].messages)).toContain(TURN_PREFIX_TEXT);
+		expect(remote).toHaveLength(1);
+		expect(remote[0]).not.toContain(TURN_PREFIX_TEXT);
+		expect(result.summary).toContain("local prefix summary");
 	});
 });

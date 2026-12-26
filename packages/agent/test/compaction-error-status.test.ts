@@ -10,6 +10,7 @@ import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createAssistantMessage } from "./helpers";
 import {
+	captureFetch,
 	HISTORY_TEXT,
 	makePreparation,
 	SPLIT_TURN,
@@ -143,7 +144,20 @@ describe("compaction error-status propagation", () => {
 	});
 });
 
-describe("incomplete local summaries", () => {
+describe("incomplete summaries", () => {
+	test("a remote length stop rejects the history summary even if the endpoint returned text", async () => {
+		const { fetch, requests } = captureFetch({
+			choices: [{ finish_reason: "length", message: { content: "The remaining work is to" } }],
+		});
+		const preparation = makePreparation(
+			{},
+			{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
+		);
+		const run = compact(preparation, sonnet(), "key", undefined, undefined, { fetch });
+		await expect(run).rejects.toThrow("stopReason: length");
+		expect(requests).toHaveLength(1);
+	});
+
 	test("compact rejects a full summary that hit the output limit without another call", async () => {
 		const completeImpl = vi.fn(async () => lengthReply([{ type: "text", text: "The remaining work is to" }]));
 		const error = await compact(makePreparation(), sonnet(), "key", undefined, undefined, { completeImpl }).catch(

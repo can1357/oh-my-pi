@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- `/compact` no longer drops the end of oversized messages in earlier history and can carry a large summary over to a smaller model ([#24314](https://github.com/can1357/oh-my-pi/pull/24314) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
 
 ## [19.8.13] - 2026-12-24

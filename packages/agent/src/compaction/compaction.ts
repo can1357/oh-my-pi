@@ -42,7 +42,7 @@ import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, truncate, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun } from "../output-budget";
 import { isExcludedFromContext } from "../message-context";
@@ -251,10 +251,10 @@ export const MAX_SUMMARY_TOKENS = DEFAULT_RESERVE_TOKENS;
  * `summaryMaxTokens` replaces it, bounded by the summarizer's output limit.
  */
 function regularSummaryMaxTokens(model: Model, reserveTokens: number, summaryMaxTokens: number | undefined): number {
-	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
-		return Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
-	}
-	const requested = Math.floor(summaryMaxTokens);
+	const requested =
+		summaryMaxTokens !== undefined && Number.isFinite(summaryMaxTokens) && summaryMaxTokens > 0
+			? Math.floor(summaryMaxTokens)
+			: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
 	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
 }
 
@@ -929,41 +929,45 @@ function createSnapcompactArchiveMigrationMessage(archiveText: string): Message 
 const DEFAULT_SUMMARY_INPUT_WINDOW = 200_000;
 
 /**
- * Smallest conversation window worth retrying after a provider overflow.
- * Scaled down (never below 1k) for small-context summarizers.
+ * Stop halving once even 1k each for input and output fails. A floor based on the catalog
+ * window can exceed the entire context of a custom endpoint, before output
+ * and the previous summary are counted.
  */
-const MIN_SUMMARY_INPUT_TOKENS = 16_384;
-
-/** Smallest window worth planning for `model`; below this, overflow recovery gives up. */
-function minSummaryInputTokens(model: Model): number {
-	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
-	return Math.min(MIN_SUMMARY_INPUT_TOKENS, Math.max(1_024, Math.floor(window / 8)));
-}
+const MIN_SUMMARY_RETRY_TOKENS = 1_024;
 
 /**
- * Input available for the conversation and carried summary together, after
- * reserving output and discounting the window for prompt scaffolding and
- * differences between provider and local tokenizer counts.
+ * Shared budget for new text, the previous summary and output. Discount the
+ * window for prompt scaffolding and disagreement between tokenizers.
  */
-function summaryInputBudgetTokens(model: Model, maxTokens: number): number {
+function summaryWindowTokens(model: Model): number {
 	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
 	// 0.8, not "window minus reserves": provider tokenizers disagree with the
 	// local cl100k estimate by a few percent, and being wrong here is a hard
 	// 400 on the one call that is supposed to rescue an oversized session.
-	return Math.max(1, Math.floor(window * 0.8) - maxTokens);
+	return Math.floor(window * 0.8);
 }
 
 /**
- * Clamp one serialized window to the budget. Only reachable when a SINGLE
- * message serializes above the budget (an oversized paste): the alternative is
- * a provider rejection that no retry can clear, which strands the session with
- * a full window forever.
+ * A single serialized message (e.g. a paste) spans several requests. Size a
+ * prefix on a code point boundary. Probe only a window's worth of text so a
+ * long tail isn't tokenized in full again for every fragment. The estimate
+ * only sizes the probe: mixed prose and code can have very different densities.
  */
-function clampConversationToBudget(text: string, budgetTokens: number, tokens: number): string {
-	if (tokens <= budgetTokens) return text;
-	const keep = Math.max(1024, Math.floor((text.length * budgetTokens * 0.95) / tokens));
-	if (keep >= text.length) return text;
-	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
+function summaryFragment(text: string, budgetTokens: number, tokenizer: Tokenizer) {
+	let part = truncate(text, budgetTokens * 4, "");
+	while (part) {
+		const budget = tokenizer.checkTokenBudget(part, budgetTokens);
+		if (budget.fits) return { text: part, budget, rest: text.slice(part.length) };
+		part = truncate(part, Math.floor((part.length * budgetTokens * 0.95) / budget.tokens), "");
+	}
+	throw noSummaryRoom();
+}
+
+function noSummaryRoom(): Error {
+	return AIError.attach(
+		new Error("No room for the next part of the conversation alongside its summary"),
+		AIError.create(AIError.Flag.ContextOverflow),
+	);
 }
 
 export async function generateSummary(
@@ -976,8 +980,6 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
-	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
-
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
@@ -986,15 +988,44 @@ export async function generateSummary(
 	const tokenizer = new Tokenizer(model);
 	let carriedSummary = previousSummary;
 	let start = 0;
-	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
-	let inputBudget = catalogBudget;
+	let rest = "";
+	const windowTokens = summaryWindowTokens(model);
+	// Even a full intermediate output must fit beside useful new input and
+	// a new output allowance in the next request.
+	const minSpan = Math.max(1, Math.min(MIN_SUMMARY_RETRY_TOKENS, Math.floor(windowTokens / 3)));
+	const maxCarry = windowTokens - 2 * minSpan;
+	if (maxCarry < 1) throw noSummaryRoom();
+	let outputLimit = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
+	// A retry limits the new span. Charging the next summary against that
+	// reduced span as well can strand a valid summary larger than the span.
+	let inputLimit = windowTokens;
 	let messageTokens: number[] | undefined;
+
+	// A smaller reader can take over even halfway through a message. Replay
+	// an oversized summary as history without advancing the original cursor.
+	// Once drained, the empty string rules out an endless replay on overflow.
+	let replay: string | undefined;
+	function replayPreviousSummary(tokens: number): boolean {
+		if (replay !== undefined || !carriedSummary) return false;
+		const prior = createCompactionSummaryMessage(carriedSummary, tokens, new Date().toISOString());
+		replay = serializeConversationForSummary(defaultConvertToLlm([prior]), dialect, dropThinking);
+		// The rejected request also held the entire summary. With it removed,
+		// start by trying half of that text instead of many minimum-size calls.
+		inputLimit = Math.max(inputLimit, Math.floor(tokens / 2));
+		carriedSummary = undefined;
+		return true;
+	}
+
 	function nextWindow(budgetTokens: number) {
+		const pending = replay || rest;
+		if (pending) return { ...summaryFragment(pending, budgetTokens, tokenizer), end: start };
 		// Most histories fit without a per-message sizing pass.
-		if (start === 0 && inputBudget === catalogBudget) {
+		if (start === 0 && inputLimit === windowTokens) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
-			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+			if (budget.fits) return { text, budget, end: llmMessages.length, rest: "" };
+			if (llmMessages.length <= 1)
+				return { ...summaryFragment(text, budgetTokens, tokenizer), end: llmMessages.length };
 		}
 		messageTokens ??= [];
 		let tokens = 0;
@@ -1013,7 +1044,8 @@ export async function generateSummary(
 		for (;;) {
 			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
 			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
-			if (budget.fits || end <= start + 1) return { text, budget, end };
+			if (budget.fits) return { text, budget, end, rest: "" };
+			if (end <= start + 1) return { ...summaryFragment(text, budgetTokens, tokenizer), end };
 			end--;
 		}
 	}
@@ -1024,11 +1056,18 @@ export async function generateSummary(
 		// this window, not the remaining windows against a hypothetical cap.
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
-		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
-		const { text, budget, end } = nextWindow(budgetTokens);
+		if (carriedTokens > maxCarry && replayPreviousSummary(carriedTokens)) continue;
+		// The output limit is a ceiling. Reserve new input before fitting it,
+		// or a short update can take one request per character.
+		const room = windowTokens - carriedTokens;
+		const output = Math.min(outputLimit, room - minSpan);
+		if (output < 1) throw noSummaryRoom();
+		const budgetTokens = Math.min(inputLimit, room - output);
+		const { text, budget, end, rest: nextRest } = nextWindow(budgetTokens);
+		const maxTokens = nextRest || end < llmMessages.length || (replay && rest) ? Math.min(output, maxCarry) : output;
 		try {
 			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
+				text,
 				escapedSummary,
 				model,
 				maxTokens,
@@ -1038,6 +1077,7 @@ export async function generateSummary(
 				options,
 			);
 		} catch (error) {
+			if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) throw error;
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1050,18 +1090,32 @@ export async function generateSummary(
 			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
-			) {
+			if (Math.max(sent, maxTokens) <= MIN_SUMMARY_RETRY_TOKENS) {
+				// Even the smallest request can be too big if the server has a
+				// smaller window than advertised and the old summary fills it.
+				if (carriedTokens > minSpan && replayPreviousSummary(carriedTokens)) continue;
 				throw error;
 			}
-			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+			if (sent > MIN_SUMMARY_RETRY_TOKENS) {
+				inputLimit = Math.max(MIN_SUMMARY_RETRY_TOKENS, Math.floor(sent / 2));
+			} else inputLimit = budgetTokens;
+			// The endpoint may count max_tokens against its context. Once the
+			// output allowance dominates, shrinking only the input cannot rescue
+			// a server whose entire window is smaller than that allowance.
+			if (maxTokens >= sent && maxTokens > MIN_SUMMARY_RETRY_TOKENS) {
+				outputLimit = Math.max(MIN_SUMMARY_RETRY_TOKENS, Math.floor(maxTokens / 2));
+			}
 			continue;
 		}
 		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
-		start = end;
-	} while (start < llmMessages.length);
+		// Commit both cursors only after success. An overflow retries the same
+		// input with a smaller budget, including in the middle of a message.
+		if (replay) replay = nextRest;
+		else {
+			start = end;
+			rest = nextRest;
+		}
+	} while (replay || rest || start < llmMessages.length);
 	return carriedSummary ?? "";
 }
 
