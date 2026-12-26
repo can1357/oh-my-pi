@@ -224,6 +224,8 @@ export interface AnthropicNativeCompactionRequest {
 	instructions: string;
 	/** Replayed file metadata due before this time ends the request (see `AnthropicCompactionRequest.filesDueBefore`). */
 	filesDueBefore?: number;
+	/** Earliest time of the replies kept after the prefix (see `AnthropicCompactionRequest.retainedReplyAt`). */
+	retainedReplyAt?: number;
 	maxTokens: number;
 	reasoning?: Effort;
 }
@@ -300,7 +302,11 @@ export async function requestAnthropicNativeCompaction(
 			cursorRole: "fork",
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,
-			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },
+			anthropicCompaction: {
+				instructions: request.instructions,
+				filesDueBefore: request.filesDueBefore,
+				retainedReplyAt: request.retainedReplyAt,
+			},
 		},
 		{
 			telemetry: options.telemetry,

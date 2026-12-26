@@ -1,3 +1,4 @@
+import { isReplayableToolCall } from "../providers/transform-messages";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -5,6 +6,7 @@ import type {
 	CursorExecHandlers,
 	Message,
 	TextContent,
+	Tool,
 	ToolCall,
 	UserContentBlock,
 } from "../types";
@@ -30,7 +32,14 @@ interface GlyphEncodedContext extends Context {
 
 /** Per-request glyph codec applied at the provider wire boundary. */
 export interface GlyphCodec {
-	/** Context with model-bound glyphs encoded and one conditional convention notice. */
+	/**
+	 * Context with model-bound glyphs encoded. The convention notice goes on the first encoded system prompt;
+	 * without one, on every encoded tool description and once in the messages. There it goes on the first user,
+	 * developer or tool-result text that is encoded or follows an encoded reply; a reply is replayed as written.
+	 * Text that is dropped or cleared later can carry the notice, but the next such text then carries it again.
+	 * After a native compaction summary, everything up to the last reply kept from before it is only encoded:
+	 * signed thinking there is bound to those bytes. The first text after that reply carries the notice instead.
+	 */
 	context: Context;
 	/** Decodes glyph tokens live: text and tool-call deltas, partial snapshots, completed tool calls, and the terminal message. */
 	wrap(inner: AssistantMessageEventStream): AssistantMessageEventStream;
@@ -57,8 +66,10 @@ export function decodeGlyphText(text: string): string {
 /**
  * Encode a context for the provider wire without mutating stored history.
  * Reapplying it to the returned branded context is an inert identity pass.
+ * `retainedReplyAt` is the earliest time of the replies that already follow these messages, for a request that
+ * ends inside the conversation (`AnthropicCompactionRequest.retainedReplyAt`).
  */
-export function applyGlyphCodec(context: Context): GlyphCodec {
+export function applyGlyphCodec(context: Context, retainedReplyAt?: number): GlyphCodec {
 	if (isGlyphEncodedContext(context)) {
 		return {
 			context,
@@ -71,7 +82,6 @@ export function applyGlyphCodec(context: Context): GlyphCodec {
 	let active = false;
 	let noticeAdded = false;
 	let systemPrompt = context.systemPrompt;
-	let tools = context.tools;
 	let messages = context.messages;
 
 	// Context.systemPrompt is typed string[], but legacy (earendil-works)
@@ -92,36 +102,57 @@ export function applyGlyphCodec(context: Context): GlyphCodec {
 		systemPrompt = output;
 	}
 
-	const sourceTools = context.tools;
-	if (sourceTools !== undefined) {
-		let output = sourceTools;
-		for (const [index, tool] of sourceTools.entries()) {
-			const encoded = encodeGlyphText(tool.description);
-			if (encoded === tool.description) continue;
-			active = true;
-			if (output === sourceTools) output = [...sourceTools];
-			output[index] = {
-				...tool,
-				description: noticeAdded ? encoded : appendGlyphNotice(encoded),
-			};
-			noticeAdded = true;
-		}
-		tools = output;
-	}
+	// A definition can move between these lists, or into a control message, and has to keep its bytes: each
+	// carries its own notice, and the notice in the messages does not depend on them.
+	const systemNotice = noticeAdded;
+	const encodeTools = (source: Tool[] | undefined): Tool[] | undefined => {
+		if (source === undefined) return undefined;
+		const output = mapChangedBlocks(source, tool => encodeTool(tool, !systemNotice));
+		if (output !== source) active = true;
+		return output;
+	};
+	const tools = encodeTools(context.tools);
+	const inactiveTools = encodeTools(context.inactiveTools);
+	const supersededTools = encodeTools(context.supersededTools);
 
-	for (const [index, message] of context.messages.entries()) {
-		const encoded = encodeMessage(message);
-		if (encoded === message) continue;
-		active = true;
-		if (messages === context.messages) messages = [...context.messages];
-		messages[index] = noticeAdded ? encoded : encodeMessageWithNotice(message);
+	// Tokens were sent in text that cannot carry the notice, so the next text that can has to.
+	let unexplained = false;
+	let keptThrough = -1;
+	let sendsBlankText = false;
+	const encodeInputText = (text: string): string => {
+		const encoded = encodeGlyphText(text);
+		if (noticeAdded || (encoded === text && !unexplained)) return encoded;
+		if (!sendsBlankText && text.trim().length === 0) return encoded;
 		noticeAdded = true;
+		return appendGlyphNotice(encoded);
+	};
+	for (const [index, message] of context.messages.entries()) {
+		const summary = isCompactionSummary(message);
+		if (summary) {
+			// The compaction block replaces this text and everything before it.
+			noticeAdded = systemNotice;
+			unexplained = false;
+			keptThrough = lastKeptReply(context.messages, index, retainedReplyAt);
+		}
+		const encodeOnly = message.role === "assistant" || (!summary && index <= keptThrough);
+		// Blank user and developer text is dropped. A blank tool result is sent, and Claude may answer it next.
+		sendsBlankText = message.role === "toolResult";
+		const noticeBefore = noticeAdded;
+		const encoded = transformMessage(message, encodeOnly ? encodeGlyphText : encodeInputText);
+		if (encoded === message) continue;
+		if (noticeAdded && !noticeBefore) noticeAdded = !summary && keepsInputText(context.messages, index);
+		active = true;
+		unexplained ||= encodeOnly || summary;
+		if (messages === context.messages) messages = [...context.messages];
+		messages[index] = encoded;
 	}
 
 	const encodedContext: GlyphEncodedContext = {
 		...context,
 		...(systemPrompt === undefined ? {} : { systemPrompt }),
 		...(tools === undefined ? {} : { tools }),
+		...(inactiveTools === undefined ? {} : { inactiveTools }),
+		...(supersededTools === undefined ? {} : { supersededTools }),
 		messages,
 		[kGlyphEncoded]: true,
 	};
@@ -159,6 +190,56 @@ function appendGlyphNotice(text: string): string {
 
 function isGlyphEncodedContext(context: Context): context is GlyphEncodedContext {
 	return kGlyphEncoded in context;
+}
+
+function isCompactionSummary(message: Message): boolean {
+	return (
+		(message.role === "user" || message.role === "developer") &&
+		message.providerPayload?.type === "anthropicCompaction"
+	);
+}
+
+/**
+ * Index of the last reply kept from before the summary at `summaryIndex`, or `summaryIndex` without one. Goes by
+ * replies because input times do not tell: a prompt can be stamped before the compaction that runs ahead of it,
+ * and a replayed reminder after it. `completedAt` is local time; `timestamp` can come from a gateway's clock.
+ */
+function lastKeptReply(
+	messages: readonly Message[],
+	summaryIndex: number,
+	retainedReplyAt: number | undefined,
+): number {
+	const savedAt = messages[summaryIndex]!.timestamp;
+	if (retainedReplyAt !== undefined && retainedReplyAt <= savedAt) return messages.length - 1;
+	for (let i = messages.length - 1; i > summaryIndex; i--) {
+		const message = messages[i]!;
+		if (message.role === "assistant" && (message.completedAt ?? message.timestamp) <= savedAt) return i;
+	}
+	return summaryIndex;
+}
+
+/**
+ * Whether the input text at `index` stays in the conversation: a turn-scoped message is cleared at the next
+ * user message, and `transformMessages` drops a tool result whose call it cannot pair or replay. Reads only
+ * the history up to `index`, so the answer holds as the conversation grows.
+ */
+function keepsInputText(messages: readonly Message[], index: number): boolean {
+	const message = messages[index]!;
+	if (message.role === "assistant") return false;
+	if (message.role !== "toolResult") {
+		const payload = message.providerPayload;
+		return payload?.type !== "anthropicMessage" || payload.clearAt !== "next_user_message";
+	}
+	for (let i = index - 1; i >= 0; i--) {
+		const prior = messages[i]!;
+		// A call keeps one result.
+		if (prior.role === "toolResult" && prior.toolCallId === message.toolCallId) return false;
+		if (prior.role !== "assistant") continue;
+		// A repeated id pairs by order, so every call that has it must replay.
+		const calls = prior.content.filter(block => block.type === "toolCall" && block.id === message.toolCallId);
+		return calls.length > 0 && calls.every(call => call.type === "toolCall" && isReplayableToolCall(call));
+	}
+	return false;
 }
 
 type GlyphTextTransform = (text: string) => string;
@@ -266,18 +347,10 @@ function transformMessage(message: Message, transform: GlyphTextTransform): Mess
 	}
 }
 
-function encodeMessage(message: Message): Message {
-	return transformMessage(message, encodeGlyphText);
-}
-
-function encodeMessageWithNotice(message: Message): Message {
-	let noticeAdded = false;
-	return transformMessage(message, text => {
-		const encoded = encodeGlyphText(text);
-		if (noticeAdded || encoded === text) return encoded;
-		noticeAdded = true;
-		return appendGlyphNotice(encoded);
-	});
+function encodeTool(tool: Tool, withNotice: boolean): Tool {
+	const encoded = encodeGlyphText(tool.description);
+	if (encoded === tool.description) return tool;
+	return { ...tool, description: withNotice ? appendGlyphNotice(encoded) : encoded };
 }
 
 function decodeAssistantMessageInPlace(message: AssistantMessage): void {

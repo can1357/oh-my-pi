@@ -120,7 +120,7 @@ describe("AgentSession Anthropic native compaction", () => {
 	async function record(
 		respond: (request: number, ctx: Ctx) => Response,
 		drive: (ctx: Ctx) => Promise<void>,
-		options: { extensions?: ExtensionFactory[] } = {},
+		options: { extensions?: ExtensionFactory[]; keepRecentTokens?: number; saved?: boolean } = {},
 	): Promise<MessagesRequest[]> {
 		using tempDir = TempDir.createSync("pi-anthropic-native-compaction-");
 		const model = getBundledModel("anthropic", "claude-opus-5-5");
@@ -138,7 +138,9 @@ describe("AgentSession Anthropic native compaction", () => {
 		);
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("anthropic", "sk-ant-test");
-		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const sessionManager = options.saved
+			? SessionManager.create(tempDir.path(), tempDir.path())
+			: SessionManager.inMemory(tempDir.path());
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -148,7 +150,7 @@ describe("AgentSession Anthropic native compaction", () => {
 			// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field.
 			settings: Settings.isolated({
 				"compaction.methodOrder": ["remote"],
-				"compaction.keepRecentTokens": 1,
+				"compaction.keepRecentTokens": options.keepRecentTokens ?? 1,
 				"tools.intentTracing": true,
 			}),
 			model,
@@ -323,5 +325,47 @@ describe("AgentSession Anthropic native compaction", () => {
 		expect(summarized).toContain("question 2");
 		expect(summarized).not.toContain("toolu_batch");
 		expect(summarized).not.toContain("No result provided");
+	});
+
+	it("keeps the icon notice behind a kept interrupted reply, live and after a reload", async () => {
+		const requests = await record(
+			request => (request === 3 ? compactionAnswer() : answer(request)),
+			async ({ session }) => {
+				await prompt(session, 2);
+				const { sessionManager } = session;
+				const answered = session.messages.findLast(message => message.role === "assistant");
+				if (answered?.role !== "assistant") throw new Error("Expected an answer");
+				const now = Date.now();
+				// The long turn takes the kept budget, so the cut falls before the icon.
+				sessionManager.appendMessage({ role: "user", content: "word ".repeat(2000), timestamp: now });
+				sessionManager.appendMessage({ ...answered, timestamp: now, completedAt: now });
+				sessionManager.appendMessage({ role: "user", content: "kept \ue0a0", timestamp: now });
+				sessionManager.appendMessage({
+					...answered,
+					content: [
+						{ type: "thinking", thinking: "plan", thinkingSignature: "sig-interrupted" },
+						{ type: "text", text: "partial" },
+					],
+					stopReason: "aborted",
+					timestamp: now,
+					completedAt: now,
+				});
+				// A rebuilt history keeps an interrupted reply only together with this note.
+				sessionManager.appendCustomMessageEntry("interrupted-thinking", "note", false, undefined, "agent");
+				await session.reload();
+				await session.compact();
+				await session.prompt("question 3");
+				await session.reload();
+				await session.prompt("question 4");
+			},
+			{ keepRecentTokens: 1000, saved: true },
+		);
+		const [live, reloaded] = requests.slice(3).map(request => withoutCacheControl(request.messages) as unknown[]);
+		const indexOf = (messages: unknown[], text: string) =>
+			messages.findIndex(message => JSON.stringify(message).includes(text));
+		expect(indexOf(live!, "kept ")).toBeGreaterThan(-1);
+		expect(indexOf(live!, "sig-interrupted")).toBeGreaterThan(indexOf(live!, "kept "));
+		expect(indexOf(live!, "<glyph-tokens>")).toBe(indexOf(live!, "question 3"));
+		expect(reloaded!.slice(0, live!.length)).toEqual(live!);
 	});
 });

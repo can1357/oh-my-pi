@@ -362,6 +362,8 @@ const STRICT_TOOL_CALL_NAME_RE = /^[a-zA-Z0-9_-]+$/;
 const GOOGLE_TOOL_CALL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_.:-]*$/;
 /** Any character some provider accepts in a declared tool name, for checks with no target. */
 const ANY_PROVIDER_TOOL_CALL_NAME_RE = /^[a-zA-Z0-9_.:-]+$/;
+/** Shortest `tool-call-name-max-length` of any wire, for checks that must hold on all of them. */
+const MIN_TOOL_CALL_NAME_LENGTH_LIMIT = 64;
 
 interface ToolCallReplayLimits {
 	allowedName: RegExp;
@@ -433,6 +435,14 @@ function isMalformedToolCall(
 	if (dropUnparsed && isRecord(block.arguments) && "__parseError" in block.arguments) return true;
 	if (declaredToolNames?.has(block.name)) return false;
 	return isMalformedToolCallName(block.name, allowedName, maxLength);
+}
+
+/** Whether `call`'s id and name are valid on every wire that serves Claude, so its result is replayed too. */
+export function isReplayableToolCall(call: ToolCall): boolean {
+	return (
+		!isMalformedToolCallId(call.id) &&
+		!isMalformedToolCallName(call.name, STRICT_TOOL_CALL_NAME_RE, MIN_TOOL_CALL_NAME_LENGTH_LIMIT)
+	);
 }
 
 /** Whether the target's sanitizer will remove a call and invalidate this turn's reasoning envelope. */
