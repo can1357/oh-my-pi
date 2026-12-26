@@ -325,6 +325,23 @@ function definesToolInline(message: MessageCreateParamsStreaming["messages"][num
 }
 
 /**
+ * Whether a request needs the inline-tools beta: it defines a tool by value, or replays a compaction
+ * block whose tool changes do.
+ */
+function carriesInlineTools(messages: MessageCreateParamsStreaming["messages"]): boolean {
+	return messages.some(
+		message =>
+			definesToolInline(message) ||
+			(Array.isArray(message.content) &&
+				message.content.some(
+					block =>
+						block.type === "compaction" &&
+						block.tool_changes?.some(({ tool }) => isRecord(tool) && tool.type === "tool_definition"),
+				)),
+	);
+}
+
+/**
  * Whether the endpoint refused a request over a tool it defines by value. Validators name the block
  * or its beta, or only the position of the message holding it (`messages.3.content.0`).
  */
@@ -2183,7 +2200,7 @@ const streamAnthropicOnce = (
 						betas.push(effortBeta);
 					}
 					if (carriesThinkingBinding(params.thinking)) betas.push(THINKING_BINDING_CONTROLS_BETA);
-					if (params.messages.some(definesToolInline)) betas.push(inlineToolsBeta);
+					if (carriesInlineTools(params.messages)) betas.push(inlineToolsBeta);
 					const displayBeta = thinkingDisplayBeta(params.thinking);
 					if (displayBeta) betas.push(displayBeta);
 					if (carriesSignedCompaction(params)) betas.push(COMPACTION_BETA);
@@ -2230,7 +2247,7 @@ const streamAnthropicOnce = (
 					perRequestHeaders = { ...perRequestHeaders, "anthropic-beta": rawBetas.join(",") };
 				}
 				// Replayed definitions are part of the history, so a credit redemption carries them too.
-				if (options?.client === undefined && params.messages.some(definesToolInline)) {
+				if (options?.client === undefined && carriesInlineTools(params.messages)) {
 					perRequestHeaders = withBeta(inlineToolsBeta);
 				}
 				// Betas riding with finalized body fields (block_binding, clear_thinking #3288).
@@ -3615,40 +3632,37 @@ function ensureMaxTokensForThinking(params: MessageCreateParamsStreaming, maxAll
 	thinking.budget_tokens = output.budgetTokens;
 }
 
-/** Put a breakpoint on `message`'s last cacheable block (not reasoning, fallback or tool controls). */
+/** Whether `block` accepts a breakpoint: not reasoning, fallback or tool controls. */
+function isCacheableBlock(
+	block: ContentBlockParam,
+): block is Exclude<
+	ContentBlockParam,
+	{ type: "thinking" | "redacted_thinking" | "fallback" | "tool_addition" | "tool_removal" }
+> {
+	return (
+		block.type !== "thinking" &&
+		block.type !== "redacted_thinking" &&
+		block.type !== "fallback" &&
+		block.type !== "tool_addition" &&
+		block.type !== "tool_removal"
+	);
+}
+
+/** Put a breakpoint on `message`'s last cacheable block. */
 function applyCacheControlToMessage(message: MessageParam, cacheControl: AnthropicCacheControl): boolean {
 	if (typeof message.content === "string") {
 		message.content = [{ type: "text", text: message.content, cache_control: { ...cacheControl } }];
 		return true;
 	}
 	const blocks = message.content;
-	if (!Array.isArray(blocks)) return false;
 	for (let index = blocks.length - 1; index >= 0; index--) {
 		const block = blocks[index];
-		if (
-			block.type === "thinking" ||
-			block.type === "redacted_thinking" ||
-			block.type === "fallback" ||
-			block.type === "tool_addition" ||
-			block.type === "tool_removal"
-		) {
-			continue;
-		}
+		if (!isCacheableBlock(block)) continue;
 		if ("cache_control" in block && block.cache_control != null) return false;
 		blocks[index] = { ...block, cache_control: { ...cacheControl } };
 		return true;
 	}
 	return false;
-}
-
-/** True for a mid-conversation tool-control message (`role: "system"`, tool-change blocks only). */
-function isToolControlMessage(message: MessageParam): boolean {
-	return (
-		message.role === "system" &&
-		Array.isArray(message.content) &&
-		message.content.length > 0 &&
-		message.content.every(block => block.type === "tool_addition" || block.type === "tool_removal")
-	);
 }
 
 const ANTHROPIC_MAX_BREAKPOINTS = 4;
@@ -3692,7 +3706,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 			stableUserTurns = 0;
 			continue;
 		}
-		if (trailingCandidates.length < 2 && !isToolControlMessage(message)) trailingCandidates.push(index);
+		// Control messages and reasoning-only replies hold no breakpoint: neither may take a tail slot.
+		if (
+			trailingCandidates.length < 2 &&
+			(typeof message.content === "string" || message.content.some(isCacheableBlock))
+		) {
+			trailingCandidates.push(index);
+		}
 		if (isConversationalUser(message)) stableUserTurns++;
 	}
 	const stableMessageEnd = markIndex === -1 ? messageEnd : markIndex - 1;
