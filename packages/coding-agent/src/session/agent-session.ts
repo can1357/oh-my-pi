@@ -3314,6 +3314,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#applyRewind(rewindReport, messages, context);
 			}
 			this.#loopGuards.recordTurn(messages, context);
+			if (signal?.aborted) return;
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
 			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
 			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into

@@ -24,8 +24,13 @@ describe("AgentSession tool-call loop guard", () => {
 		};
 	}
 
-	/** Runs one prompt whose model makes `calls` in turn, then answers; returns the mock and the loop redirects. */
-	async function run(tool: AgentTool, calls: [string, Record<string, unknown>][], exemptTools?: string[]) {
+	/** Runs one prompt whose model makes `calls` in turn, then answers; returns the mock, notices, and loop redirects. */
+	async function run(
+		tool: AgentTool | AgentTool[],
+		calls: [string, Record<string, unknown>][],
+		exemptTools?: string[],
+		threshold = 2,
+	) {
 		const mock = createMockModel({
 			provider: "openai",
 			responses: [
@@ -36,23 +41,30 @@ describe("AgentSession tool-call loop guard", () => {
 		const { session, settings } = harness.create({
 			mock,
 			model: mock,
-			tools: [tool],
+			tools: Array.isArray(tool) ? tool : [tool],
 			agent: { convertToLlm },
 			settings: {
 				"todo.enabled": false,
 				"model.toolCallLoopGuard.enabled": true,
-				"model.toolCallLoopGuard.threshold": 2,
+				"model.toolCallLoopGuard.threshold": threshold,
 				...(exemptTools && { "model.toolCallLoopGuard.exemptTools": exemptTools }),
 			},
 		});
 		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "warning" && event.source === "tool-call-loop") {
+				notices.push(event.message);
+			}
+		});
 		await session.prompt("go");
 		await session.waitForIdle();
 		const redirects = session.agent.state.messages.filter(
 			(message): message is CustomMessage =>
 				message.role === "custom" && message.customType === "tool-call-loop-redirect",
 		);
-		return { mock, session, redirects };
+		const lastAssistant = [...session.agent.state.messages].reverse().find(message => message.role === "assistant");
+		return { mock, session, redirects, notices, lastAssistant };
 	}
 
 	it("injects a hidden redirect before the next model call", async () => {
@@ -148,5 +160,141 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(redirects).toHaveLength(1);
 		expect(redirects[0]!.details).toMatchObject({ kind: "unresolved_tool_call", toolName: "ed", count: 2 });
 		expect(JSON.stringify(redirects[0]!.content)).toContain("tools that do not exist");
+	});
+
+	it("aborts the run with a warning after two ignored consecutive redirects", async () => {
+		const bash = mockTool("bash", "same output");
+		const call: [string, Record<string, unknown>] = ["bash", { command: "pytest -q" }];
+		const { mock, redirects, notices, lastAssistant } = await run(bash, [call, call, call, call, call], ["wait"]);
+
+		// Turn 2 & 3 inject redirects; turn 4 ignores both and aborts before turn 5 ever runs.
+		expect(mock.calls).toHaveLength(4);
+		expect(redirects).toHaveLength(2);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("ignored loop redirects");
+		expect(lastAssistant).toMatchObject({
+			stopReason: "aborted",
+			errorMessage: expect.stringContaining("ignored loop redirects"),
+		});
+	});
+
+	it("detects, redirects, and hard-stops a 4-turn repeating read cycle", async () => {
+		const readParams = type({ "path?": "string" });
+		const readTool: AgentTool<typeof readParams> = {
+			name: "read",
+			label: "read",
+			description: "Mock read",
+			parameters: readParams,
+			execute: async (_id, params) => ({
+				content: [{ type: "text", text: `contents of ${params.path ?? ""}` }],
+			}),
+		};
+		const cycle: [string, Record<string, unknown>][] = [
+			["read", { path: "flags.ts:760-795" }],
+			["read", { path: "flags.ts:1020-1035" }],
+			["read", { path: "flags.ts:883-900" }],
+			["read", { path: "flags.ts:899-925" }],
+		];
+		const repeated = [...cycle, ...cycle, ...cycle, ...cycle]; // 16 calls queued
+		const { mock, redirects, notices, lastAssistant } = await run(readTool, repeated, ["wait"], 3);
+
+		// Turn 12 (3 full cycles) -> redirect 1; turn 13 -> redirect 2; turn 14 -> hard abort.
+		expect(mock.calls).toHaveLength(14);
+		expect(redirects).toHaveLength(2);
+		expect(redirects[0]!.details).toMatchObject({
+			kind: "repeated_tool_call",
+			toolName: "read",
+			cycleLength: 4,
+			count: 3,
+		});
+		expect(String(redirects[0]!.content)).toContain("4-turn tool-call cycle");
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("4-turn tool-call cycle");
+		expect(lastAssistant).toMatchObject({
+			stopReason: "aborted",
+			errorMessage: expect.stringContaining("4-turn tool-call cycle"),
+		});
+	});
+
+	it("resets consecutive redirect count on recovery but enforces the per-prompt redirect ceiling", async () => {
+		const bash = mockTool("bash", "same");
+		const call = (cmd: string): [string, Record<string, unknown>] => ["bash", { command: cmd }];
+		const calls: [string, Record<string, unknown>][] = [
+			call("a"),
+			call("a"),
+			call("a"), // 2 redirects (prompt total: 2)
+			call("break-1"), // breaks loop -> resets consecutive count
+			call("c"),
+			call("c"),
+			call("c"), // 2 redirects (prompt total: 4)
+			call("break-2"), // breaks loop -> resets consecutive count
+			call("e"),
+			call("e"), // 1 redirect (prompt total: 5)
+			call("e"), // 6th detection hits per-prompt ceiling -> abort
+			call("never-runs"),
+		];
+		const { mock, redirects, notices, lastAssistant } = await run(bash, calls, ["wait"]);
+
+		expect(mock.calls).toHaveLength(11);
+		expect(redirects).toHaveLength(5);
+		expect(notices).toHaveLength(1);
+		expect(lastAssistant).toMatchObject({ stopReason: "aborted" });
+	});
+
+	it("does not let interleaved idle waits reset consecutive redirects", async () => {
+		const bash = mockTool("bash", "still failing");
+		const idleWait: AgentTool = {
+			name: "wait",
+			label: "wait",
+			description: "Mock idle wait",
+			parameters: type({ "timeout?": "number" }),
+			execute: async () => ({ content: [{ type: "text", text: "Wait limit reached." }], useless: true }),
+		};
+		const a: [string, Record<string, unknown>] = ["bash", { command: "pytest" }];
+		const w: [string, Record<string, unknown>] = ["wait", {}];
+		const { mock, redirects, lastAssistant } = await run([bash, idleWait], [a, a, w, a, w, a, a], ["wait"]);
+
+		// Turn 2 (redir 1), turn 3 (idle wait, transparent), turn 4 (redir 2), turn 5 (idle wait), turn 6 (abort).
+		expect(mock.calls).toHaveLength(6);
+		expect(redirects).toHaveLength(2);
+		expect(lastAssistant).toMatchObject({ stopReason: "aborted" });
+	});
+
+	it("resets escalation state on the next user prompt after a hard stop", async () => {
+		const bash = mockTool("bash", "same");
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [
+				toolCallResponse("bash", { command: "pytest" }, "p1-1"),
+				toolCallResponse("bash", { command: "pytest" }, "p1-2"),
+				toolCallResponse("bash", { command: "pytest" }, "p1-3"),
+				toolCallResponse("bash", { command: "pytest" }, "p1-4"),
+				toolCallResponse("bash", { command: "pytest" }, "p2-1"),
+				{ content: ["Recovered on next prompt."] },
+			],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [bash],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 2,
+			},
+		});
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+		await session.prompt("first");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(4);
+		const firstLast = [...session.agent.state.messages].reverse().find(m => m.role === "assistant");
+		expect(firstLast).toMatchObject({ stopReason: "aborted" });
+
+		await session.prompt("second");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(6);
+		const secondLast = [...session.agent.state.messages].reverse().find(m => m.role === "assistant");
+		expect(secondLast).toMatchObject({ stopReason: "stop" });
 	});
 });

@@ -330,3 +330,120 @@ describe("ToolCallLoopGuard unresolved tool calls (issue #10876)", () => {
 		expect(turns.map(t => guard.recordTurn(t))).toEqual([null, null, null]);
 	});
 });
+
+describe("ToolCallLoopGuard multi-turn cycles", () => {
+	test("detects a repeating 4-turn read cycle when results stay identical", () => {
+		const guard = guardOf(5);
+		const cycle: CallSpec[] = [
+			{ name: "read", args: { path: "flags.ts:760-795" }, result: "chunk A" },
+			{ name: "read", args: { path: "flags.ts:1020-1035" }, result: "chunk B" },
+			{ name: "read", args: { path: "flags.ts:883-900" }, result: "chunk C" },
+			{ name: "read", args: { path: "flags.ts:899-925" }, result: "chunk D" },
+		];
+		const detections = Array.from({ length: 20 }, (_, i) => guard.recordTurn(turn([cycle[i % 4]!], ".")));
+		expect(detections.slice(0, 19)).toEqual(Array(19).fill(null));
+		expect(detections[19]).toEqual({
+			kind: "repeated_tool_call",
+			toolName: "read",
+			count: 5,
+			cycleLength: 4,
+			resultSummary: "chunk D",
+			argumentsSummary: '{"path":"flags.ts:899-925"}',
+		});
+		// Continuing the cycle keeps detecting on the very next turn so callers can escalate.
+		expect(guard.recordTurn(turn([cycle[0]!], "."))).toMatchObject({
+			kind: "repeated_tool_call",
+			toolName: "read",
+			count: 5,
+			cycleLength: 4,
+		});
+		// Breaking out with a distinct call clears the cycle immediately.
+		expect(guard.recordTurn(turn([{ name: "edit", args: { path: "flags.ts" }, result: "updated" }]))).toBeNull();
+	});
+
+	test("detects a 2-turn cycle whose tool results vary only by timing digits", () => {
+		const guard = guardOf(2);
+		const step = (i: number) =>
+			i % 2 === 0
+				? turn([{ name: "read", args: { path: "a.ts" }, result: "const x = 1;" }])
+				: turn([bash("bun test a.test.ts", `1 fail [took ${100 + i}ms]`)]);
+		// Two cycles (4 turns) stay clear; the third cycle (6th turn) trips with period 2.
+		const detections = Array.from({ length: 6 }, (_, i) => guard.recordTurn(step(i)));
+		expect(detections.slice(0, 5)).toEqual([null, null, null, null, null]);
+		expect(detections[5]).toMatchObject({
+			kind: "repeated_tool_call",
+			toolName: "bash",
+			count: 3,
+			cycleLength: 2,
+		});
+	});
+
+	test("does not flag a repeating poll cycle whose text or media output keeps changing", () => {
+		const guard = guardOf(3);
+		const crates = ["wasmtime", "serde_repr", "tree-sitter-css", "omp-diff", "opusic-sys", "hayro"];
+		for (const crate of crates) {
+			expect(
+				guard.recordTurn(turn([bash("timeout 55 pidwait -f build || true", "(no output) [took 55.01s]")])),
+			).toBeNull();
+			expect(
+				guard.recordTurn(
+					turn([{ name: "read", args: { path: "proc://build:-10" }, result: `Compiling ${crate}` }]),
+				),
+			).toBeNull();
+		}
+
+		// Long outputs sharing an identical >500-char prefix whose tail advances still count as progress.
+		const sharedPrefix = "build header ".repeat(50);
+		for (const crate of crates) {
+			expect(guard.recordTurn(turn([bash("check-build", `${sharedPrefix}step ${crate}`)]))).toBeNull();
+			expect(guard.recordTurn(turn([{ name: "read", args: { path: "status.log" }, result: "running" }]))).toBeNull();
+		}
+
+		// Distinct image-only tool results (screenshots) are not collapsed to an empty text fingerprint.
+		const imageGuard = guardOf(2);
+		for (let i = 0; i < 4; i++) {
+			const shotCall: ToolCall = { type: "toolCall", id: `img_${i}`, name: "screenshot", arguments: {} };
+			const shotMsg = assistantMessage([shotCall], {
+				api: "openai-responses",
+				provider: "openai",
+				model: "test-model",
+			});
+			const shotResult = {
+				role: "toolResult" as const,
+				toolCallId: shotCall.id,
+				toolName: "screenshot",
+				isError: false,
+				timestamp: Date.now(),
+				content: [
+					{ type: "image" as const, mimeType: "image/png", data: `frame-${String.fromCharCode(65 + i)}-payload` },
+				],
+			};
+			expect(imageGuard.recordTurn({ message: shotMsg, toolResults: [shotResult] })).toBeNull();
+			expect(imageGuard.recordTurn(turn([bash("click next", "ok")]))).toBeNull();
+		}
+	});
+
+	test("transparent idle polls preserve cycle streaks while non-idle polls and text turns reset them", () => {
+		const guard = guardOf(2, ["wait"]);
+		const idleWait = () => turn([{ name: "wait", result: "elapsed", useless: true }]);
+		const activeWait = () => turn([{ name: "wait", result: "job done", useless: false }]);
+		const callA = () => turn([{ name: "read", args: { path: "a.ts" }, result: "A" }]);
+		const callB = () => turn([{ name: "read", args: { path: "b.ts" }, result: "B" }]);
+
+		expect(guard.recordTurn(callA())).toBeNull();
+		expect(guard.lastTurnTransparent).toBe(false);
+		expect(guard.recordTurn(idleWait())).toBeNull();
+		expect(guard.lastTurnTransparent).toBe(true);
+		expect(guard.recordTurn(callB())).toBeNull();
+		expect(guard.recordTurn(callA())).toBeNull();
+		expect(guard.recordTurn(callB())).toBeNull();
+		expect(guard.recordTurn(callA())).toBeNull();
+		expect(guard.recordTurn(callB())).toMatchObject({ cycleLength: 2, count: 3 });
+
+		// A non-idle wait resets the cycle history.
+		expect(guard.recordTurn(activeWait())).toBeNull();
+		expect(guard.lastTurnTransparent).toBe(false);
+		expect(guard.recordTurn(callA())).toBeNull();
+		expect(guard.recordTurn(callB())).toBeNull();
+	});
+});

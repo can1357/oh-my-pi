@@ -10,6 +10,7 @@ export interface ToolCallLoopRedirectDetails {
 	kind: RepeatedToolCallDetection["kind"];
 	toolName: string;
 	count: number;
+	cycleLength?: number;
 	argumentsSummary: string;
 	resultSummary: string;
 }
@@ -27,6 +28,7 @@ export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection)
 	return prompt.render(template, {
 		tool_name: detection.toolName,
 		count: detection.count,
+		cycle_length: detection.cycleLength,
 		arguments_summary: detection.argumentsSummary,
 		result_summary: detection.resultSummary || "(no text result)",
 	});
@@ -37,6 +39,7 @@ export function toolCallLoopRedirectDetails(detection: RepeatedToolCallDetection
 		kind: detection.kind,
 		toolName: detection.toolName,
 		count: detection.count,
+		...(detection.cycleLength !== undefined ? { cycleLength: detection.cycleLength } : {}),
 		argumentsSummary: detection.argumentsSummary,
 		resultSummary: detection.resultSummary,
 	};

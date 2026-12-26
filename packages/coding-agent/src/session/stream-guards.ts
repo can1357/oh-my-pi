@@ -31,6 +31,19 @@ const STREAMING_EDIT_RECOVERY_TYPE = "streaming-edit-recovery";
 const STREAMING_EDIT_RECOVERY_LIMIT = 2;
 /** Notice `source` label for streaming-edit guard messages. */
 const STREAMING_EDIT_NOTICE_SOURCE = "streaming-edit";
+/** Notice `source` label for cross-turn tool-call loop guard messages. */
+const TOOL_CALL_LOOP_NOTICE_SOURCE = "tool-call-loop";
+/**
+ * Redirects allowed for an unbroken loop before aborting the run. Mirrors
+ * {@link STREAMING_EDIT_RECOVERY_LIMIT}: a model that ignores two consecutive
+ * redirects is stuck and will burn tokens until timeout without a hard stop.
+ */
+const TOOL_CALL_LOOP_CONSECUTIVE_REDIRECT_LIMIT = 2;
+/**
+ * Total loop redirects allowed within one user prompt even when the model
+ * emits a distinct turn between loops before falling back into another loop.
+ */
+const TOOL_CALL_LOOP_PROMPT_REDIRECT_LIMIT = 5;
 // Prefix of the native no-op diagnostic emitted by the Rust edit engine when a
 // preview produces byte-identical content. Kept in sync with
 // crates/edit/src/modes/replace.rs and crates/edit/src/hashline/preview.rs
@@ -183,19 +196,78 @@ export class StreamingEditGuard {
 	}
 }
 
-/** Detects cross-turn tool loops. */
+function formatPersistentLoopAbortReason(detection: RepeatedToolCallDetection): string {
+	if (detection.kind === "unresolved_tool_call") {
+		return `Stopped after ${detection.count} turns calling nonexistent tools (latest: ${detection.toolName}) ignored loop redirects.`;
+	}
+	if (detection.cycleLength !== undefined) {
+		return `Stopped after a ${detection.cycleLength}-turn tool-call cycle (latest: ${detection.toolName}) repeated ${detection.count} times and ignored loop redirects.`;
+	}
+	return `Stopped after repeated ${detection.toolName} tool calls (${detection.count} consecutive turns) ignored loop redirects.`;
+}
+
+/** Detects cross-turn tool loops, injects redirects, and hard-stops runs that ignore them. */
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
-	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
+	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard(() => {
+		this.#consecutiveRedirects = 0;
+		this.#promptRedirects = 0;
+	});
+	#promptGeneration = -1;
+	#promptSequence = -1;
+	#consecutiveRedirects = 0;
+	#promptRedirects = 0;
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
 	}
 
-	/** Records a completed turn and injects a redirect when calls repeat. */
+	/** Records a completed turn and injects a redirect (or aborts after ignored redirects) when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
+		const generation = this.#host.promptGeneration();
+		const sequence = this.#host.promptSequence();
+		if (this.#promptGeneration !== generation || this.#promptSequence !== sequence) {
+			this.#promptGeneration = generation;
+			this.#promptSequence = sequence;
+			this.#consecutiveRedirects = 0;
+			this.#promptRedirects = 0;
+			this.#toolCallLoopGuard.reset();
+		}
 		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
-		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
+		if (!detection) {
+			if (!this.#toolCallLoopGuard.lastTurnTransparent) {
+				this.#consecutiveRedirects = 0;
+			}
+			return;
+		}
+		if (context?.willContinue === false) return;
+		if (
+			this.#consecutiveRedirects >= TOOL_CALL_LOOP_CONSECUTIVE_REDIRECT_LIMIT ||
+			this.#promptRedirects >= TOOL_CALL_LOOP_PROMPT_REDIRECT_LIMIT
+		) {
+			this.#abortPersistentLoop(detection);
+			return;
+		}
+		this.#consecutiveRedirects++;
+		this.#promptRedirects++;
+		this.#injectToolCallLoopRedirect(messages, detection);
+	}
+
+	#abortPersistentLoop(detection: RepeatedToolCallDetection): void {
+		const reason = formatPersistentLoopAbortReason(detection);
+		logger.warn("cross-turn tool-call loop persisted after redirects; aborting run", {
+			kind: detection.kind,
+			toolName: detection.toolName,
+			count: detection.count,
+			...(detection.cycleLength !== undefined ? { cycleLength: detection.cycleLength } : {}),
+			consecutiveRedirects: this.#consecutiveRedirects,
+			promptRedirects: this.#promptRedirects,
+		});
+		this.#consecutiveRedirects = 0;
+		this.#promptRedirects = 0;
+		this.#toolCallLoopGuard.reset();
+		this.#host.emitNotice("warning", reason, TOOL_CALL_LOOP_NOTICE_SOURCE);
+		this.#host.agent.abort(new Error(reason));
 	}
 
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
@@ -203,6 +275,7 @@ export class LoopGuards {
 			kind: detection.kind,
 			toolName: detection.toolName,
 			count: detection.count,
+			...(detection.cycleLength !== undefined ? { cycleLength: detection.cycleLength } : {}),
 		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);

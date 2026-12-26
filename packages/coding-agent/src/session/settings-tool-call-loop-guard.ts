@@ -23,6 +23,11 @@ export class SettingsToolCallLoopGuard {
 		this.#onDisabled = onDisabled;
 	}
 
+	/** True when the last recorded turn was a transparent exempt poll that left loop streaks intact. */
+	get lastTurnTransparent(): boolean {
+		return this.#guard?.lastTurnTransparent === true;
+	}
+
 	/** Drop detector state; the next turn starts a fresh guard. */
 	reset(): void {
 		this.#guard = undefined;

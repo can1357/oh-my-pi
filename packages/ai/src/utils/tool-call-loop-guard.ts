@@ -3,7 +3,13 @@ import type { AssistantMessage, ToolCall, ToolResultMessage } from "../types";
 
 const LEGACY_INTENT_FIELD = "__intent";
 const RESULT_SUMMARY_LIMIT = 200;
+const RESULT_FINGERPRINT_LIMIT = 500;
+const RESULT_FINGERPRINT_HALF = RESULT_FINGERPRINT_LIMIT / 2;
 const ARGUMENT_SUMMARY_LIMIT = 400;
+/** Longest multi-turn cycle (`[A, B, ..., F]`) tracked by the history window. */
+const MAX_CYCLE_PERIOD = 6;
+/** Minimum full consecutive repetitions before a multi-turn cycle (`period >= 2`) triggers. */
+const MIN_CYCLE_REPEATS = 3;
 const PATH_ARGUMENT_KEY =
 	/(?:^|[_-])(?:paths?|files?|filepaths?|filenames?|dirs?|directories?|cwd|urls?|uris?)(?:[_-]|$)/i;
 /** Argument keys whose changing value advances through a result set instead of repeating it. */
@@ -41,6 +47,12 @@ export interface RepeatedToolCallDetection {
 	readonly kind: "repeated_tool_call" | "unresolved_tool_call";
 	readonly toolName: string;
 	readonly count: number;
+	/**
+	 * Turn length of a repeating multi-turn cycle (`>= 2`), e.g. `4` for an
+	 * `[A, B, C, D]` read cycle. Omitted for consecutive identical-turn repeats
+	 * and unresolved-tool streaks.
+	 */
+	readonly cycleLength?: number;
 	readonly resultSummary: string;
 	readonly argumentsSummary: string;
 }
@@ -123,9 +135,70 @@ function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCall
 	return summarizeText(textParts.join("\n"), RESULT_SUMMARY_LIMIT);
 }
 
+function fingerprintResultText(text: string): string {
+	const collapsed = text.replace(/\s+/g, " ").trim();
+	const sampled =
+		collapsed.length > RESULT_FINGERPRINT_LIMIT
+			? `${collapsed.slice(0, RESULT_FINGERPRINT_HALF)}\0${collapsed.slice(-RESULT_FINGERPRINT_HALF)}`
+			: collapsed;
+	return normalizeStringDigits(sampled);
+}
+
 /**
- * Detects tool-call loops across model turns: consecutive identical calls, and
- * consecutive turns whose every call failed to resolve to a tool.
+ * Builds an order-independent fingerprint of a turn's tool outputs. Numbers in
+ * prose collapse to `<n>` so volatile timings (`[took 1.2s]`) still match, while
+ * distinct text (such as build progress lines) and distinct media blocks stay
+ * distinguishable so legitimate progress polling does not trigger cycle detection.
+ */
+function fingerprintToolResults(toolCalls: readonly ToolCall[], toolResults: readonly ToolResultMessage[]): string {
+	const entries: string[] = [];
+	for (const call of toolCalls) {
+		const result = toolResults.find(candidate => candidate.toolCallId === call.id);
+		if (!result) {
+			entries.push(`${call.name}:missing`);
+			continue;
+		}
+		const textParts: string[] = [];
+		const mediaParts: string[] = [];
+		for (const block of result.content) {
+			switch (block.type) {
+				case "text":
+					textParts.push(block.text);
+					break;
+				case "image":
+					mediaParts.push(
+						`image:${block.mimeType}:${block.data.length}:${block.data.slice(0, 64)}:${block.data.slice(-64)}`,
+					);
+					break;
+				case "audio":
+					mediaParts.push(
+						`audio:${block.mimeType}:${block.data.length}:${block.data.slice(0, 64)}:${block.data.slice(-64)}`,
+					);
+					break;
+				case "video":
+					mediaParts.push(`video:${block.videoId}:${block.sourcePath}:${block.mimeType}`);
+					break;
+			}
+		}
+		entries.push(
+			`${call.name}:${result.isError ? "1" : "0"}:${fingerprintResultText(textParts.join("\n"))}:${mediaParts.join("|")}`,
+		);
+	}
+	entries.sort();
+	return JSON.stringify(entries);
+}
+
+interface TurnFingerprint {
+	readonly exactHash: string;
+	readonly normalizedHash: string;
+	readonly assistantText: string;
+	readonly resultFingerprint: string;
+}
+
+/**
+ * Detects tool-call loops across model turns: consecutive identical calls,
+ * repeating multi-turn cycles with unchanged tool outputs, and consecutive
+ * turns whose every call failed to resolve to a tool.
  */
 export class ToolCallLoopGuard {
 	#threshold: number;
@@ -137,12 +210,19 @@ export class ToolCallLoopGuard {
 	#lastAssistantText: string | undefined;
 	#unresolvedCount = 0;
 	#noopPollCount = 0;
+	#history: TurnFingerprint[] = [];
+	#lastTurnTransparent = false;
 
 	/** Keeps transport-specific exemption policy outside the shared repetition detector. */
 	constructor(options: ToolCallLoopGuardOptions) {
 		this.#threshold = Math.max(1, Math.trunc(options.threshold));
 		this.#exemptTools = new Set(options.exemptTools);
 		this.#exemptionAlias = options.exemptionAlias;
+	}
+
+	/** True when the last recorded turn was a transparent exempt poll that left loop streaks intact. */
+	get lastTurnTransparent(): boolean {
+		return this.#lastTurnTransparent;
 	}
 
 	/** Applies the same exemption policy when counting turns and choosing the reported call. */
@@ -159,13 +239,10 @@ export class ToolCallLoopGuard {
 
 	/** Records one completed turn and reports repetitions at or beyond the threshold. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
+		this.#lastTurnTransparent = false;
 		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
 		if (toolCalls.length === 0) {
-			this.#lastHash = undefined;
-			this.#count = 0;
-			this.#lastNormalizedHash = undefined;
-			this.#lastAssistantText = undefined;
-			this.#unresolvedCount = 0;
+			this.#resetStreaks();
 			this.#noopPollCount = 0;
 			return null;
 		}
@@ -181,6 +258,7 @@ export class ToolCallLoopGuard {
 			if (this.#noopPollCount >= this.#threshold) {
 				return this.#detection("repeated_tool_call", toolCalls[0]!, this.#noopPollCount, turn);
 			}
+			this.#lastTurnTransparent = true;
 			return null;
 		}
 		this.#noopPollCount = 0;
@@ -200,11 +278,9 @@ export class ToolCallLoopGuard {
 				!turn.injectedContext &&
 				toolCalls.every(tc => turn.toolResults.find(result => result.toolCallId === tc.id)?.useless === true);
 			if (!idle) {
-				this.#lastHash = undefined;
-				this.#count = 0;
-				this.#lastNormalizedHash = undefined;
-				this.#lastAssistantText = undefined;
-				this.#unresolvedCount = 0;
+				this.#resetStreaks();
+			} else {
+				this.#lastTurnTransparent = true;
 			}
 			return null;
 		} else {
@@ -240,14 +316,79 @@ export class ToolCallLoopGuard {
 		this.#lastNormalizedHash = assistantText.length > 0 ? normalizedHash : undefined;
 		this.#lastAssistantText = assistantText.length > 0 ? assistantText : undefined;
 
+		const fingerprint: TurnFingerprint = {
+			exactHash: turnHash,
+			normalizedHash,
+			assistantText,
+			resultFingerprint: fingerprintToolResults(toolCalls, turn.toolResults),
+		};
+		this.#pushHistory(fingerprint);
+
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
 			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
 		}
-		if (this.#count < this.#threshold) return null;
 		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-		return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		if (this.#count >= this.#threshold) {
+			return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		}
+		const cycle = this.#detectCycle();
+		if (cycle) {
+			return this.#detection("repeated_tool_call", reportCall, cycle.repeats, turn, cycle.period);
+		}
+		return null;
+	}
+
+	#resetStreaks(): void {
+		this.#lastHash = undefined;
+		this.#count = 0;
+		this.#lastNormalizedHash = undefined;
+		this.#lastAssistantText = undefined;
+		this.#unresolvedCount = 0;
+		this.#history = [];
+	}
+
+	#pushHistory(fingerprint: TurnFingerprint): void {
+		this.#history.push(fingerprint);
+		const required = Math.max(MIN_CYCLE_REPEATS, this.#threshold);
+		const maxLen = MAX_CYCLE_PERIOD * Math.max(required + 4, 12);
+		if (this.#history.length > maxLen) {
+			this.#history.splice(0, this.#history.length - maxLen);
+		}
+	}
+
+	/**
+	 * Finds the shortest repeating multi-turn cycle (`2..MAX_CYCLE_PERIOD`) at
+	 * the tail of `#history` whose tool calls AND normalized tool outputs match
+	 * across at least `max(MIN_CYCLE_REPEATS, threshold)` consecutive cycles.
+	 */
+	#detectCycle(): { period: number; repeats: number } | null {
+		const required = Math.max(MIN_CYCLE_REPEATS, this.#threshold);
+		const len = this.#history.length;
+		for (let period = 2; period <= MAX_CYCLE_PERIOD; period++) {
+			if (len < period * required) continue;
+			let matched = 0;
+			for (let i = len - 1; i >= period; i--) {
+				const current = this.#history[i]!;
+				const prior = this.#history[i - period]!;
+				const sameCall =
+					current.exactHash === prior.exactHash ||
+					(current.assistantText.length > 0 &&
+						current.assistantText === prior.assistantText &&
+						current.normalizedHash === prior.normalizedHash);
+				if (current.resultFingerprint === prior.resultFingerprint && sameCall) {
+					matched++;
+				} else {
+					break;
+				}
+			}
+			const repeats = 1 + Math.floor(matched / period);
+			if (repeats >= required) {
+				return { period, repeats };
+			}
+		}
+		return null;
 	}
 
 	#detection(
@@ -255,11 +396,13 @@ export class ToolCallLoopGuard {
 		reportCall: ToolCall,
 		count: number,
 		turn: ToolCallLoopTurn,
+		cycleLength?: number,
 	): RepeatedToolCallDetection {
 		return {
 			kind,
 			toolName: reportCall.name,
 			count,
+			...(cycleLength !== undefined ? { cycleLength } : {}),
 			resultSummary: summarizeToolResult(turn.toolResults, reportCall.id),
 			argumentsSummary: summarizeText(
 				JSON.stringify(canonicalizeToolCallValue(reportCall.arguments)),
