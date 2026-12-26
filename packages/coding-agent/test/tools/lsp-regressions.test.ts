@@ -1035,6 +1035,154 @@ describe("lsp regressions", () => {
 		expect(server.messages("initialize")).toHaveLength(1);
 	});
 
+	it.each([
+		["is cancelled", undefined],
+		["runs out of its own startup time", 50],
+	])("starts the server again for a joined caller when the caller that began the start %s", async (_l, budgetMs) => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, budgetMs, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal);
+		const alsoJoined = lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal);
+		const replacement = fakeServer();
+
+		if (budgetMs === undefined) first.abort(new ToolAbortError());
+
+		await firstOutcome;
+		const client = await joined;
+		expect(client.status).toBe("ready");
+		expect(await alsoJoined).toBe(client);
+		expect(abandoned.killed).toBe(true);
+		expect(replacement.messages("initialize")).toHaveLength(1);
+	});
+
+	it("starts the server again with the joined caller's own configuration", async () => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = lspClient.getOrCreateClient({ ...FAKE_TS, watchFiles: false }, cwd);
+		fakeServer();
+
+		first.abort(new ToolAbortError());
+
+		await firstOutcome;
+		expect((await joined).config.watchFiles).toBe(false);
+	});
+
+	it("does not start the server again for a joined caller once everything is shutting down", async () => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal));
+		const replacement = fakeServer();
+
+		const shutdown = lspClient.shutdownAll();
+		first.abort(new ToolAbortError());
+
+		await Promise.all([shutdown, firstOutcome]);
+		expect(await joined).toBeInstanceOf(ToolAbortError);
+		expect(replacement.spawnCount).toBe(0);
+		expect(lspClient.getActiveClients()).toEqual([]);
+	});
+
+	/** A joined caller whose starter gave up, now waiting for a reload that is still stopping another server. */
+	async function joinedCallerBehindReload(budgetMs?: number) {
+		const stale = fakeServer({}, message => message.method === "shutdown");
+		await startClient({ args: ["stale"] });
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, budgetMs));
+		const reload = lspClient.shutdownStaleClients(cwd, [FAKE_TS]).catch(() => []);
+		const staleShutdown = await stale.waitFor("shutdown");
+		const replacement = fakeServer();
+		first.abort(new ToolAbortError());
+		await firstOutcome;
+		await flush();
+		const finishReload = async () => {
+			stale.reply(staleShutdown, null);
+			await reload;
+		};
+		return { joined, replacement, finishReload };
+	}
+
+	it("does not start the server for a caller still waiting on a reload when everything shut down", async () => {
+		const { joined, replacement, finishReload } = await joinedCallerBehindReload();
+
+		const shutdown = lspClient.shutdownAll();
+		await finishReload();
+		await shutdown;
+
+		expect(String(await joined)).toContain("shut down before fake-lsp started");
+		expect(replacement.spawnCount).toBe(0);
+		expect(lspClient.getActiveClients()).toEqual([]);
+	});
+
+	it("counts the wait for a reload against a joined caller's startup time", async () => {
+		const { joined, replacement, finishReload } = await joinedCallerBehindReload(100);
+
+		expect(await piUtils.withTimeout(joined, 1_000, "the joined caller outlived its budget")).toBeInstanceOf(
+			lspClient.LspRequestTimeoutError,
+		);
+		await finishReload();
+		expect(replacement.spawnCount).toBe(0);
+	});
+
+	it("holds a joined caller to its own startup time without ending the start", async () => {
+		const initialize = Promise.withResolvers<void>();
+		const server = fakeServer({}, async message => {
+			if (message.method === "initialize") await initialize.promise;
+		});
+		const starting = startClient();
+		await server.waitFor("initialize");
+
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, 20));
+
+		expect(await piUtils.withTimeout(joined, 500, "the joined caller outlived its budget")).toBeInstanceOf(
+			lspClient.LspRequestTimeoutError,
+		);
+		initialize.resolve();
+		expect((await starting).status).toBe("ready");
+		expect(server.spawnCount).toBe(1);
+	});
+
+	it("reports a server that fails to start to every caller without starting it again", async () => {
+		const server = installFakeLsp((message, srv) => {
+			if (message.method === "initialize") srv.exit(1);
+		});
+		const outcomes = [1, 2].map(() =>
+			rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal)),
+		);
+
+		for (const outcome of outcomes) expect(String(await outcome)).toContain("LSP server exited");
+		expect(server.spawnCount).toBe(1);
+	});
+
+	it("lets a caller that joined a start leave at once without ending it for the others", async () => {
+		const initialize = Promise.withResolvers<void>();
+		const server = fakeServer({}, async message => {
+			if (message.method === "initialize") await initialize.promise;
+		});
+		const starting = startClient();
+		await server.waitFor("initialize");
+		const caller = new AbortController();
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, caller.signal));
+
+		caller.abort();
+
+		// The server has not answered yet: only the caller's own cancellation can settle this.
+		expect(await piUtils.withTimeout(joined, 500, "the cancelled caller kept waiting")).toBeInstanceOf(
+			ToolAbortError,
+		);
+		initialize.resolve();
+		expect((await starting).status).toBe("ready");
+		expect(server.spawnCount).toBe(1);
+	});
+
 	it("advertises workspace folders and abort-on-failure workspace edits, but not snippet text edits", async () => {
 		const server = fakeServer();
 		await startClient();
