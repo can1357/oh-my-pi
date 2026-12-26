@@ -29,6 +29,7 @@ import {
 	type ApprovalAndClause,
 	type ApprovalSimpleCommand,
 	type BashApprovalAnalysis,
+	classifyLeadingCdHoist,
 	PipeStreams,
 	repairHeredocContinuations,
 	type ShellCommands,
@@ -58,7 +59,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
-import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { type BashResult, canHoistLeadingCd, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -2004,22 +2005,41 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the
 		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
-		// hoists: a missing directory fails early, as the shell would short-circuit.
-		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
-		// host directory; anything else (URL targets included) stays with the shell.
-		// The target is a shell path: `/` is the filesystem root.
+		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. Classification
+		// uses the native shell AST: a plain `&&` chain (including one continued across
+		// a newline after `&&`) short-circuits as a whole. Sequential `;`/newline lists
+		// hoist only onto an existing, searchable host directory; `||` and background
+		// `&`/`&|` stay with the shell. Cached shells with readonly `PWD`/`OLDPWD`,
+		// shadowed/disabled `cd`, or `CDPATH` for relative targets also stay with the
+		// shell. URL targets never use the host check. `/` is the filesystem root.
 		let cwd: string | undefined;
 		const cd = extractLeadingCdTarget(command);
-		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const semicolonDirectory =
-			cd?.separator === ";" &&
-			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
-			cwd = cd.path;
-			command = cd.rest;
-			if (cd.separator === ";") ran.cdSeparator = ";";
+		const dialect = bashApprovalDialect(this.session.settings.getShellConfig().shell);
+		const cdHoist = cd?.separator === "&&" ? classifyLeadingCdHoist(command, dialect ?? "bash") : undefined;
+		const eligible =
+			cd !== null &&
+			(cd.separator === ";" || cdHoist === "and-chain" || cdHoist === "list") &&
+			canHoistLeadingCd(cd.path, this.session.settings, sessionId);
+		if (eligible) {
+			const virtualTarget = InternalUrlRouter.instance().canHandle(cd.path);
+			let hoist = cd.separator === "&&" && cdHoist === "and-chain";
+			if (!hoist && !virtualTarget) {
+				const resolved = resolveShellDirectory(cd.path, this.session.cwd);
+				const stat = await fs.promises.stat(resolved).catch(() => null);
+				if (stat?.isDirectory() === true) {
+					hoist =
+						process.platform === "win32" ||
+						(await fs.promises
+							.access(resolved, fs.constants.X_OK)
+							.then(() => true)
+							.catch(() => false));
+				}
+			}
+			if (hoist) {
+				cwd = cd.path;
+				command = cd.rest;
+				if (cd.separator === ";") ran.cdSeparator = ";";
+			}
 		}
 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
 		const name = blankToUndefined(rawName);
