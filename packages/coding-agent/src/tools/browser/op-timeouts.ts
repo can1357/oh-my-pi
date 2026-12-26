@@ -28,6 +28,8 @@ const ACTION_OP_TIMEOUT_MS = 8_000;
  * should cost ~2s, not the full action ceiling. Explicit `{ timeout }` waits opt out.
  */
 export const ZERO_MATCH_FAIL_FAST_MS = 2_000;
+/** Longest a page call waits for a main-frame navigation the page requested to replace the document. */
+export const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 /** Poll cadence for the zero-match watchdog. */
 export const ZERO_MATCH_POLL_MS = 250;
 
