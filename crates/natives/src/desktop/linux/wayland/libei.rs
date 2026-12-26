@@ -1130,6 +1130,7 @@ fn evdev_char(character: char) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::desktop::keys::parse_key;
 
 	/// The keymap also types these with an unshifted keypad or extra key, which
 	/// apps do not match as the character's shortcut.
@@ -1143,6 +1144,54 @@ mod tests {
 				[29, 42, keycode],
 				"{character}"
 			);
+		}
+	}
+
+	#[test]
+	fn a_shortcut_takes_the_latin_layouts_key_only_when_every_layout_agrees() {
+		use std::fmt::Write as _;
+
+		// A layout without Latin letters, US and French, by evdev code plus 8.
+		// Its keys are Hebrew's, Russian's and Arabic's.
+		let (mut codes, mut symbols) = (String::new(), String::new());
+		for (code, own, us, french) in [
+			(24, "slash, Q", "q, Q", "a, A"),
+			(38, "hebrew_shin, A", "a, A", "q, Q"),
+			(39, "hebrew_dalet, S", "s, S", "s, S"),
+			(54, "Cyrillic_es, Cyrillic_ES", "c, C", "c, C"),
+			(55, "Arabic_ra, braceright", "v, V", "v, V"),
+		] {
+			writeln!(codes, "<K{code}> = {code};").unwrap();
+			writeln!(
+				symbols,
+				"key <K{code}> {{ symbols[1]= [ {own} ], symbols[2]= [ {us} ], symbols[3]= [ {french} \
+				 ] }};"
+			)
+			.unwrap();
+		}
+		let levels = "{\nmodifiers= Shift;\nmap[Shift]= 2;\n};";
+		let mut layout = KeyboardLayout::compile(&format!(
+			"xkb_keycodes \"k\" {{\n{codes}}};\nxkb_types \"t\" {{\nvirtual_modifiers NumLock;\ntype \
+			 \"TWO_LEVEL\" {levels}\ntype \"ALPHABETIC\" {levels}\n}};\nxkb_symbols \"s\" \
+			 {{\n{symbols}}};\n"
+		))
+		.expect("three-layout keymap must compile");
+		for (chord, codes) in [
+			("ctrl+c", Some(vec![29, 46])),
+			("ctrl+shift+c", Some(vec![29, 42, 46])),
+			("c", None),
+			("ctrl+s", Some(vec![29, 31])),
+			("ctrl+shift+s", None),
+			("ctrl+v", Some(vec![29, 47])),
+			("ctrl+shift+v", None),
+			("ctrl+a", None),
+			("ctrl+q", None),
+		] {
+			let keys = chord
+				.split('+')
+				.map(|key| parse_key(key).unwrap())
+				.collect::<Vec<_>>();
+			assert_eq!(plan_keys(Some(&mut layout), &keys).ok(), codes, "{chord}");
 		}
 	}
 

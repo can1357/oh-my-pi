@@ -1,10 +1,11 @@
 //! Group-aware character resolution for compositor-provided XKB keymaps.
 //!
 //! libei sends the already-compiled textual keymap, so this module reads its
-//! keycodes, types, and per-group symbol levels directly. Resolution never
-//! borrows a key from another group: libei has no portable request for changing
-//! the compositor's active group, and doing so implicitly would type the wrong
-//! glyph when the switch failed.
+//! keycodes, types, and per-group symbol levels directly. Text never borrows a
+//! key from another group: libei has no portable request for changing the
+//! compositor's active group, and doing so implicitly would type the wrong
+//! glyph when the switch failed. A shortcut can, since apps look it up in the
+//! other groups themselves ([`KeyboardLayout::latin_shortcut_key`]).
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -178,10 +179,11 @@ impl KeyboardLayout {
 	/// (Russian) types neither it nor Latin letters: the first Latin layout's
 	/// key, which apps look up when the active layout matches nothing.
 	///
-	/// `None` when any other layout types ASCII with that key that the Latin
-	/// one does not, holding Shift when the shortcut does, since apps can take
-	/// that shortcut instead: Greek has `;` on the Q key, Arabic `}` on Shift+C,
-	/// and French has `a` on the Q key beside US.
+	/// `None` when any layout reads that key as ASCII but not as the Latin one
+	/// does, with Shift too when the shortcut holds it, since apps can take the
+	/// shortcut it reads: Greek has `;` on the Q key and French `a` beside US,
+	/// Arabic types `}` with Shift+C, and Qt takes the `C` Hebrew types with
+	/// Shift+C as Ctrl+C.
 	pub(super) fn latin_shortcut_key(&self, character: char, shift: bool) -> Option<KeyStroke> {
 		let types_latin = |group: &usize| self.keys_at(*group, 'a', 0).next().is_some();
 		if types_latin(&(self.modifiers.group as usize)) {
@@ -189,13 +191,15 @@ impl KeyboardLayout {
 		}
 		let latin = (0..self.groups.len()).find(types_latin)?;
 		let keycode = self.keys_at(latin, character, 0).next()?;
-		let types = |group: usize, other: char| {
-			self
-				.keys_at(group, other, usize::from(shift))
-				.any(|key| key == keycode)
+		let reads = |group: usize| {
+			[0, usize::from(shift)].map(|level| {
+				('!'..='~').find(|&typed| self.keys_at(group, typed, level).any(|key| key == keycode))
+			})
 		};
+		let expected = reads(latin);
 		let ambiguous = (0..self.groups.len())
-			.any(|group| ('!'..='~').any(|other| types(group, other) && !types(latin, other)));
+			.map(reads)
+			.any(|read| read != [None, None] && read != expected);
 		(!ambiguous).then(|| KeyStroke { keycode, modifiers: Vec::new() })
 	}
 
@@ -670,50 +674,6 @@ mod tests {
 		layout.update_modifiers(0, 0, 0, 1);
 		assert_eq!(layout.resolve_char('a'), Some(stroke(16, &[])));
 		assert_eq!(layout.resolve_char('é'), Some(stroke(3, &[])));
-	}
-
-	#[test]
-	fn a_shortcut_takes_the_latin_layouts_key_only_when_every_layout_agrees() {
-		use std::fmt::Write as _;
-
-		// A non-Latin layout, US and French, by evdev code plus 8. Its C key is
-		// Hebrew's unshifted and Arabic's with Shift.
-		let (mut codes, mut symbols) = (String::new(), String::new());
-		for (code, own, us, french) in [
-			(24, "slash, Q", "q, Q", "a, A"),
-			(38, "hebrew_shin, A", "a, A", "q, Q"),
-			(39, "hebrew_dalet, S", "s, S", "s, S"),
-			(54, "hebrew_bet, braceright", "c, C", "c, C"),
-		] {
-			writeln!(codes, "<K{code}> = {code};").unwrap();
-			writeln!(
-				symbols,
-				"key <K{code}> {{ symbols[1]= [ {own} ], symbols[2]= [ {us} ], symbols[3]= [ {french} \
-				 ] }};"
-			)
-			.unwrap();
-		}
-		let level = "{\nmodifiers= Shift;\nmap[Shift]= 2;\n};";
-		let mut layout = KeyboardLayout::compile(&format!(
-			"xkb_keycodes \"k\" {{\n{codes}}};\nxkb_types \"t\" {{\nvirtual_modifiers NumLock;\ntype \
-			 \"TWO_LEVEL\" {level}\ntype \"ALPHABETIC\" {level}\n}};\nxkb_symbols \"s\" \
-			 {{\n{symbols}}};\n"
-		))
-		.expect("three-layout keymap must compile");
-		for (character, shift, key) in [
-			('c', false, Some(46)),
-			('c', true, None),
-			('s', false, Some(31)),
-			('s', true, Some(31)),
-			('a', false, None),
-			('q', false, None),
-		] {
-			let key = key.map(|key| stroke(key, &[]));
-			assert_eq!(layout.latin_shortcut_key(character, shift), key, "{character} {shift}");
-		}
-		// A Latin layout presses its own keys, or none.
-		layout.update_modifiers(0, 0, 0, 1);
-		assert_eq!(layout.latin_shortcut_key('c', false), None);
 	}
 
 	#[test]
