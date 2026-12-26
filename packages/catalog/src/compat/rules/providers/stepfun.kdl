@@ -4,8 +4,11 @@
 // are not interchangeable, and Step Plan uses its own /step_plan/v1 path.
 
 provider "stepfun" {
-	default-model "step-5"
+	// Pay-as-you-go still serves Step 5 Preview; keep it as the existing default
+	// until a maintainer signs off on switching global pay-as-you-go to Step 5.
+	default-model "step-5-preview"
 	env "STEPFUN_API_KEY"
+	base-url "https://api.stepfun.ai/v1"
 	// A successful `/v1/models` snapshot is the deployment truth, so it replaces
 	// the bundled seed rather than merging: StepFun retiring an id must remove
 	// it from the picker instead of leaving a dead seed row selectable.
@@ -75,9 +78,10 @@ provider "stepfun" {
 		// DeepSeek V4.1 Flash: 1M context, 384K output, thinking by default
 		// (high); `none` turns thinking off. The live roster reports
 		// max_input_tokens 0 and enable_reason false, so the seed owns the
-		// documented limits and capability. Chat Completions video input is not
-		// documented for this SKU (video is Responses-only), so it declares
-		// text + image only.
+		// documented limits and capability, and the reviewed
+		// `thinking-upgrade-neutral` rule below repairs the stale live false.
+		// Chat Completions video input is not documented for this SKU (video is
+		// Responses-only), so it declares text + image only.
 		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
 			reasoning #true
 			input "text" "image"
@@ -134,6 +138,10 @@ provider "stepfun" {
 	// public holidays, which the catalog cannot encode).
 	// https://platform.stepfun.ai/docs/en/guides/pricing/details
 	models "deepseek-v4.1-flash" {
+		// The live StepFun roster misreports this SKU as non-reasoning
+		// (`enable_reason: false`); its documented low/high/max ladder is the
+		// reviewed exception to the live capability flag.
+		thinking-upgrade-neutral #true
 		time-based-cost {
 			off-peak-multiplier 0.5
 			peak-windows {

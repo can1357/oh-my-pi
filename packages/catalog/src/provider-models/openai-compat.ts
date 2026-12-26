@@ -3804,13 +3804,6 @@ export function yoloAutoModelManagerOptions(config?: ProviderConfig): ModelManag
 /** StepFun deployments: global/China × pay-as-you-go/Step Plan. */
 export type StepfunProviderId = "stepfun" | "stepfun-cn" | "stepfun-plan" | "stepfun-plan-cn";
 
-const STEPFUN_BASE_URLS: Readonly<Record<StepfunProviderId, string>> = {
-	stepfun: "https://api.stepfun.ai/v1",
-	"stepfun-cn": "https://api.stepfun.com/v1",
-	"stepfun-plan": "https://api.stepfun.ai/step_plan/v1",
-	"stepfun-plan-cn": "https://api.stepfun.com/step_plan/v1",
-};
-
 /** Model types StepFun reports for chat-capable entries (`路由模型` is a router SKU). */
 const STEPFUN_CHAT_MODEL_TYPES: Readonly<Record<string, true>> = {
 	大语言模型: true,
@@ -3850,9 +3843,9 @@ function mapStepfunEfforts(value: unknown): Effort[] | undefined {
  */
 function mapStepfunInput(entry: OpenAICompatibleModelRecord, fallback: InputModality[]): InputModality[] {
 	const vision = typeof entry.enable_vision_input === "boolean" ? entry.enable_vision_input : undefined;
-	if (vision === false) return ["text"];
 	const modalities = new Set<InputModality>(fallback);
 	if (vision === true) modalities.add("image");
+	else if (vision === false) modalities.delete("image");
 	if (modalities.size === 0) modalities.add("text");
 	const order: readonly InputModality[] = ["text", "image", "video", "audio"];
 	return order.filter(modality => modalities.has(modality));
@@ -3873,10 +3866,9 @@ function mapStepfunModel(
 	const model = mapWithBundledReference(entry, defaults, reference);
 	const apiReasoning = typeof entry.enable_reason === "boolean" ? entry.enable_reason : undefined;
 	const liveEfforts = mapStepfunEfforts(entry.reasoning_effort_support_list);
-	const reasoning =
-		liveEfforts !== undefined || apiReasoning === true || reference?.reasoning === true
-			? true
-			: (apiReasoning ?? model.reasoning);
+	// A live effort ladder or capability flag is authoritative, including an
+	// explicit false; the bundled reference only fills an omitted field.
+	const reasoning = liveEfforts !== undefined ? true : (apiReasoning ?? model.reasoning);
 	let thinking: ThinkingConfig | undefined = model.thinking;
 	if (liveEfforts !== undefined) {
 		const referenceThinking = model.thinking;
@@ -3915,13 +3907,18 @@ function createStepfunModelManagerOptions(
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId,
-		defaultBaseUrl: STEPFUN_BASE_URLS[providerId],
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl(providerId)!,
 		config,
 		requireApiKey: true,
 		filterModel: entry => isStepfunChatModelRecord(entry, providerId),
 		mapModel: mapStepfunModel,
 		// `createModelManager()` prunes the bundled slice from this flag.
 		dynamicModelsAuthoritative: true,
+		// `enable_vision_input` and `enable_reason` describe the deployment's
+		// current capabilities; a live text-only or non-reasoning row must not
+		// regain the bundled copy's image support or effort selector on merge.
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
 	});
 }
 
