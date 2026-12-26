@@ -3,24 +3,16 @@
  * A sent prompt's magic keywords glow: their gradient sweeps on the terminal clock, stays still
  * under reduced motion, and natively they are accent marks with the shimmer effect.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { MAGIC_KEYWORDS } from "../../../../src/modes/magic-keywords";
 import "../../../../src/ui/styles/messages";
 import { UserMessage } from "../../../../src/ui/transcript/messages/user-message";
-import { initTheme } from "../../../../src/ui/theme/service";
+import { useTruecolorTheme } from "../../../helpers/tcodingagen30-composer";
 
-const restoreTheme = currentTheme();
-
-beforeAll(() => {
-	initTheme();
-});
-
-afterAll(() => {
-	setCurrentTheme(restoreTheme);
-});
+useTruecolorTheme();
 
 const keywords = () => MAGIC_KEYWORDS;
 
@@ -34,7 +26,7 @@ describe("sent prompt glow", () => {
 	test("sweeps on the terminal clock", () => {
 		createRoot(dispose => {
 			const term = createTestTerminal(
-				() => ({ main: [<UserMessage model={{ text: "ultrathink it now", magicKeywords: keywords }} />] }),
+				() => ({ main: [<UserMessage model={{ richText: ["ultrathink it now"], magicKeywords: keywords }} />] }),
 				{ columns: 40, rows: 6, theme: currentTheme() },
 			);
 			const before = colors(term.rows());
@@ -49,7 +41,7 @@ describe("sent prompt glow", () => {
 	test("stays plain without keywords (and in code)", () => {
 		createRoot(dispose => {
 			const term = createTestTerminal(
-				() => ({ main: [<UserMessage model={{ text: "`ultrathink` it now", magicKeywords: keywords }} />] }),
+				() => ({ main: [<UserMessage model={{ richText: ["`ultrathink` it now"], magicKeywords: keywords }} />] }),
 				{ columns: 40, rows: 6, theme: currentTheme() },
 			);
 			expect(term.rows().join("\n")).toContain("ultrathink");

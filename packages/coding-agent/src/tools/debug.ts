@@ -34,6 +34,7 @@ import type {
 } from "../dap";
 import debugDescription from "../prompts/tools/debug.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { earlierCalls, everyCall } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import type { OutputMeta } from "./output-meta-format";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
@@ -583,7 +584,6 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		},
 	];
 
-	readonly concurrency = "exclusive";
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {
@@ -599,8 +599,11 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		params: DebugParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<DebugExecutionDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<DebugExecutionDetails>> {
+		// One debugger session drives a live program the batch's earlier calls may have rebuilt or changed.
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
 		// Keep adapter config and transport off the startup graph while leaving
 		// the wrapper, schema, and approval available to the tool registry.
 		const {

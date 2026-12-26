@@ -5,7 +5,7 @@
 //! - **Unix**: our end is non-blocking (it is ours alone: close-on-exec and
 //!   never handed to a child, so `O_NONBLOCK` on its open file description
 //!   affects nobody else). I/O that would wait registers the task's waker with
-//!   the process-wide readiness poller ([`ready::watch`]). The timer is a
+//!   the process-wide readiness poller ([`ready::rewatch`]). The timer is a
 //!   `timerfd` (Linux) or a kqueue timer (BSD, macOS), watched the same way.
 //! - **Windows**: anonymous pipes cannot do overlapped I/O, so a pump pipe is a
 //!   private named-pipe instance: our server end is overlapped, the child's
@@ -19,7 +19,7 @@
 //!   frees the timer once its owner is gone. No engine future is polled outside
 //!   the task polling it.
 //!
-//! [`ready::watch`]: crate::sys::ready::watch
+//! [`ready::rewatch`]: crate::sys::ready::rewatch
 
 use std::{
 	fs, io,
@@ -31,7 +31,7 @@ use std::{
 pub use self::imp::PIPE_PREFIX;
 #[cfg(unix)]
 pub use self::imp::socket_pair;
-pub use self::imp::{OsPipe, Timer, reclaim};
+pub use self::imp::{OsPipe, Timer, reader, reclaim, waiting, writer};
 
 /// A pipe between a pump and a child: our end, and the child's end (`true`
 /// = the child reads).
@@ -228,14 +228,51 @@ mod imp {
 		}
 
 		pub fn available(&self) -> io::Result<usize> {
-			let mut n: libc::c_int = 0;
-			// SAFETY: FIONREAD stores the byte count into `n` for our open
-			// descriptor.
-			if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			Ok(usize::try_from(n).unwrap_or(0))
+			waiting(&self.file)
 		}
+	}
+
+	/// Bytes waiting in the pipe whose read end is `read`.
+	pub fn waiting(read: &fs::File) -> io::Result<usize> {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD stores the byte count into `n` for our open
+		// descriptor.
+		if unsafe { libc::ioctl(read.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(usize::try_from(n).unwrap_or(0))
+	}
+
+	/// A second reader of the pipe whose read end is `read`, which never
+	/// waits. Children hold duplicates of `read` and wait in it, so it cannot
+	/// be made non-blocking itself.
+	pub fn reader(read: &fs::File) -> io::Result<fs::File> {
+		reopen(read, fs::OpenOptions::new().read(true))
+	}
+
+	/// A new write end of the pipe whose read end is `read`, once its own is
+	/// closed.
+	pub fn writer(read: &fs::File) -> io::Result<OsPipe> {
+		reopen(read, fs::OpenOptions::new().write(true))
+			.and_then(|file| UnixEnd::new(OwnedFd::from(file)))
+			.map(OsPipe)
+	}
+
+	/// The pipe `read` is an end of, opened anew: an open file description of
+	/// our own.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn reopen(read: &fs::File, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		options
+			.custom_flags(libc::O_NONBLOCK)
+			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+	}
+
+	/// Not here: elsewhere opening `/dev/fd/N` duplicates the descriptor.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	fn reopen(_read: &fs::File, _options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	/// What a feed's pipe still holds, read through the child's end `read`
@@ -249,9 +286,9 @@ mod imp {
 	}
 
 	/// Run `op` on the non-blocking `fd`; on `WouldBlock` register the
-	/// waker for `events` (replacing the earlier wait, so only the latest
-	/// waker is kept) and try once more, as readiness may have come before
-	/// the registration did.
+	/// waker for `events` (an earlier wait takes it in place, so only the
+	/// latest waker is kept) and try once more, as readiness may have come
+	/// before the registration did.
 	fn poll_io(
 		cx: &Context<'_>,
 		fd: RawFd,
@@ -272,10 +309,8 @@ mod imp {
 			if registered {
 				return Poll::Pending;
 			}
-			*watch = None;
-			match ready::watch(fd, events, cx.waker()) {
-				Ok(w) => *watch = Some(w),
-				Err(e) => return Poll::Ready(Err(e)),
+			if let Err(e) = ready::rewatch(watch, fd, events, cx.waker()) {
+				return Poll::Ready(Err(e));
 			}
 			registered = true;
 		}
@@ -307,10 +342,8 @@ mod imp {
 			let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
 				return Poll::Ready(());
 			};
-			self.watch = None;
-			match ready::watch(fd, ready::READ, cx.waker()) {
-				Ok(w) => self.watch = Some(w),
-				Err(_) => return Poll::Ready(()),
+			if ready::rewatch(&mut self.watch, fd, ready::READ, cx.waker()).is_err() {
+				return Poll::Ready(());
 			}
 			if Instant::now() >= self.deadline {
 				Poll::Ready(())
@@ -821,6 +854,22 @@ mod imp {
 		let _ = read.read_to_end(&mut back);
 		back.extend_from_slice(&unsent);
 		back
+	}
+
+	/// Not known: a peek at the child's synchronous handle waits for a read
+	/// the child has in progress on it.
+	pub fn waiting(_read: &fs::File) -> io::Result<usize> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	/// Not here: a pipe instance has one client, whose reads are synchronous.
+	pub fn reader(_read: &fs::File) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	/// Not here: once closed, an instance is gone.
+	pub fn writer(_read: &fs::File) -> io::Result<OsPipe> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	impl OsPipe {

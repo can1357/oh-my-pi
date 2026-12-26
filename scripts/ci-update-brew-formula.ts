@@ -3,9 +3,10 @@
 // Render the Homebrew formula for `omp` from a build published on the build
 // service (build.stencil.so) and write it to a tap checkout. Each formula
 // target points at the build's immutable download URL
-// (`/d/omp/<build-id>/<file>`) with the sha256 the service recorded at upload,
-// so the formula never drifts from the shipped binaries. Fails when the
-// version is not published for every formula target.
+// (`/d/omp/<build-id>/<file>`) with the sha256 from the build's signed
+// manifest (checked against the keys clients pin), never the service's own
+// answer, so a compromised service cannot pin other binaries into the tap.
+// Fails when the version is not published and signed for every formula target.
 //
 // Usage:
 //   bun scripts/ci-update-brew-formula.ts <tag> --out <path/to/Formula/omp.rb>
@@ -13,6 +14,13 @@
 //
 // Environment:
 //   BUILD_URL   service origin (default https://build.stencil.so)
+
+import {
+	type BuildManifest,
+	buildManifestFileNames,
+	STENCIL_RELEASE_KEYS,
+	verifyBuildManifest,
+} from "../packages/coding-agent/src/cli/build-manifest";
 
 const PRODUCT = "omp";
 const SERVICE_URL = (process.env.BUILD_URL ?? "https://build.stencil.so").replace(/\/+$/, "");
@@ -40,7 +48,7 @@ export interface FormulaFile {
 /** The fields of a build-service version answer the formula needs. */
 interface VersionAnswer {
 	build: { id: string };
-	file: { name: string; sha256: string };
+	file: { name: string };
 }
 
 function parseArgs(argv: readonly string[]): {
@@ -60,8 +68,29 @@ function parseArgs(argv: readonly string[]): {
 	return { tag, out };
 }
 
-/** The formula file for `target` of `version`; throws when the service has not published it. */
-async function resolveFile(version: string, target: string): Promise<FormulaFile> {
+async function fetchBytes(url: string): Promise<Buffer> {
+	const response = await fetch(url);
+	if (!response.ok) throw new Error(`${url}: HTTP ${response.status} ${(await response.text()).trim()}`);
+	return Buffer.from(await response.arrayBuffer());
+}
+
+/** `version`'s signed build manifest; throws when it is missing or does not verify. */
+async function signedManifest(version: string): Promise<BuildManifest> {
+	const base = `${SERVICE_URL}/web/${PRODUCT}/${encodeURIComponent(version)}/`;
+	const names = buildManifestFileNames(PRODUCT);
+	const [bytes, signature] = await Promise.all([
+		fetchBytes(base + names.manifest),
+		fetchBytes(base + names.signature),
+	]);
+	const manifest = verifyBuildManifest(bytes, signature, STENCIL_RELEASE_KEYS);
+	if (manifest.product !== PRODUCT || manifest.version !== version) {
+		throw new Error(`signed manifest is for ${manifest.product} ${manifest.version}, not ${PRODUCT} ${version}`);
+	}
+	return manifest;
+}
+
+/** The formula file for `target` of `version`; throws when the service has not published it or it is unsigned. */
+async function resolveFile(version: string, target: string, manifest: BuildManifest): Promise<FormulaFile> {
 	const url = `${SERVICE_URL}/api/products/${PRODUCT}/versions/${encodeURIComponent(version)}/${target}`;
 	const response = await fetch(url);
 	if (!response.ok) {
@@ -70,12 +99,11 @@ async function resolveFile(version: string, target: string): Promise<FormulaFile
 		);
 	}
 	const answer = (await response.json()) as VersionAnswer;
-	if (!/^[0-9a-f]{64}$/.test(answer.file.sha256)) {
-		throw new Error(`${url} answered no sha256 for ${answer.file.name}`);
-	}
+	const signed = manifest.files.find(file => file.name === answer.file.name && file.target === target);
+	if (!signed) throw new Error(`the signed manifest of ${version} lists no ${answer.file.name} for ${target}`);
 	return {
 		url: `${SERVICE_URL}/d/${PRODUCT}/${encodeURIComponent(answer.build.id)}/${encodeURIComponent(answer.file.name)}`,
-		sha256: answer.file.sha256,
+		sha256: signed.sha256,
 	};
 }
 
@@ -153,9 +181,10 @@ async function main(): Promise<void> {
 	const { tag, out } = parseArgs(process.argv.slice(2));
 	const version = tag.replace(/^v/, "");
 
+	const manifest = await signedManifest(version);
 	const entries = await Promise.all(
 		(Object.entries(FORMULA_TARGETS) as [FormulaTarget, string][]).map(
-			async ([key, target]) => [key, await resolveFile(version, target)] as const,
+			async ([key, target]) => [key, await resolveFile(version, target, manifest)] as const,
 		),
 	);
 	const formula = renderFormula(version, Object.fromEntries(entries) as Record<FormulaTarget, FormulaFile>);

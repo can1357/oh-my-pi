@@ -180,8 +180,14 @@ export function ariaSnapshotBaselineKey(
 	selector: string | undefined,
 	options: SnapshotPostProcessOptions & { depth?: number; boxes?: boolean },
 ): string {
-	const { depth = null, boxes = false, interactive = false, compact = false, urls = false } = options;
-	return JSON.stringify({ selector: selector ?? null, depth, boxes, interactive, compact, urls });
+	return JSON.stringify({
+		selector: selector ?? null,
+		depth: options.depth ?? null,
+		boxes: options.boxes ?? false,
+		interactive: options.interactive ?? false,
+		compact: options.compact ?? false,
+		urls: options.urls ?? false,
+	});
 }
 
 /** One unified-diff hunk replacing the changed middle of `oldText`, with up to three context lines. */

@@ -11,13 +11,13 @@ import {
 	type PasteEvent,
 	type Reactive,
 	read,
-	type Signal,
-	signal,
 	type TextEdit,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
-import { type WidgetContext, widgetFor, widgetState } from "@oh-my-pi/pi-tui/term/widgets";
+import { nodeState, type WidgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import type { TspMark, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { findNode } from "../../node-tree";
 
 /** What an {@link ActionButton} takes. */
 export interface ActionButtonProps {
@@ -115,7 +115,7 @@ export function EscCloseButton(props: { readonly act?: string; readonly nodeKey?
 export function IconButton(props: {
 	readonly name: string;
 	readonly act: string;
-	readonly title: string;
+	readonly title: Reactive<string>;
 	/** Accessible name: defaults to the title. */
 	readonly aria?: string;
 	/** A toggle that is on. */
@@ -147,9 +147,11 @@ export function IconButton(props: {
  * `button` where the terminal draws that kind, else `children` (default: a row of the label).
  */
 export function QuietButton(props: {
-	readonly label: string;
+	readonly label: Reactive<string>;
 	readonly act: string;
-	readonly title: string;
+	readonly title: Reactive<string>;
+	/** Icon before the label. */
+	readonly icon?: string;
 	/** What older terminals and rows get instead of the default row. */
 	readonly children?: JSXNode;
 }): JSXNode {
@@ -161,13 +163,15 @@ export function QuietButton(props: {
 				role="omp.app.qbtn"
 				variant="quiet"
 				size="sm"
+				icon={props.icon}
 				text={props.label}
 				actions={actions}
 				title={props.title}
 			/>
 		) : (
 			(props.children ?? (
-				<row key={props.act} role="omp.app.qbtn" actions={actions} title={props.title}>
+				<row key={props.act} role="omp.app.qbtn" align="center" gap="xs" actions={actions} title={props.title}>
+					{props.icon ? <icon key="icon" name={props.icon} /> : null}
 					<text text={props.label} />
 				</row>
 			))
@@ -222,6 +226,29 @@ export function applyEdit(line: LineValue, edit: TextEdit): LineValue | undefine
 	return { text: `${line.text.slice(0, edit.from)}${edit.text}${line.text.slice(edit.to)}`, cursor: edit.cursor };
 }
 
+/** Whether a key moves a review list up: ↑ or vim `k`; shared by the annotation and plan reviews. */
+export function isUpKey(id: string, text: string | undefined): boolean {
+	return id === "up" || text === "k";
+}
+
+/** Whether a key moves a review list down: ↓ or vim `j`; shared by the annotation and plan reviews. */
+export function isDownKey(id: string, text: string | undefined): boolean {
+	return id === "down" || text === "j";
+}
+
+/** Moves a note chooser's selection on ↑/k or ↓/j, wrapping around; shared by the annotation and plan reviews. */
+export function stepChooser(
+	chooser: { selected: number; readonly entries: readonly unknown[] },
+	id: string,
+	text: string | undefined,
+): boolean {
+	const count = chooser.entries.length;
+	if (isUpKey(id, text)) chooser.selected = (chooser.selected - 1 + count) % count;
+	else if (isDownKey(id, text)) chooser.selected = (chooser.selected + 1) % count;
+	else return false;
+	return true;
+}
+
 /**
  * `edit` applied to a secret value shown as one bullet per character: the
  * edit's offsets count bullets, so they index the value's characters.
@@ -229,8 +256,15 @@ export function applyEdit(line: LineValue, edit: TextEdit): LineValue | undefine
 export function applyMaskedEdit(line: LineValue, edit: TextEdit): LineValue | undefined {
 	const chars = Array.from(line.text);
 	if (edit.len !== chars.length) return undefined;
-	chars.splice(edit.from, edit.to - edit.from, ...Array.from(edit.text));
-	return { text: chars.join(""), cursor: edit.cursor };
+	const inserted = Array.from(edit.text);
+	const cursor =
+		edit.cursor <= edit.from
+			? edit.cursor
+			: edit.cursor >= edit.from + edit.text.length
+				? edit.cursor - edit.text.length + inserted.length
+				: edit.from + Array.from(edit.text.slice(0, edit.cursor - edit.from)).length;
+	const text = chars.slice(0, edit.from).join("") + edit.text + chars.slice(edit.to).join("");
+	return { text, cursor };
 }
 
 /** A hint drawn as keycaps (one `kbd` per key combination) beside its muted label; no keys: the label alone. */
@@ -271,15 +305,7 @@ export function feedField(
 		emit: event => {
 			if (event.type === "edit") onEdit(event);
 		},
-		state: <T,>(name: string, init: () => T): Signal<T> => {
-			const map = widgetState(field);
-			let value = map.get(name) as Signal<T> | undefined;
-			if (!value) {
-				value = signal(init());
-				map.set(name, value as Signal<unknown>);
-			}
-			return value;
-		},
+		state: (name, init) => nodeState(field, name, init),
 		keypath: "",
 		focus: () => {},
 		pageRows: 10,
@@ -287,4 +313,19 @@ export function feedField(
 	const widget = widgetFor(field);
 	if ("key" in input) widget?.key?.(field, input.key, cx);
 	else widget?.paste?.(field, input.paste, cx);
+}
+
+/**
+ * Hand a key or paste to the note `editor` under `root` while `host` is
+ * annotating (no editor is drawn otherwise), applying its edits to the draft;
+ * shared by the annotation and plan reviews.
+ */
+export function feedNoteEditor(
+	host: { readonly annotating: boolean; editDraft(edit: TextEdit): void },
+	root: UiNode,
+	input: { readonly key: KeyEvent } | { readonly paste: PasteEvent },
+): void {
+	if (!untrack(() => host.annotating)) return;
+	const field = findNode(root, node => node.kind === "editor");
+	if (field) feedField(field, input, edit => host.editDraft(edit));
 }

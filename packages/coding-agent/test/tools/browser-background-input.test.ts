@@ -33,7 +33,9 @@ const site = Bun.serve({
 	fetch(request) {
 		const html =
 			new URL(request.url).pathname === "/target"
-				? `<title>Target</title><button onclick="this.textContent='clicked'">Click</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>`
+				? `<title>Target</title><button onclick="this.textContent='clicked'">Click</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>
+<input id="entry" value="old"><input id="blocked" onbeforeinput="event.preventDefault()">
+<input id="checkbox" type="checkbox" onclick="event.preventDefault()">`
 				: "<title>Human</title><h1>Keep me</h1>";
 		return new Response(html, { headers: { "Content-Type": "text/html" } });
 	},
@@ -82,9 +84,26 @@ async function driveAndRelease(kind: BrowserKind, target: Page): Promise<void> {
 		expect(
 			await runCode(
 				name,
-				"await tab.hover('#hover'); await tab.click('button'); return [await tab.text('#hover'), await tab.text('button')];",
+				`await tab.hover("#hover");
+await tab.click("button");
+await tab.fill("#entry", "new");
+await tab.type("#entry", "!");
+const refusal = op => op().then(() => "", error => error.message);
+return [
+  await tab.text("#hover"), await tab.text("button"), await tab.value("#entry"),
+  await refusal(() => tab.fill("#blocked", "lost")),
+  await refusal(() => tab.type("#blocked", "lost")),
+  await refusal(() => tab.check("#checkbox")),
+];`,
 			),
-		).toEqual(["hovered", "clicked"]);
+		).toEqual([
+			"hovered",
+			"clicked",
+			"new!",
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not retain the requested value"),
+			expect.stringContaining("did not become checked"),
+		]);
 		await releaseTab(name);
 		// The page must not stay focus-emulated once omp lets it go.
 		await waitHidden(target);
@@ -102,15 +121,12 @@ interface RelayFixture {
 /** Headless Chromium running the real relay extension against a relay on a free port, with the tabs of {@link openTabs}. */
 async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise<void> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-background-"));
-	const server = startRelayServer({
-		port: 0,
-		group: false,
-		installRegistryFile: path.join(root, "omp", "installs.json"),
-	});
+	const registryFile = path.join(root, "omp", "installs.json");
+	const server = startRelayServer({ port: 0, group: false, installRegistryFile: registryFile });
 	let browser: Browser | undefined;
 	let install: FixtureRelayExtension | undefined;
 	try {
-		install = await prepareRelayExtension(root, server.port);
+		install = await prepareRelayExtension(root, server.port, registryFile);
 		const userDataDir = path.join(root, "profile");
 		await install.configureProfile(userDataDir);
 		browser = await puppeteer.launch({

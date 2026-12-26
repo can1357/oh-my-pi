@@ -25,7 +25,12 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
-import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import {
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	freeAgentIdForSpawn,
+	releaseLaunchAfter,
+} from "../registry/agent-lifecycle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { readSnapshot } from "../commit/selective/journal";
 import type { FileChangeReport, ToolSession } from "../tools";
@@ -87,14 +92,15 @@ export function renderIsolationSummary(context: IsolationSummaryContext): string
 	return `\n\n${prompt.render(isolationSummaryTemplate, { ...context })}`;
 }
 
-/** Record artifact locations for `agent://` and mark the result as an isolated run. */
+/**
+ * Record artifact locations for `agent://` and mark the result as an isolated run. A result with none records
+ * nothing: a launch refused for an id another agent holds wrote none, and the record under the id is that agent's.
+ */
 function rememberAgentArtifacts(result: SingleResult): SingleResult {
-	AgentRegistry.global().setHistory(result.id, {
-		outputPath: result.outputPath,
-		patchPath: result.patchPath,
-		branchName: result.branchName,
-		nestedPatchPaths: result.nestedPatchPaths,
-	});
+	const { outputPath, patchPath, branchName, nestedPatchPaths } = result;
+	if ([outputPath, patchPath, branchName, nestedPatchPaths].some(location => location !== undefined)) {
+		AgentRegistry.global().setHistory(result.id, { outputPath, patchPath, branchName, nestedPatchPaths });
+	}
 	return { ...result, isolated: true };
 }
 
@@ -483,7 +489,9 @@ function renderIsolationError(context: IsolationErrorContext): string {
  *
  * Failure paths preserve the underlying `SingleResult` whenever possible so
  * the caller can still surface the subagent's output; only isolation setup
- * itself routes through {@link IsolatedRunOptions.buildFailureResult}.
+ * itself routes through {@link IsolatedRunOptions.buildFailureResult}, and so
+ * does a launch for an id another agent holds, refused before its workspace
+ * opens so the holder's workspace, patches, branch and record stay as they were.
  *
  * Kept-alive runs retain the isolation handle through idle/parked lifecycle
  * transitions, then capture final changes and clean up on release. One-shot
@@ -503,6 +511,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releasePromise: Promise<void> | undefined;
 	/** The run's IRC wake hold, released only once the run-end capture is done. */
 	let releaseIrcWakes: (() => void) | undefined;
+	/** The launch reservation of the id this launch holds, from the registry on main. */
+	let reservation: string | undefined;
+	const refusal = (): SingleResult => ({
+		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
+		isolated: true,
+	});
 	const releaseBase = (): Promise<void> => {
 		baseReleasePromise ??= opts.baseOptions.onRelease?.() ?? Promise.resolve();
 		return baseReleasePromise;
@@ -574,6 +588,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return releasePromise;
 	};
 	try {
+		// The workspace slot is keyed by the id, and an agent holding the id owns the
+		// checkout there: the id must be free before the workspace opens. The launch
+		// reserves the id in main's registry, in one step with checking that no other
+		// launch on any thread holds it, then asks whether the id is free while it
+		// holds that reservation.
+		const registry = AgentRegistry.global();
+		reservation = registry.reserveLaunch(opts.agentId);
+		if (reservation === undefined) return refusal();
+		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
@@ -581,6 +604,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const result = await runSubprocess({
 			...opts.baseOptions,
 			worktree: isolationDir,
+			launchReservation: reservation,
 			preloadedExtensionPaths: undefined,
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
@@ -714,25 +738,36 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	} catch (err) {
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
-		if (
-			workspace &&
-			!retainWorkspace &&
-			!releasePromise &&
-			!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
-		) {
-			if (deferredCleanup) {
-				trackLateCleanup(deferredCleanup.then(cleanupHandle), {
-					agentId: opts.agentId,
-					resource: "isolation",
-				});
-			} else {
-				await cleanupHandle();
+		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
+		let lateCleanup: Promise<void> | undefined;
+		try {
+			if (
+				workspace &&
+				!retainWorkspace &&
+				!releasePromise &&
+				!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
+			) {
+				if (deferredCleanup) {
+					lateCleanup = deferredCleanup.then(cleanupHandle);
+					trackLateCleanup(lateCleanup, {
+						agentId: opts.agentId,
+						resource: "isolation",
+					});
+				} else {
+					await cleanupHandle();
+				}
+			}
+			// The worktree is captured: a held peer message may now wake a turn in it.
+			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
+				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
+			else releaseIrcWakes?.();
+		} finally {
+			// The id is this launch's until its run's deferred cleanup, and the workspace cleanup this `finally`
+			// hands on after it, have settled.
+			if (reservation !== undefined) {
+				releaseLaunchAfter(AgentRegistry.global(), opts.agentId, reservation, lateCleanup ?? deferredCleanup);
 			}
 		}
-		// The worktree is captured: a held peer message may now wake a turn in it.
-		if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
-			opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
-		else releaseIrcWakes?.();
 	}
 }
 

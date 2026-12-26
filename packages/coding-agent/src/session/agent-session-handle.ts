@@ -17,16 +17,20 @@ import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
+import type { ModelSpeed } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type { TokenRateReading } from "../utils/token-rate";
+import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
+import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
@@ -38,6 +42,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -45,12 +50,14 @@ import type {
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
+import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "./session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { TranscriptViewOptions } from "./transcript-view";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -64,6 +71,8 @@ export interface AgentSessionManagerHandle {
 	getArtifactsDir(): string | null;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
+	/** Spend the session held when it was forked; its counters start from zero above it. */
+	getForkBaseline(): SessionSpend | undefined;
 }
 
 /** Live agent-loop state other agents' code reads on a session it does not own. */
@@ -139,6 +148,8 @@ export interface AgentSessionHandle {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
 	readonly servingModel: ServingModel | undefined;
+	/** The model a usage fallback stands in for; local sessions only. */
+	readonly preferredModel?: PreferredModel;
 	/** Session-local extension roots for post-startup rediscovery. */
 	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Whether the hindsight memory backend is active for the session. */
@@ -179,8 +190,19 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
+	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * Render this session's full branch transcript (compacted turns and
+	 * running tool calls included) on its home thread; null when the home is
+	 * gone and no mirrored entries are held.
+	 */
+	renderTranscript(options: TranscriptViewOptions): Promise<string | null>;
+	/**
+	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
+	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
@@ -193,8 +215,17 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
+	/** How many times the active branch's context was compacted. */
+	getCompactionCount(): number;
+	/** Prompt-cache token counters for this session's own assistant turns since the latest compaction or reset. */
+	getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
+	/**
+	 * history.db holding the session's idle recap journal; undefined: the process agent dir's. Absent on a
+	 * session homed on a subagent worker, which the task executor creates under the process agent dir.
+	 */
+	getRecapJournalPath?(): string | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
 	appendCustomEntry(customType: string, data?: unknown): void;
 	/** Flush pending writes to disk. */
@@ -203,6 +234,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	ensureOnDisk(): Promise<void>;
 	/** Record an off-transcript model call under the entry `owner.parentId` (a worker-homed session records on its home thread). */
 	appendModelUsage(usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }): void;
+	/** Journal alternatives for the turn at `leafId`, returning local history IDs in rank order. */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined;
+	/** Journal that the user inserted the alternative identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void;
 	/** Store a blob in the session's blob store. */
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult>;
 	/** Store a blob in the session's blob store synchronously. */
@@ -258,6 +293,11 @@ export function isLocalAgentSession(session: AgentSessionHandle): session is Age
 	return typeof key !== "string" || key.startsWith(`${currentThreadId()}:`);
 }
 
+/** The obfuscator naming the secrets `session` knows; undefined on another thread, where its secrets show unnamed. */
+export function localObfuscator(session: AgentSessionHandle): SecretObfuscator | undefined {
+	return isLocalAgentSession(session) ? session.obfuscator : undefined;
+}
+
 /**
  * Whether `session` exposes the TUI view surface. Local sessions and the main
  * thread's mirrors of worker-homed sessions (`RemoteAgentSession`) do; a
@@ -268,8 +308,16 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 	return typeof Reflect.get(session, "activeToolExecutionUpdates") === "function";
 }
 
+/** Optional session-local settings applied with a temporary model switch. */
+export interface TemporaryModelOptions {
+	ephemeral?: boolean;
+	speed?: ModelSpeed;
+}
+
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
+	/** Child checkout used by this session's internal URLs. */
+	readonly activeRepoRoot?: string;
 	/** Agent loop pause flag, live state, and pending tool results. */
 	readonly agent: AgentViewLoop;
 	/** Agent loop state (same object as `agent.state`). */
@@ -286,6 +334,12 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
 	readonly tokenRate: TokenRateReading;
+	/** The main loop's request in flight, mirrored from the home thread when the session is homed on one. */
+	readonly requests: RequestMonitor;
+	/** Raw provider capture, mirrored from the home thread when the session is homed on one. */
+	readonly rawSseDebugBuffer: RawSseSource;
+	/** The captured raw provider stream as text (`/debug dump`, the report bundle). */
+	rawSseText(): Promise<string>;
 	/** TTSR rule manager, when rules are loaded. */
 	readonly ttsrManager: AgentViewRuleSource | undefined;
 	/** Whether the transcript ends in a tool call that was aborted before its result. */
@@ -300,10 +354,14 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isCompacting: boolean;
 	/** Speculative compaction state. */
 	readonly compactionSpeculation: "idle" | "running" | "armed";
+	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
+	subscribeSpeculationState?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */
 	readonly isRetrying: boolean;
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	readonly isRetryRequestInFlight: boolean;
 	/** Current retry attempt (0 when not retrying). */
 	readonly retryAttempt: number;
 	/** Whether a TTSR abort is pending. */
@@ -332,7 +390,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;
@@ -358,7 +416,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether advisors bill through a subscription. */
 	isAdvisorUsingSubscription(): boolean;
 	/** Provider usage reports for the active account. */
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null>;
 	/** Snapshot of the session's async jobs. */
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null;
 	/** Tree of the session's async jobs. */
@@ -382,7 +440,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether a built-in tool with this name is registered. */
 	hasBuiltInTool(name: string): boolean;
 	/** Queued steering and follow-up messages. */
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number };
+	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
 	/** Resume an interrupted turn. */
@@ -393,6 +451,12 @@ export interface AgentViewSession extends AgentSessionHandle {
 	abortRetry(): void;
 	/** Cancel an in-progress compaction. */
 	abortCompaction(reason?: unknown): void;
+	/** Deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction?(): PendingColdCompaction | undefined;
+	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
+	cancelPendingColdCompaction?(): boolean;
+	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	spotlightAccessProbe?(): Promise<void> | undefined;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

@@ -7,7 +7,7 @@ import type { LiveStatus } from "@oh-my-pi/omp-stats/shared-types";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-live-watcher-");
+installStatsTestIsolation("pi-stats-live-watcher-");
 
 function transcript(): string {
 	const header = { type: "session", version: 3, id: "01a1dc40-0000-7000-8000-000000000002", cwd: "/tmp" };

@@ -250,7 +250,7 @@ async function resolveProfileChain(
 	}
 
 	if (merged.sso_account_id && merged.sso_role_name) {
-		return readSsoCredentials(merged, ctx.configIni, ctx.region, ctx.signal, ctx.fetchImpl);
+		return readSsoCredentials(merged, ctx.configIni, ctx.signal, ctx.fetchImpl);
 	}
 
 	if (merged.credential_process) {
@@ -304,7 +304,7 @@ async function assumeRoleFromProfile(
 			);
 		}
 	} else if (merged.credential_source) {
-		base = await resolveCredentialSource(merged.credential_source, region, ctx.signal, ctx.fetchImpl);
+		base = await resolveCredentialSource(merged.credential_source, ctx.signal, ctx.fetchImpl);
 		if (!base) {
 			throw new AIError.AwsCredentialsError(
 				`AWS profile '${profile}' credential_source '${merged.credential_source}' produced no credentials.`,
@@ -335,7 +335,6 @@ async function assumeRoleFromProfile(
 /** Resolve the base credentials named by a profile `credential_source` directive. */
 async function resolveCredentialSource(
 	source: string,
-	_region: string,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 ): Promise<ResolvedCredentials | undefined> {
@@ -427,7 +426,6 @@ const SSO_TOKEN_REFRESH_SKEW_MS = 60_000;
 async function readSsoCredentials(
 	profileCfg: Record<string, string>,
 	configIni: AwsIniFile | undefined,
-	defaultRegion: string,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 ): Promise<ResolvedCredentials | undefined> {
@@ -497,10 +495,6 @@ async function readSsoCredentials(
 			"sso-role",
 		);
 
-	// region is honored at the caller; we only consume defaultRegion to keep the
-	// param wired for symmetry with other resolution paths.
-	void defaultRegion;
-
 	return {
 		accessKeyId: role.accessKeyId,
 		secretAccessKey: role.secretAccessKey,
@@ -524,7 +518,7 @@ async function loadSsoCachedToken(
 	// Prefer the deterministic hash for legacy `sso_start_url` profiles or the
 	// session name for the newer `sso-session` shape; otherwise scan.
 	const candidates: string[] = [];
-	const hash = await sha1Hex(sessionName || startUrl);
+	const hash = Bun.SHA1.hash(sessionName || startUrl, "hex");
 	candidates.push(`${hash}.json`);
 	for (const entry of entries) {
 		if (entry.endsWith(".json") && !candidates.includes(entry)) candidates.push(entry);
@@ -630,14 +624,6 @@ async function writeSsoCachedToken(file: string, token: SsoCachedToken): Promise
 		logger.debug("aws-credentials: failed to persist refreshed SSO token", { file, err: String(err) });
 		await fs.promises.rm(tmp, { force: true }).catch(() => {});
 	}
-}
-
-async function sha1Hex(input: string): Promise<string> {
-	const digest = await globalThis.crypto.subtle.digest("SHA-1", new TextEncoder().encode(input));
-	const bytes = new Uint8Array(digest);
-	let out = "";
-	for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
-	return out;
 }
 
 // ---------- credential_process ----------

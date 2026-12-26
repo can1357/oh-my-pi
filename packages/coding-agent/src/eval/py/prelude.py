@@ -127,12 +127,26 @@ if "__omp_prelude_loaded__" not in globals():
     def write(path: str | Path, content: str) -> Path | str:
         """Write file contents (create parents). `scheme://` paths without an on-disk root go through the write tool."""
         if _should_delegate_read(path):
-            _bridge_call("write", {"path": path, "content": content})
+            result = _bridge_call("write", {"path": path, "content": content})
+            # A failed write (an agent that cannot take the message, a read-only scheme) is a result, not a raise.
+            if isinstance(result, dict) and result.get("isError"):
+                raise RuntimeError(f"write() to {path} failed: {result.get('text', '')}")
             _emit_status("write", path=str(path), chars=len(content))
             return path
         p = _resolve_omp_path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8", newline="")
+        if _tool_bridge_available():
+            # The host writes it (`eval/write-bridge.ts`) so the session's change journal records it.
+            try:
+                _bridge_call("__write__", {"path": os.path.abspath(p), "content": content})
+            except RuntimeError as exc:
+                # An interrupted cell's bridge rejects new calls; cleanup code (`finally:`) still writes.
+                if "eval cell was interrupted" not in str(exc):
+                    raise
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8", newline="")
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="")
         _emit_status("write", path=str(p), chars=len(content))
         return p
 
@@ -397,6 +411,15 @@ if "__omp_prelude_loaded__" not in globals():
             raise RuntimeError("tool bridge is unavailable in this kernel")
         return (base.rstrip("/"), token, session)
 
+    def _tool_bridge_available() -> bool:
+        """Whether this kernel runs under a host session with an executing cell (`_bridge_call` can reach it)."""
+        try:
+            _tool_proxy_from_env()
+        except RuntimeError:
+            return False
+        getter = globals().get("__omp_current_run_id__")
+        return not callable(getter) or bool(getter())
+
     import urllib.error, urllib.request
 
     # urllib discovers environment and macOS SystemConfiguration proxies. This
@@ -477,6 +500,24 @@ if "__omp_prelude_loaded__" not in globals():
         )
         return _surface_bridged_tool_images(value)
 
+    class _ToolResult(dict):
+        """A bridged tool's result: a dict whose keys also read as attributes (`r.text`, `r["text"]`)."""
+
+        __slots__ = ()
+
+        @property
+        def isError(self) -> bool:
+            """The host sets the key only on a failed result."""
+            return self.get("isError", False)
+
+        def __getattr__(self, name: str):
+            try:
+                return self[name]
+            except KeyError:
+                raise AttributeError(
+                    f"tool result has no {name!r}; it has: {', '.join(self)}"
+                ) from None
+
     class _ToolCallable:
         """Invokes one host-side tool via the loopback HTTP bridge."""
 
@@ -500,8 +541,10 @@ if "__omp_prelude_loaded__" not in globals():
                 raise TypeError(
                     f"tool.{self._name}(...) expects a dict of arguments or a FREEFORM tool's raw text (got {type(args).__name__})"
                 )
-            value = await _omp_asyncio.to_thread(_bridge_call, self._name, merged)
-            return _surface_bridged_tool_images(value)
+            value = _surface_bridged_tool_images(
+                await _omp_asyncio.to_thread(_bridge_call, self._name, merged)
+            )
+            return _ToolResult(value) if isinstance(value, dict) else value
 
     def _annotation_schema(annotation) -> dict:
         """Map supported Python annotations to JSON Schema."""
@@ -678,13 +721,15 @@ if "__omp_prelude_loaded__" not in globals():
             )
 
     tool = _ToolProxy()
+    # OpenAI models are trained on `functions.<name>(...)` calls and write them unprompted.
+    functions = tool
 
     _HANDLE_UNSET = object()
 
     class _Handle:
         """Shared process-local agent/completion handle behavior."""
 
-        __slots__ = ("id", "_schema", "_result")
+        __slots__ = ("id", "_schema", "_result", "_error")
 
         kind = ""
 
@@ -692,6 +737,7 @@ if "__omp_prelude_loaded__" not in globals():
             self.id = id
             self._schema = schema
             self._result = _HANDLE_UNSET
+            self._error = _HANDLE_UNSET
 
         @property
         def status(self):
@@ -705,6 +751,8 @@ if "__omp_prelude_loaded__" not in globals():
             return self.status != "running"
 
         def wait(self, timeout=None):
+            if self._error is not _HANDLE_UNSET:
+                raise self._error
             if self._result is not _HANDLE_UNSET:
                 return self._result
             return wait([self], timeout=timeout)[0]
@@ -766,21 +814,33 @@ if "__omp_prelude_loaded__" not in globals():
             return f"<completion {self.id}>"
 
     def _handle_value(handle, snapshot):
-        status = snapshot.get("status") if isinstance(snapshot, dict) else "failed"
+        is_dict = isinstance(snapshot, dict)
+        raw_status = snapshot.get("status") if is_dict else None
+        status = raw_status if raw_status is not None else "failed"
         if status == "running":
             raise TimeoutError(f"{handle.kind} handle {handle.id} is still running")
         if status in ("failed", "cancelled"):
             message = (
                 snapshot.get("error")
-                if isinstance(snapshot, dict)
+                if is_dict
                 else f"{handle.kind} handle {handle.id} failed"
             )
-            raise RuntimeError(message or f"{handle.kind} handle {handle.id} failed")
-        if isinstance(snapshot, dict) and "data" in snapshot:
+            error = RuntimeError(message or f"{handle.kind} handle {handle.id} failed")
+            if raw_status in ("failed", "cancelled") and not snapshot.get("unresolved"):
+                handle._error = error
+            raise error
+        if is_dict and "data" in snapshot:
             value = snapshot["data"]
         else:
-            text = snapshot.get("text", "") if isinstance(snapshot, dict) else ""
-            value = json.loads(text) if handle._schema is not None else text
+            text = snapshot.get("text", "") if is_dict else ""
+            if handle._schema is not None:
+                try:
+                    value = json.loads(text)
+                except Exception as error:
+                    handle._error = error
+                    raise
+            else:
+                value = text
         handle._result = value
         return value
 
@@ -803,17 +863,24 @@ if "__omp_prelude_loaded__" not in globals():
         pending = []
         pending_indexes = []
         for index, handle in enumerate(items):
-            if handle._result is _HANDLE_UNSET:
+            if handle._error is not _HANDLE_UNSET:
+                results[index] = handle._error
+            elif handle._result is not _HANDLE_UNSET:
+                results[index] = handle._result
+            else:
                 pending.append({"kind": handle.kind, "id": handle.id})
                 pending_indexes.append(index)
-            else:
-                results[index] = handle._result
         if pending:
             args = {"items": pending}
             if timeout is not None:
                 args["timeoutMs"] = max(0, float(timeout) * 1000)
+            if not raise_errors:
+                args["raiseErrors"] = False
             response = _bridge_call("__wait__", args)
             snapshots = response.get("items", []) if isinstance(response, dict) else []
+            if len(snapshots) != len(pending):
+                raise RuntimeError("wait() returned an incomplete handle result")
+            timeout_error = None
             for index, handle, snapshot in zip(
                 pending_indexes,
                 (items[index] for index in pending_indexes),
@@ -821,13 +888,16 @@ if "__omp_prelude_loaded__" not in globals():
             ):
                 try:
                     results[index] = _handle_value(handle, snapshot)
-                except RuntimeError as error:
+                except TimeoutError as error:
+                    if timeout_error is None:
+                        timeout_error = error
+                except Exception as error:
                     results[index] = error
-            if len(snapshots) != len(pending):
-                raise RuntimeError("wait() returned an incomplete handle result")
+            if timeout_error is not None:
+                raise timeout_error
         if raise_errors:
             for result in results:
-                if isinstance(result, RuntimeError):
+                if isinstance(result, Exception):
                     raise result
         return results
 
@@ -1088,7 +1158,7 @@ if "__omp_prelude_loaded__" not in globals():
         def __repr__(self):
             return f"<workpool {self.name} ({self.agent}) {self.limit} agents>"
 
-    def workpool(agent=None, *, name=None, context=None, tools=None, model=None):
+    def workpool(agent=None, *, name=None, context=None, tools=None, model=None, fresh_agents=None):
         """Create a pool of keep-alive subagents."""
         args = {"op": "create"}
         if agent is not None:
@@ -1101,6 +1171,8 @@ if "__omp_prelude_loaded__" not in globals():
             args["tools"] = list(tools)
         if model is not None:
             args["model"] = model
+        if fresh_agents is not None:
+            args["freshAgents"] = fresh_agents
         result = _bridge_call("__workpool__", args)
         if not isinstance(result, dict) or not isinstance(result.get("name"), str):
             raise RuntimeError("workpool() did not return a pool")

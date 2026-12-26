@@ -11,40 +11,12 @@
  * - `hud`: one row, `☑ 4/13` and the active item.
  * - `reminder`: the open items, each on a row, after the note.
  */
+import { romanNumeral } from "@oh-my-pi/pi-utils/format";
 import type { TspChecklistItem, TspChecklistPhase, TspChecklistProps, TspSpan } from "@oh-my-pi/pi-wire";
 import type { Theme } from "../../theme/contract";
 import { truncate, visibleWidth, wrap } from "../../text/width";
 import { definePainter, EMPTY_BLOCK } from "../paint";
 import { styledText } from "./layout";
-
-const ROMAN: readonly [number, string][] = [
-	[1000, "M"],
-	[900, "CM"],
-	[500, "D"],
-	[400, "CD"],
-	[100, "C"],
-	[90, "XC"],
-	[50, "L"],
-	[40, "XL"],
-	[10, "X"],
-	[9, "IX"],
-	[5, "V"],
-	[4, "IV"],
-	[1, "I"],
-];
-
-/** `n` (1-based) as a roman numeral. */
-export function romanNumeral(n: number): string {
-	let out = "";
-	let rest = n;
-	for (const [value, symbol] of ROMAN) {
-		while (rest >= value) {
-			out += symbol;
-			rest -= value;
-		}
-	}
-	return out;
-}
 
 /** Whether an item counts as closed (done or dropped). */
 export function isClosedItem(item: TspChecklistItem): boolean {

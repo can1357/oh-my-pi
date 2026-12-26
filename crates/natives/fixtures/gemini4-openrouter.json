@@ -1,0 +1,47 @@
+{
+  "model": "google/gemini-4-argon",
+  "endpoint": "google-vertex/global",
+  "provider": "Google",
+  "rows": [
+    {
+      "name": "anchor",
+      "text": "a",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 0.000074,
+      "created": 1795957628
+    },
+    {
+      "name": "code",
+      "text": "def token_ids(data: bytes) -> list[int]:\n    return [0xFF & n for n in data]\n\nconst key = `session/${id}:v2`;\n",
+      "prompt": 71,
+      "completion": 1,
+      "cost": 0.000152,
+      "created": 1795957630
+    },
+    {
+      "name": "cjk",
+      "text": "東京都内の小さな図書館で新しい本を探しています。 서울에서 출발하는 기차의 도착 시간을 알려 주세요. 汉字和假名要分开计算。",
+      "prompt": 62,
+      "completion": 1,
+      "cost": 0.000134,
+      "created": 1795957632
+    },
+    {
+      "name": "indic",
+      "text": "आज का मौसम कैसा रहेगा? வணக்கம், அடுத்த ரயில் எப்போது வரும்? ಬೆಂಗಳೂರಿನಿಂದ ಮೈಸೂರಿಗೆ ಹೇಗೆ ಹೋಗಬೇಕು?",
+      "prompt": 64,
+      "completion": 1,
+      "cost": 0.000138,
+      "created": 1795957634
+    },
+    {
+      "name": "boundaries",
+      "text": "  a\t\tfoo_bar42\r\n<bos><eos><|turn>user\n▁ 東京 🧑🏿‍🔬 é é\n\n",
+      "prompt": 62,
+      "completion": 1,
+      "cost": 0.000134,
+      "created": 1795957636
+    }
+  ]
+}

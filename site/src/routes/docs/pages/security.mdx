@@ -1,0 +1,217 @@
+---
+group: Safety & privacy
+slug: security
+title: Security scans
+lede: Run a read-only vulnerability review of your repository in the background, then read, check, and export its findings.
+---
+
+A security scan is a review that looks only for vulnerabilities: input an attacker controls, a path it can take, and the damage it can do. It runs as a background job, never edits your code, and stores its findings so you can inspect and compare them later.
+
+Use it before a release, after changes to authentication or permissions, or on code that parses untrusted input. For general code quality, use [code review](/docs/review) instead. A clean scan is not proof that the code is safe.
+
+## Before you start
+
+Security scans are off by default, because a scan sends repository content to your model provider and uses your quota. Turn them on:
+
+```sh
+omp config set security.enabled true
+```
+
+A scan also needs three things:
+
+- **A Git repository.** Run omp inside one.
+- **An active model.** The scan uses the model your session has selected.
+- **A sign-in, not an API key.** The model's provider must be connected through `/login` with an account sign-in. An API key is not accepted. For example, a ChatGPT subscription works through the `openai-codex` provider; the API-key `openai` provider does not.
+
+If you have several accounts for the provider, run `/session pin` before you scan to choose which one the scan uses.
+
+## Run a scan
+
+Scan the whole repository:
+
+```text
+/security scan
+```
+
+omp answers with a scan ID and an operation ID:
+
+```text
+Security scan secscan_… started as <operation-id>.
+```
+
+The scan runs in the background. Keep working in the session while it runs.
+
+You can also ask in plain language: "Run a security scan of `src/auth` and tell me when it finishes."
+
+## Scope the scan
+
+Add options to `/security scan` to review less than the whole repository. All paths are relative to the repository root, even when you started omp in a subfolder.
+
+| You want to review | Command |
+| --- | --- |
+| The whole repository | `/security scan` |
+| Some folders or files | `/security scan --path src/auth --path src/session` |
+| Everything except some paths | `/security scan --exclude vendor --exclude dist` |
+| The change between two revisions | `/security scan --diff origin/main HEAD` |
+| Your current checkout, with uncommitted and untracked files | `/security scan --working-tree` |
+
+`--path` and `--exclude` can be repeated, and they also narrow a `--diff` or `--working-tree` scan. An exclusion wins over an inclusion.
+
+| Option | What it does |
+| --- | --- |
+| `--path <path>` | Review only this file or folder. |
+| `--exclude <path>` | Leave this file or folder out. |
+| `--diff <base> <head>` | Review the change from `<base>` to `<head>`. |
+| `--working-tree` | Review the checkout as it is now. |
+| `--knowledge-base <file>` | Give the reviewer a threat model, security policy, or architecture note to read. Repeatable. |
+| `--output <dir>` | Also write the results to this folder. It must be empty and outside the repository. |
+| `--archive-existing` | With `--output`, move an existing non-empty folder aside instead of failing. |
+
+> **Note:** A scope limits what is reviewed and reported. It is not a privacy boundary. The reviewer may read nearby code to follow a call path, so do not scan a checkout that holds material your provider may not see.
+
+### Check the scope before you start
+
+`/security plan` takes the same options but does not start the review. It checks the scope and freezes it:
+
+```text
+/security plan --path src/auth --knowledge-base SECURITY.md
+```
+
+```text
+Security plan secplan_… is ready. Fingerprint: ….
+```
+
+Start that exact plan later with its ID:
+
+```text
+/security scan secplan_…
+```
+
+A plan pins the files, the model, and the account it was made with. If any of them changed since, the plan is stale and omp refuses to start it. Make a new plan.
+
+## Follow a running scan
+
+| Command | Effect |
+| --- | --- |
+| `/security status` | Show every scan operation omp knows about |
+| `/security status <operation-id>` | Show one operation: its phase, times, finding count so far, and any error |
+| `/security cancel <operation-id>` | Ask a running scan to stop |
+
+A scan moves through the phases `queued`, `preparing`, `reviewing`, and `publishing`, and ends as `completed`, `partial`, `cancelled`, or `failed`. A `partial` scan ended without publishing full results; do not treat it as a clean result.
+
+Cancelling takes a moment. Check `/security status` until the phase reads `cancelled`.
+
+## Read the results
+
+Results are stored per project. List the scans, then open one:
+
+```text
+/security scans
+/security show <scan-id>
+```
+
+`/security scans` prints one line per scan with its ID, status, and number of findings. From there, open the part you need:
+
+| Command | Shows |
+| --- | --- |
+| `/security show security://scans/<scan-id>/findings` | Every finding with its severity and title |
+| `/security show security://scans/<scan-id>/findings/<finding-id>` | One finding: where it is, the evidence, and how to fix it |
+| `/security show security://scans/<scan-id>/report` | The full written report |
+| `/security show security://scans/<scan-id>/coverage` | What was reviewed, what was skipped, and open questions |
+
+Severity is one of `critical`, `high`, `medium`, `low`, or `informational`.
+
+Read the coverage as well as the findings. A scan with few findings and thin coverage has told you little.
+
+You can also ask omp about the results: "Explain finding `<finding-id>` from the last security scan and show me the code."
+
+## Check and track findings
+
+A finding is a claim made by a model. Check it before you act on it.
+
+`/security validate` asks your current session to re-read the cited code, without changing it, and record whether the finding holds:
+
+```text
+/security validate <scan-id> <finding-id>
+```
+
+The finding is then marked `validated`, `rejected`, or `partial`, or `error` when the check itself failed. A finding nobody has checked is `unvalidated`.
+
+Record what you decided to do about a finding with `/security disposition`:
+
+```text
+/security disposition <scan-id> <finding-id> false_positive "Input cannot cross the authenticated boundary"
+/security disposition <scan-id> <finding-id> fixed "Patched in the archive extraction path"
+```
+
+The dispositions are `open`, `false_positive`, `accepted_risk`, `fixed`, and `wont_fix`. Every one except `open` needs a reason.
+
+After you fix things, scan the same scope again and compare:
+
+```text
+/security compare <before-scan-id> <after-scan-id>
+```
+
+The comparison lists which findings are unchanged, new, and resolved.
+
+## Export and import
+
+Export a scan to share it or to feed another tool:
+
+```text
+/security export <scan-id> --output artifacts/results.sarif --format sarif
+/security export <scan-id> --output artifacts/security-report.md --format report
+```
+
+| Format | Contents |
+| --- | --- |
+| `bundle` (default) | Everything in one JSON file |
+| `sarif` | SARIF, for code scanning tools |
+| `report` | The written report as Markdown |
+
+Import results from another scanner to keep them alongside your own:
+
+```text
+/security import artifacts/results.sarif
+```
+
+`/security import` accepts a SARIF file or a Codex Security result folder.
+
+## Use Codex Security cloud scans
+
+If your ChatGPT account has Codex Security, omp can start its cloud scans and pull their findings into the same store. This is a separate service with its own allowance. omp never falls back from one to the other.
+
+| Command | Effect |
+| --- | --- |
+| `/security cloud scans` | List the cloud scan configurations for your account |
+| `/security cloud start --repo-id <id> --repo-url <url> --environment <id> --lookback <days>` | Start a cloud scan. This uses your cloud scan allowance. |
+| `/security cloud status <configuration-id>` | Show its progress |
+| `/security cloud pull <configuration-id>` | Import its findings into this project |
+
+`--lookback all` scans the full history. A pull works only in a checkout whose `origin` remote matches the repository of the cloud scan.
+
+## What a scan can and cannot do
+
+- **It reads, it does not write.** The scan session can search and read the repository and nothing else. It runs no shell commands, loads no extensions or MCP servers, and does not edit files.
+- **It stays on one model and one account.** A scan does not switch models or accounts when one fails. It fails instead.
+- **It does not survive a restart.** If omp exits while a scan runs, the scan is marked `failed`. Start a new one.
+- **Findings are sensitive.** Reports describe how to attack your code. Protect exported files, and remember that turning `security.enabled` off does not delete stored scans.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| **Security is disabled. Enable security.enabled before using /security.** | Run `omp config set security.enabled true`. |
+| `Security: Security scans require a Git repository` | Start omp inside a Git repository. |
+| `Security: Security scan preflight requires an active model` | Pick a model with `/model`. |
+| `Security: Security scans require a stored OAuth account for <provider>` | Sign in to that provider with `/login`. An API key is not enough. Or switch to a model from a provider you are signed in to. |
+| `Security: Security output directory must be outside the scanned repository` | Point `--output` at a folder outside the repository. |
+| A plan will not start | The files, model, or account changed after planning. Run `/security plan` again. |
+| **No security scans are stored for this project.** | No scan has finished or been imported here. Check `/security status` for a running one. |
+
+## Related
+
+- [Code review](/docs/review): review changes for correctness and quality
+- [What leaves your machine](/docs/privacy): what a scan sends to your provider
+- [Providers](/docs/providers): sign in to a provider
+- [Tool approvals](/docs/approvals): control what omp may run in normal sessions

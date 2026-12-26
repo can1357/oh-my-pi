@@ -1,4 +1,5 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import {
 	ALIBABA_TOKEN_PLAN_CN_BASE_URL,
 	parseAlibabaTokenPlanCredential,
@@ -12,12 +13,11 @@ import type {
 	UsageReport,
 } from "../usage";
 import { isRecord } from "../utils";
+import { alibabaTokenPlanCookieError } from "../utils/alibaba-token-plan-cookie";
 import { HOUR_MS, parsePositiveTimestamp, WEEK_MS } from "./shared";
 
 const PROVIDER = "alibaba-token-plan";
 const USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage";
-const BROWSER_USER_AGENT =
-	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const INTERNATIONAL_CONSOLE = {
 	origin: "https://home.qwencloud.com",
 	dashboardUrl: "https://home.qwencloud.com/billing/subscription/token-plan-individual",
@@ -128,6 +128,15 @@ async function fetchAlibabaTokenPlanUsage(
 	const credential = parseAlibabaTokenPlanCredential(params.credential.apiKey);
 	if (!credential?.cookie) return null;
 	const cookie = credential.cookie;
+	const cookieError = alibabaTokenPlanCookieError(cookie);
+	if (cookieError) {
+		ctx.logger?.warn("Alibaba Token Plan usage skipped: invalid stored Cookie", {
+			provider: PROVIDER,
+			reason: cookieError,
+			action: "Run /login alibaba-token-plan again with the complete Cookie value.",
+		});
+		return null;
+	}
 	const isChina = credential.baseUrl === ALIBABA_TOKEN_PLAN_CN_BASE_URL;
 	const consoleConfig = isChina ? CHINA_CONSOLE : INTERNATIONAL_CONSOLE;
 
@@ -139,7 +148,7 @@ async function fetchAlibabaTokenPlanUsage(
 					: "application/json, text/plain, */*",
 				Cookie: cookie,
 				Referer: `${consoleConfig.origin}/`,
-				"User-Agent": BROWSER_USER_AGENT,
+				"User-Agent": chromeUserAgent("macos"),
 			},
 			redirect: "manual",
 			signal: params.signal,
@@ -178,7 +187,7 @@ async function fetchAlibabaTokenPlanUsage(
 			Cookie: cookie,
 			Origin: consoleConfig.origin,
 			Referer: consoleConfig.dashboardUrl,
-			"User-Agent": BROWSER_USER_AGENT,
+			"User-Agent": chromeUserAgent("macos"),
 			"X-Requested-With": "XMLHttpRequest",
 		};
 		if (csrf) {

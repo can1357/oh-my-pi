@@ -11,12 +11,20 @@ import type { ToolSession } from "../../src/tools";
  * creating a junk `local:` directory under the cwd instead of landing where `read local://x.md` resolves.
  */
 function helpersIn(cwd: string, roots: Record<string, string>) {
-	return createHelpers({ cwd: () => cwd, env: new Map(), localRoots: () => roots, emitStatus: () => {} });
+	return createHelpers({
+		cwd: () => cwd,
+		env: new Map(),
+		localRoots: () => roots,
+		writeText: async (file, text) => {
+			await Bun.write(file, text);
+		},
+		emitStatus: () => {},
+	});
 }
 
 describe("eval js helpers internal-url resolution", () => {
 	it("writes and reads local:// under the injected root, plain paths against the cwd", async () => {
-		using tmp = TempDir.createSync("@eval-helpers-local-");
+		using tmp = TempDir.createSync("eval-helpers-local-");
 		const root = path.join(tmp.path(), "local");
 		const helpers = helpersIn(tmp.path(), { local: root });
 
@@ -31,7 +39,7 @@ describe("eval js helpers internal-url resolution", () => {
 	});
 
 	it("rejects traversal and schemes without an injected root", async () => {
-		using tmp = TempDir.createSync("@eval-helpers-guard-");
+		using tmp = TempDir.createSync("eval-helpers-guard-");
 		const helpers = helpersIn(tmp.path(), { local: path.join(tmp.path(), "local") });
 		await expect(helpers.writeFile("local://../escape.md", "x")).rejects.toThrow(/traversal|escapes/i);
 		await expect(helpers.writeFile("memory://x.md", "x")).rejects.toThrow(/not supported/i);
@@ -39,7 +47,7 @@ describe("eval js helpers internal-url resolution", () => {
 	});
 
 	it("reads a spill local://<N>.log as its file's full text, with offset/limit selecting lines", async () => {
-		using tmp = TempDir.createSync("@eval-helpers-spill-");
+		using tmp = TempDir.createSync("eval-helpers-spill-");
 		const root = path.join(tmp.path(), "local");
 		const wide = "v".repeat(14_430);
 		await Bun.write(path.join(root, "12.log"), `${wide}\nsecond\nthird\n`);
@@ -52,7 +60,7 @@ describe("eval js helpers internal-url resolution", () => {
 	});
 
 	it("serves a session's spills from the local:// root its artifacts dir implies", async () => {
-		using tmp = TempDir.createSync("@eval-helpers-session-spills-");
+		using tmp = TempDir.createSync("eval-helpers-session-spills-");
 		await Bun.write(path.join(tmp.path(), "local", "12.log"), "spill text");
 		const session = { cwd: tmp.path(), getArtifactsDir: () => tmp.path() } as unknown as ToolSession;
 		expect(await helpersIn(tmp.path(), resolveEvalUrlRoots(session)).read("local://12.log")).toBe("spill text");

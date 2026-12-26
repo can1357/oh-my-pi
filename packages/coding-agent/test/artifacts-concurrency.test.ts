@@ -9,7 +9,7 @@ async function read(manager: ArtifactManager, id: string): Promise<string> {
 }
 
 it.each([[false], [true]])("first-use races keep spill IDs and content distinct (preseeded: %s)", async seeded => {
-	using dir = TempDir.createSync("@omp-artifacts-");
+	using dir = TempDir.createSync("omp-artifacts-");
 	const root = dir.join("local");
 	const old = seeded ? await new ArtifactManager(root, null).save("old") : undefined;
 	const manager = new ArtifactManager(root, null);
@@ -21,7 +21,7 @@ it.each([[false], [true]])("first-use races keep spill IDs and content distinct 
 });
 
 it("does not clobber a model-written spill name created after scanning", async () => {
-	using dir = TempDir.createSync("@omp-artifacts-");
+	using dir = TempDir.createSync("omp-artifacts-");
 	const manager = new ArtifactManager(dir.path(), null);
 	const first = await manager.save("first");
 	const occupied = String(Number(first) + 1);

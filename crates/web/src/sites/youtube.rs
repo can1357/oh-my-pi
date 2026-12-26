@@ -304,7 +304,7 @@ mod tests {
 
 	const ID: &str = "abcdefghijk";
 	const VIDEO: &str = "https://www.youtube.com/watch?v=abcdefghijk";
-	const PARALLEL: &str = "https://parallel.test/v1beta/extract";
+	const PARALLEL: &str = "https://parallel.test/v1/extract";
 
 	fn configure_parallel(setup: &mut Setup, preference: &str) {
 		setup.remote.push(remote::Backend {
@@ -327,7 +327,14 @@ mod tests {
 			assert_eq!((request.method, request.url.as_str()), ("POST", PARALLEL));
 			assert!(request.headers.iter().any(|(k, v)| k == "x-api-key" && v == "parallel-token"));
 			let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
-			assert_eq!(body, json!({ "urls": [VIDEO], "objective": "Extract the main content of this YouTube video page", "excerpts": true, "full_content": false }));
+			assert_eq!(
+				body,
+				json!({
+					"urls": [VIDEO],
+					"objective": "Extract the main content of this YouTube video page",
+					"advanced_settings": { "full_content": false },
+				})
+			);
 			Fetched::json(&json!({ "results": [{ "url": VIDEO, "excerpts": [first, "Another paragraph."], "full_content": "Not preferred." }] }))
 		}).unwrap();
 		assert_eq!(count, 1);

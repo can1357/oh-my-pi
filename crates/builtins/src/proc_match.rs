@@ -21,6 +21,7 @@ use std::{
 use crate::{
 	host::{INTERRUPTED_EXIT_CODE, ProcContext, ShellPaths},
 	proc_select::{parse_group_list, parse_i32_list, parse_terminal_list, parse_user_list},
+	proc_pattern::ProcPattern,
 	proc_snapshot,
 	stdio::Source,
 };
@@ -35,7 +36,10 @@ pub(crate) enum ProcMatchMode {
 
 #[derive(Default)]
 struct ProcMatchOptions {
-	patterns:          Vec<String>,
+	/// The pattern operands joined with spaces: `pkill -f bun test` means
+	/// `'bun test'`, not BSD's `bun` or `test`, which signals far more than an
+	/// unquoted phrase intends.
+	pattern:           Option<String>,
 	full:              bool,
 	exact:             bool,
 	ignore_case:       bool,
@@ -107,7 +111,7 @@ pub(crate) fn run<'a>(
 				return Ok(INTERRUPTED_EXIT_CODE);
 			}
 
-			let (processes, host) = match select_processes(&mut options) {
+			let (processes, host) = match select_processes(mode, &mut options) {
 				Ok(selected) => selected,
 				Err(message) => {
 					writeln!(context.stderr(), "{command_name}: {message}")?;
@@ -134,7 +138,12 @@ pub(crate) fn run<'a>(
 							let line = if options.list_full
 								|| (cfg!(target_os = "macos") && options.list_name && options.full)
 							{
-								format!("{} {}", process.pid(), process.args().join(" "))
+								let command_line = full_subject(
+									&process.args(),
+									|| process.command_name(),
+									|| process.state() == 'Z',
+								);
+								format!("{} {command_line}", process.pid())
 							} else if options.list_name {
 								format!("{} {}", process.pid(), process.command_name())
 							} else {
@@ -749,7 +758,13 @@ fn parse_proc_match_args(
 			index += 1;
 			continue;
 		}
-		options.patterns.push(arg.clone());
+		match &mut options.pattern {
+			Some(pattern) => {
+				pattern.push(' ');
+				pattern.push_str(arg);
+			},
+			None => options.pattern = Some(arg.clone()),
+		}
 		index += 1;
 	}
 
@@ -825,10 +840,7 @@ fn validate_proc_match_options(
 	mode: ProcMatchMode,
 	options: &ProcMatchOptions,
 ) -> std::result::Result<(), (u8, String)> {
-	if !cfg!(target_os = "macos") && options.patterns.len() > 1 {
-		return Err((2, "only one pattern can be provided".to_string()));
-	}
-	if options.patterns.is_empty() && !has_proc_selectors(options) {
+	if options.pattern.is_none() && !has_proc_selectors(options) {
 		return Err((2, "no matching criteria specified".to_string()));
 	}
 	if options.invert && (options.newest || options.oldest) {
@@ -836,6 +848,10 @@ fn validate_proc_match_options(
 	}
 	if options.newest && options.oldest {
 		return Err((2, "-n and -o are mutually exclusive".to_string()));
+	}
+	// An inverted `pkill` signals every process its criteria miss: nearly all of them.
+	if mode == ProcMatchMode::Kill && options.invert && options.signal != 0 {
+		return Err((2, "refusing -v: it signals every process the criteria miss".to_string()));
 	}
 	if mode != ProcMatchMode::Grep
 		&& (options.list_name || options.list_full || options.delimiter != "\n")
@@ -858,15 +874,100 @@ fn has_proc_selectors(options: &ProcMatchOptions) -> bool {
 		|| !options.states.is_empty()
 }
 
+/// The text `-f` matches and `pgrep -a` prints: the command line, joined by
+/// spaces. A command line of only empty arguments counts as none. A zombie, a kernel thread, or a process in the middle of `exec` or
+/// of its exit has an empty one, and goes by its name as the system tools write
+/// it: `[name]`, or `[name] <defunct>` for a zombie, on Linux (procps-ng);
+/// `name` on macOS; the command line as is on Windows.
+fn full_subject(
+	args: &[String],
+	name: impl FnOnce() -> String,
+	zombie: impl FnOnce() -> bool,
+) -> String {
+	if args.iter().any(|arg| !arg.is_empty()) || cfg!(target_os = "windows") {
+		args.join(" ")
+	} else if cfg!(target_os = "macos") {
+		name()
+	} else if zombie() {
+		format!("[{}] <defunct>", name())
+	} else {
+		format!("[{}]", name())
+	}
+}
+
+/// Compiles the pattern, if any.
+///
+/// # Errors
+/// The message for a pattern the C library rejects.
+fn compile_pattern(options: &ProcMatchOptions) -> std::result::Result<Option<ProcPattern>, String> {
+	options
+		.pattern
+		.as_deref()
+		.map(|pattern| {
+			ProcPattern::new(pattern, options.ignore_case, options.exact).map_err(|err| {
+				if cfg!(target_os = "macos") {
+					format!("Cannot compile regular expression `{pattern}' ({err})")
+				} else {
+					format!("invalid regular expression: {err}")
+				}
+			})
+		})
+		.transpose()
+}
+
+/// Most processes one `pkill` signals; a larger selection is refused ([`kill_refusal`]).
+const KILL_CAP: usize = 32;
+
+/// Why `pkill` refuses to signal its selection, if it does.
+///
+/// `targets` counts the selected processes it may signal, `spared` the
+/// unselected ones; omp's own process chain counts as neither, since `pkill`
+/// never signals it, and neither does a zombie or, under `-f`, a process
+/// without a command line ([`guard_counts`]). Refused: more than
+/// [`KILL_CAP`] targets, or more than one target and none spared. That
+/// selection is every process this shell may signal, which no criteria mean
+/// (`pkill -f 'a||b'` on glibc, `pkill -f .`, `pkill -u $USER`); the `kill`
+/// builtin refuses `kill -1` the same way.
+fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
+	if targets > KILL_CAP {
+		return Some(format!(
+			"refusing to signal {targets} processes (more than {KILL_CAP}); narrow the criteria or \
+			 signal exact PIDs"
+		));
+	}
+	(targets > 1 && spared == 0).then(|| {
+		format!(
+			"refusing to signal every process this shell may signal ({targets}); narrow the criteria \
+			 or signal exact PIDs"
+		)
+	})
+}
+
+/// Whether [`kill_refusal`] counts a process this shell may signal, from
+/// whether it is a zombie and the arguments `-f` reads of it (`None` when `-f`
+/// is not given).
+///
+/// A zombie has exited, so no signal has an effect on it. Under `-f` a process
+/// with no argument that is not empty (a zombie, a process in the middle of
+/// `exec` or of its exit, a Linux kernel thread, a Windows process whose
+/// command line reads as empty) has no command line for the pattern to check,
+/// so whether `-f` selects it says nothing of what the criteria spare.
+fn guard_counts(zombie: bool, args: Option<&[String]>) -> bool {
+	!zombie && args.is_none_or(|args| args.iter().any(|arg| !arg.is_empty()))
+}
+
 /// Selects the processes matching `options`, and resolves the host chain from the
-/// same process-table snapshot.
+/// same process-table snapshot. `pkill` with a real signal (not `-0`) refuses a
+/// selection [`kill_refusal`] names.
 ///
 /// Both come from one `ProcInfo::all()`: `pkill` needs the chain to decide what it
 /// may signal, and taking a second snapshot for it would walk the whole table
 /// again.
 fn select_processes(
+	mode: ProcMatchMode,
 	options: &mut ProcMatchOptions,
 ) -> std::result::Result<(Vec<proc_snapshot::ProcInfo>, proc_snapshot::HostProcesses), String> {
+	let pattern = compile_pattern(options)?;
 	let all = proc_snapshot::ProcInfo::all();
 	let host = proc_snapshot::HostProcesses::resolve_in(&all);
 	let host_pid = std::process::id() as i32;
@@ -908,40 +1009,34 @@ fn select_processes(
 			current = by_pid.get(&pid).copied().flatten();
 		}
 	}
-	let regex = if options.patterns.is_empty() {
-		None
-	} else {
-		let source = options
-			.patterns
-			.iter()
-			.map(|pattern| {
-				if options.exact {
-					format!("^(?:{pattern})$")
-				} else {
-					format!("(?:{pattern})")
-				}
-			})
-			.collect::<Vec<_>>()
-			.join("|");
-		Some(
-			regex::RegexBuilder::new(&source)
-				.case_insensitive(options.ignore_case)
-				.build()
-				.map_err(|err| format!("invalid regular expression: {err}"))?,
-		)
+	// `kill(2)` lets root signal anyone, and anyone a process whose real uid is
+	// its own real or effective uid.
+	#[cfg(unix)]
+	let may_signal = {
+		let (uid, euid) = (nix::unistd::getuid().as_raw(), nix::unistd::geteuid().as_raw());
+		move |process: &proc_snapshot::ProcInfo| {
+			euid == 0 || process.real_user_id().is_some_and(|owner| owner == uid || owner == euid)
+		}
 	};
+	#[cfg(not(unix))]
+	let may_signal = |_: &proc_snapshot::ProcInfo| true;
+	let guard = mode == ProcMatchMode::Kill && options.signal != 0;
+	let mut spared = 0;
 	let mut selected = Vec::new();
 	for process in all {
 		if forbidden.contains(&process.pid()) {
 			continue;
 		}
-		let pattern_matches = regex.as_ref().is_none_or(|regex| {
-			let subject = if options.full {
-				process.args().join(" ")
-			} else {
-				process.match_name()
+		// Read once under `-f`: both the subject the pattern matches and the guard
+		// ([`guard_counts`]) read these arguments.
+		let args = (options.full && (guard || pattern.is_some())).then(|| process.args());
+		let pattern_matches = pattern.as_ref().is_none_or(|pattern| {
+			let subject = match &args {
+				// A process with no command line is matched by its name ([`full_subject`]).
+				Some(args) => full_subject(args, || process.command_name(), || process.state() == 'Z'),
+				None => process.match_name(),
 			};
-			regex.is_match(&subject)
+			pattern.is_match(&subject)
 		});
 		let selectors_match = (options.parents.is_empty()
 			|| process
@@ -974,17 +1069,29 @@ fn select_processes(
 				.is_none_or(|age| process.age().is_some_and(|process_age| process_age >= age))
 			&& (options.states.is_empty() || options.states.contains(&process.state()));
 		let matches = pattern_matches && selectors_match;
+		let counted = guard
+			&& !host.blocks(process.pid())
+			&& may_signal(&process)
+			&& guard_counts(process.is_zombie(), args.as_deref());
 		if matches != options.invert {
-			selected.push(process);
+			selected.push((process, counted));
+		} else if counted {
+			spared += 1;
 		}
 	}
-	selected.sort_by_key(|process| (process.start_time(), process.pid()));
+	selected.sort_by_key(|(process, _)| (process.start_time(), process.pid()));
 	if options.newest {
 		selected = selected.into_iter().next_back().into_iter().collect();
 	} else if options.oldest {
 		selected.truncate(1);
 	}
-	Ok((selected, host))
+	if guard {
+		let targets = selected.iter().filter(|(_, counted)| *counted).count();
+		if let Some(refusal) = kill_refusal(targets, spared) {
+			return Err(refusal);
+		}
+	}
+	Ok((selected.into_iter().map(|(process, _)| process).collect(), host))
 }
 
 fn parse_states(value: &str, target: &mut HashSet<char>) -> std::result::Result<(), (u8, String)> {
@@ -1008,7 +1115,7 @@ fn write_proc_match_help(
 		ProcMatchMode::Wait => "wait for matching processes",
 	};
 	writeln!(output, "Usage: {name} [options] [pattern ...]")?;
-	writeln!(output, "{action}")?;
+	writeln!(output, "{action}; pattern words join with spaces into one regex")?;
 	writeln!(
 		output,
 		"  -f full command  -x exact  -i ignore case  -v invert  -n newest  -o oldest"
@@ -1033,17 +1140,147 @@ fn write_proc_match_help(
 	Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-	use std::path::PathBuf;
-
 	use super::*;
 
+	#[test]
+	fn refuses_a_selection_of_every_signallable_process() {
+		assert!(kill_refusal(2, 0).is_some());
+		// A lone process is not "every process", even with none spared.
+		assert_eq!(kill_refusal(1, 0), None);
+		assert_eq!(kill_refusal(2, 1), None);
+	}
+
+	#[test]
+	fn the_guard_counts_neither_a_zombie_nor_an_unread_command_line() {
+		// (zombie, the arguments `-f` reads; `None` without `-f`). A zombie has
+		// exited: no signal reaches it, `-f` or not, with arguments or without.
+		assert!(!guard_counts(true, None));
+		assert!(!guard_counts(true, Some(&[])));
+		assert!(!guard_counts(true, Some(&["sleep 5".to_owned()])));
+		// A live process without arguments (in the middle of `exec` or of its
+		// exit, or a kernel thread): under `-f` it has no command line to check;
+		// without `-f` it is counted.
+		assert!(!guard_counts(false, Some(&[])));
+		assert!(guard_counts(false, None));
+		// A live process whose command line reads as empty, as Windows can
+		// report: it has no command line for `-f` to check either.
+		assert!(!guard_counts(false, Some(&[String::new()])));
+		// A live process with arguments, which `-f` checks.
+		assert!(guard_counts(false, Some(&["sleep".to_owned(), "5".to_owned()])));
+	}
+
+	#[cfg(windows)]
 	#[test]
 	fn resolves_msys_drive_alias_pidfiles() {
 		assert_eq!(
 			ShellPaths::with_cwd(r"C:\workspace").resolve("/c/Users/Adam/app.pid"),
-			PathBuf::from(r"C:\Users\Adam\app.pid"),
+			std::path::PathBuf::from(r"C:\Users\Adam\app.pid"),
 		);
+	}
+
+	/// Spawns `true` and returns it once it is a zombie, whose command line is
+	/// empty. Under `-f` a process with no command line is matched, and listed by
+	/// `-a`, as `[name] <defunct>` for a zombie, as procps-ng does.
+	#[cfg(target_os = "linux")]
+	fn spawn_zombie() -> std::process::Child {
+		let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+		let stat = format!("/proc/{}/stat", child.id());
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		let mut state = None;
+		while std::time::Instant::now() < deadline {
+			// The state letter follows the parenthesized name, which may itself hold `)`.
+			state = std::fs::read_to_string(&stat)
+				.ok()
+				.and_then(|text| text.rsplit_once(')')?.1.trim_start().chars().next());
+			if state == Some('Z') {
+				return child;
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		child.wait().expect("reap true");
+		panic!("pid {} did not become a zombie within 10 s (last state {state:?})", child.id());
+	}
+
+	/// Matches only a zombie `true`, `[true] <defunct>`.
+	#[cfg(target_os = "linux")]
+	const ZOMBIE_TRUE: &str = "^.true. .defunct.$";
+
+	#[cfg(all(target_os = "linux", feature = "util.pgrep"))]
+	#[tokio::test]
+	async fn full_matches_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pgrep::PgrepCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let (code, stdout, stderr) =
+			run_proc::<PgrepCommand>(&["pgrep", "-f", "-p", &pid, ZOMBIE_TRUE], None).await;
+		zombie.wait().expect("reap zombie");
+		assert_eq!((code, stdout), (0, format!("{pid}\n")), "{stderr}");
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.pgrep"))]
+	#[tokio::test]
+	async fn list_full_prints_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pgrep::PgrepCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let (code, stdout, stderr) =
+			run_proc::<PgrepCommand>(&["pgrep", "-a", "-f", "-p", &pid, "."], None).await;
+		zombie.wait().expect("reap zombie");
+		assert_eq!((code, stdout), (0, format!("{pid} [true] <defunct>\n")), "{stderr}");
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.pkill"))]
+	#[tokio::test]
+	async fn a_probe_matches_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pkill::PkillCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let (code, _, stderr) =
+			run_proc::<PkillCommand>(&["pkill", "-0", "-f", "-p", &pid, ZOMBIE_TRUE], None).await;
+		zombie.wait().expect("reap zombie");
+		assert_eq!(code, 0, "{stderr}");
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.pidwait"))]
+	#[tokio::test]
+	async fn pidwait_matches_a_zombie_by_its_bracketed_name() {
+		use crate::{host::run_proc, pidwait::PidwaitCommand};
+
+		let mut zombie = spawn_zombie();
+		let pid = zombie.id().to_string();
+		let argv = ["pidwait", "-f", "-p", &pid, ZOMBIE_TRUE];
+		let finished =
+			tokio::time::timeout(Duration::from_secs(5), run_proc::<PidwaitCommand>(&argv, None)).await;
+		zombie.wait().expect("reap zombie");
+		let (code, _, stderr) = finished.expect("pidwait still waiting on the zombie after 5 s");
+		assert_eq!(code, 0, "{stderr}");
+	}
+
+	#[test]
+	fn the_full_subject_names_a_process_without_a_command_line() {
+		// A command line is the subject as is, and the name and state go unread.
+		let subject =
+			full_subject(&["sleep".to_string(), "5".to_string()], || panic!("name read"), || panic!("state read"));
+		assert_eq!(subject, "sleep 5");
+		// No command line: a live process (in the middle of `exec`, or a kernel
+		// thread), then a zombie.
+		let (live, zombie) = if cfg!(target_os = "windows") {
+			("", "")
+		} else if cfg!(target_os = "macos") {
+			("sleep", "true")
+		} else {
+			("[sleep]", "[true] <defunct>")
+		};
+		assert_eq!(full_subject(&[], || "sleep".to_string(), || false), live);
+		assert_eq!(full_subject(&[], || "true".to_string(), || true), zombie);
+		// Only empty arguments count as no command line (Windows keeps them joined).
+		let empty_args = [String::new(), String::new()];
+		let expected = if cfg!(target_os = "windows") { " " } else { live };
+		assert_eq!(full_subject(&empty_args, || "sleep".to_string(), || false), expected);
 	}
 }

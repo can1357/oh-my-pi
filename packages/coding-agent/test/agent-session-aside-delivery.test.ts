@@ -129,7 +129,7 @@ function llmText(message: Context["messages"][number]): string {
 function expectAnnouncedMention(calls: readonly { context: Context }[], text: string): void {
 	expect(calls.length).toBe(2);
 	const texts = calls[1]!.context.messages.map(llmText);
-	const messageIndex = texts.findIndex(candidate => candidate.startsWith(`${text} <model agent="m1"`));
+	const messageIndex = texts.findIndex(candidate => candidate.startsWith(`${text} <MDL id="1" agent="m1"`));
 	const noticeIndexes = texts.flatMap((candidate, index) => (candidate.includes("Now available:") ? [index] : []));
 	expect(messageIndex).toBeGreaterThan(-1);
 	expect(noticeIndexes).toEqual([messageIndex - 1]);
@@ -144,7 +144,7 @@ describe("AgentSession aside delivery", () => {
 	let session: AgentSession | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-aside-delivery-");
+		tempDir = TempDir.createSync("pi-aside-delivery-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		modelRegistry = new ModelRegistry(authStorage);
@@ -296,6 +296,33 @@ describe("AgentSession aside delivery", () => {
 		},
 	);
 
+	it("runs a prompt sent during an IRC wake turn as the next turn instead of failing busy", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					wakeStarted.resolve();
+					await wakeReply.promise;
+					return { content: ["wake reply"] };
+				},
+				{ content: ["prompt reply"] },
+			],
+			config: { agentId: "Main" },
+		});
+		await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", "PING_FROM_PEER"));
+		await wakeStarted.promise;
+		expect(session.isStreaming).toBe(true);
+		// No streaming behavior: the caller asked for a turn of its own, which the agent-started run must not refuse.
+		const prompted = session.prompt("CLIENT_PROMPT");
+		wakeReply.resolve();
+		expect(await prompted).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 0)).toContain("PING_FROM_PEER");
+		expect(sent(mock, 0)).not.toContain("CLIENT_PROMPT");
+		expect(sent(mock, 1)).toContain("CLIENT_PROMPT");
+	});
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });
@@ -331,6 +358,23 @@ describe("AgentSession aside delivery", () => {
 		expect(startedTurn).toBe(true);
 		expect(mock.calls).toHaveLength(1);
 		expect(sent(mock, 0)).toContain("IDLE_ASIDE_BODY");
+	});
+
+	// #21768: a kept-alive subagent's agent-initiated turn ran unobserved, so its result never reached the parent.
+	it("an agent-initiated turn on an idle session is observed until it ends", async () => {
+		const { session } = createSession();
+		const events: string[] = [];
+		session.setIrcWakeTurnObserver(records => {
+			events.push(`start:${JSON.stringify(records).includes("ADVISOR_NOTE")}`);
+			return async () => {
+				events.push("finish");
+			};
+		});
+		await session.sendCustomMessage(extAside("ADVISOR_NOTE"), { triggerTurn: true });
+		await session.waitForIdle();
+		await session.waitForTurnObservations();
+
+		expect(events).toEqual(["start:true", "finish"]);
 	});
 
 	it("two asides sent back to back to an idle session both reach the model, in order", async () => {
@@ -631,6 +675,36 @@ describe("AgentSession aside delivery", () => {
 		expect(transcriptCount(session, "IDLE_GENERATION_ASIDE")).toBe(0);
 	});
 
+	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		const { session } = createSession({ config: { sessionManager } });
+		await session.prompt("original session");
+		await session.waitForIdle();
+		await sessionManager.ensureOnDisk();
+		const originalFile = sessionManager.getSessionFile();
+		if (!originalFile) throw new Error("Expected original session file");
+
+		const marker = "DROPPED_CUSTOM_ASIDE";
+		const normalize = holdNormalize();
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const aside = session.promptCustomMessage(
+			{ ...extAside(marker, true), content: [{ type: "text", text: marker }, image] },
+			{ streamingBehavior: "aside", queueOnly: true, throwOnDrop: true },
+		);
+		try {
+			await normalize.started.promise;
+			expect(await session.newSession()).toBe(true);
+		} finally {
+			normalize.release.resolve();
+		}
+
+		await expect(aside).rejects.toBeInstanceOf(PromptDroppedError);
+		await session.waitForIdle();
+		expect(await Bun.file(originalFile).text()).not.toContain(marker);
+		expect(JSON.stringify(sessionManager.getEntries())).not.toContain(marker);
+		expect(transcriptCount(session, marker)).toBe(0);
+	});
+
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
 		// newSession() disconnects the agent before bumping the generation; an aside resolving in that
 		// gap must not wake agent.prompt() on the disconnected agent.
@@ -928,7 +1002,7 @@ describe("AgentSession aside delivery", () => {
 			for (const [method, text] of [first, second]) await queueMentionVia[method](session, text);
 		});
 		const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
-		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <model agent="m1"')) - 1]);
+		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <MDL id="1" agent="m1"')) - 1]);
 		expect(texts).toContain(plain);
 	});
 
@@ -940,7 +1014,7 @@ describe("AgentSession aside delivery", () => {
 			expect(session.removeQueuedMessage("delegate to ^openai/gpt-test", "followUp")).toBe(true);
 		});
 		expect(texts.some(text => text.startsWith("delegate to"))).toBe(false);
-		expect(texts.some(text => text.startsWith('again <model agent="m1"'))).toBe(true);
+		expect(texts.some(text => text.startsWith('again <MDL id="1" agent="m1"'))).toBe(true);
 		const notices = texts.filter(text => text.includes("Now available:"));
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("`m1`");

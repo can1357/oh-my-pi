@@ -1,7 +1,20 @@
+import type { Usage } from "@oh-my-pi/pi-ai";
 import type { SessionManager } from "./session-manager";
 
+/** Zero usage for imported assistant messages: foreign transcripts do not record token accounting OMP can trust. */
+export function emptyForeignUsage(): Usage {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
 /** External coding-agent session source supported by OMP imports. */
-export type ForeignSessionSource = "claude" | "codex";
+export type ForeignSessionSource = "claude" | "codex" | "agy";
 
 /** Lightweight source metadata used to choose a foreign session before loading its transcript. */
 export interface ForeignSessionInfo {
@@ -14,6 +27,8 @@ export interface ForeignSessionInfo {
 	readonly modified: Date;
 	readonly messageCount?: number;
 	readonly firstMessage?: string;
+	/** Source conversation this one was forked from, when the source records it. */
+	readonly forkedFrom?: string;
 }
 
 /** Lists and converts sessions owned by another coding agent. */

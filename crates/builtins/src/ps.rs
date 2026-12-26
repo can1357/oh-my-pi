@@ -17,7 +17,7 @@ use clap::Parser;
 use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
 
 use crate::{
-	host::{INTERRUPTED_EXIT_CODE, ProcContext, Process, ShellPaths},
+	host::{INTERRUPTED_EXIT_CODE, LossyString, ProcContext, Process, ShellPaths},
 	proc_select::{parse_group_list, parse_i32_list, parse_terminal_list, parse_user_list},
 	proc_snapshot::{CpuTimes, ProcInfo, ThreadInfo, process_user_name},
 };
@@ -26,7 +26,7 @@ use crate::{
 #[command(disable_help_flag = true, disable_version_flag = true)]
 /// Implements the `ps` process-status builtin.
 pub(crate) struct PsCommand {
-	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true, value_parser = LossyString)]
 	argv: Vec<String>,
 }
 

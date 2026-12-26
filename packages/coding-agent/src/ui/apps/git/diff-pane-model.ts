@@ -9,14 +9,18 @@
  * {@link DiffPaneModel.measure}).
  */
 import { batch, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
-import { Highlighter, type HighlightedLine } from "@oh-my-pi/pi-tui/text/highlight";
+import { Highlighter, type HighlightedLine, prepareHighlighting } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import type { DiffDocument, HunkBlock } from "../../../cli/git-tui/model/diff-pane";
 import type { FileAssetSide, FileStreamUpdate } from "../../../cli/git-tui/model/state";
+import { type WrapSpan, wrapDiffLine } from "./diff-wrap";
 import { type DiffRow, displayLine } from "./document";
 
 /** How the pane presents the document. */
 export type ViewMode = "split" | "inline" | "hunk" | "file";
+
+/** Per side and tick, in UTF-16 code units. A native parser line must be fed whole. */
+const HIGHLIGHT_BATCH_CHARS = 2048;
 
 /** Placeholder states shown instead of a document. */
 export type DiffPaneState = "empty" | "loading" | "streaming" | "asset" | "ready";
@@ -29,15 +33,21 @@ export type PaneClick = { type: "hunk-action"; hunk: HunkBlock; action: HunkActi
 
 /** One drawn row of the current layout. */
 export type Visual =
-	| { readonly t: "split"; readonly row: DiffRow; readonly seg: number; readonly rowIndex: number }
+	| {
+			readonly t: "split";
+			readonly row: DiffRow;
+			readonly oldSpan?: WrapSpan;
+			readonly newSpan?: WrapSpan;
+			readonly rowIndex: number;
+	  }
 	| {
 			readonly t: "line";
 			readonly row: DiffRow;
 			readonly side: "old" | "new" | "both";
-			readonly seg: number;
+			readonly span?: WrapSpan;
 			readonly rowIndex: number;
 	  }
-	| { readonly t: "file"; readonly index: number; readonly seg: number; readonly rowIndex: number }
+	| { readonly t: "file"; readonly index: number; readonly span?: WrapSpan; readonly rowIndex: number }
 	| { readonly t: "header"; readonly hunk: number }
 	| { readonly t: "blank" };
 
@@ -308,6 +318,9 @@ export class DiffPaneModel {
 		const doc = untrack(this.#doc);
 		if (!doc || signal.aborted) return;
 		const language = languageFromPath(doc.filePath);
+		if (!language) return;
+		await prepareHighlighting();
+		if (signal.aborted || untrack(this.#doc) !== doc) return;
 		const sides = [
 			{ lines: doc.oldDisplayLines, endsNewline: doc.oldEndsNewline },
 			{ lines: doc.newDisplayLines, endsNewline: doc.newEndsNewline },
@@ -318,7 +331,12 @@ export class DiffPaneModel {
 			if (signal.aborted || untrack(this.#doc) !== doc) return;
 			for (const side of sides) {
 				if (side.offset >= side.lines.length) continue;
-				const end = Math.min(side.lines.length, side.offset + BATCH);
+				const limit = Math.min(side.lines.length, side.offset + BATCH);
+				let end = side.offset + 1;
+				let chars = side.lines[side.offset]!.length + 1;
+				while (end < limit && chars + side.lines[end]!.length + 1 <= HIGHLIGHT_BATCH_CHARS) {
+					chars += side.lines[end++]!.length + 1;
+				}
 				const final = end === side.lines.length;
 				const chunk = `${side.lines.slice(side.offset, end).join("\n")}${!final || side.endsNewline ? "\n" : ""}`;
 				const lines = side.highlighter.push(chunk);
@@ -388,27 +406,30 @@ export class DiffPaneModel {
 		const key = `${this.#docVersion}\u0000${mode}\u0000${wrap}\u0000${width}`;
 		if (this.#layoutCache?.key === key) return this.#layoutCache.visuals;
 		const visuals: Visual[] = [];
-		const segments = (textWidth: number, ...widths: number[]): number =>
-			wrap ? Math.max(1, Math.ceil(Math.max(...widths, 1) / textWidth)) : 1;
+		const spans = (text: string, textWidth: number, measuredWidth: number): (WrapSpan | undefined)[] =>
+			wrap ? wrapDiffLine(text, textWidth, measuredWidth) : [undefined];
 		const lines = (row: DiffRow, rowIndex: number, textWidth: number): void => {
 			if (row.kind === "change") {
-				for (let seg = 0; seg < segments(textWidth, row.oldWidth); seg++)
-					visuals.push({ t: "line", row, side: "old", seg, rowIndex });
-				for (let seg = 0; seg < segments(textWidth, row.newWidth); seg++)
-					visuals.push({ t: "line", row, side: "new", seg, rowIndex });
+				for (const span of spans(row.oldText, textWidth, row.oldWidth))
+					visuals.push({ t: "line", row, side: "old", span, rowIndex });
+				for (const span of spans(row.newText, textWidth, row.newWidth))
+					visuals.push({ t: "line", row, side: "new", span, rowIndex });
 				return;
 			}
 			const side = row.kind === "del" ? "old" : row.kind === "add" ? "new" : "both";
-			const rowWidth = side === "old" ? row.oldWidth : row.newWidth;
-			for (let seg = 0; seg < segments(textWidth, rowWidth); seg++)
-				visuals.push({ t: "line", row, side, seg, rowIndex });
+			const text = side === "old" ? row.oldText : row.newText;
+			const measuredWidth = side === "old" ? row.oldWidth : row.newWidth;
+			for (const span of spans(text, textWidth, measuredWidth))
+				visuals.push({ t: "line", row, side, span, rowIndex });
 		};
 		switch (mode) {
 			case "split": {
 				const textWidth = this.splitTextWidth(width);
 				doc.rows.forEach((row, rowIndex) => {
-					for (let seg = 0; seg < segments(textWidth, row.oldWidth, row.newWidth); seg++)
-						visuals.push({ t: "split", row, seg, rowIndex });
+					const old = spans(row.oldText, textWidth, row.oldWidth);
+					const next = row.kind === "context" ? old : spans(row.newText, textWidth, row.newWidth);
+					for (let i = 0; i < Math.max(old.length, next.length); i++)
+						visuals.push({ t: "split", row, oldSpan: old[i], newSpan: next[i], rowIndex });
 				});
 				break;
 			}
@@ -430,8 +451,8 @@ export class DiffPaneModel {
 				const textWidth = this.fileTextWidth(width);
 				doc.fileLines.forEach((line, index) => {
 					const rowIndex = doc.rowIndexByNewLine[index + 1] ?? -1;
-					for (let seg = 0; seg < segments(textWidth, line.width); seg++)
-						visuals.push({ t: "file", index, seg, rowIndex });
+					for (const span of spans(line.text, textWidth, line.width))
+						visuals.push({ t: "file", index, span, rowIndex });
 				});
 				break;
 			}

@@ -14,7 +14,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { pickerState } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
 import { padTo, sliceCells, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import "../messages";
@@ -78,7 +78,7 @@ export function laneRows(cx: PaintContext, items: readonly LaneItem[], width: nu
 
 /** Scroll `node`'s transcript view a wheel notch up (`-1`) or down (`1`). */
 export function wheelTranscriptView(node: UiNode, notches: -1 | 1): void {
-	const wheel = pickerState<number>(node, "transcript.wheel", () => 0);
+	const wheel = nodeState<number>(node, "transcript.wheel", () => 0);
 	wheel.set(wheel.peek() + notches * WHEEL_ROWS);
 }
 
@@ -90,14 +90,14 @@ export function wheelTranscriptView(node: UiNode, notches: -1 | 1): void {
 function bodyWindow(node: UiNode, cx: PaintContext, body: Lane, width: number, height: number): string[] {
 	const theme = cx.theme;
 	const rows = body.rows;
-	const wheel = pickerState<number>(node, "transcript.wheel", () => 0)();
+	const wheel = nodeState<number>(node, "transcript.wheel", () => 0)();
 	if (rows.length <= height) {
 		const out = rows.map(row => truncate(row, width, ""));
 		while (out.length < height) out.push("");
 		return out;
 	}
 	// Where the view was last drawn from, at whatever width (the painter's own output, so untracked).
-	const drawn = pickerState<{ start: number; wheel: number }>(node, "transcript.scroll", () => ({
+	const drawn = nodeState<{ start: number; wheel: number }>(node, "transcript.scroll", () => ({
 		start: 0,
 		wheel,
 	}));

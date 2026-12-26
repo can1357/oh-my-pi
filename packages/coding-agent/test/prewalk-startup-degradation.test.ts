@@ -18,7 +18,7 @@ describe("prewalk startup degradation (#6064)", () => {
 	let registry: ModelRegistry;
 
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@omp-prewalk-");
+		tempDir = await TempDir.create("omp-prewalk-");
 		auth = await AuthStorage.create(tempDir.join("auth.db"));
 		registry = new ModelRegistry(auth, tempDir.join("models.yml"));
 		auth.keys.setRuntime("anthropic", "test-key");

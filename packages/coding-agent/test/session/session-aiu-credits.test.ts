@@ -100,7 +100,7 @@ describe("session AI-credit accounting", () => {
 	});
 
 	it("leaves a reset fork's copied calls to its parent, on fork and after reload", async () => {
-		using tempDir = TempDir.createSync("@omp-session-aiu-fork-");
+		using tempDir = TempDir.createSync("omp-session-aiu-fork-");
 		const cwd = path.join(tempDir.path(), "project");
 		const sourceFile = path.join(tempDir.path(), "sessions", "source.jsonl");
 		await writeSession(sourceFile, cwd, [reply({ aiuNano: 3_000_000_000 }), reply({ missing: true })]);
@@ -148,7 +148,7 @@ describe("resumed session AI credits", () => {
 		return session;
 	}
 
-	const tempDir = TempDir.createSync("@omp-session-aiu-resume-");
+	const tempDir = TempDir.createSync("omp-session-aiu-resume-");
 	afterAll(() => tempDir.removeSync());
 
 	/** A root billed `own` whose subagent `Worker` (an id every root uses) made `worker` calls. */

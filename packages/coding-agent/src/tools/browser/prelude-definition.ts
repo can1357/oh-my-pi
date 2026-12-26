@@ -1,6 +1,6 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
-import type { HostEvalPreludeDefinition } from "../../eval/preludes";
+import { evalPreludeSummary, type HostEvalPreludeDefinition } from "../../eval/preludes";
 import relayGuidance from "../../prompts/system/browser-relay.md" with { type: "text" };
 import userSessionGuidance from "../../prompts/system/browser-user-session.md" with { type: "text" };
 import x11Guidance from "../../prompts/system/browser-x11.md" with { type: "text" };
@@ -9,12 +9,16 @@ import browserDescription from "../../prompts/tools/browser.md" with { type: "te
 import type { ToolSession } from "../../sdk";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { isActEnabled } from "../act/decide";
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
+import { withPreludeArguments } from "../prelude-arguments";
 import browserJavascript from "./prelude.js" with { type: "text" };
 import browserPython from "./prelude.py" with { type: "text" };
 import type { BrowserKind } from "./registry";
 import { isLoopbackRelayUrl } from "./relay/kind";
 import { cfgBrowserCdpUrl, cfgBrowserEnabled, cfgBrowserRelayUrl } from "./settings";
+
+const javascript = withPreludeArguments(browserJavascript);
+// Only the body depends on the act/X11 gates. The listing uses the template's literal first line.
+const browserSummary = evalPreludeSummary({ documentation: browserDescription });
 
 /** What the browser documentation covers beyond the settings: the host platform, and whether the act helpers are on. */
 export interface BrowserDocumentationOptions {
@@ -50,13 +54,15 @@ export type BrowserRelayGuidance = { mode: "only" } | { mode: "default"; fallbac
 /** Build the browser eval facade after an eval runtime first requests preludes. */
 export function createBrowserPreludeDefinition(
 	session: ToolSession,
-	host: Pick<HostEvalPreludeDefinition, "invoke" | "status"> & {
+	host: Pick<HostEvalPreludeDefinition, "invoke" | "status" | "describeCall"> & {
 		/** Relay guidance to render; unset while an open without `app` stays out of the user's Chrome. */
 		relay?: BrowserRelayGuidance;
 	},
 ): HostEvalPreludeDefinition {
 	return {
 		name: "browser",
+		summary: browserSummary,
+		hasFirstCallGuide: true,
 		// Read per use: the definition is built once per session, while the browser settings it follows can change.
 		get documentation() {
 			return browserDocumentation(session.settings, { act: isActEnabled(session) });
@@ -84,12 +90,13 @@ export function createBrowserPreludeDefinition(
 			if (x11) guidance.block("x11").append(x11);
 			return guidance.render().trim();
 		},
-		javascript: browserJavascript,
+		javascript,
 		python: browserPython,
 		exports: ["browser"],
 		approval: "exec",
 		enabled: () => cfgBrowserEnabled.get(session.settings),
 		invoke: host.invoke,
 		status: host.status,
+		describeCall: host.describeCall,
 	};
 }

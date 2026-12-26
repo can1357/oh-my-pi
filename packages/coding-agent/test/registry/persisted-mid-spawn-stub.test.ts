@@ -40,7 +40,7 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 		{ name: "a finished child that recorded session_init", records: [header("worker"), INIT], parked: true },
 		{ name: "a legacy child with messages but no session_init", records: [header("worker"), MESSAGE], parked: true },
 	])("parks only complete transcripts: $name", async ({ records, parked }) => {
-		using tempDir = TempDir.createSync("@omp-mid-spawn-");
+		using tempDir = TempDir.createSync("omp-mid-spawn-");
 		const childFile = await writeChild(tempDir.path(), records);
 
 		const registry = new AgentRegistry();
@@ -51,7 +51,7 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 	});
 
 	it("does not replace a live generation claimed while metadata is being read", async () => {
-		using tempDir = TempDir.createSync("@omp-mid-spawn-claim-");
+		using tempDir = TempDir.createSync("omp-mid-spawn-claim-");
 		const childFile = await writeChild(tempDir.path(), [header("worker"), INIT]);
 		const registry = new AgentRegistry();
 		const liveSession = {} as AgentSession;

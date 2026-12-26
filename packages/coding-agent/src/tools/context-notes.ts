@@ -88,6 +88,7 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 			};
 		}
 
+		if (typeof params.text !== "string") throw new ToolError("context_notes text must be a string.");
 		const bytes = Buffer.byteLength(params.text, "utf8");
 		if (bytes > MAX_CONTEXT_NOTES_BYTES) {
 			throw new ToolError(

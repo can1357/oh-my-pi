@@ -3,8 +3,10 @@
  * ({@link agentMesh}), never their subagents or this session's own — a peer
  * session is what a teammate can be addressed at.
  *
- * 100% synchronous Tier 0. Unlocked `@` lists peers of this project only;
- * `@chat:` adds every other project's, tagged with their folder name.
+ * 100% synchronous Tier 0. A bare `@` counts live peers of this project only;
+ * a typed `@<query>` searches every project's live peers by title, and `@chat:`
+ * lists every peer of every project. Peers of another project are tagged with
+ * their folder name and rank after this project's at an equal match.
  */
 import * as path from "node:path";
 import type { TspTone } from "@oh-my-pi/pi-wire";
@@ -20,9 +22,11 @@ import {
 	type MentionQuery,
 	type MentionPart,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
 
 const MAX_PEER_ITEMS = 25;
+const NO_SESSIONS: ReadonlySet<string> = new Set();
 
 /** The part of the mesh link (`AgentMesh`) the peers source reads. */
 export interface MentionMesh {
@@ -30,6 +34,12 @@ export interface MentionMesh {
 	readonly project: string | undefined;
 	/** Other instances in this project, or in every project with `allProjects`. */
 	peers(options?: { allProjects?: boolean }): readonly MeshPeer[];
+}
+
+/** Peer matches, plus which sessions they list so Chat's history can skip them. */
+export interface PeerMentionsResult extends MentionSourceResult {
+	/** Root session ids (`MeshState.sessionId`) of the peers in `items`. */
+	readonly sessionIds: ReadonlySet<string>;
 }
 
 export interface PeersMentionHost {
@@ -74,6 +84,7 @@ function compactTitle(raw: string | undefined, fallback: string): string {
 
 interface CandidateRow {
 	readonly item: MentionItem;
+	readonly sessionId: string | undefined;
 	/** 0 peer in this project, 1 peer in another project. */
 	readonly distance: number;
 	readonly statusRank: number;
@@ -152,17 +163,24 @@ export class PeerMentions implements MentionPart {
 		this.#host = host;
 	}
 
-	querySync(q: MentionQuery): MentionSourceResult {
+	querySync(q: MentionQuery): PeerMentionsResult {
 		const explicit = q.syntaxLock === "chat";
+		const trimmed = q.query.trim();
 		const mesh = this.#host.mesh ? this.#host.mesh() : agentMesh();
-		const peers = mesh?.peers({ allProjects: explicit }) ?? [];
+		const peers = mesh?.peers({ allProjects: explicit || trimmed !== "" }) ?? [];
 		const livePeers = explicit ? peers : peers.filter(peer => isLiveStatus(peer.status));
 
 		if (livePeers.length === 0) {
-			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
+			return {
+				category: "chat",
+				items: [],
+				bestTier: MATCH_TIER.None,
+				total: 0,
+				available: false,
+				sessionIds: NO_SESSIONS,
+			};
 		}
 
-		const trimmed = q.query.trim();
 		const fuzzyQuery = trimmed ? new FuzzyQuery(trimmed) : undefined;
 		const rows: CandidateRow[] = [];
 
@@ -174,6 +192,7 @@ export class PeerMentions implements MentionPart {
 			if (!hit) continue;
 			rows.push({
 				item: buildPeerItem(peer, folder, hit.tier),
+				sessionId: peer.sessionId,
 				distance: folder ? 1 : 0,
 				statusRank: statusOrder(peer.status),
 				score: hit.score,
@@ -185,14 +204,12 @@ export class PeerMentions implements MentionPart {
 				a.item.tier - b.item.tier || a.distance - b.distance || a.statusRank - b.statusRank || a.score - b.score,
 		);
 
-		const items = rows.slice(0, MAX_PEER_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "chat",
-			items,
-			bestTier,
-			total: rows.length,
-			available: true,
-		};
+		const result = rankedSourceResult("chat", rows, MAX_PEER_ITEMS, { available: true });
+		const sessionIds = new Set<string>();
+		for (let i = 0; i < result.items.length; i++) {
+			const id = rows[i]!.sessionId;
+			if (id) sessionIds.add(id);
+		}
+		return { ...result, sessionIds };
 	}
 }

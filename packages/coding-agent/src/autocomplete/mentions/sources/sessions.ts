@@ -4,6 +4,7 @@
  * Warms from the title index. The first mention query fills in unindexed
  * sessions and prompt text in the background, then matches from memory.
  */
+import * as fs from "node:fs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	isEmptySession,
@@ -21,12 +22,20 @@ import {
 	type MatchTier,
 	type MentionItem,
 	type MentionQuery,
-	type MentionPart,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
+import { formatShortAge } from "./short-age";
 
 const MAX_SESSION_ITEMS = 25;
 const CACHE_TTL_MS = 30_000;
+/**
+ * Past {@link CACHE_TTL_MS}, a listing whose session directory kept its mtime (no session
+ * created, removed or atomically rewritten) stays fresh this long: relisting a bucket of
+ * thousands of sessions is what stalls typing. Appends move no directory mtime, so the
+ * titles and recency of sessions still being written may lag by this much.
+ */
+const UNCHANGED_DIR_TTL_MS = 300_000;
 
 export interface SessionsMentionHost {
 	readonly getCwd: () => string;
@@ -46,14 +55,17 @@ interface SessionSnapshot {
 	readonly entries: readonly SessionSummary[];
 	/** Only a full refresh is fresh; a title-only warm never suppresses it. */
 	readonly loadedAt?: number;
+	/** The session directory's mtime when the refresh that built this listing started. */
+	readonly dirMtimeMs?: number;
 }
 
-function formatAgeShort(ms: number): string {
-	const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-	if (sec < 60) return `${sec}s`;
-	if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-	if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-	return `${Math.floor(sec / 86400)}d`;
+/** `dir`'s mtime, or undefined when it cannot be read (no bucket yet). */
+function dirMtimeMs(dir: string): number | undefined {
+	try {
+		return fs.statSync(dir).mtimeMs;
+	} catch {
+		return undefined;
+	}
 }
 
 function toSummaries(infos: readonly SessionInfo[]): SessionSummary[] {
@@ -89,7 +101,7 @@ export function sessionMentionHead(title: string): { glyph: string; label: strin
 
 function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 	const url = `session://${entry.id}`;
-	const age = formatAgeShort(entry.modifiedMs);
+	const age = formatShortAge(entry.modifiedMs);
 	const shortId = entry.id.slice(0, 8);
 	const detail = entry.firstMessage && entry.firstMessage !== entry.title ? entry.firstMessage : shortId;
 	const head = sessionMentionHead(entry.title);
@@ -116,8 +128,11 @@ function buildSessionItem(entry: SessionSummary, tier: MatchTier): MentionItem {
 	};
 }
 
-/** Past conversation matches for Chat, ranked by match strength and recency. */
-export class HistoryMentions implements MentionPart {
+/**
+ * Past conversation matches for Chat, ranked by match strength and recency. Queries take
+ * `skip`, the session ids Chat already lists as live peers, so a session shows once.
+ */
+export class HistoryMentions {
 	readonly #host: SessionsMentionHost;
 	#snapshot: SessionSnapshot | undefined;
 	#inflight: { cwd: string; promise: Promise<SessionSnapshot | undefined> } | undefined;
@@ -138,7 +153,14 @@ export class HistoryMentions implements MentionPart {
 
 	#isFresh(cwd: string): boolean {
 		const snap = this.#snapshot;
-		return snap?.cwd === cwd && snap.loadedAt !== undefined && Date.now() - snap.loadedAt < CACHE_TTL_MS;
+		if (snap?.cwd !== cwd || snap.loadedAt === undefined) return false;
+		const age = Date.now() - snap.loadedAt;
+		if (age < CACHE_TTL_MS) return true;
+		return (
+			age < UNCHANGED_DIR_TTL_MS &&
+			snap.dirMtimeMs !== undefined &&
+			dirMtimeMs(sessionDirForCwd(cwd)) === snap.dirMtimeMs
+		);
 	}
 
 	#refresh(cwd: string): Promise<SessionSnapshot | undefined> {
@@ -148,6 +170,8 @@ export class HistoryMentions implements MentionPart {
 		void (async () => {
 			try {
 				const dir = sessionDirForCwd(cwd);
+				// Read before listing: a session created mid-listing must still count as a change.
+				const mtime = dirMtimeMs(dir);
 				const listing = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
 				if (listing.sessions.length > 0 && this.#inflight?.promise === promise) {
 					this.#snapshot = { cwd, entries: toSummaries(listing.sessions) };
@@ -157,6 +181,7 @@ export class HistoryMentions implements MentionPart {
 					cwd,
 					entries: toSummaries(full.length > 0 ? full : listing.sessions),
 					loadedAt: Date.now(),
+					dirMtimeMs: mtime,
 				};
 				if (this.#inflight?.promise === promise) this.#snapshot = snap;
 				resolve(snap);
@@ -169,9 +194,15 @@ export class HistoryMentions implements MentionPart {
 		return promise;
 	}
 
-	#querySnapshot(q: MentionQuery, snap: SessionSnapshot, loading: boolean): MentionSourceResult {
+	#querySnapshot(
+		q: MentionQuery,
+		snap: SessionSnapshot,
+		loading: boolean,
+		skip: ReadonlySet<string>,
+	): MentionSourceResult {
 		const currentId = this.#host.getCurrentSessionId?.();
-		const entries = currentId ? snap.entries.filter(e => e.id !== currentId) : snap.entries;
+		const entries =
+			currentId || skip.size > 0 ? snap.entries.filter(e => e.id !== currentId && !skip.has(e.id)) : snap.entries;
 		const explicit = q.syntaxLock === "chat";
 		if (entries.length === 0 && !explicit && !loading) {
 			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
@@ -223,25 +254,19 @@ export class HistoryMentions implements MentionPart {
 		}
 
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.score - b.score || b.modifiedMs - a.modifiedMs);
-		const items = scored.slice(0, MAX_SESSION_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "chat",
-			items,
-			bestTier,
-			total: scored.length,
+		return rankedSourceResult("chat", scored, MAX_SESSION_ITEMS, {
 			loading,
 			available: entries.length > 0 || explicit,
-		};
+		});
 	}
 
-	querySync(q: MentionQuery): MentionSourceResult {
+	querySync(q: MentionQuery, skip: ReadonlySet<string>): MentionSourceResult {
 		const cwd = this.#host.getCwd();
 		const explicit = q.syntaxLock === "chat";
 		const fresh = this.#isFresh(cwd);
 		if (!fresh) void this.#refresh(cwd);
 		if (this.#snapshot?.cwd === cwd) {
-			return this.#querySnapshot(q, this.#snapshot, !fresh && explicit);
+			return this.#querySnapshot(q, this.#snapshot, !fresh && explicit, skip);
 		}
 		return {
 			category: "chat",
@@ -253,11 +278,15 @@ export class HistoryMentions implements MentionPart {
 		};
 	}
 
-	async queryAsync(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
+	async queryAsync(
+		q: MentionQuery,
+		signal: AbortSignal,
+		skip: ReadonlySet<string>,
+	): Promise<MentionSourceResult | null> {
 		const cwd = this.#host.getCwd();
 		if (signal.aborted) return null;
 		const snap = this.#isFresh(cwd) ? this.#snapshot : await this.#refresh(cwd);
 		if (signal.aborted || !snap) return null;
-		return this.#querySnapshot(q, snap, false);
+		return this.#querySnapshot(q, snap, false, skip);
 	}
 }

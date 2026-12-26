@@ -1,0 +1,252 @@
+%YAML 1.2
+---
+# Stencil's own PTX grammar: NVIDIA's virtual GPU assembly (`.ptx`,
+# `nvcc -ptx`, `cuobjdump -ptx`). A statement's first word, past its label
+# and predicate guard (`@%p1`, `@!%p1`), is its instruction with every
+# modifier (`ld.global.nc.v4.f32`, `cp.async.bulk.shared::cluster`); a `.`
+# word is a directive (`.entry`, `.reg`, `.param`) or a type (`.u32`,
+# `.pred`). Registers (`%r1`, `%rd<11>`) read as variables, the special
+# registers the hardware supplies (`%tid.x`, `%laneid`) and `.target` names
+# as constants, labels, kernels and branch and call targets as functions,
+# `0f`/`0d` hex floats as numbers. A trailing comma carries a statement onto
+# the next line, and a call ends only at its `;` (nvcc spreads `call.uni`
+# over several lines). `//` and `/* */` start comments; `#` lines are the C
+# preprocessor's.
+name: PTX
+file_extensions:
+  - ptx
+scope: source.ptx
+
+variables:
+  ident: '[A-Za-z_$][A-Za-z0-9_$]*'
+  # An instruction and its modifiers, `::` qualifiers included.
+  opcode: '[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)*'
+  type: '(?:[bsu](?:4|8|16|32|64)|b1|b128|f16x2|f16|f32|f64|bf16x2|bf16|tf32|e4m3x2|e4m3|e5m2x2|e5m2|e2m1x2|e2m1|e2m3x2|e2m3|e3m2x2|e3m2|ue8m0x2|ue8m0|pred|v2|v4|v8|texref|samplerref|surfref)'
+  # Where an identifier ends (`$` and `_` continue one).
+  end: '(?![A-Za-z0-9_$])'
+
+contexts:
+  main:
+    - include: comments
+    - include: preprocessor
+    - match: '({{ident}})\s*(:)(?!:)'
+      captures:
+        1: entity.name.function.label.ptx
+        2: punctuation.separator.label.ptx
+    # A predicate guard; its predicate may lack the `%`: `@!p bra L1;`.
+    - match: '(@!?)\s*(%[A-Za-z0-9_$]+|{{ident}})'
+      captures:
+        1: keyword.operator.predicate.ptx
+        2: variable.other.register.ptx
+    - match: '\b(?:bra|brx)(?:\.[A-Za-z0-9_]+)*{{end}}'
+      scope: keyword.control.ptx
+      push: branch
+    - match: '\bcall(?:\.[A-Za-z0-9_]+)*{{end}}'
+      scope: keyword.control.ptx
+      push: call
+    - match: '\b{{opcode}}'
+      scope: keyword.other.instruction.ptx
+      push: instruction
+    - match: '(?=\.[A-Za-z_$])'
+      push: directive
+    - match: ';'
+      scope: punctuation.terminator.ptx
+    - include: values
+
+  comments:
+    - match: '//.*'
+      scope: comment.line.double-slash.ptx
+    - match: '/\*'
+      push: block-comment
+
+  block-comment:
+    - meta_scope: comment.block.ptx
+    - match: '\*/'
+      pop: true
+
+  preprocessor:
+    - match: '^\s*(#\s*define)\s+([A-Za-z_][A-Za-z0-9_]*)'
+      captures:
+        1: keyword.control.directive.define.ptx
+        2: entity.name.macro.ptx
+      push: preprocessor-line
+    - match: '^\s*(#\s*include)\s*(<[^>]*>)?'
+      captures:
+        1: keyword.control.import.include.ptx
+        2: string.quoted.other.include.ptx
+      push: preprocessor-line
+    - match: '^\s*#\s*[A-Za-z]+'
+      scope: keyword.control.directive.ptx
+      push: preprocessor-line
+
+  preprocessor-line:
+    - match: '(?=$)'
+      pop: true
+    - include: comments
+    - include: strings
+    - include: numbers
+
+  # A declaration or module directive: `.reg .b32 %r<6>;`, `.version 8.4`.
+  # Those without a `;` end with their line.
+  directive:
+    - match: ';'
+      scope: punctuation.terminator.ptx
+      pop: true
+    - match: '(?=$)'
+      pop: true
+    - include: continuation
+    - include: directives
+    - include: values
+    - match: '{{ident}}'
+      scope: variable.other.ptx
+
+  directives:
+    - match: '\.(?:entry|func){{end}}'
+      scope: support.macro.directive.ptx
+      push: function-name
+    - match: '\.target{{end}}'
+      scope: support.macro.directive.ptx
+      push: target
+    - match: '\.{{type}}{{end}}'
+      scope: support.type.ptx
+    - match: '\.{{ident}}'
+      scope: support.macro.directive.ptx
+
+  # A kernel's or function's name, past its return parameter:
+  # `.func (.param .b32 func_retval0) _Z3addii(`.
+  function-name:
+    - include: comments
+    - match: '\('
+      scope: punctuation.section.parens.begin.ptx
+      push: parameters
+    - match: '\.{{ident}}'
+      scope: support.macro.directive.ptx
+    - match: '{{ident}}'
+      scope: entity.name.function.ptx
+      pop: true
+    - match: '(?=\S)'
+      pop: true
+
+  parameters:
+    - match: '\)'
+      scope: punctuation.section.parens.end.ptx
+      pop: true
+    - match: '(?=[;{}])'
+      pop: true
+    - include: directives
+    - include: values
+    - match: '{{ident}}'
+      scope: variable.parameter.ptx
+
+  # `.target sm_90a, texmode_independent`.
+  target:
+    - match: '(?=$|;)'
+      pop: true
+    - include: comments
+    - match: '{{ident}}'
+      scope: constant.language.target.ptx
+    - match: ','
+      scope: punctuation.separator.ptx
+
+  instruction:
+    - match: ';'
+      scope: punctuation.terminator.ptx
+      pop: true
+    - match: '(?=$)'
+      pop: true
+    - include: continuation
+    - include: values
+    - match: '{{ident}}'
+      scope: variable.other.ptx
+
+  # A branch: its label is the code it goes to.
+  branch:
+    - match: ';'
+      scope: punctuation.terminator.ptx
+      pop: true
+    - match: '(?=$)'
+      pop: true
+    - include: continuation
+    - include: values
+    - match: '{{ident}}'
+      scope: variable.function.ptx
+
+  # `call.uni (retval0), vprintf, (param0, param1);`: the bare name is the
+  # callee, the parenthesized ones its results and arguments.
+  call:
+    - match: ';'
+      scope: punctuation.terminator.ptx
+      pop: true
+    - match: '(?=[{}])'
+      pop: true
+    - match: '\('
+      scope: punctuation.section.parens.begin.ptx
+      push: arguments
+    - include: values
+    - match: '{{ident}}'
+      scope: variable.function.ptx
+
+  arguments:
+    - match: '\)'
+      scope: punctuation.section.parens.end.ptx
+      pop: true
+    - match: '(?=[;{}])'
+      pop: true
+    - include: values
+    - match: '{{ident}}'
+      scope: variable.other.ptx
+
+  # A comma ending its line carries the statement onto the next one.
+  continuation:
+    - match: ',(?=\s*(?:$|//|/\*))'
+      scope: punctuation.separator.ptx
+      push: continued
+
+  continued:
+    - include: comments
+    - match: '(?=\S)'
+      pop: true
+
+  values:
+    - include: comments
+    - include: strings
+    - match: '%(?:n?tid|n?ctaid|n?clusterid|cluster_n?ctaid|cluster_n?ctarank|laneid|n?warpid|n?smid|gridid|is_explicit_cluster|lanemask_(?:eq|le|lt|ge|gt)|clock(?:_hi|64)?|pm[0-7](?:_64)?|envreg[0-9]+|globaltimer(?:_lo|_hi)?|reserved_smem_offset_(?:begin|end|cap|[0-9]+)|total_smem_size|aggr_smem_size|dynamic_smem_size|current_graph_exec)(?:\.[xyz])?{{end}}'
+      scope: constant.language.register.ptx
+    # A register, or the `<N>` registers a declaration makes: `%rd<11>`.
+    - match: '(%[A-Za-z0-9_$]+)(?:(<)([0-9]+)(>))?'
+      captures:
+        1: variable.other.register.ptx
+        2: punctuation.section.count.begin.ptx
+        3: constant.numeric.ptx
+        4: punctuation.section.count.end.ptx
+    - include: numbers
+    - match: '<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%~!&|^<>?:=]'
+      scope: keyword.operator.ptx
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.ptx
+    - match: '[{}]'
+      scope: punctuation.section.braces.ptx
+    - match: '[()]'
+      scope: punctuation.section.parens.ptx
+    - match: ','
+      scope: punctuation.separator.ptx
+
+  numbers:
+    # `0f`/`0d` spell a float's bits in hex (`0f3F800000` is 1.0); `U`
+    # makes an integer unsigned.
+    - match: '\b(?:0[fF][0-9A-Fa-f]{8}|0[dD][0-9A-Fa-f]{16}|0[xX][0-9A-Fa-f]+U?|0[bB][01]+U?|[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?U?)\b'
+      scope: constant.numeric.ptx
+
+  strings:
+    - match: '"'
+      push: string
+
+  string:
+    - meta_scope: string.quoted.double.ptx
+    - match: '"'
+      pop: true
+    # An unterminated string ends with its line.
+    - match: '(?=$)'
+      pop: true
+    - match: '\\(?:[0-7]{1,3}|x[0-9A-Fa-f]+|.)'
+      scope: constant.character.escape.ptx

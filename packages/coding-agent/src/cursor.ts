@@ -8,7 +8,7 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	joinAdditionalContext,
-	resolveToolConcurrency,
+	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 	validateAgentToolArguments,
@@ -18,9 +18,11 @@ import type {
 	CursorMcpCall,
 	CursorMcpResource,
 	CursorMcpResourceContent,
+	Judge,
 	CursorShellStreamCallbacks,
 	CursorTodoSnapshot,
 	CursorExecHandlers as ICursorExecHandlers,
+	ToolEffect,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -32,11 +34,14 @@ import {
 	piLimit,
 	piLsPath,
 	piReadPath,
+	piReadPathHasRange,
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { editDiffString } from "@oh-my-pi/pi-natives";
-import { isEnoent, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
+import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
@@ -51,10 +56,14 @@ import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
+	isInternalUrlPath,
 	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
+import { SNAPSHOT_MAX_BYTES } from "./tools/read";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
+import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
 import type { TodoPhase, TodoStatus } from "./tools/details/todo";
 
@@ -93,7 +102,7 @@ interface CursorExecBridgeOptions {
 	 * granted `edit` at all.
 	 *
 	 * `PiEditExecArgs` is that mode's schema verbatim, and the session's own
-	 * `edit` may be in any mode — `hashline` by default — whose schema rejects
+	 * `edit` may be in a mode whose schema rejects
 	 * `old_string`/`new_string` outright. {@link tools} therefore cannot be trusted
 	 * for this one frame: a session that starts on another provider keeps its
 	 * configured instance in the map (only Cursor sessions move `edit` out), and
@@ -101,6 +110,7 @@ interface CursorExecBridgeOptions {
 	 */
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
+	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -256,7 +266,12 @@ function createToolResultMessage(
  * the caller's context only, because a missing context is what lets the
  * extension wrapper fall back to the session's approval settings.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	id: string,
+	name: string,
+	resolvedName: string,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -265,6 +280,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 	return {
 		context: base && {
 			...base,
+			cursorToolCall: { id, name, resolvedName },
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
@@ -285,6 +301,43 @@ function buildToolErrorResult(message: string): AgentToolResult<unknown> {
 		content: [{ type: "text", text: message }],
 		details: {},
 	};
+}
+
+/**
+ * Validate `toolArgs` and run `tool` under the bridge context. A thrown error becomes an error result, and a result
+ * flagged `isError` counts as one.
+ */
+function runBridgedTool(
+	tool: CursorBridgeTool,
+	toolCallId: string,
+	toolName: string,
+	toolArgs: Record<string, unknown>,
+	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
+	context: AgentToolContext | undefined,
+): BridgedToolResult | Promise<BridgedToolResult> {
+	try {
+		const validatedArgs = validateAgentToolArguments(tool, {
+			type: "toolCall",
+			id: toolCallId,
+			name: toolName,
+			arguments: toolArgs,
+		});
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
+			result => ({ result, isError: result.isError === true }),
+			bridgedToolFailure,
+		);
+	} catch (error) {
+		return bridgedToolFailure(error);
+	}
+}
+
+interface BridgedToolResult {
+	result: AgentToolResult<unknown>;
+	isError: boolean;
+}
+
+function bridgedToolFailure(error: unknown): BridgedToolResult {
+	return { result: buildToolErrorResult(error instanceof Error ? error.message : String(error)), isError: true };
 }
 
 function buildUnavailableToolResult(
@@ -319,13 +372,10 @@ async function executeTool(
 
 	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
 
-	let result: AgentToolResult<unknown>;
-	let isError = false;
-
 	const onUpdate: AgentToolUpdateCallback<unknown> | undefined = options.emitEvent
 		? partialResult => {
 				const sanitizedResult: AgentToolResult<unknown> = {
-					content: partialResult.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+					content: sanitizedContent(partialResult.content),
 					details: partialResult.details,
 				};
 				options.emitEvent?.({
@@ -338,24 +388,12 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
-	try {
-		const validatedArgs = validateAgentToolArguments(tool, {
-			type: "toolCall",
-			id: toolCallId,
-			name: toolName,
-			arguments: toolArgs,
-		});
-		result = await tool.execute(toolCallId, validatedArgs, undefined, onUpdate, bridgeContext.context);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		result = buildToolErrorResult(message);
-		isError = true;
-	}
-	isError ||= result.isError === true;
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
+	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
-		content: result.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+		content: sanitizedContent(result.content),
 		details: result.details,
 	};
 	options.emitEvent?.({ type: "tool_execution_end", toolCallId, toolName, result: sanitizedFinalResult, isError });
@@ -373,6 +411,17 @@ function withoutEvents(options: CursorExecBridgeOptions): CursorExecBridgeOption
 	return { ...options, emitEvent: undefined };
 }
 
+/** Bridge options for the read behind StrReplace, which writes the bytes back: Spotlight must not cut or record it. */
+function forEditRead(options: CursorExecBridgeOptions): CursorExecBridgeOptions {
+	return {
+		...withoutEvents(options),
+		getToolContext: () => {
+			const context = options.getToolContext?.();
+			return context && { ...context, programmatic: true };
+		},
+	};
+}
+
 /**
  * Writes a native StrReplace or Write back as its `edit` card's result: the
  * diff against the file as it was, not a `write` call of its own.
@@ -384,16 +433,19 @@ async function materializeEdit(
 	content: string,
 ): Promise<ToolResultMessage> {
 	const cwd = options.getCwd?.() ?? options.cwd;
-	const absolutePath = resolveToCwd(pathArg, cwd);
+	const internalUrl = isInternalUrlPath(pathArg);
+	const absolutePath = internalUrl ? undefined : resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	try {
-		before = await fs.promises.readFile(absolutePath, "utf8");
-	} catch (error) {
-		if (isEnoent(error)) before = "";
+	if (absolutePath !== undefined) {
+		try {
+			before = await fs.promises.readFile(absolutePath, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) before = "";
+		}
 	}
 	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
-	if (!written.isError) {
+	if (!written.isError && absolutePath !== undefined) {
 		const writeDetails =
 			typeof written.details === "object" && written.details !== null ? written.details : undefined;
 		const resolvedPath =
@@ -447,7 +499,12 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
  * a file creation or removal belongs to. Returns `null` when the call may
  * proceed, or the refusal text to answer with.
  */
-function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string, pathArg: string): string | null {
+async function refuseByWritePolicy(
+	options: CursorExecBridgeOptions,
+	toolName: string,
+	pathArg: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
 	const context = options.getToolContext?.();
 	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
 	const approval = resolveApproval(
@@ -457,6 +514,7 @@ function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string,
 		userPolicies,
 		getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
 	);
+	let policy: "allow" | "prompt" = "prompt";
 	if (approval.policy === "allow") {
 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
 		const cwd = options.getCwd?.() ?? options.cwd;
@@ -466,14 +524,41 @@ function refuseByWritePolicy(options: CursorExecBridgeOptions, toolName: string,
 			undefined,
 			approvalRestrictions(context?.settings, cwd),
 		);
-		if (restriction === undefined) return null;
+		if (restriction === undefined) policy = "allow";
+	} else if (approval.policy === "deny") {
+		return `Tool "${toolName}" is blocked by user policy.`;
 	}
-	return approval.policy === "deny"
-		? `Tool "${toolName}" is blocked by user policy.`
-		: `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	const settings = context?.settings;
+	if (settings && cfgToolInterceptorEnabled.get(settings)) {
+		const interception = await untilAborted(signal, () =>
+			checkToolInterception(
+				toolName,
+				{ path: pathArg },
+				{
+					availableTools: context?.toolNames ?? [],
+					policy,
+					rules: cfgToolInterceptorRules.get(settings),
+					judge: () => options.getJudge?.("tool-interceptor", settings),
+					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
+					warnScope: settings,
+					signal,
+				},
+			),
+		);
+		if (interception.block) {
+			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
+		}
+	}
+	if (policy === "allow") return null;
+	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
 }
 
-async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, toolCallId: string) {
+async function executeDelete(
+	options: CursorExecBridgeOptions,
+	pathArg: string,
+	toolCallId: string,
+	signal?: AbortSignal,
+) {
 	const toolName = "delete";
 
 	if (!allowsDirectFileMutation(options)) {
@@ -485,7 +570,7 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, 
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = refuseByWritePolicy(options, toolName, pathArg);
+	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -497,6 +582,9 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, 
 	let result: AgentToolResult<unknown>;
 
 	try {
+		if (signal?.aborted) {
+			throw new Error("Delete operation cancelled");
+		}
 		let fileStat: fs.Stats | undefined;
 		try {
 			fileStat = fs.statSync(absolutePath);
@@ -506,9 +594,11 @@ async function executeDelete(options: CursorExecBridgeOptions, pathArg: string, 
 		if (!fileStat.isFile()) {
 			throw new Error(`Path is not a file: ${pathArg}`);
 		}
+		if (signal?.aborted) {
+			throw new Error("Delete operation cancelled");
+		}
 
 		fs.rmSync(absolutePath);
-
 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
 		const message = `Deleted ${pathArg}${sizeText}`;
 		result = { content: [{ type: "text", text: message }], details: { fileSize: fileStat.size } };
@@ -672,7 +762,23 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (composed === null) {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
-		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
+		let options = this.options;
+		if (frame?.editMaterialization) {
+			options = forEditRead(options);
+			if (!isInternalUrlPath(args.path) && !piReadPathHasRange(composed)) {
+				const cwd = options.getCwd?.() ?? options.cwd;
+				const { path: target } = await splitPathAndSelPreferringLiteral(composed, cwd);
+				const file = await resolveReadPath(target, cwd);
+				const size = await fs.promises.stat(file).then(
+					stat => stat.size,
+					() => 0, // A missing file or a URL is the read's to report.
+				);
+				if (size > SNAPSHOT_MAX_BYTES) {
+					const text = `File exceeds ${SNAPSHOT_MAX_BYTES} bytes; StrReplace cannot load it whole. Use a line-range read and a targeted edit instead.`;
+					return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text }] }, true);
+				}
+			}
+		}
 		return await executeTool(options, "read", toolCallId, { path: composed });
 	}
 
@@ -733,9 +839,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		});
 	}
 
-	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0]) {
+	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0], frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
-		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId);
+		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId, frame?.signal);
 		return toolResultMessage;
 	}
 
@@ -769,9 +875,6 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		});
 
 		this.options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
-
-		let result: AgentToolResult<unknown>;
-		let isError = false;
 
 		let rawText = "";
 		let sanitizedRawText = "";
@@ -812,21 +915,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options);
-		try {
-			const validatedArgs = validateAgentToolArguments(tool, {
-				type: "toolCall",
-				id: toolCallId,
-				name: toolName,
-				arguments: toolArgs,
-			});
-			result = await tool.execute(toolCallId, validatedArgs, undefined, onUpdate, bridgeContext.context);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			result = buildToolErrorResult(message);
-			isError = true;
-		}
-		isError ||= result.isError === true;
+		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name);
+		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 		// onUpdate may not fire for every chunk — flush any remaining output
 		// from the final result that wasn't already streamed.
@@ -844,7 +935,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		}
 
 		const sanitizedFinalResult: AgentToolResult<unknown> = {
-			content: result.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+			content: sanitizedContent(result.content),
 			details: result.details,
 		};
 		this.options.emitEvent?.({
@@ -1028,21 +1119,27 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * tool, and on the user's `write`-tier policy. The gate runs before the read
 	 * so a refused download never fetches the resource either.
 	 */
-	async readMcpResource({
-		server,
-		uri,
-		downloadPath,
-	}: {
-		server: string;
-		uri: string;
-		downloadPath?: string;
-	}): Promise<CursorMcpResourceContent | null> {
+	async readMcpResource(
+		{
+			server,
+			uri,
+			downloadPath,
+		}: {
+			server: string;
+			uri: string;
+			downloadPath?: string;
+		},
+		frame?: CursorExecFrameContext,
+	): Promise<CursorMcpResourceContent | null> {
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = refuseByWritePolicy(this.options, "write", downloadPath);
+			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
 			if (refusal) throw new Error(refusal);
+		}
+		if (frame?.signal?.aborted) {
+			throw new Error("Resource read cancelled");
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
@@ -1072,6 +1169,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			const cwd = this.options.getCwd?.() ?? this.options.cwd;
 			const absolutePath = await confineToWorkspace(downloadPath, cwd);
 			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
+			if (frame?.signal?.aborted) {
+				throw new Error("Resource download cancelled");
+			}
 			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
@@ -1155,9 +1255,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				grouped.delete(phase.name);
 			}
 			for (const [name, tasks] of grouped) next.push({ name, tasks });
-			if (origin === "read" && JSON.stringify(next) === JSON.stringify(existing)) {
-				phases = undefined;
-			} else {
+			if (origin !== "read" || !Bun.deepEquals(next, existing)) {
 				commitPhases(next);
 				phases = next;
 			}
@@ -1212,17 +1310,16 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * Order an MCP call by the tool it will run.
 	 *
 	 * The bridge executes tools directly, bypassing the agent loop's batch
-	 * scheduler, so without this an exclusive tool (`edit`, `write`, …)
-	 * arriving as MCP races the frames around it: a later shell can read the
-	 * file before the edit lands, and the edit can start before an earlier
-	 * read finishes. An unknown tool executes nothing and stays shared.
+	 * ordering, so it orders MCP calls by the effect the tool declares: without
+	 * this a writing tool (`edit`, `write`, …) arriving as MCP races the frames
+	 * around it. An unknown tool executes nothing.
 	 */
-	mcpConcurrency(call: CursorMcpCall): "shared" | "exclusive" {
+	mcpEffect(call: CursorMcpCall): ToolEffect | undefined {
 		const toolName = call.toolName || call.name;
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
-		if (!tool) return "shared";
-		return resolveToolConcurrency(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
+		if (!tool) return undefined;
+		return resolveToolEffect(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
 	}
 
 	/**
@@ -1240,14 +1337,32 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (!tool) return false;
 		const context = this.options.getToolContext?.();
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
 		const approval = resolveApproval(
 			tool,
-			preferReplace ? normalizeCursorReplaceArgs(args) : args,
+			normalizedArgs,
 			approvalMode,
 			userPolicies,
 			getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
 			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
 		);
-		return approval.policy === "allow";
+		if (approval.policy !== "allow") return false;
+		const settings = context?.settings;
+		if (settings && cfgToolInterceptorEnabled.get(settings)) {
+			const aliases = [approval.policyKey, tool.customWireName].filter(
+				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== tool.name,
+			);
+			const interception = await checkToolInterception(tool.name, normalizedArgs, {
+				availableTools: context?.toolNames ?? [],
+				toolAliases: aliases,
+				policy: "allow",
+				rules: cfgToolInterceptorRules.get(settings),
+				judge: () => this.options.getJudge?.("tool-interceptor", settings),
+				timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
+				warnScope: settings,
+			});
+			if (interception.block) return false;
+		}
+		return true;
 	}
 }

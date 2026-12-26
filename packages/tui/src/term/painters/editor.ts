@@ -20,6 +20,7 @@ import type { TspEditorDecoration, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
+import { sgrPair } from "../../text/ansi";
 import { hyperlink } from "../../text/osc";
 import { TAB_WIDTH, truncate, visibleWidth, widthEpoch } from "../../text/width";
 import { widgetState } from "../widgets";
@@ -322,6 +323,8 @@ export type EditorTerm = {
 	readonly caret?: "block" | "underline" | "none";
 	/** The caret after a row's last character: a bar glyph (default), an inverse blank, or nothing. */
 	readonly caretEnd?: "bar" | "block" | "none";
+	/** A node that forwards edits to this field; its focus also shows the terminal cursor here. */
+	readonly caretFocus?: UiNode;
 	/** The placeholder the terminal shows instead of `placeholder`; null shows none. */
 	readonly placeholder?: TspText | null;
 	/** The selection drawn instead of `anchor`…`cursor`, as `[from, to)` (Vim's inclusive visual modes). */
@@ -360,13 +363,6 @@ const INVERSE_ON = "\x1b[7m";
 const INVERSE_OFF = "\x1b[27m";
 const UNDERLINE_ON = "\x1b[4m";
 const UNDERLINE_OFF = "\x1b[24m";
-const MARK = "\u0000";
-
-/** The opening and closing escapes `styled` wraps around its text (`styled` holds one {@link MARK}). */
-function sgrPair(styled: string): [string, string] {
-	const at = styled.indexOf(MARK);
-	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
-}
 
 function plainText(content: TspText | undefined): string {
 	if (content === undefined) return "";
@@ -399,15 +395,16 @@ function rangeStyles(theme: Theme, props: EditorProps, now: () => number, links:
 		// The clock is read only for animated ranges: a still draft never repaints on ticks.
 		let at: number | undefined;
 		for (const range of term.decor) {
-			let [open, close] = range.s ? sgrPair(theme.style(range.s, MARK)) : ["", ""];
+			let [open, close] = range.s ? sgrPair(inner => theme.style(range.s, inner)) : ["", ""];
 			const hidden = range.s !== undefined && theme.style(range.s, "x") === "";
 			const fg = range.fgAt ? range.fgAt((at ??= now())) : range.fg;
 			if (fg) {
 				open = `${open}${fgSgr(fg, depth)}`;
 				close = `${close}\x1b[39m`;
 			}
-			if (range.href && links()) {
-				const [linkOpen, linkClose] = sgrPair(hyperlink(MARK, range.href));
+			const href = range.href;
+			if (href && links()) {
+				const [linkOpen, linkClose] = sgrPair(inner => hyperlink(inner, href));
 				open = `${open}${linkOpen}`;
 				close = `${linkClose}${close}`;
 			}
@@ -425,7 +422,7 @@ function rangeStyles(theme: Theme, props: EditorProps, now: () => number, links:
 	}
 	for (const range of props.decor ?? []) {
 		const hidden = theme.style(range.s, "x") === "";
-		const [open, close] = sgrPair(theme.style(range.s, MARK));
+		const [open, close] = sgrPair(inner => theme.style(range.s, inner));
 		out.push({ open, close, hidden, whole: false, from: range.from, to: range.to });
 	}
 	return out;
@@ -541,7 +538,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 	const term = props.term;
 	const text = props.text ?? "";
 	const caret = caretOf(props);
-	const focused = cx.focused(node);
+	const focused = cx.focused(node) || (term?.caretFocus !== undefined && cx.focused(term.caretFocus));
 	const editable = props.readonly !== true;
 
 	const promptText = props.prompt === undefined ? "" : styledSpans(theme, props.prompt);
@@ -553,7 +550,7 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 
 	const rows = layoutField(node, text, wrapWidth);
 	const caretRow = rowOf(rows, caret);
-	const base = sgrPair(theme.fgResolved("text", MARK)) as [string, string];
+	const base = sgrPair(inner => theme.fgResolved("text", inner));
 	const styles = rangeStyles(
 		theme,
 		props,
@@ -674,7 +671,8 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 		}
 		const lead = promptWidth === 0 ? "" : r === 0 ? truncate(promptText, promptWidth, "") : " ".repeat(promptWidth);
 		out.push(`${lead}${base[0]}${body}${tail}${base[1]}`);
-		if (hasCaret && focused) {
+		// The mic glyph stands in for the caret: the hardware cursor stays hidden while it shows.
+		if (hasCaret && focused && term?.caretGlyph === undefined) {
 			let col = promptWidth + columnOf(text, row, caret);
 			for (const { style, grow } of labels) if (style.to <= caret) col += grow;
 			cursor = { row: r - top, col };

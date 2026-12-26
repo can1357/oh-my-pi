@@ -1,13 +1,83 @@
 import { describe, expect, it } from "bun:test";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
-import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	buildUsageReportText,
+	requestUsageReports,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
 
 const reportText = (reports: UsageReport[], extra: object = {}) =>
 	buildUsageReportText({
-		session: { model: undefined, fetchUsageReports: async () => reports, getSessionStats: () => ({}), ...extra },
+		session: {
+			model: undefined,
+			settings: Settings.isolated(),
+			fetchUsageReports: async () => reports,
+			getSessionStats: () => ({}),
+			...extra,
+		},
 	} as never);
 
+describe("requestUsageReports", () => {
+	it("drops cached reports before a user-requested read only when polling is off", async () => {
+		for (const [interval, expected] of [
+			["5m", ["fetch"]],
+			["off", ["invalidate", "fetch"]],
+		] as const) {
+			const calls: string[] = [];
+			await requestUsageReports({
+				settings: Settings.isolated({ "usage.refreshInterval": interval }),
+				modelRegistry: {
+					authStorage: {
+						usage: {
+							invalidate: async () => {
+								calls.push("invalidate");
+							},
+						},
+					},
+				} as never,
+				fetchUsageReports: async () => {
+					calls.push("fetch");
+					return [];
+				},
+			});
+			expect(calls).toEqual([...expected]);
+		}
+	});
+});
+
 describe("buildUsageReportText", () => {
+	it("shows unavailable Ultra usage instead of substituting local token and cost totals", async () => {
+		const text = await reportText([], { model: { provider: "google-ai-ultra", id: "gemini-4-neon" } });
+		expect(text).toContain("Usage temporarily unavailable");
+		expect(text).not.toContain("tokens");
+	});
+
+	it("keeps a model's share off the quota bar and prevents injected report rows", async () => {
+		const provider = "google-ai-ultra";
+		const text = await reportText([
+			{
+				provider,
+				fetchedAt: Date.now(),
+				limits: [
+					{
+						id: "monthly",
+						label: "Monthly allowance",
+						scope: { provider },
+						amount: { unit: "percent", usedFraction: 0.999 },
+						modelUsages: [
+							{ modelId: "gemini-4-neon", usedPercentage: 50 },
+							{ modelId: "gemini-4-hydrogen\nforged", usedPercentage: 50 },
+						],
+					},
+				],
+			},
+		]);
+		expect(text).toContain("99.9% used (0.1% remaining)");
+		expect(text).not.toContain("100%");
+		expect(text).toMatch(/gemini-4-neon: 50%\s+gemini-4-hydrogen forged: 50%/);
+		expect(text.match(/█+/g)).toHaveLength(1);
+	});
+
 	it("falls back to scoped account when metadata identities are empty strings", async () => {
 		const text = await reportText(
 			[

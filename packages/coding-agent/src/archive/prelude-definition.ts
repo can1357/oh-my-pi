@@ -1,4 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
+import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
+import { PUBLIC_TRANSCRIPT_KINDS, withoutThinkingDetail } from "../session/transcript-view";
 import { shortenPath } from "../utils/render-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { HostEvalPreludeDefinition } from "../eval/preludes";
@@ -19,7 +21,6 @@ import {
 	archiveSessions,
 } from "./archive";
 import { archiveTranscript } from "./transcript";
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import archiveJavascript from "./prelude.js" with { type: "text" };
 import archivePython from "./prelude.py" with { type: "text" };
 
@@ -151,8 +152,14 @@ function toolList(tool: string | string[] | undefined): string[] | undefined {
 	return typeof tool === "string" ? [tool] : tool;
 }
 
-async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSignal): Promise<ArchiveView<unknown>> {
-	const window = params.action === "session" ? undefined : resolveWindow(params);
+/** `recapJournal`: the history.db whose recap journal `recaps` reads; undefined, the process agent dir's. */
+async function archiveView(
+	params: ArchiveParams,
+	cwd: string,
+	recapJournal: string | undefined,
+	visibility: { includeThinking: boolean },
+	signal?: AbortSignal,
+): Promise<ArchiveView<unknown>> {
 	// A session id prefix as given, or a `.jsonl` transcript path resolved against the cwd.
 	const ref = (id: string) => (id.endsWith(".jsonl") ? resolveToCwd(id, cwd) : id);
 	// A transcript is bounded by its character budget, not a record limit.
@@ -160,42 +167,56 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 		const budget = params.budget ?? DEFAULT_TRANSCRIPT_BUDGET;
 		return archiveTranscript(ref(params.id), {
 			budget,
-			detail: params.detail ?? "auto",
+			detail: visibility.includeThinking
+				? (params.detail ?? "auto")
+				: withoutThinkingDetail(params.detail ?? "auto"),
+			kinds: visibility.includeThinking ? undefined : PUBLIC_TRANSCRIPT_KINDS,
 			turns: params.turns,
-			window,
+			window: resolveWindow(params),
 			signal,
 		});
 	}
 	const count = params.limit ?? DEFAULT_LIMIT;
-	if (params.action === "projects") return archiveProjects(count, window);
+	if (params.action === "projects") return archiveProjects(count, resolveWindow(params));
 	if (params.action === "session") return archiveSession(ref(params.id), count);
 	if (params.action === "messages")
-		return archiveMessages(ref(params.id), { kinds: params.kinds, window, limit: count, signal });
+		return archiveMessages(ref(params.id), {
+			kinds: visibility.includeThinking
+				? params.kinds
+				: (params.kinds?.filter(kind => kind !== "thinking") ?? PUBLIC_TRANSCRIPT_KINDS),
+			window: resolveWindow(params),
+			limit: count,
+			signal,
+		});
 	// Omitted `project` means the session's own working directory, `"*"` every project, anything else a path.
-	const scope: ActivityScope = {
+	const scope = (): ActivityScope => ({
 		cwd: params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd),
-		window,
+		window: resolveWindow(params),
 		limit: count,
 		subagents: "subagents" in params && params.subagents === true,
-	};
+		includeThinking: visibility.includeThinking,
+	});
 	switch (params.action) {
 		case "sessions":
-			return archiveSessions(scope);
+			return archiveSessions(scope());
 		case "prompts":
-			return archivePrompts(params.query, scope);
+			return archivePrompts(params.query, scope());
 		case "search":
-			return archiveSearch(params.query, scope);
+			return archiveSearch(params.query, scope());
 		case "recaps":
-			return archiveRecaps(scope);
+			return archiveRecaps(scope(), recapJournal);
 		case "grep": {
 			const sources = params.sources ?? ["user", "assistant", "thinking", "args", "result"];
-			const options = { sources, tools: toolList(params.tool) };
-			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope, signal);
+			const options = {
+				sources: visibility.includeThinking ? sources : sources.filter(source => source !== "thinking"),
+				tools: toolList(params.tool),
+			};
+			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope(), signal);
 		}
 	}
 	const filter = { tools: toolList(params.tool), args: params.match, result: params.result, error: params.error };
-	if (params.action === "calls") return archiveCalls(filter, regexFlags(params.flags), scope, signal);
-	return archiveStats(params.by ?? "tool", filter, regexFlags(params.flags), scope, signal);
+	if (params.action === "calls") return archiveCalls(filter, regexFlags(params.flags), scope(), signal);
+	return archiveStats(params.by ?? "tool", filter, regexFlags(params.flags), scope(), signal);
 }
 
 /** Status-tree line for a completed archive call: `archive.search("retry")`, `archive.sessions(*)`. */
@@ -229,7 +250,17 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors)
 				throw new ToolError(`archive received invalid arguments: ${parsed.summary}`);
-			const view = await archiveView(parsed, session.cwd, context.signal);
+			// A session rooted in an agent dir of its own journals its recaps in that dir's history.db; the
+			// other views list sessions under the process agent dir and read its journal.
+			const recapJournal = session.sessionManager?.getRecapJournalPath?.();
+			const reader = session.getActiveModel?.();
+			const view = await archiveView(
+				parsed,
+				session.cwd,
+				recapJournal,
+				{ includeThinking: !!reader && readerIncludesThinking(reader) },
+				context.signal,
+			);
 			return { content: [{ type: "text", text: view.text }], details: view.records };
 		},
 		status: describeArchiveCall,

@@ -36,3 +36,5 @@ export const cfgAutolearnAutoContinue = register({
 
 // Config-file-only knob (numbers without `options` are hidden from the UI).
 export const cfgAutolearnMinToolCalls = register({ id: "autolearn.minToolCalls", type: "number", default: 5 });
+// Config-file-only bound on one detached capture run: model requests before it is stopped.
+export const cfgAutolearnMaxTurns = register({ id: "autolearn.maxTurns", type: "number", default: 10 });

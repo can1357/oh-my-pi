@@ -2,7 +2,7 @@ import { classifyModel } from "./compat/taxonomy";
 import { modelMatchesHost } from "./hosts";
 import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
 import modelsData from "./models.json" with { type: "json" };
-import { dueDatedCard, dueEffectiveRate } from "./pricing";
+import { dueEffectiveRate } from "./pricing";
 import type {
 	Api,
 	EffectiveTokenCost,
@@ -27,7 +27,12 @@ let bundledCatalogHash: string | undefined;
 
 /** Content identity of the generated catalog, independent of which providers have been decoded. */
 export function getBundledCatalogHash(): string {
-	return (bundledCatalogHash ??= Bun.hash(JSON.stringify(modelsData)).toString(36));
+	if (bundledCatalogHash !== undefined) return bundledCatalogHash;
+	const hashes = catalog.data.providerHashes;
+	if (hashes && Object.keys(hashes).length === catalog.data.providers.length) {
+		return (bundledCatalogHash = Bun.hash(`${catalog.data.version}:${JSON.stringify(hashes)}`).toString(36));
+	}
+	return (bundledCatalogHash = Bun.hash(JSON.stringify(modelsData)).toString(36));
 }
 const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogProviders(catalog));
 const bundledProviderSet = new Set<string>(bundledProviders);
@@ -64,6 +69,19 @@ export function isGeneratedProvider(provider: string): provider is GeneratedProv
 export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvider, modelId: string): Model<TApi> {
 	const providerModels = getProviderModels(provider);
 	return providerModels?.get(modelId) as Model<TApi>;
+}
+
+/** Resolve a `<provider>/<model-id>` spec (e.g. a CLI `--model` value) to a bundled model; throws when malformed or unknown. */
+export function resolveBundledModelSpec(
+	spec: string,
+	label = "model",
+): { provider: GeneratedProvider; model: Model<Api> } {
+	const slash = spec.indexOf("/");
+	if (slash <= 0) throw new Error(`${label} must be <provider>/<model-id>, got "${spec}"`);
+	const provider = spec.slice(0, slash);
+	const model = getBundledModel(provider, spec.slice(slash + 1));
+	if (!model) throw new Error(`unknown model "${spec}" (not in bundled catalog)`);
+	return { provider, model };
 }
 
 /** List providers with bundled rows; the array is shared and frozen. */
@@ -123,40 +141,6 @@ export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingS
 	const cost = getEffectiveTokenCost(model.cost);
 	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return "fixed";
 	return model.pricingStatus ?? "unknown";
-}
-
-/** Factory Droid credit rate in force at a time, and the next dated change to it. */
-export interface FactoryDroidCreditRate {
-	rate: number;
-	/** The earliest later `credit-rates` card that changes `rate`: the rate it sets and when (Unix ms). */
-	next?: { rate: number; at: number };
-}
-
-/**
- * Factory Droid Standard Credits rate at `timestamp` (Unix ms, default now):
- * the `input` of the `credit-rates` card due then (the latest at or before
- * it, as for cost cards), else the base rate. Undefined for models without a
- * credit rate.
- */
-export function getFactoryDroidCreditRate(
-	model: Pick<Model, "factoryDroidCredits" | "factoryDroidCreditCards">,
-	at?: number,
-): FactoryDroidCreditRate | undefined {
-	const base = model.factoryDroidCredits;
-	if (base === undefined) return undefined;
-	const cards = model.factoryDroidCreditCards ?? [];
-	// The clock only matters with dated cards: rows without any skip reading it.
-	if (cards.length === 0) return { rate: base };
-	const timestamp = at ?? Date.now();
-	const rate = dueDatedCard(cards, timestamp)?.input ?? base;
-	let next: FactoryDroidCreditRate["next"];
-	for (const card of cards) {
-		const cardRate = card.input ?? base;
-		if (card.effectiveFrom > timestamp && cardRate !== rate && !(next && next.at <= card.effectiveFrom)) {
-			next = { rate: cardRate, at: card.effectiveFrom };
-		}
-	}
-	return next ? { rate, next } : { rate };
 }
 
 /**

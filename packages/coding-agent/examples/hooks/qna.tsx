@@ -8,6 +8,7 @@
  * 3. Loads the result into the editor for user to fill in answers
  */
 import { complete, type UserMessage } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import type { HookAPI } from "@oh-my-pi/pi-coding-agent/extensibility/hooks";
 
 const SYSTEM_PROMPT = `You are a question extractor. Given text from a conversation, extract any questions that need answering and format them for the user to fill in.
@@ -92,10 +93,7 @@ export default function (pi: HookAPI) {
 						return null;
 					}
 
-					return response.content
-						.filter((c): c is { type: "text"; text: string } => c.type === "text")
-						.map(c => c.text)
-						.join("\n");
+					return joinTextContent(response.content);
 				};
 
 				doExtract()

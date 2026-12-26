@@ -35,6 +35,8 @@ const DOCUMENTS = [
 	'A reply that ends inside its code:\n\n```rust\nfn main() {\n    let s = "a string long enough to wrap at narrow widths";\n    println!("{}", s);\n}',
 	// A bare fence after prose, then a heading and a table: the finished document drops it as an orphan closer.
 	"Report follows.\n\n```\n## Summary\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+	// Rich blocks: an opener interrupting a paragraph, a colon line in a fence in the body, a tab group growing.
+	"Intro paragraph.\n:::note Heads up\nBody with `code`.\n\n```sh\n:::\n```\n:::\n\n:::tab One\nfirst\n:::\n\n:::tab Two\nsecond\n:::\n\nAfter the tabs.",
 ];
 
 describe("stable prefix", () => {
@@ -84,6 +86,8 @@ describe("stable prefix", () => {
 		["```\na\nb\nc", 0],
 		["```mermaid\na\nb\nc", 0],
 		["```svg\na\nb\nc", 0],
+		// A later `+++ ` header names the file in the opening row.
+		["```diff\n--- a/x.ts\n+++ b/x.ts\n@@", 0],
 		// The finished document may drop a bare fence and join the paragraph with the text after it.
 		["Report follows.\n```\nmore of the report", 0],
 	])("settles %j up to row %i", (source, rows) => {
@@ -128,6 +132,19 @@ describe("speculatively closed spans", () => {
 		["    ```\n    code\n\nSee [docs](https://ex", "    ```\n    code\n\nSee [docs](https://ex)"],
 	])("closes only the last block's span, outside open fences: %j", (source, closed) => {
 		expect(speculativeStreamingSource(source)).toBe(closed);
+	});
+
+	it("handles consecutive blank lines, trailing blank lines, blockquotes, and single-block inputs in lastBlockStart", () => {
+		expect(speculativeStreamingSource("Paid $5 and $\n\n\nValue $x^")).toBe("Paid $5 and $\n\n\nValue $x$");
+		expect(speculativeStreamingSource("Value $x^\n\n")).toBe("Value $x^\n\n");
+		expect(speculativeStreamingSource("> Quote $x^\n>\n> Next $y^")).toBe("> Quote $x^\n>\n> Next $y$");
+		expect(speculativeStreamingSource("Value $x^")).toBe("Value $x$");
+	});
+
+	it("closes no span around words, streaming or closed", () => {
+		for (const text of ["only with $$ ig, and unlike", "only with $$ ig, and on $$ closure"]) {
+			expect(speculativeStreamingSource(text)).toBe(text);
+		}
 	});
 });
 

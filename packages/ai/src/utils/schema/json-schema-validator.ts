@@ -13,6 +13,7 @@
  * tolerates non-standard shapes (`nullable`) that LLM-emitted schemas carry.
  */
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
+import { compilePattern } from "@oh-my-pi/omptype/jsonschema/runtime";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { areJsonValuesEqual } from "./equality";
 import { stamp } from "./stamps";
@@ -126,6 +127,11 @@ function typeOfJsonValue(value: unknown): string {
 
 /** Push a validation issue with a copied path so later mutations to `path` do not corrupt earlier issues. */
 
+/** Whether `value` satisfies any of a JSON-Schema `type` list; `integer` is a refinement of `number`. Shared by validation and LLM-argument coercion. */
+export function matchesJsonSchemaTypes(value: unknown, types: readonly string[]): boolean {
+	return types.some(type => matchesJsonSchemaType(value, type));
+}
+
 function matchesJsonSchemaType(value: unknown, type: string): boolean {
 	switch (type) {
 		case "string":
@@ -146,8 +152,6 @@ function matchesJsonSchemaType(value: unknown, type: string): boolean {
 			return false;
 	}
 }
-
-/** Decide whether `value` satisfies a single JSON-Schema `type` keyword string. `integer` is a refinement of `number`. */
 
 function schemaTypes(schema: Record<string, unknown>): string[] {
 	const raw = schema.type;
@@ -270,7 +274,7 @@ function computeSchemaDefinesProperty(schema: unknown, key: string): boolean {
 		if (isRecord(patternProperties)) {
 			for (const [pattern, patternSchema] of Object.entries(patternProperties)) {
 				try {
-					if (new RegExp(pattern).test(key)) {
+					if (compilePattern(pattern).test(key)) {
 						if (patternSchema !== false) return true;
 					}
 				} catch {
@@ -390,7 +394,7 @@ function validateSchemaNode(
 
 	let valid = true;
 	const types = schemaTypes(schema);
-	if (types.length > 0 && !types.some(type => matchesJsonSchemaType(value, type))) {
+	if (types.length > 0 && !matchesJsonSchemaTypes(value, types)) {
 		pushIssue(issues, path, `expected ${types.join(" or ")}, received ${typeOfJsonValue(value)}`, {
 			keyword: "type",
 			expectedTypes: types,
@@ -524,7 +528,7 @@ function validateObjectKeywords(
 	const properties = isRecord(schema.properties) ? schema.properties : {};
 	if (isRequiredSet(schema.required)) {
 		for (const key of schema.required) {
-			if (!(key in value)) {
+			if (!Object.hasOwn(value, key)) {
 				pushIssue(issues, [...path, key], "is required", { keyword: "required" });
 				valid = false;
 			}
@@ -532,7 +536,7 @@ function validateObjectKeywords(
 	}
 
 	for (const key in properties) {
-		if (!(key in value)) continue;
+		if (!Object.hasOwn(value, key)) continue;
 		valid = validateSchemaNode(properties[key], value[key], [...path, key], ctx, issues) && valid;
 	}
 
@@ -549,7 +553,7 @@ function validateObjectKeywords(
 			const patternSchema = patternProperties[pattern];
 			let re: RegExp;
 			try {
-				re = new RegExp(pattern);
+				re = compilePattern(pattern);
 			} catch {
 				pushIssue(issues, path, `invalid patternProperties regex ${pattern}`, { keyword: "patternProperties" });
 				valid = false;
@@ -567,11 +571,11 @@ function validateObjectKeywords(
 		const dependentRequired = schema.dependentRequired;
 		for (const key in dependentRequired) {
 			const deps = dependentRequired[key];
-			if (!(key in value)) continue;
+			if (!Object.hasOwn(value, key)) continue;
 			if (!Array.isArray(deps)) continue;
 			for (const dep of deps) {
 				if (typeof dep !== "string") continue;
-				if (!(dep in value)) {
+				if (!Object.hasOwn(value, dep)) {
 					pushIssue(issues, [...path, dep], `is required when "${key}" is present`, {
 						keyword: "dependentRequired",
 					});
@@ -584,7 +588,7 @@ function validateObjectKeywords(
 	if (isRecord(schema.dependentSchemas)) {
 		const dependentSchemas = schema.dependentSchemas;
 		for (const key in dependentSchemas) {
-			if (!(key in value)) continue;
+			if (!Object.hasOwn(value, key)) continue;
 			valid = validateSchemaNode(dependentSchemas[key], value, path, ctx, issues) && valid;
 		}
 	}
@@ -710,7 +714,7 @@ function validateStringKeywords(
 	}
 	if (typeof schema.pattern === "string") {
 		try {
-			if (!new RegExp(schema.pattern).test(value)) {
+			if (!compilePattern(schema.pattern).test(value)) {
 				pushIssue(issues, path, "must match pattern", { keyword: "pattern" });
 				valid = false;
 			}

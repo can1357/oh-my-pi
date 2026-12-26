@@ -10,7 +10,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { parseGitUrl } from "../extensibility/plugins/git-url";
 import { formatRepoRef, parsePositiveDecimalInt } from "./gh-common";
 import { invalidateAllForNumber, invalidateAllForRepo, invalidatePullRequestsForRepo } from "./github-cache";
-import { isGitlabHostSegment } from "./glab-mr";
+import { isGitlabHostSegment } from "../utils/gitlab";
 import { tokenizeShellSegments } from "./shell-tokenize";
 
 function words(list: string): string[] {
@@ -121,8 +121,8 @@ function invalidateForMutation(cli: ForgeCli, tokens: readonly string[]): void {
 	const spec = Object.hasOwn(cli.subjects, subject) ? cli.subjects[subject] : undefined;
 	if (!spec?.subcmds.has(tokens[start + 2])) return;
 
+	// Scan repo flags independently: a value-taking flag may be boolean for this subcommand (`gh pr review -c`).
 	let repo: string | undefined;
-	const targets: { number: number; urlRepo?: string }[] = [];
 	for (let i = start + 3; i < tokens.length; i++) {
 		const token = tokens[i];
 		if (token === "-R" || token === "--repo") {
@@ -130,7 +130,12 @@ function invalidateForMutation(cli: ForgeCli, tokens: readonly string[]): void {
 			if (next) repo = cli.repoFlag(next);
 		} else if (token.startsWith("--repo=")) {
 			repo = cli.repoFlag(token.slice("--repo=".length));
-		} else if (cli.valueFlags.has(token)) {
+		}
+	}
+	const targets: { number: number; urlRepo?: string }[] = [];
+	for (let i = start + 3; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (token === "-R" || token === "--repo" || cli.valueFlags.has(token)) {
 			i++;
 		} else if (!token.startsWith("-") && (cli.allTargets || targets.length === 0)) {
 			const id = cli.id.exec(token);

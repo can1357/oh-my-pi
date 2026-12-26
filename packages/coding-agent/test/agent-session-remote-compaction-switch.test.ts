@@ -1,14 +1,18 @@
 /**
  * An OpenAI remote compaction stores the compacted history in an opaque, provider-bound payload and only a placeholder
  * summary. A model that cannot replay that payload must read the history behind it instead of the placeholder, from
- * the first request after the switch, and a target too small for that history must compact it before sending.
+ * the first request after the switch, and a target too small for that history must compact it before sending. A
+ * session-only switch onto such a target lands at once and leaves that compaction to the target's next turn.
  */
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, compactionResult, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const FACT = "COMPACTED-FACT";
 const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
@@ -16,6 +20,7 @@ const NATIVE_STATE = "opaque-native-state";
 
 const gpt = getBundledModel("openai", "gpt-5.4")!;
 const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
+const smallClaude: Model = { ...claude, contextWindow: 64_000, maxTokens: 8_000 };
 
 function gptReply(text: string, input: number) {
 	const usage = { ...assistantMessage().usage, input, output: 0, totalTokens: input };
@@ -105,6 +110,52 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(countFacts(sent)).toBeLessThan(80);
 	});
 
+	it("/switch onto history behind the compaction that the target cannot hold lands at once and owes a model-switch pass", async () => {
+		// Well under the default idle threshold, but over the target's own compaction trigger.
+		const { session, sessionManager, compactSpy } = startSession(160, {
+			"compaction.methodOrder": ["remote", "soft"],
+		});
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
+		// The viewed usage fits the target; the history behind the compaction does not.
+		expect(session.getContextUsage()!.tokens).toBeLessThan(64_000);
+
+		await new SelectorController(createInteractiveModeContext({ session })).switchSessionModel(smallClaude);
+
+		expect(session.model?.provider).toBe("anthropic");
+		expect(handoffSpy).not.toHaveBeenCalled();
+		expect(compactSpy).not.toHaveBeenCalled();
+		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		expect(latest?.type === "compaction" && latest.method).toBe("remote");
+		expect(countFacts(JSON.stringify(session.agent.state.messages))).toBe(160);
+		const pending = session.getPendingColdCompaction();
+		expect(pending?.reason).toBe("model-switch");
+		expect(pending?.methods).toContain("shake");
+	});
+
+	// Claude's native lane sends the history to Claude itself, which rejects more than its window holds.
+	it.each([
+		["skips it for history over the window", smallClaude, {}, "soft"],
+		[
+			"keeps it for history the window holds",
+			{ ...claude, contextWindow: 200_000 },
+			{ "compaction.thresholdTokens": 20_000 },
+			"remote",
+		],
+	] as const)("Claude's native remote compaction %s", async (_label, target, extra, method) => {
+		const { session, sessionManager, compactSpy } = startSession(160, {
+			"compaction.methodOrder": ["remote", "soft"],
+			"compaction.idleEnabled": false,
+			...extra,
+		});
+
+		await session.setModel(target);
+		await session.prompt("What came before the compaction?");
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		expect(latest?.type === "compaction" && latest.method).toBe(method);
+	});
+
 	// Native lanes run before a configured endpoint, so an endpoint does not make the remote method portable.
 	it.each([
 		["no remote endpoint", {}],
@@ -115,8 +166,12 @@ describe("switch after an OpenAI remote compaction", () => {
 			...extra,
 		});
 
+		// The history behind the compaction fits the reader, so the configured methods run.
+		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
+
 		const result = await session.compact(undefined, { readerModel: claude });
 
+		expect(handoffSpy).not.toHaveBeenCalled();
 		expect(result.summary).toBe("summary by openai");
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 		// Soft summarization re-expands the history behind the remote boundary.

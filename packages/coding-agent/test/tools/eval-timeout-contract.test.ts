@@ -29,7 +29,9 @@ describe("eval timeout admission contract", () => {
 		{ label: "fractional deadline", timeout: 1.25, effective: 1.25 },
 		{ label: "omitted deadline", effective: 30 },
 		{ label: "capped default", cap: 4, effective: 4 },
-		{ label: "disabled deadline", timeout: 0, cap: 5, effective: 0 },
+		{ label: "disabled deadline", timeout: 0, effective: 0 },
+		// #21164: a positive tools.maxTimeout bounds `timeout: 0` too.
+		{ label: "zero under a configured ceiling", timeout: 0, cap: 5, effective: 5 },
 	]) {
 		it(`discloses a changed supplied deadline before execution (${label})`, async () => {
 			const settings = Settings.isolated(cap === undefined ? {} : { "tools.maxTimeout": cap });
@@ -76,7 +78,7 @@ describe("eval timeout admission contract", () => {
 	});
 
 	it("tells the model the deadline an omitted timeout gets (#18856)", () => {
-		const settings = Settings.isolated({});
+		const settings = Settings.isolated();
 		const tool = new EvalTool(makeSession(settings));
 		const timeoutDescription = () =>
 			(toolWireSchema(tool) as { properties: { timeout: { description: string } } }).properties.timeout.description;
@@ -97,8 +99,6 @@ describe("eval timeout admission contract", () => {
 		const manager = new AsyncJobManager({});
 		const settings = Settings.isolated({
 			"tools.maxTimeout": 2,
-			"eval.autoBackground.enabled": true,
-			"eval.autoBackground.thresholdMs": 0,
 		});
 		const entered = Promise.withResolvers<void>();
 		let signal: AbortSignal | undefined;
@@ -117,17 +117,19 @@ describe("eval timeout admission contract", () => {
 			return { ...result, cancelled: true };
 		});
 		try {
-			const output = await new EvalTool(makeSession(settings, manager)).execute("background-timeout", {
+			const pending = new EvalTool(makeSession(settings, manager)).execute("background-timeout", {
 				language: "py",
 				code: "await work()",
 				timeout: 5400,
 			});
 			await entered.promise;
+			vi.advanceTimersByTime(1000);
+			const output = await pending;
 			const text = output.content.find(block => block.type === "text")?.text;
 			expect(text).toContain("5400s");
 			expect(text).toContain("2s");
 			expect(output.details?.notice).toContain("2s");
-			vi.advanceTimersByTime(1999);
+			vi.advanceTimersByTime(999);
 			expect(signal?.aborted).toBe(false);
 			vi.advanceTimersByTime(1);
 			expect(signal?.aborted).toBe(true);

@@ -3,8 +3,12 @@
  * run against the composer. Expected results come from Vim 9.2 (`vim -Nu NONE`) for the same keys.
  */
 import { describe, expect, it } from "bun:test";
-import { chipLabel, type VimMode } from "../../../src/ui/composer";
-import { settle } from "./harness";
+import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { formatAtomChip } from "../../../src/atoms";
+import { getKeybindings, KeybindingsManager, setKeybindings } from "../../../src/config/keybindings/keybindings";
+import type { VimMode } from "../../../src/ui/composer";
+import { fixtureProvider, settle } from "./harness";
 import { BACKSPACE, DOWN, ESC, LEFT, UP, VimComposer, vimEditor, walk } from "./vim-harness";
 
 const KITTY_CTRL_BRACKET = "\x1b[91;5u";
@@ -164,6 +168,58 @@ describe("composer Vim mode", () => {
 			expect(editor.vimMode).toBe("insert");
 			editor.handleInput(ESC);
 			expect(editor.vimMode).toBe("normal");
+		});
+
+		it("moves the reopened completion menu instead of the Normal mode caret", async () => {
+			const commands = ["model", "models"].map(value => ({ label: value, value }));
+			const editor = new VimComposer({ autocomplete: fixtureProvider({ commands, files: [] }) });
+			editor.setVimMode(true);
+			editor.handleInput("/mo");
+			await settle();
+			editor.handleInput(ESC);
+			editor.handleInput(ESC);
+			editor.handleInput("\t");
+			await settle();
+			const env = corpusEnvironment("dark");
+			const cursor = env.theme().symbols.symbol("nav.cursor");
+			const rows = () => paintNode(env, editor.composer.node, 80).rows.map(row => Bun.stripANSI(row));
+			expect(rows()).toContain(`${cursor} model`);
+			editor.handleInput(DOWN);
+			expect(rows()).toContain(`${cursor} models`);
+			editor.handleInput(UP);
+			expect(rows()).toContain(`${cursor} model`);
+			expect(editor.vimMode).toBe("normal");
+			expect(editor.getText()).toBe("/mo");
+			expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
+		});
+
+		it("honors remapped j/k selector bindings in Normal mode without running Vim motions", async () => {
+			const previous = getKeybindings();
+			setKeybindings(KeybindingsManager.inMemory({ "tui.select.down": "j", "tui.select.up": "k" }));
+			try {
+				const commands = ["model", "models"].map(value => ({ label: value, value }));
+				const editor = new VimComposer({ autocomplete: fixtureProvider({ commands, files: [] }) });
+				editor.setVimMode(true);
+				editor.handleInput("/mo");
+				await settle();
+				editor.handleInput(ESC);
+				editor.handleInput(ESC);
+				editor.handleInput("\t");
+				await settle();
+				const env = corpusEnvironment("dark");
+				const cursor = env.theme().symbols.symbol("nav.cursor");
+				const rows = () => paintNode(env, editor.composer.node, 80).rows.map(row => Bun.stripANSI(row));
+				expect(rows()).toContain(`${cursor} model`);
+				editor.handleInput("j");
+				expect(rows()).toContain(`${cursor} models`);
+				editor.handleInput("k");
+				expect(rows()).toContain(`${cursor} model`);
+				expect(editor.vimMode).toBe("normal");
+				expect(editor.getText()).toBe("/mo");
+				expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
+			} finally {
+				setKeybindings(previous);
+			}
 		});
 	});
 
@@ -468,16 +524,17 @@ describe("composer Vim mode", () => {
 	});
 
 	describe("protected regions", () => {
+		const atom = { type: "secret", id: "deploy" } as const;
+		const label = formatAtomChip(atom).label;
 		it.each([
-			// "see [Ima": the selection's tail lands inside the token.
-			["a Visual delete that clips an atom removes it whole", "see ", "here", "vllllllld", " here"],
+			["a Visual delete reaching an atom removes it whole", "see ", "here", "vlllld", " here"],
 			["x never splits an atom", "", `${BACKSPACE}!`, "x", "!"],
-			["a counted r refuses to cut an atom", "ab", "tail", "5rx", "ab[Image #1] tail"],
+			["a counted r refuses to cut an atom", "ab", "tail", "5rx", `ab${label} tail`],
 		])("%s", (_name, before, after, keys, want) => {
 			const editor = new VimComposer();
 			editor.setVimMode(true);
 			editor.setText(before);
-			editor.insertAtom("[Image #1]");
+			editor.composer.insertRichText([atom, " "]);
 			editor.handleInput(after);
 			check(editor, [`<Esc>gg${keys}`, want]);
 		});
@@ -695,7 +752,7 @@ describe("composer Vim mode", () => {
 			editor.rememberDraft();
 			editor.handleInput(`\x1b[200~${live}\x1b[201~`);
 			// Each draft numbers its own chips: the live one's paste is #1 again.
-			expect(editor.getText()).toBe(`${chipLabel("paste", 1)} `);
+			expect(editor.getText()).toBe(`${formatAtomChip({ type: "paste", n: 1, content: live }).label} `);
 			editor.setVimMode(true);
 			press(editor, "<Esc>k");
 			expect(editor.getExpandedText()).toBe(`${older} `);
@@ -752,12 +809,11 @@ describe("composer Vim mode with attachments", () => {
 		editor.setText("an older draft");
 		editor.rememberDraft();
 		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
-		editor.setText("look at this");
-		editor.composer.pendingImages.push(image);
+		editor.composer.setRichText(["look at this ", { type: "image", n: 1 }], [image]);
 		check(editor, ["<Esc>k", "an older draft"]);
 		// The recalled draft had no image; the live one's must not show on it.
 		expect(editor.composer.pendingImages).toEqual([]);
-		check(editor, ["j", "look at this"]);
+		check(editor, ["j", `look at this ${formatAtomChip({ type: "image", n: 1 }).label}`]);
 		expect(editor.composer.pendingImages).toEqual([image]);
 	});
 

@@ -1,0 +1,1 @@
+You are a next-word prediction model. Given a text excerpt, output ONLY the single immediate next word without spaces, quotes, or punctuation. If unsure, output your best single-word guess. Output nothing else.

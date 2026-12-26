@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "bun:test";
+import { describe, expect, it, jest, setSystemTime } from "bun:test";
 import { createHash } from "node:crypto";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { closeRelayTarget } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
@@ -332,7 +332,7 @@ describe("RelayBridge tab grouping", () => {
 		// What holds the tab, and what to do about it.
 		[
 			"Another debugger is already attached to the tab with id: 9.",
-			/already attached to the tab with id: 9\. Something in this Chrome attaches a debugger .*app: "own"/,
+			/already attached to the tab with id: 9\. The omp extension already debugs this tab for another omp session.*Reload the omp extension.*app: "own"/,
 		],
 	])(
 		"fails Target.createTarget and closes the new tab when Chrome refuses its attach: %s",
@@ -1448,6 +1448,18 @@ describe("RelayBridge page-session target lifecycle", () => {
 		expect(ext.rpcs("activateTab")).toHaveLength(0);
 		expect(ext.rpcs("removeTab")).toHaveLength(0);
 	});
+
+	it("answers a page session's bringToFront by selecting the tab, never letting Chrome focus its window", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })]);
+		const [cdp, connId, sessionId] = await openPage(bridge, ext, 1);
+		const sent = ext.rpcs("send").length;
+		const id = sendCdp(bridge, connId, { sessionId, method: "Page.bringToFront", params: {} });
+		await ack(bridge, ext, "activateTab");
+
+		expect(ext.rpcs("send").slice(sent)).toHaveLength(0);
+		expect(ext.rpcs("activateTab").map(rpc => rpc.tabId)).toEqual([1]);
+		expect(cdp.reply(id)).toMatchObject({ sessionId, result: {} });
+	});
 });
 
 describe("RelayBridge auto-attach gating", () => {
@@ -1528,6 +1540,102 @@ describe("RelayBridge auto-attach gating", () => {
 		expect(ext.pending("attach").map(r => r.tabId)).toEqual([1]);
 		await ack(bridge, ext, "attach");
 		expect(attachedTab1()).toBe(2);
+	});
+
+	it("retries a tab Chrome refused over its PDF viewer when its load state changes, not only its URL", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1, status: "complete" }), tab({ tabId: 2 })]);
+		const [cdp, connId] = await discoveringClient(bridge);
+		autoAttach(bridge, connId);
+		await ack(bridge, ext, "attach");
+		const attachedTab1 = () => attachedIds(cdp).filter(id => id === `TAB${ANON}.1`).length;
+
+		// A link opens a PDF in the same tab: Chrome detaches, and refuses the reattach while its viewer shows it.
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		await nack(bridge, ext, "attach", "Cannot access a chrome-extension:// URL of different extension");
+		expect(bridge.listTargets().map(t => t.id)).toEqual([pageId(2)]);
+		// Not barred for good: the same URL loading again is another chance.
+		await tabUpdated(bridge, ext, { tabId: 1, status: "loading" });
+		expect(ext.pending("attach").map(r => r.tabId)).toEqual([1]);
+		await nack(bridge, ext, "attach", "Cannot access a chrome-extension:// URL of different extension");
+
+		// The tab leaves the viewer: attached again, with nothing reopened.
+		await tabUpdated(bridge, ext, { tabId: 1, url: "https://bank.example/statements", status: "complete" });
+		expect(ext.pending("attach").map(r => r.tabId)).toEqual([1]);
+		await ack(bridge, ext, "attach");
+		expect(attachedTab1()).toBe(2);
+		expect(bridge.listTargets().map(t => t.id)).toEqual([pageId(1), pageId(2)]);
+	});
+
+	it("navigates a refused tab with Chrome's tab API and announces it again where it lands", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1, status: "complete" }), tab({ tabId: 2 })]);
+		const [cdp, connId] = await discoveringClient(bridge);
+		autoAttach(bridge, connId);
+		await ack(bridge, ext, "attach");
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		await nack(bridge, ext, "attach", "Cannot access a chrome-extension:// URL of different extension");
+		expect(bridge.listTargets().map(t => t.id)).toEqual([pageId(2)]);
+
+		const backId = await request(bridge, connId, {
+			method: "OMP.navigateTab",
+			params: { targetId: pageId(1), action: "back", timeoutMs: 5_000 },
+		});
+		expect(ext.pending("navigateTab")).toMatchObject([{ tabId: 1, action: "back", timeoutMs: 5_000 }]);
+		// The extension reports the tab's updates ahead of its answer.
+		await tabUpdated(bridge, ext, { tabId: 1, url: "https://bank.example/statements", status: "complete" });
+		await ack(bridge, ext, "navigateTab", { tab: tab({ tabId: 1, url: "https://bank.example/statements" }) });
+		expect(cdp.reply(backId)?.result).toMatchObject({ tab: { url: "https://bank.example/statements" } });
+		await ack(bridge, ext, "attach");
+		expect(bridge.listTargets().map(t => t.id)).toEqual([pageId(1), pageId(2)]);
+
+		const bad = await request(bridge, connId, {
+			method: "OMP.navigateTab",
+			params: { targetId: pageId(1), action: "goto" },
+		});
+		expect(cdp.reply(bad)).toHaveProperty("error");
+		expect(ext.pending("navigateTab")).toEqual([]);
+	});
+
+	it("keeps a tab refused for another reason barred through load-state changes until it navigates", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1, status: "complete" }), tab({ tabId: 2 })]);
+		autoAttach(bridge, (await discoveringClient(bridge))[1]);
+		await ack(bridge, ext, "attach");
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		await nack(bridge, ext, "attach", "Another debugger is already attached to the tab with id: 1.");
+		await tabUpdated(bridge, ext, { tabId: 1, status: "loading" });
+		expect(ext.pending("attach")).toEqual([]);
+		expect(bridge.listTargets().map(t => t.id)).toEqual([pageId(2)]);
+	});
+
+	it("tells the driving session where the tab went when Chrome detached, and why a target is withheld", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })]);
+		const [cdp, connId, sessionId] = await openPage(bridge, ext, 1);
+		await fromExt(bridge, ext, {
+			t: "detached",
+			tabId: 1,
+			reason: "target_closed",
+			url: "https://bank.example/statement.pdf",
+		});
+		expect(cdp.messages.find(m => m.method === "OMP.debuggerDetached" && m.sessionId === sessionId)?.params).toEqual({
+			reason: "target_closed",
+			url: "https://bank.example/statement.pdf",
+		});
+
+		const refused = "Cannot access a chrome-extension:// URL of different extension";
+		await request(bridge, connId, {
+			method: "Target.attachToTarget",
+			params: { targetId: pageId(1), flatten: true },
+		});
+		await nack(bridge, ext, "attach", refused);
+		const infoId = await request(bridge, connId, { method: "Target.getTargetInfo", params: { targetId: pageId(1) } });
+		expect(cdp.reply(infoId)?.result).toMatchObject({ refusal: refused, targetInfo: { targetId: pageId(1) } });
+		expect(cdp.reply(infoId)?.result).not.toHaveProperty("refusedByUser");
+
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+		const cancelledId = await request(bridge, connId, {
+			method: "Target.getTargetInfo",
+			params: { targetId: pageId(1) },
+		});
+		expect(cdp.reply(cancelledId)?.result).toMatchObject({ refusedByUser: true });
 	});
 
 	it("attaches and groups a tab Chrome refused over another extension's frame once a worker claims it", async () => {
@@ -2104,37 +2212,225 @@ describe("RelayBridge foreign extension frames", () => {
 	});
 });
 
-describe("RelayBridge download paths", () => {
-	async function askPath(bridge: RelayBridge, ext: FakeExtSocket): Promise<{ cdp: FakeCdpSocket; id: number }> {
-		const [cdp, connId, sessionId] = await openPage(bridge, ext, 1);
-		const id = ++msgSeq;
-		await request(bridge, connId, { id, sessionId, method: "OMP.downloadPath", params: { guid: "guid-1" } });
-		return { cdp, id };
-	}
-
-	it("looks up where Chrome saved a completed download", async () => {
-		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 1 });
-		const { cdp, id } = await askPath(bridge, ext);
-		expect(ext.pending("findDownload").map(rpc => rpc.guid)).toEqual(["guid-1"]);
-		await ack(bridge, ext, "findDownload", { filename: "/Users/me/Downloads/r (1).csv", state: "complete" });
-		expect(cdp.reply(id)).toMatchObject({
-			result: { filePath: "/Users/me/Downloads/r (1).csv" },
+describe("RelayBridge downloads", () => {
+	const item = (id: number, overrides: Record<string, unknown> = {}) => ({
+		id,
+		url: "https://bank.example/export.csv",
+		finalUrl: "https://bank.example/export.csv",
+		referrer: "https://bank.example/statements",
+		filename: "",
+		mime: "text/csv",
+		totalBytes: 8,
+		fileSize: -1,
+		bytesReceived: 0,
+		state: "in_progress",
+		danger: "safe",
+		startTime: "2026-12-03T10:00:00.000Z",
+		...overrides,
+	});
+	/** Root-session events the bridge sent `cdp` with `method`. */
+	const events = (cdp: FakeCdpSocket, method: string) =>
+		cdp.messages.filter(message => message.method === method && message.sessionId === undefined);
+	const arm = (bridge: RelayBridge, connId: number, tabId: number, params: Record<string, unknown> = {}) =>
+		request(bridge, connId, {
+			method: "OMP.armDownloads",
+			params: { targetId: pageId(tabId), armed: true, frames: [], ...params },
 		});
 
-		// A download Chrome has not finished, or that the extension paired with no item of Chrome's, has no path yet.
-		for (const found of [{ filename: "/Users/me/Downloads/r.csv", state: "in_progress" }, null]) {
-			const pending = await askPath(bridge, ext);
-			await ack(bridge, ext, "findDownload", found);
-			expect(pending.cdp.reply(pending.id)).toMatchObject({
-				error: { message: "Chrome has no completed download for this report" },
-			});
+	it("hands a page's reported download to its tab, and every change of it after", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 }), tab({ tabId: 2 })], {}, { downloadsProtocol: 2 });
+		const [one] = await driveTab(bridge, ext, 1);
+		const [two] = await driveTab(bridge, ext, 2);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, {
+			t: "download",
+			download: item(5, { state: "complete", filename: "/d/export.csv" }),
+		});
+		expect(
+			events(one, "OMP.download").map(event => (event.params as { download: { state: string } }).download.state),
+		).toEqual(["in_progress", "complete"]);
+		expect(events(one, "OMP.download")[0]?.params).toMatchObject({ targetId: pageId(1) });
+		expect(events(two, "OMP.download")).toEqual([]);
+	});
+
+	/** Item ids of the `OMP.download` changes `cdp` received, with their states. */
+	const received = (cdp: FakeCdpSocket) =>
+		events(cdp, "OMP.download").map(event => {
+			const { id, state } = (event.params as { download: { id: number; state: string } }).download;
+			return `${id}:${state}`;
+		});
+	const done = (id: number) => item(id, { state: "complete", filename: "/d/statement.pdf" });
+
+	it("keeps a download no armed worker took for the next worker that arms the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [idle] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(9), tabId: 1 });
+		expect(received(idle)).toEqual(["9:complete"]);
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1, { armed: false });
+		expect(received(next)).toEqual([]);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["9:complete"]);
+	});
+
+	it("gives a download that ends after Chrome detached its armed worker to the worker that re-adopts the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [detached, detachedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, detachedConn, 1);
+		// Chrome opened its PDF viewer; the old worker still claims the tab while it winds down.
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		await fromExt(bridge, ext, { t: "download", download: done(11), tabId: 1 });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["11:complete"]);
+		expect(received(detached)).toEqual(["11:complete"]);
+	});
+
+	it("delivers the end of a download Chrome resumed after an interruption, and no late change after it", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(5, { state: "interrupted", bytesReceived: 4 }) });
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		await fromExt(bridge, ext, { t: "download", download: { ...done(5), bytesReceived: 8 } });
+		await fromExt(bridge, ext, { t: "download", download: { ...done(5), bytesReceived: 8, fileSize: 8 } });
+		expect(received(worker)).toEqual(["5:in_progress", "5:interrupted", "5:complete"]);
+	});
+
+	it("keeps the resumed end of a download whose interruption an armed worker took for the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [, armedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, armedConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(6), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(6, { state: "interrupted", bytesReceived: 4 }) });
+		await arm(bridge, armedConn, 1, { armed: false });
+		await fromExt(bridge, ext, { t: "download", download: done(6) });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["6:complete"]);
+	});
+
+	it("keeps only where a download stands for the next worker, never a running state before its end", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [idle, idleConn] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(7), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(7, { state: "interrupted", bytesReceived: 4 }) });
+		// A running state handed over after the interruption would read as Chrome resuming the download.
+		await arm(bridge, idleConn, 1);
+		expect(received(idle)).toEqual(["7:in_progress", "7:interrupted", "7:interrupted"]);
+	});
+
+	it("hands no download kept past the hold to a worker that arms the tab later", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(8), tabId: 1 });
+		setSystemTime(new Date(Date.now() + 6 * 60_000));
+		try {
+			const [next, nextConn] = await driveTab(bridge, ext, 1);
+			await arm(bridge, nextConn, 1);
+			expect(received(next)).toEqual([]);
+		} finally {
+			setSystemTime();
 		}
 	});
 
+	it("keeps a late change to a download an armed worker took from the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [armed, armedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, armedConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(12), tabId: 1 });
+		expect(received(armed)).toEqual(["12:complete"]);
+		await arm(bridge, armedConn, 1, { armed: false });
+		// Chrome resends a finished download when its size or end time settles.
+		await fromExt(bridge, ext, { t: "download", download: { ...done(12), fileSize: 8 } });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual([]);
+	});
+
+	it("gives an unreported download to the one armed tab its referrer belongs to, never to another tab", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/statements" }), tab({ tabId: 2, url: "https://mail.example/" })],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [bank, bankConn] = await driveTab(bridge, ext, 1);
+		const [mail, mailConn] = await driveTab(bridge, ext, 2);
+		await arm(bridge, bankConn, 1);
+		await arm(bridge, mailConn, 2);
+		await fromExt(bridge, ext, { t: "download", download: item(6) });
+		expect(events(bank, "OMP.download")).toHaveLength(1);
+		expect(events(mail, "OMP.download")).toEqual([]);
+		expect(events(mail, "OMP.downloadSeen")[0]?.params).toMatchObject({
+			targetId: pageId(2),
+			reason: "it started in another tab omp drives",
+		});
+	});
+
+	it("follows a popup the armed tab opened, and gives a download that fits two armed tabs to neither", async () => {
+		const { bridge, ext } = relay(
+			[
+				tab({ tabId: 1, url: "https://bank.example/" }),
+				tab({ tabId: 2, url: "https://bank.example/other" }),
+				tab({ tabId: 3, url: "https://docs.bankcdn.example/viewer", openerTabId: 1 }),
+			],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [first, firstConn] = await driveTab(bridge, ext, 1);
+		const [second, secondConn] = await driveTab(bridge, ext, 2);
+		await arm(bridge, firstConn, 1);
+		await arm(bridge, secondConn, 2);
+		const popup = {
+			url: "https://docs.bankcdn.example/f.pdf",
+			finalUrl: "https://docs.bankcdn.example/f.pdf",
+			referrer: "https://docs.bankcdn.example/viewer",
+		};
+		await fromExt(bridge, ext, { t: "download", download: item(7, popup) });
+		expect(events(first, "OMP.download")).toHaveLength(1);
+		expect(events(second, "OMP.download")).toEqual([]);
+		await fromExt(bridge, ext, { t: "download", download: item(8) });
+		expect(events(first, "OMP.download")).toHaveLength(1);
+		expect(events(second, "OMP.download")).toEqual([]);
+		expect(events(second, "OMP.downloadSeen").at(-1)?.params).toMatchObject({
+			reason: "it fits 2 tabs omp drives (this one included), so omp gave it to none",
+		});
+	});
+
+	it("lets a waiting tab's site download freely and names the download its wait asked for", async () => {
+		const { bridge, ext } = relay(
+			[tab({ tabId: 1, url: "https://bank.example/statements" })],
+			{},
+			{ downloadsProtocol: 2 },
+		);
+		const [cdp, connId] = await driveTab(bridge, ext, 1);
+		const id = sendCdp(bridge, connId, {
+			method: "OMP.armDownloads",
+			params: { targetId: pageId(1), armed: true, wait: true, frames: [], filename: "march.csv" },
+		});
+		await flush();
+		expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true]);
+		await ack(bridge, ext, "nameDownloads");
+		expect(ext.pending("allowDownloads").map(rpc => rpc.url)).toEqual(["https://bank.example/statements"]);
+		const setting = { origin: "https://bank.example", setting: "allow", changed: true };
+		await ack(bridge, ext, "allowDownloads", setting);
+		expect(cdp.reply(id)).toMatchObject({ result: { setting } });
+		await fromExt(bridge, ext, { t: "download", download: item(9), tabId: 1 });
+		expect(ext.rpcs("nameDownload").map(({ downloadId, filename }) => ({ downloadId, filename }))).toEqual([
+			{ downloadId: 9, filename: "march.csv" },
+		]);
+		await ack(bridge, ext, "nameDownload");
+		await flush();
+		// The name was for one download: Chrome no longer holds its choice.
+		expect(ext.rpcs("nameDownloads").map(rpc => rpc.active)).toEqual([true, false]);
+	});
+
 	it("tells an extension installed before download tracking to update, without asking it", async () => {
-		const { bridge, ext } = relay([tab({ tabId: 1 })]);
-		const { cdp, id } = await askPath(bridge, ext);
-		expect(ext.rpcs("findDownload")).toEqual([]);
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 1 });
+		const [cdp, connId] = await driveTab(bridge, ext, 1);
+		const id = await arm(bridge, connId, 1, { wait: true });
+		expect(ext.rpcs("allowDownloads")).toEqual([]);
 		expect(cdp.reply(id)).toMatchObject({
 			error: { message: expect.stringContaining("run `omp browser-relay install`") },
 		});
@@ -2203,7 +2499,7 @@ describe("RelayBridge page overlay", () => {
 
 	const actions = (socket: FakeExtSocket) => socket.rpcs("overlay").map(rpc => [rpc.tabId, rpc.action]);
 	const inputs = (socket: FakeExtSocket) =>
-		socket.messages.flatMap(msg => (msg.t === "input" ? [[msg.tabId, msg.input]] : []));
+		socket.messages.flatMap(msg => (msg.t === "input" ? [[msg.tabId, msg.input] as const] : []));
 
 	/** An overlay-drawing extension with tab 1 claimed by a client holding `sessions` page sessions on it. */
 	async function claimedTab(sessions = 1) {
@@ -2267,8 +2563,8 @@ describe("RelayBridge page overlay", () => {
 		const bridge = new RelayBridge();
 		const ext = extension(bridge, [tab({ tabId: 1 })], OVERLAY);
 		const [, registryId, registrySession] = await openPage(bridge, ext, 1);
-		const [driver, driverId] = client(bridge, pageId(1));
-		const session = await attachPage(bridge, ext, driver, driverId, 1);
+		const [driver, clientId] = client(bridge, pageId(1));
+		const session = await attachPage(bridge, ext, driver, clientId, 1);
 		await ack(bridge, ext, "overlay");
 
 		/** Send one input command and answer its RPC with `ok`; resolves what the extension was told to draw for it. */
@@ -2276,7 +2572,7 @@ describe("RelayBridge page overlay", () => {
 			method: string,
 			params: Record<string, unknown>,
 			ok = true,
-			connId = driverId,
+			connId = clientId,
 			sessionId = session,
 		) => {
 			const before = inputs(ext).length;
@@ -2292,25 +2588,107 @@ describe("RelayBridge page overlay", () => {
 		expect(
 			await drive("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 }, true, registryId, registrySession),
 		).toEqual([]);
-		expect(await mouse({ type: "mouseMoved", x: 10, y: 20 })).toEqual([[1, { kind: "move", x: 10, y: 20 }]]);
+		const moved = await mouse({ type: "mouseMoved", x: 10, y: 20 });
+		const driverId = moved[0][1].driver;
+		if (!driverId) throw new Error("acknowledged move has no cursor driver");
+		// A client that never named an appearance draws Main's light arrow.
+		const main = { dark: false, palette: 0 };
+		expect(moved).toEqual([[1, { kind: "move", driver: driverId, appearance: main, x: 10, y: 20 }]]);
+		// The pressed-buttons mask tells the overlay whether a move is held, zero included.
+		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 1 })).toEqual([
+			[1, { kind: "move", driver: driverId, appearance: main, x: 10, y: 20, buttons: 1 }],
+		]);
+		expect(await mouse({ type: "mouseMoved", x: 10, y: 20, buttons: 0 })).toEqual([
+			[1, { kind: "move", driver: driverId, appearance: main, x: 10, y: 20, buttons: 0 }],
+		]);
 		// Chrome refused it: nothing happened on the page, so nothing is drawn.
 		const press = { type: "mousePressed", x: 10, y: 20, button: "right", clickCount: 2 };
 		expect(await mouse(press, false)).toEqual([]);
-		expect(await mouse(press)).toEqual([[1, { kind: "press", x: 10, y: 20, button: "right", clickCount: 2 }]]);
+		expect(await mouse(press)).toEqual([
+			[1, { kind: "press", driver: driverId, appearance: main, x: 10, y: 20, button: "right", clickCount: 2 }],
+		]);
 		expect(await mouse({ type: "mouseReleased", x: 10, y: 20, button: "right" })).toEqual([
-			[1, { kind: "release", x: 10, y: 20 }],
+			[1, { kind: "release", driver: driverId, appearance: main, x: 10, y: 20 }],
 		]);
 		// A cancelled press is moved off the page and released there: that is not where omp's pointer is.
 		const off = { x: -7919, y: -7919 };
 		expect(await mouse({ type: "mouseMoved", ...off })).toEqual([]);
 		expect(await mouse({ type: "mouseReleased", ...off, button: "left" })).toEqual([]);
-		expect(await mouse({ type: "mouseWheel", x: 3, y: 4, deltaX: 0, deltaY: 90 })).toEqual([
-			[1, { kind: "wheel", x: 3, y: 4 }],
+		expect(ext.messages.filter(msg => msg.t === "cancelInput")).toEqual([
+			{ t: "cancelInput", tabId: 1, driver: driverId },
 		]);
-		expect(await drive("Input.dispatchKeyEvent", { type: "keyDown", key: "a" })).toEqual([[1, { kind: "key" }]]);
-		expect(await drive("Input.insertText", { text: "secret" })).toEqual([[1, { kind: "key" }]]);
+		expect(await mouse({ type: "mouseWheel", x: 3, y: 4, deltaX: 0, deltaY: 90 })).toEqual([
+			[1, { kind: "wheel", driver: driverId, appearance: main, x: 3, y: 4 }],
+		]);
+		expect(await drive("Input.dispatchKeyEvent", { type: "keyDown", key: "a" })).toEqual([
+			[1, { kind: "key", driver: driverId, appearance: main }],
+		]);
+		expect(await drive("Input.insertText", { text: "secret" })).toEqual([
+			[1, { kind: "key", driver: driverId, appearance: main }],
+		]);
 		// What was typed never reaches the extension.
 		expect(JSON.stringify(ext.messages.filter(msg => msg.t === "input"))).not.toContain("secret");
+	});
+
+	it("distinguishes drivers from separate relay bridges sharing one Chrome tab", async () => {
+		const send = async () => {
+			const { bridge, ext, connId, pages } = await claimedTab();
+			await request(bridge, connId, { sessionId: pages[0], method: "Input.insertText", params: { text: "a" } });
+			await ack(bridge, ext, "send");
+			return inputs(ext)[0][1].driver;
+		};
+		expect(await send()).not.toBe(await send());
+	});
+
+	it("draws each claiming client's input in the appearance it set before sending it", async () => {
+		const bridge = new RelayBridge();
+		const ext = extension(bridge, [tab({ tabId: 1 })], OVERLAY);
+		// Two agents' workers driving one Chrome tab, each over its own connection.
+		const [first, firstId] = client(bridge, pageId(1));
+		const firstSession = await attachPage(bridge, ext, first, firstId, 1);
+		const [second, secondId] = client(bridge, pageId(1));
+		const secondSession = await attachPage(bridge, ext, second, secondId, 1);
+		await ack(bridge, ext, "overlay");
+
+		const setAppearance = (connId: number, appearance: unknown, slot?: number) =>
+			request(bridge, connId, { method: "OMP.setCursorAppearance", params: { appearance, slot } });
+		const move = (connId: number, sessionId: string, x: number) =>
+			request(bridge, connId, {
+				sessionId,
+				method: "Input.dispatchMouseEvent",
+				params: { type: "mouseMoved", x, y: 1 },
+			});
+		const answerAll = async () => {
+			for (const rpc of ext.pending("send")) await answer(bridge, ext, rpc.id);
+		};
+		const drawn = () => inputs(ext).map(([, input]) => input);
+
+		const agent = { dark: true, palette: 4 };
+		const main = { dark: false, palette: 0 };
+		const setId = await setAppearance(firstId, agent, 0);
+		expect(first.reply(setId)).toMatchObject({ result: {} });
+		await move(firstId, firstSession, 1);
+		// Another caller with identical colors takes over before Chrome acknowledges the first move.
+		await setAppearance(firstId, agent, 6);
+		await move(firstId, firstSession, 2);
+		// The other client set none: its input draws Main's light arrow, whatever the first one set.
+		await move(secondId, secondSession, 3);
+		// A palette this omp has no art for resets the client to Main's arrow rather than keeping the last one.
+		await setAppearance(firstId, { dark: true, palette: 7 });
+		await move(firstId, firstSession, 4);
+		await answerAll();
+		const moves = drawn();
+		const firstDriver = moves[0].driver;
+		const secondDriver = moves[2].driver;
+		expect(firstDriver).not.toBe(secondDriver);
+		expect(moves).toEqual([
+			{ kind: "move", x: 1, y: 1, driver: firstDriver, slot: 0, appearance: agent },
+			{ kind: "move", x: 2, y: 1, driver: firstDriver, slot: 6, appearance: agent },
+			{ kind: "move", x: 3, y: 1, driver: secondDriver, appearance: main },
+			{ kind: "move", x: 4, y: 1, driver: firstDriver, appearance: main },
+		]);
+		bridge.cdpClosed(firstId);
+		expect(ext.messages.at(-1)).toMatchObject({ t: "cancelInput", driver: firstDriver, tabId: 1 });
 	});
 
 	it("draws in the browser of the claimed tab when another browser has a tab with the same id", async () => {
@@ -2326,7 +2704,9 @@ describe("RelayBridge page overlay", () => {
 			params: { type: "mouseMoved", x: 1, y: 2 },
 		});
 		await ack(bridge, chrome, "send");
-		expect(inputs(chrome)).toEqual([[1, { kind: "move", x: 1, y: 2 }]]);
+		expect(inputs(chrome)).toEqual([
+			[1, { kind: "move", x: 1, y: 2, driver: expect.any(String), appearance: { dark: false, palette: 0 } }],
+		]);
 		expect(actions(edge)).toEqual([]);
 		expect(inputs(edge)).toEqual([]);
 	});

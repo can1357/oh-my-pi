@@ -28,6 +28,7 @@ import type { UiNode } from "../../node";
 import type { Hit } from "../paint";
 import {
 	cyclesInPlace,
+	findPrefsRow,
 	isSearching,
 	menuOptions,
 	PREFS_DRAG,
@@ -42,14 +43,8 @@ import {
 	selectedRow,
 } from "../painters/prefs-model";
 import { widgetKeyMatches } from "../keymap";
-import { defineWidget, type WidgetContext } from "../widgets";
-import { nodeState } from "../painters/state";
+import { defineWidget, nodeState, type WidgetContext } from "../widgets";
 import { PLAIN_THEME } from "../../theme/plain";
-
-function findRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
-	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
-	return undefined;
-}
 
 /** Items of the page (glyphs do not matter for navigation). */
 function itemsOf(node: UiNode): PrefsItem[] {
@@ -230,7 +225,7 @@ defineWidget("prefs", {
 		if (props.role) return false;
 		const editing = props.editing;
 		if (editing) {
-			const row = findRow(props, editing.row);
+			const row = findPrefsRow(props, editing.row);
 			return row ? editingKey(node, row, editing.option, key, cx) : false;
 		}
 		if (widgetKeyMatches(key, "select.up")) return moveRow(node, -1, true, cx);
@@ -244,7 +239,7 @@ defineWidget("prefs", {
 		if (widgetKeyMatches(key, "select.confirm") || key.id === "space") {
 			const items = itemsOf(node);
 			const id = selectedRow(props, props.term, items);
-			const row = id === undefined ? undefined : findRow(props, id);
+			const row = id === undefined ? undefined : findPrefsRow(props, id);
 			if (row) activateRow(row, cx);
 			return true;
 		}
@@ -273,7 +268,7 @@ function pointer(
 	const wheel = mouse.button === "wheel-up" ? -1 : mouse.button === "wheel-down" ? 1 : 0;
 	const editing = props.editing;
 	if (editing) {
-		const row = findRow(props, editing.row);
+		const row = findPrefsRow(props, editing.row);
 		if (!row || row.control.k === "text") return true;
 		const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined);
 		const options = row.control.k === "multi" ? row.control.options : menuOptions(row.control);
@@ -350,7 +345,7 @@ function pointer(
 		const wasSelected = selectedRow(props, prefsProps(node).term, items) === id;
 		if (!wasSelected) selectRow(node, id, cx);
 		else if (kind === "row") {
-			const row = findRow(props, id);
+			const row = findPrefsRow(props, id);
 			if (row) activateRow(row, cx);
 		}
 	}

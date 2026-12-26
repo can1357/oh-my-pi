@@ -5,19 +5,13 @@
  * speaks it.
  */
 import { isRecord, logger, postmortem, readSseEvents } from "@oh-my-pi/pi-utils";
-import {
-	createMCPJsonRpcError,
-	MCPTransportError,
-	nonRetryableMCPTransportError,
-	normalizeMCPTransportError,
-} from "../errors";
+import { MCPTransportError, nonRetryableMCPTransportError, normalizeMCPTransportError } from "../errors";
 import { routeProgressNotification, withProgressToken } from "../progress";
 import { RequestIdAllocator } from "../request-id";
 import type { MCPRequestOptions, MCPTransport } from "../types";
-import { toJsonRpcError } from "../types";
 import type { McpRemoteSpec } from "./contract";
 import { mcpFetch } from "./header-policy";
-import { jsonRpcErrorOf } from "./stdio-upstream";
+import { answerServerRequest, settleJsonRpcResponse } from "./stdio-upstream";
 
 interface PendingRequest {
 	resolve(value: unknown): void;
@@ -224,22 +218,7 @@ export class SseUpstream implements MCPTransport {
 		const pending = this.#pending.get(id);
 		if (!pending) return;
 		this.#pending.delete(id);
-		if (message.error === undefined) {
-			pending.resolve(message.result);
-			return;
-		}
-		const rpc = jsonRpcErrorOf(message.error);
-		pending.reject(
-			rpc
-				? createMCPJsonRpcError("http", rpc)
-				: new MCPTransportError({
-						transport: "http",
-						stage: "decode",
-						failure: "malformed_response",
-						message: "Malformed JSON-RPC error response",
-						retryable: false,
-					}),
-		);
+		settleJsonRpcResponse(pending, message, "http");
 	}
 
 	async request<T = unknown>(
@@ -348,13 +327,7 @@ export class SseUpstream implements MCPTransport {
 	}
 
 	async #handleServerRequest(id: string | number, method: string, params: unknown): Promise<void> {
-		let response: Record<string, unknown>;
-		try {
-			if (!this.onRequest) throw Object.assign(new Error("Method not found"), { code: -32601 });
-			response = { jsonrpc: "2.0", id, result: (await this.onRequest(method, params)) ?? {} };
-		} catch (error) {
-			response = { jsonrpc: "2.0", id, error: toJsonRpcError(error) };
-		}
+		const response = await answerServerRequest(this.onRequest?.bind(this), id, method, params);
 		if (!this.#connected) return;
 		try {
 			const delivered = await this.#post(response, this.#lifecycleController.signal);

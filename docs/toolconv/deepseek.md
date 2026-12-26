@@ -438,21 +438,22 @@ dispatch.
 ### Native leaked-markup healing
 
 OpenAI-completions healing uses `model.compat.streamMarkupHealingPattern`.
-The catalog defaults DeepSeek-class models to `dsml` on `ollama`,
-`ollama-cloud`, `nvidia`, `deepseek`, `fireworks`, `nanogpt`, `opencode-go`,
-`openrouter`, `litellm`, and `nous`; authored compatibility can override
-the pattern. The native Ollama adapter selects `dsml` directly for
+The catalog assigns DeepSeek-class models `dsml` only on hosts without
+working tool calls: `koboldcpp`, `llama.cpp`, `lm-studio`, `nanogpt`,
+`ollama`, `ollama-cloud`, and `vllm`. Hosts with native tool calls
+(`deepseek`, `openrouter`, `fireworks`, …) never turn text into a call;
+authored compatibility can set the pattern for a custom provider. The
+native Ollama adapter selects `dsml` directly for
 `model.identity.class === "deepseek"`.
 
-`StreamMarkupHealing` with the `dsml` pattern delegates to
+`MarkupHealingScanner` with the `dsml` pattern delegates to
 `XmlInbandScanner` with `xmlTagset: "dsml"` and therefore the same
 `DeepSeekInbandScanner`. Unlike the owned-stream projector, the healer
 reconstructs calls only from `toolEnd`: an unfinished call produces no
 synthesized call. Healed calls get `call_…` ids and JSON-string arguments.
-When an upstream chunk also supplies structured tool calls, the
-OpenAI-completions and Ollama adapters use `feedEventsWithoutCalls` to strip
-the markup without synthesizing duplicates. Cleaned text additionally
-passes through the generic leaked-thinking healer. DSML is accepted for
+When an upstream chunk also supplies structured tool calls, the adapters drop
+the call healed from that chunk's text rather than run it twice. Cleaned text
+additionally passes through the generic leaked-thinking healer. DSML is accepted for
 recovery but is not the owned dialect's emitted history format.
 
 ## Sources

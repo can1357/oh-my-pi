@@ -3,6 +3,7 @@ import { type AgentMessage, filterProviderReplayMessages } from "@oh-my-pi/pi-ag
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import {
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
@@ -10,6 +11,7 @@ import {
 	convertMessagesForContextView,
 	convertToLlm,
 	dedupeEphemeralReply,
+	BTW_INJECT_MESSAGE_TYPE,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	operatorTitleText,
 	replaceLlmImagesWithText,
@@ -107,6 +109,31 @@ describe("convertToLlm", () => {
 		expect(incoming).toMatchObject({ role: "user", attribution: "agent" });
 	});
 
+	it("projects structured skill steering with images using the current secret registration", () => {
+		const registry = new SecretObfuscator([], "K".repeat(43));
+		const id = "build-key";
+		const oldToken = registry.registerNamedSecret(id, "synthetic-old-build-key-59");
+		const model = { type: "model" as const, selector: "provider/model", name: "Example", agent: "m1" };
+		const skill = customMessage(SKILL_PROMPT_MESSAGE_TYPE, "user", {
+			argsRichText: ["deploy with ", { type: "secret", id }, " and ", model],
+			steering: true,
+		});
+		skill.content = [{ type: "text", text: "Instructions\nUser: " }, COLLAB_IMAGE];
+		const messages = wrapSteeringForModel([skill]);
+
+		const first = convertToLlm(messages, undefined, registry)[0].content;
+		expect(first).toEqual([
+			{ type: "text", text: expect.stringContaining(`Instructions\nUser: deploy with ${oldToken}`) },
+			COLLAB_IMAGE,
+		]);
+		expect(JSON.stringify(first).match(/<system-notice>/g)).toHaveLength(1);
+		expect(JSON.stringify(first)).toContain(JSON.stringify('<MDL id="1" agent="m1" name="Example"/>').slice(1, -1));
+		const newToken = registry.registerNamedSecret(id, "synthetic-new-build-key-21");
+		const replay = JSON.stringify(convertToLlm(messages, undefined, registry)[0].content);
+		expect(replay).toContain(newToken);
+		expect(replay).not.toContain(oldToken);
+	});
+
 	it("strips the demoted trailing thinking run from the assistant LLM view when its continuity message follows", () => {
 		const messages: AgentMessage[] = [unfinishedThinking(), interruptedThinkingContinuity()];
 		const llm = convertToLlm(messages, QUOTED_THINKING_READER);
@@ -147,6 +174,23 @@ describe("convertMessagesForContextView", () => {
 		expect(convertToLlm(wrapSteeringForModel(wrapped))).toEqual(production);
 		expect(convertMessagesForContextView(wrapped).map(entry => entry.message)).toEqual(production);
 		expect(messages).toEqual([steering()]);
+	});
+
+	it("delivers a /btw request to the model as the user's steer, in the interjection envelope", () => {
+		const request: AgentMessage = {
+			role: "custom",
+			customType: BTW_INJECT_MESSAGE_TYPE,
+			content: "Also add the new arrivals.",
+			display: true,
+			attribution: "user",
+			timestamp: 1,
+		};
+		const [llm] = convertToLlm(wrapSteeringForModel([request]));
+		expect(llm?.role).toBe("user");
+		const content = llm?.content;
+		if (typeof content !== "string") throw new Error("Expected string steering content");
+		expect(content).toContain("Also add the new arrivals.");
+		expect(content.match(/<system-notice>/g)).toHaveLength(1);
 	});
 
 	it("maps source indices across omitted messages and image-bearing splits", () => {

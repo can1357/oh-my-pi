@@ -6,6 +6,7 @@
  * `===== info =====`); all render as discrete highlighted cells. When the result
  * carries typed per-cell details, each cell's output is interleaved beneath its code.
  */
+import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import type { ReactNode } from "react";
 import { Markdown } from "../../components/transcript/Markdown";
 import { Badges, CodeBlock, InvalidArg, Note, Output, ResultImages, ResultText } from "../parts";
@@ -319,8 +320,6 @@ interface EvalViewEntry {
 	view: EvalView;
 }
 
-type EvalOutputPart = { kind: "text"; text: string } | { kind: "view"; view: EvalView };
-
 function viewOf(raw: unknown): EvalView | null {
 	if (!isRecord(raw)) return null;
 	switch (raw.kind) {
@@ -356,28 +355,6 @@ function viewsOf(raw: unknown): EvalViewEntry[] {
 		if (view) out.push({ text: item.text, view });
 	}
 	return out;
-}
-
-/** Same split as the coding-agent eval look: views in order via a moving `indexOf` cursor; unmatched skipped. */
-function splitEvalOutput(output: string, views: readonly EvalViewEntry[]): EvalOutputPart[] {
-	const parts: EvalOutputPart[] = [];
-	const pushText = (chunk: string, trimStart: boolean, trimEnd: boolean): void => {
-		let text = chunk;
-		if (trimStart) text = text.replace(/^\n+/, "");
-		if (trimEnd) text = text.replace(/\n+$/, "");
-		if (text.trim().length > 0) parts.push({ kind: "text", text });
-	};
-	let cursor = 0;
-	for (const entry of views) {
-		if (!entry.text) continue;
-		const at = output.indexOf(entry.text, cursor);
-		if (at < 0) continue;
-		pushText(output.slice(cursor, at), cursor > 0, true);
-		parts.push({ kind: "view", view: entry.view });
-		cursor = at + entry.text.length;
-	}
-	pushText(output.slice(cursor), cursor > 0, cursor > 0);
-	return parts;
 }
 
 function jsonText(value: unknown): string {
@@ -426,7 +403,7 @@ function ViewBlock({ view }: { view: EvalView }): ReactNode {
 
 function CellOutput({ cell }: { cell: DetailCell }): ReactNode {
 	const error = cell.status === "error";
-	const parts = splitEvalOutput(cell.output, cell.views);
+	const parts = splitAroundViews(cell.output, cell.views);
 	return parts.map((part, i) =>
 		part.kind === "text" ? (
 			<Output key={`p${i}`} text={part.text} maxLines={12} error={error} />

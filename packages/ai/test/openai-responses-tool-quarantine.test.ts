@@ -29,6 +29,14 @@ const leftoverTool = rawTool("mcp__leftover_union", {
 	properties: { kind: { type: "string" } },
 	anyOf: [{ required: ["kind"] }, { minProperties: 2 }],
 });
+const objectUnionTool = rawTool("mcp__object_union", {
+	type: "object",
+	properties: { kind: { type: "string" } },
+	anyOf: [
+		{ type: "object", properties: { a: { type: "string" } } },
+		{ type: "object", properties: { b: { type: "number" } } },
+	],
+});
 const goodTool: Tool = { name: "read_file", description: "read a file", parameters: type({ path: "string" }) };
 
 describe("findStrictToolSchemaViolation (#2652)", () => {
@@ -59,6 +67,19 @@ describe("findStrictToolSchemaViolation (#2652)", () => {
 		};
 		expect(findStrictToolSchemaViolation(schema, "#", { rejectRootObjectUnion: true })).toBeNull();
 	});
+
+	it("rejects an object-typed root that still carries an object-branch anyOf for xAI", () => {
+		const schema = {
+			type: "object",
+			properties: { kind: { type: "string" } },
+			anyOf: [
+				{ type: "object", properties: { a: { type: "string" } } },
+				{ type: "object", properties: { b: { type: "number" } } },
+			],
+		};
+		expect(findStrictToolSchemaViolation(schema, "#", { rejectRootObjectUnion: true })).toBe("#/anyOf");
+		expect(findStrictToolSchemaViolation(schema)).toBeNull();
+	});
 });
 
 describe("convertTools quarantine (#2652)", () => {
@@ -68,6 +89,8 @@ describe("convertTools quarantine (#2652)", () => {
 		["preserves an exclusive-required tool on OpenAI", coverageTool, openai, [coverageTool.name, "read_file"], 2],
 		["keeps a leftover object-root union on OpenAI", leftoverTool, openai, [leftoverTool.name, "read_file"], 2],
 		["quarantines a leftover object-root union on xAI", leftoverTool, xai, ["read_file"], undefined],
+		["quarantines an object-branch root union on xAI", objectUnionTool, xai, ["read_file"], undefined],
+		["keeps an object-branch root union on OpenAI", objectUnionTool, openai, [objectUnionTool.name, "read_file"], 2],
 	] as const)("%s", (_label, tool, model, names, anyOfLength) => {
 		const out = convertTools([tool, goodTool], true, model) as Array<{
 			name: string;

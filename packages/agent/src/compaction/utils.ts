@@ -2,12 +2,13 @@
  * Shared utilities for compaction and branch summarization.
  */
 
-import type { Message, ToolCall } from "@oh-my-pi/pi-ai";
+import type { Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type Dialect, getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
 import { escapeHarmonyControlTokens } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { prompt, stringifyJson } from "@oh-my-pi/pi-utils";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { prompt, splitPathAndSel, stringifyJson } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import type { AgentMessage } from "../types";
+import type { AgentMessage, ReadTarget, ToolFileTargets } from "../types";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
 /** @deprecated Import these from `@oh-my-pi/snapcompact`. */
@@ -33,68 +34,38 @@ export function incompleteOutputError(prefix: string): string {
 	return `${prefix}: model output ended incomplete (stopReason: length)`;
 }
 
-// Read-tool selector grammar, mirrored from the conservative filesystem splitter in
-// packages/coding-agent/src/tools/path-utils.ts (splitPathAndSel). Keep in sync.
-// A trailing `:chunk` is a selector only when it is a line-range list
-// (`50`, `50-200`, `50+10`, `5-16,960-973`, `..` alias), `raw`, or `conflicts` —
-// alone or as a `range:raw` / `raw:range` compound.
-const RANGE_CHUNK_SRC = String.raw`L?\d+(?:(?:[-+]|\.\.)L?\d+|-|\.\.)?`;
-const RANGE_LIST_SRC = `${RANGE_CHUNK_SRC}(?:,${RANGE_CHUNK_SRC})*`;
-const READ_SELECTOR_RE = new RegExp(`^(?:${RANGE_LIST_SRC}|raw|conflicts)$`, "i");
-const READ_RANGE_ONLY_RE = new RegExp(`^${RANGE_LIST_SRC}$`, "i");
-const READ_RAW_ONLY_RE = /^raw$/i;
-const READ_ALTERNATE_FORM_RE = /^(?:raw|conflicts)$/i;
+/** The one place a persisted result's untyped `details` are taken for the contract the `read` and `edit` tools fill. */
+function fileTargets(result: ToolResultMessage | undefined): ToolFileTargets | null | undefined {
+	return result?.details as ToolFileTargets | null | undefined;
+}
 
 /**
- * Split a read-tool path into its base path and trailing selector, mirroring the
- * read tool's own splitter. Single source of the grammar in this package: the
- * file-operations list strips selectors via {@link stripReadSelector}, and the
- * supersede-prune pass keys on both parts via `readToolSupersedeKey`.
+ * The file and selector a `read` call names: what the read tool recorded in {@link ToolFileTargets.readTarget} after
+ * probing for literal filenames, else `path` split by the shared selector grammar.
  */
-export function splitReadSelector(path: string): { path: string; sel?: string } {
-	const colon = path.lastIndexOf(":");
-	if (colon <= 0) return { path };
-	const candidate = path.slice(colon + 1);
-	if (!READ_SELECTOR_RE.test(candidate)) return { path };
-	let base = path.slice(0, colon);
-	let sel = candidate;
-	// Compound trailing selector: `path:1-50:raw` or `path:raw:1-50`.
-	const inner = base.lastIndexOf(":");
-	if (inner > 0) {
-		const innerCandidate = base.slice(inner + 1);
-		const innerIsRaw = READ_RAW_ONLY_RE.test(innerCandidate);
-		const outerIsRaw = READ_RAW_ONLY_RE.test(candidate);
-		const innerIsRange = READ_RANGE_ONLY_RE.test(innerCandidate);
-		const outerIsRange = READ_RANGE_ONLY_RE.test(candidate);
-		if ((innerIsRaw && outerIsRange) || (innerIsRange && outerIsRaw)) {
-			sel = `${innerCandidate}:${candidate}`;
-			base = base.slice(0, inner);
-		}
+export function resolveReadTarget(path: string, result?: ToolResultMessage): ReadTarget {
+	return fileTargets(result)?.readTarget ?? splitPathAndSel(path);
+}
+
+/** Index `toolResult` messages by `toolCallId`, for {@link extractFileOpsFromMessage}. */
+export function collectToolResultsByCallId(messages: Iterable<AgentMessage>): Map<string, ToolResultMessage> {
+	const byCallId = new Map<string, ToolResultMessage>();
+	for (const message of messages) {
+		if (message.role === "toolResult") byCallId.set(message.toolCallId, message);
 	}
-	return { path: base, sel };
+	return byCallId;
 }
 
 /**
- * Strip a trailing read-tool selector (`:50-200`, `:raw`, `:1-50:raw`, `:conflicts`, …)
- * so the same file read with different line ranges dedupes to one `<files>` entry
- * and matches its write/edit path when computing Read/Write/RW markers.
+ * Add the files an assistant message's `read`, `write` and `edit` calls touched to `fileOps`. The
+ * {@link ToolFileTargets} on the calls' results in `toolResultsByCallId` win over the arguments; an edit that names
+ * its files only inside a patch has no others. Any other message adds nothing.
  */
-export function stripReadSelector(path: string): string {
-	return splitReadSelector(path).path;
-}
-
-/**
- * Whether a selector from {@link splitReadSelector} shows the file in a form other
- * than its plain lines: verbatim `raw` bytes or the merge `conflicts` view.
- */
-export function isAlternateFormReadSelector(sel: string): boolean {
-	return sel.split(":").some(part => READ_ALTERNATE_FORM_RE.test(part));
-}
-
-/**
- * Extract file operations from tool calls in an assistant message.
- */
-export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapcompact.FileOperations): void {
+export function extractFileOpsFromMessage(
+	message: AgentMessage,
+	fileOps: snapcompact.FileOperations,
+	toolResultsByCallId: ReadonlyMap<string, ToolResultMessage>,
+): void {
 	if (message.role !== "assistant") return;
 	if (!("content" in message) || !Array.isArray(message.content)) return;
 
@@ -106,6 +77,13 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapco
 		const args = block.arguments as Record<string, unknown> | undefined;
 		if (!args) continue;
 
+		const result = "id" in block && typeof block.id === "string" ? toolResultsByCallId.get(block.id) : undefined;
+		const editedPaths = block.name === "edit" ? fileTargets(result)?.editedPaths : undefined;
+		if (editedPaths) {
+			for (const edited of editedPaths) fileOps.edited.add(edited);
+			continue;
+		}
+
 		const path = typeof args.path === "string" ? args.path : undefined;
 		if (!path) continue;
 
@@ -115,7 +93,7 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: snapco
 
 		switch (block.name) {
 			case "read":
-				fileOps.read.add(stripReadSelector(path));
+				fileOps.read.add(resolveReadTarget(path, result).path);
 				break;
 			case "write":
 				fileOps.written.add(path);
@@ -137,6 +115,25 @@ const TOOL_RESULT_MAX_CHARS = 2000;
 /**
  * Truncate tool results to the same representation used in summarization prompts.
  */
+/** A tool result's text as the summarizer sees it: text blocks joined and truncated; "" when it has none. */
+export function toolResultSummaryText(content: readonly (TextContent | { type: string })[]): string {
+	const text = joinTextContent(content, "");
+	return text ? truncateToolResultForSummary(text) : "";
+}
+
+/** Adds the files a previous pi-generated summary recorded (read and modified) to `fileOps`, for cumulative tracking. */
+export function addSummaryFileOps(
+	fileOps: snapcompact.FileOperations,
+	details: { readFiles: readonly string[]; modifiedFiles: readonly string[] },
+): void {
+	if (Array.isArray(details.readFiles)) {
+		for (const f of details.readFiles) fileOps.read.add(f);
+	}
+	if (Array.isArray(details.modifiedFiles)) {
+		for (const f of details.modifiedFiles) fileOps.edited.add(f);
+	}
+}
+
 export function truncateToolResultForSummary(text: string): string {
 	if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
 	const truncatedChars = text.length - TOOL_RESULT_MAX_CHARS;
@@ -193,15 +190,9 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 			}
 			if (msg.role === "toolResult") {
 				if (uselessCallIds.has(msg.toolCallId)) continue;
-				const text = msg.content
-					.filter((c): c is { type: "text"; text: string } => c.type === "text")
-					.map(c => c.text)
-					.join("");
+				const text = toolResultSummaryText(msg.content);
 				if (!text) continue;
-				processed.push({
-					...msg,
-					content: [{ type: "text", text: truncateToolResultForSummary(text) }],
-				});
+				processed.push({ ...msg, content: [{ type: "text", text }] });
 				continue;
 			}
 			processed.push(msg);
@@ -212,13 +203,7 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 	const parts: string[] = [];
 	for (const msg of messages) {
 		if (msg.role === "user") {
-			const content =
-				typeof msg.content === "string"
-					? msg.content
-					: msg.content
-							.filter((c): c is { type: "text"; text: string } => c.type === "text")
-							.map(c => c.text)
-							.join("");
+			const content = typeof msg.content === "string" ? msg.content : joinTextContent(msg.content, "");
 			if (content) parts.push(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
 			const textParts: string[] = [];
@@ -247,14 +232,8 @@ export function serializeConversation(messages: Message[], dialect?: Dialect, dr
 			}
 		} else if (msg.role === "toolResult") {
 			if (uselessCallIds.has(msg.toolCallId)) continue;
-			const content = msg.content
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map(c => c.text)
-				.join("");
-			if (content) {
-				const text = truncateToolResultForSummary(content);
-				parts.push(`[Tool Result]: ${text}`);
-			}
+			const text = toolResultSummaryText(msg.content);
+			if (text) parts.push(`[Tool Result]: ${text}`);
 		}
 	}
 

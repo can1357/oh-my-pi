@@ -20,6 +20,7 @@ import {
 	compactionConfirmPending,
 	MODEL_KIND_TABS,
 	type ModelHubState,
+	NAME_INPUT_HINT,
 	ROLE_TABS,
 	type SidebarEntry,
 	type StripState,
@@ -106,8 +107,9 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 				`${theme.style("accent", ` ${verb} `)}${label}${theme.style("accent", ` — ${enter} picks the fallback model, ${cancel} cancels`)}`,
 			);
 		}
+		const scope = hub.source.modelRoleStorage === "session" ? " (this session)" : "";
 		return cut(
-			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", ` — ${enter} assigns, ${cancel} cancels`)}`,
+			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", `${scope} — ${enter} assigns, ${cancel} cancels`)}`,
 		);
 	}
 	const entry = hub.activeEntry();
@@ -119,7 +121,8 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 			text = `Recently used models${scoped}`;
 			break;
 		case "roles":
-			text = "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
+			text = hub.source.modelRoleStorage === "session" ? "Role edits: this session" : "Model roles";
+			text += " — f adds a retry fallback, cleared roles fall back to auto-selection";
 			break;
 		case "provider":
 			text = entry.locked
@@ -412,11 +415,8 @@ export function stripRow(
 		const max = strip.purpose === "compaction" ? 10 : 32;
 		const fieldWidth = Math.max(8, Math.min(max, width - visibleWidth(label) - 24));
 		const field = padTo(caretField(theme, "> ", strip.field.text, strip.field.cursor, fieldWidth), fieldWidth);
-		let hint: string;
-		if (strip.purpose === "compaction") {
-			const notice = compactionNotice(hub, strip);
-			hint = theme.style(notice.style, notice.text);
-		} else hint = theme.style("dim", "(letters, digits, - and _)");
+		const notice = strip.purpose === "compaction" ? compactionNotice(hub, strip) : nameNotice(strip);
+		const hint = theme.style(notice.style, notice.text);
 		return {
 			row: truncate(`${theme.style("accent", label)} ${field} ${hint}`, width, theme.symbols.ellipsis),
 			ranges: [],
@@ -451,6 +451,14 @@ export function compactionNotice(
 		if (preview) return { text: preview, style: "dim" };
 	}
 	return { text: COMPACTION_INPUT_HINT, style: "dim" };
+}
+
+/** A role or preset name field's note: why the last name was refused, else the naming rule. */
+export function nameNotice(strip: Extract<StripState, { purpose: "role" | "preset" }>): {
+	text: string;
+	style: "error" | "dim";
+} {
+	return strip.error ? { text: strip.error, style: "error" } : { text: NAME_INPUT_HINT, style: "dim" };
 }
 
 function paintHub(node: UiNode, cx: PaintContext) {

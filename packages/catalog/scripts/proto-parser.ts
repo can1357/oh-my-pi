@@ -632,36 +632,48 @@ class Parser {
 		else if (this.#matchIdent("required")) rule = "required";
 		else if (this.#matchIdent("repeated")) rule = "repeated";
 
+		return this.#parseTypedField(comment, rule);
+	}
+
+	/** `type name = number [options];`: a scalar or message field (enum references resolve later). */
+	#parseTypedField(comment: string | undefined, rule: ProtoBaseField["rule"]): ProtoScalarField | ProtoMessageField {
 		const typeName = this.#expectIdent();
-		const fieldName = this.#expectIdent();
-		this.#expectSymbol("=");
-		const fieldNumber = this.#expectNumber();
-		const options = this.#parseFieldOptions();
-		this.#expectSymbol(";");
-
-		const jsonName = this.#findOptionString(options, "json_name") || protoToCamelCase(fieldName);
-
+		const { name, jsonName, number, options } = this.#parseFieldTail();
 		if (PROTO_SCALAR_TYPES[typeName]) {
 			return {
 				kind: "scalar",
-				name: fieldName,
+				name,
 				jsonName,
-				number: fieldNumber,
-				rule,
+				number,
+				...(rule !== undefined && { rule }),
 				scalarType: normalizeScalarType(typeName),
 				comment,
 				options,
 			};
 		}
-
 		return {
 			kind: "message",
-			name: fieldName,
+			name,
 			jsonName,
-			number: fieldNumber,
-			rule,
+			number,
+			...(rule !== undefined && { rule }),
 			typeName,
 			comment,
+			options,
+		};
+	}
+
+	/** `name = number [options];` after a field's type, with its JSON name. */
+	#parseFieldTail(): { name: string; jsonName: string; number: number; options: ProtoOption[] } {
+		const name = this.#expectIdent();
+		this.#expectSymbol("=");
+		const number = this.#expectNumber();
+		const options = this.#parseFieldOptions();
+		this.#expectSymbol(";");
+		return {
+			name,
+			jsonName: this.#findOptionString(options, "json_name") || protoToCamelCase(name),
+			number,
 			options,
 		};
 	}
@@ -674,20 +686,14 @@ class Parser {
 		const valueType = this.#expectIdent();
 		this.#expectSymbol(">");
 
-		const fieldName = this.#expectIdent();
-		this.#expectSymbol("=");
-		const fieldNumber = this.#expectNumber();
-		const options = this.#parseFieldOptions();
-		this.#expectSymbol(";");
-
-		const jsonName = this.#findOptionString(options, "json_name") || protoToCamelCase(fieldName);
+		const { name, jsonName, number, options } = this.#parseFieldTail();
 		const valueKind = PROTO_SCALAR_TYPES[valueType] ? "scalar" : "message";
 
 		return {
 			kind: "map",
-			name: fieldName,
+			name,
 			jsonName,
-			number: fieldNumber,
+			number,
 			keyType,
 			valueType,
 			valueKind,
@@ -709,37 +715,7 @@ class Parser {
 			} else if (this.#matchSymbol(";")) {
 				// empty semicolon
 			} else {
-				const fieldComment = this.#current.comment;
-				const typeName = this.#expectIdent();
-				const fieldName = this.#expectIdent();
-				this.#expectSymbol("=");
-				const fieldNumber = this.#expectNumber();
-				const options = this.#parseFieldOptions();
-				this.#expectSymbol(";");
-
-				const jsonName = this.#findOptionString(options, "json_name") || protoToCamelCase(fieldName);
-
-				if (PROTO_SCALAR_TYPES[typeName]) {
-					fields.push({
-						kind: "scalar",
-						name: fieldName,
-						jsonName,
-						number: fieldNumber,
-						scalarType: normalizeScalarType(typeName),
-						comment: fieldComment,
-						options,
-					});
-				} else {
-					fields.push({
-						kind: "message",
-						name: fieldName,
-						jsonName,
-						number: fieldNumber,
-						typeName,
-						comment: fieldComment,
-						options,
-					});
-				}
+				fields.push(this.#parseTypedField(this.#current.comment, undefined));
 			}
 		}
 
@@ -931,19 +907,18 @@ class Parser {
 
 	#skipExtendBlock(): void {
 		this.#expectIdent();
-		this.#expectSymbol("{");
-		let depth = 1;
-		while (depth > 0 && !this.#isEof) {
-			if (this.#matchSymbol("{")) depth++;
-			else if (this.#matchSymbol("}")) depth--;
-			else this.#current = this.#tokenizer.next();
-		}
-		this.#matchSymbol(";");
+		this.#skipBracedBlock();
 	}
+
 	#skipGroupBlock(): void {
 		this.#expectIdent();
 		this.#expectSymbol("=");
 		this.#expectNumber();
+		this.#skipBracedBlock();
+	}
+
+	/** Skips a `{ … }` body, nested braces included, and an optional trailing `;`. */
+	#skipBracedBlock(): void {
 		this.#expectSymbol("{");
 		let depth = 1;
 		while (depth > 0 && !this.#isEof) {
@@ -1080,33 +1055,23 @@ export class ProtoContext {
 	}
 
 	#initWellKnownTypes(): void {
+		// Timestamp and Duration share one shape: int64 seconds plus int32 nanos.
+		const secondsNanos = (name: string): ProtoMessage => ({
+			name,
+			fullName: `google.protobuf.${name}`,
+			fields: [
+				{ kind: "scalar", name: "seconds", jsonName: "seconds", number: 1, scalarType: "int64", options: [] },
+				{ kind: "scalar", name: "nanos", jsonName: "nanos", number: 2, scalarType: "int32", options: [] },
+			],
+			oneofs: [],
+			nestedEnums: [],
+			nestedMessages: [],
+			options: [],
+			reserved: [],
+		});
 		const googleTypes: ProtoMessage[] = [
-			{
-				name: "Timestamp",
-				fullName: "google.protobuf.Timestamp",
-				fields: [
-					{ kind: "scalar", name: "seconds", jsonName: "seconds", number: 1, scalarType: "int64", options: [] },
-					{ kind: "scalar", name: "nanos", jsonName: "nanos", number: 2, scalarType: "int32", options: [] },
-				],
-				oneofs: [],
-				nestedEnums: [],
-				nestedMessages: [],
-				options: [],
-				reserved: [],
-			},
-			{
-				name: "Duration",
-				fullName: "google.protobuf.Duration",
-				fields: [
-					{ kind: "scalar", name: "seconds", jsonName: "seconds", number: 1, scalarType: "int64", options: [] },
-					{ kind: "scalar", name: "nanos", jsonName: "nanos", number: 2, scalarType: "int32", options: [] },
-				],
-				oneofs: [],
-				nestedEnums: [],
-				nestedMessages: [],
-				options: [],
-				reserved: [],
-			},
+			secondsNanos("Timestamp"),
+			secondsNanos("Duration"),
 			{
 				name: "Empty",
 				fullName: "google.protobuf.Empty",
@@ -1348,6 +1313,19 @@ export function generateProtoTs(
 
 		if (options.includeDependencies ?? true) {
 			const visited = new Set<string>();
+			// Queue a referenced message once; record a referenced enum.
+			const follow = (typeName: string, msg: ProtoMessage): void => {
+				const resolved = ctx.lookupType(
+					typeName,
+					msg,
+					msg.fullName.includes(".") ? msg.fullName.slice(0, msg.fullName.lastIndexOf(".")) : undefined,
+				);
+				if (resolved.kind === "message" && !visited.has(resolved.target.fullName)) {
+					queue.push(resolved.target);
+				} else if (resolved.kind === "enum") {
+					neededEnumFullNames.add(resolved.target.fullName);
+				}
+			};
 			while (queue.length > 0) {
 				const msg = queue.shift()!;
 				if (visited.has(msg.fullName)) continue;
@@ -1356,44 +1334,17 @@ export function generateProtoTs(
 
 				for (const field of msg.fields) {
 					if (field.kind === "message" || field.kind === "enum") {
-						const resolved = ctx.lookupType(
-							field.typeName,
-							msg,
-							msg.fullName.includes(".") ? msg.fullName.slice(0, msg.fullName.lastIndexOf(".")) : undefined,
-						);
-						if (resolved.kind === "message" && !visited.has(resolved.target.fullName)) {
-							queue.push(resolved.target);
-						} else if (resolved.kind === "enum") {
-							neededEnumFullNames.add(resolved.target.fullName);
-						}
+						follow(field.typeName, msg);
 					} else if (field.kind === "map") {
 						if (field.valueKind === "message" || field.valueKind === "enum") {
-							const resolved = ctx.lookupType(
-								field.valueType,
-								msg,
-								msg.fullName.includes(".") ? msg.fullName.slice(0, msg.fullName.lastIndexOf(".")) : undefined,
-							);
-							if (resolved.kind === "message" && !visited.has(resolved.target.fullName)) {
-								queue.push(resolved.target);
-							} else if (resolved.kind === "enum") {
-								neededEnumFullNames.add(resolved.target.fullName);
-							}
+							follow(field.valueType, msg);
 						}
 					}
 				}
 				for (const oneof of msg.oneofs) {
 					for (const field of oneof.fields) {
 						if (field.kind === "message" || field.kind === "enum") {
-							const resolved = ctx.lookupType(
-								field.typeName,
-								msg,
-								msg.fullName.includes(".") ? msg.fullName.slice(0, msg.fullName.lastIndexOf(".")) : undefined,
-							);
-							if (resolved.kind === "message" && !visited.has(resolved.target.fullName)) {
-								queue.push(resolved.target);
-							} else if (resolved.kind === "enum") {
-								neededEnumFullNames.add(resolved.target.fullName);
-							}
+							follow(field.typeName, msg);
 						}
 					}
 				}

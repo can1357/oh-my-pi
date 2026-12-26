@@ -207,4 +207,114 @@ mod tests {
 		lock.release_native().expect("release");
 		let _ = std::fs::remove_file(&path);
 	}
+
+	/// Makes every later `socket(2)` of the calling thread fail with `EPERM`, as
+	/// a sandbox's seccomp policy does.
+	#[cfg(target_os = "linux")]
+	fn deny_sockets_on_this_thread() {
+		const fn op(code: u32, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+			libc::sock_filter { code: code as u16, jt, jf, k }
+		}
+
+		let mut filter = [
+			// `seccomp_data.nr` is at offset 0.
+			op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+			op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, libc::SYS_socket as u32),
+			op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+			op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+		];
+		let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+		// SAFETY: `program` and the filter it points to outlive the calls, which
+		// copy them; both settings apply to the calling thread only.
+		let installed = unsafe {
+			libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+				&& libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program) == 0
+		};
+		assert!(installed, "install the filter: {}", std::io::Error::last_os_error());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn lock_works_where_a_sandbox_denies_socket_creation() {
+		use std::{io::ErrorKind, os::unix::net::UnixDatagram, path::Path};
+
+		use super::FileLock;
+
+		let path = unique_lock_path("no-sockets");
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				deny_sockets_on_this_thread();
+				let denied = UnixDatagram::unbound().expect_err("the filter denies sockets");
+				assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+
+				assert!(!FileLock::is_held_path(&path).expect("probe the free path"));
+				let mut lock = FileLock::try_acquire_path(Path::new(&path)).expect("acquire");
+				assert!(lock.is_acquired());
+				assert!(FileLock::is_held_path(&path).expect("probe the held path"));
+				let rival = FileLock::try_acquire_path(Path::new(&path)).expect("rival attempt");
+				assert!(!rival.is_acquired());
+				lock.release_native().expect("release");
+			});
+		});
+		let _ = std::fs::remove_file(&path);
+	}
+
+	/// A child that another thread forks while the lock is held keeps a copy
+	/// of its descriptor until the child execs; a release frees the lock at
+	/// once all the same. The child stops before its `exec` only until the
+	/// test has released, probed and taken the lock again.
+	#[cfg(unix)]
+	#[test]
+	fn release_frees_the_lock_while_a_child_forked_meanwhile_has_not_exec_d() {
+		use std::{
+			io::{PipeWriter, Read as _, Write as _},
+			os::{fd::AsRawFd as _, unix::process::CommandExt as _},
+			process::Command,
+		};
+
+		/// Lets the child go on to its `exec`, also when an assertion fails.
+		struct LetGo(PipeWriter);
+
+		impl Drop for LetGo {
+			fn drop(&mut self) {
+				let _ = self.0.write_all(b"g");
+			}
+		}
+
+		let path = unique_lock_path("forked");
+		let path = path.as_str();
+		let mut lease = try_acquire(path).expect("acquire").expect("free lease");
+		let (mut forked, tell) = std::io::pipe().expect("pipe");
+		let (wait, go) = std::io::pipe().expect("pipe");
+		let go = LetGo(go);
+		let spawner = std::thread::spawn(move || {
+			let (tell_fd, wait_fd) = (tell.as_raw_fd(), wait.as_raw_fd());
+			let mut command = Command::new("true");
+			// SAFETY: write(2) and read(2) are async-signal-safe, and the child
+			// has its own copies of `tell_fd` and `wait_fd` from the fork.
+			unsafe {
+				command.pre_exec(move || {
+					libc::write(tell_fd, b"f".as_ptr().cast(), 1);
+					let mut byte = 0u8;
+					libc::read(wait_fd, (&raw mut byte).cast(), 1);
+					Ok(())
+				});
+			}
+			let status = command.status().expect("run the child");
+			drop((tell, wait));
+			status
+		});
+		forked
+			.read_exact(&mut [0; 1])
+			.expect("the child has forked");
+		lease.release().expect("release");
+		assert!(!is_held(path).expect("probe"), "the child forked meanwhile kept the lock");
+		let mut successor = try_acquire(path)
+			.expect("reacquire")
+			.expect("the lock is free");
+		successor.release().expect("release successor");
+		drop(go);
+		assert!(spawner.join().expect("spawner").success());
+		let _ = std::fs::remove_file(path);
+	}
 }

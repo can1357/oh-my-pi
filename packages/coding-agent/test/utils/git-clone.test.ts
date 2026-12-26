@@ -7,7 +7,7 @@ import { git } from "../helpers/ucodingagen14";
 
 // #1589: `git.clone({ sha })` hardcoded `--depth 1`, so a non-tip commit was missing and checkout failed.
 describe("git.clone with options.sha", () => {
-	const dir = TempDir.createSync("@omp-git-clone-test-");
+	const dir = TempDir.createSync("omp-git-clone-test-");
 	afterAll(() => dir.remove());
 	const upstream = dir.join("upstream");
 	// `file://` is required: local-path clones ignore `--depth`, which would mask the bug.

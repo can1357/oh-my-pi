@@ -13,7 +13,7 @@ const promptText = (session: AgentSession) => session.systemPrompt.join("\n");
 
 /** Edits AGENTS.md, runs `reset`, and expects both the prompt and its attribution to show the new file. */
 async function expectContextReload(reset: (session: AgentSession) => Promise<unknown>): Promise<void> {
-	await using kit = new LeanSessionKit("@pi-context-reload-", { keys: ["openai"] });
+	await using kit = new LeanSessionKit("pi-context-reload-", { keys: ["openai"] });
 	await Bun.write(kit.dir.join("AGENTS.md"), "ORIGINAL_RULES");
 	// `contextFiles` unset so discovery runs against disk.
 	const session = await kit.start({ contextFiles: undefined });
@@ -22,7 +22,7 @@ async function expectContextReload(reset: (session: AgentSession) => Promise<unk
 			.categories.find(category => category.id === "instruction-files")!
 			.entries.map(entry => entry.text)
 			.join("\n");
-	await session.refreshBaseSystemPrompt();
+	await session.proposeHeadRefresh();
 	expect(promptText(session)).toContain("ORIGINAL_RULES");
 	expect(instructionText()).toContain("ORIGINAL_RULES");
 
@@ -47,7 +47,7 @@ describe("AgentSession context-file reload on session reset", () => {
 				if (id === "rules") throw new Error("Rule discovery failed");
 				return await loadCapability(id, options);
 			});
-			await expect(session.refreshBaseSystemPrompt()).rejects.toThrow("Rule discovery failed");
+			await expect(session.proposeHeadRefresh()).rejects.toThrow("Rule discovery failed");
 			expect(session.systemPrompt).toEqual(previousPrompt);
 			discovery.mockRestore();
 			return await session.resetSessionContext();
@@ -74,6 +74,21 @@ describe("AgentSession context-file reload on session reset", () => {
 			return reset;
 		});
 	});
+
+	// A repository lookup that never settles is a cwd beside a dead network mount. Costs one
+	// startup deadline (5 s): the deadline is a constant inside createAgentSession.
+	it("starts without a repo context when the repository lookup never settles, and newSession() does not retry it", async () => {
+		const lookup = vi
+			.spyOn(repoContext, "resolveActiveRepoContext")
+			.mockImplementation(() => new Promise<never>(() => {}));
+		await using kit = new LeanSessionKit("@pi-dead-mount-", { keys: ["openai"] });
+		const session = await kit.start({ contextFiles: undefined });
+		expect(lookup).toHaveBeenCalledTimes(1);
+		const started = performance.now();
+		expect(await session.newSession()).toBe(true);
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(lookup).toHaveBeenCalledTimes(1);
+	}, 20_000);
 });
 
 describe("workspace tree in the system prompt", () => {
@@ -81,7 +96,7 @@ describe("workspace tree in the system prompt", () => {
 		run: (session: AgentSession, kit: LeanSessionKit) => Promise<void>,
 		options: { persisted?: boolean; workspaceTree?: WorkspaceTree } = {},
 	): Promise<void> {
-		await using kit = new LeanSessionKit("@pi-workspace-tree-", { keys: ["openai"] });
+		await using kit = new LeanSessionKit("pi-workspace-tree-", { keys: ["openai"] });
 		const cwd = kit.dir.join("project");
 		await Bun.write(path.join(cwd, "original_entry.txt"), "x");
 		const session = await kit.start({
@@ -127,7 +142,7 @@ describe("workspace tree in the system prompt", () => {
 		await withTreeSession(async (session, kit) => {
 			await Bun.write(kit.dir.join("project", "old_pkg", "AGENTS.md"), "old");
 			// Same transcript: the cached prefix must stay byte-stable.
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			expect(promptText(session)).not.toContain("old_pkg");
 			expect(await session.resetSessionContext()).toBeTruthy();
 			expect(promptText(session)).toContain("old_pkg/AGENTS.md");
@@ -135,7 +150,7 @@ describe("workspace tree in the system prompt", () => {
 			await Bun.write(kit.dir.join("moved", "moved_entry.txt"), "x");
 			await Bun.write(kit.dir.join("moved", "new_pkg", "AGENTS.md"), "new");
 			session.sessionManager.setCwdWithoutRelocation(kit.dir.join("moved"));
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			const prompt = promptText(session);
 			expect(prompt).toContain("moved_entry.txt");
 			expect(prompt).toContain("new_pkg/AGENTS.md");
@@ -157,7 +172,7 @@ describe("workspace tree in the system prompt", () => {
 				expect(await session.resetSessionContext()).toBeTruthy();
 				await Bun.write(kit.dir.join("moved", "moved_entry.txt"), "x");
 				session.sessionManager.setCwdWithoutRelocation(kit.dir.join("moved"));
-				await session.refreshBaseSystemPrompt();
+				await session.proposeHeadRefresh();
 				expect(promptText(session)).toContain("supplied_entry.txt");
 				expect(promptText(session)).not.toContain("moved_entry.txt");
 			},

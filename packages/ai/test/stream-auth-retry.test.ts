@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
-import { OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
@@ -13,6 +13,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { assistantMessage } from "./helpers/uai2";
 
 const SOURCE_ID = "stream-auth-retry-test";
@@ -24,6 +25,7 @@ const model = {
 	provider: "test-provider",
 	contextWindow: 1000,
 	maxTokens: 100,
+	identity: classifyModel("test-provider", "test-model"),
 } as Model<Api>;
 const context: Context = { systemPrompt: [], messages: [{ role: "user", content: "hello", timestamp: 1 }] };
 const OK_EVENTS: AssistantMessageEvent["type"][] = ["start", "text_start", "text_delta", "text_end", "done"];
@@ -175,6 +177,32 @@ describe("streamSimple resolver auth retry", () => {
 		const done = events.find(event => event.type === "done");
 		expect(done?.type === "done" && done.message.credentialId).toBe(2);
 		expect(result?.credentialId).toBe(2);
+	});
+
+	it("tags each provider response with the credential that signed that attempt", async () => {
+		const attempts = provider((key, attempt) => stream => {
+			const response = { status: key === "first" ? 401 : 200, headers: { "x-attempt": String(attempt) } };
+			void (async () => {
+				await attempts[attempt - 1]?.onResponse?.(response, model);
+				if (key === "first") return stream.fail(authError());
+				const message = assistant(["ok"]);
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+			})();
+		});
+		const seen: { attempt?: string; credentialId?: number }[] = [];
+		const stream = streamSimple(model, context, {
+			apiKey: ctx =>
+				ctx.lastChance ? { apiKey: "sibling", credentialId: 2 } : { apiKey: "first", credentialId: 1 },
+			onResponse: response => {
+				seen.push({ attempt: response.headers["x-attempt"], credentialId: response.credentialId });
+			},
+		});
+		expect((await stream.result()).content).toEqual([{ type: "text", text: "ok" }]);
+		expect(seen).toEqual([
+			{ attempt: "1", credentialId: 1 },
+			{ attempt: "2", credentialId: 2 },
+		]);
 	});
 
 	it("replays exactly once after a provider requests token refresh, then succeeds", async () => {
@@ -333,6 +361,17 @@ describe("streamSimple resolver auth retry", () => {
 		expect(eventTypes).toEqual(OK_EVENTS);
 	});
 
+	it.each([true, false])("hands rotation the failed turn's model scope (scoped: %p)", async scoped => {
+		const failure: AssistantMessage = {
+			...errorMessage("You've reached today's per-user quota limit for test-model; it resets in 16h5m.", 429),
+			...(scoped ? { errorModelScoped: true } : {}),
+		};
+		provider((_, attempt) => (attempt === 1 ? failure : "ok"));
+		const { contexts } = await run(resolver("credential-A", "credential-B"));
+		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true]);
+		expect(isModelScopedLimit(contexts[1]?.error)).toBe(scoped);
+	});
+
 	it("stops replay-safe usage rotation when the resolver cycles to an attempted credential", async () => {
 		const attempts = provider(() =>
 			errorMessage("You have hit your ChatGPT usage limit (pro plan). Try again later.", 429),
@@ -373,6 +412,21 @@ describe("streamSimple resolver auth retry", () => {
 			expect(result?.errorMessage).toContain(body);
 		},
 	);
+
+	it("does not rotate credentials on errorRequiresCompaction even when the text parses as HTTP 403", async () => {
+		const body = "Rebuild failed: 403 steps are required";
+		const attempts = provider(() => ({
+			...errorMessage(body),
+			errorRequiresCompaction: true,
+		}));
+		const { result, eventTypes, contexts } = await run(resolver("credential-A", "credential-B"));
+		expect(contexts).toHaveLength(1);
+		expect(keysOf(attempts)).toEqual(["credential-A"]);
+		expect(eventTypes).toEqual(["start", "error"]);
+		expect(result?.stopReason).toBe("error");
+		expect(result?.errorRequiresCompaction).toBe(true);
+		expect(result?.errorMessage).toBe(body);
+	});
 
 	it("surfaces the original error when the resolver declines every retry", async () => {
 		const original = usageLimitError();

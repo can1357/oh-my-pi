@@ -2,14 +2,14 @@
  * The history search's terminal look (`term.look = "omp.history"`): a framed
  * sheet with the query field, the prompts (whole prompt on one row, query
  * words marked, age flush right; the selected row bold on the selection
- * band) and the key hints, set apart by blank rows.
+ * band) and the key hints, set apart by blank rows. The list keeps the
+ * tallest height it has had since the sheet opened, so a query that narrows
+ * the results never moves the screen around the sheet.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
-	boxBottom,
-	boxRow,
-	boxTop,
+	boxedSheet,
 	definePickerLook,
 	type PickerTerm,
 	pickerEntries,
@@ -17,8 +17,8 @@ import {
 	pointer,
 	scrollbar,
 	scrollWindow,
-	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -39,6 +39,9 @@ export type HistoryLookTerm = PickerTerm & {
 	readonly searched: boolean;
 };
 
+/** Node state: the most list rows the sheet has drawn. */
+const TALLEST = "tallest";
+
 /** The key hints, in the user's bindings. */
 function hints(theme: Theme): (readonly [string, string])[] {
 	return [
@@ -58,11 +61,12 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 	const body: string[] = ["", caretField(theme, "> ", term.field.text, term.field.cursor, inner), ""];
 	const hits: Hit[] = [];
 	const entries = pickerEntries(props);
+	const listTop = body.length;
+	const visible = pickerPage(node);
 	if (entries.length === 0) {
 		const message = term.searched ? "No matching history" : "No history yet";
 		body.push(theme.style("muted", `  ${theme.symbols.symbol("status.info")} ${message}`));
 	} else {
-		const visible = pickerPage(node);
 		const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
 		const { start, end } = scrollWindow(entries.length, selectedIndex, visible);
 		const overflow = entries.length > visible;
@@ -90,13 +94,12 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 			body.push(bar ? `${padTo(line, rowWidth)}${bar[i - start]}` : line);
 		}
 	}
+	const tallest = nodeState(node, TALLEST, () => 0);
+	const drawn = body.length - listTop;
+	if (drawn > tallest.peek()) tallest.set(drawn);
+	for (let row = drawn; row < tallest.peek(); row++) body.push("");
 	body.push("", ...keyHintRows(theme, hints(theme), inner), "");
-	const rows = [
-		boxTop(theme, width, term.title),
-		...body.map(row => boxRow(theme, width, row)),
-		boxBottom(theme, width),
-	];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return boxedSheet(node, theme, width, term.title, body, hits);
 }
 
 definePickerLook("omp.history", paintHistory);

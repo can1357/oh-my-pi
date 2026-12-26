@@ -108,6 +108,55 @@ function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 	};
 }
 
+/**
+ * Subagents `omp --restore` goes on with as background jobs, keyed by the id of the
+ * parent's `task` call that spawned them. A restored turn whose cut-off batch holds
+ * such a call must not replay it: the replay would spawn them a second time.
+ */
+export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
+
+/**
+ * The `continuing` subagents spawned by a call of the branch's last tool batch since
+ * its last user prompt: the batch a restored turn would otherwise replay.
+ */
+export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
+	return lastToolBatch(entries)?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+}
+
+/**
+ * Whether a call of the branch's last tool batch since its last user prompt started
+ * running (a `tool_execution_start` marker follows the batch). Its effects may have
+ * landed even when its result did not, so a restored turn must not replay the batch.
+ */
+export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
+	const batch = lastToolBatch(entries);
+	if (!batch) return false;
+	const callIds = new Set(batch.callIds);
+	for (let index = batch.index + 1; index < entries.length; index++) {
+		const marker = readToolExecutionStart(entries[index]!);
+		if (marker && callIds.has(marker.toolCallId)) return true;
+	}
+	return false;
+}
+
+/** The branch's last tool batch since its last user prompt: its assistant entry's index and call ids. */
+function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callIds: string[] } | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") break;
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "user") return undefined;
+		if (message.role !== "assistant" || !message.content.some(isToolCallContent)) continue;
+		const callIds: string[] = [];
+		for (const part of message.content) {
+			if (part.type === "toolCall") callIds.push(part.id);
+		}
+		return { index, callIds };
+	}
+	return undefined;
+}
+
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
 export const INTERRUPTED_TURN_ERROR = "Previous OMP process exited before completing the turn.";
 
@@ -136,18 +185,23 @@ interface UnfinishedTurn {
  * was retrying (after Esc and `/retry`) still counts as unfinished, and so does a custom
  * message prompt (an extension's `triggerTurn`, which is a `custom_message` entry, not a
  * `message`) before or after the snapshot. A custom message after an answer with no
- * snapshot is not the tail, as before.
+ * snapshot is not the tail, as before. A command the user ran (`!`, `$`) is never the
+ * tail: it neither starts nor ends a turn, so a turn that had finished before it stays
+ * finished (`!omp update` then `/restart` reruns nothing). A `/clear` boundary ends the
+ * scan like such a finished answer: earlier entries never form the tail.
  */
 function findTailIndex(entries: readonly SessionEntry[]): number {
 	let snapshotIndex = -1;
 	let customPrompt = false;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") return customPrompt ? snapshotIndex : -1;
 		if (entry.type === "custom_message") {
 			if (entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) customPrompt = true;
 			continue;
 		}
 		if (entry.type !== "message") continue;
+		if (entry.message.role === "bashExecution" || entry.message.role === "pythonExecution") continue;
 		if (isEvalStateContext(entry.message)) {
 			if (snapshotIndex < 0) snapshotIndex = index;
 			continue;
@@ -172,6 +226,7 @@ function findUnfinishedTurn(
 	let exitIndex = -1;
 	let exit: SessionExitData | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
+		if (entries[index]!.type === "reset_boundary") break;
 		const candidate = readSessionExit(entries[index]!);
 		if (!candidate) continue;
 		exitIndex = index;
@@ -194,6 +249,7 @@ function findUnfinishedTurn(
 	let previousAssistant: AssistantMessage | undefined;
 	for (let index = tailIndex; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") break;
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		previousAssistant = entry.message;
 		break;
@@ -238,6 +294,7 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
 	}
 	for (let index = abortIndex - 1; index >= 0; index--) {
 		const entry = entries[index]!;
+		if (entry.type === "reset_boundary") break;
 		if (entry.type !== "message" && entry.type !== "custom_message") continue;
 		if (!isEvalSnapshotEntry(entry)) return false;
 		return !hasRestorableTurn(entries.slice(0, index + 1));
@@ -253,11 +310,12 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
  */
 export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
 	const tailIndex = findTailIndex(entries);
+	if (tailIndex < 0) return false;
 	for (let index = entries.length - 1; index > tailIndex; index--) {
 		if (readSessionExit(entries[index]!)?.kind === "normal") return false;
 	}
-	const tail = tailIndex >= 0 ? entries[tailIndex]! : undefined;
-	if (tail?.type === "message" && isInterruptedTurnAbort(tail.message)) {
+	const tail = entries[tailIndex]!;
+	if (tail.type === "message" && isInterruptedTurnAbort(tail.message)) {
 		return !isFalseAbortAfterSnapshot(entries, tailIndex);
 	}
 	return findUnfinishedTurn(entries, { assumeExit: true }) !== undefined;
@@ -306,7 +364,7 @@ export function createInterruptedTurnAbortMessage(
 export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]): boolean {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "message") return false;
+		if (entry.type === "message" || entry.type === "reset_boundary") return false;
 		if (readSessionExit(entry)) return true;
 	}
 	return false;
@@ -321,6 +379,7 @@ export function createInterruptedToolResults(
 	let assistant: AssistantMessage | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
+		if (entry?.type === "reset_boundary") break;
 		if (entry?.type !== "message") continue;
 		tail ??= entry.message;
 		if (entry.message.role === "assistant") {
@@ -391,6 +450,21 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
 		summary.path = truncateSummaryField(args.path);
 	}
 	return summary.command !== undefined || summary.path !== undefined ? summary : undefined;
+}
+
+/**
+ * When each tool call among `entries` began running (wall-clock ms), by call id, from its
+ * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
+ */
+export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
+	const starts = new Map<string, number>();
+	for (const entry of entries) {
+		const start = readToolExecutionStart(entry);
+		if (!start) continue;
+		const at = Date.parse(start.startedAt);
+		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
+	}
+	return starts;
 }
 
 function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {
@@ -468,7 +542,23 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 /** Finds tool calls left pending at the end of a session branch. */
 export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
-	for (const entry of entries) {
+	// Every assistant message replaces the pending set, so the scan starts at the last one
+	// (or after the last /clear boundary): reading an earlier message's content would load
+	// stowed history back from the cold store.
+	let start = entries.length - 1;
+	while (start >= 0) {
+		const entry = entries[start]!;
+		if (entry.type === "reset_boundary") {
+			start++;
+			break;
+		}
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			break;
+		}
+		start--;
+	}
+	for (let index = Math.max(start, 0); index < entries.length; index++) {
+		const entry = entries[index];
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;
@@ -506,23 +596,18 @@ export function describePendingToolCalls(entries: readonly SessionEntry[]): stri
 	return `Previous session ended while ${pending.length} ${noun} remained pending: ${formatted}. The prior OMP process exited before recording tool result(s).`;
 }
 
-interface InterruptedBashJob {
-	id: string;
-	label: string;
-}
-
 function isSettledJobStatus(status: unknown): boolean {
 	return status === "completed" || status === "failed" || status === "cancelled";
 }
 
-function forgetSettledJob(value: unknown, running: Map<string, InterruptedBashJob>, delivered = false): void {
+function forgetSettledJob(value: unknown, running: Map<string, string>, delivered = false): void {
 	if (!isObject(value)) return;
 	const id = typeof value.id === "string" ? value.id : typeof value.jobId === "string" ? value.jobId : undefined;
 	if (id && (delivered || isSettledJobStatus(value.status))) running.delete(id);
 }
 
 /** Remove jobs whose persisted delivery/snapshot already established a terminal outcome. */
-function forgetSettledJobDetails(details: unknown, running: Map<string, InterruptedBashJob>, delivered = false): void {
+function forgetSettledJobDetails(details: unknown, running: Map<string, string>, delivered = false): void {
 	if (!isObject(details)) return;
 	if (Array.isArray(details.jobs)) {
 		for (const job of details.jobs) forgetSettledJob(job, running, delivered);
@@ -550,8 +635,10 @@ export function restoreTerminatedBashJobs(
 	ownerId: string | undefined,
 ): void {
 	const commands = new Map<string, string>();
-	const running = new Map<string, InterruptedBashJob>();
-	for (const entry of entries) {
+	const running = new Map<string, string>();
+	const start = entries.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	for (let index = start; index < entries.length; index++) {
+		const entry = entries[index]!;
 		if (entry.type === "custom_message") {
 			if (entry.customType === "async-result") forgetSettledJobDetails(entry.details, running, true);
 			continue;
@@ -571,14 +658,23 @@ export function restoreTerminatedBashJobs(
 		}
 		if (message.role === "toolResult") {
 			const details = message.details;
-			if (message.toolName === "bash" && isObject(details) && isObject(details.async)) {
+			if ((message.toolName === "bash" || message.toolName === "eval") && isObject(details)) {
+				if (Array.isArray(details.backgroundJobs)) {
+					for (const job of details.backgroundJobs) {
+						if (isObject(job) && typeof job.id === "string") {
+							running.set(job.id, typeof job.label === "string" && job.label ? job.label : job.id);
+						}
+					}
+				}
 				const async = details.async;
-				if (async.type === "bash" && typeof async.jobId === "string") {
+				if (
+					message.toolName === "bash" &&
+					isObject(async) &&
+					async.type === "bash" &&
+					typeof async.jobId === "string"
+				) {
 					if (async.state === "running") {
-						running.set(async.jobId, {
-							id: async.jobId,
-							label: commands.get(message.toolCallId) ?? async.jobId,
-						});
+						running.set(async.jobId, commands.get(message.toolCallId) ?? async.jobId);
 					} else if (isSettledJobStatus(async.state)) {
 						running.delete(async.jobId);
 					}
@@ -592,13 +688,13 @@ export function restoreTerminatedBashJobs(
 		}
 	}
 
-	for (const job of running.values()) {
-		if (manager.getJob(job.id)) continue;
+	for (const [id, label] of running) {
+		if (manager.getJob(id)) continue;
 		manager.publishFailed(
 			"bash",
-			job.label,
-			`Previous OMP process exited before background job ${job.id} delivered its final result; its outcome is unknown. Its subprocess may still be running or may have partially completed — verify before rerunning.`,
-			{ id: job.id, ownerId },
+			label,
+			`Previous OMP process exited before background job ${id} delivered its final result; its outcome is unknown. Its subprocess may still be running or may have partially completed — verify before rerunning.`,
+			{ id, ownerId },
 		);
 	}
 }

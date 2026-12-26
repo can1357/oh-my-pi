@@ -32,9 +32,6 @@ const CODE = "const answer = 42;\nconsole.log(answer);";
 const LINK = "https://github.com/can1357/oh-my-pi/pull/10503";
 const LINK_LABEL = "link · the PR";
 const ASSISTANT_TEXT = `Here is the fix:\n\`\`\`ts\n${CODE}\n\`\`\`\nDone. See [the PR](${LINK}).`;
-const REPLY_FENCE = "flux reconcile kustomization apps";
-const REPLY_TEXT = `DEVX-1468 status:\n\nnongprod branch created.\n\n\`\`\`sh\n${REPLY_FENCE}\n\`\`\``;
-const TASK_RESULT = "Spawned 2 background agents using reviewer.\n- `StandardsReview` (job `StandardsReview`)";
 
 const entry = (id: string, parentId: string | null, message: AgentMessage): SessionMessageEntry => ({
 	type: "message",
@@ -55,27 +52,22 @@ const call = (id: string, name: string, args: Record<string, unknown>): Content 
 	name,
 	arguments: args,
 });
-const result = (toolCallId: string, toolName: string, value: string, details?: unknown) =>
+const result = (toolCallId: string, toolName: string, value: string) =>
 	({
 		role: "toolResult",
 		toolCallId,
 		toolName,
 		content: [text(value)],
-		details,
 		isError: false,
 		timestamp: 3,
 	}) as AgentMessage;
 
-/** One turn: `user` prompt → an assistant message of `content` → a result per `[callId, tool, text, details?]`. */
-function turn(
-	prompt: string,
-	content: Content[],
-	results: [string, string, string, unknown?][],
-): SessionMessageEntry[] {
+/** One turn: `user` prompt → an assistant message of `content` → a result per `[callId, tool, text]`. */
+function turn(prompt: string, content: Content[], results: [string, string, string][]): SessionMessageEntry[] {
 	return [
 		entry("u", null, { role: "user", content: prompt, timestamp: 1 }),
 		entry("a", "u", reply(content, results.length > 0 ? "toolUse" : "stop")),
-		...results.map(([id, tool, value, details]) => entry(`t-${id}`, "a", result(id, tool, value, details))),
+		...results.map(([id, tool, value]) => entry(`t-${id}`, "a", result(id, tool, value))),
 	];
 }
 
@@ -85,9 +77,6 @@ const bashTurn = (assistant: Content[] = [text(ASSISTANT_TEXT)]) =>
 		[...assistant, call("call-1", "bash", { command: "bun test" })],
 		[["call-1", "bash", "12 pass"]],
 	);
-
-/** The reply draws as assistant prose in the transcript, so the turn copies as prose. */
-const replyWrite = call("reply-1", "write", { path: "out://", content: REPLY_TEXT });
 
 type Pick = { content: string; label: string };
 
@@ -182,6 +171,20 @@ describe("copy selector", () => {
 		expect(sources).toEqual([{ entry: entries[1] }, { entry: entries[0] }]);
 	});
 
+	it("lists no row for an assistant turn with nothing to copy, such as a cancelled reply with only thinking", () => {
+		const prompt = "refactor the parser";
+		const entries = [
+			...bashTurn(),
+			entry("u2", "t-call-1", { role: "user", content: prompt, timestamp: 4 }),
+			entry("a2", "u2", reply([{ type: "thinking", thinking: "let me look at the parser first" }], "aborted")),
+		];
+		const { picks } = pickWith(entries, ["enter", "up", "enter"]);
+		expect(picks).toEqual([
+			{ content: prompt, label: "user message" },
+			{ content: ASSISTANT_TEXT, label: "assistant message" },
+		]);
+	});
+
 	it("keeps block content and metadata exact while retaining each block's source entry", () => {
 		const quote = "quoted first line\nquoted second line";
 		const entries = bashTurn([text(`${ASSISTANT_TEXT}\n> ${quote.replace("\n", "\n> ")}`)]);
@@ -218,43 +221,11 @@ describe("copy selector", () => {
 		expect(pickWith(entries, ["enter"]).picks).toEqual([{ content: yieldText, label: "assistant message" }]);
 	});
 
-	it("copies a turn whose prose is an out:// reply, not its placeholder result", () => {
-		const entries = turn(
-			"status?",
-			[replyWrite, call("task-1", "task", { tasks: [] })],
-			[
-				["reply-1", "write", "Shown to the user."],
-				["task-1", "task", TASK_RESULT],
-			],
-		);
-		// Blocks: the reply's own fence, then the task result. The write's result is
-		// a placeholder the transcript never draws, so it must not surface either.
-		expect(pickWith(entries, ["right", "enter", "down", "enter", "left", "enter"]).picks).toEqual([
-			{ content: REPLY_FENCE, label: "sh code" },
-			{ content: TASK_RESULT, label: "task result" },
-			{ content: REPLY_TEXT, label: "assistant message" },
-		]);
-	});
-
 	it.each([
-		[
-			"the reply a command sent through out:// after the turn's own text",
-			turn(
-				"status?",
-				[text("Checking the branches now."), call("bash-1", "bash", { command: "printf '%s' x > out://" })],
-				[["bash-1", "bash", "12 pass", { replies: [REPLY_TEXT] }]],
-			),
-			`Checking the branches now.\n\n${REPLY_TEXT}`,
-		],
 		[
 			"assistant text blocks around a call concatenated verbatim",
 			turn("fix", [text("hello "), call("call-1", "bash", { command: "bun test" }), text("world")], []),
 			"hello world",
-		],
-		[
-			"a reply write separated from the text on either side of it",
-			turn("status?", [text("Intro."), replyWrite, text("Done.")], [["reply-1", "write", "Shown to the user."]]),
-			`Intro.\n\n${REPLY_TEXT}\n\nDone.`,
 		],
 	])("copies %s", (_, entries, expected) => {
 		expect(pickWith(entries, ["enter"]).picks).toEqual([{ content: expected, label: "assistant message" }]);

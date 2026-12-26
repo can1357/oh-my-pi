@@ -24,7 +24,7 @@ import { cancelKbd } from "../../keys/hints";
 import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import type { CopyBlock, CopyPickSource } from "../../../modes/view-model/overlays/copy-selector";
 import { commandFromToolCall } from "../../../modes/view-model/overlays/copy-targets";
-import { isReplyWrite, toolResultReplies } from "../../../session/transcript/reply-write";
+import type { JobResultData } from "../../../session/transcript/tool-execution";
 import {
 	isUserRequestEntry,
 	recentTranscriptEntries,
@@ -46,6 +46,8 @@ import {
 
 export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
+	readonly jobResults?: ReadonlyMap<string, JobResultData>;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */
@@ -79,8 +81,15 @@ interface MarkdownToken {
 	codeBlockStyle?: string;
 	tokens?: MarkdownToken[];
 	items?: MarkdownToken[];
+	/** A rich block's (`directive`) title. */
+	titleTokens?: MarkdownToken[];
 }
 
+/**
+ * The turns of `entries`, tool results folded into their call's turn. An assistant message with
+ * neither prose nor tool calls (e.g. a cancelled reply, or one with only thinking) has nothing to
+ * copy, so it is not a target.
+ */
 function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 	const targets: Target[] = [];
 	for (const entry of entries) {
@@ -91,6 +100,12 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 			targets[targets.length - 1] = { ...previous, entries: [...previous.entries, entry] };
 			continue;
 		}
+		if (
+			message.role === "assistant" &&
+			!assistantText(entry) &&
+			!message.content.some(part => part.type === "toolCall")
+		)
+			continue;
 		targets.push({ turnId: entry.id, isUserTurn: isUserRequestEntry(entry), entries: [entry] });
 	}
 	return targets;
@@ -99,64 +114,13 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 const firstLine = (source: string): string =>
 	(source.split("\n").find(part => part.trim().length > 0) ?? "").replace(/\s+/g, " ").trim();
 
-/** One prose piece of a turn: message text, or an `out://` reply the transcript draws as prose of its own. */
-interface ProsePiece {
-	readonly text: string;
-	/** A reply starts its own paragraph rather than continuing the text. */
-	readonly reply: boolean;
-}
-
-/** Text a `write` call sends to the user as a reply (`out://`), else undefined. */
-function replyWriteText(name: string, args: unknown): string | undefined {
-	if (isReplyWrite(name, args) !== true || typeof args !== "object" || args === null) return undefined;
-	const text = (args as { content?: unknown }).content;
-	return typeof text === "string" && text.trim() ? text : undefined;
-}
-
-/** An assistant message's text blocks and reply writes, in document order. */
-function assistantProse(entry: TranscriptEntryLike): ProsePiece[] {
-	const message = transcriptEntryMessage(entry);
-	if (message?.role !== "assistant") return [];
-	const pieces: ProsePiece[] = [];
-	for (const part of message.content) {
-		if (part.type === "text") pieces.push({ text: (part as { text: string }).text, reply: false });
-		else if (part.type === "toolCall") {
-			const reply = replyWriteText(part.name, part.arguments);
-			if (reply !== undefined) pieces.push({ text: reply, reply: true });
-		}
-	}
-	return pieces;
-}
-
-/** Text blocks concatenate verbatim; a reply forms its own paragraph. */
-function joinProse(pieces: readonly ProsePiece[]): string {
-	let text = "";
-	let afterReply = false;
-	for (const piece of pieces) {
-		if (!piece.text) continue;
-		if ((piece.reply || afterReply) && text !== "" && !text.endsWith("\n")) text += "\n\n";
-		text += piece.text;
-		afterReply = piece.reply;
-	}
-	return text.trim();
-}
-
+/** An assistant message's text blocks, concatenated in document order. */
 function assistantText(entry: TranscriptEntryLike): string {
-	return joinProse(assistantProse(entry));
-}
-
-/**
- * The prose a turn shows, in transcript order: its assistant text and `out://` replies, then
- * the replies its tool results carry (`bash > out://`, an eval cell's bridged write).
- */
-function turnProse(target: Target): string {
-	const pieces = assistantProse(target.entries[0]!);
-	for (const entry of target.entries) {
-		const message = transcriptEntryMessage(entry);
-		if (message?.role !== "toolResult") continue;
-		for (const reply of toolResultReplies(message.details)) pieces.push({ text: reply, reply: true });
-	}
-	return joinProse(pieces);
+	const message = transcriptEntryMessage(entry);
+	if (message?.role !== "assistant") return "";
+	let text = "";
+	for (const part of message.content) if (part.type === "text") text += (part as { text: string }).text;
+	return text.trim();
 }
 
 function toolResultText(entry: TranscriptEntryLike): string {
@@ -200,7 +164,11 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 			}
 			if (token.type === "list") walk(token.items, top);
 			else if (token.type === "list_item") walk(token.tokens, top);
-			else walk(token.tokens, false);
+			else if (token.type === "directive") {
+				// A rich block's code is the reply's own, as in a list item; its title holds only inline text.
+				walk(token.titleTokens, false);
+				walk(token.tokens, top);
+			} else walk(token.tokens, false);
 		}
 	};
 	walk(lexMarkdown(text) as unknown as MarkdownToken[], true);
@@ -210,8 +178,6 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 /** Inner blocks of a turn: markdown code/quotes/links, commands and tool output. */
 export function collectBlocks(target: Target): CopyBlock[] {
 	const blocks: CopyBlock[] = [];
-	/** Reply writes: their text came from the calls, their results hold a placeholder. */
-	const replyCalls = new Set<string>();
 	for (const entry of target.entries) {
 		const message = transcriptEntryMessage(entry);
 		if (!message) continue;
@@ -220,10 +186,6 @@ export function collectBlocks(target: Target): CopyBlock[] {
 			blocks.push(...markdownBlocks(assistantText(entry), entry));
 			for (const part of message.content) {
 				if (part.type !== "toolCall") continue;
-				if (isReplyWrite(part.name, part.arguments) === true) {
-					replyCalls.add(part.id);
-					continue;
-				}
 				const command = commandFromToolCall(part);
 				if (command)
 					blocks.push({
@@ -235,8 +197,6 @@ export function collectBlocks(target: Target): CopyBlock[] {
 					});
 			}
 		} else if (message.role === "toolResult") {
-			if (message.isError !== true && replyCalls.has(message.toolCallId)) continue;
-			for (const reply of toolResultReplies(message.details)) blocks.push(...markdownBlocks(reply, entry));
 			const text = toolResultText(entry);
 			if (text) blocks.push({ label: `${message.toolName} result`, content: text, entry });
 		} else if (message.role === "bashExecution") {
@@ -258,14 +218,12 @@ export function targetCopy(target: Target, blocks: readonly CopyBlock[]): { cont
 		case "user":
 			return { content: textContent(message.content as never, "\n"), label: "user message" };
 		case "assistant": {
-			const text = turnProse(target);
+			const text = assistantText(target.entries[0]!);
 			if (text) return { content: text, label: "assistant message" };
 			break;
 		}
 		case "toolResult": {
-			const content = [...toolResultReplies(message.details), toolResultText(entry)]
-				.filter(part => part.trim())
-				.join("\n\n");
+			const content = toolResultText(entry);
 			if (content) return { content, label: `${message.toolName} result` };
 			break;
 		}
@@ -332,13 +290,13 @@ function timelineItem(target: Target): TspPickerItem {
 		return { id, label: label || "(empty)", node: "user", ...(at ? { facts: { at } } : {}) };
 	}
 	if (message?.role === "assistant") {
+		const prose = assistantText(entry);
+		if (prose) return { id, label: firstLine(prose), node: "assistant" };
+		// Targets keep only assistant messages with prose or tool calls, so this one has calls.
 		const calls = message.content.filter(part => part.type === "toolCall") as {
 			name: string;
 			arguments: Record<string, unknown>;
 		}[];
-		const prose = assistantText(entry);
-		if (prose || calls.length === 0)
-			return { id, label: firstLine(prose) || calls.map(c => c.name).join(", ") || "thinking", node: "assistant" };
 		return {
 			id,
 			label: calls.map(call => toolCallLabel(call.name, call.arguments)).join(" · "),
@@ -431,7 +389,7 @@ export function turnPreview(target: Target, content: string): JSXNode {
 	switch (message?.role) {
 		case "assistant":
 			// A pure tool turn previews its joined commands and results, not prose.
-			return turnProse(target) ? <md text={content} /> : <code text={content} wrap={true} />;
+			return assistantText(target.entries[0]!) ? <md text={content} /> : <code text={content} wrap={true} />;
 		case "user":
 		case "custom":
 		case "hookMessage":
@@ -458,7 +416,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		return blocks;
 	};
 	const target = (): Target | undefined => targets()[selected()];
-	const views = new TurnViews();
+	const views = new TurnViews(props.jobResults);
 	const messagesOf = (t: Target): AgentMessage[] => t.entries.flatMap(entry => transcriptEntryMessage(entry) ?? []);
 	const action = props.actionLabel ?? "copy";
 

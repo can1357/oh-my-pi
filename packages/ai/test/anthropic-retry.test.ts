@@ -1,5 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { isProviderRetryableError } from "@oh-my-pi/pi-ai/error";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import type { ProviderRetry } from "@oh-my-pi/pi-ai/types";
+import {
+	sayHiContext as context,
+	httpError,
+	anthropicSonnet as model,
+	textEvents,
+	toRequest,
+} from "./helpers/tai10-anthropic";
 
 describe("isProviderRetryableError", () => {
 	it.each([
@@ -65,5 +75,32 @@ describe("isProviderRetryableError", () => {
 		// A genuine validation 400 stays terminal.
 		const bad = Object.assign(new Error("400 invalid_request_error: unknown field 'temperaturee'"), { status: 400 });
 		expect(isProviderRetryableError(bad)).toBe(false);
+	});
+});
+
+describe("anthropic provider retry reporting", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("reports a 529 retry to onProviderRetry before waiting", async () => {
+		let attempts = 0;
+		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation((() => {
+			attempts++;
+			return toRequest(attempts === 1 ? httpError(529, "529 overloaded") : textEvents("Retried"));
+		}) as never);
+		const retries: ProviderRetry[] = [];
+		const waits: number[] = [];
+		const result = await streamAnthropic(model, context, {
+			apiKey: "sk-ant-test",
+			providerRetryWait: async delayMs => void waits.push(delayMs),
+			onProviderRetry: retry => void retries.push(retry),
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(waits).toHaveLength(1);
+		expect(retries).toEqual([
+			expect.objectContaining({ attempt: 1, status: 529, delayMs: waits[0], at: expect.any(Number) }),
+		]);
 	});
 });

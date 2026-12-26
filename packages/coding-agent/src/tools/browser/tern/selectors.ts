@@ -1,5 +1,5 @@
 import { ToolError } from "../../tool-errors";
-import { assertSelectorString, PLAYWRIGHT_ONLY_SELECTOR_RE, parseAriaRefSelector } from "../aria/aria-snapshot";
+import { assertSupportedSelector, parseAriaRefSelector } from "../aria/aria-snapshot";
 
 /** Semantic selector engines resolved in-page by the exported Chromium query handlers. */
 export type TernSemanticEngine = "label" | "placeholder" | "testid" | "alt" | "title" | "role";
@@ -31,11 +31,7 @@ const SEMANTIC_ENGINES: readonly TernSemanticEngine[] = ["label", "placeholder",
 
 const PREFIXED_ENGINES = ["text", "xpath", "pierce", ...SEMANTIC_ENGINES] as const;
 
-const LEGACY_PREFIXES = ["p-aria/", "p-text/", "p-xpath/", "p-pierce/"] as const;
-
 const ARIA_REF_PREFIXES = ["aria-ref=", "aria-ref/", "ariaref/"] as const;
-
-const ENGINE_PREFIXES = ["aria/", ...PREFIXED_ENGINES.map(engine => `${engine}/`), ...ARIA_REF_PREFIXES, "p-"];
 
 /** Puppeteer's `parseARIASelector` attribute syntax: `[name="…"]` / `[role='…']`. */
 const ARIA_ATTRIBUTE_RE = /\[\s*(?<attribute>\w+)\s*=\s*(?<quote>"|')(?<value>\\.|.*?(?=\k<quote>))\k<quote>\s*\]/g;
@@ -66,22 +62,9 @@ function legacyToModern(selector: string): string {
 
 /** Parse a browser-tool selector string into a {@link TernSelector}. Throws ToolError on unsupported syntax. */
 export function parseTernSelector(selector: string): TernSelector {
-	assertSelectorString(selector);
-	if (!ENGINE_PREFIXES.some(prefix => selector.startsWith(prefix)) && PLAYWRIGHT_ONLY_SELECTOR_RE.test(selector)) {
-		throw new ToolError(
-			`Playwright-only selector ${JSON.stringify(selector)} is not supported by the browser tool. ` +
-				`Use a puppeteer text selector ("text/Allow all"), an aria selector ("aria/Name"), CSS, or "xpath/...".`,
-		);
-	}
+	assertSupportedSelector(selector);
 	// `p-<engine>/` is the legacy prefixed form; any other `p-…` is CSS (PrimeNG's `p-button`, `p-confirmdialog`).
-	if (/^p-[a-z]+\//.test(selector)) {
-		if (!LEGACY_PREFIXES.some(prefix => selector.startsWith(prefix))) {
-			throw new ToolError(
-				`Unsupported selector prefix. Use CSS or puppeteer query handlers (aria/, text/, xpath/, pierce/). Got: ${selector}`,
-			);
-		}
-		return parseTernSelector(legacyToModern(selector));
-	}
+	if (/^p-[a-z]+\//.test(selector)) return parseTernSelector(legacyToModern(selector));
 	const ref = parseAriaRefSelector(selector);
 	if (ref !== null) return { engine: "ariaRef", ref };
 	if (ARIA_REF_PREFIXES.some(prefix => selector.trim().startsWith(prefix))) {

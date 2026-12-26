@@ -18,7 +18,10 @@
  * here is optional.
  */
 
+import type { RichTextAtom } from "./rich-text";
 import type { ShellVizPresentation } from "./shell-viz";
+
+export * from "./rich-text";
 
 /** Protocol version this build speaks. */
 export const TSP_VERSION = 1;
@@ -30,7 +33,18 @@ export const TSP_DEFAULT_APC_LIMIT = 65_536;
 export const TSP_DEFAULT_CREDITS = 2;
 
 /** One-letter message verb. */
-export type TspVerb = "q" | "o" | "f" | "b" | "x" | "r" | "e";
+export type TspVerb = "q" | "o" | "f" | "b" | "s" | "x" | "r" | "e";
+
+/**
+ * Body of an `s` message (feature `styles`): installs or replaces program stylesheet `name` (1–64 of
+ * `A–Z a–z 0–9 _ -`) of surface `sf`, the live surface when absent. A null or empty `css` removes it. Selectors
+ * are confined to the surface; a surface holds at most 256 KiB of CSS over all its sheets.
+ */
+export interface TspStylesheet {
+	sf?: string;
+	name: string;
+	css: string | null;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Vocabulary
@@ -53,6 +67,7 @@ export const TSP_KINDS = [
 	"image",
 	"media",
 	"web",
+	"attachment",
 	"kv",
 	"table",
 	"tree",
@@ -88,6 +103,7 @@ export const TSP_KINDS = [
 	"meter",
 	"effort",
 	"shell",
+	"el",
 ] as const;
 
 export type TspKind = (typeof TSP_KINDS)[number];
@@ -111,8 +127,10 @@ export type TspEffect = "shimmer" | "pulse" | "none";
  * One styled run of text. `s` holds space-separated semantic tokens
  * (`muted`, `dim`, `strong`, `em`, `accent`, `success`, `warning`, `error`,
  * `info`, `code`, `mono`, `path`, `key`, `link`, `num`, `ins`, `del`, `mark`,
- * `typo`, `icon`, `hide`) or omp theme token names (`thinkingText`,
- * `toolTitle`, …). `mark` highlights (a match, the selected row); `typo` is a
+ * `strike`, `typo`, `icon`, `hide`) or omp theme token names (`thinkingText`,
+ * `toolTitle`, …). `del` is deleted text in the deletion color; `strike` only
+ * strikes the run through, in whatever color it has (a list price the plan
+ * covers). `mark` highlights (a match, the selected row); `typo` is a
  * misspelled word, which the terminal underlines as its own spell checker does.
  * `icon` marks a run of icon glyphs (Nerd Font / Private Use Area codepoints):
  * the terminal draws it in its icon face and spaces it from neighbouring text
@@ -121,9 +139,23 @@ export type TspEffect = "shimmer" | "pulse" | "none";
  */
 export interface TspSpan {
 	t: string;
+	/** Exact UTF-16 range of an inline mark in its source Markdown. */
+	from?: number;
+	to?: number;
 	s?: string;
+	/** Explicit foreground RGB override, such as `#ffb366`. */
+	fg?: string;
 	fx?: TspEffect;
 	href?: string;
+	/**
+	 * On a fleet mark (an `md` mark whose `href` is `agent://<id>` or `job://<id>`): the item's state, drawn as
+	 * its glyph and word color. A click on the chip sends `fleet.thread=<id>` on the `md` node.
+	 */
+	status?: TspTrayStatus;
+	/** A card shown while the pointer rests on an `md` mark (`marks.{i}`), as {@link TspCommonProps.hovercard}. */
+	hovercard?: TspPropNode;
+	/** On an `md` mark labeling a collapsed paste: its whole text, which a click on the mark shows (Tern: read-only in its draft editor). */
+	expansion?: string;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -152,6 +184,8 @@ export type TspMenuEntry =
 			detail?: string;
 			disabled?: boolean | string;
 			danger?: boolean;
+			/** Leaves the row out; `{ id: "copy", hidden: true }` leaves out the Copy Tern adds. */
+			hidden?: boolean;
 	  };
 
 /** Props every node accepts. */
@@ -174,7 +208,7 @@ export interface TspCommonProps {
 		dblclick?: TspAction;
 		menu?: readonly TspMenuEntry[];
 		hold?: readonly TspMenuEntry[];
-		/** Runs on every press starting outside the node (and outside the dock's composer). */
+		/** Runs on a press outside the node and the dock composer. Inputs and editors use a completed outside click, including in the composer. */
 		outside?: TspAction;
 		/**
 		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
@@ -220,10 +254,18 @@ export interface TspCommonProps {
 	 * same one so it resizes instead of swapping.
 	 */
 	motionKey?: string;
+	/**
+	 * The part a block of `main` plays in a transcript (Tern's chat capabilities). `note` is a note on the work
+	 * block before it: it folds into that block's work run without counting as a step.
+	 */
+	chatPart?: TspChatPart;
 }
 
 /** A {@link TspCommonProps.mark}. */
 export type TspMark = "pick" | "drop";
+
+/** A {@link TspCommonProps.chatPart}. */
+export type TspChatPart = "prompt" | "reply" | "thought" | "note" | "working" | "hud" | "queue" | "welcome" | "notice";
 
 export type TspWrap = "word" | "char" | "none";
 export type TspTruncate = "end" | "start" | "middle";
@@ -238,6 +280,13 @@ export interface TspColProps {
 	 * while the keys are elsewhere in the document (a question above it).
 	 */
 	folded?: boolean;
+	/** On a transcript block (`omp.assistant`, a read group's `omp.tool.read`): when it began, in the program's own ms clock. */
+	at?: number;
+	/**
+	 * On `omp.assistant`: the reply stopped short (aborted; an Esc interrupt draws no label). The host's work
+	 * fold takes it as no answer and leaves the work before it open.
+	 */
+	interrupted?: boolean;
 	/** On `omp.tray`: a counter the program bumps to move keyboard focus into the tray (acted on a change, never on first sight). */
 	focus?: number;
 	/** On `omp.tray`: the `ref` of the card its `omp.tray.peek` child belongs to. */
@@ -249,6 +298,16 @@ export interface TspColProps {
 	 * quiet tray out of sight until the user asks for it.
 	 */
 	quiet?: boolean;
+	/**
+	 * On `omp.tray`: an `agents.open` action on the tray opens the agent hub, as the HUD pill's agents
+	 * segment does. A host that shows no tray (a phone) opens the hub so; without it, it lists the
+	 * tray's agents itself.
+	 */
+	hub?: boolean;
+	/** On `omp.tray`: accepts grouped `tray.batch.*` actions with a JSON array of card refs. */
+	batch?: boolean;
+	/** On `omp.tray.card`: offers a session-only model switch for this agent. */
+	switchModel?: boolean;
 	/** On `omp.tray.card`: what the card stands for. */
 	item?: TspTrayItem;
 	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */
@@ -264,11 +323,55 @@ export interface TspColProps {
 	acted?: number;
 	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
 	look?: boolean;
+	/** On the done `omp.tray.card`: how many finished agents it stands for (the host's counts per state add it up). */
+	count?: number;
+	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
+	start?: number;
+	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
+	now?: number;
+	/** On `omp.tape`: the cursor follows the live edge. */
+	follow?: boolean;
+	/** On `omp.tape.lane`: the item's name. */
+	name?: string;
+	/** On `omp.tape.lane`: what the lane stands for. */
+	kind?: TspFleetKind;
+	/** On `omp.tape.lane`: a dim line after its name (`6m 08s · $0.34`, `bg_4 · bash`). */
+	meta?: string;
 }
 /** What an `omp.tray.card` stands for. */
 export type TspTrayItem = "agent" | "job" | "done";
-/** The state of an `omp.tray.card`. */
-export type TspTrayStatus = "queued" | "running" | "done" | "failed" | "stopped";
+/**
+ * The state of a fleet item (an `omp.tray.card`, an `omp.tape.lane`, a receipt, a mention), in urgency
+ * order: `failed` (▲), `queued` (○), `running` (●), `done` (✓), `stopped` (■, killed, cancelled or aborted).
+ */
+export type TspTrayStatus = "failed" | "queued" | "running" | "done" | "stopped";
+/** What a fleet item is: a subagent or a background job. */
+export type TspFleetKind = "agent" | "job";
+/** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
+export type TspTapeState = "run" | "ok" | "err";
+/**
+ * A timed shell invocation. The Work Tape highlights at most one under its parent `omp.tape.span`.
+ */
+export interface TspTapeCommand {
+	/** Epoch ms it began. */
+	t0: number;
+	/** Epoch ms it ended; absent while it runs. */
+	t1?: number;
+	state: TspTapeState;
+	/** The program its literal command word names (`rg`, `python3`); absent when that word expands at run time. */
+	name?: string;
+	/** Its source on one line: `rg -n 'fn main' src`. */
+	label: string;
+	/** How many times it ran, when more than once. */
+	runs?: number;
+}
+/** What an `omp.tape.span` acted on: a door the Tape's inspector opens (a file at the pane's cwd, a thread, a URL). */
+export interface TspFleetTarget {
+	kind: "file" | "agent" | "job" | "url";
+	value: string;
+	/** A file's line, 1-based. */
+	line?: number;
+}
 /**
  * The main agent on `omp.tray`: `idle` once it has yielded (no turn runs, or the run waits only on
  * outside work); `waiting` while every call it executes only blocks on its agents or jobs (a `wait`,
@@ -276,21 +379,50 @@ export type TspTrayStatus = "queued" | "running" | "done" | "failed" | "stopped"
  * started nothing else since; `working` otherwise.
  */
 export type TspTrayMain = "idle" | "working" | "waiting";
+/** One of the terminal's own composer-bar chips: the working directory, the checkout, its pull request. */
+export type TspHostChip = "place" | "git" | "pull";
 export interface TspRowProps {
 	gap?: TspSpace;
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
 	justify?: "start" | "between" | "end";
 	wrap?: boolean;
-	/** On `omp.tray.ev`: how the operation went, or `run` while it is in flight. */
-	state?: "ok" | "err" | "run";
-	/** On `omp.tray.done.item`: the finished agent's id. */
+	/**
+	 * On `omp.tray.ev`, `omp.agent.tail` rows, `omp.tape.span` and `omp.tape.cmd`: how the operation went, or `run`
+	 * while it is in flight.
+	 */
+	state?: TspTapeState;
+	/**
+	 * On `omp.tray.done.item`: the finished agent's id. On `omp.composer.to` and `omp.fleet.sent`: the
+	 * addressed agent's id.
+	 */
 	ref?: string;
-	/** On `omp.tray.done.item`: how the agent ended, which colors its dot. */
-	status?: "done" | "failed" | "stopped";
+	/**
+	 * On `omp.tray.done.item`: how the agent ended (`done`, `failed`, `stopped`), which colors its dot. On
+	 * `omp.composer.to`: the addressed agent's state.
+	 */
+	status?: TspTrayStatus;
+	/** On `omp.tape.span` and `omp.tape.cmd`: epoch ms it began. */
+	t0?: number;
+	/** On `omp.tape.span` and `omp.tape.cmd`: epoch ms it ended; absent while it is open. */
+	t1?: number;
+	/** On `omp.tape.span`: what happened, as a short sentence ("Edit dialog.css"). On `omp.tape.cmd`: its source. */
+	label?: string;
+	/** On `omp.tape.cmd`: how many times it ran, when more than once. */
+	runs?: number;
+	/** On `omp.tape.span`: what it acted on. */
+	target?: TspFleetTarget;
+	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
+	tool?: string;
+	/** On a composer's bar (`omp.composer.bar`): which of the terminal's own chips it shows; absent: all of them. */
+	hostChips?: readonly TspHostChip[];
 }
 export interface TspCardProps {
 	/** Header content, inline. */
 	head?: TspText;
+	/** Head icon by name, over the one the role implies. */
+	icon?: string;
+	/** Muted text after the head content: a count, a version. */
+	meta?: TspText;
 	status?: TspCardStatus;
 	collapsible?: boolean;
 	collapsed?: boolean;
@@ -301,7 +433,7 @@ export interface TspCardProps {
 	/** `bare`: no ring, fill or insets — a plain head row over the body, for grouped/compact presentations inside another frame. */
 	variant?: "bare";
 	/** An attachment chip (`omp.composer.chip`): what it attaches. */
-	kind?: "image" | "video" | "paste";
+	kind?: "image" | "video" | "audio" | "paste";
 	/** A pasted-text chip (`omp.composer.chip`): the full pasted text. */
 	expansion?: string;
 }
@@ -335,8 +467,16 @@ export interface TspMarkdownProps {
 	text?: string;
 	/** The tail is still arriving. */
 	stream?: boolean;
-	/** Literal runs drawn as these spans wherever they occur in prose (a sent prompt's chip tokens). */
+	/**
+	 * Inline marks (a sent prompt's chip tokens, fleet mentions): each drawn over its `from`/`to` range
+	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
+	 */
 	marks?: readonly TspSpan[];
+	/**
+	 * Link schemes the program handles itself (Tern's `links` feature): Markdown links of them stay links, and
+	 * a click sends `action` `link` with the href as `value` instead of opening it.
+	 */
+	links?: readonly string[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
 export interface TspDocComment {
@@ -440,6 +580,8 @@ export interface TspDiffProps {
 	mode?: "unified" | "split" | "auto";
 	/** Long lines wrap inside their rows (absent: `true`); `false` keeps a line per row, scrolled sideways together. */
 	wrap?: boolean;
+	/** The diff is still arriving: `auto` stays unified until it is complete, so a late long line never flips it. */
+	stream?: boolean;
 }
 export interface TspAnsiProps {
 	/** Raw terminal output (SGR, OSC 8, `\r`, `\b` allowed). */
@@ -494,6 +636,45 @@ export interface TspWebProps {
 	w?: string;
 	/** Height as a CSS length; default: a 16:10 box of the width. */
 	h?: string;
+}
+/** One action icon of an `attachment`: a click sends `action` with `act`. */
+export interface TspAttachmentAction {
+	act: string;
+	/** Icon name. Default: `act`. */
+	icon?: string;
+	/** Tooltip and accessible name. Default: `act` capitalized. */
+	title?: string;
+}
+/**
+ * A file named rather than shown: a chip with a type tile (an image's `blob` as its thumbnail), the name over a
+ * meta line ("PNG · 147 KB") and action icons. A click elsewhere on it opens `href`, else `path`. Programs check
+ * `cx.supports("attachment")` first.
+ */
+export interface TspAttachmentProps {
+	name: string;
+	/** Look: `chip` (default), `tile` (a 68px thumbnail) or `pill` (a composer tray capsule). */
+	variant?: "chip" | "tile" | "pill";
+	/** Extension shown and used for the file family. Default: from `name`, else `mime`. */
+	ext?: string;
+	mime?: string;
+	/** Size in bytes, shown in the default meta line. */
+	size?: number;
+	/** The meta line at rest, in place of "EXT · size". */
+	meta?: string;
+	/** Content address of an image blob: the thumbnail of an image file. */
+	blob?: string;
+	/** A file a click opens when there is no `href`. */
+	path?: string;
+	/** Upload state: busy states shimmer the name over a progress line, `error` rings it red. Default: `idle`. */
+	state?: "idle" | "uploading" | "processing" | "error" | "done";
+	/** 0–1 while busy; without it the line sweeps. */
+	progress?: number;
+	/** The meta line in the `error` state. */
+	error?: string;
+	/** Adds a × that sends `remove`. */
+	removable?: boolean;
+	/** Action icons in order: on an attachment a list, not the common pointer table. */
+	actions?: readonly TspAttachmentAction[];
 }
 export interface TspKvProps {
 	items: readonly { k: TspText; v: TspText }[];
@@ -644,7 +825,19 @@ export interface TspButtonsProps {
 	label?: string;
 }
 export interface TspTabsProps {
-	items: readonly { id: string; label: TspText }[];
+	items: readonly {
+		id: string;
+		label: TspText;
+		/** A decorative icon whose ink follows `tone`. */
+		icon?: string;
+		tone?: TspTone;
+		/** Quiet text after the label, e.g. a count or duration. */
+		badge?: string;
+		title?: string;
+		aria?: string;
+		/** Accessible name and tooltip for an × button. Clicking it sends `close-tab` with this tab's id as `value`. */
+		close?: string;
+	}[];
 	active?: string;
 	/** `underline` (default): an accent underline under the active tab; `segmented`: a well with a raised thumb. */
 	variant?: "underline" | "segmented";
@@ -675,6 +868,12 @@ export interface TspEditorDecoration {
 	to: number;
 	s: string;
 	fx?: TspEffect;
+	/** An indivisible editor range: caret, selection, and deletion snap around it. */
+	atom?: boolean;
+	/** Structured clipboard payload for the atom. */
+	richAtom?: RichTextAtom;
+	/** Plain-text fallback for copies into other apps. */
+	plain?: string;
 	/** An image blob the range stands for (an attachment token): copying the range copies the image. */
 	blob?: string;
 }
@@ -702,6 +901,13 @@ export interface TspEditorProps {
 	/** The program cannot read input yet: while the field has the focus, the terminal keeps
 	 *  what is typed into it, draws it at the caret, and sends it once this clears. */
 	typeahead?: boolean;
+	/** Keys whose holds the program wants reported (`hold` events) while the field has the focus,
+	 *  when `hello.features` lists `"hold"`. Each is a chord: optional `ctrl+`, `alt+`, `shift+`,
+	 *  `cmd+`, then one character or `space`, `enter`, `tab`, `escape`, `backspace`, `delete`,
+	 *  `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `f1`…`f20`; names the
+	 *  terminal can't parse are ignored. A listed key's press still reaches the program (a tap types);
+	 *  once held its repeats never do. Absent or empty: no holds. */
+	hold?: readonly string[];
 }
 export type TspInputProps = Omit<TspEditorProps, "maxLines">;
 export interface TspStatusProps {
@@ -727,6 +933,10 @@ export interface TspOverlayProps {
 	size?: "sm" | "md" | "lg" | "full";
 	modal?: boolean;
 	head?: TspText;
+	/** Muted text after the title. */
+	meta?: TspText;
+	/** The id of the child drawn at the title row's right end (a close or edit button) instead of in the body. */
+	end?: string;
 }
 export interface TspToastProps {
 	text: string;
@@ -778,14 +988,16 @@ export interface TspPickerItem {
 }
 
 /**
- * A picker avatar: the `icon` when the terminal has it (`provider:<id>` names a
- * model provider's logo by its id), else up to two initials of `text` on a
- * gradient picked by `seed` (default `text`).
+ * A picker avatar: the `blob` picture when set, else the `icon` when the terminal
+ * has it (`provider:<id>` names a model provider's logo by its id), else up to two
+ * initials of `text` on a gradient picked by `seed` (default `text`).
  */
 export interface TspPickerMark {
 	text: string;
 	seed?: string;
 	icon?: string;
+	/** Content address (sha256 hex) of a square picture sent with verb `b`, drawn in place of `icon` and initials. */
+	blob?: string;
 }
 
 /** A right-aligned fact column in a picker. */
@@ -840,7 +1052,7 @@ export interface TspPickerLevel {
 	label: string;
 	/** An icon drawn in place of the label. */
 	icon?: string;
-	/** A dim note after the value in its chip (the model switcher: the highlighted model's provider). */
+	/** A dim note after the value in its chip (the model switcher: the highlighted model's `provider/id`). */
 	detail?: string;
 	/** Its steps, low to high: the terminal heats the track up the ladder (color, then motion). */
 	steps: readonly { id: string; label: string }[];
@@ -940,7 +1152,20 @@ export interface TspPickerProps {
 	current?: readonly string[];
 	/** Total before filtering, for the head count ("12 of 1,604"). */
 	total?: number;
-	preview?: "side" | "below" | "none";
+	/**
+	 * `order` is entries `at … at + order.length - 1` of a list `size` entries long (item ids only, no group
+	 * headers). Tern lays the list out at full length, draws the entries it lacks as placeholders, and asks for
+	 * them with `range` once they scroll into sight; the count reads `size`. Needs the terminal feature `window`;
+	 * `tiles` and `flow:"up"` draw `order` alone.
+	 */
+	window?: { at: number; size: number };
+	/**
+	 * Where the preview children go: beside the list, below it, nowhere, or `"aside"`: a glass card of their own
+	 * beside an anchored `md` sheet, on the side with more free room, sharing the sheet's vertical edge; the card
+	 * hides (children stay mounted) when that room is too narrow, there are no children, or on a phone. Without an
+	 * `anchor`, `"aside"` behaves as `"side"`.
+	 */
+	preview?: "side" | "below" | "none" | "aside";
 	actions?: readonly TspPickerAction[];
 	/** A chip strip docked above the action bar (the model hub's role assignment). */
 	strip?: {
@@ -1030,7 +1255,10 @@ export interface TspPrefsProps {
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
-	/** Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset) for text rows. */
+	/**
+	 * Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset): a text
+	 * row's value, or the filter of a menu row, whose `options` the program then narrows to the matches.
+	 */
 	editing?: { row: string; draft?: string; cursor?: number; option?: string } | null;
 }
 
@@ -1063,12 +1291,22 @@ export interface TspToolProps {
 	/** Running: ms already elapsed when sent. Done: total duration. */
 	age?: number;
 	took?: number;
+	/** When the call began, in the program's own ms clock (the same live and when rebuilt from history). */
+	at?: number;
 	/** Non-zero exit renders as an error chip `exit 1`. */
 	exit?: number | null;
 	/** A one-word state note: "timed out", "cancelled", "partial". */
 	note?: TspText;
 	/** The model's intent line (`i` arg): shown in the working row while running, as the head's tooltip after. */
 	intent?: string;
+	/** The call ran out its time with nothing to show (a `wait` that timed out): the head strikes its icon through. */
+	expired?: boolean;
+	/**
+	 * The most consequential work a shell call did through its filesystem: `read` (read files or listed
+	 * directories), `write` (created, changed or removed entries), `execute` (ran a program outside the
+	 * shell). Absent when it touched nothing, or when the run was not observed (a PTY or service command).
+	 */
+	access?: "read" | "write" | "execute";
 	/** `card`: one frame. `inline`: no ring, a head line plus a disclosed body. */
 	frame?: "card" | "inline";
 	collapsible?: boolean;
@@ -1140,15 +1378,24 @@ export interface TspAgentProps {
 	depth?: number;
 	collapsible?: boolean;
 	collapsed?: boolean;
+	/**
+	 * Unfolded inline as a thread (`tray.thread`, a mention click): its children are `omp.agent.tail`,
+	 * `omp.agent.out` and `omp.agent.acts`.
+	 */
+	open?: boolean;
+	/** A counter bumped to ask the host to scroll the row into view and focus it (acted on a change, never on first sight). */
+	reveal?: number;
 }
 
 /**
  * A thinking-effort glyph: a small ring that fills rung by rung with the level and
- * turns into a flickering fireball at `max`. Leaf; the terminal draws everything.
+ * turns into a flickering fireball at `max`. `persistent` uses a separate infinity glyph.
  */
 export interface TspEffortProps {
-	/** `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; anything else (e.g. `auto`) draws an empty dashed ring. */
+	/** Unresolved levels, including `auto`, draw an empty dashed ring. */
 	level: string;
+	/** Selectable levels for a native composer menu, including `auto` and `off`. */
+	levels?: readonly string[];
 }
 
 /**
@@ -1161,6 +1408,17 @@ export interface TspMeterMark {
 	tone?: TspTone;
 	title?: string;
 	icon?: string;
+	/** Clicking the mark sends this action (for the meter's node) instead of the meter's own `click`. */
+	act?: string;
+}
+
+/** One stacked part of a meter (a share of a context breakdown). */
+export interface TspMeterPart {
+	value: number;
+	token?: string;
+	label?: string;
+	/** Cross-hatched: reserved, estimated, or about to go. */
+	hatch?: boolean;
 }
 
 /** A value drawn as a bar, ring, block grid or wave (§8.2): context %, usage windows, agent context, a call's voice. */
@@ -1169,10 +1427,12 @@ export interface TspMeterProps {
 	value: number | null;
 	/** `wave`: bars that swing with the value, animated by the host (a live voice or audio level); terminals and older hosts draw a bar. */
 	style?: "bar" | "ring" | "blocks" | "wave";
+	/** `wave` only: static normalized waveform peaks (`0–1`) drawn as mirrored bars instead of a live level swing. */
+	peaks?: readonly number[];
 	/** `blocks` only: exactly this many cells in one row, `round(value × steps)` of them filled (e.g. the effort chip's fallback meter). */
 	steps?: number;
 	/** Stacked parts instead of one fill (context breakdown); values sum to ≤ 1. */
-	parts?: readonly { value: number; token?: string; label?: string; hatch?: boolean }[];
+	parts?: readonly TspMeterPart[];
 	marks?: readonly TspMeterMark[];
 	/** Tone switches: at or above `warn` → warning, `bad` → error. */
 	thresholds?: { warn?: number; bad?: number };
@@ -1191,9 +1451,29 @@ export interface TspChartMark {
 	title?: string;
 }
 
+/** One dot of a `scatter` chart. */
+export interface TspChartPoint {
+	/** Clicking a point with an id sends `{ev:"select", id:<chart id>, item:<point id>}`. */
+	id?: string;
+	/** Points with a non-finite `x`/`y`, or `x ≤ 0` under `xLog`, are skipped. */
+	x: number;
+	y: number;
+	/** ≥ 0: the dot's area grows with `size / max(size)` over the chart; absent draws the smallest dot. */
+	size?: number;
+	/** Drawn beside a frontier, tagged or selected dot (overlapping lower-priority labels drop); the tooltip's head. */
+	label?: string;
+	/** Dots of one group share a palette color (by first appearance); a legend lists the groups. */
+	group?: string;
+	/** A short word drawn above the label (`fastest`), colored by `tone`. */
+	tag?: string;
+	tone?: TspTone;
+	/** Replaces the generated tooltip (`label · x · y` with units). */
+	title?: string;
+}
+
 /** Series data drawn natively: the usage heatmap, app dashboards (§9.2). */
 export interface TspChartProps {
-	kind: "heatmap" | "bars" | "spark";
+	kind: "heatmap" | "bars" | "spark" | "scatter";
 	/** heatmap: rows × columns of 0–1 intensities (null = no data). */
 	cells?: readonly (readonly (number | null)[])[];
 	/** Column labels placed at column indexes (months). */
@@ -1215,8 +1495,40 @@ export interface TspChartProps {
 	/** Colour token of the fill (`accent`, `statusLineCost`). */
 	token?: string;
 	summary?: TspText;
-	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark. */
+	/** Pixel-free size hint: cell size step for heatmaps, height in lines for bars/spark, plot height for scatter. */
 	size?: "sm" | "md" | "lg";
+	/** scatter: the dots. */
+	points?: readonly TspChartPoint[];
+	/**
+	 * scatter: the corner better points lie toward. The Pareto set (no other point at least as good on both axes
+	 * and strictly better on one) is joined by a line in x order and the other points dim. Absent: no line.
+	 */
+	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
+	/** scatter: log₁₀ x axis. */
+	xLog?: boolean;
+	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
+	xUnit?: string;
+	yUnit?: string;
+	/** scatter: axis names (`$/M`, `Int`). */
+	xLabel?: string;
+	yLabel?: string;
+	/** scatter: the point id drawn ringed. */
+	selected?: string;
+}
+
+/**
+ * A plain HTML element of an allowed tag (`div`, `span`, `p`, `ul`, `li`, `table`, `button`, …; no `svg`),
+ * drawn as `<tag class="sf sf-el …class">`: its `text`, then its children. Only the tag's user-agent defaults
+ * apply; the look comes from the program's stylesheets (`s`, feature `styles`).
+ */
+export interface TspElProps {
+	tag?: string;
+	/** Space-separated class names for the program's stylesheets (`sf` and `sf-*` are Tern's and dropped). */
+	class?: string;
+	/** Plain text drawn before the children. */
+	text?: string;
+	/** `data-*`, `aria-*`, `role`, `colspan`, `rowspan`. */
+	attrs?: Readonly<Record<string, string | number | boolean>>;
 }
 
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
@@ -1271,6 +1583,7 @@ export interface TspPropsByKind {
 	image: TspImageProps;
 	media: TspMediaProps;
 	web: TspWebProps;
+	attachment: TspAttachmentProps;
 	kv: TspKvProps;
 	table: TspTableProps;
 	tree: TspTreeProps;
@@ -1306,6 +1619,7 @@ export interface TspPropsByKind {
 	meter: TspMeterProps;
 	effort: TspEffortProps;
 	shell: TspShellProps;
+	el: TspElProps;
 }
 
 /**
@@ -1377,6 +1691,8 @@ export interface TspOpen {
 	title?: string;
 	role?: string;
 	adopt?: boolean;
+	/** A `screen` surface Tern draws in place of the live inline one (terminal feature `inline`). */
+	inline?: boolean;
 }
 
 /** Verb `x`: close a surface. */
@@ -1389,7 +1705,24 @@ export interface TspClose {
 /** Verb `q`. */
 export type TspQuery =
 	| { q: "hello"; v: readonly number[]; app: string; ver?: string; features?: readonly string[] }
-	| { q: "blobs"; ids: readonly string[] };
+	| { q: "blobs"; ids: readonly string[] }
+	/**
+	 * Live audio (`live-audio` in both `hello.features`): `live-offer` binds the omp-generated media
+	 * connection token `call` to an `audio-endpoints` viewer, its owner, and returns that viewer's SDP
+	 * offer; the other queries for `call` go to the same owner.
+	 */
+	| { q: "live-offer"; call: string; endpoint: string }
+	| { q: "live-answer"; call: string; sdp: string }
+	| { q: "live-mute"; call: string; muted: boolean }
+	| { q: "live-close"; call: string };
+
+/** A remote viewer that can host a pane's live audio (`audio-endpoints`). */
+export interface TspAudioEndpoint {
+	/** The daemon's stable token for the viewer connection. */
+	id: string;
+	/** Human label, e.g. `can@macbook`. */
+	label: string;
+}
 
 /** Verb `r`. */
 export type TspReply =
@@ -1409,7 +1742,13 @@ export type TspReply =
 			/** The user's system reads a 12-hour clock (`false`: 24-hour); absent from older terminals. */
 			hour12?: boolean;
 	  }
-	| { r: "blobs"; have: readonly string[] };
+	| { r: "blobs"; have: readonly string[] }
+	/** The owner viewer's SDP offer, or why there is none (the endpoint is gone). */
+	| { r: "live-offer"; call: string; sdp?: string; error?: string }
+	| { r: "live-answer"; call: string; error?: string }
+	| { r: "live-mute"; call: string; error?: string }
+	/** Always replies, even when the owner is gone. */
+	| { r: "live-close"; call: string };
 
 /**
  * An encoded picture a terminal hands back (an annotated `image`): standard base64 `data` of a
@@ -1433,11 +1772,23 @@ export type TspEvent =
 	| { ev: "visible"; sf?: string; visible: boolean }
 	/** The window reads and shows this pane's checkout (branch, changes, pull request) itself: show them from `shown` and read none of it yourself while `true`. */
 	| { ev: "checkout"; sf?: string; shown: boolean }
+	/**
+	 * The remote viewers showing the pane that can host live audio (local windows share the host's
+	 * devices and are not listed); `active` is the remote viewer whose user last typed into the pane.
+	 * Sent after the `hello` handshake and on every change.
+	 */
+	| { ev: "audio-endpoints"; endpoints: readonly TspAudioEndpoint[]; active?: string }
+	/** The owner viewer's microphone and speaker RMS levels in [0, 1], at most 20 Hz. */
+	| { ev: "live-levels"; call: string; input: number; output: number }
+	/** The owner's media ended: its peer failed, the viewer disconnected, or it closed. A tab or window switch keeps the call. */
+	| { ev: "live-ended"; call: string; error?: string }
 	| { ev: "toggle"; sf: string; id: string; key?: string; collapsed: boolean }
 	/** Menu opening/closing; a toggle of a named sub-item also reports its id. */
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
+	/** A windowed picker's placeholder rows `from … to - 1` (whole-list indices) came into sight. */
+	| { ev: "range"; sf: string; id: string; from: number; to: number }
 	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
 	| {
 			ev: "action";
@@ -1462,6 +1813,8 @@ export type TspEvent =
 	 * makes it smaller).
 	 */
 	| { ev: "change"; sf: string; id: string; value: TspPicture }
+	/** An edited pasted-text attachment chip (`omp.composer.chip` `kind="paste"`): `value` replaces its text. */
+	| { ev: "change"; sf: string; id: string; value: string }
 	/** The user edited a `doc` (~300 ms after typing pauses, and when editing ends): `text` is its full new source. */
 	| { ev: "change"; sf: string; id: string; text: string }
 	/**
@@ -1496,6 +1849,15 @@ export type TspEvent =
 	 * the supplied prompt.
 	 */
 	| { ev: "send"; sf: string; id: string; text: string }
+	/**
+	 * Key `key` (its name exactly as `editor`/`input` node `id`'s `hold` lists it) has been held
+	 * 300 ms with no other key pressed (`on`), or that hold ended: the key came up, another key went
+	 * down (this is written ahead of that key), the field lost the keys, or the window went to the
+	 * background. Exactly one `on: false` follows every `on: true`. What the press typed already
+	 * reached the program; it takes that back itself if a hold should not type. Sent only when
+	 * `hello` lists `"hold"`.
+	 */
+	| { ev: "hold"; sf: string; id: string; key: string; on: boolean }
 	/**
 	 * The user clicked into node `id` (an `editor`/`input` without the focus, or
 	 * a `prefs` sheet while the focus is outside it): the program moves its

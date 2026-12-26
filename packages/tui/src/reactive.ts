@@ -64,14 +64,15 @@ const MAX_FLUSH_RUNS = 100_000;
 
 const kAccessor = Symbol("jsx.accessor");
 
-interface Source {
+interface Observable {
 	/** Insertion-ordered, so a write marks (and flushes) observers in the order they subscribed; O(1) to leave. */
 	observers: Set<Computation<unknown>> | null;
 	/** Scratch mark: the run that last tracked it, or the resubscribe pass that last visited it. */
 	stamp: number;
-	/** Bring the value up to date (computeds); no-op for signals. */
-	refresh(): void;
 }
+
+/** Only computeds need pulling. Signals are always current. */
+type Source = Observable & ({ state?: never } | { state: State; refresh(): void });
 
 /** A scope that owns computations, cleanups and context values. */
 export class Owner {
@@ -110,20 +111,30 @@ export class Owner {
 }
 
 let currentOwner: Owner | null = null;
-let currentObserver: Computation<unknown> | null = null;
-/** Sources the running computation read this run, in first-read order (a nested run can add repeats; `#resubscribe` drops them). */
+/** Reuse the last run's sources until the first different read. Null disables tracking. */
 let currentSources: Source[] | null = null;
+/** Length of the matching prefix, or -1 once collecting into a new list. */
+let matched = 0;
 /** Source of every stamp: run ids and resubscribe marks never repeat. */
 let stampClock = 0;
-/** Id of the running computation's run; a source stamped with it is already in `currentSources`. */
+/** Id of the running computation's run; a source stamped with it has already been read. */
 let currentRun = 0;
 let batchDepth = 0;
-let pendingEffects: Computation<unknown>[] = [];
+const pendingEffects: Computation<unknown>[] = [];
 
 function track(source: Source): void {
 	if (currentSources === null || source.stamp === currentRun) return;
-	// A nested run may restamp a source this run already read; the duplicate push is swept in `#resubscribe`.
 	source.stamp = currentRun;
+	if (matched >= 0) {
+		if (currentSources[matched] === source) {
+			matched++;
+			return;
+		}
+		// Keep the subscribed list intact until the run ends, including during writes and disposal.
+		currentSources = currentSources.slice(0, matched);
+		matched = -1;
+	}
+	// A nested run may have restamped a source already read; `#resubscribe` drops repeats.
 	currentSources.push(source);
 }
 
@@ -143,35 +154,34 @@ function notify(source: Source): void {
 }
 
 function flush(): void {
+	if (pendingEffects.length === 0) return;
 	batchDepth++;
-	const errors: unknown[] = [];
+	let errors: unknown[] | undefined;
 	try {
-		let runs = 0;
-		while (pendingEffects.length > 0) {
-			const queue = pendingEffects;
-			pendingEffects = [];
-			for (const effect of queue) {
-				if (++runs > MAX_FLUSH_RUNS) {
-					pendingEffects = [];
-					throw new Error("reactive flush did not settle: an effect keeps writing a signal it reads");
-				}
-				if (effect.disposed) continue;
-				// Keep draining: a dequeued effect left unrun stays stale, and no later write re-queues it.
-				try {
-					effect.refresh();
-				} catch (error) {
-					errors.push(error);
-				}
+		// Writes during a run append behind the rest of the current wave.
+		for (let i = 0; i < pendingEffects.length; i++) {
+			if (i === MAX_FLUSH_RUNS) {
+				throw new Error("reactive flush did not settle: an effect keeps writing a signal it reads");
+			}
+			const effect = pendingEffects[i]!;
+			if (effect.disposed) continue;
+			// Keep draining: a dequeued effect left unrun stays stale, and no later write re-queues it.
+			try {
+				effect.refresh();
+			} catch (error) {
+				(errors ??= []).push(error);
 			}
 		}
 	} finally {
+		pendingEffects.length = 0;
 		batchDepth--;
 	}
+	if (!errors) return;
 	if (errors.length === 1) throw errors[0];
-	if (errors.length > 1) throw new AggregateError(errors, "reactive effects failed");
+	throw new AggregateError(errors, "reactive effects failed");
 }
 
-class SignalNode<T> implements Source {
+class SignalNode<T> implements Observable {
 	observers: Set<Computation<unknown>> | null = null;
 	stamp = 0;
 	value: T;
@@ -181,8 +191,6 @@ class SignalNode<T> implements Source {
 		this.value = value;
 		this.equals = equals;
 	}
-
-	refresh(): void {}
 
 	read(): T {
 		track(this);
@@ -196,14 +204,15 @@ class SignalNode<T> implements Source {
 	}
 }
 
-class Computation<T> extends Owner implements Source {
+class Computation<T> extends Owner implements Observable {
 	observers: Set<Computation<unknown>> | null = null;
 	sources: Source[] | null = null;
 	stamp = 0;
 	state: State = DIRTY;
 	value: T | undefined = undefined;
 	readonly isEffect: boolean;
-	readonly #fn: (previous: T | undefined) => T;
+	/** Null once disposed: a dead computation never reruns, and must not keep what its closure captured. */
+	#fn: ((previous: T | undefined) => T) | null;
 	readonly #equals: Equals<T> | false;
 	readonly #tracksEpoch: boolean;
 	/** Whether a run completed, so `value` is a real previous value for `equals`. */
@@ -222,7 +231,7 @@ class Computation<T> extends Owner implements Source {
 
 	read(): T {
 		if (this.disposed) return this.value as T;
-		this.refresh();
+		if (this.state !== CLEAN) this.refresh();
 		track(this);
 		if (this.#failure) throw this.#failure.error;
 		return this.value as T;
@@ -233,7 +242,11 @@ class Computation<T> extends Owner implements Source {
 		if (this.state === CLEAN || this.disposed) return;
 		if (this.state === CHECK) {
 			for (const source of this.sources ?? []) {
+				if (!source.state) continue;
 				source.refresh();
+				// A source refresh may dispose this (an owner pulling it removes an entry): stop checking
+				// the stale source list and never run a dead computation.
+				if (this.disposed) return;
 				if ((this.state as State) === DIRTY) break;
 			}
 			if (this.state === CHECK) {
@@ -248,33 +261,41 @@ class Computation<T> extends Owner implements Source {
 
 	#run(): void {
 		this.reset();
+		// A cleanup or an owned scope's disposal may have disposed this (a root disposing itself on rerun).
+		if (this.disposed) return;
 		const prevOwner = currentOwner;
-		const prevObserver = currentObserver;
 		const prevSources = currentSources;
+		const prevMatched = matched;
 		const prevRun = currentRun;
-		const sources: Source[] = [];
 		currentOwner = this;
-		currentObserver = this as Computation<unknown>;
-		currentSources = sources;
+		currentSources = this.sources ?? [];
+		matched = this.sources ? 0 : -1;
 		currentRun = ++stampClock;
 		let next = this.value as T;
 		let failure: { error: unknown } | null = null;
 		try {
 			if (this.#tracksEpoch) this.epoch?.();
-			next = this.#fn(this.value);
+			// Read after the epoch: its accessor is the caller's, and may have disposed this.
+			const fn = this.#fn;
+			if (fn) next = fn(this.value);
 		} catch (error) {
 			// An effect has no reader to rethrow to later; a computed keeps the error as its result.
 			if (this.isEffect) throw error;
 			failure = { error };
 		} finally {
+			const sources = currentSources;
+			const prefix = matched;
 			currentOwner = prevOwner;
-			currentObserver = prevObserver;
 			currentSources = prevSources;
+			matched = prevMatched;
 			currentRun = prevRun;
 			// Disposed during its own run: `dispose` already left every source, so what the run read must not
 			// rejoin them, and what it created after the dispose is torn down now.
 			if (this.disposed) this.reset();
-			else this.#resubscribe(sources);
+			else if (sources !== this.sources || prefix !== sources.length) {
+				// A shorter run may end without a mismatching read. A reentrant run may replace `this.sources`.
+				this.#resubscribe(prefix < 0 ? sources : sources.slice(0, prefix));
+			}
 		}
 		// Failing, or recovering from a failure, changes what a reader sees whatever the values compare as.
 		const changed =
@@ -324,9 +345,15 @@ class Computation<T> extends Owner implements Source {
 
 	override dispose(): void {
 		if (this.disposed) return;
-		super.dispose();
-		for (const source of this.sources ?? []) source.observers?.delete(this as Computation<unknown>);
-		this.sources = null;
+		// Roots created under this computation outlive it and keep it reachable through `owner`.
+		// Dropped first, so a cleanup that throws below cannot leave it behind.
+		this.#fn = null;
+		try {
+			super.dispose();
+		} finally {
+			for (const source of this.sources ?? []) source.observers?.delete(this as Computation<unknown>);
+			this.sources = null;
+		}
 	}
 }
 
@@ -394,7 +421,7 @@ export function structuralEffect(fn: () => void): void {
 export function createRoot<T>(fn: (dispose: () => void) => T, epoch?: Accessor<number>): T {
 	const root = new Owner(currentOwner);
 	if (epoch) root.epoch = epoch;
-	return runIn(root, null, () => fn(() => root.dispose()));
+	return runIn(root, () => fn(() => root.dispose()));
 }
 
 /** Register `fn` to run when the current owner reruns or is disposed. */
@@ -404,14 +431,11 @@ export function onCleanup(fn: () => void): void {
 
 /** Read inside `fn` without subscribing the running computation. */
 export function untrack<T>(fn: () => T): T {
-	const prevObserver = currentObserver;
 	const prevSources = currentSources;
-	currentObserver = null;
 	currentSources = null;
 	try {
 		return fn();
 	} finally {
-		currentObserver = prevObserver;
 		currentSources = prevSources;
 	}
 }
@@ -432,25 +456,19 @@ export function getOwner(): Owner | null {
 	return currentOwner;
 }
 
-function runIn<T>(owner: Owner | null, observer: Computation<unknown> | null, fn: () => T): T {
+function runIn<T>(owner: Owner | null, fn: () => T): T {
 	const prevOwner = currentOwner;
-	const prevObserver = currentObserver;
-	const prevSources = currentSources;
 	currentOwner = owner;
-	currentObserver = observer;
-	currentSources = null;
 	try {
-		return fn();
+		return untrack(fn);
 	} finally {
 		currentOwner = prevOwner;
-		currentObserver = prevObserver;
-		currentSources = prevSources;
 	}
 }
 
 /** Run `fn` (untracked) as if created under `owner`: for callbacks that build reactive state later. */
 export function runWithOwner<T>(owner: Owner | null, fn: () => T): T {
-	return runIn(owner, null, fn);
+	return runIn(owner, fn);
 }
 
 /** A typed context slot resolved through the owner chain. */

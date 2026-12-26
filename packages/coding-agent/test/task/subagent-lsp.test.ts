@@ -66,7 +66,6 @@ function createSession(
 		hasUI: false,
 		enableLsp: options.parentEnableLsp,
 		settings: Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": options.isolationEnabled ?? false,
 			"isolation.backend": "rcopy",
 			...(options.taskEnableLsp !== undefined ? { "task.enableLsp": options.taskEnableLsp } : {}),
@@ -137,7 +136,7 @@ describe("subagent LSP availability", () => {
 
 	it("keeps LSP available and persists the worktree cwd for an isolated child", async () => {
 		mockIsolation();
-		await using dir = await TempDir.create("@omp-isolated-session-cwd-");
+		await using dir = await TempDir.create("omp-isolated-session-cwd-");
 		const session = createSession({ isolationEnabled: true, sessionFile: dir.join("parent.jsonl") });
 		const options = await dispatch(session, ["lsp", "write"], true);
 		expect(options).toMatchObject({ cwd: "/tmp/isolated-subagent", enableLsp: true });

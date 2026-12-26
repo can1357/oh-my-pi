@@ -5,7 +5,7 @@ import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 import { backfillConsolidatedFacts, ensureVeracityConsolidator } from "./beam/consolidate";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult, RecallTierLabel } from "./beam/types";
 import { EpisodicGraph, extractProperNouns } from "./episodic-graph";
-import { currentEmbeddingModel } from "./embeddings";
+import { currentEmbeddingModel, effectiveDenseMinCosine } from "./embeddings";
 import { STOP_WORDS } from "./synonyms";
 import { VeracityConsolidator } from "./veracity-consolidation";
 
@@ -121,12 +121,6 @@ export const POLYPHONIC_VOICES: readonly PolyphonicVoice[] = ["hybrid", "vector"
 export const POLYPHONIC_MAX_COMBINED_SCORE = POLYPHONIC_VOICES.length / (POLYPHONIC_RRF_K + 1);
 const TEMPORAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const NEAR_DUPLICATE_JACCARD = 0.8;
-/**
- * Cosine a memory needs to count as a vector-voice hit: the bar linear recall applies
- * to candidates with no keyword match. Without it the voice's nearest neighbours pad
- * every result list with unrelated memories.
- */
-const VECTOR_VOICE_MIN_COSINE = 0.65;
 /**
  * Graph voice bounds. Proactive linking makes banks dense (every memory sharing an
  * entity links to every other), so an unbounded walk grows with the cube of the bank.
@@ -344,6 +338,7 @@ export class PolyphonicRecallEngine {
 		if (queryUnit === null) return [];
 		const now = new Date().toISOString();
 		const model = currentEmbeddingModel();
+		const minCosine = effectiveDenseMinCosine(model);
 		const working = this.#visibility("wm", options.channelId);
 		const episodic = this.#visibility("em", options.channelId);
 		let rows: EmbeddingRow[] = [];
@@ -381,7 +376,7 @@ export class PolyphonicRecallEngine {
 				continue;
 			}
 			const cosine = cosineAgainstUnit(queryUnit, parsed);
-			if (cosine === null || cosine < VECTOR_VOICE_MIN_COSINE) continue;
+			if (cosine === null || cosine < minCosine) continue;
 			const similarity = (cosine + 1) / 2;
 			const existing = byId.get(row.memory_id);
 			if (existing === undefined || similarity > existing.score) {

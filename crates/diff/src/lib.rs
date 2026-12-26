@@ -347,8 +347,33 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 /// Myers runs over pre-split line tokens, so callers that also need the token
 /// slices for rendering split each text only once.
 pub fn diff_line_tokens<T: Eq + Hash>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
-	let (old_ids, new_ids) = intern(old_tokens, new_tokens);
-	myers_diff(&old_ids, &new_ids)
+	// Myers consumes the common prefix before branching. Trimming a matching
+	// suffix could change which occurrence of a repeated line it keeps.
+	let prefix = longest_common_prefix(old_tokens, new_tokens).len();
+	let keep = Run { count: prefix as u32, added: false, removed: false };
+	let old = &old_tokens[prefix..];
+	let new = &new_tokens[prefix..];
+	if old.is_empty() || new.is_empty() {
+		let mut runs = Vec::new();
+		if prefix != 0 {
+			runs.push(keep);
+		}
+		if old.len() != new.len() {
+			runs.push(Run {
+				count:   (old.len() + new.len()) as u32,
+				added:   old.is_empty(),
+				removed: new.is_empty(),
+			});
+		}
+		return runs;
+	}
+
+	let (old_ids, new_ids) = intern(old, new);
+	let mut runs = myers_diff(&old_ids, &new_ids);
+	if prefix != 0 {
+		runs.insert(0, keep);
+	}
+	runs
 }
 
 /// Myers runs for jsdiff line tokens over UTF-16 code units.
@@ -617,8 +642,13 @@ pub fn structured_patch_hunk_rows<'a, T: LineToken + ?Sized>(
 	hunks
 }
 
-const fn is_word_char(cp: u32) -> bool {
-	matches!(cp,
+/// Word characters for word diffs: jsdiff's Latin `extendedWordChars`, plus
+/// letters, digits, and in-word combining marks of every script that separates
+/// words with spaces, so a Cyrillic, Greek, Arabic, or Devanagari word diffs as
+/// one token. Scripts written without spaces between words keep one token per
+/// character; joining them would turn a whole sentence into a single "word".
+fn is_word_char(cp: u32) -> bool {
+	if matches!(cp,
 		0x30..=0x39 // 0-9
 		| 0x41..=0x5A // A-Z
 		| 0x5F // _
@@ -630,6 +660,53 @@ const fn is_word_char(cp: u32) -> bool {
 		| 0x2C8..=0x2D7
 		| 0x2DE..=0x2FF
 		| 0x1E00..=0x1EFF)
+	{
+		return true;
+	}
+	if is_unspaced_script(cp) {
+		return false;
+	}
+	char::from_u32(cp).is_some_and(char::is_alphanumeric) || is_word_mark(cp)
+}
+
+/// Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer,
+/// the Tai scripts, CJK ideographs and symbols, kana, Bopomofo, and Yi.
+const fn is_unspaced_script(cp: u32) -> bool {
+	matches!(cp,
+		0x0E00..=0x0EFF // Thai, Lao
+		| 0x1000..=0x109F // Myanmar
+		| 0x1780..=0x17FF // Khmer
+		| 0x1950..=0x19FF // Tai Le, New Tai Lue, Khmer Symbols
+		| 0x1A20..=0x1AAF // Tai Tham
+		| 0x2E80..=0x2FDF // CJK and Kangxi radicals
+		| 0x3000..=0x31FF // CJK symbols, kana, Bopomofo, kanbun
+		| 0x3400..=0x4DBF // CJK Extension A
+		| 0x4E00..=0x9FFF // CJK Unified Ideographs
+		| 0xA000..=0xA4CF // Yi
+		| 0xA9E0..=0xA9FF // Myanmar Extended-B
+		| 0xAA60..=0xAADF // Myanmar Extended-A, Tai Viet
+		| 0xF900..=0xFAFF // CJK Compatibility Ideographs
+		| 0xFF66..=0xFF9F // halfwidth katakana
+		| 0x16FE0..=0x16FFF // ideographic symbols
+		| 0x1AFF0..=0x1B16F // kana supplements
+		| 0x20000..=0x3FFFF) // CJK Extensions B and later
+}
+
+/// Combining marks and joiners that sit inside words but are not `Alphabetic`
+/// (the std predicate behind [`char::is_alphanumeric`]): generic combining
+/// diacritics, Cyrillic titlo marks, ZWNJ/ZWJ, the nukta and virama of the
+/// Brahmic blocks U+0900–U+0D7F, and the Sinhala virama.
+const fn is_word_mark(cp: u32) -> bool {
+	matches!(cp,
+		0x0300..=0x036F
+		| 0x0483..=0x0489
+		| 0x1AB0..=0x1AFF
+		| 0x1DC0..=0x1DFF
+		| 0x200C..=0x200D
+		| 0x20D0..=0x20FF
+		| 0xFE20..=0xFE2F
+		| 0x0DCA) // Sinhala virama
+		|| (matches!(cp, 0x0900..=0x0D7F) && matches!(cp & 0x7F, 0x3C | 0x4D))
 }
 
 /// JavaScript's `\s` / `String.prototype.trim` whitespace set (`WhiteSpace` +
@@ -802,7 +879,7 @@ fn word_join(tokens: &[&[u16]]) -> Vec<u16> {
 	out
 }
 
-fn longest_common_prefix<'a>(a: &'a [u16], b: &[u16]) -> &'a [u16] {
+fn longest_common_prefix<'a, T: Eq>(a: &'a [T], b: &[T]) -> &'a [T] {
 	let len = a.iter().zip(b).take_while(|(x, y)| x == y).count();
 	&a[..len]
 }
@@ -1040,6 +1117,26 @@ mod tests {
 	}
 
 	#[test]
+	fn line_runs_match_full_myers_across_prefix_boundaries() {
+		let inputs: &[&[u32]] = &[&[], &[1], &[1, 1], &[1, 1, 2], &[1, 2, 1], &[2, 1, 1]];
+		for &old in inputs {
+			for &new in inputs {
+				assert_eq!(diff_line_tokens(old, new), myers_diff(old, new), "{old:?} -> {new:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn line_diff_matches_the_first_of_two_repeated_trailing_lines() {
+		assert_eq!(lines("head\nx\nx\n", "head\ny\nx\n"), vec![
+			("head\n".into(), false, false),
+			("y\n".into(), true, false),
+			("x\n".into(), false, false),
+			("x\n".into(), false, true),
+		]);
+	}
+
+	#[test]
 	fn line_diff_replaces_middle_line() {
 		assert_eq!(lines("a\nb\nc\n", "a\nx\nc\n"), vec![
 			("a\n".into(), false, false),
@@ -1134,6 +1231,41 @@ mod tests {
 		assert_eq!(words("foo bar", "foo"), vec![
 			("foo".into(), false, false),
 			(" bar".into(), false, true),
+		]);
+	}
+
+	#[test]
+	fn word_diff_keeps_non_latin_words_whole() {
+		let changed = |old: &str, new: &str| -> Vec<(String, bool)> {
+			diff_words_u16(&u16s(old), &u16s(new))
+				.into_iter()
+				.filter(|change| change.added || change.removed)
+				.map(|change| (String::from_utf16(&change.value).unwrap(), change.added))
+				.collect()
+		};
+		// Cyrillic, Greek, and Devanagari with a virama (not `Alphabetic`) inside
+		// the word.
+		assert_eq!(
+			changed("Первый кот сидит у окна.", "Первый кит сидит у окна."),
+			vec![("кот".into(), false), ("кит".into(), true),]
+		);
+		assert_eq!(changed("μια μικρή γάτα", "μια μεγάλη γάτα"), vec![
+			("μικρή".into(), false),
+			("μεγάλη".into(), true),
+		]);
+		assert_eq!(
+			changed("नमस्ते दुनिया", "नमस्कार दुनिया"),
+			vec![("नमस्ते".into(), false), ("नमस्कार".into(), true),]
+		);
+		// A decomposed accent stays in its word.
+		assert_eq!(changed("le cafe\u{301}", "le cafe"), vec![
+			("cafe\u{301}".into(), false),
+			("cafe".into(), true),
+		]);
+		// Unspaced scripts stay one token per character.
+		assert_eq!(changed("我喜欢猫", "我喜欢狗"), vec![
+			("猫".into(), false),
+			("狗".into(), true)
 		]);
 	}
 

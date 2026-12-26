@@ -184,7 +184,7 @@ describe("optional embeddings", () => {
 		}));
 		const texts = Array.from({ length: 128 }, (_, i) => String(i));
 		const matrix = await embed(texts);
-		expect(matrix?.map(row => row[0])).toEqual(texts.map(Number));
+		expect(matrix?.map(row => row?.[0])).toEqual(texts.map(Number));
 		expect(sizes).toEqual(Array(16).fill(8));
 
 		sizes.length = 0;
@@ -192,7 +192,7 @@ describe("optional embeddings", () => {
 			{ embeddings: { model: "intfloat/multilingual-e5-large", batchSize: 3 } },
 			() => embed(texts.slice(0, 8)),
 		);
-		expect(override?.map(row => row[0])).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+		expect(override?.map(row => row?.[0])).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
 		expect(sizes).toEqual([3, 3, 2]);
 	});
 

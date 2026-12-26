@@ -72,11 +72,11 @@ If omitted, it resolves:
 - `agentDir`: `~/.omp/agent` (via `getAgentDir()`)
 - `authStorage`: `discoverAuthStorage(agentDir, { settings, cwd })`
 - `modelRegistry`: a `ModelRegistry` using that auth store, `<agentDir>/models.yml`, effective settings, and the agent-directory model cache; background `refreshInBackground()` when the registry is not provided
-- `settings`: `await Settings.init({ cwd, agentDir })`
+- `settings`: `await (await Settings.init({ cwd, agentDir })).cloneForCwd(cwd)`, one per session: its model preset (`/modelpreset switch`, `modelPreset`) stays with that session. Changes made later on the `Settings.init` instance itself do not reach it.
 - `sessionManager`: `SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir))` (file-backed)
 - skills/rules/context files/prompt templates/slash commands/extensions/custom TS commands
 - built-in tools via `createTools(...)`
-- MCP tools (enabled by default; Exa MCP servers are folded into native Exa integration, and browser automation MCP servers are filtered when the built-in Eval browser prelude is enabled)
+- MCP tools (enabled by default; Exa MCP servers are folded into native Exa integration when that integration can serve the session — Exa enabled, and keyless web search allowed or an Exa key available — and browser automation MCP servers are filtered when the built-in Eval browser prelude is enabled)
 - LSP integration (enabled by default)
 - `eventBus`: new `EventBus()` unless supplied
 
@@ -234,6 +234,7 @@ const unsubscribe = session.subscribe(event => {
 - `cache_warming_start` / `cache_warming_end`
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`
+- `advisor_catchup_start` / `advisor_catchup_end` (the run is parked at a turn boundary until the named `advisors` catch up on review)
 
 `agent_end` includes `messages` and optional telemetry fields. It fires exactly
 once per run, when the run is over: nothing is streaming, no continuation is
@@ -261,6 +262,7 @@ Behavior:
 1. optional command/template expansion (`/` commands, custom commands, file slash commands, prompt templates)
 2. if currently streaming:
    - `streamingBehavior: "steer" | "followUp"` chooses how `prompt()` queues
+   - without it, a turn the agent started on its own (an IRC wake, a background-job delivery, a scheduled continuation) is waited out and the prompt runs next; it is rejected while another client prompt is in flight
    - extension `sendUserMessage(content)` defaults to steer when `deliverAs` is omitted
    - queued messages are preserved instead of throwing work away
 3. if idle:
@@ -313,8 +315,17 @@ Only after work capable of appending session entries has settled does disposal c
   `toolNames`. Restricted sessions disable ambient MCP, extensions, custom
   commands, and LSP by default.
 - Restricted children retain hooks/providers from the parent's
-  `preloadedPreparedExtensions`, rebound to their own session. Contributed tools
-  cannot extend or replace the restricted tool set, even when registered later.
+  `preloadedPreparedExtensions`, rebound to their own session. Their contributed
+  tools cannot extend or replace the restricted tool set, even when registered
+  later, unless `allowRestrictedExtensionTools: true`.
+- `allowRestrictedExtensionTools: true` admits tools registered by those bound
+  extensions, including same-name overrides of built-ins (for example a
+  sandboxed `bash`). An admitted tool starts active only when its name appears
+  in `toolNames`; the extension can enable or hide tools afterwards with
+  `pi.setActiveTools(...)`. Extension sources stay restricted (no discovery,
+  inline `extensions`, or extension paths). Restricted task subagents of the
+  session, including revived ones, inherit the opt-in. Isolated (worktree)
+  subagents bind no parent extensions, so nothing is admitted there.
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.
@@ -401,7 +412,7 @@ For SDK consumers building orchestrators (similar to task executor flow):
 
 These are optional for normal single-agent embedding.
 
-Process-wide state that follows one settings instance — setting effects (theme, request limits, the fallback credential-redaction switch) and discovery provider toggles — is held by every top-level session on its own `settings` until it is disposed. With several live sessions the newest holder drives it, and disposing a session hands it back to the previous holder. Sessions with `parentTaskPrefix`/`taskDepth` or `bindProcessState: false` never take it. Independently of the holder, each session's own provider requests redact credential-shaped tokens per that session's `secrets.enabled`.
+Process-wide state that follows one settings instance — setting effects (theme, request limits, the fallback credential-redaction switch) and discovery provider toggles — is held by every top-level session on its own `settings` until it is disposed. With several live sessions the newest holder drives it, and disposing a session hands it back to the previous holder. Sessions with a nonempty `parentTaskPrefix`, a nonzero `taskDepth` or `bindProcessState: false` never take it, and never publish their skills and rules as the lists `skill://` and `rule://` read for a caller that names no session. Independently of the holder, each session's own provider requests redact credential-shaped tokens per that session's `secrets.enabled`.
 
 ## `createAgentSession()` return value
 
@@ -432,7 +443,7 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 
 `createAgentSession()` runs two background optimizations to overlap I/O with the rest of session setup:
 
-- **Model-host warm-up.** `prewarmModelConnection(model)` (`packages/ai/src/providers/connection-prewarm.ts`) sends a credential-less `HEAD` to the model's API origin through the same transport (proxy, extra CA, TLS options) real requests use, so the next request reuses the pooled socket instead of paying DNS + TCP + TLS. The SDK fires it as soon as the model is resolved, overlapping session setup; the interactive UI repeats it while idle (first frame, model change, typing), throttled to once per 30 s per origin. First-party Anthropic resolves its official endpoint up front; every other model warms only the origin its last inference request actually reached, so dispatch-time rewrites (Copilot plan hosts, `MOONSHOT_BASE_URL`, regional hosts) are never guessed and nothing is warmed before the first request. The origin must be the provider's own endpoint (its bundled base URL host or a KDL `endpoint-hosts` entry): custom `models.yml` providers, built-in provider ids routed to a gateway, and `ANTHROPIC_BASE_URL`/Foundry gateways are never probed. Failures are silently skipped. Applies to every mode (interactive, print, RPC, ACP).
+- **Model-host warm-up.** `prewarmModelConnection(model)` (`packages/ai/src/providers/connection-prewarm.ts`) sends a credential-less `HEAD` to the model's API origin through the same transport (proxy, extra CA, TLS options) real requests use, so the next request reuses the pooled socket instead of paying DNS + TCP + TLS. The SDK fires it as soon as the model is resolved, overlapping session setup; the interactive UI repeats it while idle (first frame, model change, typing), throttled to once per 30 s per origin. First-party Anthropic resolves its official endpoint up front and probes Claude Code's `/api/hello`; every other model warms only the origin its last inference request actually reached, so dispatch-time rewrites (Copilot plan hosts, `MOONSHOT_BASE_URL`, regional hosts) are never guessed and nothing is warmed before the first request. The origin must be the provider's own endpoint (its bundled base URL host or a KDL `endpoint-hosts` entry): custom `models.yml` providers, built-in provider ids routed to a gateway, and `ANTHROPIC_BASE_URL`/Foundry gateways are never probed. Failures are silently skipped. Applies to every mode (interactive, print, RPC, ACP).
 - **Conditional LSP warmup.** Startup LSP servers (those returned by `discoverStartupLspServers(cwd)`) are only warmed when **all** of these hold:
    - LSP integration is enabled on the session options and `lsp.enabled` is `true`, **and**
    - `options.hasUI === true` (interactive TUI), **and**

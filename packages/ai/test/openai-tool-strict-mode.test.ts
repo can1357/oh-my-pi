@@ -129,7 +129,7 @@ describe("OpenAI tool strict mode", () => {
 			[undefined, undefined],
 		],
 		["responses on OpenAI", gpt5Mini, undefined, [true]],
-		["responses on GitHub Copilot", getBundledModel("github-copilot", "gpt-5-mini") as Model<Api>, undefined, [true]],
+		["responses on GitHub Copilot", getBundledModel("github-copilot", "gpt-5.2") as Model<Api>, undefined, [true]],
 		["responses explicit strict:false", gpt5Mini, [looseYieldTool], [false]],
 		[
 			"responses explicit strict:false with strict disabled",

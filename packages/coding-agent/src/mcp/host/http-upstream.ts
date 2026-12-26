@@ -13,7 +13,7 @@
  * session bounds its requests and, on a 401/403, re-resolves its headers and
  * attaches to the unit those headers identify.
  */
-import { isRecord, logger, postmortem, readSseEvents, readSseJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, postmortem, readSseEvents, readSseJson, sleepLong } from "@oh-my-pi/pi-utils";
 import {
 	createMCPJsonRpcError,
 	type MCPFailureStage,
@@ -26,16 +26,18 @@ import { routeProgressNotification, withProgressToken } from "../progress";
 import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
-import { toJsonRpcError } from "../types";
 import type { McpRemoteSpec } from "./contract";
 import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
-import { jsonRpcErrorOf } from "./stdio-upstream";
+import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
 export type HttpUpstreamMode = "modern" | "legacy";
 
 const SSE_CONNECT_TIMEOUT_MS = 1_000;
 const DEFAULT_SSE_RETRY_MS = 3_000;
+const MAX_IDLE_SSE_RECONNECTS = 3;
+const MIN_LISTENER_RETRY_MS = 25;
+const MAX_LISTENER_RETRY_MS = 30_000;
 /** Bound on the best-effort session DELETE when the spec sets none, so `close()` cannot hang on a dead origin. */
 const SESSION_DELETE_TIMEOUT_MS = 5_000;
 
@@ -74,6 +76,13 @@ function sseConnectTimeoutMs(timeoutMs: number): number {
 
 function abortError(signal: AbortSignal): Error {
 	return signal.reason instanceof Error ? signal.reason : new DOMException("MCP HTTP request aborted", "AbortError");
+}
+
+/** The JSON-RPC messages in one SSE `data` payload (a single message or a batch); non-object entries are dropped. */
+function sseJsonRpcMessages(data: string): Record<string, unknown>[] {
+	if (data === "") return [];
+	const raw: unknown = JSON.parse(data);
+	return (Array.isArray(raw) ? raw : [raw]).filter(isRecord);
 }
 
 function notConnected(): MCPTransportError {
@@ -247,11 +256,12 @@ export class HttpUpstream implements MCPTransport {
 
 	/**
 	 * Legacy mode: open the optional GET stream for server-initiated messages.
-	 * Resolves once the stream is established, refused, the startup bound
-	 * passed or `signal` aborted, which gives up on a stream still being
-	 * opened and leaves an established one alone; reading continues in the
-	 * background and `onClose` fires when an established stream ends. No-op in
-	 * modern mode, which has no GET stream.
+	 * Resolves once the stream is established, refused (405, any other non-2xx,
+	 * or a body that is not `text/event-stream`), the startup bound passed or
+	 * `signal` aborted, which gives up on a stream still being opened and
+	 * leaves an established one alone; reading continues in the background.
+	 * An established stream can reconnect in the background. A lost session
+	 * still shows as a 404 on the next POST. No-op in modern mode.
 	 */
 	async startSSEListener(signal?: AbortSignal): Promise<void> {
 		if (this.#mode !== "legacy" || !this.#connected || this.#sseConnection || signal?.aborted) return;
@@ -299,19 +309,16 @@ export class HttpUpstream implements MCPTransport {
 			await response.body?.cancel();
 			return;
 		}
-		if (response.status === 405 || !response.ok || !response.body) {
+		const contentType = response.headers.get("Content-Type") ?? "";
+		if (!response.ok || !response.body || !contentType.includes("text/event-stream")) {
 			await response.body?.cancel();
 			if (this.#sseConnection === connection) this.#sseConnection = null;
 			return;
 		}
 
-		// Established: read in the background. A stream that ends on its own
-		// (server restart, network drop) means the session is gone.
 		this.#trackBackgroundDrain(
 			this.#runSSEListener(response.body, this.#operationSignal(connection.signal)).finally(() => {
-				const wasConnected = this.#connected;
 				if (this.#sseConnection === connection) this.#sseConnection = null;
-				if (wasConnected) this.onClose?.();
 			}),
 		);
 	}
@@ -331,25 +338,27 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	/**
-	 * Read the long-lived GET stream, resuming with `Last-Event-ID` when the
-	 * server closes the physical connection mid-stream (2025-11-25 permits
-	 * polling-style servers). Returns only when the logical stream ends. A
-	 * resume cycle that delivers no events before dropping again ends the
-	 * stream rather than retrying forever against a broken server.
+	 * Resume the established GET stream with its cursor when present, or open
+	 * a fresh listener when the server never assigned one. Successive
+	 * reconnects without messages consume the retry budget.
 	 */
 	async #runSSEListener(initialBody: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
 		const resume: SSEResumeState = { lastEventId: null, retryMs: DEFAULT_SSE_RETRY_MS };
-		let body = initialBody;
-		let progressed = true;
-		for (;;) {
+		let body: ReadableStream<Uint8Array> | null = initialBody;
+		let idleReconnects = 0;
+		while (this.#connected && !signal.aborted) {
 			try {
 				for await (const event of readSseEvents(body, signal)) {
-					progressed = true;
+					// An event with an id or data shows the stream is live, a polling server's priming
+					// `id:` with empty data included; a bare `retry:` does not.
+					if (event.id !== undefined || event.data !== "") idleReconnects = 0;
 					if (event.id !== undefined) resume.lastEventId = event.id || null;
 					if (event.retry !== undefined) resume.retryMs = event.retry;
 					if (event.data === "") continue;
 					if (!this.#connected) return;
-					this.#dispatchSSEMessage(JSON.parse(event.data));
+					for (const message of sseJsonRpcMessages(event.data)) {
+						this.#dispatchSSEMessage(message);
+					}
 				}
 			} catch (error) {
 				if (signal.aborted) return;
@@ -357,24 +366,51 @@ export class HttpUpstream implements MCPTransport {
 					url: this.#spec.url,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				if (resume.lastEventId === null) {
-					if (error instanceof Error) this.onError?.(error);
-					return;
-				}
 			}
-			if (!this.#connected || signal.aborted || resume.lastEventId === null || !progressed) return;
-			progressed = false;
-			try {
-				body = await this.#fetchSSEResume(resume, signal);
-			} catch (error) {
-				if (!signal.aborted) {
-					logger.debug("HTTP SSE listener resume failed", {
+			body = null;
+			while (this.#connected && !signal.aborted && idleReconnects < MAX_IDLE_SSE_RECONNECTS) {
+				idleReconnects++;
+				try {
+					body = await this.#reopenSSEListener(resume, signal);
+					if (body === null) return; // The endpoint no longer offers a GET listener.
+					break;
+				} catch (error) {
+					if (signal.aborted) return;
+					logger.debug("HTTP SSE listener reconnect failed", {
 						url: this.#spec.url,
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
-				return;
 			}
+			if (body === null) return;
+		}
+		// Shutdown may land between accepting a replacement body and starting its reader.
+		await body?.cancel().catch(() => {});
+	}
+
+	async #reopenSSEListener(resume: SSEResumeState, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null> {
+		const retryMs = Math.max(MIN_LISTENER_RETRY_MS, Math.min(MAX_LISTENER_RETRY_MS, resume.retryMs));
+		await sleepLong(retryMs, signal);
+		// A spec timeout of 0 leaves the reopen unbounded, as it does the first GET.
+		const connectMs = sseConnectTimeoutMs(this.#spec.timeoutMs);
+		const expiry = new AbortController();
+		const timeout = connectMs > 0 ? setTimeout(() => expiry.abort(), connectMs) : undefined;
+		try {
+			const generated: Record<string, string> = { Accept: "text/event-stream" };
+			if (resume.lastEventId !== null) generated["Last-Event-ID"] = resume.lastEventId;
+			if (this.#sessionId) generated["Mcp-Session-Id"] = this.#sessionId;
+			const response = await this.#fetch(
+				{ method: "GET", signal: AbortSignal.any([signal, expiry.signal]) },
+				generated,
+			);
+			if (response.ok && response.body && response.headers.get("Content-Type")?.includes("text/event-stream")) {
+				return response.body;
+			}
+			await response.body?.cancel();
+			if (response.status >= 500) throw resumeError(`HTTP ${response.status} reopening MCP SSE listener`);
+			return null;
+		} finally {
+			clearTimeout(timeout);
 		}
 	}
 
@@ -388,7 +424,7 @@ export class HttpUpstream implements MCPTransport {
 		if (resume.lastEventId === null) {
 			throw resumeError("SSE stream ended without a resumable event ID");
 		}
-		await Promise.race([Bun.sleep(resume.retryMs), abortion(signal)]);
+		await sleepLong(resume.retryMs, signal);
 		const generated: Record<string, string> = {
 			Accept: "text/event-stream",
 			"Last-Event-ID": resume.lastEventId,
@@ -610,10 +646,7 @@ export class HttpUpstream implements MCPTransport {
 		}
 		try {
 			for await (const event of readSseEvents(body, signal)) {
-				if (event.data === "") continue;
-				const raw: unknown = JSON.parse(event.data);
-				for (const message of Array.isArray(raw) ? raw : [raw]) {
-					if (!isRecord(message)) continue;
+				for (const message of sseJsonRpcMessages(event.data)) {
 					if (typeof message.method === "string" || message.id !== expectedId) {
 						this.#dispatchSSEMessage(message);
 						continue;
@@ -678,10 +711,7 @@ export class HttpUpstream implements MCPTransport {
 						for await (const event of readSseEvents(current, signal)) {
 							if (event.id !== undefined) resume.lastEventId = event.id || null;
 							if (event.retry !== undefined) resume.retryMs = event.retry;
-							if (event.data === "") continue;
-							const raw: unknown = JSON.parse(event.data);
-							for (const message of Array.isArray(raw) ? raw : [raw]) {
-								if (!isRecord(message)) continue;
+							for (const message of sseJsonRpcMessages(event.data)) {
 								if (
 									!captured &&
 									message.id === expectedId &&
@@ -765,13 +795,7 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	async #handleServerRequest(id: string | number, method: string, params: unknown): Promise<void> {
-		let response: Record<string, unknown>;
-		try {
-			if (!this.onRequest) throw Object.assign(new Error("Method not found"), { code: -32601 });
-			response = { jsonrpc: "2.0", id, result: (await this.onRequest(method, params)) ?? {} };
-		} catch (error) {
-			response = { jsonrpc: "2.0", id, error: toJsonRpcError(error) };
-		}
+		const response = await answerServerRequest(this.onRequest?.bind(this), id, method, params);
 		if (!this.#connected) return;
 		const bound = this.#bound();
 		try {
@@ -912,12 +936,4 @@ export class HttpUpstream implements MCPTransport {
 			});
 		}
 	}
-}
-
-/** Rejects with the abort reason once `signal` aborts; never resolves. */
-function abortion(signal: AbortSignal): Promise<never> {
-	const { promise, reject } = Promise.withResolvers<never>();
-	if (signal.aborted) reject(abortError(signal));
-	else signal.addEventListener("abort", () => reject(abortError(signal)), { once: true });
-	return promise;
 }

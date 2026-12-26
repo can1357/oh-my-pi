@@ -12,11 +12,8 @@
  * their session identity colour (`agent-identity.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspAgentProps, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { repairDoubleEncodedJsonString } from "../../task/repair-args";
 import {
 	type AgentProgress,
@@ -28,8 +25,9 @@ import {
 } from "../../task/task-details";
 import { shortenPath } from "../../utils/render-utils";
 import { stripGeneratedOutputNotice } from "../../tools/output-meta-format";
-import { expandKeyLabel } from "../keys/hints";
-import { ErrorText, NoteText } from "./agent-common";
+import { AgentThreadNodes } from "../fleet/thread";
+import type { FleetView } from "../fleet/types";
+import { contextStats, ErrorText, NoteText, thinkingToken } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
 import {
@@ -45,7 +43,7 @@ import {
 	runTally,
 	taskSummary,
 } from "./task/model";
-import { type Line, linesToSpans, nestedResultLines, type RowContext, toolCallDetail } from "./task/rows";
+import { toolCallDetail } from "./task/rows";
 
 /** What the task look draws from (`term.task`). */
 export interface TaskTerm {
@@ -68,6 +66,8 @@ interface TaskRenderContext {
 	readonly hasResult?: boolean;
 	readonly nowMs?: number;
 	readonly frozen?: boolean;
+	/** The session's fleet: an agent's unfolded thread. */
+	readonly fleet?: FleetView;
 }
 
 function renderContextOf(state: ToolViewState): TaskRenderContext {
@@ -96,39 +96,14 @@ function errorLine(message: string, token = "error"): JSXNode {
 	return <text role="omp.tool.error" spans={[{ s: token, t: message }]} wrap="word" />;
 }
 
-function thinkingToken(level: ConfiguredThinkingLevel | undefined): string | undefined {
-	switch (level) {
-		case "minimal":
-			return "thinkingMinimal";
-		case "low":
-			return "thinkingLow";
-		case "medium":
-			return "thinkingMedium";
-		case "high":
-			return "thinkingHigh";
-		case "xhigh":
-		case "max":
-			return "thinkingXhigh";
-		default:
-			return undefined;
-	}
-}
-
-/** Context fill and its `19K / 200K` label. */
-function contextStats(
-	tokens: number | undefined,
-	window: number | undefined,
-): Pick<NonNullable<TspAgentProps["stats"]>, "context" | "contextLabel"> {
-	if (!tokens || tokens <= 0) return {};
-	if (!window || window <= 0) return { contextLabel: formatNumber(tokens) };
-	return { context: Math.min(1, tokens / window), contextLabel: `${formatNumber(tokens)} / ${formatNumber(window)}` };
-}
-
 interface DescribeState {
 	readonly nowMs: number;
 	readonly expanded: boolean;
 	readonly background: boolean;
+	readonly frozen: boolean;
+	readonly cancelled: boolean;
 	readonly seen: Set<object>;
+	readonly fleet: FleetView | undefined;
 }
 
 /** Child task snapshots an agent carries, as nested agent nodes. */
@@ -158,8 +133,17 @@ function nestedAgents(
 
 function progressAgent(progress: AgentProgress, state: DescribeState, depth: number): JSXNode {
 	const { nowMs } = state;
-	const running = progress.status === "running";
-	const status: TspAgentProps["status"] = progress.status === "completed" ? "done" : progress.status;
+	const running = progress.status === "running" && !state.frozen;
+	const status: TspAgentProps["status"] =
+		state.frozen && (progress.status === "running" || progress.status === "pending")
+			? state.cancelled
+				? "aborted"
+				: progress.status
+			: progress.status === "completed"
+				? "done"
+				: progress.status;
+	// Only top-level rows unfold: a nested agent's thread lives in its parent's transcript.
+	const thread = depth === 0 ? state.fleet?.thread(progress.id) : undefined;
 	const tool =
 		running && progress.currentTool
 			? {
@@ -210,10 +194,12 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 				...(running ? { age: Math.max(0, progress.durationMs) } : { took: progress.durationMs }),
 			}}
 			retry={retry}
-			badges={state.background ? [{ text: "background" }] : undefined}
+			badges={state.background && !state.frozen ? [{ text: "background" }] : undefined}
 			depth={depth > 0 ? depth : undefined}
 			collapsible
-			collapsed={!state.expanded}
+			collapsed={!state.expanded && !thread}
+			open={thread ? true : undefined}
+			propReveal={thread && thread.reveal > 0 ? thread.reveal : undefined}
 			hovercard={assignment}
 		>
 			<Assignment node={assignment} />
@@ -224,6 +210,7 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 					)
 				: undefined}
 			{nestedAgents(progress, state, depth)}
+			{thread && <AgentThreadNodes id={progress.id} thread={thread} />}
 		</agent>
 	);
 }
@@ -232,6 +219,7 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 	const outcome = resultOutcome(result);
 	const { aborted, mergeFailed, success } = outcome;
 	const status: TspAgentProps["status"] = aborted ? "aborted" : success || mergeFailed ? "done" : "failed";
+	const thread = depth === 0 ? state.fleet?.thread(result.id) : undefined;
 	const output = sanitizeText(stripGeneratedOutputNotice(outcome.output)).trim();
 	const badges: { text: string; tone?: TspTone }[] = [];
 	if (state.background) badges.push({ text: "background" });
@@ -268,7 +256,9 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 			badges={badges.length > 0 ? badges : undefined}
 			depth={depth > 0 ? depth : undefined}
 			collapsible
-			collapsed={!state.expanded}
+			collapsed={!state.expanded && !thread}
+			open={thread ? true : undefined}
+			propReveal={thread && thread.reveal > 0 ? thread.reveal : undefined}
 			hovercard={assignment}
 		>
 			<Assignment node={assignment} />
@@ -287,6 +277,7 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 			{result.stderr.trim() && !success ? <ansi text={result.stderr} preview={{ lines: 6 }} /> : undefined}
 			{artifacts.length > 0 ? <kv items={artifacts} /> : undefined}
 			{nestedAgents(result, state, depth)}
+			{thread && <AgentThreadNodes id={result.id} thread={thread} />}
 		</agent>
 	);
 }
@@ -316,7 +307,7 @@ function termFacts(
 			args,
 			hasResult: context.hasResult === true,
 			nowMs: context.nowMs ?? Date.now(),
-			frozen: context.frozen === true,
+			frozen: context.frozen === true || state.cancelled === true,
 			...extra,
 		},
 	};
@@ -359,7 +350,7 @@ function resultView(
 		details,
 		text,
 		isError: result.isError === true,
-		isPartial: state.isPartial,
+		isPartial: state.isPartial && !state.cancelled,
 	});
 	// An aborted or synthetic TASK result persists details without `results`
 	// (`{}`, `{"__synthetic":true,…}`): render it as the plain result, or the
@@ -384,7 +375,10 @@ function resultView(
 		nowMs: term.task.nowMs,
 		expanded: state.expanded,
 		background: details.async !== undefined,
+		frozen: term.task.frozen,
+		cancelled: state.cancelled === true,
 		seen: new Set(),
+		fleet: renderContextOf(state).fleet,
 	};
 	const agents = agentNodes(details, describe, 0);
 	const tally = runTally(details.results);
@@ -404,7 +398,7 @@ function resultView(
 			target,
 			targetKind: target ? "text" : undefined,
 			meta: summary.length > 0 ? [summary.join(" · ")] : undefined,
-			badges: describe.background ? [{ text: "background" }] : undefined,
+			badges: !describe.frozen && describe.background ? [{ text: "background" }] : undefined,
 		},
 		tone: tally.aborted + tally.failed > 0 ? "error" : undefined,
 		preview: "none",
@@ -427,36 +421,3 @@ export const taskPresenter: ToolPresenter<Partial<TaskParams>, TaskToolDetails> 
 };
 
 registerToolPresenter("task", taskPresenter);
-
-/**
- * Glyphs of nested rows sent natively (the terminal look draws its theme's). Tern lays
- * them out with its own fonts, kitty-style: U+FE0F icons are wide and bare marks fit a cell.
- */
-const NATIVE_SYMBOLS = new ThemeSymbols({ preset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
-
-/**
- * Settled child task snapshots as a tree of agent rows (the task card's
- * nested results; the `task` subprocess view): one `text` node, its rows as
- * spans; the terminal look (`omp.task.nested`) redraws them with the theme's
- * glyphs and agent identity colours.
- */
-export function NestedTaskResults(props: {
-	readonly snapshots: readonly TaskToolDetails[];
-	readonly expanded: boolean;
-}): JSXNode {
-	const cx: RowContext = {
-		glyph: key => NATIVE_SYMBOLS.symbol(key),
-		expandKey: () => expandKeyLabel(currentTheme()),
-		expanded: props.expanded,
-		nowMs: Date.now(),
-		frozen: false,
-	};
-	const lines: Line[] = nestedResultLines(cx, props.snapshots, Number.POSITIVE_INFINITY);
-	return (
-		<text
-			spans={linesToSpans(lines)}
-			wrap="word"
-			term={{ role: "omp.task.nested", snapshots: props.snapshots, expanded: props.expanded }}
-		/>
-	);
-}

@@ -1,11 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
+import * as path from "node:path";
+import { logger } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import {
+	buildResumeArgv,
 	clearProgramResume,
 	disposeProgramResume,
 	formatResumeClear,
 	formatResumeReport,
 	initProgramResume,
+	parseResumePrefix,
 	reportProgramResume,
 	resendProgramResume,
 	resetProgramResumeForTests,
@@ -117,10 +122,10 @@ describe("OSC 7577 program resume reporting", () => {
 		const second = latest(2);
 		expect(decodeArgv(second.argv)).toEqual([
 			"/usr/local/bin/omp",
-			"--model",
-			"opus",
 			"--restore",
 			"/tmp/sessions/abc.jsonl",
+			"--model",
+			"opus",
 		]);
 
 		// Moving cwd re-reports with the updated cwd.
@@ -174,5 +179,199 @@ describe("OSC 7577 program resume reporting", () => {
 		start("/tmp/s.jsonl", "/tmp");
 		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
 		expect(writes).toHaveLength(0);
+	});
+
+	it("replaces a startup --cwd flag with the current session directory without touching non-cwd tokens", () => {
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		const state = {
+			sessionFile: "/tmp/sessions/moved.jsonl" as string | undefined,
+			cwd: "/tmp/orig/subdir",
+			launchArgs: ["--cwd", "subdir", "--model", "opus"],
+		};
+
+		initProgramResume({
+			sessionFile: () => state.sessionFile,
+			cwd: () => state.cwd,
+			baseCmd: () => ["/usr/local/bin/omp"],
+			launchArgs: () => state.launchArgs,
+			nowSeconds: () => SPEC_TIME,
+		});
+		expect(writes).toHaveLength(1);
+		expect(decodeArgv(parseOsc7577(writes[0], SPEC_TOKEN).argv)).toEqual([
+			"/usr/local/bin/omp",
+			"--restore",
+			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--model",
+			"opus",
+			"--cwd",
+			path.resolve("/tmp/orig/subdir"),
+		]);
+
+		state.cwd = "/tmp/relocated";
+		reportProgramResume();
+		expect(writes).toHaveLength(2);
+		expect(decodeArgv(parseOsc7577(writes[1], SPEC_TOKEN).argv)).toEqual([
+			"/usr/local/bin/omp",
+			"--restore",
+			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--model",
+			"opus",
+			"--cwd",
+			path.resolve("/tmp/relocated"),
+		]);
+	});
+
+	// `process.env` edits never reach libc's environ in Bun, so the token has to
+	// start in a real process environment for this to exercise the leak.
+	it.skipIf(process.platform === "win32")(
+		"keeps the captured token out of native shell commands",
+		async () => {
+			const tokenModule = Bun.resolveSync("@oh-my-pi/pi-coding-agent/utils/program-resume-token", import.meta.dir);
+			const script = `
+				import { captureProgramResumeToken } from ${JSON.stringify(tokenModule)};
+				import { executeShell } from "@oh-my-pi/pi-natives";
+				const captured = captureProgramResumeToken();
+				let shellOut = "";
+				const shell = await executeShell({ command: "printenv OSC7577_TOKEN" }, (err, chunk) => {
+					if (!err) shellOut += chunk;
+				});
+				console.log(JSON.stringify({ captured, exitCode: shell.exitCode, out: shellOut }));
+				process.exit(0);
+			`;
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				cwd: path.join(import.meta.dir, ".."),
+				env: { ...Bun.env, [OSC_7577_TOKEN_ENV]: SPEC_TOKEN },
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const stdout = await new Response(child.stdout).text();
+			expect(await child.exited).toBe(0);
+			expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({ captured: SPEC_TOKEN, exitCode: 1, out: "" });
+		},
+		30_000,
+	);
+});
+
+describe("--resume-prefix", () => {
+	const prefix = ["tern-kata", "agent", "--"];
+	const json = JSON.stringify(prefix);
+	const base = ["/usr/local/bin/omp"];
+	const report = (launchArgs: string[]) =>
+		buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base, report: true });
+
+	it("leads the report with the prefix and drops the flag", () => {
+		expect(report(["--resume-prefix", json, "--model", "opus"])).toEqual([
+			...prefix,
+			...base,
+			"--restore",
+			path.resolve("/tmp/s.jsonl"),
+			"--model",
+			"opus",
+		]);
+	});
+
+	it("keeps the flag in the /restart command", () => {
+		const launchArgs = ["--resume-prefix", json, "--model", "opus"];
+		const cmd = buildResumeArgv("/tmp/s.jsonl", "/tmp", { launchArgs, baseCmd: base });
+		expect(cmd).toEqual([...base, "--restore", path.resolve("/tmp/s.jsonl"), ...launchArgs]);
+	});
+
+	it.each([
+		["not JSON", "tern-kata agent"],
+		["not an array", '"tern-kata"'],
+		["empty", "[]"],
+		["a non-string word", '["tern-kata", 1]'],
+		["a C0 control character", JSON.stringify(["tern-kata", "a\nb"])],
+		["a first word starting with '-'", '["-x", "agent"]'],
+		["a first word with a directory separator", '["bin/tern-kata"]'],
+		["a C1 control character", JSON.stringify(["tern-kata", "a\u0085b"])],
+		["an empty first word", '[""]'],
+		["a first word of '.'", '["."]'],
+		["missing", undefined],
+	])("ignores a prefix that is %s", (_label, raw) => {
+		expect(parseResumePrefix(raw)).toEqual([]);
+	});
+
+	it("logs a rejected prefix once across report rebuilds, without its value", () => {
+		resetProgramResumeForTests();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			report(["--resume-prefix", json]);
+			expect(warn).not.toHaveBeenCalled();
+			const bad = ["--resume-prefix", "tern-kata --key s3cret"];
+			report(bad);
+			report(bad);
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(JSON.stringify(warn.mock.calls)).not.toContain("s3cret");
+		} finally {
+			warn.mockRestore();
+			resetProgramResumeForTests();
+		}
+	});
+
+	it("accepts an absolute first word", () => {
+		expect(parseResumePrefix(JSON.stringify([path.resolve("/opt/tern-kata"), "--"]))).toEqual([
+			path.resolve("/opt/tern-kata"),
+			"--",
+		]);
+	});
+
+	it("puts --profile after the kept flags and leaves the prefix flag out", () => {
+		const restoreDirs = __saveDirsForTests();
+		try {
+			setProfile("work");
+			expect(report(["--resume-prefix", json, "--profile", "other", "--model", "opus"])).toEqual([
+				...prefix,
+				...base,
+				"--restore",
+				path.resolve("/tmp/s.jsonl"),
+				"--model",
+				"opus",
+				"--profile",
+				"work",
+			]);
+		} finally {
+			restoreDirs();
+		}
+	});
+});
+
+describe("--resume-prefix report limits", () => {
+	let writes: string[];
+	let restoreTerminal: () => void;
+	let prevToken: string | undefined;
+
+	beforeEach(() => {
+		resetProgramResumeForTests();
+		prevToken = process.env[OSC_7577_TOKEN_ENV];
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		({ writes, restore: restoreTerminal } = captureTerminalWrites());
+	});
+
+	afterEach(() => {
+		resetProgramResumeForTests();
+		if (prevToken === undefined) delete process.env[OSC_7577_TOKEN_ENV];
+		else process.env[OSC_7577_TOKEN_ENV] = prevToken;
+		restoreTerminal();
+	});
+
+	// The prefix alone fits the 64-entry limit; only prefix + omp + `--restore <file>` + flags is over it.
+	it("clears the record when the prefixed command is over the entry-count limit", () => {
+		const prefixWords = ["wrapper", ...Array.from({ length: 61 }, () => "x")];
+		const state: { sessionFile: string | undefined } = { sessionFile: undefined };
+		initProgramResume({
+			sessionFile: () => state.sessionFile,
+			cwd: () => "/tmp/work-a",
+			baseCmd: () => ["/usr/local/bin/omp"],
+			launchArgs: () => ["--resume-prefix", JSON.stringify(prefixWords)],
+			nowSeconds: () => SPEC_TIME,
+		});
+		expect(writes).toHaveLength(1);
+		expect(parseOsc7577(writes[0], SPEC_TOKEN).clear).toBeUndefined();
+
+		state.sessionFile = "/tmp/s.jsonl";
+		reportProgramResume();
+		expect(writes).toHaveLength(2);
+		expect(parseOsc7577(writes[1], SPEC_TOKEN).clear).toBe("1");
 	});
 });

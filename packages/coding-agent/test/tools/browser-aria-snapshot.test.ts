@@ -6,52 +6,45 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser";
 
 describe("parseAriaRefSelector", () => {
-	it("accepts the explicit aria-ref prefixes and returns the bare id", () => {
-		expect(parseAriaRefSelector("aria-ref=e5")).toBe("e5");
-		expect(parseAriaRefSelector("aria-ref/e12")).toBe("e12");
-		expect(parseAriaRefSelector("ariaref/e0")).toBe("e0");
-		expect(parseAriaRefSelector("  aria-ref=e7  ")).toBe("e7");
-	});
-
-	it("accepts bare eN/@eN ids copied straight from snapshot YAML", () => {
-		// Agents copy `e501` out of `[ref=e501]` output; treating it as a CSS tag
-		// selector guaranteed a zero-match timeout instead of a ref resolution.
-		expect(parseAriaRefSelector("e5")).toBe("e5");
-		expect(parseAriaRefSelector("@e5")).toBe("e5");
-		expect(parseAriaRefSelector(" e501 ")).toBe("e501");
-	});
-
-	it("rejects css and other selectors", () => {
-		expect(parseAriaRefSelector("button#go")).toBeNull();
-		expect(parseAriaRefSelector("text/Submit")).toBeNull();
-		expect(parseAriaRefSelector("aria-ref=button")).toBeNull(); // not an eN id
-		expect(parseAriaRefSelector("aria-ref=")).toBeNull();
-		expect(parseAriaRefSelector("e5x")).toBeNull(); // eN must be the whole selector
-		expect(parseAriaRefSelector("section e5")).toBeNull(); // descendant CSS, not a ref
+	it("reads aria-ref prefixes and bare eN/@eN ids, and no other selector", () => {
+		// Bare ids are copied from `[ref=e501]` snapshot output; read as CSS tag selectors they timed out.
+		const ids = {
+			"aria-ref=e5": "e5",
+			"aria-ref/e12": "e12",
+			"ariaref/e0": "e0",
+			"  aria-ref=e7  ": "e7",
+			"@e5": "e5",
+			" e501 ": "e501",
+		};
+		for (const [selector, id] of Object.entries(ids)) expect(parseAriaRefSelector(selector)).toBe(id);
+		for (const selector of ["button#go", "text/Submit", "aria-ref=button", "aria-ref=", "e5x", "section e5"]) {
+			expect(parseAriaRefSelector(selector)).toBeNull();
+		}
 	});
 
 	it("rejects non-string selectors (handle/Promise) with a recovery-naming ToolError", () => {
-		// Regression: tab.click(await tab.id(n)) / tab.click(tab.id(n)) used to reach
-		// `selector.trim()` and throw the opaque minified `A.trim is not a function`.
+		// Regression: tab.click(await tab.id(n)) used to throw the opaque minified `A.trim is not a function`.
 		const handle = {
 			click: async () => {},
 			asElement() {
 				return this;
 			},
 		};
-		expect(() => parseAriaRefSelector(handle as never)).toThrow(/must be a string; got an element handle/);
-		expect(() => parseAriaRefSelector(handle as never)).toThrow(/tab\.id\(n\)\.click\(\)/);
-		expect(() => parseAriaRefSelector({ timeout: 8000 } as never)).toThrow(/got an options object/);
-		expect(() => parseAriaRefSelector(undefined as never)).toThrow(/got no selector \(null\/undefined passed\)/);
-		expect(() => parseAriaRefSelector(null as never)).toThrow(/got no selector \(null\/undefined passed\)/);
 		const promise = Promise.resolve(handle);
-		expect(() => parseAriaRefSelector(promise as never)).toThrow(/got a Promise \(missing await\?\)/);
-		promise.catch(() => {});
+		for (const [selector, message] of [
+			[handle, /must be a string; got an element handle.*tab\.id\(n\)\.click\(\)/s],
+			[{ timeout: 8000 }, /got an options object/],
+			[undefined, /got no selector \(null\/undefined passed\)/],
+			[null, /got no selector \(null\/undefined passed\)/],
+			[promise, /got a Promise \(missing await\?\)/],
+		] as const) {
+			expect(() => parseAriaRefSelector(selector as never)).toThrow(message);
+		}
 	});
 });
 
-describe("buildAriaSnapshotScript", () => {
-	describe("snapshot post-processing", () => {
+describe("aria snapshot post-processing and diffing", () => {
+	it("filters to interactive paths, drops empty wrappers, and appends link hrefs", () => {
 		const snapshot = [
 			"- document [ref=e1]:",
 			'  - main "Account" [ref=e2]:',
@@ -62,50 +55,31 @@ describe("buildAriaSnapshotScript", () => {
 			"    - generic [ref=e7]:",
 			'      - paragraph "Details" [ref=e8]',
 		].join("\n");
+		const interactive = postProcessAriaSnapshot(snapshot, { interactive: true });
+		for (const kept of ['main "Account" [ref=e2]', 'button "Save" [ref=e5]', 'link "Help" [ref=e6]']) {
+			expect(interactive).toContain(kept);
+		}
+		expect(interactive).not.toContain("Static copy");
 
-		it("keeps interactive nodes and their ancestor path while dropping static siblings", () => {
-			const filtered = postProcessAriaSnapshot(snapshot, { interactive: true });
-			expect(filtered).toContain('main "Account" [ref=e2]');
-			expect(filtered).toContain('button "Save" [ref=e5]');
-			expect(filtered).toContain('link "Help" [ref=e6]');
-			expect(filtered).not.toContain("Static copy");
-		});
+		const compact = postProcessAriaSnapshot(snapshot, { compact: true });
+		expect(compact).toContain("generic [ref=e4]");
+		expect(compact).not.toContain("generic [ref=e7]");
+		expect(compact).toContain('paragraph "Details" [ref=e8]');
 
-		it("removes empty structural wrappers without removing their contents", () => {
-			const compact = postProcessAriaSnapshot(snapshot, { compact: true });
-			expect(compact).toContain("generic [ref=e4]");
-			expect(compact).not.toContain("generic [ref=e7]");
-			expect(compact).toContain('paragraph "Details" [ref=e8]');
-		});
-
-		it("appends resolved hrefs to links", () => {
-			const decorated = postProcessAriaSnapshot(snapshot, { urls: true }, { e6: "https://example.com/help" });
-			expect(decorated).toContain('link "Help" [ref=e6] [href="https://example.com/help"]');
-		});
+		expect(postProcessAriaSnapshot(snapshot, { urls: true }, { e6: "https://example.com/help" })).toContain(
+			'link "Help" [ref=e6] [href="https://example.com/help"]',
+		);
 	});
 
-	describe("snapshot diffing", () => {
-		it("returns stable unchanged revisions and a smaller line delta", () => {
-			const baselines = new Map<string, { url: string; revision: number; snapshot: string }>();
-			const initial = Array.from({ length: 30 }, (_, index) => `line ${index}`).join("\n");
-			const changed = initial.replace("line 15", "changed");
-			expect(diffAriaSnapshot(baselines, "key", "https://example.com/a", initial)).toMatchObject({
-				status: "full",
-				revision: 1,
-			});
-			expect(diffAriaSnapshot(baselines, "key", "https://example.com/a", initial)).toEqual({
-				status: "unchanged",
-				revision: 1,
-			});
-			expect(diffAriaSnapshot(baselines, "key", "https://example.com/a", changed)).toMatchObject({
-				status: "delta",
-				revision: 2,
-				baseRevision: 1,
-			});
-			expect(diffAriaSnapshot(baselines, "key", "https://example.com/b", changed)).toMatchObject({
-				status: "full",
-				revision: 3,
-			});
-		});
+	it("returns stable unchanged revisions, a line delta, and a full snapshot on a new URL", () => {
+		const baselines = new Map<string, { url: string; revision: number; snapshot: string }>();
+		const initial = Array.from({ length: 30 }, (_, index) => `line ${index}`).join("\n");
+		const changed = initial.replace("line 15", "changed");
+		const diff = (url: string, snapshot: string) =>
+			diffAriaSnapshot(baselines, "key", `https://example.com/${url}`, snapshot);
+		expect(diff("a", initial)).toMatchObject({ status: "full", revision: 1 });
+		expect(diff("a", initial)).toEqual({ status: "unchanged", revision: 1 });
+		expect(diff("a", changed)).toMatchObject({ status: "delta", revision: 2, baseRevision: 1 });
+		expect(diff("b", changed)).toMatchObject({ status: "full", revision: 3 });
 	});
 });

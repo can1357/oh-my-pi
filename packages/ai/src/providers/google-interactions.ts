@@ -1,6 +1,6 @@
 /**
  * Gemini Interactions API (`google-interactions`): stateless streamed turns on
- * the per-user quota endpoint, which bills the signed-in user's own quota.
+ * the per-user quota endpoint that bills the signed-in user's Google AI plan.
  *
  * Every request resends the full ordered step history with `store: false`.
  * Gemini signs its reasoning in `thought` steps; those steps replay verbatim,
@@ -9,7 +9,6 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
-	extractRetryHint,
 	fetchWithRetry,
 	formatDuration,
 	isRecord,
@@ -19,8 +18,10 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type { SseEventObserver } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { requestGoogleAiUltraReconsent } from "../registry/oauth/google-ai-ultra-consent";
 import type {
 	AssistantMessage,
+	AudioContent,
 	Context,
 	ImageContent,
 	Model,
@@ -29,18 +30,21 @@ import type {
 	TextContent,
 	ThinkingContent,
 	ToolCall,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { rawSseEvent } from "../utils/sse-debug";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
-import { appendRetryAfterHint } from "../utils/retry-after";
-import { waitForRetry } from "../utils/retry-wait";
+import { appendRetryAfterHint, getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { applyFinalizeResult } from "./assistant-stream";
 import {
 	type GoogleSharedStreamOptions,
 	isValidThoughtSignature,
@@ -51,7 +55,14 @@ import {
 	startTextOrThinkingBlock,
 } from "./google-shared";
 import { transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import {
+	flattenFallbackMediaBlocks,
+	type InlineMedia,
+	type InlineVideo,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "./vision-guard";
 
 /** Default base URL; the model row's `baseUrl` (which includes the API version) wins. */
 export const GOOGLE_INTERACTIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -75,7 +86,8 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 
 type InteractionText = { type: "text"; text: string };
 type InteractionImage = { type: "image"; mime_type: string; data: string };
-type InteractionContent = InteractionText | InteractionImage;
+type InteractionClip = { type: "audio" | "video"; mime_type: string; data: string };
+type InteractionContent = InteractionText | InteractionImage | InteractionClip;
 
 export type InteractionStep =
 	| { type: "user_input"; content: InteractionContent[] }
@@ -104,6 +116,7 @@ export interface InteractionsRequest {
 		max_output_tokens?: number;
 		stop_sequences?: string[];
 		tool_choice?: InteractionToolChoice;
+		stream_function_call_arguments?: boolean;
 	};
 	input: InteractionStep[];
 }
@@ -139,8 +152,18 @@ interface InteractionError {
 	code?: string | number;
 	/** `google.rpc.ErrorInfo.reason` from a gateway error's `details` (e.g. `SERVICE_DISABLED`). */
 	reason?: string;
-	/** Allowance of the per-day `google.rpc.QuotaFailure` violation; `0` means the plan does not serve the model. */
-	perDayLimit?: number;
+	/** The `google.rpc.QuotaFailure` violation a 429 is judged by. */
+	quota?: QuotaViolation;
+	/** `google.rpc.RetryInfo.retryDelay`, in milliseconds. */
+	retryDelayMs?: number;
+}
+
+/** A `google.rpc.QuotaFailure` violation: the allowance one when present, else the first. */
+interface QuotaViolation {
+	/** The quota id names an allowance (`…PerMonth…`, `…PerDay…`), not a per-minute burst limit. */
+	allowance: boolean;
+	/** `quotaValue`; `0` means the plan serves neither the model nor the feature the request used. */
+	value?: number;
 }
 
 interface InteractionEvent {
@@ -148,7 +171,7 @@ interface InteractionEvent {
 	index?: number;
 	step?: StreamedStep;
 	delta?: StreamedDelta;
-	interaction?: { status?: string; usage?: InteractionUsage };
+	interaction?: { status?: string; usage?: InteractionUsage; errors?: InteractionError[] };
 	error?: InteractionError;
 }
 
@@ -156,9 +179,14 @@ interface InteractionEvent {
 // Request
 // ---------------------------------------------------------------------------
 
+function clipContent(clip: AudioContent | InlineVideo): InteractionClip {
+	return { type: clip.type, mime_type: clip.mimeType, data: clip.data };
+}
+
 function userContent(
-	content: string | readonly (TextContent | ImageContent)[],
+	content: string | readonly UserContentBlock[],
 	supportsImages: boolean,
+	inlineMedia: InlineMedia,
 ): InteractionContent[] {
 	if (typeof content === "string") {
 		const text = content.toWellFormed();
@@ -166,10 +194,12 @@ function userContent(
 	}
 	const parts: InteractionContent[] = [];
 	let omittedImages = false;
-	for (const item of content) {
+	for (const item of flattenFallbackMediaBlocks(content, inlineMedia)) {
 		if (item.type === "text") {
 			const text = item.text.toWellFormed();
 			if (text.trim()) parts.push({ type: "text", text });
+		} else if (item.type !== "image") {
+			parts.push(clipContent(item));
 		} else if (supportsImages) {
 			parts.push({ type: "image", mime_type: item.mimeType, data: item.data });
 		} else {
@@ -180,10 +210,7 @@ function userContent(
 	return parts;
 }
 
-function toolResultValue(
-	content: readonly (TextContent | ImageContent)[],
-	supportsImages: boolean,
-): string | InteractionContent[] {
+function toolResultValue(content: readonly UserContentBlock[], supportsImages: boolean): string | InteractionContent[] {
 	const text = content
 		.filter((item): item is TextContent => item.type === "text")
 		.map(item => item.text)
@@ -208,19 +235,31 @@ function toolResultValue(
  */
 export function convertInteractionSteps(model: Model<"google-interactions">, context: Context): InteractionStep[] {
 	const supportsImages = model.input.includes("image");
+	const inlineMedia = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
 	const steps: InteractionStep[] = [];
+	// Audio and video of a batch of tool results follow it in one user step.
+	let clips: InteractionContent[] = [];
+	const flushClips = () => {
+		if (clips.length > 0)
+			steps.push({ type: "user_input", content: [{ type: "text", text: "Tool result media:" }, ...clips] });
+		clips = [];
+	};
 	for (const msg of transformMessages(context.messages, model, id => normalizeToolCallId(id))) {
+		if (msg.role !== "toolResult") flushClips();
 		if (msg.role === "user" || msg.role === "developer") {
-			const content = userContent(msg.content, supportsImages);
+			const content = userContent(msg.content, supportsImages, inlineMedia);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 			continue;
 		}
 		if (msg.role === "toolResult") {
+			const content = flattenFallbackMediaBlocks(msg.content, inlineMedia);
+			const attached = content.filter(item => item.type === "audio" || item.type === "video");
+			clips.push(...attached.map(clipContent));
 			steps.push({
 				type: "function_result",
 				call_id: msg.toolCallId,
 				name: msg.toolName,
-				result: toolResultValue(msg.content, supportsImages),
+				result: toolResultValue(content, supportsImages) || (attached.length > 0 ? "(see attached media)" : ""),
 				is_error: msg.isError,
 			});
 			continue;
@@ -257,6 +296,7 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 			}
 		}
 	}
+	flushClips();
 	return steps;
 }
 
@@ -281,6 +321,8 @@ export function buildInteractionsRequest(
 			}))
 		: undefined;
 	const toolChoice = tools ? mapToolChoice(options.toolChoice) : undefined;
+	const streamCallArguments =
+		tools && toolChoice !== "none" && options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments;
 	return {
 		model: model.id,
 		store: false,
@@ -293,6 +335,7 @@ export function buildInteractionsRequest(
 			...(options.maxTokens !== undefined ? { max_output_tokens: options.maxTokens } : {}),
 			...(options.stopSequences?.length ? { stop_sequences: [...options.stopSequences] } : {}),
 			...(toolChoice ? { tool_choice: toolChoice } : {}),
+			...(streamCallArguments ? { stream_function_call_arguments: true } : {}),
 		},
 		input: convertInteractionSteps(model, context),
 	};
@@ -303,7 +346,7 @@ export function buildInteractionsRequest(
 // ---------------------------------------------------------------------------
 
 /**
- * Google provisions an account's project on first use; for about a minute the
+ * Google provisions a plan user's project on first use; for about a minute the
  * endpoint alternates successes with this 403. It clears by itself, so the
  * request is retried here instead of rotating away from a healthy account.
  */
@@ -312,16 +355,33 @@ const PERMISSION_PROPAGATION_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 15_000, 30_
 /** Transient statuses retried in the transport: 503/504 back off 2 s then 4 s. */
 const TRANSIENT_RETRY_DELAYS_MS = [2_000, 4_000];
 const TRANSIENT_MAX_ATTEMPTS = 3;
-/** A daily-capped 429 that names a zero allowance, or offers only a tier upgrade, will never reset. */
-const ZERO_DAILY_ALLOWANCE_PATTERN = /\blimit: 0 (?:tokens|requests) per day\b/i;
+/** Google's allowance copy, monthly or the older daily one: "You've reached your monthly Google AI Ultra allowance …". */
+const ALLOWANCE_TEXT_PATTERN = /\breached (?:your monthly|today's)\b[^\n]*?\b(?:allowance|limit)\b/i;
+/** Google's sanitized fallback: "Rate limit exceeded for model X (limit: 0 tokens per month)"; group 1 is the stated limit. */
+const SANITIZED_QUOTA_PATTERN =
+	/\brate limit exceeded(?: for model \S+)? \((?:limit: (\d+) )?(?:tokens|requests|usage|allowance) per (?:month|day)\)/i;
+/** `QuotaFailure` ids of the plan allowance rather than a per-minute burst limit. */
+const ALLOWANCE_QUOTA_ID_PATTERN = /Month|Per30Days|Week|PerDay/;
+/** `RetryInfo.retryDelay`, a protobuf Duration such as `"17.5s"`. */
+const RETRY_DELAY_PATTERN = /^(\d+(?:\.\d+)?)s$/;
 const UPGRADE_TIER_PATTERN = /\bupgrade your tier\b/i;
 const RETRY_IN_PATTERN = /\bretry in\b/i;
+/**
+ * Shortest wait that is the allowance's reset countdown. Without reset timing
+ * Google may send a short default `Retry-After` (such as 30 s), which must not
+ * read as the reset.
+ */
+const RESET_COUNTDOWN_MIN_MS = 300_000;
+/** Google's upgrade shortlink for an account without an eligible plan. */
+const GOOGLE_AI_ULTRA_UPGRADE_URL = "https://ai.dev/ultra";
+/** Where a spent monthly allowance can continue, on the plan's weekly Google AI Ultra limits. */
+const ANTIGRAVITY_URL = "https://antigravity.google/";
 const UNSUPPORTED_LOCATION_PATTERN = /\blocation is not supported\b|\bnot available in your current location\b/i;
-/** The way past a daily cap or a missing allowance: the `google` provider's API key. */
+/** The plan's way past a spent allowance or a missing entitlement: the `google` provider's API key. */
 const GEMINI_API_KEY_HINT = "use a Gemini API key (GEMINI_API_KEY)";
-/** A token whose grant lacks a scope the endpoint needs: only signing in again heals it. */
+/** A token whose grant lacks the plan scope: only re-consent at Google heals it. */
 const INSUFFICIENT_SCOPES_PATTERN = /\binsufficient authentication scopes\b/i;
-/** Google switched off the OAuth client or the API for it: no account action helps. */
+/** Google switched off omp's OAuth client or the API for it: no account action helps. */
 const CLIENT_NOT_AUTHORIZED_PATTERN = /\bOAuth client is not authorized\b/i;
 
 function isScopeInsufficient(status: number, error: InteractionError | undefined, detail: string): boolean {
@@ -357,68 +417,166 @@ export function parseInteractionsErrorBody(bodyText: string): InteractionError |
 		const info = typed("google.rpc.ErrorInfo") ?? details.find(item => typeof item.reason === "string");
 		const reason = typeof info?.reason === "string" ? info.reason : undefined;
 		const violations = typed("google.rpc.QuotaFailure")?.violations;
-		const perDay = Array.isArray(violations)
-			? violations.find(v => isRecord(v) && typeof v.quotaId === "string" && v.quotaId.includes("PerDay"))
-			: undefined;
-		// `quotaValue` is an int64, which JSON carries as a string.
-		const quotaValue = isRecord(perDay) ? perDay.quotaValue : undefined;
-		const perDayLimit =
-			typeof quotaValue === "number" || (typeof quotaValue === "string" && quotaValue.trim() !== "")
-				? Number(quotaValue)
-				: undefined;
+		const quota = Array.isArray(violations) ? quotaViolation(violations.filter(isRecord)) : undefined;
+		const retryDelay = typed("google.rpc.RetryInfo")?.retryDelay;
+		const retryDelayMatch = typeof retryDelay === "string" ? RETRY_DELAY_PATTERN.exec(retryDelay) : null;
 		return {
 			message,
 			code,
 			reason,
-			...(perDayLimit !== undefined && Number.isFinite(perDayLimit) ? { perDayLimit } : {}),
+			...(quota ? { quota } : {}),
+			...(retryDelayMatch ? { retryDelayMs: Math.round(Number(retryDelayMatch[1]) * 1000) } : {}),
 		};
 	}
 	return undefined;
 }
 
+function quotaViolation(violations: Record<string, unknown>[]): QuotaViolation | undefined {
+	const isAllowance = (violation: Record<string, unknown>) =>
+		typeof violation.quotaId === "string" && ALLOWANCE_QUOTA_ID_PATTERN.test(violation.quotaId);
+	const violation = violations.find(isAllowance) ?? violations[0];
+	if (!violation) return undefined;
+	// `quotaValue` is an int64, which JSON carries as a string.
+	const raw = violation.quotaValue;
+	const value = typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "") ? Number(raw) : undefined;
+	return { allowance: isAllowance(violation), ...(value !== undefined && Number.isFinite(value) ? { value } : {}) };
+}
+
+/** The wait a 429 states: `RetryInfo`, else the `Retry-After` header. */
+function statedWaitMs(error: InteractionError | undefined, headers: Headers): number | undefined {
+	return error?.retryDelayMs ?? getRetryAfterMsFromHeaders(headers);
+}
+
 /**
- * User-facing message for a rejected request. Daily caps, missing allowances
- * and unsupported regions get omp's own copy: Google's text links a Gemini API
- * key tier upgrade, which does not apply to per-user quota. The text stays
- * classifiable: a daily cap reads as "reached today's … limit", a model without
- * an allowance as a per-user quota model refusal.
+ * Google's reading of a per-user quota 429:
+ * - `unavailable`: a zero quota for the model or a feature the request used; it never resets.
+ * - `allowance`: the account's monthly allowance, which every plan model shares, is spent.
+ * - `burst`: a per-minute limit that clears after a short wait.
  */
-function describeHttpError(
+type QuotaRefusal = "unavailable" | "allowance" | "burst";
+
+function classifyQuotaRefusal(
+	error: InteractionError | undefined,
+	detail: string,
+	waitMs: number | undefined,
+): QuotaRefusal {
+	const allowanceText = ALLOWANCE_TEXT_PATTERN.test(detail);
+	const sanitized = SANITIZED_QUOTA_PATTERN.exec(detail);
+	const upgradeOnly = UPGRADE_TIER_PATTERN.test(detail) && !RETRY_IN_PATTERN.test(detail) && waitMs === undefined;
+	if (sanitized?.[1] === "0" || (!allowanceText && (error?.quota?.value === 0 || upgradeOnly))) return "unavailable";
+	if (
+		allowanceText ||
+		sanitized ||
+		error?.quota?.allowance ||
+		(waitMs !== undefined && waitMs >= RESET_COUNTDOWN_MIN_MS)
+	) {
+		return "allowance";
+	}
+	return "burst";
+}
+
+/**
+ * Error for a rejected request, per Google's error matrix. A spent allowance,
+ * a zero quota, plan eligibility and unsupported regions get omp's own copy:
+ * Google's text links a Gemini API key tier upgrade, which does not apply to
+ * per-user quota. Every plan model draws from one monthly allowance, so its
+ * 429 is account-wide; a zero quota reads as a per-user quota model refusal.
+ */
+function httpError(
 	status: number,
 	error: InteractionError | undefined,
 	bodyText: string,
 	headers: Headers,
 	modelId: string,
-): string {
-	const detail = error?.message?.trim() || bodyText.trim() || "Unknown error";
+): AIError.GoogleApiError {
+	const detail =
+		error?.message?.trim() ||
+		AIError.summarizeHtmlErrorBody(bodyText, status, headers.get("content-type")) ||
+		bodyText.trim() ||
+		"Unknown error";
 	const code = error?.code !== undefined && error.code !== status ? ` ${error.code}` : "";
-	if (status === 429 && (error?.perDayLimit !== undefined || AIError.isDailyQuotaCapText(detail))) {
-		if (
-			error?.perDayLimit === 0 ||
-			ZERO_DAILY_ALLOWANCE_PATTERN.test(detail) ||
-			(UPGRADE_TIER_PATTERN.test(detail) && !RETRY_IN_PATTERN.test(detail) && !headers.has("retry-after"))
-		) {
-			return `Model ${modelId} is not supported for per-user quota requests: your account has no daily allowance for it. Switch to another Gemini model or ${GEMINI_API_KEY_HINT}.`;
+	const fail = (message: string, override?: { headers: Headers | undefined }) =>
+		new AIError.GoogleApiError(message, status, {
+			headers: override ? override.headers : headers,
+			code: typeof error?.code === "string" ? error.code : undefined,
+		});
+	if (status === 429) {
+		const waitMs = statedWaitMs(error, headers);
+		const refusal = classifyQuotaRefusal(error, detail, waitMs);
+		if (refusal === "unavailable") {
+			return fail(
+				`Model ${modelId} is not supported for per-user quota requests: your Google AI Ultra plan does not cover this model or a feature the request uses. Switch to another Gemini model or ${GEMINI_API_KEY_HINT}.`,
+			);
 		}
-		const resetMs = extractRetryHint(headers, detail);
-		const reset = resetMs !== undefined && resetMs > 0 ? `; it resets in ${formatDuration(resetMs)}` : "";
-		return appendRetryAfterHint(
-			`You've reached today's per-user quota limit for ${modelId}${reset}. Switch to another Gemini model, ${GEMINI_API_KEY_HINT}, or wait for the daily reset.`,
-			headers,
-		);
+		if (refusal === "allowance") {
+			// Only a reset countdown times the block; without one, the usage report's reset does. The
+			// error keeps no other retry headers, so a short default cannot reach the block either.
+			const resetMs = waitMs !== undefined && waitMs >= RESET_COUNTDOWN_MIN_MS ? waitMs : undefined;
+			const resetHeaders = resetMs === undefined ? undefined : new Headers({ "retry-after-ms": String(resetMs) });
+			const reset = resetMs === undefined ? "" : `; it resets in ${formatDuration(resetMs)}`;
+			return fail(
+				appendRetryAfterHint(
+					`You've reached your monthly Google AI Ultra allowance in third-party apps${reset}. Every Gemini model on the plan shares it: ${GEMINI_API_KEY_HINT}, or keep working in Antigravity (${ANTIGRAVITY_URL}) on your weekly Google AI Ultra limits.`,
+					resetHeaders,
+				),
+				{ headers: resetHeaders },
+			);
+		}
 	}
 	// Copy stays classifiable: AIError.isClientAccessDisabledMessage keeps it out of refresh and rotation.
 	if (status === 403 && (error?.reason === "SERVICE_DISABLED" || CLIENT_NOT_AUTHORIZED_PATTERN.test(detail))) {
-		return `Google has turned off Gemini access for this sign-in right now; signing in again will not help. Try again later or ${GEMINI_API_KEY_HINT}.`;
+		return fail(
+			`Google has turned off Gemini access for omp's sign-in right now; signing in again will not help. Try again later or ${GEMINI_API_KEY_HINT}.`,
+		);
 	}
 	// The sign-in stays stored: a grant without the scope (declined, or turned off at Google) is off, not dead.
 	if (isScopeInsufficient(status, error, detail)) {
-		return "Gemini access is off for this Google sign-in (declined at sign-in or turned off at https://myaccount.google.com/permissions). Sign in again to turn it on.";
+		return fail(
+			"Your Google AI Ultra plan is off for this Google account (declined at sign-in or turned off at https://myaccount.google.com/connections). Run /login google-ai-ultra to turn it on.",
+		);
+	}
+	// Google's text carries the verification link, the only action that restores access.
+	if (status === 403 && AIError.isGeminiVerificationRequiredText(detail)) {
+		return fail(`Google requires account verification before Gemini can be used: ${detail}`);
+	}
+	// Every other 403 is the plan-eligibility refusal: no Ultra plan, or it lapsed during the grant.
+	if (status === 403 && !PERMISSION_PROPAGATION_PATTERN.test(detail)) {
+		return fail(
+			`Using your Google AI Ultra plan in omp requires an active Google AI Ultra subscription. Upgrade to Google AI Ultra at ${GOOGLE_AI_ULTRA_UPGRADE_URL}, or ${GEMINI_API_KEY_HINT}.`,
+		);
 	}
 	if (status === 400 && UNSUPPORTED_LOCATION_PATTERN.test(detail)) {
-		return `Gemini API access is not available in your region (${detail})`;
+		return fail(`Gemini API access is not available in your region (${detail})`);
 	}
-	return appendRetryAfterHint(`Gemini API error (${status}${code}): ${detail}`, headers);
+	return fail(appendRetryAfterHint(`Gemini API error (${status}${code}): ${detail}`, headers));
+}
+
+/**
+ * Whether `fetchWithRetry` may replay a refused per-user quota request: every
+ * retryable status except a 429 for a spent allowance or a zero quota, which
+ * never clears in time. Shared by the chat transport and Gemini web search.
+ */
+export function isRetryableInteractionResponse(response: Response, bodyText: string): boolean {
+	if (response.status !== 429) return true;
+	const error = parseInteractionsErrorBody(bodyText);
+	const waitMs = statedWaitMs(error, response.headers);
+	return classifyQuotaRefusal(error, error?.message ?? bodyText, waitMs) === "burst";
+}
+
+/**
+ * Error for a refused per-user quota request, with the plan's own copy for a
+ * spent allowance, plan eligibility, a declined scope and unsupported regions.
+ * A grant missing the plan scope also makes the next sign-in force Google's
+ * consent screen. Shared by the chat transport and Gemini web search.
+ */
+export async function interactionRefusal(
+	response: Response,
+	bodyText: string,
+	modelId: string,
+): Promise<AIError.GoogleApiError> {
+	const error = parseInteractionsErrorBody(bodyText);
+	if (isScopeInsufficient(response.status, error, error?.message ?? bodyText)) await requestGoogleAiUltraReconsent();
+	return httpError(response.status, error, bodyText, response.headers, modelId);
 }
 
 function streamError(error: InteractionError | undefined, provider: string): Error {
@@ -429,6 +587,27 @@ function streamError(error: InteractionError | undefined, provider: string): Err
 	return status !== undefined
 		? new AIError.GoogleApiError(text, status)
 		: new AIError.ProviderResponseError(text, { provider, kind: "output" });
+}
+
+/**
+ * Error for an interaction that completed with a non-success status. The
+ * interaction's own `errors` (e.g. `malformed_tool_call`) go into the message
+ * so the shared classifiers can tell a retryable failure from a terminal one.
+ */
+function interactionStatusError(
+	status: string,
+	errors: readonly InteractionError[] | undefined,
+	provider: string,
+): AIError.ProviderResponseError {
+	const details = (errors ?? []).map(({ message, code }) => {
+		const text = message?.trim() || "unknown error";
+		return code === undefined ? text : `${text} (${code})`;
+	});
+	const suffix = details.length > 0 ? `: ${details.join("; ")}` : "";
+	return new AIError.ProviderResponseError(`Gemini interaction ended with status ${status}${suffix}`, {
+		provider,
+		kind: "output",
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +661,7 @@ class InteractionStepFolder {
 	readonly #onProgress: () => void;
 	readonly #open = new Map<number, OpenStep>();
 	#completedStatus: string | undefined;
+	#completedErrors: InteractionError[] | undefined;
 
 	constructor(output: AssistantMessage, stream: AssistantMessageEventStream, onProgress: () => void) {
 		this.#output = output;
@@ -492,6 +672,11 @@ class InteractionStepFolder {
 	/** The final `interaction.status`, once `interaction.completed` arrived. */
 	get completedStatus(): string | undefined {
 		return this.#completedStatus;
+	}
+
+	/** The final `interaction.errors`, reported alongside a failed status. */
+	get completedErrors(): readonly InteractionError[] | undefined {
+		return this.#completedErrors;
 	}
 
 	handle(event: InteractionEvent, model: Model<"google-interactions">): void {
@@ -509,6 +694,7 @@ class InteractionStepFolder {
 				this.closeAll();
 				const interaction = event.interaction;
 				this.#completedStatus = interaction?.status ?? "unknown";
+				this.#completedErrors = interaction?.errors;
 				const usage = interaction?.usage;
 				if (usage) {
 					this.#output.usage = mapGoogleUsage({
@@ -696,7 +882,7 @@ const streamGoogleInteractionsOnce = (
 			const headers: Record<string, string> = {
 				...model.headers,
 				...options.headers,
-				// The User-Agent stays this exact `omp/<semver>`; no header override may replace it.
+				// Google attributes plan traffic by this exact `omp/<semver>`; no header override may replace it.
 				"User-Agent": USER_AGENT,
 				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
@@ -717,6 +903,7 @@ const streamGoogleInteractionsOnce = (
 						headers,
 						body: bodyJson,
 						signal: options.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
@@ -726,9 +913,7 @@ const streamGoogleInteractionsOnce = (
 						maxAttempts: TRANSIENT_MAX_ATTEMPTS,
 						defaultDelayMs: TRANSIENT_RETRY_DELAYS_MS,
 						maxDelayMs: options.maxRetryDelayMs,
-						// A daily cap or zero allowance is final until the reset: never replay it.
-						shouldRetryResponse: (_response, bodyText) =>
-							!AIError.isUsageLimit(bodyText) && parseInteractionsErrorBody(bodyText)?.perDayLimit === undefined,
+						shouldRetryResponse: isRetryableInteractionResponse,
 						fetch: options.fetch,
 						timeout: false,
 					});
@@ -744,16 +929,19 @@ const streamGoogleInteractionsOnce = (
 					delayMs !== undefined &&
 					PERMISSION_PROPAGATION_PATTERN.test(error?.message ?? bodyText)
 				) {
+					notifyProviderRetry(options, model, {
+						attempt: propagationRetry + 1,
+						maxAttempts: PERMISSION_PROPAGATION_RETRY_DELAYS_MS.length + 1,
+						status: response.status,
+						reason: error?.message ?? "permission propagation pending",
+						delayMs,
+					});
 					await waitForRetry(options.providerRetryWait, delayMs, options.signal);
 					continue;
 				}
 				transportOwnedStatus = AIError.isTransientStatus(response.status);
 				transportRetriedStatus = response.status === 503 || response.status === 504;
-				throw new AIError.GoogleApiError(
-					describeHttpError(response.status, error, bodyText, response.headers, model.id),
-					response.status,
-					{ headers: response.headers, code: typeof error?.code === "string" ? error.code : undefined },
-				);
+				throw await interactionRefusal(response, bodyText, model.id);
 			}
 			await notifyProviderResponse(options, response, model, response.headers.get("x-goog-request-id"));
 			if (!response.body) {
@@ -766,7 +954,7 @@ const streamGoogleInteractionsOnce = (
 
 			const onSseEvent = options.onSseEvent;
 			const sseObserver: SseEventObserver | undefined = onSseEvent
-				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model)
+				? event => onSseEvent(rawSseEvent(event), model)
 				: undefined;
 			const folder = new InteractionStepFolder(output, stream, () => {
 				firstTokenTime ??= performance.now();
@@ -785,10 +973,7 @@ const streamGoogleInteractionsOnce = (
 			}
 			output.stopReason = mapStatus(status, output);
 			if (output.stopReason === "error") {
-				throw new AIError.ProviderResponseError(`Gemini interaction ended with status ${status}`, {
-					provider: model.provider,
-					kind: "output",
-				});
+				throw interactionStatusError(status, folder.completedErrors, model.provider);
 			}
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
@@ -807,17 +992,14 @@ const streamGoogleInteractionsOnce = (
 				signal: options.signal,
 				rawRequestDump,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
+			applyFinalizeResult(output, result);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			// The transport already spent its retries on this status; a replay would multiply them.
 			if (transportOwnedStatus) transportExhaustedMessages.add(output);
 			// A 503/504 already cost TRANSIENT_MAX_ATTEMPTS charged requests: no layer above may replay the turn.
 			if (transportRetriedStatus) output.errorId = AIError.addFlag(output.errorId, AIError.Flag.RetriesExhausted);
-			stream.push({ type: "error", reason: output.stopReason, error: output });
+			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		}
 	})();

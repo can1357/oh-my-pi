@@ -1,4 +1,5 @@
 /** `todo` — phased task-list ops and the resulting board. */
+import { romanNumeral } from "@oh-my-pi/pi-utils/format";
 import type { ReactNode } from "react";
 import { Badges, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
@@ -12,36 +13,6 @@ const TASK_ICONS: Record<TaskStatus, string> = {
 	abandoned: "✕",
 	pending: "○",
 };
-
-const ROMAN_PAIRS: ReadonlyArray<readonly [number, string]> = [
-	[1000, "M"],
-	[900, "CM"],
-	[500, "D"],
-	[400, "CD"],
-	[100, "C"],
-	[90, "XC"],
-	[50, "L"],
-	[40, "XL"],
-	[10, "X"],
-	[9, "IX"],
-	[5, "V"],
-	[4, "IV"],
-	[1, "I"],
-];
-
-/** One-based roman numeral for phase headers (I, II, III, IV, …). */
-function roman(n: number): string {
-	if (n <= 0) return "";
-	let out = "";
-	let rem = n;
-	for (const [value, sym] of ROMAN_PAIRS) {
-		while (rem >= value) {
-			out += sym;
-			rem -= value;
-		}
-	}
-	return out;
-}
 
 /**
  * Normalize call args to a flat op list. The current `todo` contract sends a
@@ -115,7 +86,7 @@ function Board({ phases }: { phases: unknown[] }): ReactNode {
 		if (!isRecord(phase)) continue;
 		rendered.push(
 			<div key={`p${i}`} className="tv-todo-phase">
-				{roman(i + 1)}. {str(phase.name) ?? ""}
+				{romanNumeral(i + 1)}. {str(phase.name) ?? ""}
 			</div>,
 		);
 		if (!Array.isArray(phase.tasks)) continue;

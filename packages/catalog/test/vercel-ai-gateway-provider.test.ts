@@ -14,6 +14,13 @@ describe("Vercel AI Gateway provider", () => {
 		expect(calls.map(call => call.authorization)).toEqual(["Bearer revoked", null]);
 	});
 
+	test.each(["", "   "])("discovers from the default gateway when baseUrl is %p", async baseUrl => {
+		const { fetch, calls } = listFetch([{ id: "google/gemini-4-neon", tags: ["tool-use"] }]);
+		const models = await vercelAiGatewayModelManagerOptions({ baseUrl, fetch }).fetchDynamicModels?.();
+		expect(models?.map(model => model.id)).toEqual(["google/gemini-4-neon"]);
+		expect(calls.map(call => call.url)).toEqual(["https://ai-gateway.vercel.sh/v1/models"]);
+	});
+
 	test("caps meta/muse-spark-1.2-contributor output allowance to 131072 while preserving context window", async () => {
 		// Vercel reports 1M for both context_window and max_tokens, which 400s Anthropic messages requests
 		// once prompt + max_tokens exceeds the shared window.

@@ -10,6 +10,8 @@ import {
 	hashPath,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
+	isTestOnRealAgentDir,
+	stripWindowsExtendedLengthPrefix,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -92,7 +94,8 @@ function* migrateSessionDirPath(oldPath: string, newPath: string): DirectoryScan
 }
 
 function encodeLegacyAbsoluteSessionDirName(cwd: string): string {
-	const resolvedCwd = path.resolve(cwd);
+	// Windows forbids `?` in names: an extended-length prefix must never reach a directory name.
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
 	return `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
@@ -134,12 +137,11 @@ interface DefaultSessionDirNames {
 }
 
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
-	const resolvedCwd = path.resolve(cwd);
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
 	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
-	const home = os.homedir();
-	const canonicalHome = resolveEquivalentPath(home);
-	const tempRoot = os.tmpdir();
-	const canonicalTempRoot = resolveEquivalentPath(tempRoot);
+	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
+	const canonicalHome = resolveEquivalentPath(os.homedir());
+	const canonicalTempRoot = resolveEquivalentPath(os.tmpdir());
 	const homeRelative = path.relative(canonicalHome, canonicalCwd);
 	const tempRelative = path.relative(canonicalTempRoot, canonicalCwd);
 	const inHome = isRelativeWithin(homeRelative);
@@ -259,6 +261,20 @@ export function resolveManagedSessionRoot(sessionDir: string, cwd: string): stri
  */
 export function sessionDirForCwd(cwd: string, sessionsRoot: string = getSessionsDir()): string {
 	return path.join(sessionsRoot, getDefaultSessionDirName(cwd).encodedDirName);
+}
+
+/** Current and legacy bucket names a project may already have on disk. */
+export function sessionDirNamesForCwd(cwd: string): Set<string> {
+	const names = getDefaultSessionDirName(cwd);
+	const legacy = new Set([
+		names.encodedDirName,
+		encodeLegacyAbsoluteSessionDirName(names.resolvedCwd),
+		encodeLegacyAbsoluteSessionDirName(resolveEquivalentPath(cwd)),
+		names.hashedDirName,
+	]);
+	if (names.shadowedHomeDirName) legacy.add(names.shadowedHomeDirName);
+	if (names.shadowedHomeHashedDirName) legacy.add(names.shadowedHomeHashedDirName);
+	return legacy;
 }
 
 /** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
@@ -545,6 +561,9 @@ function isFoundByManagedScan(file: string): boolean {
  */
 function recordCustomSessionFile(cwd: string, sessionFile: string, scope: CustomSessionFileScope | undefined): void {
 	if (scope?.remoteStorage) return;
+	// Suites' temp transcripts would otherwise pile up as dangling markers in the real registry,
+	// which `omp mv` and gc scan in full.
+	if (isTestOnRealAgentDir()) return;
 	try {
 		const resolvedSessionFile = path.resolve(cwd, sessionFile);
 		if (isFoundByManagedScan(resolvedSessionFile)) return;

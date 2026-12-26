@@ -9,6 +9,7 @@
 - Hindsight collaborators:
    - `packages/coding-agent/src/hindsight/state.ts` — per-session queue, flush scheduling, auto-retain.
    - `packages/coding-agent/src/hindsight/outbox.ts` — durable on-disk outbox for tool retains and its delivery.
+   - `packages/coding-agent/src/hindsight/operations.ts` — persistent handles for accepted async retains and their status checks.
    - `packages/coding-agent/src/hindsight/backend.ts` — session bootstrap, prompt injection, subagent aliasing.
    - `packages/coding-agent/src/hindsight/bank.ts` — bank id derivation, tag scoping, first-use bank/mission setup.
    - `packages/coding-agent/src/hindsight/client.ts` — HTTP `retain` / `retainBatch` calls.
@@ -71,7 +72,7 @@ Mnemopi:
    - each event id hashes the session id, tool call id, item index, scope, context and content. It becomes the server `document_id` with `update_mode: "replace"`, so a retried call or a resend after an ambiguous response replaces the same document, while a reused tool call id with different content is a new one;
    - each event also records a `sequence`, one past the highest pending event's, taken under the destination's queue lock, so publication order follows the calls and their items across sessions and processes, and never a file time or the directory's listing order. Events an older release wrote have no sequence and sort before every sequenced one, by modification time; while an older release still runs beside this one, an event it writes after a sequenced one therefore sorts first;
    - the queue flushes immediately once 16 new events are pending, otherwise after a `RETAIN_FLUSH_INTERVAL_MS` debounce; primary-state installation also flushes, delivering events earlier processes left for the same API URL and bank;
-   - a flush takes the destination's drain lease (an OS lock released when its process exits; a busy lease defers to the holder and retries after the debounce), best-effort ensures the bank exists, and sends async `retainBatch(...)` requests of up to 16 events per tag set in publication order, tag sets in the order of their first event: project items carry their captured tags, global items none. Each tag set gets its own request, because Hindsight tags a request's generated documents with the union of its items' tags and document-level re-tags cascade to every memory in it. A 2xx response deletes the events; it means server acceptance, not completed extraction.
+   - a flush takes the destination's drain lease (an OS lock released when its process exits; a busy lease defers to the holder and retries after the debounce), best-effort ensures the bank exists, and sends async `retainBatch(...)` requests of up to 16 events per tag set in publication order, tag sets in the order of their first event: project items carry their captured tags, global items none. Each tag set gets its own request, because Hindsight tags a request's generated documents with the union of its items' tags and document-level re-tags cascade to every memory in it. A 2xx response deletes the events after recording its async operation ids; it means server acceptance, not completed extraction. The current or a later session polls those operations and emits a warning when Hindsight reports a failure or cancellation. Past 7 days, stuck or permanently rejected handles expire with a warning; transient status errors keep the handle.
 
 ## Modes / Variants
 
@@ -126,6 +127,7 @@ Mnemopi:
    - `hindsight.retainOverlapTurns = 2`
    - `hindsight.retainContext = "omp"`
    - `hindsight.retainMode = "full-session"`
+- Hindsight auto-retain runs after a turn once `hindsight.retainEveryNTurns` new user turns arrived; when the session ends (`/exit`, a closed terminal, a signal) it retains the turns this process added since the last one (in `last-turn` mode, those plus `retainOverlapTurns`). Dispose waits for that final retain at most for the dispose call's memory budget (1.5 s, `SHUTDOWN_CONSOLIDATE_BUDGET_MS`, when it gives none) and cancels it past the deadline.
 - Mnemopi retain settings:
    - `mnemopi.autoRetain = true`
    - `mnemopi.retainEveryNTurns = 4`
@@ -151,4 +153,5 @@ Mnemopi:
 - Built-in Hindsight seeds are `user-preferences`, `project-conventions`, and `project-decisions`. `projectTagged: true` seeds inherit the active scope's retain tags; untagged seeds read the whole bank.
 - Hindsight mental-model defaults: `hindsight.mentalModelsEnabled = true`, `hindsight.mentalModelAutoSeed = true`, `hindsight.mentalModelMaxRenderChars = 16_000`. The rendered `<mental_models>` block is frozen for the current transcript — a background reflect applies when the next transcript/session boundary reloads it, and `/memory mm reload` forces an explicit in-session refresh. First-turn loading waits up to `MENTAL_MODEL_FIRST_TURN_DEADLINE_MS = 1500`.
 - Hindsight seed lifecycle is create-only. Changing `packages/coding-agent/src/hindsight/seeds.json` does not mutate existing server-side models.
+- Each seed's `max_tokens` (built-in `4096`) is the server-side completion budget for that model's refresh/reflect generation. `hindsight.mentalModelMaxTokens` (`HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`, integer `256`–`8192`) overrides it for every seed, but only for models created afterwards; existing models keep their stored budget until deleted and re-seeded. `hindsight.mentalModelMaxRenderChars` is the separate client-side injection budget.
 - `recall.md` and `reflect.md` rely on the same backend selection and scoping behavior.

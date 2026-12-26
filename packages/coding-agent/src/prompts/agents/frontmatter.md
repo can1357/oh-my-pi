@@ -20,8 +20,5 @@ prewalk: {{ prewalk | tojson }}
 {% if advisor %}
 advisor: {{ advisor | tojson }}
 {% endif %}
-{% if autoloadSkills %}
-autoloadSkills: {{ autoloadSkills | tojson }}
-{% endif %}
 ---
 {{body}}

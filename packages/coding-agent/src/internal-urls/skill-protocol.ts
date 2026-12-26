@@ -24,6 +24,7 @@ import {
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
+import { scopeMCPManager } from "../mcp/server-scope";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
 import {
 	buildDirectoryResource,
@@ -326,28 +327,32 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			target = await locateSkillTarget(url, context, false);
 		} catch (error) {
 			if (!(error instanceof UnknownSkillError)) throw error;
+			// An agent limited to no MCP server has no resource to fall back to: never wait on MCP startup.
+			if (context?.session?.mcpServers?.length === 0) throw error;
 			// Loaded skills always win; otherwise serve the resource an MCP server advertises under
 			// exactly this URI (Figma's `skill://figma/figma-use/SKILL.md`). Templates stay behind `mcp://`.
 			// A deferred MCP startup that fails cannot change the diagnosis: the skill is still unknown.
 			// Most such names are not MCP resources at all, so one budget caps deferred startup (which
 			// never returns while a handshake hangs and the startup window is 0) plus the catalog wait.
 			const deadline = Date.now() + UNKNOWN_SKILL_MCP_WAIT_MS;
-			let mcpManager: MCPManagerApi | undefined;
-			try {
-				mcpManager = await withTimeout(
-					MCPManager.load(),
-					UNKNOWN_SKILL_MCP_WAIT_MS,
-					"MCP startup outlasted the unknown-skill wait",
-					context?.signal,
-				);
-			} catch (loadError) {
-				if (context?.signal?.aborted) throw loadError;
-				logger.debug("MCP startup failed while resolving an unknown skill", { url: url.href, error: loadError });
-				throw error;
+			let mcpManager: MCPManagerApi | undefined = context?.session?.mcpManager;
+			if (!mcpManager && context?.session?.enableMCP !== false) {
+				try {
+					mcpManager = await withTimeout(
+						MCPManager.load(),
+						UNKNOWN_SKILL_MCP_WAIT_MS,
+						"MCP startup outlasted the unknown-skill wait",
+						context?.signal,
+					);
+				} catch (loadError) {
+					if (context?.signal?.aborted) throw loadError;
+					logger.debug("MCP startup failed while resolving an unknown skill", { url: url.href, error: loadError });
+					throw error;
+				}
 			}
 			const resource =
 				mcpManager &&
-				(await readMcpResource(mcpManager, url, {
+				(await readMcpResource(scopeMCPManager(mcpManager, context?.session?.mcpServers), url, {
 					exact: true,
 					waitMs: Math.max(0, deadline - Date.now()),
 					signal: context?.signal,
@@ -385,7 +390,10 @@ export class SkillProtocolHandler implements ProtocolHandler {
 				context?.containSkillPaths === true,
 			);
 		} catch (error) {
-			if (error instanceof UnknownSkillError && !options?.localOnly && MCPManager.available()) return null;
+			const hasMcp =
+				context?.session?.mcpManager !== undefined ||
+				(context?.session?.enableMCP !== false && MCPManager.available());
+			if (error instanceof UnknownSkillError && !options?.localOnly && hasMcp) return null;
 			throw error;
 		}
 		return options?.create || target.stats ? target.path : null;

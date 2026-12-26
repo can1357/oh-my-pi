@@ -136,7 +136,7 @@ export const sharpshooterBackend: MemoryBackend = {
 	// `model`, `minPromptLength`, and `intervalMinutes` are read per extraction/scheduler
 	// tick; only the prompt-injected budget needs a rebuild to take effect.
 	async applySettings(session, changed): Promise<void> {
-		if (changed.includes("sharpshooter.injectionTokenLimit")) await session.refreshBaseSystemPrompt();
+		if (changed.includes("sharpshooter.injectionTokenLimit")) await session.proposeHeadRefresh();
 	},
 
 	async enqueue(agentDir, cwd, session): Promise<void> {

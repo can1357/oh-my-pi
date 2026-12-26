@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge } from "@oh-my-pi/pi-ai";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import { compileRuleCondition, type Rule } from "../../capability/rule";
 import { buildRuleFromMarkdown, createSourceMeta } from "../../discovery/helpers";
 import { judgeRules, TtsrManager, type TtsrOutput } from "../../export/ttsr";
@@ -11,34 +12,34 @@ export interface ParsedGeneratedRule {
 	fileContent: string;
 }
 
-export type GeneratedRuleParseResult = ParsedGeneratedRule | { error: string };
-
-export interface RuleHistoryValidation {
+interface RuleHistoryValidation {
 	matched: boolean;
 	feedback?: string;
 	/** No judge could answer the rule's `question`; regenerating the rule cannot fix that. */
 	judgeUnavailable?: boolean;
 }
 
-export interface ParsedRuleHistoryValidation {
-	candidate: ParsedGeneratedRule;
-	validation: RuleHistoryValidation;
-	repairedCondition: boolean;
-}
 export type OmfgRuleSourceLevel = "project" | "user";
+
+interface GeneratedRulePayload {
+	name: string;
+	description: string;
+	condition?: string[];
+	astCondition?: string[];
+	question?: string;
+	scope: string[];
+	body: string;
+}
 
 const JSON_FENCE_PATTERN = /```(?:json)?\s*([\s\S]*?)```/i;
 /** Most recent in-scope outputs a `question` rule is judged against during validation. */
 const MAX_JUDGED_VALIDATION_OUTPUTS = 8;
+const IGNORED_CONDITION_HINTS: Record<string, true> = { tool: true, text: true, any: true, true: true, false: true };
 
 export function extractGeneratedRuleJson(text: string): string | null {
 	const trimmed = text.trim();
-	const fenced = JSON_FENCE_PATTERN.exec(trimmed);
-	if (fenced?.[1]) {
-		const fencedObject = extractBalancedJsonObject(fenced[1]);
-		if (fencedObject) return fencedObject;
-	}
-	return extractBalancedJsonObject(trimmed);
+	const fenced = JSON_FENCE_PATTERN.exec(trimmed)?.[1];
+	return (fenced && extractBalancedJsonObject(fenced)) || extractBalancedJsonObject(trimmed);
 }
 
 export function sanitizeRuleName(rawName: string): string {
@@ -67,34 +68,20 @@ export function historyOutputs(messages: readonly AgentMessage[], inspector: Tts
 	return messages.filter(isAssistantMessage).flatMap(message => inspector.outputs(message));
 }
 
-function normalizeConditionRegexes(conditions: readonly string[]): { condition: string[] } | { error: string } {
-	const normalized: string[] = [];
-	for (const condition of conditions) {
-		const normalizedCondition = normalizeConditionRegex(condition);
-		if ("error" in normalizedCondition) {
-			return normalizedCondition;
-		}
-		if (!normalized.includes(normalizedCondition.condition)) {
-			normalized.push(normalizedCondition.condition);
-		}
-	}
-	return { condition: normalized };
-}
-
-function normalizeConditionRegex(condition: string): { condition: string } | { error: string } {
+/** Accepts a regex condition as-is, or once-unescaped when only that form compiles. */
+function normalizeConditionRegex(condition: string): string | { error: string } {
 	try {
 		compileRuleCondition(condition);
-		return { condition };
+		return condition;
 	} catch (originalError) {
 		const repaired = unescapeRegexConditionOnce(condition);
 		if (repaired !== condition) {
 			try {
 				compileRuleCondition(repaired);
-				return { condition: repaired };
+				return repaired;
 			} catch {}
 		}
-		const message = originalError instanceof Error ? originalError.message : String(originalError);
-		return { error: `Invalid condition regex ${JSON.stringify(condition)}: ${message}` };
+		return { error: `Invalid condition regex ${JSON.stringify(condition)}: ${errorMessage(originalError)}` };
 	}
 }
 
@@ -102,57 +89,36 @@ function unescapeRegexConditionOnce(condition: string): string {
 	return condition.replace(/\\\\/g, "\\");
 }
 
-export function parseGeneratedRule(text: string): GeneratedRuleParseResult {
+export function parseGeneratedRule(text: string): ParsedGeneratedRule | { error: string } {
 	const jsonText = extractGeneratedRuleJson(text);
-	if (!jsonText) {
-		return { error: "Missing generated rule JSON object" };
-	}
+	if (!jsonText) return { error: "Missing generated rule JSON object" };
 
-	const payloadResult = parseGeneratedRulePayload(jsonText);
-	if ("error" in payloadResult) {
-		return payloadResult;
-	}
+	const payload = parseGeneratedRulePayload(jsonText);
+	if ("error" in payload) return payload;
 
-	const ruleName = sanitizeRuleName(payloadResult.name);
-	if (ruleName.length === 0) {
-		return { error: "Rule name must contain at least one letter or digit" };
-	}
+	const ruleName = sanitizeRuleName(payload.name);
+	if (ruleName.length === 0) return { error: "Rule name must contain at least one letter or digit" };
 
 	let condition: string[] | undefined;
-	if (payloadResult.condition) {
-		const conditionResult = normalizeConditionRegexes(payloadResult.condition);
-		if ("error" in conditionResult) {
-			return conditionResult;
+	if (payload.condition) {
+		const normalized = new Set<string>();
+		for (const raw of payload.condition) {
+			const result = normalizeConditionRegex(raw);
+			if (typeof result !== "string") return result;
+			normalized.add(result);
 		}
-		condition = conditionResult.condition;
+		condition = [...normalized];
 	}
 
-	const fileContent = assembleRuleMarkdown({ ...payloadResult, name: ruleName, condition });
-
-	const virtualPath = path.join(process.cwd(), `${ruleName}.md`);
+	const fileContent = assembleRuleMarkdown({ ...payload, name: ruleName, condition });
 	let rule: Rule;
 	try {
-		rule = buildOmfgRuleForPath(ruleName, fileContent, virtualPath, "project");
+		rule = buildOmfgRuleForPath(ruleName, fileContent, path.join(process.cwd(), `${ruleName}.md`), "project");
 	} catch (error) {
-		return { error: error instanceof Error ? error.message : String(error) };
+		return { error: errorMessage(error) };
 	}
-
-	const manager = new TtsrManager();
-	if (!manager.addRule(rule)) {
-		return { error: "Rule has no valid trigger or reachable scope" };
-	}
-
+	if (!new TtsrManager().addRule(rule)) return { error: "Rule has no valid trigger or reachable scope" };
 	return { rule, fileContent };
-}
-
-interface GeneratedRulePayload {
-	name: string;
-	description: string;
-	condition?: string[];
-	astCondition?: string[];
-	question?: string;
-	scope: string[];
-	body: string;
 }
 
 function extractBalancedJsonObject(text: string): string | null {
@@ -165,36 +131,17 @@ function extractBalancedJsonObject(text: string): string | null {
 	for (let i = start; i < text.length; i++) {
 		const char = text[i];
 		if (inString) {
-			if (escaped) {
-				escaped = false;
-				continue;
-			}
-			if (char === "\\") {
-				escaped = true;
-				continue;
-			}
-			if (char === '"') {
-				inString = false;
-			}
-			continue;
-		}
-
-		if (char === '"') {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === '"') inString = false;
+		} else if (char === '"') {
 			inString = true;
-			continue;
-		}
-		if (char === "{") {
+		} else if (char === "{") {
 			depth++;
-			continue;
-		}
-		if (char === "}") {
-			depth--;
-			if (depth === 0) {
-				return text.slice(start, i + 1);
-			}
+		} else if (char === "}" && --depth === 0) {
+			return text.slice(start, i + 1);
 		}
 	}
-
 	return null;
 }
 
@@ -203,23 +150,17 @@ function parseGeneratedRulePayload(jsonText: string): GeneratedRulePayload | { e
 	try {
 		parsed = JSON.parse(jsonText);
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return { error: `Generated rule JSON is invalid: ${message}` };
+		return { error: `Generated rule JSON is invalid: ${errorMessage(error)}` };
 	}
-
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		return { error: "Generated rule JSON must be an object" };
 	}
 
 	const object = parsed as Record<string, unknown>;
-	const rawName = stringField(object, "name");
-	if (!rawName) {
-		return { error: "Generated rule JSON must include a non-empty name" };
-	}
+	const name = stringField(object, "name");
+	if (!name) return { error: "Generated rule JSON must include a non-empty name" };
 	const description = stringField(object, "description") ?? stringField(object, "desc");
-	if (!description) {
-		return { error: "Generated rule JSON must include a non-empty description" };
-	}
+	if (!description) return { error: "Generated rule JSON must include a non-empty description" };
 
 	const condition = stringArrayField(object, "condition") ?? stringArrayField(object, "cond");
 	const astCondition = stringArrayField(object, "astCondition");
@@ -229,42 +170,29 @@ function parseGeneratedRulePayload(jsonText: string): GeneratedRulePayload | { e
 	}
 
 	const scope = stringArrayField(object, "scope");
-	if (!scope || scope.length === 0) {
-		return { error: "Generated rule JSON must include at least one scope" };
-	}
-
+	if (!scope) return { error: "Generated rule JSON must include at least one scope" };
 	const body = stringField(object, "body");
-	if (!body) {
-		return { error: "Generated rule JSON must include a non-empty body" };
-	}
+	if (!body) return { error: "Generated rule JSON must include a non-empty body" };
 
-	return { name: rawName, description, condition, astCondition, question, scope, body };
+	return { name, description, condition, astCondition, question, scope, body };
 }
 
+/** Trimmed non-empty string, else undefined. */
 function stringField(object: Record<string, unknown>, key: string): string | undefined {
 	const value = object[key];
-	if (typeof value !== "string") return undefined;
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+	return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
+/** A string or string array, trimmed, de-duplicated and non-empty, else undefined. */
 function stringArrayField(object: Record<string, unknown>, key: string): string[] | undefined {
 	const value = object[key];
-	if (typeof value === "string") {
-		const trimmed = value.trim();
-		return trimmed.length > 0 ? [trimmed] : undefined;
+	const raw: unknown[] = typeof value === "string" ? [value] : Array.isArray(value) ? value : [];
+	const items = new Set<string>();
+	for (const item of raw) {
+		const trimmed = typeof item === "string" ? item.trim() : "";
+		if (trimmed) items.add(trimmed);
 	}
-	if (!Array.isArray(value)) return undefined;
-
-	const items: string[] = [];
-	for (const item of value) {
-		if (typeof item !== "string") continue;
-		const trimmed = item.trim();
-		if (trimmed.length > 0 && !items.includes(trimmed)) {
-			items.push(trimmed);
-		}
-	}
-	return items.length > 0 ? items : undefined;
+	return items.size > 0 ? [...items] : undefined;
 }
 
 function assembleRuleMarkdown(payload: GeneratedRulePayload): string {
@@ -282,10 +210,7 @@ function assembleRuleMarkdown(payload: GeneratedRulePayload): string {
 }
 
 function formatFrontmatterStringArray(values: readonly string[]): string {
-	if (values.length === 1) {
-		return JSON.stringify(values[0]);
-	}
-	return `[${values.map(value => JSON.stringify(value)).join(", ")}]`;
+	return values.length === 1 ? JSON.stringify(values[0]) : `[${values.map(v => JSON.stringify(v)).join(", ")}]`;
 }
 
 /**
@@ -321,17 +246,9 @@ export async function validateRuleAgainstAssistantHistory(
 			matches.push(output);
 		}
 	}
-
-	if (matches.length === 0) {
-		return { matched: false, feedback: buildNoMatchFeedback(rule, outputs) };
-	}
-
+	if (matches.length === 0) return { matched: false, feedback: buildNoMatchFeedback(rule, outputs) };
 	const scopeFeedback = buildScopeFeedback(rule, matches);
-	if (scopeFeedback) {
-		return { matched: false, feedback: scopeFeedback };
-	}
-
-	return { matched: true };
+	return scopeFeedback ? { matched: false, feedback: scopeFeedback } : { matched: true };
 }
 
 async function validateQuestionRule(
@@ -345,9 +262,7 @@ async function validateQuestionRule(
 	for (const output of outputs) {
 		if ((await manager.judgedCandidates(output.content, output.context)).length > 0) reachable.push(output);
 	}
-	if (reachable.length === 0) {
-		return { matched: false, feedback: buildNoMatchFeedback(rule, outputs) };
-	}
+	if (reachable.length === 0) return { matched: false, feedback: buildNoMatchFeedback(rule, outputs) };
 	if (!judge) {
 		return {
 			matched: false,
@@ -361,81 +276,50 @@ async function validateQuestionRule(
 	try {
 		verdicts = await Promise.all(recent.map(output => judgeRules(judge, output, [{ rule, question }])));
 	} catch (error) {
-		return {
-			matched: false,
-			judgeUnavailable: true,
-			feedback: `The judge failed: ${error instanceof Error ? error.message : String(error)}`,
-		};
+		return { matched: false, judgeUnavailable: true, feedback: `The judge failed: ${errorMessage(error)}` };
 	}
-	if (verdicts.some(flagged => flagged.length > 0)) {
-		return { matched: true };
-	}
+	if (verdicts.some(flagged => flagged.length > 0)) return { matched: true };
+	const subjects = recent.map(output => output.subject).join(", ");
 	return {
 		matched: false,
-		feedback: `The judge answered no to question ${JSON.stringify(question)} for every in-scope output checked (${recent
-			.map(output => output.subject)
-			.join(
-				", ",
-			)}). Rephrase the question so the offending output clearly answers yes, or prefer a \`condition\`/\`astCondition\` if the offending output has a literal or structural signature.`,
+		feedback: `The judge answered no to question ${JSON.stringify(question)} for every in-scope output checked (${subjects}). Rephrase the question so the offending output clearly answers yes, or prefer a \`condition\`/\`astCondition\` if the offending output has a literal or structural signature.`,
 	};
 }
 
+/** Validates `candidate`; on a miss, retries once with its conditions unescaped and keeps that repair if it matches. */
 export async function validateParsedRuleAgainstAssistantHistory(
 	candidate: ParsedGeneratedRule,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
-): Promise<ParsedRuleHistoryValidation> {
+): Promise<{ candidate: ParsedGeneratedRule; validation: RuleHistoryValidation; repairedCondition: boolean }> {
 	const validation = await validateRuleAgainstAssistantHistory(candidate.rule, outputs, judge);
-	if (validation.matched) {
-		return { candidate, validation, repairedCondition: false };
+	const repaired = validation.matched ? undefined : repairEscapedConditions(candidate);
+	if (repaired) {
+		const repairedValidation = await validateRuleAgainstAssistantHistory(repaired.rule, outputs, judge);
+		if (repairedValidation.matched) {
+			return { candidate: repaired, validation: repairedValidation, repairedCondition: true };
+		}
 	}
-
-	const repaired = repairEscapedConditions(candidate);
-	if (!repaired) {
-		return { candidate, validation, repairedCondition: false };
-	}
-
-	const repairedValidation = await validateRuleAgainstAssistantHistory(repaired.rule, outputs, judge);
-	if (repairedValidation.matched) {
-		return { candidate: repaired, validation: repairedValidation, repairedCondition: true };
-	}
-
 	return { candidate, validation, repairedCondition: false };
 }
 
-function repairEscapedConditions(candidate: ParsedGeneratedRule): ParsedGeneratedRule | undefined {
-	const { rule } = candidate;
-	const currentConditions = rule.condition;
-	if (!currentConditions || currentConditions.length === 0) return undefined;
-
-	const repairedConditions: string[] = [];
-	let changed = false;
-	for (const condition of currentConditions) {
-		const repaired = unescapeRegexConditionOnce(condition);
-		repairedConditions.push(repaired);
-		if (repaired !== condition) {
-			changed = true;
-		}
-	}
-	if (!changed) return undefined;
-
-	const scope = rule.scope;
-	if (!scope || scope.length === 0) return undefined;
+function repairEscapedConditions({ rule }: ParsedGeneratedRule): ParsedGeneratedRule | undefined {
+	const { condition: original, scope } = rule;
+	if (!original?.length || !scope?.length) return undefined;
+	const condition = original.map(unescapeRegexConditionOnce);
+	if (condition.every((value, i) => value === original[i])) return undefined;
 
 	const fileContent = assembleRuleMarkdown({
 		name: rule.name,
 		description: rule.description ?? rule.name,
-		condition: repairedConditions,
+		condition,
 		astCondition: rule.astCondition,
 		question: rule.question,
 		scope,
 		body: rule.content,
 	});
 	const level = rule._source.level === "user" ? "user" : "project";
-	return {
-		rule: buildOmfgRuleForPath(rule.name, fileContent, rule.path, level),
-		fileContent,
-	};
+	return { rule: buildOmfgRuleForPath(rule.name, fileContent, rule.path, level), fileContent };
 }
 
 function describeTriggers(rule: Rule): string {
@@ -447,7 +331,6 @@ function describeTriggers(rule: Rule): string {
 }
 
 function buildNoMatchFeedback(rule: Rule, outputs: readonly TtsrOutput[]): string {
-	const hints = extractConditionHints([...(rule.condition ?? []), ...(rule.astCondition ?? [])]);
 	const lines = [
 		rule.question
 			? `No assistant output within scope ${formatRuleList(rule.scope)} passed ${describeTriggers(rule)}; the question was never asked.`
@@ -458,140 +341,86 @@ function buildNoMatchFeedback(rule: Rule, outputs: readonly TtsrOutput[]): strin
 		return lines.join("\n");
 	}
 
+	const hints = extractConditionHints([...(rule.condition ?? []), ...(rule.astCondition ?? [])]);
+	const shown = outputs.slice(0, 5);
 	lines.push("Checked outputs:");
-	const max = Math.min(outputs.length, 5);
-	for (let i = 0; i < max; i++) {
-		const output = outputs[i];
+	for (const output of shown) {
 		lines.push(`- ${output.subject}: ${JSON.stringify(excerptForOutput(output.content, hints))}`);
 	}
-	if (outputs.length > max) {
-		lines.push(`- ... ${outputs.length - max} more output(s)`);
-	}
+	if (outputs.length > shown.length) lines.push(`- ... ${outputs.length - shown.length} more output(s)`);
 	lines.push(
 		'edit/write calls are checked as the written source text; other tool calls as serialized JSON arguments, where quotes appear escaped (\\").',
+		"If the trigger looks right, fix the scope so it reaches the offending tool and file glob.",
 	);
-	lines.push("If the trigger looks right, fix the scope so it reaches the offending tool and file glob.");
 	return lines.join("\n");
 }
 
+/** Feedback when a trigger matched a file-specific tool call but the scope is broader than it (bare tool, or text). */
 function buildScopeFeedback(rule: Rule, matches: readonly TtsrOutput[]): string | undefined {
-	const toolMatch = findFileToolMatch(matches);
+	let toolMatch: TtsrOutput | undefined;
+	let recommendedScope = "";
+	for (const match of matches) {
+		const { source, toolName, filePaths } = match.context;
+		const glob = source === "tool" && toolName ? extensionGlob(filePaths) : undefined;
+		if (glob) {
+			toolMatch = match;
+			recommendedScope = `tool:${toolName}(${glob})`;
+			break;
+		}
+	}
 	if (!toolMatch) return undefined;
 
-	const recommendedScope = recommendedToolScope(toolMatch);
-	if (!recommendedScope) return undefined;
-
-	const scope = rule.scope ?? [];
-	let hasBroadToolScope = scope.length === 0;
-	let hasTextScope = false;
-	for (const rawToken of scope) {
-		const token = rawToken.trim().toLowerCase();
-		if (token === "tool" || token === "toolcall") {
-			hasBroadToolScope = true;
-			continue;
-		}
-		if (token === "text") {
-			hasTextScope = true;
-		}
-	}
-
-	if (!hasBroadToolScope && !hasTextScope) {
-		return undefined;
-	}
-
+	const tokens = (rule.scope ?? []).map(token => token.trim().toLowerCase());
 	const problems: string[] = [];
-	if (hasBroadToolScope) {
+	if (tokens.length === 0 || tokens.some(token => token === "tool" || token === "toolcall")) {
 		problems.push(`scope ${formatRuleList(rule.scope)} is broader than the matching file-specific tool call`);
 	}
-	if (hasTextScope) {
+	if (tokens.includes("text")) {
 		problems.push("scope includes `text`, but the offending content was confirmed in tool arguments");
 	}
+	if (problems.length === 0) return undefined;
 
 	return `The trigger matched the ${toolMatch.subject}, but ${problems.join("; ")}. Use a narrow scope such as ${JSON.stringify(
 		recommendedScope,
 	)} and do not repeat the failed scope ${formatRuleList(rule.scope)}.`;
 }
 
-function findFileToolMatch(matches: readonly TtsrOutput[]): TtsrOutput | undefined {
-	for (const match of matches) {
-		if (match.context.source !== "tool") continue;
-		if (!match.context.toolName) continue;
-		if (!extensionGlob(match.context.filePaths)) continue;
-		return match;
-	}
-	return undefined;
-}
-
-function recommendedToolScope(output: TtsrOutput): string | undefined {
-	const toolName = output.context.toolName;
-	const glob = extensionGlob(output.context.filePaths);
-	if (!toolName || !glob) return undefined;
-	return `tool:${toolName}(${glob})`;
-}
-
 function extensionGlob(filePaths: readonly string[] | undefined): string | undefined {
 	for (const filePath of filePaths ?? []) {
 		const extension = path.extname(filePath.replaceAll("\\", "/")).toLowerCase();
-		if (extension.length > 1) {
-			return `*${extension}`;
-		}
+		if (extension.length > 1) return `*${extension}`;
 	}
 	return undefined;
 }
 
 function formatRuleList(values: readonly string[] | undefined): string {
-	if (!values || values.length === 0) {
-		return "<default>";
-	}
-	return values.map(value => JSON.stringify(value)).join(", ");
+	return values?.length ? values.map(value => JSON.stringify(value)).join(", ") : "<default>";
 }
 
 function extractConditionHints(conditions: readonly string[]): string[] {
-	const hints: string[] = [];
+	const hints = new Set<string>();
 	for (const condition of conditions) {
-		const matches = condition.match(/[A-Za-z_][A-Za-z0-9_]{2,}/g) ?? [];
-		for (const match of matches) {
+		for (const match of condition.match(/[A-Za-z_][A-Za-z0-9_]{2,}/g) ?? []) {
 			const normalized = match.toLowerCase();
-			if (
-				normalized === "tool" ||
-				normalized === "text" ||
-				normalized === "any" ||
-				normalized === "true" ||
-				normalized === "false"
-			) {
-				continue;
-			}
-			if (!hints.includes(normalized)) {
-				hints.push(normalized);
-			}
+			if (!Object.hasOwn(IGNORED_CONDITION_HINTS, normalized)) hints.add(normalized);
 		}
 	}
-	return hints;
+	return [...hints];
 }
 
+/** Whitespace-collapsed excerpt of `text`, centred on the earliest hint when it is too long. */
 function excerptForOutput(text: string, hints: readonly string[]): string {
 	const normalized = text.replace(/\s+/g, " ");
-	if (normalized.length <= 260) {
-		return normalized;
-	}
+	if (normalized.length <= 260) return normalized;
 
 	const lower = normalized.toLowerCase();
-	let bestIndex = -1;
-	for (const hint of hints) {
-		const index = lower.indexOf(hint);
-		if (index !== -1 && (bestIndex === -1 || index < bestIndex)) {
-			bestIndex = index;
-		}
-	}
-	if (bestIndex === -1) {
-		return `${normalized.slice(0, 260)}…`;
-	}
+	const indexes = hints.map(hint => lower.indexOf(hint)).filter(index => index !== -1);
+	if (indexes.length === 0) return `${normalized.slice(0, 260)}…`;
 
+	const bestIndex = Math.min(...indexes);
 	const start = Math.max(0, bestIndex - 120);
 	const end = Math.min(normalized.length, bestIndex + 140);
-	const prefix = start > 0 ? "…" : "";
-	const suffix = end < normalized.length ? "…" : "";
-	return `${prefix}${normalized.slice(start, end)}${suffix}`;
+	return `${start > 0 ? "…" : ""}${normalized.slice(start, end)}${end < normalized.length ? "…" : ""}`;
 }
 
 function isAssistantMessage(message: AgentMessage): message is AssistantMessage {

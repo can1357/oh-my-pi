@@ -1,0 +1,163 @@
+%YAML 1.2
+---
+# Stencil's own HLSL grammar (DirectX shaders through Shader Model 6, and
+# Unreal's .usf/.ush): preprocessor directives, [attributes], semantics
+# (`: SV_Target`), register bindings, scalar, vector, matrix and resource
+# types, template arguments, calls, strings and suffixed numeric literals.
+name: HLSL
+file_extensions:
+  - hlsl
+  - hlsli
+  - fx
+  - fxh
+  - usf
+  - ush
+scope: source.hlsl
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  scalar: '(?:bool|u?int|dword|half|float|double|min16float|min10float|min16u?int|min12int|u?int(?:16|32|64)_t|float(?:16|32|64)_t)'
+  # A `<` opening a template argument list: right after a name, with a `>`
+  # ahead on the line past only names, numbers, commas, `::` and nested
+  # lists (so `a < b;` and `a < b && c > d` stay comparisons).
+  template_open: '(?<=\w)\s*<(?![<=])(?=[\w\s,:<>]*>)'
+
+contexts:
+  main:
+    - include: comments
+    - include: preprocessor
+    - include: strings
+    - include: attributes
+    - include: semantics
+    - include: declarations
+    - include: keywords
+    - include: types
+    - include: literals
+    - include: calls
+    - include: templates
+    - include: operators
+    - include: punctuation
+
+  comments:
+    - match: //.*$\n?
+      scope: comment.line.double-slash.hlsl
+    - match: /\*
+      push:
+        - meta_scope: comment.block.hlsl
+        - match: \*/
+          pop: true
+
+  preprocessor:
+    - match: ^\s*(#\s*include)\b\s*(<[^>\n]*>|"[^"\n]*")?
+      captures:
+        1: keyword.control.directive.include.hlsl
+        2: string.quoted.other.include.hlsl
+    - match: ^\s*(#\s*(?:define|undef))\s+({{ident}})
+      captures:
+        1: keyword.control.directive.define.hlsl
+        2: entity.name.constant.preprocessor.hlsl
+    - match: ^\s*(#\s*{{ident}})
+      captures:
+        1: keyword.control.directive.hlsl
+
+  strings:
+    - match: '"'
+      push:
+        - meta_scope: string.quoted.double.hlsl
+        - match: \\.
+          scope: constant.character.escape.hlsl
+        - match: '"'
+          pop: true
+        - match: $\n?
+          pop: true
+
+  # `[numthreads(8, 8, 1)]`, `[unroll]`, `[[vk::binding(0)]]`: at the start
+  # of a line or after another attribute, never an index like `a[i][j]`.
+  attributes:
+    - match: (?:^\s*|(?<=\])\s+)(\[\[?)\s*((?:{{ident}}::)?{{ident}})(?=\s*[\](])
+      captures:
+        1: punctuation.section.brackets.begin.hlsl
+        2: storage.modifier.attribute.hlsl
+
+  # System-value and the well-known legacy semantics; user semantics would
+  # be indistinguishable from the false branch of `a ? b : c`.
+  semantics:
+    - match: (:)\s*((?i:SV_){{ident}}|(?:BINORMAL|BLENDINDICES|BLENDWEIGHT|COLOR|DEPTH|FOG|NORMAL|POSITIONT?|PSIZE|TANGENT|TESSFACTOR|TEXCOORD|VFACE|VPOS)[0-9]*)\b
+      captures:
+        1: punctuation.separator.hlsl
+        2: storage.modifier.semantic.hlsl
+
+  declarations:
+    - match: \b(struct|class|interface|cbuffer|tbuffer|enum(?:\s+class)?)\s+({{ident}})
+      captures:
+        1: keyword.declaration.hlsl
+        2: entity.name.type.hlsl
+
+  keywords:
+    - match: \b(?:if|else|for|while|do|switch|case|default|break|continue|return|discard)\b
+      scope: keyword.control.hlsl
+    - match: \b(?:static|const|extern|uniform|volatile|shared|groupshared|inline|precise|in|out|inout|row_major|column_major|snorm|unorm|globallycoherent|export|register|packoffset)\b
+      scope: storage.modifier.hlsl
+    # Interpolation and primitive modifiers double as common names: only a
+    # modifier when a type follows.
+    - match: \b(?:linear|centroid|nointerpolation|noperspective|sample|point|line|lineadj|triangle|triangleadj|vertices|indices|primitives|payload)\b(?=\s+[A-Za-z_])
+      scope: storage.modifier.hlsl
+    - match: \b(?:struct|class|interface|enum|cbuffer|tbuffer|namespace|typedef|template|typename|using|sizeof)\b
+      scope: keyword.other.hlsl
+    - match: \b(?:true|false)\b
+      scope: constant.language.boolean.hlsl
+
+  types:
+    - match: \b(?:{{scalar}}|void|string)\b
+      scope: storage.type.hlsl
+    - match: \b{{scalar}}[1-4](?:x[1-4])?\b
+      scope: support.type.hlsl
+    - match: \b(?:(?:RW|RasterizerOrdered)?(?:Buffer|ByteAddressBuffer|StructuredBuffer|Texture1D(?:Array)?|Texture2D(?:Array)?|Texture3D)|Texture2DMS(?:Array)?|TextureCube(?:Array)?|AppendStructuredBuffer|ConsumeStructuredBuffer|ConstantBuffer|TextureBuffer|SamplerState|SamplerComparisonState|FeedbackTexture2D(?:Array)?|RaytracingAccelerationStructure|RayDesc|RayQuery|BuiltInTriangleIntersectionAttributes|(?:Input|Output)Patch|(?:Point|Line|Triangle)Stream|vector|matrix|sampler(?:1D|2D|3D|CUBE|_state)?|texture(?:1D|2D|3D|CUBE)?)\b
+      scope: support.type.hlsl
+
+  literals:
+    - match: \b0[xX][0-9a-fA-F]+[uUlL]*(?!\w)
+      scope: constant.numeric.hex.hlsl
+    - match: (?<![\w.])(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFhHlLuU]*(?!\w)
+      scope: constant.numeric.decimal.hlsl
+
+  calls:
+    - match: '\b{{ident}}(?=\s*\()'
+      scope: variable.function.hlsl
+
+  templates:
+    - match: '{{template_open}}'
+      scope: punctuation.definition.generic.begin.hlsl
+      push: template
+
+  template:
+    - meta_scope: meta.generic.hlsl
+    - match: '>'
+      scope: punctuation.definition.generic.end.hlsl
+      pop: true
+    # A malformed list ends with its statement instead of leaking past it.
+    - match: (?=[;{}])
+      pop: true
+    - include: main
+
+  operators:
+    - match: '->'
+      scope: punctuation.accessor.arrow.hlsl
+    - match: '::'
+      scope: punctuation.accessor.double-colon.hlsl
+    - match: '<<=?|>>=?|&&|\|\||\+\+|--|[-+*/%&|^~!<>=]=?|\?'
+      scope: keyword.operator.hlsl
+
+  punctuation:
+    - match: '\.'
+      scope: punctuation.accessor.dot.hlsl
+    - match: '[{}]'
+      scope: punctuation.section.block.hlsl
+    - match: '[()]'
+      scope: punctuation.section.group.hlsl
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.hlsl
+    - match: '[,:]'
+      scope: punctuation.separator.hlsl
+    - match: ;
+      scope: punctuation.terminator.hlsl

@@ -670,6 +670,45 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		expect(await fresh.keys.get(provider, "denied-only-child")).toBe("denied-access");
 	});
 
+	test("re-login lifts an org-policy block on the same account but keeps its quota block", async () => {
+		registerOAuthProvider({
+			id: PROVIDER,
+			name: "Rotate Unit",
+			sourceId: SOURCE,
+			async login() {
+				return { access: "relogin-access", refresh: "relogin", expires: farExpiry(), email: "user@example.test" };
+			},
+			async refreshToken(credentials) {
+				return credentials;
+			},
+			getApiKey(credentials) {
+				return credentials.access;
+			},
+		});
+		await seed(["denied-access"], PROVIDER, () => ({ email: "user@example.test" }));
+		const { id } = oauthRow("denied-access");
+		const providerKey = `${PROVIDER}:oauth`;
+		const quotaUntil = Date.now() + 30 * 60_000;
+		auth.blocks.upsert({ credentialId: id, providerKey, blockScope: "", blockedUntilMs: quotaUntil });
+		auth.blocks.upsert({
+			credentialId: id,
+			providerKey,
+			blockScope: "oauth-org-policy",
+			blockedUntilMs: Date.now() + 7 * 24 * 60 * 60_000,
+		});
+		expect(await auth.keys.get(PROVIDER, "before-login")).toBeUndefined();
+
+		await auth.oauth.login(PROVIDER, { onAuth() {}, onPrompt: async () => "" });
+
+		const fresh = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		await fresh.credentials.reload();
+		expect(oauthRow("relogin-access").id).toBe(id);
+		expect(fresh.blocks.list([id]).map(block => [block.blockScope, block.blockedUntilMs])).toEqual([
+			["", quotaUntil],
+		]);
+		expect(await fresh.keys.get(PROVIDER, "after-login")).toBe("relogin-access");
+	});
+
 	test("a generic Anthropic permission error does not quarantine the login", async () => {
 		await seed(["token"], "anthropic", () => ({ orgId: "org" }));
 		const key = await auth.keys.get("anthropic", "generic-permission");

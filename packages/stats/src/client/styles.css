@@ -890,8 +890,9 @@ kbd {
 }
 
 .stat-spark {
-	margin-top: 2px;
-	height: 28px;
+	margin-top: auto;
+	padding-top: 2px;
+	height: 30px;
 }
 
 .delta {

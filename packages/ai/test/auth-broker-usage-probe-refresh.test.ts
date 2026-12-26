@@ -4,7 +4,7 @@ import { AuthBrokerClient, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 test("keeps the broker row when a client usage probe's refresh gets invalid_grant", async () => {
-	await using temp = await TempDir.create("@auth-broker-usage-probe-");
+	await using temp = await TempDir.create("auth-broker-usage-probe-");
 	const store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
 	await store.saveOAuth("anthropic", {
 		access: "oat-broker",

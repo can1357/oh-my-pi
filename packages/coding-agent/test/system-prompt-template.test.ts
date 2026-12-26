@@ -11,6 +11,12 @@ import {
 	loadSystemPromptFiles,
 } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { compileModelPatterns } from "@oh-my-pi/pi-coding-agent/utils/model-patterns";
+import { createSourceMeta } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import {
+	compileModelInstructions,
+	parseModelInstructionFile,
+	resolveModelInstructions,
+} from "@oh-my-pi/pi-coding-agent/session/model-instructions";
 import { __resetDirsFromEnvForTests, CONFIG_DIR_NAME, getAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import eagerTasksTemplate from "./fixtures/system-prompt-template/eager-tasks.md" with { type: "text" };
@@ -29,7 +35,7 @@ interface DiscoveryPaths {
 
 /** Runs `fn` with HOME, the user config dir, and a project dir isolated under a temp root. */
 async function withDiscoveryHome<T>(fn: (paths: DiscoveryPaths) => Promise<T>): Promise<T> {
-	using tempDir = TempDir.createSync("@omp-system-prompt-template-discovery-");
+	using tempDir = TempDir.createSync("omp-system-prompt-template-discovery-");
 	const home = tempDir.join("home");
 	const homedirSpy = spyOn(os, "homedir").mockReturnValue(home);
 	const previous = {
@@ -174,7 +180,7 @@ describe("system prompt templates", () => {
 	});
 
 	it("uses the current eager-task flags to select the rendered branch", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-branches-");
+		using tempDir = TempDir.createSync("omp-system-prompt-template-branches-");
 		const branch = async (flags: Partial<BuildSystemPromptOptions>) =>
 			(await render(tempDir.path(), { systemPromptTemplate: eagerTasksTemplate, ...flags })).text.match(
 				/TASK_BRANCH=\w+/g,
@@ -186,7 +192,7 @@ describe("system prompt templates", () => {
 	});
 
 	it("refreshes live tools and command docs while retaining the footer and prelude guidance", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-live-");
+		using tempDir = TempDir.createSync("omp-system-prompt-template-live-");
 		const live = (tool: string, command: string, summary: string, docs: string) =>
 			render(tempDir.path(), {
 				systemPromptTemplate: liveDataTemplate,
@@ -215,7 +221,7 @@ describe("system prompt templates", () => {
 	});
 
 	it("claims the tool command catalog when a template renders the docs", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-tool-command-");
+		using tempDir = TempDir.createSync("omp-system-prompt-template-tool-command-");
 		const result = await render(tempDir.path(), {
 			systemPromptTemplate: "commands:\n{{toolCommandDocs}}\nrun fetch as a command",
 			mountedCommands: [{ name: "fetch", summary: "fetches a source" }],
@@ -226,7 +232,7 @@ describe("system prompt templates", () => {
 	});
 
 	it("never expands template syntax in inserted data or a literal custom prompt", async () => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-literal-");
+		using tempDir = TempDir.createSync("omp-system-prompt-template-literal-");
 		const inserted = "literal data {{eagerTasks}}";
 		const templated = await render(tempDir.path(), {
 			systemPromptTemplate: literalDataTemplate,
@@ -254,7 +260,7 @@ describe("system prompt templates", () => {
 		{ options: { systemPromptTemplate: "" }, error: "System prompt template must not be empty" },
 		{ options: { systemPromptTemplate: " \n\t" }, error: "System prompt template must not be empty" },
 	])("rejects an explicit template: $error", async ({ options, error }) => {
-		using tempDir = TempDir.createSync("@omp-system-prompt-template-invalid-");
+		using tempDir = TempDir.createSync("omp-system-prompt-template-invalid-");
 		await expect(render(tempDir.path(), options)).rejects.toThrow(error);
 	});
 });
@@ -321,9 +327,81 @@ describe("per-model system prompt template", () => {
 	});
 });
 
+describe("per-model instructions", () => {
+	it("places each instruction at its anchor, and at the append slot when the prompt lacks the anchor", async () => {
+		await withDiscoveryHome(async ({ cwd }) => {
+			const modelInstructions = [
+				{ at: "general", text: "GENERAL NOTE" },
+				{ at: "critical", text: "CRITICAL NOTE" },
+				{ at: "append", text: "APPEND NOTE" },
+			];
+			const bundled = await render(cwd, { appendSystemPrompt: "USER APPEND", modelInstructions });
+			const general = bundled.text.indexOf("GENERAL NOTE");
+			expect(bundled.text.lastIndexOf("- **Single-pass edits.**", general)).toBeGreaterThan(-1);
+			expect(bundled.text.indexOf("# Tool I/O")).toBeGreaterThan(general);
+			expect(bundled.text).toContain("CRITICAL NOTE\n</critical>");
+			expect(bundled.text.indexOf("APPEND NOTE")).toBeGreaterThan(bundled.text.indexOf("USER APPEND"));
+			// Block 0 is shared across directories: only the project block may carry append-slot text.
+			expect(bundled.systemPrompt[0]).not.toContain("APPEND NOTE");
+
+			const custom = await render(cwd, { customPrompt: LITERAL, modelInstructions });
+			expect(custom.systemPrompt[0]).not.toContain("GENERAL NOTE");
+			const tail = custom.systemPrompt.at(-1) ?? "";
+			expect(tail.indexOf("CRITICAL NOTE")).toBeGreaterThan(tail.indexOf("GENERAL NOTE"));
+			expect(tail.indexOf("APPEND NOTE")).toBeGreaterThan(tail.indexOf("CRITICAL NOTE"));
+		});
+	});
+
+	it("selects files by glob across routed ids, honors exclude, and orders user files before project files", () => {
+		const file = (name: string, level: "user" | "project", models: string[], exclude: string[] = []) => ({
+			name,
+			path: `/${level}/${name}.md`,
+			models,
+			exclude,
+			at: "append",
+			text: name,
+			_source: createSourceMeta("native", `/${level}/${name}.md`, level),
+		});
+		const compiled = compileModelInstructions([
+			file("a-router", "project", ["openrouter/*"]),
+			file("flash", "user", ["**/deepseek-*-flash"]),
+			file("qwen", "user", ["qwen/*", "openrouter/qwen/*"], ["**/*coder*"]),
+		]);
+		const texts = (provider: string, id: string) =>
+			resolveModelInstructions(compiled, { provider, id }).map(instruction => instruction.text);
+		expect(texts("deepseek", "deepseek-v4.1-flash")).toEqual(["flash"]);
+		expect(texts("openrouter", "deepseek/deepseek-v4.1-flash")).toEqual(["flash", "a-router"]);
+		expect(texts("openrouter", "qwen/qwen3-max")).toEqual(["qwen", "a-router"]);
+		expect(texts("openrouter", "qwen/qwen3-coder")).toEqual(["a-router"]);
+		expect(texts("deepseek", "deepseek-v4.1-pro")).toEqual([]);
+	});
+
+	it("parses a file's selection and placement, and names every problem of an invalid one", () => {
+		expect(
+			parseModelInstructionFile(
+				'---\nmodels: ["**/deepseek-*"]\nexclude: "**/*pro*"\nat: general\n---\nbatch\n',
+				"/ok.md",
+			),
+		).toEqual({ models: ["**/deepseek-*"], exclude: ["**/*pro*"], at: "general", text: "batch" });
+		expect(parseModelInstructionFile('---\nmodels: "*"\n---\nbody', "/default.md").at).toBe("append");
+
+		let message = "";
+		try {
+			parseModelInstructionFile('---\nmodels: " qwen/*"\nmodel: typo\nat: nowhere\n---\n', "/bad.md");
+		} catch (error) {
+			message = (error as Error).message;
+		}
+		expect(message).toContain("/bad.md");
+		expect(message).toContain('unknown key "model"');
+		expect(message).toContain("models must be a glob or a non-empty list of globs, without surrounding spaces");
+		expect(message).toContain("at must be one of engineering,");
+		expect(message).toContain("body must not be empty");
+	});
+});
+
 describe("systemPromptTemplates config validation", () => {
 	async function loadConfig(systemPromptTemplates: Record<string, unknown>): Promise<Settings> {
-		using tempDir = TempDir.createSync("@omp-system-prompt-templates-config-");
+		using tempDir = TempDir.createSync("omp-system-prompt-templates-config-");
 		const agentDir = tempDir.join("agent");
 		await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ systemPromptTemplates }));
 		const state = beginSettingsTest();

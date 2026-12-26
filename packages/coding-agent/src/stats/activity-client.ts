@@ -2,10 +2,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { DailyActivityPoint } from "@oh-my-pi/omp-stats/shared-types";
-import { logger } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { CURRENT_SESSION_VERSION, type ModelUsageEntry, type SessionHeader } from "../session/session-entries";
+import { logWorkerMessage } from "../subprocess/worker-client";
 import {
 	STATS_ACTIVITY_WORKER_ARG,
 	type StatsActivityWorkerInbound,
@@ -48,12 +48,6 @@ function spawnStatsActivityWorker(
 			worker.terminate();
 		},
 	};
-}
-
-function logWorkerMessage(message: Extract<StatsActivityWorkerOutbound, { type: "log" }>): void {
-	if (message.level === "debug") logger.debug(message.msg, message.meta);
-	else if (message.level === "warn") logger.warn(message.msg, message.meta);
-	else logger.error(message.msg, message.meta);
 }
 
 /**

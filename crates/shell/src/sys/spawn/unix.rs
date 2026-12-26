@@ -6,10 +6,14 @@
 //! ignored reset to its default (`SETSIGDEF`, which restores `SIGPIPE` that
 //! Rust hosts ignore), an empty signal mask, and on macOS
 //! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
-//! It cannot set a umask or *ignore* a signal, so a spec whose umask differs
-//! from the process's, or that ignores a signal the host does not ignore,
-//! takes the fork path: std's `Command` with an async-signal-safe `pre_exec`
-//! hook (umask, extra fds, dispositions, `setsid`). A spec with
+//! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
+//! so a spec whose umask differs from the process's, or that ignores a signal
+//! the host does not ignore, and every spawn while [`omp_builtins::oom`]
+//! raising is on, finishes its setup in the child before the exec (umask,
+//! extra fds, dispositions, `setsid`, out-of-memory score). On Linux that
+//! child is a `CLONE_VM | CLONE_VFORK` one, which copies no page tables
+//! ([`clone_exec`]); elsewhere, and with glibc < 2.29, it is std's `Command`
+//! with an async-signal-safe `pre_exec` hook (`fork_exec`). A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -24,7 +28,7 @@
 //! then targets the child's pid alone (a [`Scope`]). A job-controlled spawn
 //! (`PgroupSpec::Job`, under `Share` or `Inherit`) is placed like a `Share`
 //! one; a foreground job's child also takes the shell's terminal before it
-//! execs (the fork path: `posix_spawn` cannot), and the parent places it
+//! execs (`posix_spawn` cannot do that), and the parent places it
 //! and hands over the terminal again after the spawn, so neither side
 //! races the other.
 //!
@@ -42,10 +46,9 @@ use std::{
 	io::Read as _,
 	os::{
 		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
-		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _, process::CommandExt},
+		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _},
 	},
 	path::Path,
-	process::{Command, Stdio},
 	sync::{
 		Arc, LazyLock,
 		atomic::{AtomicU64, Ordering},
@@ -54,12 +57,17 @@ use std::{
 	thread,
 	time::{Duration, Instant},
 };
+#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
+use std::{
+	os::unix::process::CommandExt,
+	process::{Command, Stdio},
+};
 
 use bstr::BString;
 use omp_builtins::read_process_umask as process_umask;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::{Dir, Leftover, Sessions, Shared, child_end};
+use super::{Dir, Leftover, Sessions, Shared, SpawnChanges, child_end};
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, PgroupSpec,
@@ -171,7 +179,7 @@ fn next_wait(mb: &Arc<Mailbox>) -> Option<Wait> {
 /// Platform state of a spawner.
 pub(super) struct State {
 	/// The process umask when the spawner was created: `posix_spawn` cannot
-	/// set one, so specs asking for another take the fork path.
+	/// set one, so specs asking for another finish their setup in the child.
 	umask:     Option<u32>,
 	groups:    Mutex<Groups>,
 	/// Optional libc extension: without it `posix_spawn` cannot set the cwd
@@ -611,6 +619,7 @@ pub(super) fn spawn(
 	shared: &Arc<Shared>,
 	spec: SpawnSpec<'_>,
 	measured: bool,
+	changes: Option<SpawnChanges>,
 ) -> io::Result<Box<dyn ExtProc>> {
 	let SpawnSpec {
 		path,
@@ -680,20 +689,71 @@ pub(super) fn spawn(
 	let pumps = Pumps::new(pumps, feeds, &tracker);
 	let program =
 		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
-	let direct = |fds: &[(i32, Source)]| match &redirs {
-		Some(redirs) => fork_redirs(&program, fds, place, redirs),
-		None => launch(&shared.state, &program, fds, place),
-	};
+	// A setuid program would refuse (or escape) the filter: untracked. A
+	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (launched, report) = match report {
-		Some(report) => report.launch(&shared.state, &program, &mut fds, place, direct),
-		None => (direct(&fds), None),
+	let (seccomp, channel) = if changes.is_some()
+		&& seccomp::supported()
+		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
+	{
+		match seccomp::ChildSetup::new() {
+			Ok((setup, channel)) => (Some(Arc::new(setup)), Some(channel)),
+			Err(_) => (None, None),
+		}
+	} else {
+		(None, None)
 	};
 	#[cfg(not(target_os = "linux"))]
-	let launched = direct(&fds);
+	let seccomp: Option<Seccomp> = None;
+	#[cfg(not(target_os = "linux"))]
+	drop(changes);
+	let direct = |fds: &[(i32, Source)]| match &redirs {
+		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
+		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
+	};
+	// A spare runs the program as an already started interpreter: nothing
+	// can apply limits, a terminal, tracking or a measuring helper before
+	// its start-up any more.
+	#[cfg(target_os = "linux")]
+	let tracked = seccomp.is_some() || report.is_some();
+	#[cfg(not(target_os = "linux"))]
+	let tracked = false;
+	let warm = (shared.config.warm_python
+		&& !tracked
+		&& redirs.is_none()
+		&& ctty.is_none()
+		&& tty.is_none()
+		&& rlimits.is_empty()
+		&& place == Place::Session)
+		.then(|| warm::Job::new(path, argv, env, cwd))
+		.flatten()
+		.and_then(|job| warm::claim(shared, &job, &program, &fds))
+		.map(|pid| Ok((pid, Place::Session)));
+	#[cfg(target_os = "linux")]
+	let (launched, report) = match (warm, report) {
+		// A spare is only claimed untracked, so no measuring report exists.
+		(Some(warm), _) => (warm, None),
+		(None, Some(report)) => {
+			report.launch(&shared.state, &program, &mut fds, place, seccomp.as_ref(), direct)
+		},
+		(None, None) => (direct(&fds), None),
+	};
+	#[cfg(not(target_os = "linux"))]
+	let launched = warm.unwrap_or_else(|| direct(&fds));
 	// Our copies of the child's ends: pumps see end of file when the child
 	// (and what it forks) closes its own.
 	drop(fds);
+	#[cfg(target_os = "linux")]
+	{
+		// Every `Command` holding a reference is gone with the launch: this
+		// closes our copy of the child socket, so the supervisor sees end of
+		// file at once when no child sent a listener.
+		drop(seccomp);
+		if let (Some(channel), Some(changes)) = (channel, &changes) {
+			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
+			channel.start_supervisor(collector.clone());
+		}
+	}
 	let (pid, place) = launched?;
 	if let PgroupSpec::Job { .. } = pgroup
 		&& let Place::Group(pgid) = place
@@ -750,6 +810,11 @@ pub(super) fn spawn(
 		awaited: false,
 		#[cfg(target_os = "linux")]
 		report,
+		#[cfg(target_os = "linux")]
+		collector: changes.and_then(|changes| match changes {
+			SpawnChanges::Child(collector) => Some(collector),
+			SpawnChanges::Shared(_) => None,
+		}),
 	}))
 }
 
@@ -759,11 +824,16 @@ fn launch(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
 	place: Place,
+	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
-	// to the child's group before the exec.
+	// to the child's group before the exec, nor install a seccomp filter,
+	// nor raise the out-of-memory score (a write after the spawn would lose
+	// the race to the program's first children).
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-	if prog.rlimits.is_empty()
+	if seccomp.is_none()
+		&& !omp_builtins::oom::enabled()
+		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
 		&& state.posix_eligible(prog.umask, prog.ign)
 		&& let Some(add_chdir) = state.add_chdir
@@ -773,7 +843,176 @@ fn launch(
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
-	fork_exec(prog, fds, place)
+	// Before 2.24, glibc's `clone` with `CLONE_VM` overwrites the calling
+	// thread's cached thread id. Every libc with `add_chdir` (2.29+) is past
+	// that; musl never did it.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	if state.add_chdir.is_none() {
+		return fork_exec(prog, fds, place, seccomp.cloned());
+	}
+	#[cfg(target_os = "linux")]
+	return clone_exec(prog, fds, place, seccomp);
+	#[cfg(not(target_os = "linux"))]
+	fork_exec(prog, fds, place, seccomp.cloned())
+}
+
+/// What the child of [`clone_exec`] needs, prepared before the clone.
+#[cfg(target_os = "linux")]
+struct CloneChild<'a> {
+	exec:    &'a Exec,
+	fds:     &'a [(i32, RawFd)],
+	closed:  &'a [i32],
+	ignore:  &'a [bool; NSIG],
+	limits:  &'a [(rlimit::Resource, libc::rlimit)],
+	mask:    libc::mode_t,
+	place:   Place,
+	tty:     Option<RawFd>,
+	seccomp: Option<&'a Seccomp>,
+	/// Why the child did not exec; the parent reads it once the child is gone.
+	errno:   i32,
+}
+
+#[cfg(target_os = "linux")]
+impl CloneChild<'_> {
+	/// Finish the setup and exec; returns the `errno` of the step that failed.
+	///
+	/// # Safety
+	///
+	/// Runs in the cloned child, on the parent's memory while the calling
+	/// thread is suspended: async-signal-safe calls only, no allocation, no
+	/// lock, and no write to anything but this value and the child's stack.
+	unsafe fn run(&self) -> i32 {
+		// SAFETY: plain system calls on integers and on data prepared before the
+		// clone.
+		unsafe {
+			let errno = || *libc::__errno_location();
+			for &(target, src) in self.fds.iter().filter(|(t, _)| *t <= 2) {
+				if libc::dup2(src, target) < 0 {
+					return errno();
+				}
+			}
+			if libc::chdir(self.exec.cwd()) != 0 {
+				return errno();
+			}
+			if let Place::Group(pgid) = self.place
+				&& libc::setpgid(0, pgid) != 0
+			{
+				return errno();
+			}
+			// The child takes the terminal while it still has the shell's
+			// dispositions.
+			if let Some(tty) = self.tty {
+				attach_tty(tty, libc::getpgrp());
+			}
+			libc::umask(self.mask);
+			omp_builtins::oom::raise_self();
+			for &(target, src) in self.fds.iter().filter(|(t, _)| *t > 2) {
+				if libc::dup2(src, target) < 0 {
+					return errno();
+				}
+			}
+			for &target in self.closed {
+				libc::close(target);
+			}
+			for (n, &ign) in self.ignore.iter().enumerate().skip(1) {
+				let n = n as i32;
+				if n != libc::SIGKILL && n != libc::SIGSTOP {
+					libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
+				}
+			}
+			if self.place == Place::Session && libc::setsid() < 0 {
+				return errno();
+			}
+			for (res, lim) in self.limits {
+				if libc::setrlimit(*res, lim) != 0 {
+					return errno();
+				}
+			}
+			// No host handler is left, so signals may arrive again.
+			let mut none = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigemptyset(&raw mut none);
+			libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+			// Last: the filter must not see the setup above.
+			if let Some(setup) = self.seccomp {
+				setup.install_in_child();
+			}
+			libc::execve(
+				self.exec.path(),
+				self.exec.argv.as_ptr().cast(),
+				self.exec.env.ptrs.as_ptr().cast(),
+			);
+			errno()
+		}
+	}
+}
+
+/// The path for what `posix_spawn` cannot express, without `fork`: the child
+/// borrows the parent's memory until it execs (`CLONE_VM | CLONE_VFORK`, what
+/// glibc's `posix_spawn` does itself). `fork` copies the page tables under the
+/// memory-map lock, which stalls the host longer the more memory it holds.
+#[cfg(target_os = "linux")]
+fn clone_exec(
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<&Seccomp>,
+) -> io::Result<(i32, Place)> {
+	extern "C" fn enter(arg: *mut libc::c_void) -> libc::c_int {
+		// SAFETY: `arg` is the parent's `CloneChild`; the parent is suspended
+		// until this child execs or exits, so nothing else reads or writes it.
+		unsafe {
+			let child = &mut *arg.cast::<CloneChild<'_>>();
+			child.errno = child.run();
+			libc::_exit(127)
+		}
+	}
+	let exec = Exec::new(prog)?;
+	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
+	let (ignore, limits) = (ignored(prog.ign), limits(prog));
+	// 64 KiB, 16-byte aligned; the child only makes system calls on it.
+	let mut stack = vec![0u128; 4096];
+	retry_join(place, |place| {
+		let mut child = CloneChild {
+			exec: &exec,
+			fds: &raw,
+			closed: prog.closed,
+			ignore: &ignore,
+			limits: &limits,
+			mask: prog.umask as libc::mode_t,
+			place,
+			tty: prog.tty,
+			seccomp,
+			errno: 0,
+		};
+		// SAFETY: signals stay blocked from before the clone until the child has
+		// replaced every handler, so no host handler runs on shared memory; the
+		// stack and `child` outlive the child's use of them (`CLONE_VFORK`).
+		unsafe {
+			let mut all = std::mem::zeroed::<libc::sigset_t>();
+			let mut old = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigfillset(&raw mut all);
+			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut old);
+			let pid = libc::clone(
+				enter,
+				stack.as_mut_ptr_range().end.cast(),
+				libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+				(&raw mut child).cast(),
+			);
+			let failed = io::Error::last_os_error();
+			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
+			if pid < 0 {
+				return Err(failed);
+			}
+			let errno = std::ptr::read_volatile(&raw const child.errno);
+			if errno != 0 {
+				while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0
+					&& io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+				{}
+				return Err(io::Error::from_raw_os_error(errno));
+			}
+			Ok(pid)
+		}
+	})
 }
 
 /// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
@@ -894,10 +1133,17 @@ impl Exec {
 
 /// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
 /// async-signal-safe `pre_exec` that finishes the setup and calls `execve`
-/// itself. std would `execvp`, whose libc retries a file without `#!` as a
-/// `/bin/sh` script; the engine must see `ENOEXEC` instead and run such a
-/// script in-engine, like bash.
-fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
+/// itself. Linux uses [`clone_exec`] unless its glibc is too old. std would
+/// `execvp`, whose libc retries a file without `#!` as a `/bin/sh` script; the
+/// engine must see `ENOEXEC` instead and run such a script in-engine, like
+/// bash.
+#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
+fn fork_exec(
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<Seccomp>,
+) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let mut cmd = Command::new(OsStr::from_bytes(prog.path));
 	cmd.current_dir(OsStr::from_bytes(prog.cwd));
@@ -926,8 +1172,8 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 		cmd.process_group(pgid);
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
-	// async-signal-safe functions (umask, dup2, close, signal, setsid,
-	// execve) on data prepared before the fork, without allocating.
+	// async-signal-safe functions (umask, open, write, dup2, close, signal,
+	// setsid, execve) on data prepared before the fork, without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
@@ -940,6 +1186,7 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 				attach_tty(tty, libc::getpgrp());
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for &(target, src) in &extra {
 				if libc::dup2(src, target) < 0 {
 					return Err(io::Error::last_os_error());
@@ -962,6 +1209,10 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 				if libc::setrlimit(*res, lim) != 0 {
 					return Err(io::Error::last_os_error());
 				}
+			}
+			// Last: the filter must not see the setup above.
+			if let Some(setup) = &seccomp {
+				setup.install_in_child();
 			}
 			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
 			// Only reached when exec failed: std reports this errno.
@@ -1077,6 +1328,7 @@ fn fork_redirs(
 	fds: &[(i32, Source)],
 	place: Place,
 	redirs: &ChildRedirs,
+	seccomp: Option<&Seccomp>,
 ) -> io::Result<(i32, Place)> {
 	let exec = Exec::new(prog)?;
 	let steps = redirs
@@ -1145,6 +1397,7 @@ fn fork_redirs(
 				libc::close(target);
 			}
 			libc::umask(mask);
+			omp_builtins::oom::raise_self();
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;
 				if n == libc::SIGKILL || n == libc::SIGSTOP {
@@ -1185,6 +1438,10 @@ fn fork_redirs(
 						libc::close(*fd);
 					},
 				}
+			}
+			// Last: the filter must not see the redirections' opens.
+			if let Some(setup) = seccomp {
+				setup.install_in_child();
 			}
 			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
 			let e = errno();
@@ -1491,7 +1748,9 @@ fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
 			// SAFETY: waitid filled `info` for a CLD_* event.
 			let status = unsafe { info.si_status() };
 			match info.si_code {
-				libc::CLD_EXITED => return ExitStatus::Exited(status),
+				// macOS waitid can report more than the low byte that bash
+				// gets from waitpid's WEXITSTATUS.
+				libc::CLD_EXITED => return ExitStatus::Exited(status & 0xff),
 				libc::CLD_KILLED | libc::CLD_DUMPED => return signaled(status),
 				_ => {
 					// SAFETY: as above; without WEXITED this never reaps.
@@ -1646,35 +1905,49 @@ fn apple_usage(pid: i32) -> Option<libc::rusage_info_v4> {
 /// with it (the drop, or [`ExtProc::usage`] after the exit was collected),
 /// so signals to its scope cannot reach a recycled pid or group.
 struct UnixProc {
-	pid:      i32,
-	scope:    Scope,
-	tracker:  Arc<Tracker>,
-	shared:   Arc<Shared>,
+	pid:       i32,
+	scope:     Scope,
+	tracker:   Arc<Tracker>,
+	shared:    Arc<Shared>,
 	/// [`crate::bash::Lineage::detached`]: dropping it while it runs releases
 	/// the process instead of escalating TERM → KILL.
-	detached: bool,
+	detached:  bool,
 	/// [`ExtProc::usage`] reaped it already: dropping it must not reap again
 	/// (the pid may name another child by then).
-	reaped:   bool,
+	reaped:    bool,
 	/// The process and what descended from it when it was last sent TERM or
 	/// KILL ([`UnixProc::family`]): a cancel signals before it drops, and
 	/// the signal may orphan members the abandon escalation must still kill.
-	family:   Vec<ProcInfo>,
+	family:    Vec<ProcInfo>,
 	/// The child's pumps and the shared input feeds it holds (kept open
 	/// while this lives), driven by `poll_wait`.
-	pumps:    Pumps,
+	pumps:     Pumps,
 	/// [`super::Exits::Park`]: the pidfd a [`Parker`](crate::sys::Parker) waits
 	/// on, while no waiter thread watches the process.
 	#[cfg(target_os = "linux")]
-	pidfd:    Option<OwnedFd>,
+	pidfd:     Option<OwnedFd>,
 	/// The first poll registers the pidfd directly; later polls may have
 	/// been woken by its readiness and check the exit status.
 	#[cfg(target_os = "linux")]
-	awaited:  bool,
+	awaited:   bool,
 	/// A measured spawn's pipe from its helper, which reports the
 	/// program's usage there ([`measure`]).
 	#[cfg(target_os = "linux")]
-	report:   Option<fs::File>,
+	report:    Option<fs::File>,
+	/// Collects the files the process tree changed (seccomp supervisor);
+	/// flushed at the exit, before the next command runs.
+	#[cfg(target_os = "linux")]
+	collector: Option<omp_vfs::ChangeCollector>,
+}
+
+impl UnixProc {
+	/// Report the changes collected so far (once).
+	#[cfg(target_os = "linux")]
+	fn flush_changes(&mut self) {
+		if let Some(collector) = self.collector.take() {
+			collector.flush();
+		}
+	}
 }
 
 impl UnixProc {
@@ -1753,6 +2026,10 @@ impl UnixProc {
 }
 
 impl ExtProc for UnixProc {
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid as u32
 	}
@@ -1763,7 +2040,12 @@ impl ExtProc for UnixProc {
 			self.await_exit(cx.waker());
 		}
 		self.pumps.poll(cx, &self.tracker);
-		self.tracker.poll(cx)
+		let status = self.tracker.poll(cx);
+		#[cfg(target_os = "linux")]
+		if status.is_ready() {
+			self.flush_changes();
+		}
+		status
 	}
 
 	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
@@ -1772,7 +2054,12 @@ impl ExtProc for UnixProc {
 			self.await_exit(cx.waker());
 		}
 		self.pumps.poll(cx, &self.tracker);
-		self.tracker.poll_event(cx)
+		let event = self.tracker.poll_event(cx);
+		#[cfg(target_os = "linux")]
+		if matches!(event, Poll::Ready(ProcEvent::Exited(_))) {
+			self.flush_changes();
+		}
+		event
 	}
 
 	fn pgid(&self) -> Option<u32> {
@@ -1829,6 +2116,8 @@ impl ExtProc for UnixProc {
 
 impl Drop for UnixProc {
 	fn drop(&mut self) {
+		#[cfg(target_os = "linux")]
+		self.flush_changes();
 		// The pumps (and the feeds, giving back what no child read) stop when
 		// the fields drop, after this.
 		#[cfg(target_os = "linux")]
@@ -1970,5 +2259,39 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 
 #[cfg(target_os = "linux")]
 mod measure;
+#[cfg(target_os = "linux")]
+pub(crate) mod seccomp;
+mod warm;
+
+/// Whether spawns can track their process tree's file changes.
+#[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]
+pub(super) fn has_seccomp_tracking() -> bool {
+	#[cfg(target_os = "linux")]
+	{
+		seccomp::supported()
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		false
+	}
+}
+
+/// The child's half of seccomp tracking, shared by every fork of one spawn
+/// (a retried join, a measuring helper's fallback); the last reference,
+/// dropped after the launch, closes the parent's copy of the child socket.
+#[cfg(target_os = "linux")]
+type Seccomp = Arc<seccomp::ChildSetup>;
+
+/// Placeholder off Linux: never constructed (`seccomp` stays `None`).
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone)]
+struct Seccomp(());
+
+#[cfg(not(target_os = "linux"))]
+impl Seccomp {
+	/// Never called off Linux.
+	#[allow(clippy::unused_self, reason = "matches the Linux ChildSetup::install_in_child method")]
+	const unsafe fn install_in_child(&self) {}
+}
 #[cfg(test)]
 mod tests;

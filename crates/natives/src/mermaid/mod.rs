@@ -730,6 +730,98 @@ mod tests {
 		assert!(art.lines().next().is_some_and(|line| line.starts_with('┌')), "{art}");
 	}
 
+	/// Stems of repeated edges moved aside off a box's port stop short of its
+	/// corner, whatever the box's border and center sizes; an arrowhead into the
+	/// box may line up with the corner, a cell outside it, where nodes have
+	/// spacing.
+	#[test]
+	fn shifted_stems_stay_off_box_corners() {
+		let render_with = |source: &str, box_border_padding| {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				box_border_padding,
+				..RenderOptions::default()
+			};
+			render(source, &options).unwrap()
+		};
+		let heads = |art: &str| art.matches(['▲', '▼', '◄', '►']).count();
+		let art = render_with("flowchart LR\nN5 --- N4\nN1 --> N5\nN5 --> N1", 1);
+		// N5's head lines up with its corner, outside the helper's columns.
+		assert_eq!(assert_clean_box(&art, "N5", "N5"), 0, "{art}");
+		assert_eq!(assert_clean_box(&art, "N1", "N1"), 1, "{art}");
+		let lines: Vec<&str> = art.lines().collect();
+		let bottom = lines
+			.iter()
+			.position(|line| line.starts_with("└───┬┘"))
+			.expect(&art);
+		assert_eq!(lines[bottom + 1].chars().nth(5), Some('▲'), "{art}");
+		assert_eq!(heads(&art), 2, "{art}");
+		// With no spacing on one axis, moved stems keep node text and heads.
+		let touching = |padding_x, padding_y, source: &str| {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x,
+				padding_y,
+				box_border_padding: 0,
+				..RenderOptions::default()
+			};
+			render(source, &options).unwrap()
+		};
+		let short_stems = "flowchart TD\nN0 -.-> N2\nN2 --> N3\nN1 ==> N3\nN1 <--> N2\nN2 --> \
+		                   N3\nN1 -.-> N2\nN2 -.-> N3";
+		for (padding_x, padding_y) in [(0, 0), (5, 0)] {
+			let art = touching(padding_x, padding_y, short_stems);
+			for name in ["N0", "N1", "N2", "N3"] {
+				assert!(art.contains(name), "{art}");
+			}
+			assert_eq!(heads(&art), 5, "{art}");
+		}
+		// At `padding_x` 0 a moved corner can hit the next point and lose a head.
+		let fan = "flowchart TD\nN0 --> N1\nN0 --> N1\nN0 --> N2\nN0 --> N1\nN0 --> N1\nN0 --> \
+		           N1\nN1 --> N2\nN0 --> N2\nN1 --> N2";
+		let art = touching(0, 5, fan);
+		assert_eq!(heads(&art), 5, "{art}");
+		// A box with an empty label keeps a center cell for its port.
+		let art = render_with("flowchart LR\nA[\"\"] --- B[\"\"]\nC[\"\"] --> A\nA --> C", 0);
+		assert!(art.lines().any(|line| line.starts_with("└┬┘")), "{art}");
+		assert_eq!(heads(&art), 2, "{art}");
+		// Side ports of boxes with a one-row center.
+		let art = render_with("flowchart TD\nA --> B\nA --> B\nA --> B\nA --> B", 0);
+		assert_eq!(assert_clean_box(&art, "A", "A"), 0, "{art}");
+		assert_eq!(assert_clean_box(&art, "B", "B"), 3, "{art}");
+		// Subroutine borders are two cells wide: C's two bottom stems still fit.
+		let art = render_with(
+			"flowchart LR\nB[[B]]\nC[[C]]\nC -.-> B\nC -.-> A\nC <--> B\nB --> C\nC <--> A",
+			0,
+		);
+		assert!(art.contains("╟▲▲╢"), "{art}");
+		assert_eq!(heads(&art), 7, "{art}");
+	}
+
+	/// A long label on a two-column segment into a box fits between the
+	/// corner and the arrowhead instead of running over the box.
+	#[test]
+	fn label_on_short_segment_keeps_box_and_arrowhead() {
+		let art = assert_edge_labels_intact(
+			"flowchart TD\nN2 --> N3\nN2 -->|q03 some longer text| N3\nN0 --> N3\nN2 -->|q06 some \
+			 longer text| N3",
+		);
+		assert_eq!(assert_clean_box(&art, "N3", "N3"), 3, "{art}");
+	}
+
+	/// The repeated N1 → N3 edge, routed around the first one, used to jog
+	/// sideways twice on its way up. It now runs straight: the art has 17
+	/// corners (12 of them on boxes) instead of 21, and every box stays whole.
+	#[test]
+	fn repeated_edge_drops_needless_bends() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render("flowchart LR\nN2 --> N3\nN1 --> N3\nN1 --> N3", &options).unwrap();
+		assert_eq!(art.matches(['┌', '┐', '└', '┘']).count(), 17, "{art}");
+		assert_eq!(assert_clean_box(&art, "N3", "N3"), 3, "{art}");
+		assert_eq!(assert_clean_box(&art, "N2", "N2"), 0, "{art}");
+		assert_eq!(assert_clean_box(&art, "N1", "N1"), 0, "{art}");
+	}
+
 	/// One case of `fixtures/mermaid.json`: the exact output (or error
 	/// message) for a source and option set. Originally captured from the
 	/// TypeScript renderer; flowchart layouts have since been re-baselined

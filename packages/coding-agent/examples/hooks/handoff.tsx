@@ -14,6 +14,7 @@
  */
 import { serializeConversation } from "@oh-my-pi/pi-agent-core/compaction";
 import { complete, type Message } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent";
 import type { HookAPI } from "@oh-my-pi/pi-coding-agent/extensibility/hooks";
@@ -104,10 +105,7 @@ export default function (pi: HookAPI) {
 						return null;
 					}
 
-					return response.content
-						.filter((c): c is { type: "text"; text: string } => c.type === "text")
-						.map(c => c.text)
-						.join("\n");
+					return joinTextContent(response.content);
 				};
 
 				doGenerate()

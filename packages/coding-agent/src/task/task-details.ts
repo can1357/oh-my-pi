@@ -1,5 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
+import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
+import type { HandedOffJob } from "../session/agent-session-types";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -96,6 +98,8 @@ export interface TaskItem {
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
+	/** Delivery of this background spawn's result; overrides the call's {@link TaskParams.wake}. */
+	wake?: "each" | "all";
 }
 
 /**
@@ -131,6 +135,11 @@ export interface TaskParams {
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+	/**
+	 * Batch form: `"each"` (default) delivers every background result as it lands; `"all"` holds each
+	 * briefly for the others and delivers them in batches. Per-item `wake` overrides it.
+	 */
+	wake?: "each" | "all";
 }
 
 /**
@@ -208,65 +217,17 @@ export type AgentStreaming =
  * place: it publishes a snapshot only when some field other than `durationMs` differs by identity
  * from the last one it sent, so an in-place change would go unpublished until the next heartbeat.
  */
-export interface AgentProgress {
-	index: number;
-	id: string;
-	agent: string;
+export interface AgentProgress extends WireAgentProgress {
 	agentSource: AgentSource;
-	status: "pending" | "running" | "completed" | "failed" | "aborted";
-	task: string;
 	assignment?: string;
-	description?: string;
-	lastIntent?: string;
-	currentTool?: string;
-	currentToolArgs?: string;
-	/** Argument key selected for the display preview, when known. */
-	currentToolArgsKey?: string;
-	/** Intent the model attached to the current call; undefined when that call carried none. */
-	currentToolIntent?: string;
-	currentToolStartMs?: number;
 	/**
 	 * What the model is producing now, while a response streams. A call it finished writing stays
 	 * until it starts running ({@link currentTool}); reasoning and prose clear when the response ends.
 	 */
 	streaming?: AgentStreaming;
-	recentTools: Array<{
-		tool: string;
-		args: string;
-		argsKey?: string;
-		intent?: string;
-		isError?: boolean;
-		/** Lines an edit call added and removed, by its diff; absent for other calls and failed ones. */
-		added?: number;
-		removed?: number;
-		endMs: number;
-	}>;
-	recentOutput: string[];
-	toolCount: number;
-	/** Count of assistant requests (assistant message_end events) across the run. Drives the soft request budget guard. */
-	requests: number;
-	/** Cumulative input + output + cacheWrite tokens across all turns. Excludes cacheRead (re-reads cached context every turn, making cumulative sum misleading). */
-	tokens: number;
-	/**
-	 * Current per-turn occupied context: the latest assistant message's
-	 * provider-reported `usage.contextTokens` when present, else its billable
-	 * `totalTokens` minus orchestration tokens (the same accounting session
-	 * compaction uses). This is the number to compare against `contextWindow` —
-	 * what compaction decides on, what the user typically reads as "how full
-	 * is the context". Distinct from `tokens`, which is a lifetime
-	 * billing-volume counter.
-	 */
-	contextTokens?: number;
-	/** Model's context window in tokens, when known. Lets the UI render `<curr>/<window>` gauges. */
-	contextWindow?: number;
-	/** Cumulative billing cost in USD, accumulated incrementally from message_end events. */
-	cost: number;
-	durationMs: number;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
-	/** Resolved model display string in the form `<provider>/<id>`, optionally suffixed with `:<thinkingLevel>` when the level was set explicitly. Undefined when the model could not be resolved. */
-	resolvedModel?: string;
 	/** Provider/id including routing, with no added thinking suffix. */
 	resolvedModelIdentity?: string;
 	/** Explicit thinking metadata; never inferred from the model identity. */
@@ -287,7 +248,7 @@ export interface AgentProgress {
 	stage?: string;
 	/**
 	 * What the agent says shows its progress live (one line, ≤ 200 chars), e.g.
-	 * "BENCH lines in bg_2 pipe:1, tok_s higher is better, target 70% of roofline";
+	 * "BENCH lines in cargo-bench pipe:1, tok_s higher is better, target 70% of roofline";
 	 * from the probe reply. Feeds the job widget author's brief; never rendered.
 	 */
 	watch?: string;
@@ -434,6 +395,8 @@ export interface SingleResult {
 	};
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
+	/** Bash jobs still running when the agent finished, now the parent's (`task.pendingJobs: handoff`). */
+	handedOffJobs?: HandedOffJob[];
 }
 
 /** Tool details for TUI rendering */
@@ -448,6 +411,7 @@ export interface TaskToolDetails {
 	async?: {
 		state: "running" | "completed" | "failed";
 		jobId: string;
+		jobIds?: readonly string[];
 		type: "task";
 	};
 }

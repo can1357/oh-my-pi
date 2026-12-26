@@ -9,7 +9,7 @@ describe("RPC get_session_lease", () => {
 	let temp: TempDir;
 
 	beforeEach(async () => {
-		temp = TempDir.createSync("@omp-rpc-lease-");
+		temp = TempDir.createSync("omp-rpc-lease-");
 		const directory = temp.path();
 		client = new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "fork-rpc-agent.ts"), directory],

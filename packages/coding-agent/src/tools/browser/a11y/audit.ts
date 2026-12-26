@@ -121,21 +121,36 @@ if (request.frameContext !== undefined) {
 	context = request.selector;
 }`;
 
-const evaluatePartial = buildEvaluator(
-	["request"],
-	true,
-	`${RESOLVE_CONTEXT}
+type EvaluatorFn = (...args: unknown[]) => unknown;
+let cachedEvaluatePartial: EvaluatorFn | undefined;
+let cachedEvaluateFinish: EvaluatorFn | undefined;
+let cachedEvaluateStandalone: EvaluatorFn | undefined;
+
+function getEvaluatePartial(): EvaluatorFn {
+	return (cachedEvaluatePartial ??= buildEvaluator(
+		["request"],
+		true,
+		`${RESOLVE_CONTEXT}
 const frameContexts = agentAxe.utils.getFrameContexts(context).map(entry => entry.frameContext);
 return agentAxe.runPartial(context, options).then(partial => ({ partial, frameContexts }));`,
-);
+	));
+}
 
-const evaluateFinish = buildEvaluator(["partials", "request"], true, "return agentAxe.finishRun(partials, options);");
+function getEvaluateFinish(): EvaluatorFn {
+	return (cachedEvaluateFinish ??= buildEvaluator(
+		["partials", "request"],
+		true,
+		"return agentAxe.finishRun(partials, options);",
+	));
+}
 
-const evaluateStandalone = buildEvaluator(
-	["request"],
-	false,
-	`${RESOLVE_CONTEXT}\nreturn agentAxe.run(context, options);`,
-);
+function getEvaluateStandalone(): EvaluatorFn {
+	return (cachedEvaluateStandalone ??= buildEvaluator(
+		["request"],
+		false,
+		`${RESOLVE_CONTEXT}\nreturn agentAxe.run(context, options);`,
+	));
+}
 
 function serializeOptions(options: BrowserA11yOptions): { tags: string[]; rules: string[]; selector?: string } {
 	return {
@@ -209,26 +224,30 @@ export async function runA11yAudit(page: Page, options: BrowserA11yOptions = {})
 			partials.push(false);
 			return;
 		}
-		const evaluated = await frame.evaluate(evaluatePartial as never, { ...request, selector, frameContext });
+		const evaluated = await frame.evaluate(getEvaluatePartial() as never, { ...request, selector, frameContext });
 		const { partial, frameContexts } = evaluated as { partial: AxePartial; frameContexts: unknown[] };
 		partials.push(partial);
+		if (!partial.frames.length) return;
+		// Resolve all sibling selectors against the parent before a child's audit can change the page.
+		const children: Array<{ frame: Frame | null; context: unknown }> = [];
 		for (let index = 0; index < partial.frames.length; index += 1) {
 			const childContext = frameContexts[index];
 			const child =
 				childContext === undefined
 					? null
 					: await resolveChildFrame(frame, partial.frames[index]!.selector).catch(() => null);
-			await visit(child, undefined, childContext);
+			children.push({ frame: child, context: childContext });
 		}
+		for (const child of children) await visit(child.frame, undefined, child.context);
 	};
 	await visit(page.mainFrame(), request.selector);
-	const raw = await page.evaluate(evaluateFinish as never, partials, request);
+	const raw = await page.evaluate(getEvaluateFinish() as never, partials, request);
 	return normalizeA11yResult(page.url(), raw, options.includeIncomplete === true);
 }
 
 /** Build a standalone page-world axe audit script for the cmux backend. */
 export function buildA11yPageScript(options: BrowserA11yOptions = {}): string {
-	return `(${evaluateStandalone.toString()})(${JSON.stringify(serializeOptions(options))})`;
+	return `(${getEvaluateStandalone().toString()})(${JSON.stringify(serializeOptions(options))})`;
 }
 
 function renderTarget(target: string[] | string[][]): string {

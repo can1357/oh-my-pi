@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { ShakeMode, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/shake-types";
+import type { ShakeMode, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 
 describe("/shake dispatch", () => {
@@ -27,7 +27,7 @@ describe("/shake dispatch", () => {
 		expect(a.shake).toHaveBeenCalledWith(mode);
 		const t = tui();
 		expect(await t.run(input)).toBe(true);
-		expect(t.composer.setText).toHaveBeenCalledWith("");
+		expect(t.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(t.handleShakeCommand).toHaveBeenCalledWith(mode);
 	});
 
@@ -72,10 +72,10 @@ describe("CommandController /shake", () => {
 	it.each([
 		[{ thinkingBlocksDropped: 2, interruptedThinkingNotesDropped: 0 }, "2 thinking blocks"],
 		[{ thinkingBlocksDropped: 0, interruptedThinkingNotesDropped: 1 }, "1 interrupted-thinking note"],
-	])("reports dropping %p and rebuilds the transcript", async (counts, description) => {
+	])("reports dropping %p without replacing the visible transcript", async (counts, description) => {
 		expect(await shakeThinking(counts)).toEqual({
-			redrawn: [1, 1, 1],
-			statuses: [`Dropped ${description} from this session.`],
+			redrawn: [0, 1, 0],
+			statuses: [expect.stringContaining(`Shaken: dropped ${description} from the model context.`)],
 		});
 	});
 

@@ -4,6 +4,9 @@ provider "xiaomi" {
 	default-model "mimo-v2.6-flash"
 	env "XIAOMI_API_KEY"
 	discovery label="Xiaomi"
+	kind-apis {
+		tts "xiaomi-tts"
+	}
 
 	class "mimo" {
 		family "v2" {
@@ -15,12 +18,19 @@ provider "xiaomi" {
 			thinking-mode "effort"
 		}
 	}
-	// residue: taxonomy ranks and exact globs do not isolate these models.
-	models "mimo-v2.5" {
-		allows-synthetic-reasoning-content-for-tool-calls #false
-		reasoning-content-field "reasoning_content"
-		requires-reasoning-content-for-tool-calls #true
-		supports-store #false
-		thinking-format "zai"
+
+	// Discovery drops every -tts row (runtime/behavior.kdl); the plain TTS SKU is
+	// seeded on its own wire. The voice-design/voice-clone SKUs stay out.
+	seed api="xiaomi-tts" base-url="https://api.xiaomimimo.com/v1" bundle="always" {
+		model "mimo-v2.5-tts" name="MiMo V2.5 TTS" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+	}
+	models "mimo-v2.5-tts" {
+		kind "tts"
 	}
 }

@@ -6,14 +6,7 @@ import { initLoaderContext, prepareNativeVersionDir } from "../native/loader-sta
 import packageJson from "../package.json" with { type: "json" };
 import { useTempDirs } from "./helpers/tnatives1";
 
-const ENV_KEYS = [
-	"HOME",
-	"USERPROFILE",
-	"PI_NATIVES_DIR",
-	"XDG_DATA_HOME",
-	"PI_NATIVE_VARIANT",
-	"__PI_NATIVE_VARIANT_CACHE",
-];
+const ENV_KEYS = ["HOME", "USERPROFILE", "PI_NATIVES_DIR", "XDG_DATA_HOME"];
 const tempDir = useTempDirs();
 const versionedDir = () => initLoaderContext({ isCompiledBinary: true }).versionedDir;
 
@@ -35,7 +28,6 @@ describe("native addon directory override", () => {
 		await fs.mkdir(path.join(xdgData, "omp"), { recursive: true });
 		process.env.HOME = home;
 		process.env.USERPROFILE = home;
-		process.env.PI_NATIVE_VARIANT = "baseline";
 		vi.spyOn(os, "homedir").mockReturnValue(home);
 	});
 

@@ -1,10 +1,10 @@
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { extractUriScheme } from "../internal-urls/parse";
 import { type LineRange } from "./line-ranges";
-import { splitPathAndSel, isReadableUrlPath } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import {
 	type DelimitedPathSplitMode,
-	isDelimitedPathSeparator,
+	nextPathSeparator,
 	splitTopLevelDelimitedPath,
 	toPathList,
 } from "../utils/render-utils";
@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 import { glob } from "@oh-my-pi/pi-natives";
+import { msysTmpAlias } from "@oh-my-pi/pi-natives/path";
 import {
 	expandTilde,
 	hasFsCode,
@@ -20,6 +21,7 @@ import {
 	isRecord,
 	isWsl,
 	prompt,
+	splitPathAndSel,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
@@ -164,7 +166,8 @@ function windowsDriveAliasPath(filePath: string): string | undefined {
  * on the same bytes the user meant, in either translation direction:
  *
  * - On native Windows (`win32`), MSYS/WSL mount roots (`/c/...`, `/mnt/c/...`)
- *   map to native drive paths (`C:\...`).
+ *   map to native drive paths (`C:\...`), and `/tmp/...` maps under the system
+ *   temp directory by the shell's own rule (`msysTmpAlias`).
  * - Under WSL, pasted Windows drive paths (`C:\...`, `C:/...`) map to their
  *   `/mnt/<drive>/...` mount so the file resolves on the Linux side instead of
  *   being `path.resolve`d into a nonexistent path under cwd (issue #10426).
@@ -174,7 +177,7 @@ export function normalizeWindowsDriveAliasPath(
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? filePath;
+	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? msysTmpAlias(filePath) ?? filePath;
 	if (isWsl(platform, env)) return windowsPathToWslMount(filePath) ?? filePath;
 	return filePath;
 }
@@ -320,7 +323,7 @@ function assertNotInternalUrl(expanded: string, original: string): void {
 }
 
 /** Whether `filePath` (after `@`/single-slash alias normalization) is a URL of a registered internal scheme. */
-function isInternalUrlPath(filePath: string): boolean {
+export function isInternalUrlPath(filePath: string): boolean {
 	return InternalUrlRouter.instance().canHandle(expandPath(filePath));
 }
 
@@ -630,29 +633,6 @@ export function hasGlobPathChars(filePath: string): boolean {
 
 type PathEntrySplitter = (item: string) => { basePath: string };
 
-function hasTopLevelPathDelimiter(entry: string): boolean {
-	let braceDepth = 0;
-	for (let i = 0; i < entry.length; i++) {
-		const ch = entry[i];
-		if (ch === "\\" && i + 1 < entry.length) {
-			i++;
-			continue;
-		}
-		if (ch === "{") {
-			braceDepth++;
-			continue;
-		}
-		if (ch === "}") {
-			if (braceDepth > 0) braceDepth--;
-			continue;
-		}
-		if (braceDepth === 0 && isDelimitedPathSeparator(ch, "mixed")) {
-			return true;
-		}
-	}
-	return false;
-}
-
 async function delimitedPathPartResolves(entry: string, cwd: string, splitter: PathEntrySplitter): Promise<boolean> {
 	if (isInternalUrlPath(entry)) return true;
 	const peeled = splitPathAndSel(entry).path;
@@ -692,6 +672,17 @@ async function tryDelimitedPathSplit(
 	const parts = rawParts.map(normalizePathLikeInput).filter(part => part.length > 0);
 	if (parts.length === 0) return null;
 	if (parts.length < 2 && rawParts.length === parts.length) return null;
+	// A bare glob fragment always "resolves" (its base is the cwd), so a name
+	// with a space (`notes/*deep research*.md`) would split into globs that
+	// match nothing (issue #12179). A bare glob part splits off only when it
+	// opens with a glob token (`*.ts *.md`); one that opens with literal text
+	// (`research*.md`) is the tail of a spaced name.
+	if (
+		(mode === "whitespace" || mode === "mixed") &&
+		parts.some(part => hasGlobPathChars(part) && !/[/\\]/.test(part) && !/^[*?[{]/.test(part))
+	) {
+		return null;
+	}
 
 	if (requirement !== "none") {
 		const resolved = await Promise.all(parts.map(part => delimitedPathPartResolves(part, cwd, splitter)));
@@ -741,7 +732,7 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 		}
 		if (parsedUrl?.glob !== undefined) {
 			const rawGlobTail = peeledUrl.slice(parsedUrl.basePath.length);
-			if (splitTopLevelDelimitedPath(rawGlobTail, "semicolon").length === 1) {
+			if (nextPathSeparator(rawGlobTail, "semicolon") < 0) {
 				return probeInternalUrlTarget(parsedUrl.basePath, filesystem, true);
 			}
 		}
@@ -767,7 +758,7 @@ export async function splitDelimitedPathEntry(
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
-	if (!hasTopLevelPathDelimiter(normalizedEntry)) return null;
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
 	const splitter = options.splitter ?? parseSearchPath;
 	if (options.routedUrlPredicate?.(normalizedEntry)) {
 		const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none");
@@ -1435,6 +1426,11 @@ export interface ResolvedExternalSearchUrl {
 }
 
 export interface ToolScopeOptions {
+	/**
+	 * Scope entries, already split by {@link expandDelimitedPathEntries}. They are
+	 * not split again: a part of a `;` list must stay whole, or a missing
+	 * `notes/ a.md` would turn into `notes/` + `a.md` once both exist (issue #23568).
+	 */
 	rawPaths: string[];
 	cwd: string;
 	/** Verb used in the "Cannot {action} …" errors for unreachable internal URLs and external URLs. */
@@ -1493,11 +1489,7 @@ export function searchPathTier(args: unknown): ToolTier {
  */
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction } = opts;
-	const normalizedRawPaths = inputs.map(normalizePathLikeInput);
-	if (normalizedRawPaths.some(rawPath => rawPath.length === 0)) {
-		throw new ToolError("Search scope entries must be non-empty paths or globs");
-	}
-	const rawPaths = await expandDelimitedPathEntries(normalizedRawPaths, cwd);
+	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("Search scope entries must be non-empty paths or globs");
 	}

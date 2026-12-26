@@ -7,7 +7,6 @@ import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { BunPlugin } from "bun";
 import { getTemplate } from "../src/export/html/index";
 import viewerAsset from "../src/export/html/viewer.generated.json" with { type: "json" };
-import { ensureDevelopmentViewer } from "./fixtures/development-export-viewer";
 
 const bundleDistUrl = new URL("../scripts/bundle-dist.ts", import.meta.url).href;
 const probePath = path.resolve(import.meta.dir, "fixtures", "html-export-template-probe.ts");
@@ -72,7 +71,6 @@ async function bundleProbe(outdir: string, define?: Record<string, string>): Pro
 const bundledDefine = { "process.env.PI_BUNDLED": '"true"' };
 
 beforeAll(async () => {
-	await ensureDevelopmentViewer();
 	await fs.mkdir(unrelatedCwd);
 	bundlePath = await bundleProbe(bundleDir, bundledDefine);
 	const compiled = await Bun.build({

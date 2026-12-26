@@ -13,12 +13,15 @@ afterEach(async () => {
 
 /** A controller over `phases` whose session cwd is a fresh temp dir. */
 function setup(phases: TodoPhase[] = []) {
-	const dir = TempDir.createSync("@omp-todo-");
+	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
+	const sessionManager = { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() };
+	const session = { getTodoPhases: () => phases, commitTodoPhases: vi.fn(), sessionManager };
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
-		session: { getTodoPhases: () => phases, commitTodoPhases: vi.fn() },
-		sessionManager: { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() },
+		session,
+		viewSession: session,
+		sessionManager,
 		setTodos: vi.fn(),
 		showError: vi.fn(),
 		showStatus: vi.fn(),
@@ -43,7 +46,6 @@ describe("TodoCommandController", () => {
 		const target = dir.join(file);
 		await run(quoted ? `export "${target}"` : "export");
 		expect(await Bun.file(target).text()).toBe("# Work\n- [ ] Ship it\n");
-		expect(ctx.showStatus).toHaveBeenCalledWith(`Wrote todos to ${target}`);
 		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 

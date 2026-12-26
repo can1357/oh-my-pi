@@ -40,6 +40,8 @@ export interface SelectSheetProps {
 	readonly icon?: string;
 	readonly noun?: string;
 	readonly layout?: TspPickerProps["layout"];
+	/** Where Tern places the sheet (default: centered). */
+	readonly anchor?: TspPickerProps["anchor"];
 	readonly items: Reactive<readonly TspPickerItem[]>;
 	readonly empty?: string;
 	/** Items in use; the first is selected at open (default: the first item). */
@@ -57,6 +59,8 @@ export interface SelectSheetProps {
 	readonly cursor?: Reactive<number>;
 	readonly term?: Reactive<PickerTerm>;
 	onPick(id: string): void;
+	/** Treat the legacy `cancel` action as `close` (default: true). */
+	readonly acceptCancelAction?: boolean;
 	onCancel(): void;
 	onHighlight?(id: string): void;
 	onAction?(act: string): void;
@@ -82,6 +86,7 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 				noun={props.noun ?? "options"}
 				size="md"
 				layout={props.layout ?? "rows"}
+				anchor={props.anchor}
 				preview="none"
 				query={() => (props.query === undefined ? null : read(props.query))}
 				cursor={() => (props.query === undefined ? undefined : (read(props.cursor) ?? 0))}
@@ -104,7 +109,7 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 					props.onPick(id);
 				}}
 				onAction={act => {
-					if (act === "close" || act === "cancel") props.onCancel();
+					if (act === "close" || (act === "cancel" && props.acceptCancelAction !== false)) props.onCancel();
 					else if (act === "confirm") {
 						const id = selected();
 						if (id !== null) props.onPick(id);

@@ -482,6 +482,52 @@ async function readDirectoryRecords(
 	return records;
 }
 
+/** The SUSP skip length announced by the root's `.` record, the first record of the root directory. */
+function rootSuspSkip(records: readonly IsoRecord[]): number | undefined {
+	const first = records[0];
+	return first && first.identifier.byteLength === 1 && first.identifier[0] === 0 ? findSuspSkip(first) : undefined;
+}
+
+/**
+ * The normalized archive path of member `rawName` under `parentPath`, with name and path held to the
+ * path-length limit; undefined when it normalizes away.
+ */
+function memberPath(parentPath: string, rawName: string, limits: ArchiveLimits): string | undefined {
+	assertArchivePathBytes(Buffer.byteLength(rawName, "utf-8"), "member name", limits.maxPathBytes);
+	const normalizedPath = normalizeArchiveEntryPath(parentPath ? `${parentPath}/${rawName}` : rawName);
+	if (!normalizedPath) return undefined;
+	assertArchivePathBytes(Buffer.byteLength(normalizedPath, "utf-8"), "member path", limits.maxPathBytes);
+	return normalizedPath;
+}
+
+/** Record a Rock Ridge symlink at `entryPath`; relative targets resolve against its directory. */
+function addSymlinkEntry(
+	entries: Map<string, ArchiveIndexEntry>,
+	entryPath: string,
+	symlink: string,
+	record: IsoRecord,
+	mode: number | undefined,
+	limits: ArchiveLimits,
+): void {
+	assertArchivePathBytes(Buffer.byteLength(symlink, "utf-8"), "link target", limits.maxPathBytes);
+	const targetPath = path.posix.isAbsolute(symlink)
+		? undefined
+		: normalizeArchiveLookupPath(path.posix.join(path.posix.dirname(entryPath), symlink));
+	upsertArchiveEntry(entries, {
+		path: entryPath,
+		isDirectory: false,
+		size: 0,
+		mtimeMs: record.mtimeMs,
+		mode,
+		storage: {
+			type: "link",
+			targetPath: targetPath ?? symlink,
+			resolveTarget: targetPath !== undefined,
+		},
+	});
+	assertEntryCount(entries.size, limits);
+}
+
 async function mergeRockRidgeMetadata(
 	source: ByteSource,
 	root: IsoRecord,
@@ -506,44 +552,21 @@ async function mergeRockRidgeMetadata(
 			throw invalidIso(`directory hierarchy exceeds ${MAX_DIRECTORY_DEPTH} levels`);
 		}
 		const records = await readDirectoryRecords(source, directory.record, blockSize, budget, limits);
-		if (
-			directory.depth === 0 &&
-			records.length > 0 &&
-			records[0]!.identifier.byteLength === 1 &&
-			records[0]!.identifier[0] === 0
-		) {
-			suspSkip = findSuspSkip(records[0]!);
-		}
+		if (directory.depth === 0) suspSkip = rootSuspSkip(records);
 		for (const record of records) {
 			if (record.identifier.byteLength === 1 && (record.identifier[0] === 0 || record.identifier[0] === 1)) continue;
 			const susp = await parseSusp(record, suspSkip, source, blockSize, budget, limits);
 			if (susp.relocation) {
 				throw new ArchiveError(`Unsupported Rock Ridge relocated directory (${susp.relocation})`);
 			}
-			const rawName = susp.name ?? decodeIdentifier(record.identifier, false);
-			assertArchivePathBytes(Buffer.byteLength(rawName, "utf-8"), "member name", limits.maxPathBytes);
-			const rawPath = directory.parentPath ? `${directory.parentPath}/${rawName}` : rawName;
-			const normalizedPath = normalizeArchiveEntryPath(rawPath);
+			const normalizedPath = memberPath(
+				directory.parentPath,
+				susp.name ?? decodeIdentifier(record.identifier, false),
+				limits,
+			);
 			if (!normalizedPath) continue;
-			assertArchivePathBytes(Buffer.byteLength(normalizedPath, "utf-8"), "member path", limits.maxPathBytes);
 			if (susp.symlink !== undefined) {
-				assertArchivePathBytes(Buffer.byteLength(susp.symlink, "utf-8"), "link target", limits.maxPathBytes);
-				const targetPath = path.posix.isAbsolute(susp.symlink)
-					? undefined
-					: normalizeArchiveLookupPath(path.posix.join(path.posix.dirname(normalizedPath), susp.symlink));
-				upsertArchiveEntry(entries, {
-					path: normalizedPath,
-					isDirectory: false,
-					size: 0,
-					mtimeMs: record.mtimeMs,
-					mode: susp.mode,
-					storage: {
-						type: "link",
-						targetPath: targetPath ?? susp.symlink,
-						resolveTarget: targetPath !== undefined,
-					},
-				});
-				assertEntryCount(entries.size, limits);
+				addSymlinkEntry(entries, normalizedPath, susp.symlink, record, susp.mode, limits);
 				continue;
 			}
 			const existing = entries.get(normalizedPath);
@@ -578,14 +601,7 @@ async function readIsoImpl(source: ByteSource, options: Parameters<FormatReader>
 		if (directory.depth > MAX_DIRECTORY_DEPTH)
 			throw invalidIso(`directory hierarchy exceeds ${MAX_DIRECTORY_DEPTH} levels`);
 		const records = await readDirectoryRecords(source, directory.record, volume.blockSize, budget, options.limits);
-		if (
-			directory.depth === 0 &&
-			records.length > 0 &&
-			records[0]!.identifier.byteLength === 1 &&
-			records[0]!.identifier[0] === 0
-		) {
-			suspSkip = findSuspSkip(records[0]!);
-		}
+		if (directory.depth === 0) suspSkip = rootSuspSkip(records);
 		for (let index = 0; index < records.length;) {
 			const record = records[index]!;
 			if (record.identifier.byteLength === 1 && (record.identifier[0] === 0 || record.identifier[0] === 1)) {
@@ -613,35 +629,15 @@ async function readIsoImpl(source: ByteSource, options: Parameters<FormatReader>
 			if (susp.relocation) {
 				throw new ArchiveError(`Unsupported Rock Ridge relocated directory (${susp.relocation})`);
 			}
-			const rawName = susp.name ?? decodeIdentifier(record.identifier, volume.joliet);
-			assertArchivePathBytes(Buffer.byteLength(rawName, "utf-8"), "member name", options.limits.maxPathBytes);
-			const rawPath = directory.parentPath ? `${directory.parentPath}/${rawName}` : rawName;
-			const normalizedPath = normalizeArchiveEntryPath(rawPath);
+			const normalizedPath = memberPath(
+				directory.parentPath,
+				susp.name ?? decodeIdentifier(record.identifier, volume.joliet),
+				options.limits,
+			);
 			if (!normalizedPath) continue;
-			assertArchivePathBytes(Buffer.byteLength(normalizedPath, "utf-8"), "member path", options.limits.maxPathBytes);
 			const isDirectory = (record.flags & 0x02) !== 0;
 			if (susp.symlink !== undefined) {
-				assertArchivePathBytes(
-					Buffer.byteLength(susp.symlink, "utf-8"),
-					"link target",
-					options.limits.maxPathBytes,
-				);
-				const targetPath = path.posix.isAbsolute(susp.symlink)
-					? undefined
-					: normalizeArchiveLookupPath(path.posix.join(path.posix.dirname(normalizedPath), susp.symlink));
-				upsertArchiveEntry(entries, {
-					path: normalizedPath,
-					isDirectory: false,
-					size: 0,
-					mtimeMs: record.mtimeMs,
-					mode: susp.mode,
-					storage: {
-						type: "link",
-						targetPath: targetPath ?? susp.symlink,
-						resolveTarget: targetPath !== undefined,
-					},
-				});
-				assertEntryCount(entries.size, options.limits);
+				addSymlinkEntry(entries, normalizedPath, susp.symlink, record, susp.mode, options.limits);
 				continue;
 			}
 			if (isDirectory) {

@@ -21,7 +21,7 @@ use std::{
 	},
 };
 
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use grep_cli::DecompressionMatcher;
 use grep_matcher::{Captures, LineTerminator, Matcher};
 use omp_xfs::grep::pcre::{RegexMatcher as PcreMatcher, RegexMatcherBuilder as PcreMatcherBuilder};
@@ -2276,10 +2276,107 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 	exit_status(opts.quiet, any_match, had_error)
 }
 
+/// GNU grep's valueless short flags: how a grep user reads the tail of `-rn`.
+const GREP_FLAGS: &[u8] = b"abcEFGHhIiLlnoPqRrsTUuVvwxyZz";
+
+/// The letters of a short-option word (`-rn` → `rn`); `None` for long
+/// options, `--`, `-` and operands.
+fn short_flags(word: &OsStr) -> Option<&[u8]> {
+	let flags = word.as_encoded_bytes().strip_prefix(b"-")?;
+	flags.first().is_some_and(|&first| first != b'-').then_some(flags)
+}
+
+/// Refuses `-r` clustered the way grep spells recursion (`-rn`, `-nr`).
+/// ripgrep reads `-r` as `--replace`, so `rg -rn pat` prints every match as
+/// `n` and `rg -nr pat dir` replaces with `pat` and searches for `dir`, both
+/// without complaint. `-r` as a word of its own, `--replace`, and a clustered
+/// `-r` whose replacement holds a `$` capture reference keep ripgrep's reading.
+///
+/// # Errors
+/// The diagnostic for the first grep-style cluster in `argv`.
+fn refuse_grep_recursion(argv: &[OsString]) -> Result<(), String> {
+	// Most calls cluster no `r`; they skip building the parser.
+	if !argv
+		.iter()
+		.skip(1)
+		.filter_map(|word| short_flags(word))
+		.any(|flags| flags.contains(&b'r'))
+	{
+		return Ok(());
+	}
+	let command = Rg::command();
+	let valued = || {
+		command
+			.get_arguments()
+			.filter(|arg| arg.get_action().takes_values())
+	};
+	let mut words = argv.iter().skip(1);
+	while let Some(word) = words.next() {
+		let bytes = word.as_encoded_bytes();
+		if bytes == b"--" {
+			break;
+		}
+		if let Some(long) = bytes.strip_prefix(b"--") {
+			// A value of its own may look like `-rn` (`--regexp -rn`).
+			let named = |arg: &clap::Arg| {
+				arg.get_long()
+					.into_iter()
+					.chain(arg.get_all_aliases().unwrap_or_default())
+					.any(|name| name.as_bytes() == long)
+			};
+			if !long.contains(&b'=') && valued().any(named) {
+				words.next();
+			}
+			continue;
+		}
+		let Some(flags) = short_flags(word) else {
+			continue;
+		};
+		let Some(at) = flags
+			.iter()
+			.position(|&flag| valued().any(|arg| arg.get_short() == Some(char::from(flag))))
+		else {
+			continue;
+		};
+		let attached = &flags[at + 1..];
+		let value = if attached.is_empty() {
+			words.next().map(|next| next.as_encoded_bytes())
+		} else {
+			Some(attached)
+		};
+		let Some(value) = value.filter(|_| flags[at] == b'r') else {
+			continue;
+		};
+		let grep_recursion = if attached.is_empty() {
+			// `-nr pat dir`: the next word was meant as the pattern.
+			at > 0 && !value.contains(&b'$')
+		} else {
+			// `-rn`: the rest of the cluster was meant as more flags.
+			value.iter().all(|flag| GREP_FLAGS.contains(flag))
+		};
+		if grep_recursion {
+			return Err(format!(
+				"{}: -r is --replace (here replacing each match with {:?}), not grep's recursive \
+				 flag; rg already searches directories recursively.\n\
+				 Drop the r, or give a replacement as a word of its own: -r TEXT or --replace=TEXT.",
+				word.display(),
+				String::from_utf8_lossy(value),
+			));
+		}
+	}
+	Ok(())
+}
+
 impl AsyncUtility for Rg {
 	const NAME: &'static str = "rg";
 	const USAGE_ERROR: u8 = 2;
 	const CHECKS_STDOUT_PATH: bool = true;
+
+	/// Refuses grep's `-rn`; see [`refuse_grep_recursion`].
+	fn rewrite_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, String> {
+		refuse_grep_recursion(&argv)?;
+		Ok(argv)
+	}
 
 	async fn run(self, host: &mut Host) -> i32 {
 		let cli = self;
@@ -2384,6 +2481,42 @@ mod tests {
 		let (code, out, err) = run(&["--max-depth", "3", "needle", "/"], "").await;
 		assert_eq!((code, out.as_str()), (2, ""));
 		assert!(err.starts_with("rg: refusing") && err.contains("--allow-root"), "stderr: {err}");
+	}
+
+	/// Failure mode: grep's `rg -rn pat` printed every match as `n`, and
+	/// `rg -nr pat dir` searched for `dir` with `pat` as the replacement, both
+	/// exiting 0.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn refuses_grep_style_recursive_clusters() {
+		for (args, word, replacement) in [
+			(&["-rn", "hit", "-"][..], "-rn", "\"n\""),
+			(&["-ril", "hit", "-"], "-ril", "\"il\""),
+			(&["-nr", "hit", "-"], "-nr", "\"hit\""),
+		] {
+			let (code, out, err) = run(args, "hit\n").await;
+			assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+			assert!(
+				err.starts_with(&format!("rg: {word}: -r is --replace")) && err.contains(replacement),
+				"{args:?}: {err}"
+			);
+		}
+	}
+
+	/// `-r` on its own, a `$` capture reference, and values that only look
+	/// like `-rn` keep ripgrep's `--replace` reading.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn keeps_ripgrep_replace_spellings() {
+		for (args, want) in [
+			(&["-r", "n", "hit", "-"][..], "n\n"),
+			(&["-nr", "$1", "h(i)t", "-"], "1:i\n"),
+			(&["-r$1", "h(i)t", "-"], "i\n"),
+			(&["-e", "-rn", "-"], "a -rn\n"),
+			(&["--regexp", "-rn", "-"], "a -rn\n"),
+			(&["-F", "--", "-rn", "-"], "a -rn\n"),
+		] {
+			let (code, out, err) = run(args, "hit\na -rn\n").await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
+		}
 	}
 
 	fn anchored_glob_tree() -> tempfile::TempDir {

@@ -69,11 +69,14 @@ export function terminalCapabilities(overrides: Partial<TerminalCapabilities> = 
 		background: null,
 		dark: true,
 		cell: null,
+		cellAspect: null,
 		multiplexer: null,
 		textSizing: false,
 		tsp: false,
 		emoji: { vs16Wide: false, bareFits: false },
 		styledUnderlines: false,
+		italics: true,
+		glyphs: false,
 		...overrides,
 	};
 }

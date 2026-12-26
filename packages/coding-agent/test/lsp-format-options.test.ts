@@ -59,7 +59,7 @@ describe("resolveFormatOptions", () => {
 	const previousProjectDir = getProjectDir();
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@pi-coding-agent-format-options-");
+		tmp = TempDir.createSync("pi-coding-agent-format-options-");
 		setProjectDir(tmp.path());
 	});
 

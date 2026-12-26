@@ -1,10 +1,11 @@
 /** The 44px header: mark, session switcher, New chat and the More menu. */
 import { OmpMark } from "@oh-my-pi/collab-web/src/components/shell/OmpMark";
+import { formatCompactAge } from "@oh-my-pi/pi-utils/format";
 import { Check, ChevronDown, Ellipsis, FolderPlus, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { PanelCollabHost, PanelPastSession, RpcSessionInfo } from "../messages";
 import { pastTitle } from "./tab-context";
-import { IconButton, Menu, type MenuEntry, useEscape, useOutsidePress } from "./ui";
+import { IconButton, Menu, type MenuEntry, useEscape, useFocusReturn, useOutsidePress } from "./ui";
 
 /** Which session the panel is showing, in the switcher's terms. */
 export type Attached = { kind: "collab"; instanceId: string } | { kind: "rpc"; sessionKey: string };
@@ -19,13 +20,9 @@ function basename(path: string): string {
 
 /** How long ago a past chat was last active: “now”, “12m”, “3h”, “4d”, else its date. */
 function age(at: number): string {
-	const minutes = Math.floor((Date.now() - at) / 60_000);
-	if (minutes < 1) return "now";
-	if (minutes < 60) return `${minutes}m`;
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return `${hours}h`;
-	const days = Math.floor(hours / 24);
-	if (days < 7) return `${days}d`;
+	const seconds = Math.floor((Date.now() - at) / 1000);
+	if (seconds < 60) return "now";
+	if (seconds < 7 * 86_400) return formatCompactAge(seconds);
 	return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
@@ -57,8 +54,14 @@ function SessionSwitcher(props: {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const inputRef = useRef<HTMLInputElement | null>(null);
 	const [cwd, setCwd] = useState(props.defaultCwd);
+	const focusReturn = useFocusReturn();
 	useEscape(true, props.onClose);
-	useOutsidePress(rootRef, true, props.onClose);
+	/** Close without handing focus back to the switcher button: a press outside or the chosen chat's composer takes it. */
+	const leave = (): void => {
+		focusReturn.suppress();
+		props.onClose();
+	};
+	useOutsidePress(rootRef, true, leave);
 
 	const rows = useMemo((): SwitcherRow[] => {
 		const hosts = [...props.hosts].sort((a, b) => b.startedAt - a.startedAt);
@@ -90,6 +93,7 @@ function SessionSwitcher(props: {
 	);
 
 	useEffect(() => {
+		focusReturn.capture();
 		rootRef.current?.focus();
 	}, []);
 
@@ -108,15 +112,15 @@ function SessionSwitcher(props: {
 				props.onResume(row.past);
 				break;
 			case "new":
-				if (document.activeElement === inputRef.current) props.onNewIn(cwd.trim() || props.defaultCwd);
-				else {
+				if (document.activeElement !== inputRef.current) {
 					inputRef.current?.focus();
 					inputRef.current?.select();
 					return;
 				}
+				props.onNewIn(cwd.trim() || props.defaultCwd);
 				break;
 		}
-		props.onClose();
+		leave();
 	};
 
 	const hosts = rows.filter(row => row.kind === "host");
@@ -205,7 +209,7 @@ function SessionSwitcher(props: {
 					className="sh-btn sh-btn-primary pn-btn pn-btn--small"
 					onClick={() => {
 						props.onNewIn(cwd.trim() || props.defaultCwd);
-						props.onClose();
+						leave();
 					}}
 				>
 					Start

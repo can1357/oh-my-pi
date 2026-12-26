@@ -26,7 +26,7 @@ describe("MCP lost remote server", () => {
 	});
 
 	async function connected() {
-		dir = TempDir.createSync("@omp-mcp-lost-remote-");
+		dir = TempDir.createSync("omp-mcp-lost-remote-");
 		flaky = startFlakyHttpMcpServer();
 		manager = new MCPManager(dir.path());
 		const statuses: McpConnectionStatusEvent["type"][] = [];

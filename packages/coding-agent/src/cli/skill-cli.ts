@@ -440,12 +440,12 @@ const HANDLERS = {
 			sort: flags.sort ?? "relevance",
 			json: flags.json === true,
 		}),
-	list: ({ args, cwd, flags }) => handleSkillList(args, cwd, flags.json === true),
 	info: async ({ args, flags }) =>
 		showSkillInfo({
 			spec: requireArg(args[0], "usage: omp skill info <@scope/name[@version]>"),
 			json: flags.json === true,
 		}),
+	list: ({ args, cwd, flags }) => handleSkillList(args, cwd, flags.json === true),
 } satisfies Record<string, (cmd: SkillInvocation) => Promise<number>>;
 
 export type SkillAction = keyof typeof HANDLERS;

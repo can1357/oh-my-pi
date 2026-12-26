@@ -13,8 +13,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { isOsJunkName } from "../../os-junk";
 import { subsequenceMatch } from "../../tokens";
 import {
+	bestMatchTier,
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
@@ -211,7 +213,7 @@ export class FilesMentionSource implements MentionSource {
 			const entries: { name: string; isDirectory: boolean }[] = [];
 			const symlinks: fs.Dirent[] = [];
 			for (const entry of raw) {
-				if (entry.name === ".git") continue;
+				if (entry.name === ".git" || isOsJunkName(entry.name)) continue;
 				if (entry.isSymbolicLink()) symlinks.push(entry);
 				else entries.push({ name: entry.name, isDirectory: entry.isDirectory() });
 			}
@@ -315,9 +317,10 @@ export class FilesMentionSource implements MentionSource {
 			for (const relPath of prioritized) {
 				const normalized = relPath.replaceAll("\\", "/");
 				if (seen.has(normalized)) continue;
+				const baseName = path.posix.basename(normalized);
+				if (isOsJunkName(baseName)) continue;
 				if (lowerQuery && !subsequenceMatch(lowerQuery, normalized.toLowerCase())) continue;
 				seen.add(normalized);
-				const baseName = path.posix.basename(normalized);
 				items.push(
 					buildFileItem(normalized, {
 						isDirectory: false,
@@ -380,7 +383,7 @@ export class FilesMentionSource implements MentionSource {
 		}
 
 		items.sort((a, b) => a.tier - b.tier);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		const needsAsync = trimmed.length > 0 || cachedDir === undefined || Date.now() - cachedDir.at >= DIR_CACHE_TTL_MS;
 
 		return {
@@ -428,10 +431,7 @@ export class FilesMentionSource implements MentionSource {
 				merged.push(item);
 				if (merged.length >= MAX_DIR_ITEMS) break;
 			}
-			const bestTier = merged.reduce<MatchTier>(
-				(best, item) => (item.tier < best ? item.tier : best),
-				MATCH_TIER.None,
-			);
+			const bestTier = bestMatchTier(merged);
 			return {
 				category: "files",
 				items: merged,
@@ -493,7 +493,7 @@ export class FilesMentionSource implements MentionSource {
 					onPartial({
 						category: "files",
 						items: interim,
-						bestTier: interim.reduce<MatchTier>((b, i) => (i.tier < b ? i.tier : b), MATCH_TIER.None),
+						bestTier: bestMatchTier(interim),
 						total: interim.length,
 						loading: true,
 						available: true,
@@ -551,7 +551,7 @@ export class FilesMentionSource implements MentionSource {
 			return aBoost - bBoost;
 		});
 
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		return {
 			category: "files",
 			items,

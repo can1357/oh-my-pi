@@ -33,7 +33,7 @@ function writeSourceSession(dir: string): string {
 
 /** Run the root command as an interactive launch, recording which session-resolution side channels it touched. */
 async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; touched: string[] }> {
-	using authDir = TempDir.createSync("@omp-goal-auth-");
+	using authDir = TempDir.createSync("omp-goal-auth-");
 	const authStorage = await AuthStorage.create(path.join(authDir.path(), "auth.db"));
 	const touched: string[] = [];
 	const parsed = { ...parseArgs(rawArgs), noExtensions: true, noSkills: true, noRules: true, noLsp: true };
@@ -92,7 +92,7 @@ describe("--goal launch option", () => {
 	});
 
 	it("rejects a non-interactive fork before writing the forked session", async () => {
-		using dir = TempDir.createSync("@omp-goal-fork-print-");
+		using dir = TempDir.createSync("omp-goal-fork-print-");
 		const source = writeSourceSession(dir.path());
 		const result = await launch(
 			["--no-extensions", "--session-dir", dir.path(), "--fork", source, "-p", "--goal", "do thing"],
@@ -104,7 +104,7 @@ describe("--goal launch option", () => {
 	}, 30_000);
 
 	it("rejects resume, fork, and import shapes before session resolution acts on them", async () => {
-		using dir = TempDir.createSync("@omp-goal-fork-tty-");
+		using dir = TempDir.createSync("omp-goal-fork-tty-");
 		const source = writeSourceSession(dir.path());
 		for (const shape of [
 			["--fork", source],
@@ -113,6 +113,7 @@ describe("--goal launch option", () => {
 			["--continue"],
 			["--from-claude"],
 			["--from-codex"],
+			["--from-agy"],
 		]) {
 			const { thrown, touched } = await launchInteractive(["--session-dir", dir.path(), ...shape, "--goal", "x"]);
 			expect(thrown, shape.join(" ")).toBeInstanceOf(CliUsageError);
@@ -138,7 +139,7 @@ describe("--goal launch option", () => {
 	});
 
 	it("starts a fresh goal instead of implicitly resuming a previous transcript", async () => {
-		using dir = TempDir.createSync("@omp-goal-resume-");
+		using dir = TempDir.createSync("omp-goal-resume-");
 		const previous = SessionManager.inMemory();
 		previous.appendMessage({ role: "user", content: "Earlier conversation", timestamp: Date.now() });
 		const resume = vi.spyOn(SessionManager, "continueRecent").mockResolvedValue(previous);

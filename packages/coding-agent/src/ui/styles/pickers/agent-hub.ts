@@ -16,9 +16,9 @@
  */
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { definePickerLook, PICKER_HOVER, pickerState, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { definePickerLook, PICKER_HOVER, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { pickerStep } from "@oh-my-pi/pi-tui/term/widgets/picker";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -216,13 +216,14 @@ export function recentActivityRow(theme: Theme, line: HubRecentLine, width: numb
 	return `${prefix}${oneLine(line.summary, Math.max(1, width - visibleWidth(prefix)))}`;
 }
 
-/** `claude-haiku ◒ high`, a fallback led by `fallback →`. */
+/** `claude-haiku ◒ high`, a fallback led by `fallback →`, a pick yet to answer trailed by `(was <served>)`. */
 function modelBadge(pen: Pen, model: HubModel | undefined): string | undefined {
 	if (!model) return undefined;
 	const { theme } = pen;
 	let text = theme.fg("muted", model.text);
 	if (model.level)
 		text += ` ${theme.fg(model.levelColor ?? "thinkingOff", pen.glyph(`thinking.${model.level}`) || model.level)}`;
+	if (model.was !== undefined) text += ` ${theme.fg("dim", `(was ${model.was})`)}`;
 	return model.fallback ? `${theme.fg("warning", "fallback →")} ${text}` : text;
 }
 
@@ -786,12 +787,12 @@ definePickerLook("omp.hub", (node, cx: PaintContext) => {
 
 /** The hovered roster entry (terminal pointer state). */
 function hover(node: UiNode) {
-	return pickerState<string | null>(node, PICKER_HOVER, () => null);
+	return nodeState<string | null>(node, PICKER_HOVER, () => null);
 }
 
 /** The inspector's scroll: rows scrolled for the agent it was scrolled on (another agent starts at the top). */
 function detailScroll(node: UiNode) {
-	return pickerState<{ agent?: string; offset: number }>(node, "hub.detailScroll", () => ({ offset: 0 }));
+	return nodeState<{ agent?: string; offset: number }>(node, "hub.detailScroll", () => ({ offset: 0 }));
 }
 
 /** How far the inspector scrolled as last painted (PgDn stops there). */

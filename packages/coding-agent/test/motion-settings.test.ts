@@ -40,7 +40,7 @@ describe("tui.motion", () => {
 	});
 
 	it("rejects out-of-range file settings", async () => {
-		using dir = TempDir.createSync("@omp-motion-");
+		using dir = TempDir.createSync("omp-motion-");
 		const config = dir.join("overlay.yml");
 		for (const [tui, message] of [
 			[{ spinnerInterval: 10 }, "Spinner interval"],

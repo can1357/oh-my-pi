@@ -1215,6 +1215,7 @@ export interface ChatMessagePrompt extends ProtoMessage {
 	geminiThoughtSignature: Uint8Array;
 	signatureType: string;
 	phase: string;
+	signatureModelUid: string;
 }
 
 export const ChatMessagePromptSchema: MessageCodec<ChatMessagePrompt> = pb<ChatMessagePrompt>("exa.chat_pb.ChatMessagePrompt", [
@@ -1237,6 +1238,7 @@ export const ChatMessagePromptSchema: MessageCodec<ChatMessagePrompt> = pb<ChatM
 	{ no: 17, name: "geminiThoughtSignature", kind: "bytes" },
 	{ no: 18, name: "signatureType", kind: "string" },
 	{ no: 19, name: "phase", kind: "string" },
+	{ no: 22, name: "signatureModelUid", kind: "string" },
 ]);
 
 /** Devin message exa.codeium_common_pb.ChatToolCall. */
@@ -2299,6 +2301,9 @@ export interface PlanStatus extends ProtoMessage {
 	overageBalanceMicros: bigint;
 	dailyQuotaResetAtUnix: bigint;
 	weeklyQuotaResetAtUnix: bigint;
+	acuConsumed: number;
+	acuLimit: number;
+	primaryAcuLimit: number;
 }
 
 export const PlanStatusSchema: MessageCodec<PlanStatus> = pb<PlanStatus>("exa.codeium_common_pb.PlanStatus", [
@@ -2320,6 +2325,9 @@ export const PlanStatusSchema: MessageCodec<PlanStatus> = pb<PlanStatus>("exa.co
 	{ no: 16, name: "overageBalanceMicros", kind: "int64" },
 	{ no: 17, name: "dailyQuotaResetAtUnix", kind: "int64" },
 	{ no: 18, name: "weeklyQuotaResetAtUnix", kind: "int64" },
+	{ no: 19, name: "acuConsumed", kind: "double" },
+	{ no: 20, name: "acuLimit", kind: "double" },
+	{ no: 23, name: "primaryAcuLimit", kind: "double" },
 ]);
 
 /** Devin message exa.codeium_common_pb.PromoStatus. */

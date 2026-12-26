@@ -16,12 +16,12 @@
  * itself stays credential-free.
  */
 import * as os from "node:os";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
 import type {
 	Api,
-	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
@@ -37,6 +37,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { createInitialAssistantMessage } from "./assistant-stream";
 
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";
 const PI_NATIVE_STREAM_FIRST_EVENT_TIMEOUT_ERROR = "pi-native stream timed out while waiting for the first event";
@@ -51,8 +52,10 @@ function isPiNativeProgressEvent(event: unknown): boolean {
  * other key, so sending server-tier values (callbacks, `providerOptions`, the
  * fallback-credit replay body) only inflates the request. `apiKey` is server
  * tier too: the client's is the gateway bearer, sent in `Authorization`.
+ * `maxTokens` stays home for a model that cannot take an output cap: a strict
+ * gateway answers 400 to it.
  */
-function buildWireOptions(options: SimpleStreamOptions | undefined): Record<string, unknown> {
+function buildWireOptions(model: Model<Api>, options: SimpleStreamOptions | undefined): Record<string, unknown> {
 	if (!options) return {};
 	const wire: Record<string, unknown> = {};
 	for (const k in options) {
@@ -60,6 +63,7 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 		const v: unknown = Reflect.get(options, k);
 		if (v !== undefined) wire[k] = v;
 	}
+	if (wire.maxTokens !== undefined && !supportsOutputTokenLimit(model)) delete wire.maxTokens;
 	return wire;
 }
 
@@ -105,6 +109,14 @@ function resolveStreamUrl(model: Model<Api>): string {
 		);
 	}
 	return `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`;
+}
+
+/**
+ * The delta tunnel of the gateway a pi-native model streams through (`GET /v1/tunnel`), which carries
+ * its `/v1/pi/stream` turns when the request asks for it; undefined without a `baseUrl`.
+ */
+export function piNativeTunnelUrl(model: Model<Api>): string | undefined {
+	return model.baseUrl ? `${model.baseUrl.replace(/\/+$/, "")}/v1/tunnel` : undefined;
 }
 
 function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
@@ -184,7 +196,7 @@ export function streamPiNative<TApi extends Api>(
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
 				context,
-				options: buildWireOptions(options),
+				options: buildWireOptions(model as Model<Api>, options),
 				stream: true,
 			});
 
@@ -256,7 +268,7 @@ export function streamPiNative<TApi extends Api>(
 
 			if (!sawTerminal) {
 				const aborted = abortTracker.wasCallerAbort();
-				const partial = makeSyntheticAssistant(model as Model<Api>);
+				const partial = createInitialAssistantMessage(model.api, model.provider, model.id);
 				if (aborted) {
 					partial.stopReason = "aborted";
 					partial.errorMessage = "stream closed without terminal event";
@@ -306,28 +318,8 @@ function isGatewayFailureFrame(frame: PiNativeWireEvent): frame is GatewayFailur
 
 /** Canonical `error` event for a {@link GatewayFailureFrame}, attributed to the requested model. */
 function gatewayFailureEvent(model: Model<Api>, frame: GatewayFailureFrame): AssistantMessageEvent {
-	const error = makeSyntheticAssistant(model);
+	const error = createInitialAssistantMessage(model.api, model.provider, model.id);
 	error.stopReason = "error";
 	error.errorMessage = frame.errorMessage || "auth-gateway stream failed";
 	return { type: "error", reason: "error", error };
-}
-
-function makeSyntheticAssistant(model: Model<Api>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
 }

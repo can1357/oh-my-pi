@@ -54,7 +54,7 @@ function warnBiomeOnce(key: string, message: string, meta: Record<string, unknow
 
 /** Biome CLI-based linter client: parses `--reporter=json` output into LSP diagnostics. */
 export class BiomeClient implements LinterClient {
-	#command: string;
+	#config: ServerConfig;
 	#cwd: string;
 
 	static create(config: ServerConfig, cwd: string): LinterClient {
@@ -62,7 +62,7 @@ export class BiomeClient implements LinterClient {
 	}
 
 	constructor(config: ServerConfig, cwd: string) {
-		this.#command = config.resolvedCommand ?? "biome";
+		this.#config = config;
 		this.#cwd = cwd;
 	}
 
@@ -70,12 +70,21 @@ export class BiomeClient implements LinterClient {
 		// Keep the standalone LinterClient contract: callers supply the content to
 		// format, regardless of what is currently on disk.
 		await Bun.write(filePath, content);
-		const result = await runLinterCli(this.#command, ["format", "--write", filePath], this.#cwd);
+		const result = await runLinterCli(
+			this.#config.resolvedCommand ?? "biome",
+			["format", "--write", filePath],
+			this.#cwd,
+		);
 		return result.exitCode === 0 ? await Bun.file(filePath).text() : content;
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
-		const result = await runLinterCli(this.#command, ["lint", "--reporter=json", filePath], this.#cwd, signal);
+		const result = await runLinterCli(
+			this.#config.resolvedCommand ?? "biome",
+			["lint", "--reporter=json", filePath],
+			this.#cwd,
+			signal,
+		);
 		// Biome exits non-zero when diagnostics are found, so only an empty
 		// stdout signals an actual run failure (missing binary, CLI error).
 		if (result.exitCode !== 0 && result.stdout.trim().length === 0) {
@@ -89,9 +98,9 @@ export class BiomeClient implements LinterClient {
 	}
 
 	#parseJsonOutput(jsonOutput: string, targetFile: string): Diagnostic[] {
-		let emitted: BiomeDiagnostic[];
+		let parsed: { diagnostics?: BiomeDiagnostic[] };
 		try {
-			emitted = (JSON.parse(jsonOutput) as { diagnostics?: BiomeDiagnostic[] }).diagnostics ?? [];
+			parsed = JSON.parse(jsonOutput);
 		} catch {
 			warnBiomeOnce(`parse:${this.#cwd}`, "Failed to parse Biome JSON output; reporting no diagnostics", {
 				cwd: this.#cwd,
@@ -100,6 +109,7 @@ export class BiomeClient implements LinterClient {
 			return [];
 		}
 
+		const emitted = parsed.diagnostics ?? [];
 		const target = path.resolve(targetFile);
 		const diagnostics: Diagnostic[] = [];
 		// Biome's JSON reporter is experimental and may reshape its output in
@@ -122,7 +132,7 @@ export class BiomeClient implements LinterClient {
 					start: { line: startLine - 1, character: startColumn - 1 },
 					end: { line: (end?.line ?? startLine) - 1, character: (end?.column ?? startColumn) - 1 },
 				},
-				severity: SEVERITIES[diag.severity] ?? 2,
+				severity: Object.hasOwn(SEVERITIES, diag.severity) ? SEVERITIES[diag.severity] : 2,
 				message: diag.message,
 				source: "biome",
 				code: diag.category,

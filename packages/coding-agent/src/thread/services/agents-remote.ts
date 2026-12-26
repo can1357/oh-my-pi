@@ -81,7 +81,10 @@ export class RemoteAgentRegistry
 		register: "callSync",
 		registerIfAvailable: "callSync",
 		reopen: "callSync",
+		reserveLaunch: "callSync",
+		releaseLaunch: "callSync",
 		setHistory: "callSync",
+		adoptProjectPaths: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",
 		staleAcceptedRuns: "callSync",
@@ -165,5 +168,8 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		attachReceiver: "callSync",
+		hasReceiver: "callSync",
+		handToReceiver: "call",
 	})
 	implements IrcBusApi {}

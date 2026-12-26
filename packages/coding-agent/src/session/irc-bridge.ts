@@ -20,6 +20,14 @@ export interface IrcBridgeHost {
 	wakeForIrc(records: AgentMessage[]): void;
 }
 
+/** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
+interface PendingIrc {
+	interrupts: AgentMessage[];
+	asides: AgentMessage[];
+	deferredWakes: AgentMessage[];
+	idleWakes: AgentMessage[];
+}
+
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
@@ -40,6 +48,10 @@ export class IrcBridge {
 	 *  (no observer would reply to the sender); they resume into a monitored wake once
 	 *  the contract clears or the hold is released. */
 	#deferredWakes: AgentMessage[] = [];
+	/** Wake records waiting out the session's idle delivery window, after which they start a turn
+	 *  together with whatever else was delivered meanwhile. Invisible to turn injection, as
+	 *  {@link #deferredWakes} are. */
+	#idleWakes: AgentMessage[] = [];
 	/** In-flight wake-turn relays owed to peers. */
 	readonly #pendingReplies = new Set<Promise<void>>();
 
@@ -74,17 +86,17 @@ export class IrcBridge {
 	 * parked them.
 	 */
 	hasWakeable(): boolean {
-		return this.#interrupts.length > 0 || this.#asides.length > 0;
+		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#idleWakes.length > 0;
 	}
 
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
-		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#deferredWakes.length > 0;
+		return this.hasWakeable() || this.#deferredWakes.length > 0;
 	}
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
-		return [this.#interrupts, this.#asides, this.#deferredWakes].some(queue =>
+		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
 			queue.some(
 				record =>
 					record.role === "custom" &&
@@ -98,7 +110,7 @@ export class IrcBridge {
 	/** Distinct senders with an IRC message still queued for a turn yet to run (see {@link hasQueuedFrom}). */
 	queuedSenders(): string[] {
 		const senders = new Set<string>();
-		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes]) {
+		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes]) {
 			for (const record of queue) {
 				if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) continue;
 				const from = record.details.from;
@@ -142,13 +154,19 @@ export class IrcBridge {
 	 *  leak the outgoing transcript's extension/peer content into the next session via the first
 	 *  ordinary prompt's `flushPending()`. Deferred wakes ride along: without them a later
 	 *  contract clear could wake the new transcript with a peer message belonging to the
-	 *  previous session. Pass the snapshot to `restorePending` to undo the clear
-	 *  if the transition is rolled back. */
-	clearPending(): { interrupts: AgentMessage[]; asides: AgentMessage[]; deferredWakes: AgentMessage[] } {
-		const snapshot = { interrupts: this.#interrupts, asides: this.#asides, deferredWakes: this.#deferredWakes };
+	 *  previous session; idle wakes likewise. Pass the snapshot to `restorePending` to undo
+	 *  the clear if the transition is rolled back. */
+	clearPending(): PendingIrc {
+		const snapshot = {
+			interrupts: this.#interrupts,
+			asides: this.#asides,
+			deferredWakes: this.#deferredWakes,
+			idleWakes: this.#idleWakes,
+		};
 		this.#interrupts = [];
 		this.#asides = [];
 		this.#deferredWakes = [];
+		this.#idleWakes = [];
 		return snapshot;
 	}
 
@@ -157,14 +175,11 @@ export class IrcBridge {
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
 	 *  those newly arrived records aren't silently discarded — snapshot records precede them since
 	 *  they arrived first. */
-	restorePending(snapshot: {
-		interrupts: AgentMessage[];
-		asides: AgentMessage[];
-		deferredWakes: AgentMessage[];
-	}): void {
+	restorePending(snapshot: PendingIrc): void {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
+		this.#idleWakes = [...snapshot.idleWakes, ...this.#idleWakes];
 	}
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
@@ -184,6 +199,18 @@ export class IrcBridge {
 	drainDeferredWakes(): AgentMessage[] {
 		const records = this.#deferredWakes;
 		this.#deferredWakes = [];
+		return records;
+	}
+
+	/** Holds wake records until the idle delivery window closes (see {@link drainIdleWakes}). */
+	queueIdleWake(records: AgentMessage[]): void {
+		this.#idleWakes.push(...records);
+	}
+
+	/** Takes the records held for the idle delivery window, oldest first. */
+	drainIdleWakes(): AgentMessage[] {
+		const records = this.#idleWakes;
+		this.#idleWakes = [];
 		return records;
 	}
 
@@ -313,9 +340,9 @@ export class IrcBridge {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 	}
 
-	/** Persists queued IRC records that missed their step-boundary injection. */
+	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
 	flushPending(): void {
-		for (const record of this.drainPending()) {
+		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
 		}

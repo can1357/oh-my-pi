@@ -19,7 +19,7 @@ ${JSON.stringify({ type: "message", id: "a1b2c3d4", parentId: null, timestamp: "
 describe("omp anonymize output", () => {
 	let tempDir: TempDir;
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-anonymize-");
+		tempDir = TempDir.createSync("omp-anonymize-");
 	});
 	afterEach(() => tempDir.remove());
 

@@ -18,6 +18,8 @@ const SPEEDS = [0.5, 1, 2, 4];
 /** What the tool call that owns the presentation gives its inspector (state and replay stay the call's). */
 export interface ShellInspectorSource {
 	presentation(): ShellVizPresentation | undefined;
+	/** What the user requested; the last drawn frame may not yet reflect it. */
+	preferences(): ShellVizPreferences | undefined;
 	replayEpoch(): number;
 	liveOrigin(): boolean;
 	/** Apply a shell-viz action to the presentation. */
@@ -161,8 +163,8 @@ export class ShellVisualizerModel {
 			return true;
 		}
 		const presentation = this.host.presentation();
-		if (!presentation) return false;
-		const prefs = presentation.preferences;
+		const prefs = this.host.preferences();
+		if (!presentation || !prefs) return false;
 		const act = (value: string) => this.host.action(value);
 		const page = Math.max(1, this.host.height() - 8);
 		switch (id) {
@@ -193,7 +195,7 @@ export class ShellVisualizerModel {
 				act("step");
 				break;
 			case "left":
-				act(`seek:${Math.max(0, presentation.timeline.cursor - 1)}`);
+				act(`seek:${Math.max(0, (prefs.cursor ?? presentation.timeline.cursor) - 1)}`);
 				break;
 			case "r":
 				act("reset");
@@ -260,8 +262,8 @@ export class ShellVisualizerModel {
 			this.host.close();
 			return;
 		}
-		const presentation = this.host.presentation();
-		const action = presentation && shellVizEventAction(event, presentation.preferences);
+		const prefs = this.host.preferences();
+		const action = prefs && shellVizEventAction(event, prefs);
 		if (action) this.host.action(action);
 		this.#changed();
 	}

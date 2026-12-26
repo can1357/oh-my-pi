@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
-import { AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -47,7 +47,7 @@ describe("auth broker settings take effect live", () => {
 	beforeEach(() => {
 		// A settings instance an earlier file left driving effects would own the pause set.
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-auth-broker-live-");
+		tempDir = TempDir.createSync("pi-auth-broker-live-");
 		restoreEnv = saveEnv(BROKER_ENV);
 		for (const key of BROKER_ENV) delete process.env[key];
 		// No snapshot cache: every connection must hit its broker.

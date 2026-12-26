@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,11 +7,11 @@ import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings"
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { activityClock } from "../../../src/ui/overlays/pickers/agent-hub-model";
-import { initTheme } from "../../../src/ui/theme/service";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { nativeShell } from "../../helpers/native-shell";
+import { useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 import { assistantMessage } from "../../helpers/ucodingagen12";
 
 const LIST_OUTPUT = "LIST-OUTPUT-MARKER";
@@ -91,13 +91,8 @@ async function end(controller: EventController, call: ToolCall, output: string, 
 	});
 }
 
-const restoreTheme = currentTheme();
-
-beforeAll(() => {
-	initTheme();
-});
-
-afterAll(() => setCurrentTheme(restoreTheme));
+// Glyphs follow the test terminal's emoji support, not the host terminal's.
+useTruecolorTheme();
 
 beforeEach(async () => {
 	resetSettingsForTest();

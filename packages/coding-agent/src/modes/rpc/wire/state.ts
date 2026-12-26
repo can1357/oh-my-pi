@@ -74,6 +74,26 @@ export const stateDefs = {
 		{ goal: "Goal | null", state: "GoalModeState | null" },
 		"Outcome of every `goal` op; both fields are null when the session has no goal.",
 	),
+	LoopIterationsLimit: doc(
+		{ kind: "'iterations'", initial: "number.integer", remaining: "number.integer" },
+		"A loop bounded by a count of automatic iterations.",
+	),
+	LoopDurationLimit: doc(
+		{ kind: "'duration'", durationMs: "number.integer", deadlineMs: "number.integer" },
+		"A loop bounded by time; `deadlineMs` is epoch milliseconds.",
+	),
+	LoopLimit: doc(
+		"LoopIterationsLimit | LoopDurationLimit",
+		"A loop's budget, discriminated by `kind`: iterations left, or a deadline.",
+	),
+	LoopCondition: doc(
+		{ command: "string", until: "boolean" },
+		"`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds.",
+	),
+	LoopState: doc(
+		{ state: "'waiting' | 'running' | 'paused'", "limit?": "LoopLimit", "condition?": "LoopCondition" },
+		"Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt.",
+	),
 	SlowModeScope: doc(
 		"'session' | 'global'",
 		"Where `/slow` lives: persisted config shared by every session, or this session's flex tier.",
@@ -101,6 +121,25 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	AdvisorStatus: doc(
+		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model'",
+		"`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.",
+	),
+	AdvisorModel: doc(
+		{ provider: "string", id: "string" },
+		"The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.",
+	),
+	AdvisorInfo: doc(
+		{
+			name: "string",
+			status: "AdvisorStatus",
+			"model?": doc(
+				"AdvisorModel",
+				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
+			),
+		},
+		"One configured advisor: its name, runtime status, and resolved model.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -117,12 +156,30 @@ export const stateDefs = {
 		steeringMode: absentAs("QueueMode", "one-at-a-time"),
 		followUpMode: absentAs("QueueMode", "one-at-a-time"),
 		interruptMode: absentAs("InterruptMode", "immediate"),
+		"continueShortcuts?": doc(
+			"string[]",
+			"Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.",
+		),
 		"sessionFile?": "string",
 		sessionId: "string",
 		"sessionName?": "string",
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
+		planModeEnabled: absentAs(doc("boolean", "Plan mode is on; `/plan on` and `/plan off` switch it."), false),
+		"fastModeSupported?": doc(
+			"boolean",
+			"Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.",
+		),
+		extendedContextEnabled: absentAs(doc("boolean", "Larger context windows are on (`/extended-context`)."), false),
+		computerActive: absentAs(doc("boolean", "Computer use is loaded in this session (`/computer`)."), false),
+		dictationAvailable: absentAs(
+			doc(
+				"boolean",
+				"`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
+			),
+			false,
+		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(
 			doc("boolean", "`/slow` is on for the active model; always `false` when `slowModeSupported` is `false`."),
@@ -132,6 +189,17 @@ export const stateDefs = {
 		"usageLimit?": doc(
 			"UsageLimitState",
 			"Usage-limit stage of the active model's account; absent outside wrap-up and low priority.",
+		),
+		advisorEnabled: absentAs(
+			doc("boolean", "The advisor setting is on for this session, even when no advisor model resolved."),
+			false,
+		),
+		advisors: absentAs(
+			doc(
+				"AdvisorInfo[]",
+				"Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+			),
+			[],
 		),
 		tokensPerSecond: absentAs("number | null", null),
 		messageCount: absentAs("number.integer", 0),
@@ -153,13 +221,28 @@ export const stateDefs = {
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
+		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
 	},
 
+	PublishedShellJob: {
+		id: "string",
+		token: "number.integer",
+		label: "string",
+		"pid?": "number.integer",
+		"deadlineAt?": "number",
+		observeOnly: "boolean",
+		streams: "boolean",
+	},
 	BashResult: {
+		"backgroundJobs?": doc("PublishedShellJob[]", "Jobs the command left running, independent of its own exit code."),
 		output: "string",
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
 		"timedOut?": "boolean",
+		"outputIncomplete?": doc(
+			"boolean",
+			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
@@ -193,6 +276,10 @@ export const stateDefs = {
 			"The command ended in another directory than it started in; the next command starts in its own cwd.",
 		),
 		"errexit?": doc("boolean", "The command ended with `set -e` on; the next command starts with it off."),
+		"exited?": doc(
+			"boolean",
+			"The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.",
+		),
 		"images?": "ImageContent[]",
 		"trace?": doc(
 			JSON_OBJECT,
@@ -277,7 +364,7 @@ export const stateDefs = {
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "images?": "ImageContent[]" },
+		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(
@@ -333,6 +420,10 @@ export const stateDefs = {
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",
+		"tokensMissingCalls?": doc(
+			"number.integer",
+			"Calls whose provider reported no token counts: `tokens` and `cost` undercount them.",
+		),
 		"aiu?": doc("SessionAiu", "Server-reported AI credits of the session and its subagent tree."),
 		"routedModels?": "Record<string, number>",
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),

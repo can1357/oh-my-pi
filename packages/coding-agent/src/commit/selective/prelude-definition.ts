@@ -13,13 +13,14 @@ import { cfgCommitEnabled } from "../../tools/settings";
 import { commitSelection } from "./apply";
 import { createDraft, type Draft, type ScopeSpec } from "./draft";
 import { ChangeJournal } from "./journal";
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import commitJavascript from "./prelude.js" with { type: "text" };
 import commitPython from "./prelude.py" with { type: "text" };
 import { formatPatchPreview } from "./preview";
 
 /** Drafts kept per session; older ones expire. */
 const MAX_DRAFTS = 8;
+/** File text, in characters, a session's kept drafts may hold together; past it older ones expire, never the newest. */
+const MAX_DRAFT_CHARS = 32 * 1024 * 1024;
 
 const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "repo?": "string > 0", "+": "reject" })
 	.or({ action: "'show'", draft: "string > 0", "path?": "string > 0", "+": "reject" })
@@ -41,6 +42,7 @@ const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "
 		"fixes?": "(number | string)[]",
 		"amend?": "boolean",
 		"noVerify?": "boolean",
+		"allowEmpty?": "boolean",
 		"+": "reject",
 	});
 
@@ -99,9 +101,13 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	const drafts = new Map<string, { draft: Draft; scope: ScopeSpec }>();
 	const remember = (draft: Draft, scope: ScopeSpec) => {
 		drafts.set(draft.id, { draft, scope });
-		for (const id of drafts.keys()) {
-			if (drafts.size <= MAX_DRAFTS) break;
+		let chars = 0;
+		for (const entry of drafts.values()) chars += entry.draft.textChars;
+		// Oldest first, up to the draft just made: it stays even when it alone is over the budget.
+		for (const [id, entry] of drafts) {
+			if (id === draft.id || (drafts.size <= MAX_DRAFTS && chars <= MAX_DRAFT_CHARS)) break;
 			drafts.delete(id);
+			chars -= entry.draft.textChars;
 		}
 	};
 	/** Draft context in `cwd`: the session cwd unless a call targets another repository. */
@@ -118,7 +124,9 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	};
 
 	const describe = (draft: Draft) => ({ id: draft.id, head: draft.head, scope: [...draft.scope] });
-	const invoke = async (params: CommitParams, { signal, toolCallId }: EvalPreludeContext) => {
+	const invoke = async (params: CommitParams, { signal, toolCallId, syncFileChanges }: EvalPreludeContext) => {
+		// What the calling cell wrote so far is the agent's work too: journal it before the draft reads the journal.
+		if (params.action === "draft" || params.action === "commit") await syncFileChanges?.();
 		if (params.action === "draft") {
 			const cwd = params.repo === undefined ? session.cwd : resolveToCwd(params.repo, session.cwd);
 			const draft = await draftFor(context(signal, cwd), params.agents);
@@ -136,15 +144,19 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				return { text: view, details: view === patch ? undefined : { patch } };
 			}
 			case "only":
-				return { text: `${draft.only(params.globs)}\n${draft.summary()}`, details: undefined };
 			case "take":
 			case "drop": {
-				const target = { path: params.path, units: params.units, grep: params.grep };
-				const message = params.action === "take" ? draft.take(target) : draft.drop(target);
-				return { text: `${message}\n${draft.summary()}`, details: undefined };
+				let message: string;
+				if (params.action === "only") {
+					message = draft.only(params.globs);
+				} else {
+					const target = { path: params.path, units: params.units, grep: params.grep };
+					message = params.action === "take" ? draft.take(target) : draft.drop(target);
+				}
+				const summary = draft.summary();
+				return { text: `${message}\n${summary}`, details: { summary } };
 			}
 			case "commit": {
-				const { agent, artifactsDir } = context(signal);
 				const outcome = await commitSelection(
 					draft,
 					{
@@ -153,10 +165,9 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						fixes: params.fixes,
 						amend: params.amend,
 						noVerify: params.noVerify,
+						allowEmpty: params.allowEmpty,
 					},
 					{
-						journal: artifactsDir ? ChangeJournal.at(artifactsDir) : null,
-						agent: { agent, parent: AgentRegistry.global().get(agent)?.parentId },
 						hookSession: {
 							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 							PI_TOOL_CALL_ID: toolCallId,
@@ -170,7 +181,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				const lines = [`[${draft.branch ?? "HEAD"} ${outcome.sha.slice(0, 10)}] ${outcome.subject}`];
 				if (outcome.amended) {
 					lines.push(
-						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})`,
+						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})${outcome.messageOnly ? "; message only, no changes added" : ""}`,
 					);
 				}
 				lines.push(`${outcome.paths.length} path(s): ${outcome.paths.join(", ")}`);
@@ -178,8 +189,10 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				if (placedOn && placedOn !== draft.head) {
 					lines.push(`HEAD had moved to ${placedOn.slice(0, 10)}; the selection applied cleanly on top.`);
 				}
-				lines.push(...outcome.indexNotes, "", "Remaining:", remaining.summary());
-				return { text: lines.join("\n"), details: { ...outcome, remaining: describe(remaining) } };
+				const summary = remaining.summary();
+				lines.push(...outcome.indexNotes, "", "Remaining:", summary);
+				const receipt = { ...outcome, remaining: describe(remaining) };
+				return { text: lines.join("\n"), details: { summary, receipt } };
 			}
 		}
 	};

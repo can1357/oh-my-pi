@@ -1,7 +1,8 @@
 // Provider-wire compat for "anthropic"; regenerated from the frozen census using deployment contract selectors.
 
 provider "anthropic" {
-	default-model "claude-opus-5-5"
+	default-model "claude-opus-5-6"
+	native-tool-calls #true
 	env "ANTHROPIC_API_KEY"
 	discovery label="Anthropic"
 	web-search "anthropic"
@@ -15,20 +16,33 @@ provider "anthropic" {
 	}
 	// `max_tokens: 0` reads the prompt, writes or refreshes the cache at its
 	// breakpoints, and returns usage with empty content and no output billed;
-	// the cache warmer refreshes with it instead of a one-token replay.
-	// Rejected with streaming, budget thinking, forced tool_choice, structured
-	// outputs, and inside Message Batches. First-party endpoint only.
+	// the cache warmer refreshes with it. Rejected with streaming, budget
+	// thinking, forced tool_choice, structured outputs, and inside Message
+	// Batches. First-party endpoint only; an endpoint that refuses it is not
+	// refreshed at all (no replay fallback: Anthropic does not bound a
+	// replay's billed output).
 	// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
-	prompt-cache-prewarm #true
+	prompt-cache-refresh "prewarm"
 
 	// Curated Anthropic models that are live or limited-availability on the
 	// first-party `/v1/models` endpoint but that stencil.so has not catalogued
 	// yet. Seeded so the bundled catalog is never gated on stencil.so's update
 	// cadence; deduped behind upstream catalog / stencil.so entries once those
-	// appear. Token limits and pricing are pinned here or in
-	// `applyAnthropicCatalogPolicy`; `thinking` is re-baked by the generator's
-	// policy pass (scripts/generated-policies.ts).
+	// appear. Token limits and pricing are pinned here or in the lineage
+	// rules; the generator derives the thinking settings from those rules.
 	seed api="anthropic-messages" base-url="https://api.anthropic.com" bundle="always" {
+		model "claude-opus-5-6" name="Claude Opus 5.6" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.2 cache-write=5
+			limits context=1000000 max-tokens=128000
+		}
+		model "claude-sonnet-5-6" name="Claude Sonnet 5.6" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=2.5
+			limits context=1000000 max-tokens=128000
+		}
 		model "claude-sonnet-5" name="Claude Sonnet 5" {
 			reasoning #true
 			input "text" "image"
@@ -110,8 +124,7 @@ provider "anthropic" {
 	}
 	// The official endpoint carries at most 600 images and documents per
 	// request, 100 on models with a 200k-token window: every Claude line before
-	// 4.6, including separator-collapsed revisions (`claude-opus-45` parses as
-	// 45). A custom baseUrl keeps the conservative 90.
+	// 4.6. A custom baseUrl keeps the conservative 90.
 	// https://platform.claude.com/docs/en/build-with-claude/vision
 	image-count-budget 90
 	official-image-count-budget 600
@@ -123,9 +136,6 @@ provider "anthropic" {
 	request-encoding-rejection "request_body_encoding_invalid|Unsupported Content-Encoding|request body is not valid JSON"
 	class "anthropic" {
 		revision "<4.6" {
-			official-image-count-budget 100
-		}
-		revision ">=10 <46" {
 			official-image-count-budget 100
 		}
 		revision ">=3.7 <4.6" {
@@ -149,6 +159,10 @@ provider "anthropic" {
 			server-side-fallback-models "claude-opus-5"
 		}
 		family "opus" {
+			// https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#fallback-models
+			revision "=5.6" {
+				fallback-credit-targets "claude-opus-4-8" "claude-opus-5" "claude-opus-5-5"
+			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-opus-4-8" "claude-opus-5"
 			}
@@ -157,6 +171,10 @@ provider "anthropic" {
 			}
 		}
 		family "sonnet" {
+			// https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models
+			revision "=5.6" {
+				fallback-credit-targets "claude-sonnet-5" "claude-sonnet-5-5"
+			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-sonnet-5"
 			}

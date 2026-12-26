@@ -68,7 +68,8 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	throw new Error(`Failed to acquire lock for ${filePath} after ${opts.retries} attempts`);
 }
 
-function acquireLockSync(filePath: string, options: FileLockOptions = {}): NativeFileLock {
+/** Acquire an exclusive lease, sleeping the thread between attempts; throws once `retries` attempts fail. */
+export function acquireFileLockSync(filePath: string, options: FileLockOptions = {}): FileLockHandle {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
 	const lockPath = getLockPath(filePath);
 
@@ -98,7 +99,7 @@ export async function withFileLock<T>(
 
 /** Run synchronous `fn` while holding an OS-backed exclusive lock for `filePath`. */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options: FileLockOptions = {}): T {
-	const lock = acquireLockSync(filePath, options);
+	const lock = acquireFileLockSync(filePath, options);
 	try {
 		return fn();
 	} finally {

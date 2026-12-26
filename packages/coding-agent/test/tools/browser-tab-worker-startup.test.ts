@@ -691,18 +691,23 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser input", () => {
 			const hovered = (selector: string, probe: string): Promise<unknown> =>
 				attempt(`await tab.hover("${selector}"); return ${probe};`);
 
-			// A hidden match waits for a box, then says why it never got one, through a handle too.
-			expect(await attempt(`await tab.hover(".menu"); return "hovered";`, 3_000)).toContain(
-				"never became clickable (last check: display:none; selector matches 2 element(s))",
-			);
-			const viaHandle = await attempt(
-				`await (await tab.waitForSelector(".menu")).hover(); return "hovered";`,
+			// These independent targets cannot be hovered, so wait for their diagnostics concurrently.
+			const [viaSelector, viaHandle, offCanvas] = (await run(
+				name,
+				`const message = action => action().then(() => "hovered", error => error instanceof Error ? error.message : String(error));
+				return await Promise.all([
+					message(() => tab.hover(".menu")),
+					message(async () => (await tab.waitForSelector(".menu")).hover()),
+					message(() => tab.hover("#drawer")),
+				]);`,
 				3_000,
+			)) as string[];
+			expect(viaSelector).toContain(
+				"never became clickable (last check: display:none; selector matches 2 element(s))",
 			);
 			expect(viaHandle).toContain("handle.hover() timed out");
 			expect(viaHandle).toContain("never became clickable (last check: display:none)");
-			// So does a copy parked off-canvas, where no scroll can bring it into view.
-			expect(await attempt(`await tab.hover("#drawer"); return "hovered";`, 3_000)).toContain(
+			expect(offCanvas).toContain(
 				"never became clickable (last check: off-viewport; selector matches 1 element(s))",
 			);
 			// What hovering may reveal is hovered at once; a target that keeps moving is not held back until it stops.

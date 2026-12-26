@@ -3,8 +3,8 @@ import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Ellipsis } from "@oh-my-pi/pi-natives";
 import { expandWindowsLongPath, getWindowsShortPath } from "@oh-my-pi/pi-natives/path";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import { replaceTabs, truncateToWidth } from "./text-width";
 
 /** A thinking selector configured as a concrete level or automatic selection. */
@@ -67,7 +67,28 @@ export const PREVIEW_LIMITS = {
 } as const;
 
 /** Match a Markdown fenced-code opener and capture its indentation and marker. */
-export const FENCE_RE = /^( {0,3})([`~]{3,})/;
+const FENCE_RE = /^( {0,3})([`~]{3,})/;
+
+/** The fence `line` opens (marker char and length), or `undefined`; a backtick fence's info string may not contain a backtick. */
+export function openingFence(line: string): { char: string; len: number } | undefined {
+	const open = FENCE_RE.exec(line);
+	if (!open) return undefined;
+	const marker = open[2]!;
+	const char = marker[0]!;
+	if (char === "`" && line.slice(open[1]!.length + marker.length).includes("`")) return undefined;
+	return { char, len: marker.length };
+}
+
+/** Whether `line` closes a fence opened with `char` × `len`: the same char, at least as long, with nothing else on the line. */
+export function closesFence(line: string, char: string, len: number): boolean {
+	const close = FENCE_RE.exec(line);
+	return (
+		close !== null &&
+		close[2]![0] === char &&
+		close[2]!.length >= len &&
+		line.slice(close[1]!.length + close[2]!.length).trim() === ""
+	);
+}
 
 /** Default display width reserved for a resolved model badge. */
 export const FEED_MODEL_BADGE_WIDTH = 30;
@@ -118,27 +139,6 @@ export function previewLine(text: string, maxWidth: number, ellipsis?: Ellipsis)
 export function formatMoreItems(remaining: number, itemType: string): string {
 	const safeRemaining = Number.isFinite(remaining) ? remaining : 0;
 	return `… ${safeRemaining} more ${pluralize(itemType, safeRemaining)}`;
-}
-
-/**
- * Collapsed command/code previews render a tail window sized from the live
- * viewport: terminal rows minus a reserve for the rest of the block (frame,
- * Output section, stats line) and the editor/status area below the
- * transcript. This keeps a volatile streaming block from growing past the
- * viewport and stranding its top, while letting tall terminals show more.
- */
-const PREVIEW_WINDOW_RESERVED_ROWS = 20;
-
-/** Floor so tiny or unknown viewports still show a useful window. */
-const PREVIEW_WINDOW_MIN_LINES = 6;
-
-/** Assumed viewport when rows are unknown (non-TTY, tests). */
-const PREVIEW_WINDOW_FALLBACK_ROWS = 30;
-
-/** Tail-window height for collapsed command/code previews. */
-export function previewWindowRows(): number {
-	const rows = process.stdout.rows || PREVIEW_WINDOW_FALLBACK_ROWS;
-	return Math.max(PREVIEW_WINDOW_MIN_LINES, rows - PREVIEW_WINDOW_RESERVED_ROWS);
 }
 
 /**
@@ -512,22 +512,20 @@ export type DelimitedPathSplitMode = "comma" | "semicolon" | "whitespace" | "mix
 
 const TOP_LEVEL_WHITESPACE_RE = /\s/;
 
-export function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
+function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
 	if (mode === "comma") return ch === ",";
 	if (mode === "semicolon") return ch === ";";
 	if (mode === "whitespace") return TOP_LEVEL_WHITESPACE_RE.test(ch);
 	return ch === "," || ch === ";" || TOP_LEVEL_WHITESPACE_RE.test(ch);
 }
 
-/**
- * Split a flattened path list at its `mode` separators outside `{…}` braces; a
- * backslash keeps the character after it. One part when nothing separates.
- */
-export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
-	const parts: string[] = [];
+/** Find the next unescaped separator outside braces, starting at a part boundary. */
+export function nextPathSeparator(entry: string, mode: DelimitedPathSplitMode, start = 0): number {
+	if ((mode === "semicolon" || mode === "comma") && entry.indexOf(mode === "semicolon" ? ";" : ",", start) < 0) {
+		return -1;
+	}
 	let braceDepth = 0;
-	let start = 0;
-	for (let i = 0; i < entry.length; i++) {
+	for (let i = start; i < entry.length; i++) {
 		const ch = entry[i];
 		if (ch === "\\" && i + 1 < entry.length) {
 			i++;
@@ -541,7 +539,57 @@ export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSpl
 			if (braceDepth > 0) braceDepth--;
 			continue;
 		}
-		if (braceDepth !== 0 || !isDelimitedPathSeparator(ch, mode)) continue;
+		if (braceDepth === 0 && isDelimitedPathSeparator(ch, mode)) return i;
+	}
+	return -1;
+}
+
+/** One line of model-written or tool text for a card or receipt: sanitised, home paths shortened, cut to `width`. */
+export function cardLine(value: string, width: number): string {
+	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
+}
+
+/** {@link plainLine}'s result lines, cut to {@link TRUNCATE_LENGTHS.CONTENT}. */
+const plainLineTexts = new HomeTextMemo(text => cardLine(text, TRUNCATE_LENGTHS.CONTENT));
+
+/** A code fence's opening or closing line. */
+const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
+/** A thematic break (`---`, `***`, `___`). */
+const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+/** A markdown heading (`## Files changed`): a section's name, not what was done. */
+const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
+
+/**
+ * The first line of model-written markdown that says something, as plain
+ * text: fences and rules skipped, quote, heading and list markers dropped,
+ * inline markup stripped. Empty when no line has text. The tray's outcome
+ * lines and the fleet's receipts read through it.
+ */
+export function plainLine(lines: readonly string[]): string {
+	for (const raw of lines) {
+		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
+		const text = raw
+			.trim()
+			.replace(/^(>\s?)+/, "")
+			.replace(/^#{1,6}(\s+|$)/, "")
+			.replace(/^([-*+]|\d+[.)])(\s+|$)/, "")
+			.replace(/^\[[ xX]\](\s+|$)/, "");
+		const plain = stripInlineMarkdown(text, { keepIntrawordUnderscores: true });
+		if (plain) return plainLineTexts.get(plain);
+	}
+	return "";
+}
+
+/** What a receipt says of an agent's report: its first line that says something and is no heading, plainly. */
+export function reportLine(lines: readonly string[]): string {
+	return plainLine(lines.filter(line => !HEADING_LINE.test(line))) || plainLine(lines);
+}
+
+/** Split a flattened path list at its top-level separators. */
+export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	for (let i = nextPathSeparator(entry, mode); i >= 0; i = nextPathSeparator(entry, mode, start)) {
 		parts.push(entry.slice(start, i));
 		start = i + 1;
 	}

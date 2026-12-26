@@ -16,7 +16,6 @@ use crate::{
 const JINA_DEFAULT_BASE: &str = "https://r.jina.ai";
 const FIRECRAWL_DEFAULT_BASE: &str = "https://api.firecrawl.dev/v2";
 const PARALLEL_DEFAULT_BASE: &str = "https://api.parallel.ai";
-const PARALLEL_BETA_HEADER: &str = "search-extract-2025-10-10";
 /// Jina answers this much at most; a larger reply is cut and rejected.
 const JINA_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// API replies carrying a whole page as JSON.
@@ -33,7 +32,7 @@ pub enum Kind {
 	Jina,
 	/// Firecrawl `/scrape`; needs a key.
 	Firecrawl,
-	/// Parallel `/v1beta/extract`; needs a key.
+	/// Parallel `/v1/extract`; needs a key.
 	Parallel,
 }
 
@@ -190,16 +189,14 @@ pub fn parallel_request(backend: &Backend, target: &Url, objective: &str) -> Opt
 	}
 	let key = key(backend)?;
 	Some(json_request(
-		format!("{}/v1beta/extract", base(backend, PARALLEL_DEFAULT_BASE)),
-		vec![
-			("x-api-key".to_owned(), key.to_owned()),
-			("parallel-beta".to_owned(), PARALLEL_BETA_HEADER.to_owned()),
-		],
+		format!("{}/v1/extract", base(backend, PARALLEL_DEFAULT_BASE)),
+		vec![("x-api-key".to_owned(), key.to_owned())],
 		&json!({
 			"urls": [target.as_str()],
 			"objective": objective,
-			"excerpts": true,
-			"full_content": false,
+			"advanced_settings": {
+				"full_content": false,
+			},
 		}),
 		Retry::None,
 	))
@@ -323,10 +320,18 @@ mod tests {
 				.unwrap();
 		assert_eq!(pinned.url, "http://fc.local/V1/scrape");
 		let parallel = request(&backend(Kind::Parallel, Some("k"), None), &target).unwrap();
-		assert_eq!(parallel.url, "https://api.parallel.ai/v1beta/extract");
+		assert_eq!(parallel.url, "https://api.parallel.ai/v1/extract");
 		assert_eq!(header(&parallel.headers, "x-api-key"), Some("k"));
+		assert_eq!(header(&parallel.headers, "parallel-beta"), None);
 		let body: Value = serde_json::from_slice(parallel.body.as_deref().unwrap()).unwrap();
-		assert_eq!(body["urls"][0], "https://x.test/post");
+		assert_eq!(
+			body,
+			json!({
+				"urls": ["https://x.test/post"],
+				"objective": "Extract the main content",
+				"advanced_settings": { "full_content": false },
+			})
+		);
 		assert!(
 			request(&backend(Kind::Jina, None, None), &Url::parse("https://u:p@x.test/").unwrap())
 				.is_none()

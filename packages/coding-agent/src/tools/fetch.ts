@@ -9,7 +9,7 @@ import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
-import { $env, errorMessage, formatBytes, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage, formatBytes, openSqliteReader, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
 	type ArchiveFormat,
 	formatArchiveEntryLines,
@@ -18,12 +18,17 @@ import {
 	parseArchivePathCandidates,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
-import type { ModelRegistry } from "../config/model-registry";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
+import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { resolveGitlabApiToken } from "../utils/gitlab";
+import { redactUrlForLog } from "../utils/redact-url";
+import { isAudioPath } from "../utils/audio-preview";
+import { isVideoPath } from "../utils/video-preview";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -35,13 +40,14 @@ import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { findCredential } from "../web/search/providers/utils";
 import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
+import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
 import { parseTailCount } from "./path-utils";
 import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { executeJsonQuery } from "./read-json";
 import type { ParsedSelector } from "./read-selector";
-import { listTables, looksLikeSqlite, openSqliteReadConnection, renderTableList } from "./sqlite-reader";
+import { listTables, looksLikeSqlite, renderTableList } from "./sqlite-reader";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -50,14 +56,15 @@ import { cfgFetchEnabled, cfgToolsMaxTimeout } from "./settings";
 import { cfgProvidersFetch, cfgProvidersWebKeyless } from "../session/settings";
 
 const FETCH_DEFAULT_MAX_LINES = 300;
-// One MIME per markit converter (pdf, docx, pptx, xlsx, epub). Legacy `application/msword`,
-// `application/vnd.ms-*`, and `application/rtf` are intentionally absent: markit has no converter for them.
-const CONVERTIBLE_MIMES = new Set([
-	"application/pdf",
-	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	"application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	"application/epub+zip",
+// One MIME per markit converter (pdf, docx, pptx, xlsx, epub), with the extension markit dispatches on.
+// Legacy `application/msword`, `application/vnd.ms-*`, and `application/rtf` are intentionally absent:
+// markit has no converter for them.
+const CONVERTIBLE_MIME_EXTENSIONS = new Map([
+	["application/pdf", ".pdf"],
+	["application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"],
+	["application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"],
+	["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"],
+	["application/epub+zip", ".epub"],
 ]);
 const SQLITE_MIMES = new Set([
 	"application/vnd.sqlite3",
@@ -79,6 +86,24 @@ const IMAGE_MIME_BY_EXTENSION = new Map([
 	[".gif", "image/gif"],
 	[".webp", "image/webp"],
 ]);
+/** MIME types that say nothing about the body, so its extension decides. */
+const GENERIC_MIMES = new Set(["", "application/octet-stream", "binary/octet-stream", "unknown"]);
+const MEDIA_EXTENSION_BY_MIME = new Map([
+	["video/mp4", ".mp4"],
+	["video/webm", ".webm"],
+	["video/quicktime", ".mov"],
+	["video/x-matroska", ".mkv"],
+	["audio/mpeg", ".mp3"],
+	["audio/mp3", ".mp3"],
+	["audio/wav", ".wav"],
+	["audio/x-wav", ".wav"],
+	["audio/mp4", ".m4a"],
+	["audio/x-m4a", ".m4a"],
+	["audio/ogg", ".ogg"],
+	["audio/flac", ".flac"],
+	["audio/x-flac", ".flac"],
+	["audio/aac", ".aac"],
+]);
 const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
@@ -90,7 +115,20 @@ interface FetchImagePayload {
 	mimeType: string;
 }
 
-type FetchRenderResult = RenderResult & { image?: FetchImagePayload };
+/** Audio or video to download; without it a body of that kind is only named. */
+export interface FetchMediaKinds {
+	audio: boolean;
+	video: boolean;
+}
+
+/** A downloaded audio or video body, for the file reader to handle like a local file. */
+export interface FetchedMedia {
+	bytes: Uint8Array;
+	/** File extension of the container, with the dot. */
+	extension: string;
+}
+
+type FetchRenderResult = RenderResult & { image?: FetchImagePayload; media?: FetchedMedia };
 
 /** The request identity every rendered result carries. */
 type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
@@ -100,6 +138,7 @@ interface RenderContext {
 	raw: boolean;
 	timeout: number;
 	signal: AbortSignal | undefined;
+	media?: FetchMediaKinds;
 }
 
 function result(
@@ -154,7 +193,10 @@ function normalizeMime(contentType: string): string {
 
 function getFilenameExtensionHint(filename: string): string {
 	const lower = filename.toLowerCase();
-	return lower.endsWith(".tar.gz") ? ".tar.gz" : path.extname(lower);
+	if (lower.endsWith(".tar.gz")) return ".tar.gz";
+	// An RFC 2047 encoded-word filename (`=?utf-8?Q?report.pdf?=`) ends in `?=`, not in its extension.
+	const ext = path.extname(lower.endsWith("?=") ? lower.slice(0, -2) : lower);
+	return /^\.[a-z0-9]+$/.test(ext) ? ext : "";
 }
 
 /** Extension from the Content-Disposition filename, else from the URL path. */
@@ -169,25 +211,47 @@ function getExtensionHint(url: string, contentDisposition?: string): string {
 	}
 }
 
-function isConvertible(mime: string, extensionHint: string): boolean {
-	return CONVERTIBLE_MIMES.has(mime) || CONVERTIBLE_EXTENSIONS.has(extensionHint);
+/**
+ * The extension markit converts a payload as: the URL's or filename's when it names a convertible format,
+ * else the one its MIME type stands for, else `.pdf` for bytes starting with the PDF magic. Undefined when
+ * the payload is no convertible document.
+ */
+function markitExtension(mime: string, extensionHint: string, bytes: Uint8Array): string | undefined {
+	if (CONVERTIBLE_EXTENSIONS.has(extensionHint)) return extensionHint;
+	const byMime = CONVERTIBLE_MIME_EXTENSIONS.get(mime);
+	if (byMime) return byMime;
+	// `%PDF-`: a PDF served as octet-stream from an extensionless URL.
+	return Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 5)).toString("latin1") === "%PDF-"
+		? ".pdf"
+		: undefined;
 }
 
 function resolveImageMimeType(mime: string, extensionHint: string): string | null {
 	if (mime.startsWith("image/")) return mime;
-	const generic =
-		mime.length === 0 || mime === "application/octet-stream" || mime === "binary/octet-stream" || mime === "unknown";
-	return generic ? (IMAGE_MIME_BY_EXTENSION.get(extensionHint) ?? null) : null;
+	return GENERIC_MIMES.has(mime) ? (IMAGE_MIME_BY_EXTENSION.get(extensionHint) ?? null) : null;
 }
 
 function archiveFormatHint(mime: string, extensionHint: string): ArchiveFormat | undefined {
 	return ARCHIVE_FORMAT_HINTS.find(([, hints]) => hints.includes(extensionHint) || hints.includes(mime))?.[0];
 }
 
-/** Audio and video have no converter; report their MIME without downloading the body. */
-function shouldSkipBodyDownload(contentType: string): boolean {
+/** File extension of an audio or video body `wanted` asks for, by its MIME type, or by its URL when that says little. */
+function mediaExtension(mime: string, extensionHint: string, wanted: FetchMediaKinds | undefined): string | undefined {
+	const labeled = mime.startsWith("audio/") || mime.startsWith("video/");
+	if (!wanted || (!labeled && !GENERIC_MIMES.has(mime))) return undefined;
+	const file = `file${extensionHint}`;
+	const extension =
+		MEDIA_EXTENSION_BY_MIME.get(mime) ?? (isVideoPath(file) || isAudioPath(file) ? extensionHint : undefined);
+	if (!extension) return undefined;
+	const isVideo = labeled ? mime.startsWith("video/") : isVideoPath(file);
+	return (isVideo ? wanted.video : wanted.audio) ? extension : undefined;
+}
+
+/** Audio and video have no converter; one nobody asked for is reported by its MIME type, not downloaded. */
+function shouldSkipBodyDownload(contentType: string, url: string, wanted: FetchMediaKinds | undefined): boolean {
 	const mime = normalizeMime(contentType);
-	return mime.startsWith("audio/") || mime.startsWith("video/");
+	if (!mime.startsWith("audio/") && !mime.startsWith("video/")) return false;
+	return mediaExtension(mime, getExtensionHint(url), wanted) === undefined;
 }
 
 function sampleLooksBinary(text: string): boolean {
@@ -226,21 +290,34 @@ async function remoteReaderOptions(settings: Settings) {
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
 }
 
+/** Matches the hosts the native reader's GitLab handler serves (`crates/web/src/sites/gitlab.rs`). */
+function isGitlabComUrl(url: string): boolean {
+	try {
+		return new URL(url).hostname === "gitlab.com";
+	} catch {
+		return false;
+	}
+}
+
 /**
- * Settings and credentials the native reader's site handlers read: the GitHub token, the
- * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
+ * Settings and credentials the native reader's site handlers read: the GitHub token, the GitLab token for
+ * gitlab.com URLs, the `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
  * the resolved Grok request target.
  */
-async function siteReaderOptions(url: string, { session, signal }: RenderContext) {
+async function siteReaderOptions(url: string, { session, signal, timeout }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
+	// The GitLab handler calls gitlab.com's API; without a token every read spends the per-IP unauthenticated budget
+	// (HTTP 429 `unauthenticated_traffic_per_ip`) and private projects read as missing.
+	if (isGitlabComUrl(url)) {
+		const gitlabToken = await resolveGitlabApiToken("gitlab.com", { signal, timeoutMs: timeout * 1000 });
+		if (gitlabToken) siteCredentials.push({ site: "gitlab", token: gitlabToken });
+	}
 	const siteSettings: { key: string; value: string }[] = [
 		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
 	];
-	const x = session.modelRegistry
-		? await resolveXReader(url, session.settings, session.modelRegistry, signal)
-		: undefined;
+	const x = await resolveXReader(url, session, signal);
 	if (x) {
 		siteCredentials.push({ site: "x", token: x.token });
 		siteSettings.push(
@@ -256,19 +333,20 @@ async function siteReaderOptions(url: string, { session, signal }: RenderContext
 /**
  * The Grok model, bearer, base URL and extra headers for reading an X URL: the first model of
  * {@link xaiModelChain} whose credential resolves (an API key or a refreshed OAuth access token),
- * never sending official xAI OAuth credentials to a custom endpoint. `undefined` for other URLs and
- * without usable xAI credentials.
+ * never sending official xAI OAuth credentials to a custom endpoint. Under `--offline` only models on
+ * the session model's provider qualify. `undefined` for other URLs, without a model registry, without
+ * usable xAI credentials, and offline when no candidate is on the session model's provider.
  */
-async function resolveXReader(
-	url: string,
-	settings: Settings,
-	modelRegistry: ModelRegistry,
-	signal: AbortSignal | undefined,
-) {
+async function resolveXReader(url: string, session: ToolSession, signal: AbortSignal | undefined) {
+	const { settings, modelRegistry } = session;
+	if (!modelRegistry) return undefined;
 	const target = parseXUrl(url);
 	if (!target || target.kind === "unsupported") return undefined;
+	const offline = cfgOffline.get(settings);
+	const sessionProvider = session.getActiveModel?.()?.provider;
 	for (const model of xaiModelChain(modelRegistry, settings)) {
 		if (model.provider !== "xai" && model.provider !== "xai-oauth") continue;
+		if (offline && model.provider !== sessionProvider) continue;
 		const customEndpoint = model.baseUrl.replace(/\/+$/, "") !== XAI_DEFAULT_BASE_URL;
 		const origin = modelRegistry.authStorage.keys.source(model.provider)?.kind;
 		const officialOAuthCredential =
@@ -297,7 +375,7 @@ async function renderSqlitePayload(bytes: Uint8Array): Promise<string> {
 	try {
 		const tempPath = path.join(tempDir, "payload.sqlite");
 		await Bun.write(tempPath, bytes);
-		db = await openSqliteReadConnection(tempPath);
+		db = openSqliteReader(tempPath);
 		return renderTableList(applyListLimit(listTables(db), { limit: URL_LIST_LIMIT }).items);
 	} finally {
 		db?.close();
@@ -317,13 +395,21 @@ async function renderBinaryPayload(
 		renderer = {
 			method: "notebook",
 			label: "Notebook",
-			render: async () => notebookToEditableText(new TextDecoder().decode(bytes), base.finalUrl),
+			render: async () => {
+				// Match Bun.file().text(): a UTF-16LE BOM overrides the default UTF-8 encoding.
+				const text =
+					bytes[0] === 0xff && bytes[1] === 0xfe
+						? Buffer.from(bytes.buffer, bytes.byteOffset + 2, bytes.byteLength - 2).toString("utf16le")
+						: new TextDecoder().decode(bytes);
+				return notebookToEditableText(text, base.finalUrl);
+			},
 		};
 	} else if (SQLITE_MIMES.has(mime) || SQLITE_EXTENSIONS.has(extHint) || looksLikeSqlite(bytes)) {
 		renderer = { method: "sqlite", label: "SQLite", render: () => renderSqlitePayload(bytes) };
 	} else {
 		const format =
-			archiveFormatHint(mime, extHint) ?? (isConvertible(mime, extHint) ? undefined : sniffArchiveFormat(bytes));
+			archiveFormatHint(mime, extHint) ??
+			(markitExtension(mime, extHint, bytes) ? undefined : sniffArchiveFormat(bytes));
 		if (format) {
 			renderer = {
 				method: "archive",
@@ -345,6 +431,7 @@ async function renderBinaryPayload(
 /** Fetch a URL through the native reader and render it to text (or an inline image). */
 async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderResult> {
 	const { session, raw, timeout, signal } = ctx;
+	const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 	const fetchedAt = new Date().toISOString();
 	if (signal?.aborted) throw new ToolAbortError();
 
@@ -358,8 +445,11 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 
 	const output = await readUrl(url, {
 		raw,
+		// The whole visible page, not the reader's main-content guess: measured on LexBench-Web-Fetch, auto
+		// selection kept 8/30 pages' required content, full 18/30.
+		mode: raw ? undefined : "full",
 		hidden: "reachable",
-		browser: !raw,
+		browser: !raw && cfgBrowserEnabled.get(session.settings),
 		sites: !raw,
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
@@ -368,7 +458,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: session.fetch,
-		skipBody: shouldSkipBodyDownload,
+		skipBody: contentType => shouldSkipBodyDownload(contentType, url, ctx.media),
 	});
 	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
 	const contentType = output.responseHeaders.find(({ name }) => name.toLowerCase() === "content-type")?.value;
@@ -376,27 +466,28 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.status === 204) {
 		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
 	}
-	if (output.kind === "blob") return renderBlob(base, output, ctx);
+	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
+		// The reader's notes already name the failure: HTTP status, wall and transport cause.
 		const status = output.status ?? 0;
-		const notes = [
-			output.status ? `Failed to fetch URL (HTTP ${output.status})` : "Failed to fetch URL",
-			...base.notes,
-			...(output.error ? [`Cause: ${output.error}`] : []),
-		];
 		const challenge = wall && status >= 200 && status < 300;
-		return result({ ...base, notes }, mime, challenge ? "blocked" : "failed", "");
+		return result(base, mime, challenge ? "blocked" : "failed", "");
 	}
 	const content = raw ? (output.content ?? "") : finalizeOutput(output.content ?? "");
 	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
 }
 
-async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderContext): Promise<FetchRenderResult> {
+async function renderBlob(
+	base: ResultBase,
+	output: ReadOutput,
+	ctx: RenderContext,
+	{ excludeWebP }: { excludeWebP?: true },
+): Promise<FetchRenderResult> {
 	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");
 	const bytes = output.bytes;
-	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime))) {
+	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime, finalUrl, ctx.media))) {
 		const notice = binaryResult(base, mime, "binary", buildBinaryNotice(finalUrl, mime));
 		return { ...notice, truncated: output.truncated ?? false };
 	}
@@ -422,7 +513,7 @@ async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderConte
 			},
 			{
 				maxBytes: MAX_INLINE_IMAGE_OUTPUT_BYTES,
-				excludeWebP: webpExclusionForModel(ctx.session.getActiveModel?.()),
+				excludeWebP,
 			},
 		);
 		if (!(resized.originalWidth > 0 && resized.originalHeight > 0 && resized.width > 0 && resized.height > 0)) {
@@ -442,12 +533,18 @@ async function renderBlob(base: ResultBase, output: ReadOutput, ctx: RenderConte
 			image: { data: resized.data, mimeType: resized.mimeType },
 		};
 	}
+	const extension = mediaExtension(mime, extHint, ctx.media);
+	if (extension) {
+		const notice = buildBinaryNotice(finalUrl, mime, bytes.byteLength);
+		return { ...binaryResult(base, mime, "binary", notice), media: { bytes, extension } };
+	}
+	const markitExt = imageMimeType ? undefined : markitExtension(mime, extHint, bytes);
 	if (imageMimeType) {
 		notes.push(
 			`Image MIME type ${imageMimeType} is unsupported for inline model serialization; returning text metadata only`,
 		);
-	} else if (isConvertible(mime, extHint)) {
-		const converted = await convertWithMarkit(bytes, extHint, ctx.timeout, ctx.signal);
+	} else if (markitExt) {
+		const converted = await convertWithMarkit(bytes, markitExt, ctx.timeout, ctx.signal);
 		if (converted.ok && converted.content.trim().length > 50) {
 			notes.push("Converted with markit");
 			return binaryResult(base, mime, "markit", converted.content);
@@ -468,6 +565,7 @@ export interface ReadUrlEntry {
 	artifactPath?: string;
 	details: ReadUrlToolDetails;
 	image?: FetchImagePayload;
+	media?: FetchedMedia;
 	output: string;
 	content: string;
 }
@@ -487,13 +585,13 @@ export async function fetchReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	options?: { ensureArtifact?: boolean; media?: FetchMediaKinds },
 ): Promise<ReadUrlEntry> {
 	const { path: url, raw = false } = params;
 	const timeout = clampTimeout("fetch", 30, cfgToolsMaxTimeout.get(session.settings));
 	if (signal?.aborted) throw new ToolAbortError();
 
-	const ctx: RenderContext = { session, raw, timeout, signal };
+	const ctx: RenderContext = { session, raw, timeout, signal, media: raw ? undefined : options?.media };
 	let result =
 		(raw ? null : ((await renderUrlArchiveMember(url, ctx)) ?? (await renderUrlJsonQuery(url, ctx)))) ??
 		(await renderUrl(url, ctx));
@@ -502,9 +600,12 @@ export async function fetchReadUrl(
 		result = { ...result, notes: [...result.notes, cutNote] };
 	}
 	const notes = result.notes.length > 0 ? `Notes: ${result.notes.join("; ")}\n` : "";
-	const output = raw
-		? result.content
-		: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
+	// A raw read shows the body alone, unless there is none: a failed or empty response keeps its
+	// status header so the HTTP status and failure notes are not lost.
+	const output =
+		raw && result.content !== "" && !isFailedReadUrlMethod(result.method)
+			? result.content
+			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
 	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
 
 	return {
@@ -521,6 +622,7 @@ export async function fetchReadUrl(
 			notes: result.notes,
 		},
 		image: result.image,
+		media: result.media,
 		output,
 		content: result.content,
 	};
@@ -557,6 +659,7 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
 	parsed.search = pairs.length > 0 ? `?${pairs.join("&")}` : "";
 	const result = await renderUrl(parsed.href, ctx);
 	if (!result.contentType.includes("json")) return null;
+	if (isFailedReadUrlMethod(result.method)) return result;
 	const scratch = path.join(os.tmpdir(), `omp-url-json-${crypto.randomUUID()}.json`);
 	await Bun.write(scratch, result.content);
 	try {
@@ -615,9 +718,15 @@ export async function materializeReadUrlToFile(
 ): Promise<{ path: string; details: ReadUrlToolDetails }> {
 	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
 	const { content, details } = await fetchReadUrl(session, params, signal);
+	// A failed fetch is not an empty document: searching it would report a false miss.
+	if (isFailedReadUrlMethod(details.method)) {
+		const target = redactUrlForLog(details.url, "omit") + (params.raw ? ":raw" : "");
+		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, url => redactUrlForLog(url, "omit"));
+		throw new ToolError(`Cannot search ${target}: ${reason || "the fetch failed"}`);
+	}
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
-	const dir = root ? path.join(root, "url-search") : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
+	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
 	await fs.mkdir(dir, { recursive: true });
 	const hash = Bun.hash(`${params.raw ? "raw" : "rendered"}:${details.finalUrl}`).toString(36);
 	const ext = getExtensionHint(details.finalUrl);
@@ -626,12 +735,16 @@ export async function materializeReadUrlToFile(
 	return { path: contentPath, details };
 }
 
-export async function executeReadUrl(
+/** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
+export function isFailedReadUrlMethod(method: string): boolean {
+	return method === "failed" || method === "blocked";
+}
+
+/** Render a fetched URL entry as a whole-document read result. */
+export async function readUrlEntryResult(
 	session: ToolSession,
-	params: { path: string; raw?: boolean },
-	signal?: AbortSignal,
+	entry: ReadUrlEntry,
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	const entry = await fetchReadUrl(session, params, signal);
 	let truncation = truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
 	if (truncation.firstLineExceedsLimit) {
 		// `truncateHead` keeps whole lines only, so a minified page's first line left the body empty.

@@ -16,6 +16,7 @@ import type {
 	ProviderResponseMetadata,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 function sseEventBytes(event: AssistantMessageEvent): Uint8Array {
 	return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
@@ -199,6 +200,20 @@ describe("streamPiNative request shape", () => {
 		});
 	});
 
+	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
+		const { fetch, body } = capture();
+		const model = getBundledModel("openai", "gpt-4o-mini");
+		await streamSimple({ ...model, transport: "pi-native" }, baseContext, {
+			...key,
+			fetch,
+			temperature: 0.6,
+			topP: 0.9,
+			topK: 40,
+		}).result();
+		expect(body().options).toMatchObject({ temperature: 0.6, topP: 0.9 });
+		expect(body().options).not.toHaveProperty("topK");
+	});
+
 	it.each([undefined, "from-caller"])("merges Bedrock options and honors caller User-Agent %j", async agent => {
 		const { fetch, body } = capture();
 		const guardrail = {
@@ -249,6 +264,14 @@ describe("streamPiNative request shape", () => {
 		for (const field of Object.keys(excluded)) expect(options).not.toHaveProperty(field);
 		expect(options.maxTokens).toBe(1024);
 		expect(metadata).toMatchObject({ status: 200, requestId: "gateway-request-id", headers });
+	});
+
+	it("keeps maxTokens off the wire for a model that cannot take an output cap", async () => {
+		const { fetch, body } = capture();
+		const model = fakeModel({ omitMaxOutputTokens: true });
+		await streamPiNative(model, baseContext, { ...key, fetch, maxTokens: 1024, temperature: 0 }).result();
+		expect(body().options).toMatchObject({ temperature: 0 });
+		expect(body().options).not.toHaveProperty("maxTokens");
 	});
 
 	it("rejects a missing gateway base URL", async () => {

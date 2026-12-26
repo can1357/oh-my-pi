@@ -11,7 +11,9 @@
  */
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
-import { open, sealSerialized } from "./crypto";
+import { sealText } from "@oh-my-pi/pi-utils/aes-gcm";
+import { RelayRetry } from "@oh-my-pi/pi-wire/relay-retry";
+import { open } from "./crypto";
 import type { CollabFrame, EncodedFrame, RelayControlMessage } from "./protocol";
 import { packEnvelope, unpackEnvelope } from "./protocol";
 
@@ -22,8 +24,6 @@ const RELAY_CLOSE_REASONS: Record<number, string> = {
 	4029: "room is full",
 };
 
-const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
 /**
  * How long after a transient drop a host keeps retrying the relay's duplicate-host
  * close (4009). The client can see its connection end before the relay does, and
@@ -122,7 +122,7 @@ export class CollabSocket {
 
 	readonly #opts: CollabSocketOptions;
 	#ws: WebSocket | null = null;
-	#retryTimer: NodeJS.Timeout | undefined;
+	readonly #retry = new RelayRetry();
 	#backpressureDrainTimer: NodeJS.Timeout | undefined;
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
@@ -210,7 +210,7 @@ export class CollabSocket {
 	onRoomRecreated?: () => void;
 
 	connect(): void {
-		if (this.#ws || this.#retryTimer) return;
+		if (this.#ws || this.#retry.pending) return;
 		this.#closed = false;
 		this.#retryMissingRoom = false;
 		this.#hostReclaimUntil = undefined;
@@ -514,7 +514,7 @@ export class CollabSocket {
 				if (this.#closed || generation !== this.#sendGeneration) return;
 				if (pending.cancelled) continue;
 				const serialized = typeof next.value === "string" ? next.value : JSON.stringify(next.value);
-				const sealed = await sealSerialized(this.#opts.key, serialized);
+				const sealed = await sealText(this.#opts.key, serialized);
 				if (this.#closed || generation !== this.#sendGeneration) return;
 				if (pending.cancelled) continue;
 				if ((await this.#sendEnvelope(pending, packEnvelope(pending.targetPeer, sealed), generation)) === "stop") {
@@ -540,7 +540,7 @@ export class CollabSocket {
 				value = next.value;
 			}
 			const serialized = typeof value === "string" ? value : JSON.stringify(value);
-			const sealed = await sealSerialized(this.#opts.key, serialized);
+			const sealed = await sealText(this.#opts.key, serialized);
 			if (this.#closed || generation !== this.#sendGeneration) return;
 			if (pending.cancelled) continue;
 			const envelope = packEnvelope(pending.targetPeer, sealed);
@@ -645,8 +645,8 @@ export class CollabSocket {
 
 	/** Intentional close: clears any retry timer, suppresses reconnect. A later connect() starts fresh. */
 	close(): void {
-		const hadActivity = this.#ws !== null || this.#retryTimer !== undefined;
-		this.#clearRetry();
+		const hadActivity = this.#ws !== null || this.#retry.pending;
+		this.#retry.clear();
 		this.#clearProvisional();
 		this.#stopHeartbeat();
 		const wasClosed = this.#closed;
@@ -918,7 +918,7 @@ export class CollabSocket {
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#clearRetry();
+		this.#retry.clear();
 		this.#clearProvisional();
 		this.#stopHeartbeat();
 		this.#discardPendingSends();
@@ -934,20 +934,13 @@ export class CollabSocket {
 		this.onClose?.(reason, false);
 	}
 
-	#scheduleRetry(attempt: number, maxMs = BACKOFF_MAX_MS): void {
-		const base = Math.min(BACKOFF_BASE_MS * 2 ** attempt, maxMs);
-		const delay = base * (0.75 + Math.random() * 0.5);
-		this.#retryTimer = setTimeout(() => {
-			this.#retryTimer = undefined;
-			if (this.#closed) return;
-			this.#openSocket();
-		}, delay);
-	}
-
-	#clearRetry(): void {
-		if (this.#retryTimer !== undefined) {
-			clearTimeout(this.#retryTimer);
-			this.#retryTimer = undefined;
-		}
+	#scheduleRetry(attempt: number, maxMs?: number): void {
+		this.#retry.schedule(
+			attempt,
+			() => {
+				if (!this.#closed) this.#openSocket();
+			},
+			maxMs,
+		);
 	}
 }

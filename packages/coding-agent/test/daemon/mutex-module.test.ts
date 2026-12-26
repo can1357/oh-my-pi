@@ -12,15 +12,8 @@ import { DaemonMutex, type MutexDaemon, mutexModule } from "../../src/daemon/mod
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 import { delivered, LocalModuleDaemon } from "../fixtures/local-module-daemon";
 
-/** A daemon whose mutex unit runs in this process; every attach is one process's tunnel. */
-class LocalDaemon extends LocalModuleDaemon {
-	constructor() {
-		super(mutexModule);
-	}
-}
-
 /** One simulated process's mutex on `daemon`. */
-function processMutex(daemon: LocalDaemon, waitMs?: number): DaemonMutex {
+function processMutex(daemon: LocalModuleDaemon, waitMs?: number): DaemonMutex {
 	return new DaemonMutex("test", { connect: async () => daemon, waitMs });
 }
 
@@ -36,7 +29,7 @@ function take(mutex: DaemonMutex, key: string): { granted: boolean; release: Pro
 
 describe("daemon mutex", () => {
 	it("grants a key to one process at a time, in the order they asked, and other keys meanwhile", async () => {
-		const daemon = new LocalDaemon();
+		const daemon = new LocalModuleDaemon(mutexModule);
 		const first = await processMutex(daemon).lock("k");
 		const second = take(processMutex(daemon), "k");
 		await delivered();
@@ -53,22 +46,24 @@ describe("daemon mutex", () => {
 		expect(third.granted).toBe(true);
 	});
 
-	it("passes the key on when the process holding it goes away", async () => {
-		const daemon = new LocalDaemon();
+	it.each([
+		// The holder's process exited: its connection closed without an unlock.
+		["the process holding it goes away", (daemon: LocalModuleDaemon) => daemon.tunnels[0].close()],
+		["the daemon stops the unit", (daemon: LocalModuleDaemon) => daemon.stop()],
+	])("lets a waiter go ahead when %s", async (_, interrupt) => {
+		const daemon = new LocalModuleDaemon(mutexModule);
 		await processMutex(daemon).lock("k");
 		const waiting = take(processMutex(daemon), "k");
 		await delivered();
 		expect(waiting.granted).toBe(false);
 
-		// The holder's process exited: its connection closed without an unlock.
-		daemon.tunnels[0].close();
+		await interrupt(daemon);
 		await delivered();
 		expect(waiting.granted).toBe(true);
-		(await waiting.release)();
 	});
 
 	it("stops waiting at its limit, goes ahead, and leaves the line", async () => {
-		const daemon = new LocalDaemon();
+		const daemon = new LocalModuleDaemon(mutexModule);
 		const held = await processMutex(daemon).lock("k");
 		// A real 20 ms limit: it runs on the mutex's own timer, beside deliveries that need the event loop.
 		const impatient = processMutex(daemon, 20);
@@ -93,15 +88,13 @@ describe("daemon mutex", () => {
 			throw new Error("no daemon");
 		});
 		const offline = new DaemonMutex("test", { connect });
-
 		(await offline.lock("a"))();
 		(await offline.lock("b"))();
 		expect(connect).toHaveBeenCalledTimes(1);
 	});
 
 	it("makes the locks of one process take turns on a key", async () => {
-		const daemon = new LocalDaemon();
-		const mutex = processMutex(daemon);
+		const mutex = processMutex(new LocalModuleDaemon(mutexModule));
 		const first = await mutex.lock("k");
 		const second = take(mutex, "k");
 		await delivered();
@@ -110,18 +103,6 @@ describe("daemon mutex", () => {
 		first();
 		(await second.release)();
 		expect(second.granted).toBe(true);
-	});
-
-	it("goes ahead when the daemon stops the unit while it waits", async () => {
-		const daemon = new LocalDaemon();
-		await processMutex(daemon).lock("k");
-		const waiting = take(processMutex(daemon), "k");
-		await delivered();
-		expect(waiting.granted).toBe(false);
-
-		await daemon.stop();
-		await delivered();
-		expect(waiting.granted).toBe(true);
 	});
 });
 
@@ -168,12 +149,10 @@ describe("hint single-flight through the daemon", () => {
 				child.stdin.write("go\n");
 				await child.stdin.flush();
 			}
-			await Promise.all(
-				children.map(async ({ child, stderr }) => {
-					const code = await child.exited;
-					if (code !== 0) throw new Error(`child exited ${code}: ${await stderr}`);
-				}),
-			);
+			for (const { child, stderr } of children) {
+				const code = await child.exited;
+				if (code !== 0) throw new Error(`child exited ${code}: ${await stderr}`);
+			}
 
 			const calls = (await fs.readFile(callsPath, "utf8")).trim().split("\n").sort();
 			expect(calls).toEqual(["hint-0", "hint-1", "hint-2", "hint-3", "hint-4", "hint-5"]);

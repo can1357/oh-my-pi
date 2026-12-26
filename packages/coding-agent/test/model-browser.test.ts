@@ -1,8 +1,7 @@
-import { afterEach, describe, expect, onTestFinished, setSystemTime, spyOn, test, vi } from "bun:test";
+import { afterEach, describe, expect, onTestFinished, spyOn, test, vi } from "bun:test";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import * as catalog from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -10,6 +9,8 @@ import {
 	createModelMentionSource,
 	getModelMentionSuggestions,
 } from "@oh-my-pi/pi-coding-agent/autocomplete/model-mention";
+import { parseMentionQuery } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions/parse";
+import { ModelsMentionSource } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions/sources/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -23,6 +24,7 @@ import {
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { ModelBrowser, modelPreview } from "../src/ui/overlays/pickers/model-browser";
@@ -79,14 +81,21 @@ function firstRow(browser: ModelBrowserState, width: number): string {
 	return lines.slice(search + 1).find(line => line.trim() !== "") ?? "";
 }
 
-/** The rendered row naming `needle`. */
-function rowFor(browser: ModelBrowserState, needle: string, width = 120): string | undefined {
-	return renderLines(browser, width).find(line => line.includes(needle));
-}
-
 /** The detail line (last painted row) of the browser showing only `models`. */
 function detailLine(models: Model[], width = 160): string {
 	return renderLines(makeBrowser(models), width).at(-1) as string;
+}
+
+/** The struck-through characters of each painted row that has any. */
+function struck(rows: readonly string[]): string[] {
+	return cellGrid(rows)
+		.map(row =>
+			row
+				.filter(cell => cell.strike)
+				.map(cell => cell.ch)
+				.join(""),
+		)
+		.filter(text => text !== "");
 }
 
 /** Model rows the browser shows (separators excluded). */
@@ -100,11 +109,11 @@ function freeCount(browser: ModelBrowserState): number {
 	return visibleCount(browser);
 }
 
-/** The compact preview of the selected model, as text. */
-function previewText(browser: ModelBrowserState): string {
+/** The selected model's preview as text. */
+function previewText(browser: ModelBrowserState, mode: "compact" | "full" = "compact"): string {
 	const item = browser.selected();
 	if (!item) return "";
-	return Bun.stripANSI(printRows(() => modelPreview(browser, item, "compact", undefined), 160).join("\n"));
+	return Bun.stripANSI(printRows(() => modelPreview(browser, item, mode, undefined), 160).join("\n"));
 }
 
 /** Headless ranking of `models` for `query`, as selectors. */
@@ -179,6 +188,48 @@ describe("createModelMentionSource", () => {
 		expect(selectors()).toContain("c/example-3");
 	});
 
+	test("completes speeds after an effort and efforts after a speed, keeping the typed modifier", () => {
+		const gpt = makeModel("openai/gpt-x", {
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High] },
+		});
+		const candidates = mentionSource(Settings.isolated(), () => [gpt, makeModel("ollama/local")]);
+		const values = (text: string) => {
+			const completion = getModelMentionSuggestions(text, candidates);
+			return completion.kind === "matched" ? completion.suggestions.items.map(item => item.value) : [];
+		};
+		expect(values("^openai/gpt-x:high:")).toEqual([
+			"openai/gpt-x:high:fast",
+			"openai/gpt-x:high:ultrafast",
+			"openai/gpt-x:high:slow",
+			"openai/gpt-x:high:std",
+		]);
+		expect(values("^openai/gpt-x:fast:")).toEqual(["openai/gpt-x:low:fast", "openai/gpt-x:high:fast"]);
+		expect(values("^openai/gpt-x:s")).toEqual(["openai/gpt-x:slow", "openai/gpt-x:std"]);
+		// A model with no service-tier knob offers no speeds.
+		expect(values("^ollama/local:f")).toEqual(["ollama/local"]);
+	});
+
+	test("the palette's model source completes efforts and speeds after either one", () => {
+		const gpt = makeModel("openai/gpt-x", {
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High] },
+		});
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(Settings.isolated()),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [gpt],
+				getAll: () => [gpt],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [],
+		});
+		const values = (text: string) => models.querySync(parseMentionQuery(text)!).items.map(item => item.value);
+		expect(values("^gpt-x:high:u")).toEqual(["openai/gpt-x:high:ultrafast"]);
+		expect(values("^gpt-x:fast:h")).toEqual(["openai/gpt-x:high:fast"]);
+	});
+
 	test("hides an effort row whose selector names an available model outside the picker scope", () => {
 		const glm = makeModel("a/glm", {
 			reasoning: true,
@@ -207,13 +258,11 @@ describe("ModelBrowser search ranking", () => {
 		expect(row).not.toContain(model.id);
 	});
 
-	test("searching a connected account name finds its model rather than the same ID on another provider", () => {
-		const name = "Example Cloud subscription";
-		spyOn(authRules, "providerConnectedName").mockImplementation(key => (key === "example-cloud" ? name : undefined));
-		const browser = makeBrowser([makeModel("example-key/example-v4"), makeModel("example-cloud/example-v4")]);
-		browser.setQuery(name);
+	test("searching a provider display name finds its model rather than the same ID on another provider", () => {
+		const browser = makeBrowser([makeModel("google/example-v4"), makeModel("google-ai-ultra/example-v4")]);
+		browser.setQuery("Google AI Ultra");
 		expect(browser.visible.flatMap(row => (isSeparator(row) ? [] : [row.selector]))).toEqual([
-			"example-cloud/example-v4",
+			"google-ai-ultra/example-v4",
 		]);
 	});
 
@@ -376,6 +425,39 @@ describe("ModelBrowser native model metadata", () => {
 		expect(detailLine([makeModel("openai/gpt-5")])).toContain("gpt-5 · 128k ctx · 1k out · free per M");
 	});
 
+	test("strikes through exactly the rates a plan covers, in every list and preview", () => {
+		const pass = makeModel("pass/included", { cost: LIST_PRICE, pricingStatus: "included" });
+		const metered = makeModel("openai/metered", { cost: LIST_PRICE });
+		const painted = (model: Model, contextTokens: number): string[] => {
+			const browser = new ModelBrowserState(createModelBrowserSource(Settings.isolated()), {
+				currentContextTokens: contextTokens,
+				markOverContext: true,
+			});
+			browser.setItems(buildBrowserItems([model]));
+			const term = mountLayer(() => ModelBrowser({ browser }), { columns: 160, rows: 24 });
+			try {
+				return struck(term.render());
+			} finally {
+				term.dispose();
+			}
+		};
+		// The list row and the detail line; a row past the context limit is dimmed whole and keeps the strike.
+		expect(painted(pass, 0)).toEqual(["$1.25/10", "$1.25/10"]);
+		expect(painted(pass, 200_000)).toEqual(["$1.25/10", "$1.25/10"]);
+		expect(painted(metered, 0)).toEqual([]);
+
+		const browser = makeBrowser([pass]);
+		const item = browser.selected()!;
+		// Units and separators between the rates stay unstruck.
+		expect(previewText(browser, "full")).toContain("$1.25 in · $10 out per M (included)");
+		expect(struck(printRows(() => modelPreview(browser, item, "full", undefined), 160))).toEqual(["$1.25$10"]);
+		expect(struck(printRows(() => modelPreview(browser, item, "compact", undefined), 160))).toEqual(["$1.25/10"]);
+
+		const [covered, paid] = browser.pickerItems(buildBrowserItems([pass, metered])).items;
+		expect(covered?.facts?.price).toEqual([{ s: "strike", t: "$1.25·10" }]);
+		expect(paid?.facts?.price).toBe("$1.25·10");
+	});
+
 	test("labels declared pricing states instead of calling the zero rate card free", () => {
 		// Published rates win over any declared state.
 		const metered = makeModel("openai/metered", {
@@ -384,6 +466,8 @@ describe("ModelBrowser native model metadata", () => {
 		});
 		expect(detailLine([metered])).toContain("$1.25/10 per M");
 		expect(detailLine([makeModel("subscription/included", { pricingStatus: "included" })])).toContain(" · included");
+		const pass = makeModel("pass/included", { cost: LIST_PRICE, pricingStatus: "included" });
+		expect(detailLine([pass])).toContain("$1.25/10 per M (included)");
 		expect(detailLine([makeModel("fixture/unpriced", { pricingStatus: "unknown" })])).toContain(" · pricing unknown");
 
 		const browser = makeBrowser([makeModel("cursor/default", { pricingStatus: "variable" })]);
@@ -395,6 +479,32 @@ describe("ModelBrowser native model metadata", () => {
 		expect(renderLines(browser, 160).at(-1)).toContain("price varies");
 		// A router priced per request is not free, so the `free` filter skips it.
 		expect(freeCount(browser)).toBe(0);
+	});
+
+	test("free search on the offline Stencil roster finds Glimmer, not the pass default", () => {
+		const seeds = catalog.seedModels("stencil");
+		const glimmer = buildModel(seeds.find(seed => seed.id === "meta/muse-glimmer-1.5")!);
+		const pass = buildModel(seeds.find(seed => seed.id === catalog.providerEntry("stencil")?.defaultModel)!);
+		const browser = makeBrowser([pass, glimmer]);
+		expect(freeCount(browser)).toBe(1);
+		expect(firstRow(browser, 160)).toContain("Muse Glimmer 1.5");
+		expect(detailLine([glimmer])).toContain(" · free · ");
+	});
+
+	test("shows unpriced Cursor snapshots as unknown and keeps them out of free search", () => {
+		const cursor = { api: "cursor-agent", baseUrl: "https://api2.cursor.sh" } satisfies Partial<ModelSpec>;
+		const unpriced = makeModel("cursor/gpt-6-astra", cursor);
+		delete unpriced.pricingStatus; // A cached row saved before the catalog declared this state.
+		const browser = makeBrowser([unpriced]);
+		expect(firstRow(browser, 160)).toContain("unknown");
+		expect(renderLines(browser, 160).at(-1)).toContain("pricing unknown");
+		const fullPreview = previewText(browser, "full");
+		expect(fullPreview).toContain("pricing unknown");
+		expect(fullPreview).not.toContain("per M");
+		expect(freeCount(browser)).toBe(0);
+
+		const metered = makeModel("cursor/deepseek-v41-flash-1017-high", cursor);
+		expect(firstRow(makeBrowser([metered]), 160)).toContain("$0.3/1.2");
 	});
 
 	test("shows the rate card in force, not the one current when the row was built", () => {
@@ -439,142 +549,6 @@ describe("ModelBrowser native model metadata", () => {
 		expect(rows.every(line => Bun.stringWidth(line) <= 100)).toBe(true);
 		expect(detailLine([model])).toContain(`${cell} per M`);
 		expect(freeCount(browser)).toBe(free ? 1 : 0);
-	});
-});
-
-/** A Factory Droid row: upstream list price as `cost`, the base Standard Credits rate as the badge. */
-function droid(id: string, credits: number, overrides?: Partial<ModelSpec>): Model {
-	return makeModel(`factory-droid/${id}`, { cost: { ...LIST_PRICE }, factoryDroidCredits: credits, ...overrides });
-}
-
-describe("Factory Droid credits", () => {
-	test("shows list price with the credit badge; zero list prices and credit-only rows due a charge are not free", () => {
-		const browser = makeBrowser([
-			droid("claude-opus-5", 2),
-			droid("preview-credit-model", 2, { cost: { ...FREE } }),
-			// Credit-only rows are classified by the credit rate due now, not the base.
-			droid("charged-now", 0, {
-				cost: { ...FREE },
-				factoryDroidCreditCards: [{ effectiveFrom: Date.now() - 86_400_000, input: 0.5 }],
-			}),
-		]);
-		expect(rowFor(browser, "claude-opus-5")).toContain("$1.25/10 2×");
-		for (const [id, badge] of [
-			["preview-credit-model", "2×"],
-			["charged-now", "0.5×"],
-		]) {
-			expect(rowFor(browser, id)).toContain(badge);
-			expect(rowFor(browser, id)).not.toContain("free");
-		}
-		expect(freeCount(browser)).toBe(0);
-	});
-
-	test("shows the dated credit rate due now and names the next one in the detail, never cutting other facts", () => {
-		const upcoming = droid("gpt-5.6-sol", 2, {
-			reasoning: true,
-			input: ["text", "image"],
-			factoryDroidCreditCards: [
-				{ effectiveFrom: Date.now() - 86_400_000, input: 1.6 },
-				{ effectiveFrom: Date.parse("2099-11-22T00:00:00Z"), input: 2 },
-			],
-		});
-		for (const width of [80, 120]) {
-			const rows = renderLines(makeBrowser([upcoming]), width);
-			const row = rows.find(line => line.includes("gpt-5.6-sol"));
-			expect(row).toContain("$1.25/10 1.6×");
-			expect(row).not.toContain("from 2099-11-22");
-			expect(rows.some(line => line.includes("reasoning · vision"))).toBe(true);
-		}
-		expect(renderLines(makeBrowser([upcoming]), 160).some(line => line.includes("· 2× from 2099-11-22"))).toBe(true);
-	});
-
-	const startsAt = Date.parse("2026-08-22T00:00:00Z");
-	const endsAt = Date.parse("2026-11-22T00:00:00Z");
-	const promoted = droid("gpt-5.6-sol", 2, {
-		factoryDroidCreditCards: [
-			{ effectiveFrom: startsAt, input: 1.6 },
-			{ effectiveFrom: endsAt, input: 2 },
-		],
-	});
-	const text = (value: unknown) => JSON.stringify(value);
-	const at = (time: number) => setSystemTime(new Date(time));
-
-	test("an open browser drops the discount from rows, picker and preview once the next card takes over", () => {
-		try {
-			at(endsAt - 1000);
-			const browser = makeBrowser([promoted]);
-			const catalogue = buildBrowserItems([promoted]);
-			expect(rowFor(browser, "gpt-5.6-sol")).toContain("1.6×");
-			expect(text(browser.view())).toContain("1.6×");
-			expect(text(browser.pickerItems(catalogue))).toContain("1.6×");
-			expect(previewText(browser)).toContain("2× from 2026-11-22");
-
-			at(endsAt);
-			// A refresh that re-tracks the same items first must not swallow the passed card date.
-			expect(text(browser.pickerItems([...catalogue]))).not.toContain("1.6×");
-			expect(rowFor(browser, "gpt-5.6-sol")).toContain("$1.25/10 2×");
-			expect(text(browser.view())).not.toContain("1.6×");
-			expect(previewText(browser)).not.toContain("× from ");
-		} finally {
-			setSystemTime();
-		}
-	});
-
-	test("a row hidden while its discounted card takes effect shows the discount when it comes back", () => {
-		try {
-			at(startsAt - 1000);
-			const browser = makeBrowser([]);
-			const items = buildBrowserItems([promoted, droid("claude-opus-5", 2)]);
-			const without = items.filter(item => item.model !== promoted);
-			browser.setItems(items);
-			expect(renderLines(browser, 120).join("\n")).toContain("$1.25/10 2×");
-			expect(text(browser.view())).toContain("$1.25/10 2×");
-			expect(text(browser.pickerItems(items))).toContain("$1.25·10 2×");
-
-			// `@role` mode and scope hops hide the row, then restore the same item objects.
-			browser.setItems(without);
-			expect(text(browser.view())).not.toContain("gpt-5.6-sol");
-			browser.pickerItems(without);
-			at(startsAt);
-			browser.setItems(items);
-			expect(renderLines(browser, 120).join("\n")).toContain("$1.25/10 1.6×");
-			expect(text(browser.view())).toContain("1.6×");
-			expect(text(browser.pickerItems(items))).toContain("1.6×");
-		} finally {
-			setSystemTime();
-		}
-	});
-
-	test("an open `free` search follows credit-only models across cards that charge or free them", () => {
-		// Ids without an `e`, so only the `free` search word can match the query.
-		const charged = () =>
-			droid("kilo", 0, { cost: { ...FREE }, factoryDroidCreditCards: [{ effectiveFrom: startsAt, input: 0.5 }] });
-		const freed = () =>
-			droid("mango", 0.5, { cost: { ...FREE }, factoryDroidCreditCards: [{ effectiveFrom: endsAt, input: 0 }] });
-		const search = (models: Model[]) => {
-			const browser = makeBrowser(models);
-			browser.setQuery("free");
-			return () => renderLines(browser, 120).join("\n");
-		};
-		try {
-			at(startsAt - 1000);
-			const both = search([charged(), freed()]);
-			expect(both()).toContain("factory-droid/kilo");
-			expect(both()).not.toContain("factory-droid/mango");
-			at(startsAt);
-			expect(both()).not.toContain("factory-droid/kilo");
-			at(endsAt);
-			expect(both()).toContain("factory-droid/mango");
-
-			// The only dated card belongs to a row the query never showed.
-			at(endsAt - 1000);
-			const hidden = search([freed()]);
-			expect(hidden()).not.toContain("factory-droid/mango");
-			at(endsAt);
-			expect(hidden()).toContain("factory-droid/mango");
-		} finally {
-			setSystemTime();
-		}
 	});
 });
 
@@ -625,8 +599,9 @@ describe("serviceTierFor", () => {
 			makeModel("openai-codex/gpt-6-astra", { api: "openai-codex-responses", reasoning: true, serviceTiers });
 
 		expect(tierFor(openai, firstParty)).toBe("ultrafast");
-		// Codex realizes it only when discovery advertises it, so the browser must not label a dropped tier.
-		expect(tierFor(openai, codex())).toBeUndefined();
+		// Codex sends Ultrafast only when discovery advertises it; the selection degrades to Fast otherwise.
+		expect(tierFor(openai, codex())).toBe("priority");
+		expect(tierFor(openai, codex(["priority"]))).toBe("priority");
 		expect(tierFor(openai, codex(["ultrafast"]))).toBe("ultrafast");
 		expect(tierFor(openai, anthropic)).toBeUndefined();
 		// Anthropic realizes priority through fast mode, so no served tier is ever recorded for it.

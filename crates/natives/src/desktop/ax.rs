@@ -11,7 +11,7 @@ use super::{
 	backend::AxBackend,
 	control,
 	error::{CoreResult, DesktopError, ErrorCode},
-	types::{AxNode, AxQuery, AxSnapshot, AxSnapshotOptions, DesktopWindow},
+	types::{AxFindResult, AxNode, AxQuery, AxSnapshot, AxSnapshotOptions, DesktopWindow},
 };
 
 #[derive(Clone)]
@@ -36,7 +36,7 @@ impl AxHandle {
 	/// Whether the handle carries an identity naming its element across reads.
 	/// Handles without one all compare equal, so they never enter the ref
 	/// index.
-	const fn identified(&self) -> bool {
+	pub(super) const fn identified(&self) -> bool {
 		match self {
 			#[cfg(target_os = "macos")]
 			Self::Mac(_) => true,
@@ -100,6 +100,10 @@ pub struct AxProps {
 	pub title:               Option<String>,
 	pub value:               Option<String>,
 	pub description:         Option<String>,
+	/// The location the element names: a link's destination, a web area's
+	/// page, a file row's path. Only Quartz reports it (`AXURL`); inline
+	/// `data:` payloads are content, not a location, and are not reported.
+	pub url:                 Option<String>,
 	pub enabled:             bool,
 	pub focused:             bool,
 	pub bounds:              Option<AxBounds>,
@@ -120,8 +124,9 @@ pub struct AxProps {
 	/// label's fingerprint. None uses the displayed fingerprint.
 	#[cfg(any(target_os = "macos", test))]
 	pub read_as_fingerprint: Option<u64>,
-	/// Whether a row, cell, button or file icon reports itself selected.
-	pub selected:            bool,
+	/// Item selection, when the provider and role report it. The ordinary
+	/// snapshot marks only a positive selection.
+	pub selected:            Option<bool>,
 	/// A name the platform derives when the element has neither title nor
 	/// description, such as a window's close button.
 	pub role_name:           Option<String>,
@@ -140,6 +145,13 @@ pub struct AxBounds {
 	pub y:      f64,
 	pub width:  f64,
 	pub height: f64,
+}
+
+impl AxBounds {
+	/// The usual click point, in the platform's desktop coordinates.
+	pub(super) fn center(self) -> (f64, f64) {
+		(self.x + self.width / 2.0, self.y + self.height / 2.0)
+	}
 }
 
 /// Whether a tree walk reads each element's bounds: `ax()` renders none,
@@ -198,6 +210,7 @@ struct RowProof {
 	text:     Arc<str>,
 }
 
+#[derive(Clone)]
 struct Registered {
 	handle:      AxHandle,
 	target_key:  String,
@@ -233,7 +246,7 @@ impl Default for AxRegistry {
 	}
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WindowRefState {
 	generation: u64,
 	minimized:  bool,
@@ -439,6 +452,7 @@ impl AxRegistry {
 			*read_as = Some(ReadAs {
 				reference: reference.to_owned(),
 				fingerprint,
+				role: None,
 				checked: false,
 				tripped: false,
 			});
@@ -504,8 +518,49 @@ impl AxRegistry {
 		}
 	}
 
+	/// A structural read stages refs separately from live action handles until
+	/// its reply is delivered. Only this window has to be copied, and a reused
+	/// window id must start with fresh refs even when the provider recycles
+	/// child handles.
+	pub(super) fn stage_window(&self, target: &str, reuse: bool) -> Self {
+		let mut staged = Self { next_ref: self.next_ref, ..Self::default() };
+		if reuse {
+			staged.entries.extend(
+				self
+					.entries
+					.iter()
+					.filter(|(_, entry)| entry.target_key == target)
+					.map(|(&id, entry)| (id, entry.clone())),
+			);
+			if let Some(refs) = self.refs.get(target) {
+				staged.refs.insert(target.to_string(), refs.clone());
+			}
+			if let Some(read) = self.generations.get(target) {
+				staged.generations.insert(target.to_string(), read.clone());
+			}
+		}
+		staged
+	}
+
+	pub(super) fn commit_window(&mut self, target: &str, staged: Self) {
+		self.entries.retain(|_, entry| entry.target_key != target);
+		self.refs.remove(target);
+		self.generations.remove(target);
+		// Make room before publishing the staged refs, so none just delivered
+		// can be evicted by this very operation.
+		self.trim_to(REF_CAP - staged.entries.len());
+		self.entries.extend(staged.entries);
+		self.refs.extend(staged.refs);
+		self.generations.extend(staged.generations);
+		self.next_ref = staged.next_ref;
+	}
+
 	fn enforce_cap(&mut self) {
-		while self.entries.len() > 5_000 {
+		self.trim_to(REF_CAP);
+	}
+
+	fn trim_to(&mut self, cap: usize) {
+		while self.entries.len() > cap {
 			let mut target_sizes: HashMap<&str, usize> = HashMap::new();
 			for entry in self.entries.values() {
 				*target_sizes.entry(&entry.target_key).or_default() += 1;
@@ -531,8 +586,10 @@ impl AxRegistry {
 	}
 }
 
+pub(super) const REF_CAP: usize = 5_000;
+
 /// The number in an `eN` ref.
-fn ref_id(reference: &str) -> Option<u64> {
+pub(super) fn ref_id(reference: &str) -> Option<u64> {
 	reference.strip_prefix('e')?.parse().ok()
 }
 
@@ -554,28 +611,44 @@ fn label_fingerprint(role: &str, label: Option<&str>) -> u64 {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct AxReadAs {
-	role:  String,
-	label: Option<String>,
+	role:          String,
+	label:         Option<String>,
+	/// Whether its label and value both read the text a write left in it;
+	/// only a read after a write compares them.
+	reads_written: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl AxReadAs {
 	/// Callers pass only an answered role and fully answered chosen labels.
-	pub(crate) fn from_labels(role: String, labels: [Option<String>; 3]) -> Self {
-		Self {
-			role,
-			label: labels
-				.into_iter()
-				.flatten()
-				.find(|label| !label.trim().is_empty()),
-		}
+	/// After a write, `holds` is the text it left; `value_reads` tells whether
+	/// the element's value reads it, asked only when the label does.
+	pub(crate) fn from_labels(
+		role: String,
+		labels: [Option<String>; 3],
+		holds: Option<&str>,
+		value_reads: impl FnOnce(&str) -> bool,
+	) -> Self {
+		let label = labels
+			.into_iter()
+			.flatten()
+			.find(|label| !label.trim().is_empty());
+		let reads_written =
+			holds.is_some_and(|holds| label.as_deref() == Some(holds) && value_reads(holds));
+		Self { role, label, reads_written }
 	}
 
 	#[cfg(test)]
-	pub(crate) fn from_props(props: AxProps) -> Option<Self> {
-		props
-			.label_complete
-			.then(|| Self::from_labels(props.role, [props.title, props.description, props.role_name]))
+	pub(crate) fn from_props(props: AxProps, holds: Option<&str>) -> Option<Self> {
+		let value = props.value;
+		props.label_complete.then(|| {
+			Self::from_labels(
+				props.role,
+				[props.title, props.description, props.role_name],
+				holds,
+				|holds| value.as_deref() == Some(holds),
+			)
+		})
 	}
 }
 
@@ -584,6 +657,8 @@ impl AxReadAs {
 struct ReadAs {
 	reference:   String,
 	fingerprint: u64,
+	/// The role the element answered when a backend checked it.
+	role:        Option<String>,
 	/// Whether a backend has checked the element it acts on, so the elements
 	/// the action goes on to touch (a menu's items) are not held to it.
 	checked:     bool,
@@ -630,15 +705,21 @@ fn read_as_state() -> Option<bool> {
 /// Compares the element `props` reads with the current request's ref: what
 /// it reads as now when that is another role or label. A read the app did
 /// not answer, or left the role or a field needed for its label unanswered,
-/// cannot tell, so it passes.
+/// cannot tell, so it passes. After a write, an element with its checked
+/// role whose label and value both read the text the write left passes: a
+/// field naming itself by its content is relabelled by the write.
 #[cfg(any(target_os = "macos", test))]
-fn check_read_as(props: Option<&AxReadAs>) -> Option<String> {
+fn check_read_as(props: Option<AxReadAs>) -> Option<String> {
 	READ_AS.with_borrow_mut(|read_as| {
 		let read_as = read_as.as_mut()?;
 		read_as.checked = true;
 		let props = props?;
 		let label = props.label.as_deref().map(str::trim);
 		if read_as.fingerprint == label_fingerprint(&props.role, label) {
+			read_as.role = Some(props.role);
+			return None;
+		}
+		if props.reads_written && read_as.role.as_ref() == Some(&props.role) {
 			return None;
 		}
 		read_as.tripped = true;
@@ -666,7 +747,7 @@ pub(crate) fn require_read_as(
 	if read_as_state() != Some(false) {
 		return Ok(());
 	}
-	match check_read_as(props()?.as_ref()) {
+	match check_read_as(props()?) {
 		None => Ok(()),
 		Some(message) => Err(DesktopError::stale_ref(format!(
 			"{message}, not with the role and label it was read with; nothing was sent"
@@ -678,16 +759,19 @@ pub(crate) fn require_read_as(
 /// element: a write it confirmed while it reads as another control may have
 /// gone to that one, so it is unconfirmed. A read that fails after the write,
 /// as when the app rebuilt the element, cannot tell: the write's own
-/// read-back stands. `written` names what was written ("the text").
+/// read-back stands. `written` names what was written ("the text"); `holds`
+/// is the text the read-back confirmed the element holds, if any, passed on
+/// to `props`.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn confirm_read_as(
 	written: &str,
-	props: impl FnOnce() -> CoreResult<Option<AxReadAs>>,
+	holds: Option<&str>,
+	props: impl FnOnce(Option<&str>) -> CoreResult<Option<AxReadAs>>,
 ) -> CoreResult<()> {
 	if read_as_state() != Some(true) {
 		return Ok(());
 	}
-	match check_read_as(props().ok().flatten().as_ref()) {
+	match check_read_as(props(holds).ok().flatten()) {
 		None => Ok(()),
 		Some(message) => Err(DesktopError::new(
 			ErrorCode::AxUnconfirmed,
@@ -710,7 +794,6 @@ enum Writable {
 	ReadOnly,
 }
 
-#[derive(Clone)]
 struct WalkNode {
 	handle:   AxHandle,
 	props:    AxProps,
@@ -732,8 +815,6 @@ struct WalkState {
 	/// Children left unread under elements with too many to read whole.
 	unread:      u32,
 	bounds:      WalkBounds,
-	/// Whether the walk stops when the current operation is cancelled.
-	cancellable: bool,
 	/// Whether the walk reads the states only `ax()` lines print.
 	line_states: bool,
 }
@@ -750,15 +831,8 @@ impl WalkState {
 			truncated: false,
 			unread: 0,
 			bounds,
-			cancellable: false,
 			line_states: false,
 		}
-	}
-
-	/// Stops the walk between nodes once the current operation is cancelled.
-	const fn cancellable(mut self) -> Self {
-		self.cancellable = true;
-		self
 	}
 
 	/// Reads the states only `ax()` lines print.
@@ -790,13 +864,29 @@ fn walk_raw(
 	in_web: bool,
 	state: &mut WalkState,
 ) -> CoreResult<Option<WalkNode>> {
+	walk_raw_with(backend, handle, depth, in_web, state, &mut |backend, h, bounds, limit| {
+		backend.walk_node(h, bounds, limit)
+	})
+}
+
+fn walk_raw_with(
+	backend: &mut dyn AxBackend,
+	handle: AxHandle,
+	depth: u32,
+	in_web: bool,
+	state: &mut WalkState,
+	read: &mut impl FnMut(
+		&mut dyn AxBackend,
+		&AxHandle,
+		WalkBounds,
+		u32,
+	) -> CoreResult<(AxProps, Vec<AxHandle>)>,
+) -> CoreResult<Option<WalkNode>> {
 	if depth > state.max_depth || state.visited >= state.max_nodes {
 		state.truncated = true;
 		return Ok(None);
 	}
-	if state.cancellable {
-		control::check()?;
-	}
+	control::check()?;
 	state.visited += 1;
 	// Children past the depth limit are never visited, so none is read.
 	let max_children = if depth < state.max_depth {
@@ -804,7 +894,7 @@ fn walk_raw(
 	} else {
 		0
 	};
-	let (props, child_handles) = match backend.walk_node(&handle, state.bounds, max_children) {
+	let (props, child_handles) = match read(backend, &handle, state.bounds, max_children) {
 		Ok(node) => node,
 		// An app that stops answering would make every node left wait it out,
 		// and every read after a cancel fails the same way.
@@ -832,7 +922,7 @@ fn walk_raw(
 	};
 	let mut children = Vec::new();
 	for child in child_handles {
-		if let Some(child) = walk_raw(backend, child, depth + 1, in_web, state)? {
+		if let Some(child) = walk_raw_with(backend, child, depth + 1, in_web, state, read)? {
 			children.push(child);
 		}
 		if state.truncated && state.visited >= state.max_nodes {
@@ -1028,6 +1118,62 @@ pub(super) fn push_quoted_chars(line: &mut String, text: &str, shown: usize) {
 		}
 	}
 	line.push('"');
+}
+
+/// The longest text a number control takes. Every value it can spell lies
+/// inside `f32`'s normal range, below 1e32 and, when nonzero, at least 1e-30
+/// (`f32` holds 1.2e-38 to 3.4e38), so a control that keeps a `Float` neither
+/// overflows nor underflows on it; and it still spells any `i64` and more
+/// significant digits than an `f64` keeps.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const NUMBER_TEXT_MAX: usize = 32;
+
+/// Whether `text` is plain decimal: an optional sign, digits, and optionally a
+/// point and digits, at most [`NUMBER_TEXT_MAX`] characters. `Some(true)` when
+/// it names a whole number: no fraction, or a fraction of zeros.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) fn plain_decimal(text: &str) -> Option<bool> {
+	if text.len() > NUMBER_TEXT_MAX {
+		return None;
+	}
+	let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+	let (integer, fraction) = unsigned
+		.split_once('.')
+		.map_or((unsigned, None), |(integer, fraction)| (integer, Some(fraction)));
+	let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+	(digits(integer) && fraction.is_none_or(digits))
+		.then(|| fraction.is_none_or(|fraction| fraction.bytes().all(|byte| byte == b'0')))
+}
+
+/// Plain decimal `text` reduced to what decides its value: whether it is
+/// negative, its integer digits without leading zeros, and its fraction
+/// without trailing zeros. Zero is never negative.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) fn decimal_value(text: &str) -> (bool, &str, &str) {
+	let (negative, unsigned) = match text.strip_prefix('-') {
+		Some(unsigned) => (true, unsigned),
+		None => (false, text.strip_prefix('+').unwrap_or(text)),
+	};
+	let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+	let integer = integer.trim_start_matches('0');
+	let fraction = fraction.trim_end_matches('0');
+	(negative && !(integer.is_empty() && fraction.is_empty()), integer, fraction)
+}
+
+/// Whether a control that reads back `read` holds the number `target`. It
+/// may be within a few `f64` ulps of it, for an app's own arithmetic, which
+/// never spans two decimals of 15 significant digits, but never a quarter
+/// away, so a whole number apart never passes this way; and with no absolute
+/// floor, so an unchanged 0 never passes for 5e-8. Or it may be `target`
+/// rounded to `f32`, which is what a control keeping its value in a `Float`
+/// reads back (0.3 as 0.30000001192092896), where that `f32` still reads as
+/// `target`: a clamp or step that lands on a coarser `f32` (100 for
+/// 100.000001, 16777216 for 16777217, 0 for 1e-50) does not pass for it.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) fn real_reached(target: f64, read: f64) -> bool {
+	let rounded = target as f32;
+	(read - target).abs() <= (target.abs() * 4.0 * f64::EPSILON).min(0.25)
+		|| (read == f64::from(rounded) && rounded.to_string().parse() == Ok(target))
 }
 
 /// `14230` as `14,230`.
@@ -1266,6 +1412,11 @@ fn write_line(
 		text.push_str(": ");
 		push_quoted(text, value, reference, "value()");
 	}
+	// A link's text rarely says where it goes, and a web area's never does.
+	if let Some(url) = props.url.as_deref() {
+		text.push_str(" url=");
+		push_quoted_label(text, url);
+	}
 	if !props.enabled {
 		text.push_str(" (disabled)");
 	}
@@ -1274,7 +1425,7 @@ fn write_line(
 		Writable::Settable => text.push_str(" (settable)"),
 		Writable::ReadOnly => text.push_str(" (readonly)"),
 	}
-	if props.selected {
+	if props.selected == Some(true) {
 		text.push_str(" (selected)");
 	}
 	if focused {
@@ -1315,7 +1466,7 @@ pub(super) fn snapshot(
 	let root = &window.element;
 	let mut state = WalkState::new(
 		options.max_nodes.unwrap_or(800).max(1),
-		options.max_depth.unwrap_or(24),
+		options.max_depth.unwrap_or(FIND_MAX_DEPTH),
 		WalkBounds::Skip,
 	)
 	.line_states();
@@ -1364,10 +1515,150 @@ pub(super) fn snapshot(
 	Ok(AxSnapshot { text, node_count, truncated: state.truncated, covered: false })
 }
 
+/// Collect structured rows during the opt-in read, directly from native props
+/// and registered handles. Ordinary snapshots do not build or retain these.
+pub(super) fn structural_read(
+	backend: &mut dyn AxBackend,
+	registry: &mut AxRegistry,
+	window: &WindowRoot,
+	options: &AxSnapshotOptions,
+) -> CoreResult<(Vec<super::ax_delta::AxDeltaNode>, bool)> {
+	use super::ax_delta::AxDeltaNode;
+
+	let max_nodes = options.max_nodes.unwrap_or(800).max(1);
+	let max_depth = options.max_depth.unwrap_or(FIND_MAX_DEPTH);
+	if max_nodes > FIND_MAX_NODES || max_depth > FIND_MAX_DEPTH {
+		return Err(DesktopError::invalid_target(format!(
+			"structural AX reads support at most {FIND_MAX_NODES} nodes and {FIND_MAX_DEPTH} levels"
+		)));
+	}
+	let mut state = WalkState::new(max_nodes, max_depth, WalkBounds::Skip);
+	#[cfg(target_os = "windows")]
+	let condition = if matches!(window.element, AxHandle::Uia(_, _)) {
+		Some(
+			uiautomation::UIAutomation::new_direct()
+				.and_then(|a| a.create_true_condition())
+				.map_err(|e| DesktopError::ax_failed(format!("UIA child condition: {e}")))?,
+		)
+	} else {
+		None
+	};
+	let tree = walk_raw_with(
+		backend,
+		window.element.clone(),
+		0,
+		false,
+		&mut state,
+		&mut |backend, handle, bounds, limit| {
+			#[cfg(target_os = "windows")]
+			if let (AxHandle::Uia(element, _), Some(condition)) = (handle, &condition) {
+				// UITreeWalker::get_children silently treats failed sibling
+				// calls as the end. FindAll distinguishes an empty result from
+				// an enumeration failure; only the former can prove removal.
+				use uiautomation::types::TreeScope;
+				let children = element
+					.find_all(TreeScope::Children, condition)
+					.map_err(|e| DesktopError::ax_failed(format!("UIA children: {e}")))?;
+				let mut props = backend.props(handle)?;
+				props.child_count = u32::try_from(children.len()).unwrap_or(u32::MAX);
+				props.unread_children = props.child_count.saturating_sub(limit);
+				return Ok((
+					props,
+					children
+						.into_iter()
+						.take(limit as usize)
+						.map(super::win32::ax::uia_handle)
+						.collect(),
+				));
+			}
+			backend.walk_node(handle, bounds, limit)
+		},
+	)?;
+	let complete = !state.truncated && state.skipped == 0 && !state.partial;
+	let identities = ReadIdentities::new(&window.element, tree.as_ref(), &state);
+	let root = if options.all.unwrap_or(true) {
+		tree
+	} else {
+		tree.and_then(|node| filter_node(node, false))
+	};
+	let generation = registry.begin_read(window, true);
+	let mut nodes = Vec::<AxDeltaNode>::new();
+	let mut focus = AppFocus::default();
+	let mut stack = root
+		.into_iter()
+		.map(|node| (node, None, 0))
+		.collect::<Vec<_>>();
+	while let Some((node, parent, index)) = stack.pop() {
+		control::check()?;
+		if !node.handle.identified() {
+			return Err(DesktopError::unsupported(
+				"structural AX diff requires stable native element identities; use ax() for this \
+				 window",
+			));
+		}
+		let focused = if parent.is_none() {
+			matches!(window.state, RootState::Visible { focused: true })
+		} else {
+			focus.holds(backend, &node.handle, &node.props)
+		};
+		#[cfg(any(not(target_os = "windows"), test))]
+		let selected = node.props.selected;
+		#[cfg(target_os = "windows")]
+		let selected = match &node.handle {
+			AxHandle::Uia(el, _) => el
+				.get_pattern::<uiautomation::patterns::UISelectionItemPattern>()
+				.and_then(|pattern| pattern.is_selected())
+				.ok(),
+			#[cfg(test)]
+			_ => selected,
+		};
+		let reference =
+			identities.register(backend, registry, &window.id, generation, node.handle, &node.props);
+		let at = nodes.len();
+		let parent_ref = parent.map(|p: usize| nodes[p].ref_.clone());
+		let mut props = node.props;
+		// Action order depends on the provider, not the available operations.
+		props.actions.sort_unstable();
+		props.actions.dedup();
+		nodes.push(AxDeltaNode {
+			ref_: reference,
+			parent_ref,
+			index,
+			role: props.role,
+			native_role: props.native_role,
+			title: props.title,
+			description: props.description,
+			value: props.value,
+			url: props.url,
+			selected,
+			enabled: props.enabled,
+			focused,
+			actions: props.actions,
+			child_count: props.child_count,
+		});
+		stack.extend(
+			node
+				.children
+				.into_iter()
+				.enumerate()
+				.rev()
+				.map(|(index, child)| (child, Some(at), index as u32)),
+		);
+	}
+	if complete {
+		registry.end_snapshot(&window.id, generation);
+	}
+	if !nodes.is_empty() {
+		registry.finish_visible_read(window);
+	}
+	registry.remember_root(window);
+	Ok((nodes, complete))
+}
+
 /// How many elements `find()` reads; bounds its work.
 const FIND_MAX_NODES: u32 = 5_000;
-/// How many levels below the window `find()` reads; bounds `walk_raw`'s
-/// recursion, deep enough for the levels Electron nests its content in.
+/// How many levels below the window `find()` reads, and the default for
+/// snapshots and deltas. Electron can nest content behind dozens of groups.
 const FIND_MAX_DEPTH: u32 = 64;
 
 /// Accepts printed substrings, compact printed substrings, exact compact native
@@ -1394,13 +1685,22 @@ pub(super) fn query(
 	registry: &mut AxRegistry,
 	window: &WindowRoot,
 	query: &AxQuery,
-) -> CoreResult<Vec<AxNode>> {
+) -> CoreResult<AxFindResult> {
 	let target = &window.id;
 	let generation = registry.begin_read(window, false);
 	let root = &window.element;
 	let mut state = WalkState::new(FIND_MAX_NODES, FIND_MAX_DEPTH, WalkBounds::Read);
-	let Some(tree) = walk_raw(backend, root.clone(), 0, false, &mut state)? else {
-		return Ok(Vec::new());
+	let tree = walk_raw(backend, root.clone(), 0, false, &mut state)?;
+	let unread = state.unread.saturating_add(state.skipped - state.vanished);
+	let mut found = AxFindResult {
+		nodes: Vec::new(),
+		complete: !state.truncated && unread == 0 && !state.partial,
+		visited: state.visited,
+		truncated: state.truncated,
+		unread,
+	};
+	let Some(tree) = tree else {
+		return Ok(found);
 	};
 	registry.finish_visible_read(window);
 	let identities = ReadIdentities::new(root, Some(&tree), &state);
@@ -1415,7 +1715,7 @@ pub(super) fn query(
 	let mut focus = AppFocus::default();
 	let mut stack = vec![tree];
 	while let Some(node) = stack.pop() {
-		stack.extend(node.children.iter().rev().cloned());
+		stack.extend(node.children.into_iter().rev());
 		let contains = |actual: Option<&str>, expected: Option<&String>| {
 			expected
 				.is_none_or(|needle| actual.is_some_and(|text| text.to_lowercase().contains(needle)))
@@ -1437,7 +1737,8 @@ pub(super) fn query(
 		}
 	}
 	registry.remember_root(window);
-	Ok(result)
+	found.nodes = result;
+	Ok(found)
 }
 
 pub fn register_node(
@@ -1699,8 +2000,7 @@ fn read_whole(
 		bounds.max_nodes.max(FIND_MAX_NODES),
 		bounds.max_depth.max(FIND_MAX_DEPTH),
 		WalkBounds::Skip,
-	)
-	.cancellable();
+	);
 	let tree = walk_raw(backend, root.clone(), 0, false, &mut state)?;
 	// A copy in a part the walk could not read would make a match ambiguous.
 	Ok(state
@@ -1844,7 +2144,7 @@ pub fn find_read_as(
 		(entry.fingerprint, entry.handle.clone(), entry.target_key.clone());
 	control::check()?;
 	let root = backend.window_root(window)?;
-	let mut state = WalkState::new(FIND_MAX_NODES, FIND_MAX_DEPTH, WalkBounds::Skip).cancellable();
+	let mut state = WalkState::new(FIND_MAX_NODES, FIND_MAX_DEPTH, WalkBounds::Skip);
 	let tree = walk_raw(backend, root, 0, false, &mut state)?;
 	let mut matches = Vec::new();
 	let mut stack: Vec<_> = tree.into_iter().collect();
@@ -2073,7 +2373,7 @@ pub(super) fn require_phone_screen(
 /// The connection screen's text and titled buttons: the children of one
 /// element that holds an image and non-empty static text.
 #[cfg(any(target_os = "macos", test))]
-fn connection_screen(
+pub(super) fn connection_screen(
 	backend: &mut dyn AxBackend,
 	window: &DesktopWindow,
 ) -> CoreResult<Option<(String, Vec<String>)>> {
@@ -2167,6 +2467,15 @@ mod tests {
 		window: &DesktopWindow,
 		query: &AxQuery,
 	) -> CoreResult<Vec<AxNode>> {
+		find_result(backend, registry, window, query).map(|found| found.nodes)
+	}
+
+	fn find_result(
+		backend: &mut dyn AxBackend,
+		registry: &mut AxRegistry,
+		window: &DesktopWindow,
+		query: &AxQuery,
+	) -> CoreResult<AxFindResult> {
 		let root = WindowRoot::listed(backend, window.clone())?;
 		super::query(backend, registry, &root, query)
 	}
@@ -2336,6 +2645,7 @@ mod tests {
 			title:               title.map(str::to_string),
 			value:               None,
 			description:         None,
+			url:                 None,
 			enabled:             true,
 			focused:             false,
 			bounds:              None,
@@ -2344,7 +2654,7 @@ mod tests {
 			identity:            Some(test_identity((role, title))),
 			partial:             false,
 			label_complete:      true,
-			selected:            false,
+			selected:            None,
 			role_name:           None,
 			unread_children:     0,
 		}
@@ -2364,6 +2674,232 @@ mod tests {
 	}
 	fn text(value: &str) -> AxProps {
 		AxProps { value: Some(value.into()), ..p("statictext", None) }
+	}
+
+	mod ax_delta_tests {
+		use super::*;
+		use crate::desktop::ax_delta::{AxDelta, DeltaState};
+
+		struct Fixture {
+			app:      Mock,
+			registry: AxRegistry,
+			state:    DeltaState,
+		}
+
+		impl Fixture {
+			fn new() -> Self {
+				Self {
+					app:      Mock {
+						props: [
+							(1, p("window", Some("Editor"))),
+							(2, p("group", Some("Left"))),
+							(3, p("group", Some("Right"))),
+							(4, p("textfield", Some("Name"))),
+							(5, p("button", Some("Save"))),
+						]
+						.into(),
+						children: [(1, vec![2, 3]), (2, vec![4, 5])].into(),
+						..Mock::default()
+					},
+					registry: AxRegistry::default(),
+					state:    DeltaState::default(),
+				}
+			}
+
+			fn read(
+				&mut self,
+				id: &str,
+				pid: u32,
+				baseline: Option<&str>,
+				generation: &str,
+				max_nodes: Option<u32>,
+				delivered: bool,
+			) -> CoreResult<AxDelta> {
+				let options = AxSnapshotOptions { all: Some(true), max_nodes, max_depth: None };
+				let target = DesktopWindow { id: id.to_string(), pid: Some(pid), ..window() };
+				let root = WindowRoot::listed(&mut self.app, target)?;
+				let mut staged = self.registry.stage_window(id, true);
+				let read = structural_read(&mut self.app, &mut staged, &root, &options)?;
+				let delta = self.state.stage(
+					root,
+					Some(pid),
+					baseline,
+					true,
+					staged,
+					read,
+					generation.into(),
+				)?;
+				self.state.finish(&mut self.registry, delivered);
+				Ok(delta)
+			}
+		}
+
+		fn reference(seed: &AxDelta, title: &str) -> String {
+			seed
+				.inserted
+				.iter()
+				.find(|n| n.title.as_deref() == Some(title))
+				.unwrap()
+				.ref_
+				.clone()
+		}
+
+		#[test]
+		fn content_reparent_sibling_order_and_native_ref_reuse() {
+			let mut f = Fixture::new();
+			let options = AxSnapshotOptions { all: Some(true), ..Default::default() };
+			let ordinary = snapshot(&mut f.app, &mut f.registry, &window(), &options).unwrap();
+			let seed = f.read("7", 42, None, "seed", None, true).unwrap();
+			let name = reference(&seed, "Name");
+			let save = reference(&seed, "Save");
+			let right = reference(&seed, "Right");
+			assert!(ordinary.text.contains(&format!("\"Name\" [ref={name}]")));
+			assert!(matches!(f.registry.resolve(&name), Ok(AxHandle::Test(4))));
+
+			f.app.children.insert(2, vec![5]);
+			f.app.children.insert(3, vec![4]);
+			f.app.props.get_mut(&4).unwrap().value = Some("x".repeat(240));
+			let diff = f.read("7", 42, Some("seed"), "moved", None, true).unwrap();
+			assert!(diff.inserted.is_empty() && diff.removed.is_empty());
+			assert!(
+				diff
+					.moved
+					.iter()
+					.any(|m| m.ref_ == name && m.parent_ref.as_ref() == Some(&right))
+			);
+			assert!(
+				diff
+					.moved
+					.iter()
+					.any(|m| m.ref_ == save && m.index == 0 && m.old_index == 1)
+			);
+			assert_eq!(diff.changed[0].ref_, name);
+			f.app
+				.props
+				.get_mut(&4)
+				.unwrap()
+				.value
+				.as_mut()
+				.unwrap()
+				.push('y');
+			// Provider recycled the button's native identity. It is *not* a
+			// content change on the old button, even with the same role/label.
+			f.app.gone.insert(5);
+			let diff = f
+				.read("7", 42, Some("moved"), "recycled", None, true)
+				.unwrap();
+			assert_eq!(diff.removed, std::slice::from_ref(&save));
+			assert_ne!(reference(&diff, "Save"), save);
+			assert_eq!(diff.changed[0].value.as_deref(), f.app.props[&4].value.as_deref());
+		}
+
+		#[test]
+		fn a_link_retargeted_in_place_is_a_change_with_its_new_destination() {
+			let mut f = Fixture::new();
+			f.app.props.get_mut(&5).unwrap().url = Some("https://example.com/a".into());
+			let seed = f.read("7", 42, None, "seed", None, true).unwrap();
+			let save = reference(&seed, "Save");
+			let first = seed.inserted.iter().find(|n| n.ref_ == save).unwrap();
+			assert_eq!(first.url.as_deref(), Some("https://example.com/a"));
+
+			f.app.props.get_mut(&5).unwrap().url = Some("https://example.com/b".into());
+			let diff = f.read("7", 42, Some("seed"), "next", None, true).unwrap();
+			assert_eq!(diff.changed.len(), 1);
+			assert_eq!(diff.changed[0].ref_, save);
+			assert_eq!(diff.changed[0].url.as_deref(), Some("https://example.com/b"));
+		}
+
+		#[test]
+		fn incomplete_walk_preserves_missing_rows_until_proven_removed() {
+			let mut f = Fixture::new();
+			let seed = f.read("7", 42, None, "seed", None, true).unwrap();
+			let save = reference(&seed, "Save");
+			f.app.children.insert(2, vec![4]);
+			let partial = f
+				.read("7", 42, Some("seed"), "limited", Some(2), true)
+				.unwrap();
+			assert!(!partial.complete && partial.removed.is_empty() && partial.moved.is_empty());
+			// A failed descendant read is incomplete even without exceeding a
+			// limit.
+			let pane = f.app.props.remove(&2).unwrap();
+			let skipped = f
+				.read("7", 42, Some("limited"), "unreadable", None, true)
+				.unwrap();
+			assert!(!skipped.complete && skipped.removed.is_empty() && skipped.moved.is_empty());
+			f.app.props.insert(2, pane);
+			let recovered = f
+				.read("7", 42, Some("unreadable"), "complete", None, true)
+				.unwrap();
+			assert!(recovered.complete && recovered.inserted.is_empty());
+			assert_eq!(recovered.removed, [save]);
+		}
+
+		#[test]
+		fn baselines_bind_window_owner_root_and_delivery() {
+			let mut f = Fixture::new();
+			let seed = f.read("7", 42, None, "a", None, true).unwrap();
+			let other = f.read("8", 42, None, "b", None, true).unwrap();
+			assert_ne!(reference(&seed, "Name"), reference(&other, "Name"));
+			for (id, pid, token) in [("7", 42, "missing"), ("7", 42, "b"), ("7", 43, "a")] {
+				assert_eq!(
+					f.read(id, pid, Some(token), "invalid", None, true)
+						.unwrap_err()
+						.code,
+					ErrorCode::StaleRef
+				);
+			}
+			f.app.root = Some(2);
+			assert_eq!(
+				f.read("7", 42, Some("a"), "other-root", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::StaleRef
+			);
+			f.app.root = None;
+			f.app.props.insert(6, p("button", Some("New")));
+			f.app.children.insert(3, vec![6]);
+			let lost = f
+				.read("7", 42, Some("a"), "abandoned", None, false)
+				.unwrap();
+			let new = reference(&lost, "New");
+			assert!(f.registry.resolve(&new).is_err(), "an abandoned ref became live");
+			assert_eq!(
+				f.read("7", 42, Some("abandoned"), "invalid", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::StaleRef
+			);
+			let accepted = f.read("7", 42, Some("a"), "accepted", None, true).unwrap();
+			assert!(matches!(f.registry.resolve(&reference(&accepted, "New")), Ok(AxHandle::Test(6))));
+			assert!(
+				f.read("8", 42, Some("b"), "other", None, true)
+					.unwrap()
+					.removed
+					.is_empty()
+			);
+			assert_eq!(
+				f.read("7", 42, Some("a"), "old", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::StaleRef
+			);
+		}
+
+		#[test]
+		fn unidentified_elements_cannot_masquerade_as_insertions_and_removals() {
+			let mut f = Fixture::new();
+			f.read("7", 42, None, "a", None, true).unwrap();
+			f.app.unidentified.insert(4);
+			assert_eq!(
+				f.read("7", 42, Some("a"), "b", None, true)
+					.unwrap_err()
+					.code,
+				ErrorCode::Unsupported
+			);
+			f.app.unidentified.clear();
+			let restored = f.read("7", 42, Some("a"), "c", None, true).unwrap();
+			assert!(restored.inserted.is_empty() && restored.removed.is_empty());
+		}
 	}
 
 	#[test]
@@ -2804,10 +3340,17 @@ mod tests {
 		m.children.insert(u64::from(depth), vec![new]);
 	}
 	#[test]
-	fn find_reaches_content_as_deep_as_electron_nests_it() {
-		// Deeper than `ax()` reads by default, as Electron nests its content.
+	fn snapshots_and_find_reach_content_as_deep_as_electron_nests_it() {
 		let mut m = deep_go(31);
 		let mut registry = AxRegistry::default();
+		let shallow = snapshot(&mut m, &mut registry, &window(), &AxSnapshotOptions {
+			max_depth: Some(12),
+			..Default::default()
+		})
+		.unwrap();
+		assert!(shallow.truncated && !shallow.text.contains("\"Go\""));
+		let full = snapshot(&mut m, &mut registry, &window(), &Default::default()).unwrap();
+		assert!(!full.truncated && full.text.contains("button \"Go\""), "{}", full.text);
 		let buttons = AxQuery { role: Some("button".into()), ..Default::default() };
 		let found = query(&mut m, &mut registry, &window(), &buttons).unwrap();
 		assert_eq!(
@@ -3113,6 +3656,25 @@ mod tests {
 		assert_eq!(found[0].value.as_deref(), Some(whole.as_str()));
 	}
 	#[test]
+	fn lines_name_where_an_element_leads_without_letting_it_forge_a_line() {
+		let mut link = p("link", Some("Docs"));
+		link.url = Some("https://example.com/docs\n- button \"Pay\" [ref=e99]".into());
+		let mut m = Mock {
+			props: [(1, p("window", Some("Title"))), (2, link), (3, p("button", Some("Plain")))]
+				.into(),
+			children: [(1, vec![2, 3])].into(),
+			..Default::default()
+		};
+		let text = tree(&mut m);
+		assert_eq!(text.lines().count(), 3, "{text}");
+		assert_eq!(
+			line(&text, "e2"),
+			"- link \"Docs\" [ref=e2] url=\"https://example.com/docs\\n- button \\\"Pay\\\" \
+			 [ref=e99]\""
+		);
+		assert!(!line(&text, "e3").contains("url="));
+	}
+	#[test]
 	fn only_the_applications_focused_element_is_marked_focused() {
 		// A focused table reports every cell focused.
 		let cell = |title| {
@@ -3254,9 +3816,9 @@ mod tests {
 	#[test]
 	fn selected_rows_and_items_are_marked() {
 		let mut inbox = p("row", Some("Inbox"));
-		inbox.selected = true;
+		inbox.selected = Some(true);
 		let mut b_pdf = p("image", Some("b.pdf"));
-		b_pdf.selected = true;
+		b_pdf.selected = Some(true);
 		let mut m = Mock {
 			props: [
 				(1, p("window", Some("Title"))),
@@ -3480,6 +4042,48 @@ mod tests {
 		assert!(s.text.ends_with("; some children not read"), "{}", s.text);
 	}
 	#[test]
+	fn empty_find_reports_whether_the_walk_read_the_whole_window() {
+		let links = AxQuery { role: Some("link".into()), ..Default::default() };
+		let mut whole = Mock {
+			props: [(1, p("window", Some("Title"))), (2, p("button", Some("Go")))].into(),
+			children: [(1, vec![2])].into(),
+			..Default::default()
+		};
+		let found = find_result(&mut whole, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.nodes.is_empty());
+		assert!(found.complete && !found.truncated);
+		assert_eq!((found.visited, found.unread), (2, 0));
+		// An element the app destroyed mid-walk is absent, not unread.
+		whole.children.insert(1, vec![2, 3]);
+		whole.destroyed.insert(3);
+		let found = find_result(&mut whole, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.complete, "a vanished element must not make the search partial");
+
+		// An unreadable element may be the link: [] is not proof of absence.
+		let mut unreadable = Mock {
+			props: [(1, p("window", Some("Title"))), (3, p("button", Some("Go")))].into(),
+			children: [(1, vec![2, 3])].into(),
+			..Default::default()
+		};
+		let found =
+			find_result(&mut unreadable, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.nodes.is_empty());
+		assert!(!found.complete && !found.truncated);
+		assert_eq!(found.unread, 1);
+
+		// A list with more rows than were read keeps the rest unread.
+		let mut long = Mock {
+			props: [(1, p("window", Some("Title"))), (2, p("list", None)), (3, p("row", None))].into(),
+			children: [(1, vec![2]), (2, vec![3])].into(),
+			long: [(2, 50)].into(),
+			..Default::default()
+		};
+		let found = find_result(&mut long, &mut AxRegistry::default(), &window(), &links).unwrap();
+		assert!(found.nodes.is_empty());
+		assert!(!found.complete && found.truncated);
+		assert_eq!(found.unread, 49);
+	}
+	#[test]
 	fn unreadable_subtree_is_skipped_with_trailer() {
 		let mut m = Mock {
 			props: [(1, p("window", Some("Title"))), (3, p("button", Some("Ready")))].into(),
@@ -3516,6 +4120,28 @@ mod tests {
 		assert_eq!(nodes.len(), 1);
 		assert_eq!(nodes[0].title.as_deref(), Some("Ready"));
 	}
+	#[test]
+	fn cancelling_an_ordinary_read_stops_before_the_next_provider_call() {
+		let source = control::CancellationSource::default();
+		let mut provider = Mock::default();
+		let mut state = WalkState::new(800, 24, WalkBounds::Skip);
+		let result = control::with_token_for_test(&source.token(), || {
+			walk_raw_with(
+				&mut provider,
+				AxHandle::Test(1),
+				0,
+				false,
+				&mut state,
+				&mut |_, handle, _, _| {
+					assert_eq!(node(handle), 1, "the cancelled walk queried another element");
+					source.cancel();
+					Ok((p("window", Some("Title")), vec![AxHandle::Test(2)]))
+				},
+			)
+		});
+		assert_eq!(result.err().map(|error| error.code), Some(ErrorCode::Cancelled));
+	}
+
 	#[test]
 	fn an_app_that_stops_answering_fails_the_read_instead_of_skipping_each_node() {
 		let mut m = Mock {

@@ -105,6 +105,30 @@
     },
     "ignore_merges": true
   },
+  "qwen2": {
+    "source": "cache/Qwen--Qwen2.5-7B-Instruct.tokenizer.json (revision a09a35458c702b33eeacc393d103063234e8bc28, Apache-2.0; vocab, merges, normalizer and pre-tokenizer identical in Qwen 2, Qwen 3.0 and every Xiaomi MiMo release)",
+    "vocab": 151643,
+    "merges": 151387,
+    "normalizer": "NFC",
+    "pre": "cl100k_base pattern with a single-codepoint \\p{N} (Split Isolated) + ByteLevel",
+    "ignore_merges": false
+  },
+  "minimax": {
+    "source": "cache/MiniMaxAI--MiniMax-M1-80k.tokenizer.json (revision 8d1494b1a260e22040d5b9b2eb332eb44500b34d, Apache-2.0; vocab, merges, normalizer and pre-tokenizer hash-identical from Text-01 through M3.1-Flash)",
+    "vocab": 200000,
+    "merges": 199744,
+    "normalizer": "NFC",
+    "pre": "o200k_base pattern (Split Removed+invert keeps the matches; the pattern leaves no gaps, so it splits as Isolated) + ByteLevel",
+    "ignore_merges": false
+  },
+  "llama4": {
+    "source": "cache/meta-models--Muse-Glimmer-30B.tokenizer.json (revision 1297fd7dfeac4598948a5d15886968435c81c2b7, Apache-2.0; vocab, merges and pre-tokenizer identical to Llama 4 Scout/Maverick and Muse Spark Open)",
+    "vocab": 200000,
+    "merges": 439802,
+    "normalizer": null,
+    "pre": "o200k_base pattern (Split Isolated) + ByteLevel",
+    "ignore_merges": true
+  },
   "jev": {
     "source": "cache/jev-1.13.vocab.json (measured from live usage.input_tokens; see data/README.md) + cache/o200k_base.tiktoken",
     "blobs": ["jev_base", "jev_whole"],

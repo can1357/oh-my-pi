@@ -9,8 +9,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	cleanupStaleNativeVersions,
-	getAddonFilenames,
 	initLoaderContext,
+	nativeCacheHolders,
 	prepareNativeVersionDir,
 	resolveLoaderCandidates,
 	shouldStageNodeModulesAddon,
@@ -39,66 +39,52 @@ describe("windows native addon staging", () => {
 		const versionedDir = "C:\\Users\\Admin\\.omp\\natives\\15.0.1";
 		const userDataDir = "C:\\Users\\Admin\\AppData\\Local\\omp";
 		const leafPackageDir = "C:\\Users\\Admin\\node_modules\\@oh-my-pi\\pi-natives-win32-x64";
+		const execDir = "C:\\Users\\Admin\\node_modules\\.bin";
 		const resolve = (leaf?: string) =>
 			resolveLoaderCandidates({
-				addonFilenames: getAddonFilenames({ tag: "win32-x64", arch: "x64", variant: "baseline" }),
+				addonFilename: "pi_natives.win32-x64.node",
 				isCompiledBinary: false,
 				stageFromNodeModules: true,
 				leafPackageDir: leaf,
 				nativeDir: winNodeModulesNativeDir,
-				execDir: "C:\\Users\\Admin\\node_modules\\.bin",
+				execDir,
 				versionedDir,
 				userDataDir,
 			});
-		const baseline = (dir: string) => path.join(dir, "pi_natives.win32-x64-baseline.node");
+		const addon = (dir: string) => path.join(dir, "pi_natives.win32-x64.node");
 
-		const staged = resolve();
-		expect(staged).toContain(path.join(versionedDir, "pi_natives.win32-x64.node"));
-		expect(staged.indexOf(baseline(versionedDir))).toBeLessThan(staged.indexOf(baseline(winNodeModulesNativeDir)));
 		// User data is reserved for compiled binaries; npm installs never hold the addon there.
-		expect(staged).not.toContain(baseline(userDataDir));
-
-		const withLeaf = resolve(leafPackageDir);
-		expect(withLeaf.indexOf(baseline(versionedDir))).toBeLessThan(withLeaf.indexOf(baseline(leafPackageDir)));
-		expect(withLeaf.indexOf(baseline(leafPackageDir))).toBeLessThan(
-			withLeaf.indexOf(baseline(winNodeModulesNativeDir)),
+		expect(resolve()).toEqual([versionedDir, winNodeModulesNativeDir, execDir].map(addon));
+		expect(resolve(leafPackageDir)).toEqual(
+			[versionedDir, leafPackageDir, winNodeModulesNativeDir, execDir].map(addon),
 		);
 	});
 
 	it("classifies only Windows node_modules paths case-insensitively", () => {
 		const leafPackageDir = "/tmp/node_modules/@oh-my-pi/pi-natives-darwin-arm64";
 		const uppercaseNativeDir = "/tmp/NODE_MODULES/@oh-my-pi/pi-natives/native";
-		const variantCacheKey = "__PI_NATIVE_VARIANT_CACHE";
-		const previousVariantCache = process.env[variantCacheKey];
 		const context = (platform: string, nativeDir: string) =>
 			initLoaderContext({ platform, isCompiledBinary: false, nativeDir, leafPackageDir });
-		try {
-			const workspace = context("linux", "/tmp/oh-my-pi/packages/natives/native");
-			const installed = context("linux", "/tmp/node_modules/@oh-my-pi/pi-natives/native");
-			const uppercaseWorkspace = context("linux", uppercaseNativeDir);
-			const uppercaseWindowsInstall = context("win32", uppercaseNativeDir);
-			const leafCandidate = path.join(leafPackageDir, installed.addonFilenames[0]);
+		const workspace = context("linux", "/tmp/oh-my-pi/packages/natives/native");
+		const installed = context("linux", "/tmp/node_modules/@oh-my-pi/pi-natives/native");
+		const uppercaseWorkspace = context("linux", uppercaseNativeDir);
+		const uppercaseWindowsInstall = context("win32", uppercaseNativeDir);
+		const leafCandidate = path.join(leafPackageDir, installed.addonFilename);
 
-			expect(workspace).toMatchObject({ isWorkspaceLoad: true, leafPackageDir: null });
-			expect(workspace.candidates).not.toContain(leafCandidate);
-			expect(installed).toMatchObject({ isWorkspaceLoad: false, leafPackageDir });
-			expect(installed.candidates[0]).toBe(leafCandidate);
-			expect(uppercaseWorkspace).toMatchObject({ isWorkspaceLoad: true, leafPackageDir: null });
-			expect(uppercaseWorkspace.candidates[0]).toBe(
-				path.join(uppercaseNativeDir, uppercaseWorkspace.addonFilenames[0]),
-			);
-			expect(uppercaseWindowsInstall).toMatchObject({
-				isWorkspaceLoad: false,
-				leafPackageDir,
-				stageFromNodeModules: true,
-			});
-			expect(uppercaseWindowsInstall.candidates).toContain(
-				path.join(leafPackageDir, uppercaseWindowsInstall.addonFilenames[0]),
-			);
-		} finally {
-			if (previousVariantCache === undefined) delete process.env[variantCacheKey];
-			else process.env[variantCacheKey] = previousVariantCache;
-		}
+		expect(workspace).toMatchObject({ isWorkspaceLoad: true, leafPackageDir: null });
+		expect(workspace.candidates).not.toContain(leafCandidate);
+		expect(installed).toMatchObject({ isWorkspaceLoad: false, leafPackageDir });
+		expect(installed.candidates[0]).toBe(leafCandidate);
+		expect(uppercaseWorkspace).toMatchObject({ isWorkspaceLoad: true, leafPackageDir: null });
+		expect(uppercaseWorkspace.candidates[0]).toBe(path.join(uppercaseNativeDir, uppercaseWorkspace.addonFilename));
+		expect(uppercaseWindowsInstall).toMatchObject({
+			isWorkspaceLoad: false,
+			leafPackageDir,
+			stageFromNodeModules: true,
+		});
+		expect(uppercaseWindowsInstall.candidates).toContain(
+			path.join(leafPackageDir, uppercaseWindowsInstall.addonFilename),
+		);
 	});
 
 	it("removes only older version directories after the current native version loads", async () => {
@@ -113,11 +99,68 @@ describe("windows native addon staging", () => {
 		await fs.utimes(path.join(nativesDir, freshVersion), new Date(0), new Date(0));
 		prepareNativeVersionDir(path.join(nativesDir, freshVersion));
 
-		const removed = cleanupStaleNativeVersions({ nativesDir, currentVersion: packageJson.version });
+		const removed = cleanupStaleNativeVersions({
+			nativesDir,
+			currentVersion: packageJson.version,
+			inUse: () => false,
+		});
 
 		expect(removed.map(filePath => path.basename(filePath))).toEqual([staleVersion]);
 		expect((await fs.readdir(nativesDir)).sort()).toEqual(
 			["README.txt", freshVersion, packageJson.version, futureVersion, "not-a-version"].sort(),
 		);
+	});
+
+	it("keeps an in-use older release and skips probing it again within the grace period", async () => {
+		const nativesDir = tempDir("omp-natives-cache-");
+		const versionDir = path.join(nativesDir, "19.4.1");
+		await fs.mkdir(versionDir);
+		await fs.utimes(versionDir, 0, 0);
+		const input = { nativesDir, currentVersion: "19.4.2" };
+
+		expect(cleanupStaleNativeVersions({ ...input, inUse: () => true })).toEqual([]);
+		const probed: string[] = [];
+		const idle = (dir: string) => {
+			probed.push(dir);
+			return false;
+		};
+		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([]);
+		expect(probed).toEqual([]);
+
+		await fs.utimes(versionDir, 0, 0);
+		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([versionDir]);
+		expect(probed).toEqual([versionDir]);
+	});
+
+	it.skipIf(process.platform === "win32")("reports the process mapping a cache file until it exits", async () => {
+		const versionDir = path.join(tempDir("omp-natives-cache-"), "19.4.1");
+		const addon = path.join(versionDir, "embedded-a", `pi_natives.${process.platform}-${process.arch}.node`);
+		await Bun.write(addon, "native addon");
+		const holder = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`import { openSync } from "node:fs";
+				const file = process.argv[1];
+				const mapping = Bun.mmap(file, { shared: false });
+				// Darwin's lsof can see open descriptors even for a non-image mmap.
+				if (process.platform === "darwin") openSync(file);
+				console.log("mapped:", mapping[0]);
+				await Bun.stdin.text();
+				console.log(mapping[0]);`,
+				addon,
+			],
+			{ stdin: "pipe", stdout: "pipe" },
+		);
+		const output = holder.stdout.getReader();
+		try {
+			expect(new TextDecoder().decode((await output.read()).value)).toContain("mapped: 110");
+			expect(nativeCacheHolders(versionDir).holders).toContain(holder.pid);
+		} finally {
+			holder.kill();
+			await holder.exited;
+			output.releaseLock();
+		}
+		expect(nativeCacheHolders(versionDir).holders).not.toContain(holder.pid);
 	});
 });

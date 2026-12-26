@@ -1,15 +1,20 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ModelPickerOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
+import type {
+	ModelPickerCallbacks,
+	ModelPickerOptions,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { ModelPicker } from "../src/ui/overlays/pickers/model-picker";
 import { segmentPalette } from "../src/ui/styles/pickers/model-browser";
-import { type LayerTerminal, mountLayer, paintedIn } from "./helpers/layer-terminal";
+import { firstOfKind, type LayerTerminal, mountLayer, paintedIn } from "./helpers/layer-terminal";
 import { testModel } from "./helpers/t-model-3";
 
 const DOWN = "\x1b[B";
@@ -23,6 +28,7 @@ function createPicker(options: {
 	scoped?: boolean;
 	settings?: Settings;
 	refreshIfStale?: () => Promise<boolean>;
+	onCatalogLanded?: ModelRegistry["onCatalogLanded"];
 	picker?: ModelPickerOptions;
 	onCatalogRefreshed?: () => Promise<ReadonlyArray<{ model: Model }>>;
 }) {
@@ -30,11 +36,12 @@ function createPicker(options: {
 	const modelsFn = typeof models === "function" ? models : () => models;
 	const registry = {
 		refreshIfStale: options.refreshIfStale ?? (async () => false),
+		onCatalogLanded: options.onCatalogLanded ?? (() => () => {}),
 		getError: () => undefined,
 		getAvailable: modelsFn,
 		getAll: modelsFn,
 	} as unknown as ModelRegistry;
-	const onPick = vi.fn<(model: Model, selector: string, meta: { overContext: boolean }) => void>();
+	const onPick = vi.fn<ModelPickerCallbacks["onPick"]>();
 	const onPickRole = vi.fn<(entry: ResolvedRoleModel) => void>();
 	const onCancel = vi.fn<() => void>();
 	const picker = mountLayer(
@@ -59,6 +66,33 @@ describe("ModelPicker", () => {
 		for (const picker of openPickers.splice(0)) picker.dispose();
 	});
 
+	test.each(["silver wren", "test/silver wren", "test/route-b"])("shows display names and switches by %s", query => {
+		const first = testModel({
+			provider: "anthropic",
+			id: "route-a",
+			name: "Bright Finch with Long Context and Extended Thinking",
+		});
+		const second = testModel({ id: "route-b", name: "Silver Wren" });
+		const { picker, text, onPick } = createPicker({
+			models: [first, second],
+			scoped: true,
+			picker: { currentSelector: "anthropic/route-a" },
+		});
+
+		expect(text()).toContain(`${first.name} Anthropic`);
+		expect(text()).toContain(`${second.name} test`);
+		expect(picker.render().join("\n")).toContain(currentTheme().style("dim", "  Anthropic"));
+		expect(picker.lines(52).find(line => line.includes("Bright Finch"))).toContain(
+			`${currentTheme().symbols.ellipsis}  Anthropic`,
+		);
+
+		picker.handleInput(query);
+		expect(text()).toContain("Silver Wren");
+		expect(text()).toContain("test/route-b");
+		picker.handleInput("\n");
+		expect(onPick.mock.calls).toEqual([[second, "test/route-b", {}]]);
+	});
+
 	test("shows kind-role metadata only on accepted model kinds", () => {
 		const image = testModel({ id: "image-model", api: "openai-images", kind: "image" });
 		const { picker, text } = createPicker({
@@ -74,23 +108,64 @@ describe("ModelPicker", () => {
 	test.each([
 		{ query: "small", overContext: true },
 		{ query: "large", overContext: false },
-	])(
-		"over-context models stay selectable; picking $query reports overContext $overContext",
-		({ query, overContext }) => {
-			const models = [makeModel("a-small", 4096), makeModel("b-large")];
-			const { picker, text, onPick } = createPicker({
-				models,
-				scoped: true,
-				picker: { currentContextTokens: 6000 },
-			});
-			expect(text()).toContain("Session-only switch");
+	])("over-context models stay selectable; $query warns about compaction: $overContext", ({ query, overContext }) => {
+		const models = [makeModel("a-small", 4096), makeModel("b-large")];
+		const { picker, text, onPick } = createPicker({
+			models,
+			scoped: true,
+			picker: { currentContextTokens: 6000 },
+		});
+		expect(text()).toContain("Session-only switch");
 
-			picker.handleInput(query);
-			expect(text().includes("context>4.1k") && text().includes("compacts with current model")).toBe(overContext);
+		picker.handleInput(query);
+		expect(text().includes("context>4.1k") && text().includes("compacts before the next turn")).toBe(overContext);
+		picker.handleInput("\n");
+		expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), {}]]);
+	});
+
+	test("names the model a usage fallback stands in for, in the terminal and native heads, outside quick roles", () => {
+		const models = [makeModel("fallback-model"), makeModel("left-model")];
+		const { picker, text } = createPicker({
+			models,
+			scoped: true,
+			picker: {
+				currentSelector: "test/fallback-model",
+				preferred: { selector: "test/left-model", returns: true, resetsAt: undefined },
+			},
+		});
+		const standIn = "Standing in for test/left-model while its usage is low; switches back once it recovers";
+		const native = () => firstOfKind(picker.term.surface.layer()[0]!, "picker")!.props() as TspPickerProps;
+		expect(text()).toContain(standIn);
+		expect(native().title).toBe("Switch model");
+		expect(native().subtitle).toEqual([{ s: "warning", t: standIn }]);
+
+		picker.handleInput("@");
+		expect(text()).not.toContain(standIn);
+		expect(native().title).toBeUndefined();
+		expect(native().subtitle).toBeUndefined();
+	});
+
+	test("the slider can explicitly pick persistent but does not carry it to an unsupported row", () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		const previous = getBundledModel("openai-codex", "gpt-6.2-astra")!;
+		for (const changeRow of [false, true]) {
+			const { picker, text, onPick } = createPicker({
+				models: [astra, previous],
+				scoped: true,
+				picker: { currentSelector: `${astra.provider}/${astra.id}`, thinkingLevelFor: () => Effort.Max },
+			});
+			picker.handleInput("\x1b[C");
+			expect(text()).toContain("Persistent");
+			if (changeRow) {
+				picker.handleInput("6.2");
+				expect(text()).not.toContain("Persistent");
+			}
 			picker.handleInput("\n");
-			expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), { overContext }]]);
-		},
-	);
+			expect(onPick.mock.calls).toEqual([
+				[changeRow ? previous : astra, expect.anything(), changeRow ? {} : { thinkingLevel: Effort.Persistent }],
+			]);
+		}
+	});
 
 	test("uses cached models for Enter while the catalog catch-up is still pending", () => {
 		const cached = makeModel("cached-fast");
@@ -117,6 +192,27 @@ describe("ModelPicker", () => {
 		await Bun.sleep(0);
 		picker.handleInput("\n");
 		expect(picked()?.id).toBe("cc-model");
+	});
+
+	test("lists models that land while the rest of the refresh is still pending", async () => {
+		let available = [makeModel("old-model")];
+		let land = () => {};
+		const { picker, picked } = createPicker({
+			models: () => available,
+			refreshIfStale: () => Promise.withResolvers<boolean>().promise,
+			onCatalogLanded: listener => {
+				land = listener;
+				return () => {};
+			},
+		});
+
+		available = [...available, makeModel("new-model")];
+		land();
+		// Drain the re-read's continuation chain.
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+		picker.handleInput("new-model");
+		picker.handleInput("\n");
+		expect(picked()?.id).toBe("new-model");
 	});
 
 	test("a --models scope lists a model the catalog refresh found", async () => {

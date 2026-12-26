@@ -57,6 +57,8 @@ export interface ProfileBootstrapResult {
 	argv: string[];
 	profile?: string;
 	aliasName?: string;
+	/** The session `--resume`/`--session`/`-r`/`--restore` names (ID prefix or path); its file may pick the profile. */
+	resume?: string;
 }
 
 /**
@@ -78,6 +80,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 	const stripped: string[] = [];
 	let profile: string | undefined;
 	let aliasName: string | undefined;
+	let resume: string | undefined;
 	let passThrough = false;
 	let sawSubcommand = false;
 	let canDispatchSubcommand = true;
@@ -150,7 +153,25 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		// `--profile`). A small allow-list of built-ins can be shadowed by boolean
 		// extensions before extension metadata is loaded; those mirror extension
 		// consumption here so `--plan --profile work` still activates `work`.
-		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg)) {
+		//
+		// An unclassified bare long option (`--xxx` with no `=`) may be an extension
+		// string flag that consumes the next token as its value. The bootstrap runs
+		// before extensions load, so it cannot consult the extension flag table; it
+		// therefore mirrors the value-consumption rule `parseArgs` applies to
+		// extension flags (./args.ts): a string extension flag consumes its successor
+		// ONLY when that successor is value-like (does not start with `-`), and a
+		// boolean extension flag consumes nothing. So protect (forward + skip) the
+		// successor only when it is value-like — `omp --bar val --profile work` keeps
+		// `val` with `--bar` and still extracts the trailing profile — and otherwise
+		// forward just the flag, letting the loop process a flag-looking successor so
+		// a trailing global flag still applies (`omp --some-ext-bool --profile work`
+		// selects profile `work`). A `--` successor is deliberately NOT protected
+		// here: it falls through to the end-of-options arm above, keeping `--` a
+		// single, consistent meaning instead of being swallowed as a flag value.
+		// Known value-less launch flags are exempt so a trailing profile still
+		// activates (`omp --print --profile work`). Unknown candidates exclude the
+		// known string and optional-value flags, so checking them first is safe.
+		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) || isUnknownLongValueCandidate(arg)) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
 			const next = argv[index + 1];
@@ -175,6 +196,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			continue;
 		}
 
+		// Every optional-value flag names the session to resume.
 		if (OPTIONAL_VALUE_FLAGS.has(arg)) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
@@ -182,35 +204,19 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			const next = argv[index + 1];
 			if (next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0)) {
 				stripped.push(next);
+				resume = next;
 				index += 1;
+			} else if (arg !== "--restore") {
+				// A bare `--resume`/`--session`/`-r` opens the picker, as in `args.ts`; a bare `--restore` keeps the named session.
+				resume = undefined;
 			}
 			continue;
 		}
-
-		// An unclassified bare long option (`--xxx` with no `=`) may be an extension
-		// string flag that consumes the next token as its value. The bootstrap runs
-		// before extensions load, so it cannot consult the extension flag table; it
-		// therefore mirrors the value-consumption rule `parseArgs` applies to
-		// extension flags (./args.ts): a string extension flag consumes its successor
-		// ONLY when that successor is value-like (does not start with `-`), and a
-		// boolean extension flag consumes nothing. So protect (forward + skip) the
-		// successor only when it is value-like — `omp --bar val --profile work` keeps
-		// `val` with `--bar` and still extracts the trailing profile — and otherwise
-		// forward just the flag, letting the loop process a flag-looking successor so
-		// a trailing global flag still applies (`omp --some-ext-bool --profile work`
-		// selects profile `work`). A `--` successor is deliberately NOT protected
-		// here: it falls through to the end-of-options arm above, keeping `--` a
-		// single, consistent meaning instead of being swallowed as a flag value.
-		// Known value-less launch flags are exempt so a trailing profile still
-		// activates (`omp --print --profile work`).
-		if (isUnknownLongValueCandidate(arg)) {
+		const inlineResume = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		if (inlineResume > 0 && OPTIONAL_VALUE_FLAGS.has(arg.slice(0, inlineResume))) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
-			const next = argv[index + 1];
-			if (next !== undefined && !next.startsWith("-")) {
-				stripped.push(next);
-				index += 1;
-			}
+			if (inlineResume < arg.length - 1) resume = arg.slice(inlineResume + 1);
 			continue;
 		}
 
@@ -225,5 +231,5 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		stripped.push(arg);
 	}
 
-	return { argv: stripped, profile, aliasName };
+	return { argv: stripped, profile, aliasName, ...(resume !== undefined && { resume }) };
 }

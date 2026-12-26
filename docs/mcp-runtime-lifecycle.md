@@ -4,7 +4,7 @@ How MCP servers are discovered, hosted, shared between sessions, exposed as tool
 
 ## Lifecycle at a glance
 
-1. **Discovery** (`loadAllMCPConfigs`) resolves server configs from capability sources and filters disabled, project-level, Exa and browser entries.
+1. **Discovery** (`loadAllMCPConfigs`) resolves server configs from capability sources and filters disabled, project-level, browser, and Exa entries that the session's native Exa search already covers.
 2. **Connect** (`MCPManager.connectServers`): for each server the session resolves credentials, asks the **MCP host** for the server's protocol era, attaches a tunnel to the server's host unit, and reads `server/discover` and `tools/list` over it.
 3. **Host** (`src/mcp/host/`, served by the daemon's `mcp` module or in-process): owns every server process and remote connection. It answers discovery and list requests from a shared store and starts a server only when a request needs it.
 4. **Startup window**: `connectServers` waits up to `mcp.startupTimeoutMs` (250 ms). Servers that answered contribute tools; the rest are merged when they are ready.
@@ -43,7 +43,7 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 ### Manager state
 
-`MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, and the latest upstream status per server. Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era servers.
+`MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, and the latest upstream status per server. Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era remote servers.
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
 
@@ -68,6 +68,16 @@ The manager refreshes tools, resources or prompts on the corresponding list-chan
 ### Reload and cwd changes
 
 `/mcp reload` runs `disconnectAll()`, clears prompt commands, rediscovers and rebinds tools. A working-directory change calls `setCwd()`, which re-points project config discovery, re-sends roots on every link and reconnects, since a stdio server's identity includes its working directory.
+
+### Mounting servers at runtime
+
+Agents mount servers from the embedded shell with `o2ctl mcp` ([bash-tool-runtime](bash-tool-runtime.md#o2ctl-mcp)), which calls `mountServer(name, config)` on the session's manager. Mounts are ephemeral: they live in memory on the shared `MCPManager`, are never written to config, and are visible to every session using that manager, subagents included.
+
+- The connect is awaited directly, outside the `mcp.startupTimeoutMs` window and with no background retry. A connect or `tools/list` failure, or an abort, leaves nothing mounted and no host lease.
+- A remote server that refuses for want of OAuth (with no `Authorization` header of its own) is authorized in an interactive session: the login page opens in a Tern browser block beside omp's pane, else in the system browser (URL also copied to the clipboard), the call waits for the login, and the mount is retried. The credential lands in the profile's url-keyed row (`reauthorizeMcpServer` with a session-owned definition), so no config file is written; `/mcp reauth <name>` works on mounts the same way. Elsewhere, or after a refused `--token`, the failure names `--token`/`--header` and `/mcp add`.
+- A mount may not take the name of a configured server; `--replace` replaces only another mount. `mountServer(name, undefined)` instead activates a configured but inactive server for this process; it never loads project servers while `mcp.enableProjectConfig` is off.
+- `/mcp reload` and plugin reloads reconnect mounts after rediscovery. When config now defines the same name, the config entry wins and the mount is dropped with a warning. Project-config reconciliation, browser filtering, built-in transforms, and `disabledServers` never disconnect a mount.
+- A mount lasts until it is unmounted or the manager is disposed: `/new`, `/resume`, forks, and branches keep it (a fresh conversation's prompt advertises it). `/mcp list` shows mounts in their own section.
 
 ## Host side
 
@@ -96,7 +106,7 @@ Identity (`mcpIdentity`): for stdio the command, arguments, working directory, d
 | A session's lease on a unit | its link closes, or the session process dies (leases are bound to the daemon connection) |
 | A unit | nothing holds a lease for `mcp.idleStopMinutes` (modern) or at once (handshake-era); daemon shutdown |
 | A modern server process | its unit stops, or it had no request in flight and no resource subscription for `mcp.idleStopMinutes`; the next request starts it again |
-| A handshake-era server process | its unit stops, i.e. its manager disconnected or died; or it has only served lists and reads so far (no session state yet) and sat idle for `mcp.idleStopMinutes` |
+| A handshake-era server process | its unit stops, i.e. its last attached session disconnected or died (for a remote server, its one session); or it has only served lists and reads so far (no session state yet) and sat idle for `mcp.idleStopMinutes` |
 | An upstream request | it is answered, or its link cancels or disconnects |
 | A probe process | always, before the probe returns |
 | Stored results | replaced on refetch, invalidated on list change, dropped after 30 days unread |

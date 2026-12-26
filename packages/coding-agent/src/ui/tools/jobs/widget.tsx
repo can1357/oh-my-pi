@@ -485,11 +485,26 @@ function tileNotes(tile: JobTile, view: JobWidgetView | undefined, lead: boolean
 }
 
 /**
+ * What a click on a tile does: the act it sends and its tooltip. With `take`, the tile takes its own
+ * click; without, the act goes on to the transcript's handler.
+ */
+export interface TileClick {
+	readonly act: string;
+	readonly title: string;
+	readonly take?: () => void;
+}
+
+/**
  * One job as a tile (role `omp.job.tile`): a head line (status dot, name,
  * id, completion ring, clock), then what a live widget shows (its figure,
- * primary block and notes) and the stage.
+ * primary block and notes) and the stage. An `open` tile is marked picked (its console shows).
  */
-export function JobTileNode(props: { readonly tile: JobTile; readonly nodeKey?: string }): JSXNode {
+export function JobTileNode(props: {
+	readonly tile: JobTile;
+	readonly nodeKey?: string;
+	readonly click?: TileClick;
+	readonly open?: boolean;
+}): JSXNode {
 	const tile = props.tile;
 	const view = tile.widget?.state === "live" ? tile.widget : undefined;
 	const glance = view ? jobWidgetGlance(view) : undefined;
@@ -499,8 +514,19 @@ export function JobTileNode(props: { readonly tile: JobTile; readonly nodeKey?: 
 	const percent = tile.completionPercent === undefined ? undefined : Math.round(tile.completionPercent);
 	const visual = tileVisual(view?.blocks[0]);
 	const clock = tile.durationMs === undefined ? undefined : Math.max(0, Math.round(tile.durationMs));
+	const click = props.click;
 	return (
-		<col key={props.nodeKey} role="omp.job.tile" tone={TILE_TONE[tile.status]} gap="xs" term={{ tile }}>
+		<col
+			key={props.nodeKey}
+			role="omp.job.tile"
+			tone={TILE_TONE[tile.status]}
+			gap="xs"
+			term={{ tile }}
+			actions={click ? { click: click.act } : undefined}
+			title={click?.title}
+			mark={props.open ? "pick" : undefined}
+			onAction={click?.take}
+		>
 			<row key="head" role="omp.job.tile.head" gap="xs" align="center">
 				<text
 					role="omp.job.tile.dot"
@@ -541,12 +567,25 @@ export function JobTileNode(props: { readonly tile: JobTile; readonly nodeKey?: 
 	);
 }
 
-/** Jobs as one wrapping row of equal tiles (role `omp.job.tiles`), keyed by job id. */
-export function JobTiles(props: { readonly tiles: readonly JobTile[]; readonly nodeKey?: string }): JSXNode {
+/**
+ * Jobs as one wrapping row of equal tiles (role `omp.job.tiles`), keyed by job id: `click` says what
+ * a click on each does (none: inert), `open` names the tile whose console shows.
+ */
+export function JobTiles(props: {
+	readonly tiles: readonly JobTile[];
+	readonly nodeKey?: string;
+	readonly click?: (tile: JobTile) => TileClick | undefined;
+	readonly open?: string;
+}): JSXNode {
 	return (
 		<row key={props.nodeKey} role="omp.job.tiles" gap="none" wrap>
 			{props.tiles.map(tile => (
-				<JobTileNode nodeKey={Bun.hash(tile.id).toString(36)} tile={tile} />
+				<JobTileNode
+					nodeKey={Bun.hash(tile.id).toString(36)}
+					tile={tile}
+					click={props.click?.(tile)}
+					open={props.open === tile.id}
+				/>
 			))}
 		</row>
 	);

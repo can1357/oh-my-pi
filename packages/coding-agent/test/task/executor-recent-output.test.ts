@@ -94,7 +94,10 @@ function toolCall(
 const toolPair = (idx: number) =>
 	toolCall(`obs-${idx}`, "read", {}, { result: { content: [{ type: "text", text: "ok" }] } });
 
-/** Run a subagent whose prompt plays `script`, then a terminal yield unless the script returns `false`. */
+/**
+ * Run a subagent whose prompt plays `script`, then a terminal yield unless the script returns `false`. `setup` runs
+ * inside session creation, where a fresh spawn registers its agent.
+ */
 async function runScripted(
 	script: (emit: (event: AgentSessionEvent) => void) => unknown,
 	overrides: Partial<ExecutorOptions> = {},
@@ -112,8 +115,10 @@ async function runScripted(
 		},
 		extra: { isAborted: () => aborted },
 	});
-	mockCreateAgentSession(fake.session);
-	setup?.(fake.session);
+	mockCreateAgentSession(() => {
+		setup?.(fake.session);
+		return fake.session;
+	});
 	return runSubprocess(
 		executorOptions({ description: "recent-output scenario", eventBus: new EventBus(), ...overrides }),
 	);
@@ -362,6 +367,7 @@ describe("clock-only progress", () => {
 					}
 				},
 				{ id, onProgress: () => emits++ },
+				// Session creation registers the spawned agent.
 				session => AgentRegistry.global().register({ id, displayName: id, kind: "sub", session }),
 			);
 		} finally {
@@ -492,7 +498,7 @@ describe("recentOutput event-sequence equivalence (deferred reconstruction)", ()
 		},
 		{ input: "*** Begin Patch\n*** Update File: src/one.ts\n*** Move to: src/two.ts\n@@\n-old\n+new\n*** End Patch" },
 		{
-			input: "*** Begin Patch\n*** Edit File: src/one.ts\n*** Find\n[draft]\n*** Replace\nprivate body\n*** Edit File: src/two.ts\n*** Find\nold\n*** Replace\nnew\n*** End Patch",
+			input: "@@:open src/one.ts\n@@:find\n[draft]\n@@:rep\nprivate body\n@@:open src/two.ts\n@@:find\nold\n@@:rep\nnew\n*** End Patch",
 		},
 		{ path: "src/one.ts", edits: [{ op: "update", rename: "src/two.ts", diff: "@@\n-old\n+new" }] },
 	])("extracts source and destination paths across edit modes (%#)", async args => {

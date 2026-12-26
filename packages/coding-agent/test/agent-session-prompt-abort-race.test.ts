@@ -91,7 +91,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		await running;
 		await session.waitForIdle();
 		expect({ admitted, dropped }).toEqual({ admitted: false, dropped: ["racing"] });
-		expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+		expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 		expect(handled()).toBe(streaming ? 1 : 0);
 	});
 

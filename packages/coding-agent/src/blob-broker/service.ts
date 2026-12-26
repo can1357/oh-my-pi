@@ -9,13 +9,16 @@
  */
 
 import * as path from "node:path";
-import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
+import type { SentImages } from "../session/sent-images";
 import { daemonClient } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
+import { clampProviderContextImageBytes } from "../session/provider-image-budget";
+import { lineReader } from "../utils/line-reader";
 import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
 import { isServeKind } from "./destinations";
@@ -25,6 +28,7 @@ import {
 	contextHasProviderFiles,
 	decorateContextImages,
 	inlineContextImages,
+	mapContextImages,
 	supportsRemoteImageUrls,
 } from "./context-images";
 import {
@@ -167,24 +171,14 @@ class RenderTunnel {
 	constructor(tunnel: DaemonTunnel, producers: Map<string, { mimeType: string; fetcher: LazyBlobFetcher }>) {
 		this.#tunnel = tunnel;
 		this.#producers = producers;
-		let buffered = "";
-		const decoder = new TextDecoder();
 		tunnel.start(
-			chunk => {
-				buffered += decoder.decode(chunk, { stream: true });
-				let newline = buffered.indexOf("\n");
-				while (newline >= 0) {
-					const line = buffered.slice(0, newline).trim();
-					buffered = buffered.slice(newline + 1);
-					newline = buffered.indexOf("\n");
-					if (!line) continue;
-					try {
-						void this.#render(JSON.parse(line) as BlobRenderRequest);
-					} catch {
-						logger.debug("blob render tunnel: malformed request");
-					}
+			lineReader(line => {
+				try {
+					void this.#render(JSON.parse(line) as BlobRenderRequest);
+				} catch {
+					logger.debug("blob render tunnel: malformed request");
 				}
-			},
+			}),
 			() => {
 				this.#closed = true;
 			},
@@ -593,8 +587,9 @@ export class ImageUrlService {
 	 * Decorate images in configured backend order. The first source that can
 	 * represent an image wins; provider-native upload failures continue into
 	 * the following URL destinations without changing the session context.
+	 * With `sent`, the conversation the request belongs to, images keep the reference they were first sent with.
 	 */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	async decorateContext(context: Context, model: Model, sent?: SentImages): Promise<Context> {
 		if (!contextHasImages(context)) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
@@ -615,8 +610,82 @@ export class ImageUrlService {
 				`range:${position}:${this.#configs.length}`,
 			);
 		}
+		if (sent) {
+			const kept = this.#keepSentForms(decorated, model, sent, sent.epoch(model));
+			// Images kept inline that now have a reference would push the request over the provider's
+			// byte budget, and the clamp would drop images and move the prefix anyway: send the
+			// references instead, and keep those from here on: recorded in the epoch the move opens, which
+			// the next request reads.
+			if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
+				sent.rewritePrefix(model);
+				this.#recordSentForms(decorated, model, sent);
+			} else {
+				decorated = kept;
+			}
+		}
 		await this.#recordSavings(context, decorated, model);
 		return decorated;
+	}
+
+	#sentFormKey(model: Model, block: ImageContent): string {
+		// Per model, like its head and epoch: a switch back to a warm model resends what it cached.
+		return `${model.provider}\0${model.id}\0${block.mimeType}\0${Bun.hash(block.data)}`;
+	}
+
+	/** Records every image's form in `context` as the one it was sent with in the current epoch. */
+	#recordSentForms(context: Context, model: Model, sent: SentImages): void {
+		const epoch = sent.epoch(model);
+		mapContextImages(context, block => {
+			if (block.data) {
+				sent.references.set(this.#sentFormKey(model, block), {
+					epoch,
+					url: block.url,
+					providerFile: block.providerFile,
+				});
+			}
+			return block;
+		});
+	}
+
+	/**
+	 * An image keeps the reference it was first
+	 * sent with until the epoch moves: one sent inline stays inline after its upload lands, and one sent
+	 * by URL keeps that URL while it is still published. Only an unusable reference (quarantined
+	 * provider, expired URL) switches, since sending it would fail.
+	 */
+	#keepSentForms(context: Context, model: Model, { references }: SentImages, epoch: number): Context {
+		return mapContextImages(context, block => {
+			if (!block.data) return block;
+			const { url, providerFile, ...inline } = block;
+			const key = this.#sentFormKey(model, block);
+			const sent = references.get(key);
+			if (sent?.epoch !== epoch) {
+				references.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (!sent.url && !sent.providerFile) return url || providerFile ? inline : block;
+			// A sent reference stays while it still works: a URL while its publication is live, a provider
+			// file while it is still the handle this request carries (not quarantined, expired, or re-issued).
+			const publication = sent.url ? this.#publicationByUrl.get(sent.url) : undefined;
+			const urlUsable =
+				!sent.url ||
+				(publication !== undefined && (publication.expiresAt === undefined || publication.expiresAt > Date.now()));
+			const fileUsable =
+				!sent.providerFile ||
+				(providerFile?.provider === sent.providerFile.provider &&
+					providerFile.id === sent.providerFile.id &&
+					providerFile.uri === sent.providerFile.uri);
+			if (!urlUsable || !fileUsable) {
+				references.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (url === sent.url && providerFile === sent.providerFile) return block;
+			return {
+				...inline,
+				...(sent.url ? { url: sent.url } : {}),
+				...(sent.providerFile ? { providerFile: sent.providerFile } : {}),
+			};
+		});
 	}
 
 	async #recordSavings(source: Context, decorated: Context, model: Model): Promise<void> {
@@ -703,16 +772,12 @@ export class ImageUrlService {
 		if (!backend) return context;
 
 		const byHash = new Map<string, ImageContent[]>();
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type !== "image" || block.url || block.providerFile || block.data.length === 0) continue;
-				const hash = blockContentHash(block);
-				const group = byHash.get(hash);
-				if (group) group.push(block);
-				else byHash.set(hash, [block]);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url || block.providerFile || block.data.length === 0) continue;
+			const hash = blockContentHash(block);
+			const group = byHash.get(hash);
+			if (group) group.push(block);
+			else byHash.set(hash, [block]);
 		}
 		if (byHash.size === 0) return context;
 
@@ -761,7 +826,7 @@ export class ImageUrlService {
 				if (this.#providerFiles && this.#providerFilePosition === 0) return null;
 				const backend = await this.#ensureBackend();
 				if (!backend?.supportsLazy) return null;
-				const total = snapcompact.frames(text, { shape });
+				const total = await snapcompact.frames(text, { shape });
 				const count = maxFrames === undefined ? total : Math.min(total, maxFrames);
 				if (count <= 0) return null;
 				const textHash = Bun.hash(text).toString(16);
@@ -820,12 +885,8 @@ export class ImageUrlService {
 
 	#imageUrls(context: Context): string[] {
 		const urls: string[] = [];
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type === "image" && block.url) urls.push(block.url);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url) urls.push(block.url);
 		}
 		return urls;
 	}

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildParams, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -103,7 +104,7 @@ async function capture(
 		return sse([chatChunk({ content: "ok" }, null), chatChunk({}, "stop")], "data: [DONE]\n\n");
 	};
 	const stream = surfaces[surface] as typeof streamSimple;
-	await finish(stream(model, requestContext, { apiKey: "test-key", ...options, fetch }));
+	await finish(stream(model, requestContext, { apiKey: "test-key", textToolCalls: true, ...options, fetch }));
 	expect(requests).toHaveLength(1);
 	return requests[0]!;
 }
@@ -320,11 +321,13 @@ describe("OpenRouter Responses request shape", () => {
 });
 
 describe("OpenRouter Responses leaked tool-call healing", () => {
+	// OpenRouter has native tool calls, so no rule heals there: each model opts in through `compat`,
+	// as a custom provider on a server without a tool parser does.
 	// Each grammar's call arrives split mid-token, as streamed deltas do.
 	it.each([
 		{
 			grammar: "DeepSeek DSML",
-			model: () => pseudoModel({ id: "deepseek/deepseek-v4.1-flash" }),
+			model: () => pseudoModel({ id: "deepseek/deepseek-v4.1-flash" }, { streamMarkupHealingPattern: "dsml" }),
 			deltas: [
 				"Checking the build.\n<｜DSML｜tool_",
 				'calls>\n<｜DSML｜invoke name="bash">\n<｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜par',
@@ -335,7 +338,7 @@ describe("OpenRouter Responses leaked tool-call healing", () => {
 		},
 		{
 			grammar: "Kimi section tokens",
-			model: () => pseudoModel({ id: "moonshotai/kimi-k2" }),
+			model: () => pseudoModel({ id: "moonshotai/kimi-k2" }, { streamMarkupHealingPattern: "kimi" }),
 			deltas: [
 				"I'll read it. <|tool_calls_section_begin|><|tool_call_be",
 				'gin|>functions.read:0<|tool_call_argument_begin|>{"path":"src/in',
@@ -353,7 +356,9 @@ describe("OpenRouter Responses leaked tool-call healing", () => {
 		},
 	])("turns a leaked $grammar tool call into a live structured call", async ({ model, deltas, text, call }) => {
 		const fetch: FetchImpl = async () => textResponse(deltas);
-		const { message, events } = await finish(streamSimple(model(), context, { apiKey: "test-key", fetch }));
+		const { message, events } = await finish(
+			streamSimple(model(), context, { apiKey: "test-key", fetch, textToolCalls: true }),
+		);
 
 		expect(message.stopReason).toBe("toolUse");
 		expect(message.content).toEqual([
@@ -368,7 +373,8 @@ describe("OpenRouter Responses leaked tool-call healing", () => {
 describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 	// Meta (via OpenRouter Responses) validates reasoning ids against its own store and rejects a minted `rs_…`
 	// ("Referenced reasoning item … was not found or has expired"), so Muse's compat forbids synthetic reasoning;
-	// targets that still require one get it id-less. A Claude/Bedrock turn is foreign; compaction drops thinking.
+	// targets that still require one get it id-less. Claude doesn't require synthetic items: unsigned own-turn
+	// thinking and foreign Bedrock thinking must not be reconstructed as reasoning. Compaction drops thinking.
 	const MUSE = "meta/muse-spark-1.3";
 	const FOREIGN_CALL = "tooluse_1PyTNHRXRnPxuFbunJ5ham";
 	const DEEPSEEK = "deepseek/deepseek-v4-pro";
@@ -388,7 +394,8 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 		{ id: MUSE, turn: "compacted", replayed: [] },
 		{ id: MUSE, turn: "foreign", replayed: [] },
 		{ id: "moonshotai/kimi-k2.5", turn: "foreign", replayed: [PLACEHOLDER] },
-		{ id: "anthropic/claude-sonnet-4", turn: "running command", replayed: ["running command"] },
+		{ id: "anthropic/claude-sonnet-4", turn: "running command", replayed: [] },
+		{ id: "anthropic/claude-sonnet-4", turn: "foreign", replayed: [] },
 		{ id: DEEPSEEK, turn: "deepseek thinking trace", replayed: ["deepseek thinking trace"] },
 		{ id: DEEPSEEK, turn: "compacted", replayed: [PLACEHOLDER] },
 	])("$id after a $turn turn", ({ id, turn, replayed }) => {

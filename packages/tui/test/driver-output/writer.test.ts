@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { anchoredRows, dropCutImages } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { duplicated, lines, Vt } from "./vt";
 
 const CURSOR_HIDE = "\x1b[?25l";
@@ -88,13 +89,65 @@ describe("viewport", () => {
 });
 
 describe("images", () => {
-	it("writes the image sequences before the frame's rows, once", () => {
-		let queued = "\x1b_Ga=t,i=7;AAAA\x1b\\";
+	it("withholds an anchor cut by an oversized viewport without moving its dock", () => {
+		const vt = new Vt({ rows: 4 });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		const image = anchoredRows(sixel, 3);
+		const viewport = [...image, "draft", "status"];
+		vt.present({ viewport, cursor: { row: 3, col: 2 } });
+		expect(vt.writes.join("")).not.toContain(sixel);
+		expect(vt.screen()).toEqual(["", "", "draft", "status"]);
+		expect(vt.term.cursor).toMatchObject({ x: 2, y: 2 });
+		expect(vt.writer.viewportRow(2)).toBe(3);
+		const mark = vt.writes.length;
+		vt.present({ viewport: [...image, "draft"], cursor: null });
+		expect(vt.since(mark)).toContain(sixel);
+	});
+
+	it("deduplicates a clipped anchor row pushed into scrollback by a height shrink", async () => {
+		const vt = new Vt({ rows: 4, resizeScrollback: "preserve" });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		const image = anchoredRows(sixel, 3);
+		// Row 0 of the clipped viewport is reserved, row 1 is the cut draw row (normalized to blank).
+		vt.present({ viewport: [...image, "draft", "status"], cursor: null });
+		vt.resize(vt.term.columns, 2);
+		await vt.settle();
+		expect(vt.scrollback()).toEqual(["", ""]);
+		// Retiring the two pushed rows must deduplicate against what the shrink already pushed.
+		const cut = image.slice(1);
+		dropCutImages(cut, 0);
+		vt.present({
+			history: { id: 1, rows: cut, originalRows: image.slice(1) },
+			viewport: ["draft", "status"],
+			cursor: null,
+		});
+		expect(vt.scrollback()).toEqual(["", ""]);
+		expect(vt.screen()).toEqual(["draft", "status"]);
+	});
+
+	it("never borrows image rows from normal-screen history on the resize screen", () => {
+		const vt = new Vt({ rows: 6 });
+		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
+		const image = anchoredRows(sixel, 3);
+		const frame = { viewport: [...image.slice(1), "dock"], cursor: null };
+		vt.present({ ...frame, history: { id: 1, rows: image.slice(0, 1) } });
+		expect(vt.writes.join("")).toContain(sixel);
+		vt.resize(21, 6);
+		const mark = vt.writes.length;
+		vt.present(frame);
+		expect(vt.term.isMainScreen).toBe(false);
+		expect(vt.since(mark)).not.toContain(sixel);
+		vt.present({ viewport: [...image, "dock"], cursor: null });
+		expect(vt.since(mark)).toContain(sixel);
+	});
+
+	it("streams image data ahead of the frame's synchronized update and places before its rows, once", () => {
+		let queued = { uploads: "\x1b_Ga=t,i=7;AAAA\x1b\\", commands: "\x1b_Ga=p,U=1,i=7\x1b\\" };
 		const vt = new Vt({
 			images: {
 				takeSequences: () => {
 					const out = queued;
-					queued = "";
+					queued = { uploads: "", commands: "" };
 					return out;
 				},
 			},
@@ -103,7 +156,9 @@ describe("images", () => {
 		vt.present({ viewport: ["caption", "pic"], cursor: null });
 		const bytes = vt.since(mark);
 		expect(bytes.indexOf("\x1b_Ga=t")).toBeGreaterThanOrEqual(0);
-		expect(bytes.indexOf("\x1b_Ga=t")).toBeLessThan(bytes.indexOf("caption"));
+		expect(bytes.indexOf("\x1b_Ga=t")).toBeLessThan(bytes.indexOf("\x1b[?2026h"));
+		expect(bytes.indexOf("\x1b[?2026h")).toBeLessThan(bytes.indexOf("\x1b_Ga=p"));
+		expect(bytes.indexOf("\x1b_Ga=p")).toBeLessThan(bytes.indexOf("caption"));
 		const again = vt.writes.length;
 		vt.present({ viewport: ["caption", "pic"], cursor: null });
 		expect(vt.since(again)).toBe("");
@@ -147,6 +202,21 @@ describe("cursor", () => {
 		expect(vt.term.cursor).toMatchObject({ x: 6, y: 2, visible: true });
 		vt.present({ viewport: ["text", "> abcd", "status"], cursor: null });
 		expect(vt.term.cursor.visible).toBe(false);
+	});
+
+	it("writes nothing for an unchanged fullscreen frame but still moves and restores the cursor", () => {
+		const vt = new Vt({ rows: 4 });
+		const frame = { viewport: [], fullscreen: ["text", "> abc"], cursor: { row: 1, col: 5 } };
+		vt.present(frame);
+		const settled = vt.writes.length;
+		vt.present(frame);
+		expect(vt.since(settled)).toBe("");
+
+		const moved = { ...frame, cursor: { row: 1, col: 3 } };
+		vt.present(moved);
+		expect(vt.term.cursor).toMatchObject({ x: 3, y: 1, visible: true });
+		vt.present({ ...moved, fullscreen: ["changed", "> abc"] });
+		expect(vt.term.cursor).toMatchObject({ x: 3, y: 1, visible: true });
 	});
 
 	it("keeps a resting cursor visible through synchronized frames", () => {
@@ -273,5 +343,95 @@ describe("shutdown", () => {
 		expect(vt.term.cursor).toMatchObject({ x: 0, y: 2, visible: true });
 		expect(vt.term.mode(7)).toBe(1);
 		expect(vt.screen().slice(0, 2)).toEqual(["a", "b"]);
+	});
+});
+
+describe("drawRow trailing space trimming", () => {
+	it("trims plain and reset-styled trailing spaces while preserving visible trailing styles", () => {
+		expect(drawRow("hello     ", 20)).toBe("\rhello\x1b[K");
+		expect(drawRow("     ", 20)).toBe("\r\x1b[2K");
+		expect(drawRow("\x1b[32mhello\x1b[39m     \x1b[0m", 20)).toBe("\r\x1b[32mhello\x1b[39m\x1b[0m\x1b[K");
+		// Foreground RGB 38;2;40;4;7 must not be mistaken for bg(40)/underline(4)/inverse(7).
+		expect(drawRow("\x1b[38;2;40;4;7mhi   \x1b[0m", 20)).toBe("\r\x1b[38;2;40;4;7mhi\x1b[0m\x1b[K");
+		// Full-width row with non-space at end omits ERASE_LINE_RIGHT.
+		expect(drawRow("abcde", 5)).toBe("\rabcde");
+
+		// Visible trailing spaces: bg, 256-color bg, colon bg, inverse, underline, colon underline, strike, overline, OSC 8.
+		for (const visible of [
+			"\x1b[44mhi   \x1b[0m",
+			"\x1b[48;5;196mhi   \x1b[0m",
+			"\x1b[48:2::10:20:30mhi   \x1b[0m",
+			"\x1b[7mhi   \x1b[0m",
+			"\x1b[4mhi   \x1b[0m",
+			"\x1b[21mhi   \x1b[0m",
+			"\x1b[4:3mhi   \x1b[0m",
+			"\x1b[9mhi   \x1b[0m",
+			"\x1b[53mhi   \x1b[0m",
+			"\x1b]8;;https://example.com\x07hi   \x1b]8;;\x1b\\",
+		]) {
+			expect(drawRow(visible, 20)).toBe(`\r${visible}\x1b[K`);
+		}
+
+		// Closing those attributes before trailing spaces allows trimming again.
+		for (const reset of [
+			"\x1b[44mhi\x1b[49m   \x1b[0m",
+			"\x1b[4mhi\x1b[24m   \x1b[0m",
+			"\x1b[4:3mhi\x1b[4:0m   \x1b[0m",
+			"\x1b[7mhi\x1b[27m   \x1b[0m",
+			"\x1b[9mhi\x1b[29m   \x1b[0m",
+			"\x1b[53mhi\x1b[55m   \x1b[0m",
+			"\x1b]8;;https://example.com\x07hi\x1b]8;;\x07   ",
+		]) {
+			expect(drawRow(reset, 20)).not.toContain("   ");
+		}
+	});
+});
+
+describe("synchronized shifting and fullscreen DECSTBM", () => {
+	it("rewrites and erases unowned host text when synchronized frame starts with or expands into blank row", () => {
+		const vt = new Vt({ columns: 20, rows: 4, sync: true });
+		vt.term.write("stale host text");
+		vt.writer.start({ row: 0, col: 0 });
+		vt.present({ viewport: [""], cursor: null });
+		expect(vt.screen()[0]).toBe("");
+
+		const vt2 = new Vt({ columns: 20, rows: 4, sync: true });
+		vt2.term.write("row0\r\nstale row 1\x1b[H");
+		vt2.writer.start({ row: 0, col: 0 });
+		vt2.present({ viewport: ["live"], cursor: null });
+		vt2.present({ viewport: ["live", ""], cursor: null });
+		expect(vt2.screen().slice(0, 2)).toEqual(["live", ""]);
+	});
+
+	it("shifts synchronized inline rows on history retirement or >=3 changed rows, and skips shifts for 1-2 row edits", () => {
+		const vt = new Vt({ columns: 30, rows: 6, sync: true });
+		vt.present({ viewport: ["r0", "r1", "r2", "r3", "dock0", "dock1"], cursor: null });
+
+		// 1-2 row edit: rewrites in place without DL/IL.
+		const smallMark = vt.writes.length;
+		vt.present({ viewport: ["r0", "r1-edit", "r2", "r3", "dock0", "dock1"], cursor: null });
+		expect(vt.since(smallMark)).not.toMatch(/\x1b\[\d*[LM]/);
+
+		// History retirement shifts surviving viewport rows.
+		const shiftMark = vt.writes.length;
+		vt.present({
+			history: { id: 1, rows: ["r0", "r1-edit"] },
+			viewport: ["r2", "r3", "r4", "r5", "dock0", "dock1"],
+			cursor: null,
+		});
+		expect(vt.since(shiftMark)).toMatch(/\x1b\[\d*[LM]/);
+		expect(vt.transcript()).toEqual(["r0", "r1-edit", "r2", "r3", "r4", "r5", "dock0", "dock1"]);
+	});
+
+	it("skips DECSTBM scrolling on fullscreen frames carrying images or OSC 66 multicell rows", () => {
+		const vt = new Vt({ columns: 30, rows: 8, sync: true });
+		const osc66Rows = ["\x1b]66;s=2;Big\x1b\\", "", "line-2", "line-3", "line-4", "line-5", "line-6", "dock"];
+		vt.present({ viewport: [], fullscreen: osc66Rows, cursor: null });
+		const mark = vt.writes.length;
+		const scrolled = ["\x1b]66;s=2;Big\x1b\\", "", "line-3", "line-4", "line-5", "line-6", "line-7", "dock"];
+		vt.present({ viewport: [], fullscreen: scrolled, cursor: null });
+		expect(vt.since(mark)).not.toMatch(/\x1b\[\d+;\d+r/);
+		expect(vt.screen()[2]).toBe("line-3");
+		expect(vt.screen()[6]).toBe("line-7");
 	});
 });

@@ -6,7 +6,8 @@ import {
 	redactRememberWrite,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/redact";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const NPM_TOKEN = `npm_${"a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXy".slice(0, 36)}`;
@@ -64,7 +65,7 @@ describe("memory secret redaction", () => {
 
 	it("redacts global Mnemopi memories and metadata before persistence", async () => {
 		await Promise.all([loadMnemopi(), loadMnemopiCore()]);
-		using dbDir = TempDir.createSync("@memory-redaction-global-");
+		using dbDir = TempDir.createSync("memory-redaction-global-");
 		const settings = Settings.isolated({
 			"memory.backend": "mnemopi",
 			"mnemopi.dbPath": dbDir.join("mnemopi.db"),
@@ -80,12 +81,12 @@ describe("memory secret redaction", () => {
 			session: {} as never,
 		});
 		try {
-			const id = state.rememberScoped(
+			const id = await state.rememberScoped(
 				`global token is ${NPM_TOKEN}`,
 				{ source: `agent-${NPM_TOKEN}`, metadata: { context: `auth uses ${NPM_TOKEN}` } },
 				state.getGlobalRetainTarget(),
 			);
-			expect(state.globalMemory!.get(id!)).toMatchObject({
+			expect(await state.globalMemory!.get(id!)).toMatchObject({
 				content: "global token is [REDACTED]",
 				source: "agent-[REDACTED]",
 				metadata_json: JSON.stringify({ context: "auth uses [REDACTED]" }),

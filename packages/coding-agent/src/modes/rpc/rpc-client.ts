@@ -46,6 +46,7 @@ import type {
 	RpcHostToolResult,
 	RpcHostToolUpdate,
 	RpcLiveFrame,
+	RpcLoopUpdatedFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
 	RpcPromptResultFrame,
@@ -182,9 +183,12 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
+	advisor_catchup_start: true,
+	advisor_catchup_end: true,
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
+	todo_updated: true,
 	irc_message: true,
 	notice: true,
 	thinking_level_changed: true,
@@ -266,6 +270,7 @@ function isRpcLiveFrame(value: unknown): value is RpcLiveFrame {
 const DICTATION_FRAME_TYPES: Record<string, true> = {
 	dictation_state: true,
 	dictation_transcript: true,
+	dictation_levels: true,
 	dictation_end: true,
 };
 
@@ -285,6 +290,10 @@ function isRpcBtwDeltaFrame(value: unknown): value is RpcBtwDeltaFrame {
 		typeof value.recordId === "string" &&
 		typeof value.delta === "string"
 	);
+}
+
+function isRpcLoopUpdatedFrame(value: unknown): value is RpcLoopUpdatedFrame {
+	return isRecord(value) && value.type === "loop_updated" && (value.loop === null || isRecord(value.loop));
 }
 
 function isRpcBtwRecordFrame(value: unknown): value is RpcBtwRecordFrame {
@@ -355,7 +364,8 @@ export class RpcClient {
 	#subagentEventListeners = new Set<RpcSubagentEventListener>();
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
-	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord) => void>();
+	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
+	#loopUpdatedListeners = new Set<(loop: RpcLoopUpdatedFrame["loop"]) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -680,8 +690,17 @@ export class RpcClient {
 		return () => this.#btwDeltaListeners.delete(listener);
 	}
 
-	/** Subscribe to `btw_record` frames: a side question's full record on every lifecycle change. */
-	onBtwRecord(listener: (record: RpcBtwHistoryRecord) => void): () => void {
+	/** Subscribe to `loop_updated` frames: loop mode's new state, or `null` once it ended. */
+	onLoopUpdated(listener: (loop: RpcLoopUpdatedFrame["loop"]) => void): () => void {
+		this.#loopUpdatedListeners.add(listener);
+		return () => this.#loopUpdatedListeners.delete(listener);
+	}
+
+	/**
+	 * Subscribe to `btw_record` frames: a side question's full record on every lifecycle change,
+	 * plus the steering prompt parsed from a completed `inject` turn's `<inject>` block.
+	 */
+	onBtwRecord(listener: (record: RpcBtwHistoryRecord, inject?: string) => void): () => void {
 		this.#btwRecordListeners.add(listener);
 		return () => this.#btwRecordListeners.delete(listener);
 	}
@@ -713,7 +732,7 @@ export class RpcClient {
 		};
 	}
 
-	/** Subscribe to draft-only dictation state, full preview, and terminal frames. */
+	/** Subscribe to draft-only dictation state, full preview, microphone level, and terminal frames. */
 	onDictation(listener: RpcDictationListener): () => void {
 		this.#dictationListeners.add(listener);
 		return () => {
@@ -825,13 +844,16 @@ export class RpcClient {
 	}
 
 	/**
-	 * Continue the newest session in `sessionDir`, or start a fresh one there.
-	 * Lets a pre-spawned process bind to a host-keyed conversation. With `model`,
-	 * the session uses it instead of its saved model; otherwise a saved model that
-	 * cannot be restored rejects with `Could not restore model <provider/id>`.
+	 * Open a host-keyed conversation, or start it when none exists: the newest session in `sessionDir`, or the
+	 * session carrying `sessionId` (only in `sessionDir` when given). Lets a pre-spawned process bind to it. With
+	 * `model`, the session uses it instead of its saved model; otherwise a saved model that cannot be restored
+	 * rejects with `Could not restore model <provider/id>`.
 	 */
-	async openSession(sessionDir: string, model?: { provider: string; modelId: string }): Promise<RpcOpenSessionResult> {
-		const response = await this.#send({ type: "open_session", sessionDir, ...model });
+	async openSession(
+		target: { sessionDir: string; sessionId?: string } | { sessionDir?: string; sessionId: string },
+		model?: { provider: string; modelId: string },
+	): Promise<RpcOpenSessionResult> {
+		const response = await this.#send({ type: "open_session", ...target, ...model });
 		return this.#getData(response);
 	}
 
@@ -845,12 +867,13 @@ export class RpcClient {
 	}
 
 	/**
-	 * Start a new session, optionally with parent tracking.
-	 * @param parentSession - Optional parent session path for lineage tracking
+	 * Start a new session: `parentSession` records the parent's path for lineage, `sessionId` names it in place
+	 * of a minted id.
 	 * @returns Object with `cancelled: true` if an extension cancelled the new session
+	 * @throws when `sessionId` is not a lowercase UUID or another session carries it
 	 */
-	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "new_session", parentSession });
+	async newSession(options?: { parentSession?: string; sessionId?: string }): Promise<{ cancelled: boolean }> {
+		const response = await this.#send({ type: "new_session", ...options });
 		return this.#getData(response);
 	}
 
@@ -873,8 +896,13 @@ export class RpcClient {
 			...state,
 			fastModeEnabled: state.fastModeEnabled === true,
 			fastModeActive: state.fastModeActive === true,
+			extendedContextEnabled: state.extendedContextEnabled === true,
+			computerActive: state.computerActive === true,
+			dictationAvailable: state.dictationAvailable === true,
 			slowModeSupported: state.slowModeSupported === true,
 			slowModeEnabled: state.slowModeEnabled === true,
+			advisorEnabled: state.advisorEnabled === true,
+			advisors: state.advisors ?? [],
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
@@ -920,7 +948,7 @@ export class RpcClient {
 	 * and recording. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
-	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice: string }> {
+	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice?: string }> {
 		const response = await this.#send({
 			type: "live_start",
 			voice: options?.voice,
@@ -938,7 +966,7 @@ export class RpcClient {
 	async liveConnect(
 		sdpOffer: string,
 		options?: { voice?: string; instructions?: string },
-	): Promise<{ voice: string; sdpAnswer: string }> {
+	): Promise<{ voice?: string; sdpAnswer: string }> {
 		const response = await this.#send({
 			type: "live_connect",
 			sdpOffer,
@@ -1209,9 +1237,15 @@ export class RpcClient {
 	/**
 	 * Ask a side question (`/btw`), or a follow-up in topic `recordId`. Resolves with the
 	 * running record; the answer streams via {@link onBtwDelta} and {@link onBtwRecord}.
+	 * With `inject`, the turn drafts a steering prompt for the main session in an `<inject>` block.
 	 */
-	async btw(question: string, recordId?: string): Promise<RpcBtwHistoryRecord> {
-		const response = await this.#send({ type: "btw", question, ...(recordId === undefined ? {} : { recordId }) });
+	async btw(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
+		const response = await this.#send({
+			type: "btw",
+			question,
+			...(recordId === undefined ? {} : { recordId }),
+			...(inject === undefined ? {} : { inject }),
+		});
 		return this.#getData<{ record: RpcBtwHistoryRecord }>(response).record;
 	}
 
@@ -1228,10 +1262,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Summarize the session into a handoff document and compact it in place.
+	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
+	 * and leave the session unchanged.
 	 */
-	async handoff(customInstructions?: string): Promise<RpcHandoffResult | null> {
-		const response = await this.#send({ type: "handoff", customInstructions });
+	async handoff(options?: { customInstructions?: string; local?: boolean }): Promise<RpcHandoffResult | null> {
+		const response = await this.#send({ type: "handoff", ...options });
 		return this.#getData(response);
 	}
 
@@ -1244,14 +1279,16 @@ export class RpcClient {
 	}
 
 	/**
-	 * Switch to a different session file, optionally with `model` instead of its saved one.
+	 * Switch to another session, named by its file or its id (resolved as `--resume <id>` resolves it), optionally
+	 * with `model` instead of its saved one.
 	 * @returns Object with `cancelled: true` if an extension cancelled the switch
+	 * @throws when no session matches `sessionId`
 	 */
 	async switchSession(
-		sessionPath: string,
+		target: { sessionPath: string } | { sessionId: string },
 		model?: { provider: string; modelId: string },
 	): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "switch_session", sessionPath, ...model });
+		const response = await this.#send({ type: "switch_session", ...target, ...model });
 		return this.#getData(response);
 	}
 
@@ -1699,7 +1736,12 @@ export class RpcClient {
 		}
 
 		if (isRpcBtwRecordFrame(data)) {
-			for (const listener of this.#btwRecordListeners) listener(data.record);
+			for (const listener of this.#btwRecordListeners) listener(data.record, data.inject);
+			return;
+		}
+
+		if (isRpcLoopUpdatedFrame(data)) {
+			for (const listener of this.#loopUpdatedListeners) listener(data.loop);
 			return;
 		}
 

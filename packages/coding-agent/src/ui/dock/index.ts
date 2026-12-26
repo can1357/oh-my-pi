@@ -1,4 +1,5 @@
 export * from "./deferred";
+export * from "./jobs";
 export * from "./model-cycle";
 export * from "./pending-shell";
 export * from "./pills";
@@ -6,6 +7,8 @@ export * from "./progress";
 export * from "./queue";
 export * from "./status";
 export * from "./subagents";
+export * from "./tangents";
+export * from "./tape";
 export * from "./todo";
 export * from "./tray";
 export * from "./widgets";

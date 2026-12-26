@@ -105,6 +105,26 @@ describe("read tool directory listings honor line selectors (regression: was sil
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"lists sockets and FIFOs with their type instead of omitting them (regression #16014)",
+		async () => {
+			const child = path.join(testDir, "child");
+			fs.mkdirSync(child);
+			expect(
+				Bun.spawnSync(["mkfifo", path.join(testDir, "SomeFifo"), path.join(child, "NestedFifo")]).exitCode,
+			).toBe(0);
+			const server = Bun.listen({ unix: path.join(testDir, "SingletonSocket"), socket: { data() {} } });
+			try {
+				const output = getTextOutput(await tool.execute("call-special", { path: testDir }));
+				expect(output).toMatch(/^ {2}- SingletonSocket socket /m);
+				expect(output).toMatch(/^ {2}- SomeFifo fifo /m);
+				expect(output).toMatch(/^ {4}- NestedFifo fifo /m);
+			} finally {
+				server.stop(true);
+			}
+		},
+	);
+
 	it("emits a clear `beyond end` notice instead of returning an empty body", async () => {
 		const result = await tool.execute("call-beyond", { path: `${testDir}:9999` });
 		const output = getTextOutput(result);

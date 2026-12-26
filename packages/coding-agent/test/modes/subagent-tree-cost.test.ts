@@ -75,8 +75,14 @@ function ref(id: string, overrides: Partial<AgentRef> & { cost?: number } = {}):
 	};
 }
 
-function costFor(refs: AgentRef[], observers?: SessionObserverRegistry) {
-	const args = { refs, observers, rootSessionFile: root, sessionCosts: new WeakMap<object, AgentCostSnapshot>() };
+function costFor(refs: AgentRef[], observers?: SessionObserverRegistry, rootSessionId?: string) {
+	const args = {
+		refs,
+		observers,
+		rootSessionFile: root,
+		rootSessionId,
+		sessionCosts: new WeakMap<object, AgentCostSnapshot>(),
+	};
 	return () => sumSubagentTreeCost(args);
 }
 
@@ -98,6 +104,40 @@ function registerWorker(
 	});
 	lifecycle.adopt(worker.id, { idleTtlMs: 0, revive }, worker);
 	return worker;
+}
+
+const ROOT_SESSION_ID = "root-session";
+
+/** {@link ref} whose record names `rootSessionId` as its main session, as the executor writes it at spawn. */
+function rooted(id: string, rootSessionId: string, overrides: Partial<AgentRef> & { cost?: number } = {}): AgentRef {
+	const base = ref(id, overrides);
+	return { ...base, history: { ...base.history, rootSessionId } };
+}
+
+/** Observers that saw one progress frame of each `[id, cost]` run, as this session's TUI observer does. */
+function observing(runs: readonly (readonly [string, number])[]): SessionObserverRegistry {
+	const observers = new SessionObserverRegistry();
+	const listeners: ((data: unknown) => void)[] = [];
+	observers.subscribeToEventBus(
+		{
+			on: (channel, listener) => {
+				if (channel === "task:subagent:progress") listeners.push(listener);
+				return () => {};
+			},
+		},
+		{ on: () => () => {} },
+	);
+	for (const [id, cost] of runs) {
+		const frame = {
+			index: 0,
+			agent: "task",
+			agentSource: "bundled",
+			task: "t",
+			progress: { id, tokens: 1, requests: 1, toolCount: 0, cost, durationMs: 0 },
+		};
+		for (const listener of listeners) listener(frame);
+	}
+	return observers;
 }
 
 describe("sumSubagentTreeCost", () => {
@@ -153,6 +193,62 @@ describe("sumSubagentTreeCost", () => {
 		);
 		const cost = costFor([ref("A", { status: "running", cost: 0.1 })], observers);
 		expect(cost().cost).toBeCloseTo(0.25);
+	});
+
+	it("counts a parked subagent by the main session its record names, with no observer row and no transcript", () => {
+		// Regression: a subagent that ran without a transcript leaves the subagent tree's cost once nothing observes it
+		// (RPC and ACP never do, the TUI only while its row lasts); or an agent of another main session counts because
+		// this session's observer saw it run.
+		const cost = costFor(
+			[
+				// The record names this main session: it counts with no observer row, whatever its transcript is (none,
+				// as here, or a temporary lease in a `--no-session` run).
+				rooted("InMemory", ROOT_SESSION_ID, { sessionFile: null, cost: 0.5 }),
+				// The record names another main session: it stays out, though this session's observer saw it.
+				rooted("Elsewhere", "previous-session", { sessionFile: null, cost: 4 }),
+				// Records with no main session (restored from transcripts written before records named one): the
+				// transcript decides, inside the root's tree or not.
+				ref("Restored", { cost: 0.1 }),
+				ref("Stray", { sessionFile: path.resolve("sessions", "old", "Stray.jsonl"), cost: 8 }),
+				// No main session and no transcript: it counts while this session's observer tracks it.
+				ref("Unnamed", { sessionFile: null }),
+			],
+			observing([
+				["Elsewhere", 4],
+				["Unnamed", 0.025],
+			]),
+			ROOT_SESSION_ID,
+		);
+		expect(cost().cost).toBeCloseTo(0.625, 10);
+	});
+
+	it("counts a main-kind helper session that names this root, and its subagents, outside the transcript tree", () => {
+		// Regression (#21715): a security scan runs as a `main` session whose tree sits in the security store.
+		const scanDir = path.resolve("security", "sessions");
+		const cost = costFor(
+			[
+				ref("Main", { kind: "main", sessionFile: root, cost: 10 }),
+				rooted("Security-scan", ROOT_SESSION_ID, {
+					kind: "main",
+					sessionFile: path.join(scanDir, "scan.jsonl"),
+					cost: 0.5,
+				}),
+				rooted("Reviewer", ROOT_SESSION_ID, {
+					parentId: "Security-scan",
+					sessionFile: path.join(scanDir, "scan", "Reviewer.jsonl"),
+					cost: 0.25,
+				}),
+				// Another session's scan stays a separate root.
+				rooted("Security-old", "previous-session", {
+					kind: "main",
+					sessionFile: path.join(scanDir, "old.jsonl"),
+					cost: 3,
+				}),
+			],
+			undefined,
+			ROOT_SESSION_ID,
+		);
+		expect(cost().cost).toBeCloseTo(0.75, 10);
 	});
 
 	it("keeps cumulative direct billing across changing tails and compaction without scanning session statistics", async () => {

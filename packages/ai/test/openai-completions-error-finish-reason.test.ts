@@ -146,12 +146,13 @@ describe("retryable finish reasons", () => {
 		expect(result.errorMessage).toBe("Provider finish_reason: 42");
 	}, 10_000);
 
-	// Gemini-fronting gateways emit native uppercase reasons.
+	// Native finish reasons: Gemini-fronting gateways' uppercase ones, Mistral's `model_length`.
 	it.each([
 		["STOP", "stop"],
 		["MAX_TOKENS", "length"],
+		["model_length", "length"],
 	] as const)(
-		"folds uppercase %s to %s",
+		"maps native finish reason %s to %s",
 		async (reason, expected) => {
 			const result = await run([text("Hel"), finish(reason)]);
 			expect(result.stopReason).toBe(expected);
@@ -255,6 +256,25 @@ describe("in-band SSE error envelope", () => {
 		expect(fetch.urls).toHaveLength(1);
 		expect(result.errorStatus).toBe(408);
 		expect(result.content).toEqual([{ type: "text", text: "Partial" }]);
+	}, 10_000);
+
+	// Gateway relay of an upstream model fault (stencil → Gemini malformed output) after
+	// thinking-only output: turn recovery replays thinking-only turns only when retriable.
+	it("classifies a server_error frame after thinking as retriable", async () => {
+		const result = await run([
+			deltaChunk({ reasoning_content: "Checking the tests." }),
+			{
+				error: {
+					code: "stream_interrupted",
+					message: "The model returned a malformed answer.",
+					type: "server_error",
+				},
+			},
+		]);
+
+		expect(result.errorStatus).toBe(500);
+		expect(result.errorMessage).toContain("The model returned a malformed answer.");
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
 	}, 10_000);
 });
 

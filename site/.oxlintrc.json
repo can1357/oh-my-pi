@@ -1,0 +1,12 @@
+{
+	"plugins": ["typescript", "react", "unicorn", "oxc"],
+	"categories": { "correctness": "error" },
+	"rules": {
+		"no-unused-vars": ["warn", { "argsIgnorePattern": "^_", "varsIgnorePattern": "^_", "caughtErrorsIgnorePattern": "^_" }],
+		"no-control-regex": "off",
+		"typescript/no-empty-object-type": "off",
+		"typescript/prefer-as-const": "off"
+	},
+	"env": { "builtin": true, "browser": true },
+	"ignorePatterns": ["node_modules/**", "dist/**", ".wrangler/**", "public/**", "src/gen/**"]
+}

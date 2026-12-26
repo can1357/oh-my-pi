@@ -208,6 +208,19 @@ describe("RewindSelector", () => {
 		expect(rewind.selected).toEqual([...selected]);
 	});
 
+	it("opens on the cancelled prompt, not the empty reply its interrupt left", () => {
+		const interrupted = {
+			...assistantWithBashCall("unused"),
+			content: [],
+			stopReason: "aborted",
+			errorMessage: "Interrupted by user",
+		} as unknown as AgentMessage;
+		const rewind = mount({ entries: [...makeEntries(), entry("a2", "u2", interrupted)] });
+		// Up from the prompt reaches the reply above it; Down never lands on the empty turn.
+		rewind.press(ENTER, UP, DOWN, DOWN, ENTER);
+		expect(rewind.selected).toEqual(["u2", "u2"]);
+	});
+
 	it("outlines exactly the selected block with dotted verticals", () => {
 		const { selector } = mount();
 		const lines = selector.render(80).map(line => Bun.stripANSI(line));

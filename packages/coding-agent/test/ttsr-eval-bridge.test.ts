@@ -40,7 +40,6 @@ async function writeThroughEval(id: string, cwd: string, files: { path: string; 
 	const manager = SessionManager.inMemory(cwd);
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
-		"eval.autoBackground.enabled": false,
 		"tools.approvalMode": "yolo",
 	});
 	const extensionRunner = new ExtensionRunner(
@@ -130,7 +129,7 @@ describe("TTSR eval bridge enforcement", () => {
 		["regex", "never", false],
 		["ast", "never", false],
 	] as const)("%s %s rule on a write issued inside eval", async (kind, interruptMode, blocks) => {
-		using tempDir = TempDir.createSync(`@pi-ttsr-${kind}-bridge-`);
+		using tempDir = TempDir.createSync(`pi-ttsr-${kind}-bridge-`);
 		const target = `${tempDir.path()}/probe.ts`;
 		const rule: RuleSpec =
 			kind === "regex"
@@ -151,7 +150,7 @@ describe("TTSR eval bridge enforcement", () => {
 	});
 
 	it.each(["regex", "ast"] as const)("allows %s near-miss source through eval", async kind => {
-		using tempDir = TempDir.createSync(`@pi-ttsr-${kind}-near-miss-`);
+		using tempDir = TempDir.createSync(`pi-ttsr-${kind}-near-miss-`);
 		const files = [
 			{ path: `${tempDir.path()}/string.ts`, content: `const marker = "console.log(";\n` },
 			{ path: `${tempDir.path()}/comment.ts`, content: "// console.log(\nexport const ok = true;\n" },

@@ -269,18 +269,26 @@ function defaultChromiumProfile(exe: string): string {
 	return path.join(getBrowserProfilesDir(), `${slug}-${hash}`);
 }
 
+/** The profile omp owns for a spawned Chromium given no `--user-data-dir` of the caller's; null otherwise. */
+export function ownedChromiumProfile(exe: string, appArgs: string[]): string | null {
+	return isChromiumBrowserExecutable(exe) && findUserDataDirInArgs(appArgs) === null
+		? defaultChromiumProfile(exe)
+		: null;
+}
+
 /** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
 export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 	const launchArgs = [...appArgs];
 	if (!appArgs.includes("--allow-file-access-from-files")) launchArgs.push("--allow-file-access-from-files");
-	if (!isChromiumBrowserExecutable(exe) || findUserDataDirInArgs(appArgs) !== null) return launchArgs;
+	const owned = ownedChromiumProfile(exe, appArgs);
+	if (owned === null) return launchArgs;
 	// Skip first-run tabs and keychain prompts on omp's profile. A caller-supplied profile keeps the
 	// real keystore: its existing cookies are encrypted with that key.
 	for (const flag of ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"]) {
 		if (!appArgs.includes(flag)) launchArgs.push(flag);
 	}
 	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
-	launchArgs.push(`--user-data-dir=${defaultChromiumProfile(exe)}`);
+	launchArgs.push(`--user-data-dir=${owned}`);
 	return launchArgs;
 }
 
@@ -298,29 +306,42 @@ async function probeCdpAt(port: number, signal?: AbortSignal): Promise<boolean> 
 /**
  * Resolve a distro wrapper script to its exec target (e.g.
  * /opt/google/chrome/google-chrome is bash ending in
- * `exec -a "$0" "$HERE/chrome" "$@"` with $HERE = dirname of the wrapper).
- * Scans line-by-line for the final `exec ... $HERE/...` command so helper
- * invocations are never mistaken for the application. Returns null for
- * binaries and wrappers without an exec command. Size-guarded so real
+ * `exec -a "$0" "$HERE/chrome" "$@"` with $HERE = dirname of the wrapper, and
+ * /usr/bin/google-chrome-stable execs the absolute /opt/google/chrome/google-chrome).
+ * Scans line-by-line for the final `exec ...` command so helper invocations are never
+ * mistaken for the application, then follows wrappers up the chain. An absolute target
+ * is followed only when it names a Chromium browser, never `env` or `flatpak`. Returns null for
+ * binaries and wrappers without a resolvable exec command. Size-guarded so real
  * binaries are never read into memory.
  */
 async function resolveWrapperTarget(wrapperPath: string): Promise<string | null> {
 	if (process.platform !== "linux") return null;
-	const stat = await fs.stat(wrapperPath).catch(() => null);
-	if (!stat || !stat.isFile() || stat.size > 65_536) return null;
-	const content = await Bun.file(wrapperPath)
-		.text()
-		.catch(() => null);
-	if (!content || content.charCodeAt(0) === 0x7f) return null;
+	const execRegex =
+		/^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:"([^"]+)"|'([^']+)'|((?:\$\{HERE\}|[^\s"'`;}])+))/;
+	let current = wrapperPath;
 	let target: string | null = null;
-	const execRegex = /^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?["']?\$(?:HERE|\{HERE\})\/([^\s"'`;}]+)/;
-	for (const line of content.split("\n")) {
-		const match = execRegex.exec(line);
-		if (match?.[1]) target = match[1];
+	for (let hop = 0; hop < 4; hop++) {
+		const stat = await fs.stat(current).catch(() => null);
+		if (!stat || !stat.isFile() || stat.size > 65_536) break;
+		const content = await Bun.file(current)
+			.text()
+			.catch(() => null);
+		if (!content || content.charCodeAt(0) === 0x7f) break;
+		// The last eligible target wins, so a fallback `exec` of another program never replaces the browser.
+		const next = content.split("\n").reduce<string | null>((found, line) => {
+			const match = execRegex.exec(line);
+			const word = match?.[1] ?? match?.[2] ?? match?.[3];
+			if (!word) return found;
+			const relative = /^\$(?:\{HERE\}|HERE)\/(.+)$/.exec(word)?.[1];
+			if (relative) return relative;
+			return word.startsWith("/") && isChromiumBrowserExecutable(word) ? word : found;
+		}, null);
+		if (!next) break;
+		const resolved = next.startsWith("/") ? next : path.join(path.dirname(current), next);
+		target = await fs.realpath(resolved).catch(() => resolved);
+		current = target;
 	}
-	if (!target) return null;
-	const joined = path.join(path.dirname(wrapperPath), target);
-	return fs.realpath(joined).catch(() => joined);
+	return target;
 }
 
 /**
@@ -371,9 +392,10 @@ function normalizeCandidateArgs(args: string[]): string[] {
  * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
  * still name the profile in its argv, so a stale lock whose pid was recycled is ignored.
  */
-async function findProfileLockOwner(
-	normalizedUserDataDir: string,
+export async function findProfileLockOwner(
+	userDataDir: string,
 ): Promise<{ owner: Process; executable: string } | null> {
+	const normalizedUserDataDir = normalizeUserDataDir(userDataDir);
 	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
 	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
 	if (!match || match[1] !== os.hostname()) return null;
@@ -614,11 +636,21 @@ export interface CdpTarget {
 	url: string;
 	/** Whether it is the active tab of its Chrome window; only the relay reports it. */
 	shown?: boolean;
+	/** The relay listing the page, when several run: one per Chrome profile with the omp extension. */
+	relay?: string;
 }
 
 /** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
 export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
-	const targets: CdpTarget[] = [];
+	return cdpTargetEntries(entries).map(entry => entry.target);
+}
+
+/**
+ * {@link cdpTargets} with each page's target id. The omp relay derives it from the extension's instance, the
+ * browser run and Chrome's tab id, so every relay a Chrome profile is linked to names the same tab by the same id.
+ */
+function cdpTargetEntries(entries: readonly unknown[]): Array<{ id: string; target: CdpTarget }> {
+	const targets: Array<{ id: string; target: CdpTarget }> = [];
 	for (const raw of entries) {
 		if (!isRecord(raw) || raw.type !== "page" || typeof raw.url !== "string") continue;
 		const entry: RelayJsonEntry = {
@@ -632,7 +664,7 @@ export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
 		if (!isAdoptableRelayEntry(entry)) continue;
 		const target: CdpTarget = { target: entry.url, title: entry.title, url: entry.url };
 		if (entry.active !== undefined) target.shown = entry.active === "true";
-		targets.push(target);
+		targets.push({ id: entry.id, target });
 	}
 	return targets;
 }
@@ -648,9 +680,68 @@ export function describeCdpTargets(targets: readonly CdpTarget[], source: string
 
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
+	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);
+}
+
+/** {@link listCdpTargets} with each page's target id, by which pages several relays list are told apart. */
+export async function listCdpTargetEntries(
+	cdpUrl: string,
+	signal?: AbortSignal,
+): Promise<Array<{ id: string; target: CdpTarget }>> {
 	const entries = await fetchRelayEntries(cdpUrl, signal);
 	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
-	return cdpTargets(entries);
+	return cdpTargetEntries(entries);
+}
+
+/**
+ * The pages of several relays' listings, in order, each Chrome tab once: a Chrome profile linked to more than one
+ * relay (a side panel's besides its discovery relay) lists every tab in each, under the same target id. A tab stays
+ * with the first relay listing it.
+ */
+export function dedupeRelayTargets<T extends { targets: Array<{ id: string; target: CdpTarget }> }>(
+	listings: readonly T[],
+): Array<T & { pages: CdpTarget[] }> {
+	const seen = new Set<string>();
+	return listings.map(listing => ({
+		...listing,
+		pages: listing.targets
+			.filter(({ id }) => {
+				if (!id) return true;
+				if (seen.has(id)) return false;
+				seen.add(id);
+				return true;
+			})
+			.map(({ target }) => target),
+	}));
+}
+
+/**
+ * The first relay in `cdpUrls` whose Chrome has an adoptable page matching `matcher` (a target id, a URL or a title
+ * substring, as `target` takes one), or null when none lists one. Discarded and internal pages do not count: the
+ * listing hides them, and a match there would send the open to a relay that then refuses the page. A relay that
+ * does not answer is passed over.
+ */
+export async function findRelayForTarget(
+	cdpUrls: readonly string[],
+	matcher: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const listings = await Promise.all(cdpUrls.map(cdpUrl => fetchRelayEntries(cdpUrl, signal)));
+	const lists = (matches: (entry: RelayJsonEntry, matcher: string) => boolean) =>
+		listings.findIndex(entries =>
+			entries?.some(entry => entry.type === "page" && isAdoptableRelayEntry(entry) && matches(entry, matcher)),
+		);
+	const exact = lists(namesExactly);
+	const index = exact >= 0 ? exact : lists(relayEntryMatches);
+	return index < 0 ? null : (cdpUrls[index] ?? null);
+}
+
+/**
+ * Whether `matcher` names the page exactly, by its target id or its full URL (the `target` `browser.targets()` lists).
+ * An exact name outranks substring hits, so a listed URL adopts its own tab, not a longer URL that contains it.
+ */
+function namesExactly(page: { id: string; url: string }, matcher: string): boolean {
+	return page.id === matcher || page.url === matcher;
 }
 
 function relayEntryMatches(entry: RelayJsonEntry, matcher: string): boolean {
@@ -663,8 +754,8 @@ function relayEntryMatches(entry: RelayJsonEntry, matcher: string): boolean {
 function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions): RelayJsonEntry | null {
 	const matcher = options.matcher;
 	if (matcher) {
-		const exact = entries.find(e => e.id === matcher);
-		const hits = exact ? [exact] : entries.filter(e => relayEntryMatches(e, matcher));
+		const exact = entries.filter(e => namesExactly(e, matcher));
+		const hits = exact.length > 0 ? exact : entries.filter(e => relayEntryMatches(e, matcher));
 		const live = hits.filter(e => e.discarded !== "true");
 		if (live.length > 0) return live[0]!;
 		if (hits.length > 0) {
@@ -777,7 +868,9 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 	// so an unrelated tab whose page never resolves can neither delay nor veto them. With no named tab, attach every page.
 	const matcher = options.matcher;
 	const pages = targets.filter(target => String(target.type()) === "page");
-	const exact = matcher ? pages.filter(target => privateTargetId(target) === matcher) : [];
+	const exact = matcher
+		? pages.filter(target => namesExactly({ id: privateTargetId(target) ?? "", url: target.url() }, matcher))
+		: [];
 	const named = exact.length > 0 ? exact : matcher ? pages.filter(target => targetNamedBy(target, matcher)) : [];
 	const unreadableUrls: string[] = [];
 	const discoveredPages = await Promise.all(
@@ -836,14 +929,15 @@ async function enrichPages(
 
 async function pickPageFromList(pages: Page[], options: PickTargetOptions): Promise<Page> {
 	const enriched = await enrichPages(pages, options.signal);
-	if (options.matcher) {
-		const exact = enriched.find(p => p.id === options.matcher);
+	const matcher = options.matcher;
+	if (matcher) {
+		const exact = enriched.find(p => namesExactly(p, matcher));
 		if (exact) return exact.page;
-		const needle = options.matcher.toLowerCase();
+		const needle = matcher.toLowerCase();
 		const hit = enriched.find(p => p.url.toLowerCase().includes(needle) || p.title.toLowerCase().includes(needle));
 		if (hit) return hit.page;
 		const summary = enriched.map(p => `- ${p.id}  ${p.title || "(untitled)"}  ${p.url}`).join("\n");
-		throw new ToolError(`No page target matched ${JSON.stringify(options.matcher)}. Available pages:\n${summary}`);
+		throw new ToolError(`No page target matched ${JSON.stringify(matcher)}. Available pages:\n${summary}`);
 	}
 	const usable = enriched.filter(
 		p => !ATTACH_TARGET_SKIP_PATTERN.test(p.url) && !ATTACH_TARGET_SKIP_PATTERN.test(p.title),

@@ -96,31 +96,47 @@ export function callSummary(tool: string, args: unknown): string {
 }
 
 /**
- * The command a call counts as having shown the agent, as shaping notes it: `bash`'s command, `eval`'s code, any other
- * tool's {@link callSummary}; none for `read`, whose path says nothing its result repeats.
+ * What a call wrote, as shaping notes it for the call's own result: `bash`'s command, `eval`'s code, the lines an
+ * `edit` writes ({@link editWritten}), any other tool's {@link callSummary}; none for `read`, whose path says nothing
+ * its result repeats.
  */
 export function callCommand(tool: string, args: unknown): string | undefined {
 	if (tool === "read") return undefined;
 	if (tool === "bash" && isRecord(args) && typeof args.command === "string") return args.command;
 	if (tool === "eval" && isRecord(args) && typeof args.code === "string") return args.code;
+	if (tool === "edit" && isRecord(args)) return editWritten(args) || callSummary(tool, args);
 	return callSummary(tool, args);
 }
 
 /**
+ * The text an `edit` call writes, as the agent wrote it: its patch (`input`), its replacement (`new_string`) or its
+ * diffs (`edits[].diff`), with the `+` that marks an added line dropped, so the result's echo of those lines reads as
+ * already seen.
+ */
+function editWritten(args: Record<string, unknown>): string {
+	const texts: string[] = [];
+	if (typeof args.input === "string") texts.push(args.input);
+	if (typeof args.new_string === "string") texts.push(args.new_string);
+	if (Array.isArray(args.edits)) {
+		for (const edit of args.edits) if (isRecord(edit) && typeof edit.diff === "string") texts.push(edit.diff);
+	}
+	return texts
+		.join("\n")
+		.split("\n")
+		.map(line => (line.startsWith("+") && !line.startsWith("+++") ? line.slice(1) : line))
+		.join("\n");
+}
+
+/**
  * The text one message of the model's context puts in front of it, as the shaping state counts lines seen: what the
- * user and the tools said, the assistant's text and the commands of its calls ({@link callCommand}).
+ * user and the tools said and the assistant's text. Its calls' arguments are left out: what a call wrote is seen only
+ * by that call's own result (`CallCuts.wrote` in `shape/state.ts`).
  */
 export function messageTexts(message: Message): string[] {
 	const content = message.content;
 	if (typeof content === "string") return [content];
 	const out: string[] = [];
-	for (const block of content) {
-		if (block.type === "text") out.push(block.text);
-		else if (block.type === "toolCall") {
-			const command = callCommand(block.name, block.arguments);
-			if (command) out.push(command);
-		}
-	}
+	for (const block of content) if (block.type === "text") out.push(block.text);
 	return out;
 }
 

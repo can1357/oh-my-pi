@@ -6,7 +6,7 @@
  */
 import { untrack } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
-import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
+import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import { exitProcess } from "@oh-my-pi/pi-utils/postmortem";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
@@ -129,18 +129,37 @@ function startFrame(options: PrepaintComposerOptions) {
 	// Until the interactive mode's keys exist: Ctrl+C clears a draft, then exits (130); Ctrl+D
 	// forward-deletes in a draft and exits (0) on an empty one, so a raw-mode user can always abort.
 	// Ahead of the focused composer, which takes both keys for its own editing.
-	const releaseKeys = frame.shell.interceptInput(event => {
-		if (event.type !== "key" || event.key.kind === "release") return false;
-		const draft = untrack(frame.composer.text) !== "";
-		if (event.key.id === "ctrl+c") {
-			if (draft) frame.composer.setText("");
-			else exit(130);
+	const deferred: InputEvent[] = [];
+	const removeStartupKeys = frame.shell.interceptInput(event => {
+		// Never let an uninspected paste (or keys after it) into the prepaint document.
+		if (event.type === "paste") {
+			deferred.push(event);
 			return true;
 		}
-		if (event.key.id !== "ctrl+d" || draft) return false;
-		exit(0);
+		if (event.type !== "key") return false;
+		const draft = deferred.length > 0 || untrack(frame.composer.text) !== "";
+		if (event.key.kind !== "release") {
+			if (event.key.id === "ctrl+c") {
+				if (draft) {
+					deferred.length = 0;
+					frame.composer.setText("");
+				} else exit(130);
+				return true;
+			}
+			if (event.key.id === "ctrl+d" && !draft) {
+				exit(0);
+				return true;
+			}
+		}
+		if (deferred.length === 0) return false;
+		deferred.push(event);
 		return true;
 	});
+	const releaseKeys = (replay?: boolean) => {
+		removeStartupKeys();
+		if (replay) for (const event of deferred) frame.shell.input(event);
+		deferred.length = 0;
+	};
 	const started = frame.start({
 		clearHistory: true,
 		resizeScrollback: preferences.resizeScrollback,

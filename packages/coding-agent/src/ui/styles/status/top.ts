@@ -8,13 +8,16 @@
  * - `top-band` (band): the same, opened flush left by the soft band cap and
  *   without the session title (the working row carries it).
  * - `top-rule-chip` (claude, rule): the right group alone as a chip on the
- *   status background, joined by the status separator, no caps.
+ *   status background, joined by the plain glyph of the configured separator
+ *   (the theme's dot for the powerline styles), no caps.
  *
  * The gauge is a rule in the session accent up to the context share and in
  * the border color after it. With `contextLine: "embedded"` (default) the
  * context segments leave the groups and the gauge carries their percent and
  * window labels; `annotated`/`embedded` also mark where background
- * compaction starts and where auto-compaction fires.
+ * compaction starts, where auto-compaction fires and, while a compaction is
+ * queued for the next send, the tokens it cuts down to (the share it cuts
+ * dotted).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -25,7 +28,10 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
+import type { StatusContext } from "../../status/facts";
+import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
+import { plainSeparator } from "./status-line";
 
 const RESET = "\x1b[0m";
 const BG_DEFAULT = "\x1b[49m";
@@ -73,9 +79,15 @@ function embeddedPercent(percent: number): string {
 	return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
+/** The gauge's window label: `1M`, `1M ×2` once compacted twice. */
+function windowLabelOf(context: StatusContext): string {
+	return formatNumber(context.window) + compactionMark(context);
+}
+
 /** Cells the embedded gauge needs for its labels (the window label alone while usage is unknown). */
-function embeddedWidth(percent: number | null, window: number): number {
-	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + formatNumber(window).length + 2;
+function embeddedWidth(context: StatusContext): number {
+	const { percent } = context;
+	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -95,9 +107,9 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	let percentStart = -1;
 	let windowStart = -1;
 	let scale = width;
-	if (embedded && width >= embeddedWidth(percent, window)) {
+	if (embedded && width >= embeddedWidth(look.context)) {
 		percentLabel = percent === null ? "" : embeddedPercent(overflow ? percent : clamped);
-		windowLabel = formatNumber(window);
+		windowLabel = windowLabelOf(look.context);
 		if (overflow) {
 			percentStart = width - percentLabel.length;
 			windowStart = percentStart - 1 - windowLabel.length;
@@ -109,18 +121,26 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 
 	let speculationAt = -1;
 	let thresholdAt = -1;
-	if ((mode === "annotated" || mode === "embedded") && look.autoCompact && look.compaction && width >= 8) {
-		const cell = (at: number) => Math.min(scale - 1, Math.max(0, Math.round((at / 100) * scale)));
+	let shrinkAt = -1;
+	const marked = (mode === "annotated" || mode === "embedded") && width >= 8;
+	const cell = (at: number) => Math.min(scale - 1, Math.max(0, Math.round((at / 100) * scale)));
+	if (marked && look.autoCompact && look.compaction) {
 		thresholdAt = cell(look.compaction.thresholdPercent);
 		if (look.compaction.speculationPercent !== null) speculationAt = cell(look.compaction.speculationPercent);
 		if (speculationAt === thresholdAt) speculationAt = -1;
 	}
+	if (marked && look.shrink) {
+		const target = look.shrink.targetTokens;
+		// Without a target (a summary) the mark ends the fill.
+		shrinkAt = target !== undefined && window > 0 ? cell((target / window) * 100) : used - 1;
+		if (thresholdAt === shrinkAt) thresholdAt = -1;
+		if (speculationAt === shrinkAt) speculationAt = -1;
+	}
 	if (percentLabel && percentStart < 0) {
 		const last = scale - percentLabel.length - 1;
 		const preferred = Math.min(last, Math.max(1, used));
-		const hitsMark = (start: number) =>
-			(speculationAt >= start && speculationAt < start + percentLabel.length) ||
-			(thresholdAt >= start && thresholdAt < start + percentLabel.length);
+		const marks = [speculationAt, thresholdAt, shrinkAt];
+		const hitsMark = (start: number) => marks.some(mark => mark >= start && mark < start + percentLabel.length);
 		for (let distance = 0; distance <= last; distance++) {
 			const before = preferred - distance;
 			if (before >= 1 && !hitsMark(before)) {
@@ -138,6 +158,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 
 	const dimmed = fgSgr(adjustHsv(accentHex ?? theme.hex("borderAccent"), { s: 0.7, v: 0.75 }), theme.depth);
 	const unused = theme.fgSgr("border");
+	const dotted = theme.symbols.symbol("boxDotted.horizontal");
 	const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
 	const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
 	let out = BG_DEFAULT;
@@ -151,6 +172,10 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 			color = overflow ? theme.fgSgr("error") : lit;
 			text = percentLabel.slice(i - percentStart, end - percentStart);
 			i = end;
+		} else if (i === shrinkAt) {
+			color = theme.fgSgr("accent");
+			text = theme.symbols.symbol("context.shrink");
+			i++;
 		} else if (i === thresholdAt) {
 			color = dimmed;
 			text = theme.symbols.symbol("context.compaction");
@@ -162,7 +187,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 		} else {
 			const inWindow = i >= windowStart && i < windowEnd;
 			let end = Math.min(inWindow ? windowEnd : i < used ? used : width, width);
-			for (const mark of [percentStart, thresholdAt, speculationAt, inWindow ? -1 : windowStart]) {
+			for (const mark of [percentStart, thresholdAt, speculationAt, shrinkAt, inWindow ? -1 : windowStart]) {
 				if (mark > i && mark < end) end = mark;
 			}
 			if (inWindow) {
@@ -170,7 +195,8 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 				text = windowLabel.slice(i - windowStart, end - windowStart);
 			} else {
 				color = i < used ? lit : unused;
-				text = rule.repeat(end - i);
+				// Past the queued compaction's mark, the used share it cuts is dotted.
+				text = (i < used && shrinkAt >= 0 && i > shrinkAt ? dotted : rule).repeat(end - i);
 			}
 			i = end;
 		}
@@ -190,22 +216,21 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const { theme, width } = cx;
 	const chip = look.attachment === "top-rule-chip";
 	const band = look.attachment === "top-band";
-	const sep: Separator = chip ? { left: "·", right: "·" } : separatorOf(look.separator, theme);
+	const sep: Separator = chip ? plainSeparator(look.separator, theme) : separatorOf(look.separator, theme);
 	const bg = look.transparent ? BG_DEFAULT : bgSgr(theme, "statusLineBg");
 	const caps = sep.caps && !look.transparent ? sep.caps : undefined;
 	const bandCap = band && caps ? theme.symbols.symbol("sep.powerlineCapLeft") : "";
 
 	let segs = look.segs;
 	if (band) segs = segs.filter(seg => seg.key() !== "session_name");
-	const { percent, window } = look.context;
 	const embedded =
 		!chip &&
 		look.contextLine === "embedded" &&
-		window > 0 &&
+		look.context.window > 0 &&
 		segs.some(isContext) &&
 		segs.some(seg => !isContext(seg) && !BADGES.has(seg.key() ?? ""));
 	if (embedded) segs = segs.filter(seg => !isContext(seg));
-	const gaugeWidth = embedded ? embeddedWidth(percent, window) : 0;
+	const gaugeWidth = embedded ? embeddedWidth(look.context) : 0;
 
 	const fit = fitStatus(cx, segs, {
 		separatorWidth: visibleWidth(sep.left),

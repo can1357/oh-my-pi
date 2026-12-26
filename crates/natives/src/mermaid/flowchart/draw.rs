@@ -426,8 +426,9 @@ fn edge_drawing_path(graph: &AsciiGraph, edge: &AsciiEdge) -> Vec<DrawingCoord> 
 
 /// Move the stem segment `port`→`corner` of `path` sideways, toward `beyond`
 /// (the point after the corner) so it never crosses the stem it leaves: half a
-/// border column (at most 2 cells) for top and bottom ports, one row for side
-/// ports.
+/// center column (at most 2 cells) for top and bottom ports, one row for side
+/// ports, never onto the box corner. An incoming stem may line up with the
+/// corner, a cell outside the box, when nodes have spacing.
 fn shift_stem(
 	graph: &AsciiGraph,
 	coords: &mut [DrawingCoord],
@@ -436,26 +437,47 @@ fn shift_stem(
 	side: Dir,
 ) {
 	let (p, c, b) = (path[port], path[corner], path[beyond]);
+	// A source stem starts with a tee on the border; an incoming one stops a
+	// cell outside the box. Not between touching boxes: the cell outside the
+	// corner belongs to the next box, and moving a short stem's corner can push
+	// the other end's head inside its box.
+	let in_line = port != 0 && graph.config.padding_x > 0 && graph.config.padding_y > 0;
 	match side {
 		Dir::Up | Dir::Down if p.x == c.x && c.y == b.y => {
-			let step = graph
+			let dir = (b.x - c.x).signum();
+			let half = graph
 				.column_width
 				.get(&p.x)
 				.copied()
-				.unwrap_or(3)
-				.div_euclid(2)
-				.clamp(1, 2);
-			let dx = (b.x - c.x).signum() * step;
+				.unwrap_or(0)
+				.div_euclid(2);
+			let limit = room(&graph.column_width, p.x, dir, in_line);
+			let dx = dir * half.clamp(1, 2).min(limit);
 			coords[port].x += dx;
 			coords[corner].x += dx;
 		},
 		Dir::Left | Dir::Right if p.y == c.y && c.x == b.x => {
-			let dy = (b.y - c.y).signum();
+			let dir = (b.y - c.y).signum();
+			let dy = dir * room(&graph.row_height, p.y, dir, in_line).min(1);
 			coords[port].y += dy;
 			coords[corner].y += dy;
 		},
 		_ => {},
 	}
+}
+
+/// Cells a port in the center column (or row) `at` can move toward `dir`
+/// before it reaches the box corner on that side, or up to the corner's line
+/// with `in_line`.
+fn room(sizes: &HashMap<i32, i32>, at: i32, dir: i32, in_line: bool) -> i32 {
+	let size = |i| sizes.get(&i).copied().unwrap_or(0);
+	let (border, center) = (size(at - 1), size(at));
+	// Offsets from the border column's start: a node box is drawn from the
+	// border column's middle, `border + center` cells wide, and the port sits in
+	// the center column's middle.
+	let corner = border / 2 + if dir > 0 { border + center } else { 0 };
+	let port = border + center / 2;
+	((corner - port).abs() - i32::from(!in_line)).max(0)
 }
 
 fn draw_path(

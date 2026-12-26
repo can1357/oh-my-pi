@@ -34,6 +34,9 @@ const TEST_SEGMENT =
 /** A segment that prints source, docs or diffs (its output must not be shaped as test output). */
 const PRINT_SEGMENT = /^(?:cat|nl|sed\s+-n|head|tail|grep|rg|git\s+(?:diff|show)|python3?\s+-\s*<<|python3?\s+-c)\b/;
 
+/** A segment that searches files or names (`rg`, `grep`, `git grep`, `fd`, `find`). */
+const SEARCH_SEGMENT = /^(?:\w+=\S*\s+)*(?:rg|e?grep|fgrep|ag|git\s+grep|fd|find)\b/;
+
 /** A whole-file read: `cat|nl|bat|more|less [-flags] F…` with no pipe or redirect. */
 const WHOLE_READ = /^(?:cat|nl|bat|more|less)(?:\s+-[A-Za-z]+)*\s+[^|<>]+$/;
 
@@ -108,6 +111,14 @@ export function runsProgram(command: string): boolean {
 /** The command runs a coding agent whose printed report is its whole answer. */
 export function runsAgent(command: string): boolean {
 	return segments(command).some(s => AGENT_SEGMENT.test(s));
+}
+
+/** Every non-`cd` segment of the command is a search or file-listing command (`rg`, `grep`, `git grep`, `fd`, `find`). */
+export function isSearch(command: string): boolean {
+	const segs = segments(command)
+		.map(s => s.replace(/^cd\s+\S+\s*$/, ""))
+		.filter(Boolean);
+	return segs.length > 0 && segs.every(s => SEARCH_SEGMENT.test(s));
 }
 
 /** The command or read path reads text a shaped result saved (`local://N.log`): the agent paging hidden lines back in. */

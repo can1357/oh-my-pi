@@ -566,14 +566,20 @@ function invalidateRows(action: string, fn: (db: Database) => void): void {
 	withDb(action, undefined, fn);
 }
 
-/** Drop live rows for an issue/PR number across auth keys and kinds (narrowed to `repo` when given). */
+/**
+ * Drop live rows and the autocomplete index entry for an issue/PR number across auth keys and kinds (narrowed to
+ * `repo` when given), so a renamed or closed item never resurfaces with its old title or state.
+ */
 export function invalidateAllForNumber(number: number, repo?: string): void {
 	invalidateRows("invalidateAllForNumber", db => {
 		if (repo === undefined) {
 			db.query("DELETE FROM github_view_cache WHERE number = ?").run(number);
-		} else {
-			db.query("DELETE FROM github_view_cache WHERE number = ? AND repo IN (?, ?)").run(number, ...repoForms(repo));
+			db.query("DELETE FROM github_forge_index WHERE number = ?").run(number);
+			return;
 		}
+		const [ghRepo, glRepo] = repoForms(repo);
+		db.query("DELETE FROM github_view_cache WHERE number = ? AND repo IN (?, ?)").run(number, ghRepo, glRepo);
+		db.query("DELETE FROM github_forge_index WHERE number = ? AND repo = ?").run(number, ghRepo);
 	});
 }
 

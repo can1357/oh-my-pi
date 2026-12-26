@@ -1,29 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { authHookNames, authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { HOOKS } from "../src/registry/hooks";
 import { PROVIDER_REGISTRY } from "../src/registry/registry";
 
-const TABLE_FOR_KIND: Record<string, keyof typeof HOOKS> = {
-	env: "env",
-	headers: "headers",
-	value: "value",
-	login: "login",
-	refresh: "refresh",
-	"after-exchange": "afterExchange",
-	"sign-out": "signOut",
-};
-
 describe("auth rules ↔ hook registry", () => {
-	test("catalog auth rules and the registry reference exactly the same hooks", () => {
-		const declared = Object.entries(authHookNames()).flatMap(([kind, names]) =>
-			[...names].map(name => `${TABLE_FOR_KIND[kind]}:${name}`),
-		);
-		const registered = Object.entries(HOOKS).flatMap(([kind, table]) =>
-			Object.keys(table).map(name => `${kind}:${name}`),
-		);
-		expect(registered.sort()).toEqual([...new Set(declared)].sort());
-	});
-
 	test("every lazily loaded hook module resolves", async () => {
 		const failures: string[] = [];
 		for (const table of ["headers", "value", "login", "refresh", "afterExchange", "signOut"] as const) {

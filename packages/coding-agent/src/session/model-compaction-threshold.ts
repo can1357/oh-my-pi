@@ -197,26 +197,8 @@ function planInput(
 }
 
 /**
- * What a typed compaction limit would do to `model`: the window it runs on and
- * where it compacts (`trigger` undefined when auto-compaction is off), or with
- * no entry for empty input (`reset`). Undefined for input that does not parse
- * or fit, which {@link setModelCompactionPoint} reports on submit.
- */
-export function planModelCompactionPoint(
-	settings: Settings,
-	model: Model,
-	input: string,
-	tiers: ContextWindowTiers | undefined,
-): { reset: boolean; window: number | undefined; trigger: ModelCompactionTrigger | undefined } | undefined {
-	const planned = planInput(settings, model, input, tiers);
-	if (!planned) return undefined;
-	return { reset: planned.reset, window: planned.plan.window, trigger: planTrigger(planned.plan) };
-}
-
-/**
- * Live preview line of a typed compaction limit for the hub field
- * ({@link planModelCompactionPoint} in words): `compacts at 340K · 85% of 400K
- * base`, prefixed `resets:` for empty input.
+ * Live preview line of a typed compaction limit for the hub field:
+ * `compacts at 340K · 85% of 400K base`, prefixed `resets:` for empty input.
  */
 export function previewModelCompactionPoint(
 	settings: Settings,

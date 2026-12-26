@@ -1,0 +1,16 @@
+{
+  "name": "omp",
+  "short_name": "omp",
+  "description": "A coding agent for the terminal with LSP, DAP, subagents, plan mode, hindsight memory, hashline edits, and time-traveling rules.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    { "src": "/favicon.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "any" },
+    { "src": "/favicon-192x192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" },
+    { "src": "/favicon-512x512.png", "type": "image/png", "sizes": "512x512", "purpose": "any" },
+    { "src": "/favicon-180x180.png", "type": "image/png", "sizes": "180x180", "purpose": "any" }
+  ]
+}

@@ -17,6 +17,31 @@ export const cfgExaEnabled = register({
 	},
 });
 
+export const cfgExaSearchMode = register({
+	id: "exa.searchMode",
+	type: "enum",
+	values: ["lite", "full"] as const,
+	default: "lite",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Exa Search Mode",
+		description: "How Exa searches with an API key",
+		options: [
+			{
+				value: "lite",
+				label: "Lite",
+				description: "Low-latency search with query-relevant highlights as snippets",
+			},
+			{
+				value: "full",
+				label: "Full",
+				description: "Auto search with per-result summaries and a synthesized answer; Exa bills each summary",
+			},
+		],
+	},
+});
+
 export const cfgExaSearchDelayMs = register({
 	id: "exa.searchDelayMs",
 	type: "number",

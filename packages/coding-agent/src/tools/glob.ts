@@ -1,4 +1,5 @@
 import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -26,7 +27,8 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "./path-utils";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { searchApprovalDetails } from "./search-approval-targets";
+import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
 import { toPathList } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { ToolError } from "./tool-errors";
@@ -70,6 +72,11 @@ export interface GlobOperations {
 export interface GlobOperationsOptions {
 	/** Globs the tool always excludes. */
 	ignore: string[];
+	/**
+	 * The caller's `!glob` exclusions rebased onto this root: one without `/` matches at any
+	 * depth, a leading `/` anchors it to the root; a matched directory is not entered.
+	 */
+	exclude?: string[];
 	/** Effective result cap for this call, already clamped to the tool maximum. */
 	limit: number;
 	/** Include dotfiles. Resolved from the caller's `hidden`, defaulting to true. */
@@ -132,10 +139,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	 * folder grant recorded by a `read` (or by a grep) covers a search inside it
 	 * and a search rooted at one file shares that file's read grant. Roots report
 	 * the walkable base `parseFindPattern` finds — no glob is expanded — and each
-	 * costs a single stat; see {@link searchApprovalCacheTargets}.
+	 * costs a single stat; see {@link exclusionAwareApprovalCacheTargets}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		return searchApprovalCacheTargets(
+		return exclusionAwareApprovalCacheTargets(
 			toPathList(globSearchPath(args)),
 			this.session.cwd,
 			entry => parseFindPattern(entry).basePath,
@@ -147,6 +154,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			},
 		);
 	};
+	readonly formatApprovalDetails = (args: unknown): string[] =>
+		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
 	readonly loadMode = "essential";
 	readonly label = "Glob";
 	get description(): string {
@@ -201,8 +210,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		params: typeof findSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {
 			const keys = undeclared.map(key => `\`${key}\``).join(", ");
@@ -241,9 +252,20 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				? effectivePaths
 				: await expandDelimitedPathEntries(effectivePaths, this.session.cwd, {
 						splitter: parseFindPattern,
+						exclusionParts: true,
 						mixedLocalPaths: urlFilesystem,
 					});
-			const rawPatterns = rawPatternInputs.map(input => normalizePathLikeInput(input).replace(/\\/g, "/"));
+			// `!glob` entries exclude; the rest are what to glob (all of cwd when only exclusions were given).
+			// A file or folder whose name really starts with `!` is still globbed.
+			const exclusions: string[] = [];
+			const includeInputs: string[] = [];
+			for (const input of rawPatternInputs) {
+				if (isExclusionEntry(input, this.session.cwd)) exclusions.push(input.slice(1));
+				else includeInputs.push(input);
+			}
+			const rawPatterns = (includeInputs.length > 0 ? includeInputs : ["."]).map(input =>
+				normalizePathLikeInput(input).replace(/\\/g, "/"),
+			);
 			const aliasResolvedPatterns = this.#rootPathAlias
 				? rawPatterns.map(pattern => (/^\/+$/.test(pattern) ? "." : pattern))
 				: rawPatterns;
@@ -318,6 +340,12 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 
 			const missingPathsNote =
 				missingPaths.length > 0 ? `Skipped missing paths: ${missingPaths.join(", ")}` : undefined;
+			// An empty result after delimiter recovery split one entry must say so,
+			// or a parsing effect reads as proof of absence (issue #12179).
+			const splitNote =
+				rawPatternInputs.length > effectivePaths.length && effectivePaths.some(entry => /\s/.test(entry))
+					? `\`path\` was split into ${rawPatternInputs.length} entries: ${rawPatternInputs.map(entry => `\`${entry}\``).join(", ")}; to match a space inside one name, use \`?\``
+					: undefined;
 
 			const buildResult = (
 				files: string[],
@@ -339,6 +367,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					// absence — never emit the definitive "No files found" claim next
 					// to a timeout notice (the two statements contradict each other).
 					const parts = opts?.timedOut ? [] : ["No files found matching pattern"];
+					if (splitNote) parts.push(splitNote);
 					if (notice) parts.push(notice);
 					if (missingPathsNote) parts.push(missingPathsNote);
 					// Zero results is useless regardless of notices: the follow-up
@@ -452,6 +481,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							Promise.resolve(
 								customOps.glob(target.globPattern, target.searchPath, {
 									ignore: ["**/node_modules/**", "**/.git/**"],
+									exclude: exclusionsForRoot(exclusions, this.session.cwd, target.searchPath),
 									limit: effectiveLimit,
 									hidden: includeHidden,
 									gitignore: useGitignore,
@@ -603,6 +633,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							// `node_modules/**/x` scopes the walk to node_modules, whose nested
 							// node_modules the native walk would otherwise prune.
 							includeNodeModules: target.searchPath.split(/[\\/]/).includes("node_modules") || undefined,
+							exclude: exclusionsForRoot(exclusions, this.session.cwd, target.searchPath),
 							signal: combinedSignal,
 							timeoutMs,
 							filesystem: urlFilesystem.shellFilesystem(),

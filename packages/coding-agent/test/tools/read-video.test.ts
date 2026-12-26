@@ -26,7 +26,7 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 		getArtifactsDir: () => sessionFile.slice(0, -6),
 		getSessionSpawns: () => null,
 		getActiveModel: () => model,
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 	} as unknown as ToolSession;
 }
 
@@ -102,8 +102,8 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(hasImage(suffixed)).toBe(true);
 	});
 
-	it("rejects line ranges with a video-specific hint, and image questions", async () => {
-		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-200` }))).toContain(":<frame>");
+	it("rejects open-ended ranges with a video-specific hint, and image questions", async () => {
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-` }))).toContain(":<frame>");
 		expect(await errorOf(tool.execute("call", { path: `${clipPath}?q=Describe this video` }))).toContain(
 			"The ?q= selector only supports images",
 		);

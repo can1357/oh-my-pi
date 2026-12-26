@@ -42,13 +42,25 @@ it.each([
 	).toBe(true);
 });
 
+it("keeps an unsigned replay that models.yml sets beside a declared signing endpoint", () => {
+	const spec = fixtureModel(claude, "anthropic-messages", "custom", {
+		compat: { signingEndpoint: true, replayUnsignedThinking: true },
+	});
+	expect(resolveModelPolicy(spec).compat.replayUnsignedThinking).toBe(true);
+});
+
 const exceptions: Partial<ModelSpec<"anthropic-messages">>[] = [
 	{ provider: "anthropic", baseUrl: "https://api.anthropic.com" },
 	{ reasoning: false },
 	{ compat: { replayUnsignedThinking: false } },
+	// models.yml declares a proxy the URL does not identify as signing (#21933).
+	{ compat: { signingEndpoint: true } },
 ];
-it.each(exceptions)("omits unsigned replay for official, non-reasoning or explicit opt-out (%p)", overrides => {
-	const { compat } = resolveModelPolicy(fixtureModel(claude, "anthropic-messages", "custom", overrides));
-	expect(compat.replayUnsignedThinking).toBe(false);
-	expect(compat.officialEndpoint).toBe(overrides.provider === "anthropic");
-});
+it.each(exceptions)(
+	"omits unsigned replay for official, non-reasoning, declared signing or opt-out (%p)",
+	overrides => {
+		const { compat } = resolveModelPolicy(fixtureModel(claude, "anthropic-messages", "custom", overrides));
+		expect(compat.replayUnsignedThinking).toBe(false);
+		expect(compat.officialEndpoint).toBe(overrides.provider === "anthropic");
+	},
+);

@@ -1,5 +1,6 @@
 auth "muse-code" {
 	name "Muse Code (Subscription)"
+	logo "meta"
 	expiry "jwt-or-never"
 	login "device-code" {
 		client-id "1031625952748946"

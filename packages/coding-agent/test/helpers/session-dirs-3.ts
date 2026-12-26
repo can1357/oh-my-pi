@@ -7,13 +7,20 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
-import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { ZERO_USAGE } from "./agent-session-setup";
+import { bareSessionOptions as baseBareSessionOptions } from "./sdk-bare-session";
 
-/** Points the agent dir at a fresh temp dir (with a `project` cwd inside) for each test, then restores it. */
+/**
+ * Points the agent dir at a fresh temp dir (with a `project` cwd inside) for each test, then puts back the profile and
+ * dirs state it found. `setAgentDir` drops the active profile and both profile variables and replaces the pre-profile
+ * agent dir, and the env alone cannot rebuild them, so the teardown restores a snapshot instead of re-reading the env.
+ */
 export function useTempAgentDir(prefix: string): { dir: string; cwd: string } {
-	const original = process.env.PI_CODING_AGENT_DIR;
 	const dirs = { dir: "", cwd: "" };
+	let restoreDirs: (() => void) | undefined;
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		closeSessionIndex();
 		dirs.dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 		dirs.cwd = path.join(dirs.dir, "project");
@@ -21,16 +28,14 @@ export function useTempAgentDir(prefix: string): { dir: string; cwd: string } {
 		setAgentDir(dirs.dir);
 	});
 	afterEach(() => {
-		// Windows cannot delete the open history.db.
-		closeSessionIndex();
-		closeTranscriptIndex();
-		if (original) {
-			setAgentDir(original);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
+		try {
+			// Windows cannot delete the open history.db.
+			closeSessionIndex();
+			closeTranscriptIndex();
+		} finally {
+			restoreDirs?.();
+			removeSyncWithRetries(dirs.dir);
 		}
-		removeSyncWithRetries(dirs.dir);
 	});
 	return dirs;
 }
@@ -38,17 +43,12 @@ export function useTempAgentDir(prefix: string): { dir: string; cwd: string } {
 /** `createAgentSession` options for an in-memory session with every discovery source disabled. */
 export function bareSessionOptions(cwd: string) {
 	return {
+		...baseBareSessionOptions(),
 		cwd,
 		agentDir: cwd,
 		sessionManager: SessionManager.inMemory(),
-		disableExtensionDiscovery: true,
-		skills: [],
-		contextFiles: [],
-		promptTemplates: [],
-		slashCommands: [],
 		rules: [],
-		enableMCP: false,
-		enableLsp: false,
+		skipPythonPreflight: undefined,
 	} satisfies CreateAgentSessionOptions;
 }
 
@@ -69,14 +69,7 @@ export function assistant(
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		usage: structuredClone(ZERO_USAGE),
 		stopReason: "stop",
 		timestamp: 1,
 		...overrides,

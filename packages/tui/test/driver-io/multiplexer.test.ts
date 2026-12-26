@@ -4,7 +4,6 @@ import {
 	hasMultiplexerSession,
 	insideMultiplexer,
 	isSsh,
-	MULTIPLEXER_ENV_KEYS,
 	type MultiplexerId,
 } from "../../src/driver/mux/detect";
 
@@ -63,13 +62,6 @@ describe("classifyMultiplexer / insideMultiplexer", () => {
 	])("%j → %s (inside: %s)", (env, id, inside) => {
 		expect(classifyMultiplexer(env)).toBe(id);
 		expect(insideMultiplexer(env)).toBe(inside);
-	});
-
-	it("lists every key classification reads, so a sanitized env classifies as a direct terminal", () => {
-		const env = { ...ORCA, HERDR_PANE_ID: "p1", TMUX: "s", STY: "x", ZELLIJ: "0", WMUX: "1", TERM: "tmux-256color" };
-		const sanitized: Record<string, string> = { ...env };
-		for (const key of MULTIPLEXER_ENV_KEYS) delete sanitized[key];
-		expect(classifyMultiplexer(sanitized)).toBe(null);
 	});
 });
 

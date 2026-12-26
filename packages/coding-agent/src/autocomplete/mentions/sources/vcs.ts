@@ -20,6 +20,7 @@ import {
 	type MentionQuery,
 	type MentionSourceResult,
 	type MentionSubKind,
+	rankedSourceResult,
 } from "../types";
 
 const MAX_VCS_ITEMS = 25;
@@ -469,16 +470,7 @@ export class GitRefsMentionPart implements MentionPart {
 		}
 
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.kindOrder - b.kindOrder || a.score - b.score);
-		const items = scored.slice(0, MAX_VCS_ITEMS).map(entry => entry.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "vcs",
-			items,
-			bestTier,
-			total: scored.length,
-			loading,
-			available: true,
-		};
+		return rankedSourceResult("vcs", scored, MAX_VCS_ITEMS, { loading, available: true });
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {

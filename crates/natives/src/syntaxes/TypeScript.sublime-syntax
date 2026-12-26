@@ -364,11 +364,19 @@ contexts:
   decorator:
     - match: '(?<![_$[:alnum:]])(?:(?<=\.\.\.)|(?<!\.))\@'
       captures:
-        0: punctuation.decorator.ts
+        0: punctuation.definition.annotation.ts
       push:
         - meta_scope: meta.decorator.ts
         - match: (?=\s)
           pop: true
+        # The decorator's (dotted) name, like Rust's and Python's attributes;
+        # its arguments are an ordinary expression.
+        - match: '(?<=@)[_$[:alpha:]][_$[:alnum:]]*'
+          scope: variable.annotation.ts
+        - match: '(?<=[_$[:alnum:]])(\.)([_$[:alpha:]][_$[:alnum:]]*)'
+          captures:
+            1: punctuation.accessor.ts
+            2: variable.annotation.ts
         - include: expression
   destructuring-const:
     - match: '(?<!=|:|^of|[^\._$[:alnum:]]of|^in|[^\._$[:alnum:]]in)\s*(?=\{)'

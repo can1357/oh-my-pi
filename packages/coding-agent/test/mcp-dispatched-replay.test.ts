@@ -17,7 +17,7 @@ let auth: AuthStorage;
 let context: CustomToolContext;
 
 beforeEach(async () => {
-	dir = TempDir.createSync("@omp-mcp-no-replay-");
+	dir = TempDir.createSync("omp-mcp-no-replay-");
 	effectsPath = dir.join("effects.txt");
 	auth = await AuthStorage.create(":memory:");
 	context = {

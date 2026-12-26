@@ -5,7 +5,9 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -14,12 +16,17 @@ import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { MAX_STATUS_EVENTS } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import { EvalTool, type EvalToolParams } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 
 const model = sonnet();
@@ -50,6 +57,15 @@ type Step = Message | ((manager: SessionManager) => void);
 
 const signalExit = { reason: "sighup", kind: "signal", recordedAt: new Date().toISOString() };
 const exit: Step = m => void m.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, signalExit);
+/** The marker a session persists as a tool call starts running. */
+const startMarker =
+	(toolCallId: string, toolName: string): Step =>
+	m =>
+		void m.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+			toolCallId,
+			toolName,
+			startedAt: new Date().toISOString(),
+		});
 const quit: Step = m =>
 	void m.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, { ...signalExit, reason: "quit", kind: "normal" });
 /** An eval state snapshot persisted as a custom message. */
@@ -197,9 +213,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 	const largeHeredoc = `cat <<'EOF'\n${"echo payload-line\n".repeat(1_200)}EOF_SENTINEL\nEOF`;
 
-	it("goes on with a turn a crash cut off mid tool call, running the cut-off call again", async () => {
+	it("goes on with a turn a crash cut off before its tool call started, running the call", async () => {
 		const executed: string[] = [];
-		// The process died while `probe` ran: no tool result, no session_exit record.
+		// The process died before `probe` started: no start marker, no tool result, no session_exit record.
 		const { session, mock } = open(
 			transcript(user("run the probe"), call("call_1", "probe", { value: "again" })),
 			[probeTool(v => executed.push(v))],
@@ -209,6 +225,48 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(executed).toEqual(["again"]);
 		expect(mock.calls.length).toBe(1);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "done after restore" }] });
+	});
+
+	it.each([
+		// A crash while `probe` ran: no tool result, no session_exit record.
+		{ label: "a crash cut off", steps: [] },
+		// The call took its own process down, which still persisted the call's result (an error) and the abort.
+		{
+			label: "its own process exit cut off",
+			steps: [exit, toolResult("call_1", "probe", "raw output", { isError: true }), abort()],
+		},
+	])("never runs a call that started again after $label: the model answers from its outcome", async ({ steps }) => {
+		const executed: string[] = [];
+		const { session, mock } = open(
+			transcript(
+				user("run the probe"),
+				call("call_1", "probe", { value: "again" }),
+				startMarker("call_1", "probe"),
+				...steps,
+			),
+			[probeTool(v => executed.push(v))],
+			[reply("checked the outcome")],
+		);
+		await restoreAndSettle(session);
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "checked the outcome" }] });
+	});
+
+	it("names subagents going on as background jobs instead of running their cut-off spawning call again", async () => {
+		const executed: string[] = [];
+		const { session, mock } = open(
+			transcript(user("fan out"), call("call_1", "probe", { value: "spawn" })),
+			[probeTool(v => executed.push(v))],
+			[reply("waiting on Cut")],
+		);
+		await expect(session.restoreInterruptedTurn({ call_1: ["Cut"], call_old: ["Stale"] })).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		const sent = JSON.stringify(mock.calls[0]!.context.messages);
+		expect(sent).toContain("`Cut`");
+		expect(sent).not.toContain("Stale");
 	});
 
 	it("reports an unfinished background bash job, its label bounded, with unknown outcome to wait and proc without preempting tool replay", async () => {
@@ -232,8 +290,97 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 		manager.evictCompletedJobs();
 		const nextId = manager.register("bash", "next command", async () => "done");
-		expect(nextId).toBe("bg_2");
+		expect(nextId).toBe("next-command");
 		await manager.getJob(nextId)?.promise;
+	});
+
+	it("keeps proc handles for shell children and Eval-launched Bash jobs after a JSON round trip", async () => {
+		const dir = TempDir.createSync("omp-restore-bash-jobs-");
+		const cwd = dir.path();
+		const live = new AsyncJobManager({});
+		const fresh = new AsyncJobManager({});
+		const settings = Settings.isolated({ "launch.enabled": false, "eval.py": false, "eval.autoProvision": false });
+		const toolSession: ToolSession = {
+			cwd,
+			settings,
+			hasUI: false,
+			backgroundLifecycle: "interactive",
+			asyncJobManager: live,
+			getAgentId: () => "main",
+			getSessionId: () => cwd,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getEvalKernelOwnerId: () => cwd,
+			getAdvertisedEvalToolNames: () => ["bash"],
+		};
+		const bash = new BashTool(toolSession);
+		const child = { command: "sleep 30 &" };
+		const cell: EvalToolParams = {
+			language: "js",
+			code: `
+				await tool.bash({ command: "printf inline", async: true });
+				await sh("sleep 31 &");
+				await tool.bash({ command: "sleep 34 &" });
+				for (let i = 0; i <= ${MAX_STATUS_EVENTS}; i++) log("later");
+				await tool.bash({ command: "sleep 32", timeout: 1.2 });
+			`,
+		};
+		const root = { command: "sleep 33", timeout: 1.2 };
+		const journal = transcript(
+			user("start jobs"),
+			assistantMessage(model, [
+				{ type: "toolCall", id: "child", name: "bash", arguments: child },
+				{ type: "toolCall", id: "cell", name: "eval", arguments: cell },
+				{ type: "toolCall", id: "root", name: "bash", arguments: root },
+			]),
+		);
+		try {
+			const bridgedBash = (await BUILTIN_TOOLS.bash(toolSession)) ?? undefined;
+			toolSession.getToolForEvalBridge = name => (name === "bash" ? bridgedBash : undefined);
+			const results = [
+				{ id: "child", name: "bash", result: await bash.execute("child", child) },
+				{ id: "cell", name: "eval", result: await new EvalTool(toolSession).execute("cell", cell) },
+				{ id: "root", name: "bash", result: await bash.execute("root", root) },
+			];
+			for (const { id, name, result } of results) {
+				expect(result.isError).not.toBe(true);
+				journal.appendMessage({
+					role: "toolResult",
+					toolCallId: id,
+					toolName: name,
+					isError: false,
+					timestamp: Date.now(),
+					...result,
+				});
+			}
+
+			const branch = JSON.parse(JSON.stringify(journal.getBranch()));
+			expect(hasRestorableTurn(branch)).toBe(true);
+			const jobs = live.getRunningJobs();
+			expect(jobs.map(job => job.label).sort()).toEqual([
+				"sleep 30",
+				"sleep 31",
+				"sleep 32",
+				"sleep 33",
+				"sleep 34",
+			]);
+
+			restoreTerminatedBashJobs(branch, fresh, "main");
+			const proc = new ProcProtocolHandler();
+			const restoredSession = { ...toolSession, asyncJobManager: fresh };
+			for (const { id, label } of jobs) {
+				const result = await proc.resolve(parseInternalUrl(`proc://${id}`), { session: restoredSession });
+				expect(result.content).toContain(`${id} [bash] — failed — ${label}`);
+				expect(result.content).toContain("its outcome is unknown");
+			}
+			expect(new Set(fresh.getAllJobs().map(job => job.id))).toEqual(new Set(jobs.map(job => job.id)));
+		} finally {
+			live.cancelAll();
+			await Promise.all([live.dispose(), fresh.dispose(), journal.close(), disposeVmContextsByOwner(cwd)]);
+			releaseShellSessions(cwd);
+			releaseShellSessions(`eval:${cwd}`);
+			await dir.remove();
+		}
 	});
 
 	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
@@ -271,18 +418,27 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(manager.getJob("bg_1")).toBeUndefined();
 	});
 
-	it("does not turn an already delivered bash result into a process-exit failure", async () => {
-		const { manager, replayedText, session } = openWait(
-			"sleep 1",
-			[reply("done")],
-			m =>
-				void m.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true, {
-					jobs: [{ jobId: "bg_1", type: "bash", status: "completed", label: "sleep 1" }],
+	it("does not turn delivered Bash results into process-exit failures", async () => {
+		const { manager, replayedText, session } = openWait("sleep 1", [reply("done")], m => {
+			m.appendMessage(call("child", "bash", { command: "sleep 2 &" }));
+			m.appendMessage(
+				toolResult("child", "bash", "proc://sleep-2", {
+					details: { backgroundJobs: [{ id: "sleep-2", label: "sleep 2" }] },
 				}),
-		);
+			);
+			m.appendMessage(call("cell", "eval", { language: "js", code: 'await sh("sleep 3 &")' }));
+			m.appendMessage(
+				toolResult("cell", "eval", "proc://sleep-3", {
+					details: { backgroundJobs: [{ id: "sleep-3", label: "sleep 3" }] },
+				}),
+			);
+			m.appendCustomMessageEntry("async-result", "Background jobs completed", true, {
+				jobs: ["bg_1", "sleep-2", "sleep-3"].map(jobId => ({ jobId, type: "bash", status: "completed" })),
+			});
+		});
 		await restoreAndSettle(session);
 		expect(replayedText()).toContain("Nothing to wait for");
-		expect(manager.getJob("bg_1")).toBeUndefined();
+		expect(manager.getAllJobs()).toEqual([]);
 	});
 
 	it("goes on with a turn exit recovery closed when the eval state snapshot follows it (#16195)", async () => {
@@ -339,9 +495,11 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(mock.calls.length).toBe(restored ? 1 : 0);
 	});
 
-	it("goes on again with a restored turn a second shutdown cut off", async () => {
-		let started = Promise.withResolvers<void>();
+	it("goes on again with a restored turn a second shutdown cut off, never running its started call again", async () => {
+		let runs = 0;
+		const started = Promise.withResolvers<void>();
 		const hang = probeTool(async (_value, signal) => {
+			runs++;
 			started.resolve();
 			const aborted = Promise.withResolvers<void>();
 			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
@@ -353,17 +511,22 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			first.dispose({ reason: postmortem.Reason.EXIT }),
 		);
 
-		// The restored turn replays the cut-off call (a scheduled continuation), and the next shutdown cuts it off too.
-		started = Promise.withResolvers<void>();
-		const { session: second } = await reopen(file, [hang]);
+		// The restored turn asks the model about the cut-off call's outcome, and the next shutdown cuts that request off.
+		const requested = Promise.withResolvers<void>();
+		const hanging = () => {
+			requested.resolve();
+			return { delayMs: 60_000, content: ["never streamed"] };
+		};
+		const { session: second } = await reopen(file, [hang], [hanging]);
 		await expect(second.restoreInterruptedTurn()).resolves.toBe(true);
-		await started.promise;
+		await requested.promise;
 		await second.dispose({ reason: postmortem.Reason.EXIT });
 
 		const executed: string[] = [];
 		const { session: third, mock } = await reopen(file, [probeTool(v => executed.push(v))], [reply("done")]);
 		await restoreAndSettle(third);
-		expect(executed).toEqual(["again"]);
+		expect(runs).toBe(1);
+		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
 	});
 

@@ -17,22 +17,6 @@ export function disasmUnitKey(backend: DisasmBackendId, id: string): string {
 	return `${backend}:${id}`;
 }
 
-/** Split a byte stream into LF-delimited UTF-8 lines; empty lines are skipped. */
-export function lineReader(onLine: (line: string) => void): (chunk: Uint8Array) => void {
-	const decoder = new TextDecoder();
-	let buffered = "";
-	return chunk => {
-		buffered += decoder.decode(chunk, { stream: true });
-		let newline = buffered.indexOf("\n");
-		while (newline !== -1) {
-			const line = buffered.slice(0, newline).trim();
-			buffered = buffered.slice(newline + 1);
-			if (line) onLine(line);
-			newline = buffered.indexOf("\n");
-		}
-	};
-}
-
 /** Portable reference to one live database incarnation, safe to pass to another agent or process. */
 export interface DatabaseHandle {
 	backend: DisasmBackendId;

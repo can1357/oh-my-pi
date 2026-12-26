@@ -4,6 +4,7 @@ import {
 	readImageFromClipboard as nativeReadImageFromClipboard,
 	readTextFromClipboard as nativeReadTextFromClipboard,
 } from "@oh-my-pi/pi-natives/clipboard";
+import { OMP_RICHTEXT_MIME } from "../atoms/clipboard";
 import { isSsh } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { isWsl } from "@oh-my-pi/pi-utils";
@@ -135,13 +136,13 @@ let macClipboardWrite = Promise.resolve();
  * @param text - UTF-8 text to place on the clipboard.
  * @param options - Fullscreen selection can target the client terminal alone (SSH),
  * and request its active driver’s multiplexer envelope. Other callers keep their ordinary route.
- * `html` is the copy's rich flavor (see `htmlWithImages`).
+ * `html` and `richText` carry the document's styled and structured flavors.
  */
 export async function copyToClipboard(
 	text: string,
-	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string },
+	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string; richText?: string },
 ): Promise<void> {
-	const rich = options?.html !== undefined;
+	const rich = options?.html !== undefined || options?.richText !== undefined;
 	if (!rich) copyThroughTerminal(text, options);
 	// A selection made over SSH belongs to the client, never to a desktop on the server.
 	if (!options?.terminalOnly) await copyNatively(text);
@@ -157,15 +158,20 @@ const OSC5522_CHUNK = 3072;
  * `wdata` packets (the type base64 in their metadata), and the empty `wdata`
  * that ends it.
  */
-function copyThroughTerminal(text: string, options?: { passthrough?: boolean; html?: string }): void {
+function copyThroughTerminal(
+	text: string,
+	options?: { passthrough?: boolean; html?: string; richText?: string },
+): void {
 	if (!process.stdout.isTTY) return;
 	let osc = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
-	if (options?.html !== undefined) {
+	if (options?.html !== undefined || options?.richText !== undefined) {
 		osc += "\x1b]5522;type=write\x07";
 		for (const [mime, data] of [
 			["text/plain", text],
-			["text/html", options.html],
+			["text/html", options?.html],
+			[OMP_RICHTEXT_MIME, options?.richText],
 		] as const) {
+			if (data === undefined) continue;
 			const head = `\x1b]5522;type=wdata:mime=${Buffer.from(mime).toString("base64")};`;
 			const bytes = Buffer.from(data);
 			for (let at = 0; at < bytes.length; at += OSC5522_CHUNK) {
@@ -270,15 +276,24 @@ const POWERSHELL_TIMEOUT_MS = 8000;
  * missing, or the bridge times out.
  */
 async function readImageViaPowerShell(): Promise<ClipboardImage | null> {
+	const stdout = await runPowerShell(
+		["-NoProfile", "-NonInteractive", "-Sta", "-Command", POWERSHELL_IMAGE_SCRIPT],
+		"clipboard: powershell read failed",
+	);
+	const b64 = stdout?.trim();
+	if (!b64) return null;
+	const bytes = Buffer.from(b64, "base64");
+	if (bytes.byteLength === 0) return null;
+	return { data: bytes, mimeType: "image/png" };
+}
+
+/**
+ * Runs `powershell.exe` with `args`, killing it after {@link POWERSHELL_TIMEOUT_MS}. Resolves its stdout on
+ * exit 0, or null when the host is missing, the bridge fails or times out, or the script exits non-zero.
+ */
+async function runPowerShell(args: readonly string[], failureMessage: string): Promise<string | null> {
 	try {
-		const proc = Bun.spawn(
-			["powershell.exe", "-NoProfile", "-NonInteractive", "-Sta", "-Command", POWERSHELL_IMAGE_SCRIPT],
-			{
-				stdout: "pipe",
-				stderr: "ignore",
-				stdin: "ignore",
-			},
-		);
+		const proc = Bun.spawn(["powershell.exe", ...args], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
 		const timer = setTimeout(() => proc.kill(), POWERSHELL_TIMEOUT_MS);
 		let stdout = "";
 		try {
@@ -286,19 +301,14 @@ async function readImageViaPowerShell(): Promise<ClipboardImage | null> {
 			await proc.exited;
 		} catch (err) {
 			// powershell.exe can be a Windows process reached either natively or
-			// over WSL interop; if it doesn't reap cleanly, report no image instead
-			// of surfacing an opaque bridge failure to the prompt.
-			logger.warn("clipboard: powershell read failed", { error: String(err) });
+			// over WSL interop; if it doesn't reap cleanly, report a failed read
+			// instead of surfacing an opaque bridge failure to the prompt.
+			logger.warn(failureMessage, { error: String(err) });
 			return null;
 		} finally {
 			clearTimeout(timer);
 		}
-		if (proc.exitCode !== 0) return null;
-		const b64 = stdout.trim();
-		if (!b64) return null;
-		const bytes = Buffer.from(b64, "base64");
-		if (bytes.byteLength === 0) return null;
-		return { data: bytes, mimeType: "image/png" };
+		return proc.exitCode === 0 ? stdout : null;
 	} catch {
 		return null;
 	}
@@ -330,28 +340,11 @@ $ErrorActionPreference = 'Stop'
  * wl-paste/xclip); an empty string is a successful "no text" read.
  */
 async function readTextViaPowerShell(): Promise<string | null> {
-	try {
-		const proc = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_TEXT_SCRIPT], {
-			stdout: "pipe",
-			stderr: "ignore",
-			stdin: "ignore",
-		});
-		const timer = setTimeout(() => proc.kill(), POWERSHELL_TIMEOUT_MS);
-		let stdout = "";
-		try {
-			stdout = await new Response(proc.stdout).text();
-			await proc.exited;
-		} catch (err) {
-			logger.warn("clipboard: powershell text read failed", { error: String(err) });
-			return null;
-		} finally {
-			clearTimeout(timer);
-		}
-		if (proc.exitCode !== 0) return null;
-		return stdout.replaceAll("\r\n", "\n");
-	} catch {
-		return null;
-	}
+	const stdout = await runPowerShell(
+		["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_TEXT_SCRIPT],
+		"clipboard: powershell text read failed",
+	);
+	return stdout?.replaceAll("\r\n", "\n") ?? null;
 }
 
 // wl-paste's "nothing to paste" messages: wl-clipboard 2.2+, then the 1.0–2.1 wording.

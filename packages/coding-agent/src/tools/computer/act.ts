@@ -8,7 +8,14 @@
 import type { ToolSession } from "../index";
 import { loadImageInput } from "../../utils/image-loading";
 import { type ActCandidate, type ActNode, actCandidates, type ActRoles, nestIndentedLines } from "../act/candidates";
-import { type ActDecision, type ExpectVerdict, judgeCondition, pickTarget } from "../act/decide";
+import {
+	type ActDecision,
+	type ExpectVerdict,
+	judgeCondition,
+	type PickScreen,
+	pickTarget,
+	seesScreens,
+} from "../act/decide";
 import { ToolError } from "../tool-errors";
 import type { ComputerCallStep } from "./call";
 
@@ -42,14 +49,27 @@ const WINDOW_ROLES: ActRoles = {
 	wrapper: node => AX_WRAPPER_ROLES[node.role] === true,
 };
 
-/** A quoted AX string at the start of `rest` (`"…"` with `\"` and `\\` escapes) and what follows it. */
+/** Letters `ax()` writes after a backslash for a control character; any other escaped character stands for itself. */
+const AX_ESCAPES: Readonly<Record<string, string>> = { n: "\n", r: "\r", t: "\t" };
+
+/**
+ * A quoted AX string at the start of `rest` and what follows it: `"…"` with the escapes the native writer emits
+ * (`\"`, `\\`, `\n`, `\r`, `\t`, `\uXXXX` for other control characters).
+ */
 function readQuoted(rest: string): [string, string] | undefined {
 	if (!rest.startsWith('"')) return undefined;
 	let text = "";
 	for (let at = 1; at < rest.length; at++) {
 		const char = rest[at]!;
 		if (char === "\\" && at + 1 < rest.length) {
-			text += rest[++at];
+			const escaped = rest[++at]!;
+			const code = escaped === "u" ? /^[\da-f]{4}/i.exec(rest.slice(at + 1))?.[0] : undefined;
+			if (code) {
+				text += String.fromCharCode(Number.parseInt(code, 16));
+				at += code.length;
+			} else {
+				text += AX_ESCAPES[escaped] ?? escaped;
+			}
 		} else if (char === '"') {
 			// A long string goes on past the quote: `…`, then on macOS `(+N chars; (await computer.ref("eN")).value())`.
 			const after = rest
@@ -103,8 +123,8 @@ export function axCandidates(tree: string): ActCandidate[] {
 	return actCandidates(nestIndentedLines(tree, parseAxLine), WINDOW_ROLES);
 }
 
-/** Runs one direct computer call (a window or element handle hop at most) and returns its value. */
-export type ComputerCaller = (chain: ComputerCallStep[]) => Promise<unknown>;
+/** Runs a direct computer call, or reads an act target's AX tree and metadata together. */
+export type ComputerCaller = (request: ComputerCallStep[] | { readActTarget: string | number }) => Promise<unknown>;
 
 /** What `win.act` does with the element it picks. */
 export interface WindowActOptions {
@@ -118,12 +138,73 @@ export interface WindowActOptions {
 	dryRun?: boolean;
 }
 
-/** `{app, title}` of window `id`, what the judge reads as the screen. */
-async function windowPage(call: ComputerCaller, id: string | number): Promise<Record<string, string>> {
-	const snapshot = await call([{ method: "window", args: [id] }]);
-	const app = snapshot && typeof snapshot === "object" && "app" in snapshot ? String(snapshot.app ?? "") : "";
-	const title = snapshot && typeof snapshot === "object" && "title" in snapshot ? String(snapshot.title ?? "") : "";
-	return { app, title };
+/** A rectangle in global desktop coordinates, as windows and AX elements report theirs. */
+interface DesktopRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+function desktopRect(value: unknown): DesktopRect | undefined {
+	if (
+		!value ||
+		typeof value !== "object" ||
+		!("x" in value && "y" in value && "width" in value && "height" in value)
+	) {
+		return undefined;
+	}
+	const { x, y, width, height } = value;
+	if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number") {
+		return undefined;
+	}
+	return width > 0 && height > 0 ? { x, y, width, height } : undefined;
+}
+
+/** A window as the judge reads it (`{app, title}`), and where it is on the desktop. */
+function windowInfo(snapshot: unknown): { page: Record<string, string>; bounds?: DesktopRect } {
+	if (!snapshot || typeof snapshot !== "object") return { page: { app: "", title: "" } };
+	const app = "app" in snapshot ? String(snapshot.app ?? "") : "";
+	const title = "title" in snapshot ? String(snapshot.title ?? "") : "";
+	const bounds = "bounds" in snapshot ? desktopRect(snapshot.bounds) : undefined;
+	return { page: { app, title }, ...(bounds ? { bounds } : {}) };
+}
+
+/** A screenshot of window `id`, and the pick's AX bounds as fractions of the window's. */
+async function windowScreen(
+	session: ToolSession,
+	call: ComputerCaller,
+	id: string | number,
+	window: DesktopRect,
+): Promise<PickScreen | undefined> {
+	const shot = await call([
+		{ method: "window", args: [id] },
+		{ method: "screenshot", args: [{ silent: true }] },
+	]);
+	if (shot && typeof shot === "object" && "covered" in shot && shot.covered === true) return undefined;
+	const path = shot && typeof shot === "object" && "path" in shot ? shot.path : undefined;
+	if (typeof path !== "string") return undefined;
+	const loaded = await loadImageInput({ path, cwd: session.cwd, autoResize: false });
+	if (!loaded) return undefined;
+	return {
+		image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
+		rectOf: async ({ ref }) => {
+			const rect = desktopRect(
+				await call([
+					{ method: "ref", args: [ref] },
+					{ method: "bounds", args: [] },
+				]),
+			);
+			return (
+				rect && {
+					left: (rect.x - window.x) / window.width,
+					top: (rect.y - window.y) / window.height,
+					right: (rect.x + rect.width - window.x) / window.width,
+					bottom: (rect.y + rect.height - window.y) / window.height,
+				}
+			);
+		},
+	};
 }
 
 /**
@@ -139,27 +220,28 @@ export async function actInWindow(
 	signal?: AbortSignal,
 ): Promise<ActDecision> {
 	for (let attempt = 0; ; attempt++) {
-		const tree = await call([
-			{ method: "window", args: [id] },
-			{ method: "ax", args: [] },
-		]);
-		if (typeof tree !== "string") throw new ToolError("win.act() needs the window's AX tree");
-		const decision = await pickTarget(
-			session,
-			{
-				intent,
-				page: await windowPage(call, id),
-				candidates: axCandidates(tree),
-				handle: "win",
-				verb: "press",
-				...(options.threshold === undefined ? {} : { threshold: options.threshold }),
-				...(options.dryRun ? { dryRun: true } : {}),
-			},
-			signal,
-		);
-		if (options.dryRun) return decision;
-		const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
+		const snapshot = await call({ readActTarget: id });
+		if (!snapshot || typeof snapshot !== "object" || !("tree" in snapshot) || typeof snapshot.tree !== "string")
+			throw new ToolError("win.act() needs the window's AX tree");
+		const { page, bounds } = windowInfo(snapshot);
+		const screen = bounds && seesScreens(session) ? () => windowScreen(session, call, id, bounds) : undefined;
 		try {
+			const decision = await pickTarget(
+				session,
+				{
+					intent,
+					page,
+					candidates: axCandidates(snapshot.tree),
+					handle: "win",
+					verb: "press",
+					...(options.threshold === undefined ? {} : { threshold: options.threshold }),
+					...(options.dryRun ? { dryRun: true } : {}),
+					...(screen ? { screen } : {}),
+				},
+				signal,
+			);
+			if (options.dryRun) return decision;
+			const element: ComputerCallStep = { method: "ref", args: [decision.ref] };
 			if (options.type !== undefined) {
 				await call([element, { method: "type", args: [options.type] }]);
 				return { ...decision, acted: "type" };
@@ -180,6 +262,7 @@ export async function actInWindow(
 
 /**
  * Judge whether window `id` satisfies `condition`, from its app, title and a screenshot.
+ * Conditions can name values without matching their locale-specific formatting.
  * @throws {ToolError} when the screenshot cannot be taken or loaded.
  */
 export async function expectInWindow(
@@ -202,7 +285,7 @@ export async function expectInWindow(
 		session,
 		{
 			condition,
-			page: await windowPage(call, id),
+			page: windowInfo(await call([{ method: "window", args: [id] }])).page,
 			image: { type: "image", data: loaded.data, mimeType: loaded.mimeType },
 			...(options.threshold === undefined ? {} : { threshold: options.threshold }),
 		},

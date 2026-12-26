@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { createSessionDefaults } from "./helpers/session-defaults";
 
 describe("handleRpcCancelSubagent", () => {
 	let registry: RpcSubagentRegistry;
@@ -172,6 +173,7 @@ describe("handleRpcCancelSubagent", () => {
 		const listeners: Array<(event: AgentSessionEvent) => void> = [];
 		// Minimal session whose turn never finishes on its own: only a cancel can end the run.
 		const session = {
+			...createSessionDefaults(),
 			state: { messages: [] },
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
@@ -179,9 +181,6 @@ describe("handleRpcCancelSubagent", () => {
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["read", "yield"],
 			getEnabledToolNames: () => ["read", "yield"],
-			getMountedToolCommandNames: () => [],
-			getToolByName: () => undefined,
-			setActiveToolsByName: async () => {},
 			setWorkPoolYieldItems: () => {},
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				listeners.push(listener);
@@ -191,37 +190,26 @@ describe("handleRpcCancelSubagent", () => {
 				promptEntered.resolve();
 				await Promise.withResolvers<never>().promise;
 			},
-			waitForIdle: async () => {},
-			isAdvisorActive: () => false,
-			prepareForHeadlessAdvisorDrain: () => {},
-			waitForAdvisorCatchup: async () => true,
-			getLastAssistantMessage: () => undefined,
-			isRunActive: false,
-			wakeSources: undefined,
-			waitForRunEnd: async () => {},
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
-			abort: async () => {},
-			dispose: async () => {},
-			setIrcWakeTurnObserver: () => {},
-			holdIrcWakes: () => () => {},
 			trackIrcReply: () => {},
-			subscribeRunState: () => () => {},
-			addDisposer: () => {},
 		} as unknown as AgentSession;
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session,
-			sessionFile: path.join(artifactsDir, `${id}.jsonl`),
-			status: "running",
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// Session creation registers the spawned agent.
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session,
+				sessionFile: path.join(artifactsDir, `${id}.jsonl`),
+				status: "running",
+			});
+			return {
+				session,
+				extensionsResult: {} as unknown as LoadExtensionsResult,
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			} as CreateAgentSessionResult;
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
 		registry.setSubscriptionLevel("progress");
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 

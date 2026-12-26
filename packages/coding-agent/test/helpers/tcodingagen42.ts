@@ -61,6 +61,7 @@ export function initGitTuiTheme(): void {
 			dark: true,
 			emoji: CONSERVATIVE_EMOJI,
 			styledUnderlines: false,
+			italics: true,
 		},
 	});
 }

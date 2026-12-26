@@ -5,7 +5,13 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { DEFAULT_XAI_VOICE_ID, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import {
+	DEFAULT_XAI_VOICE_ID,
+	isSpeechApi,
+	type SpeechApi,
+	speechModelSupportsFormat,
+	synthesizeSpeech,
+} from "@oh-my-pi/pi-ai/speech";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -50,7 +56,7 @@ interface TtsToolDetails {
 	bytes: number;
 	voiceId: string;
 	codec: TtsCodec;
-	backend: "local-inference" | "xai-tts" | "openai-speech";
+	backend: "local-inference" | SpeechApi;
 }
 
 /** Resolve speech candidates while preserving every explicitly configured slot. */
@@ -94,6 +100,15 @@ function resolveCloudCodec(model: Model, requested: TtsCodec): TtsCodec | undefi
 	return speechModelSupportsFormat(model, other) ? other : undefined;
 }
 
+function readLocalVoice(settingsInstance: Settings): string {
+	try {
+		const voice = cfgTtsLocalVoice.get(settingsInstance);
+		return typeof voice === "string" && voice ? voice : DEFAULT_TTS_VOICE;
+	} catch {
+		return DEFAULT_TTS_VOICE;
+	}
+}
+
 function textResult(text: string, details?: TtsToolDetails): TtsResult {
 	return details
 		? { content: [{ type: "text", text }], details }
@@ -124,7 +139,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const settingsInstance = ctx.settings ?? settings;
 
 		const synthesizeLocal = async (model: Model): Promise<TtsResult> => {
-			const voice = cfgTtsLocalVoice.get(settingsInstance) || DEFAULT_TTS_VOICE;
+			const voice = readLocalVoice(settingsInstance);
 			const speed = cfgTtsLocalSpeed.get(settingsInstance);
 			const audio = await ttsClient.synthesize(model.id, params.text, { voice, speed, signal });
 			if (!audio) {
@@ -145,7 +160,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			);
 		};
 
-		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec): Promise<TtsResult> => {
+		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec, api: SpeechApi): Promise<TtsResult> => {
 			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			const xai = model.api === "xai-tts";
 			const result = await synthesizeSpeech(
@@ -173,7 +188,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 					bytes: result.audio.length,
 					voiceId,
 					codec: modelCodec,
-					backend: xai ? "xai-tts" : "openai-speech",
+					backend: api,
 				},
 			);
 		};
@@ -190,7 +205,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			}
 			try {
 				if (model.api === "local-inference") return await synthesizeLocal(model);
-				if (model.api !== "xai-tts" && model.api !== "openai-speech") {
+				if (!isSpeechApi(model.api)) {
 					throw new Error(`Unsupported speech model API: ${model.api}`);
 				}
 				const modelCodec = resolveCloudCodec(model, codec);
@@ -198,7 +213,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 					failures.push(`${label}: returns neither MP3 nor WAV`);
 					continue;
 				}
-				return await synthesizeCloud(model, modelCodec);
+				return await synthesizeCloud(model, modelCodec, model.api);
 			} catch (error) {
 				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
 					throw error;

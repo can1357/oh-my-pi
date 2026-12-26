@@ -5,7 +5,16 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	ApiKey,
+	AssistantMessage,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -16,20 +25,19 @@ import type { AgentMessage } from "../types";
 import type { ReadonlySessionManager, SessionEntry } from "./entries";
 import {
 	type ConvertToLlm,
-	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
-	createCustomMessage,
 	defaultConvertToLlm,
+	getMessageFromEntry,
 } from "./messages";
 import branchSummaryPrompt from "./prompts/branch-summary.md" with { type: "text" };
 import branchSummaryPreamble from "./prompts/branch-summary-preamble.md" with { type: "text" };
 import {
+	addSummaryFileOps,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	stripReadSelector,
-	truncateToolResultForSummary,
+	toolResultSummaryText,
 } from "./utils";
 
 // ============================================================================
@@ -118,11 +126,16 @@ export interface GenerateBranchSummaryOptions {
 export function collectEntriesForBranchSummary(
 	session: ReadonlySessionManager,
 	oldLeafId: string | null,
-	targetId: string,
+	targetId: string | null,
 ): CollectEntriesResult {
 	// If no old position, nothing to summarize
 	if (!oldLeafId) {
 		return { entries: [], commonAncestorId: null };
+	}
+
+	// Rewinding before the first request abandons the entire active path.
+	if (targetId === null) {
+		return { entries: session.getBranch(oldLeafId), commonAncestorId: null };
 	}
 
 	// Find common ancestor (deepest node that's on both paths)
@@ -160,51 +173,28 @@ export function collectEntriesForBranchSummary(
 // ============================================================================
 
 /**
- * Extract AgentMessage from a session entry.
- * Similar to getMessageFromEntry in compaction.ts but also handles compaction entries.
+ * Extract AgentMessage from a session entry for branch summarization.
+ * Reuses compaction's `getMessageFromEntry` and adds compaction-entry conversion
+ * plus useless tool-result skipping.
  */
-function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
-	switch (entry.type) {
-		case "message":
-			// Useless non-error tool results are dropped by serializeConversation()
-			// downstream. Skip them here so a large useless payload can't eat the
-			// branch-summary token budget and starve older useful entries.
-			if (entry.message.role === "toolResult" && entry.message.useless === true && entry.message.isError !== true) {
-				return undefined;
-			}
-			return entry.message;
-
-		case "custom_message":
-			// A row kept out of context is not conversation: it must not use the summary's budget.
-			if (entry.excludeFromContext) return undefined;
-			return createCustomMessage(
-				entry.customType,
-				entry.content,
-				entry.display,
-				entry.details,
-				entry.timestamp,
-				entry.attribution,
-			);
-
-		case "branch_summary":
-			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
-
-		case "compaction":
-			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
-				shortSummary: entry.shortSummary,
-			});
-
-		// These don't contribute to conversation content
-		case "thinking_level_change":
-		case "model_change":
-		case "custom":
-		case "label":
-		case "service_tier_change":
-		case "ttsr_injection":
-		case "session_init":
-		case "mode_change":
-			return undefined;
+function getBranchMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
+	if (entry.type === "compaction") {
+		return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
+			shortSummary: entry.shortSummary,
+		});
 	}
+	// Useless non-error tool results are dropped by serializeConversation()
+	// downstream. Skip them here so a large useless payload can't eat the
+	// branch-summary token budget and starve older useful entries.
+	if (
+		entry.type === "message" &&
+		entry.message.role === "toolResult" &&
+		entry.message.useless === true &&
+		entry.message.isError !== true
+	) {
+		return undefined;
+	}
+	return getMessageFromEntry(entry);
 }
 
 /**
@@ -218,15 +208,9 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
 		return tokenizer.countMessage({ ...message, providerPayload: undefined }, { excludeEncryptedReasoning: true });
 	}
 	if (message.role !== "toolResult") return tokenizer.countMessage(message);
-	const text = message.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("");
+	const text = toolResultSummaryText(message.content);
 	if (!text) return 0;
-	return tokenizer.countMessage({
-		...message,
-		content: [{ type: "text", text: truncateToolResultForSummary(text) }],
-	});
+	return tokenizer.countMessage({ ...message, content: [{ type: "text", text }] });
 }
 
 /**
@@ -236,7 +220,7 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
  * This ensures we keep the most recent context when the branch is too long.
  *
  * Also collects file operations from:
- * - Tool calls in assistant messages
+ * - Tool calls, resolved through their results
  * - Existing branch_summary entries' details (for cumulative tracking)
  *
  * @param entries - Entries in chronological order
@@ -249,6 +233,7 @@ export function prepareBranchEntries(
 ): BranchPreparation {
 	const messages: AgentMessage[] = [];
 	const fileOps = snapcompact.createFileOps();
+	const toolResults = new Map<string, ToolResultMessage>();
 	let totalTokens = 0;
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
@@ -256,27 +241,19 @@ export function prepareBranchEntries(
 	// Only extract from pi-generated summaries (fromExtension !== true), not extension-generated ones
 	for (const entry of entries) {
 		if (entry.type === "branch_summary" && !entry.fromExtension && entry.details) {
-			const details = entry.details as BranchSummaryDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				// Modified files go into both edited and written for proper deduplication
-				for (const f of details.modifiedFiles) {
-					fileOps.edited.add(f);
-				}
-			}
+			addSummaryFileOps(fileOps, entry.details as BranchSummaryDetails);
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
+			toolResults.set(entry.message.toolCallId, entry.message);
 		}
 	}
 
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		const message = getMessageFromEntry(entry);
+		const message = getBranchMessageFromEntry(entry);
 		if (!message) continue;
 
-		// Extract file ops from assistant messages (tool calls)
-		extractFileOpsFromMessage(message, fileOps);
+		extractFileOpsFromMessage(message, fileOps, toolResults);
 
 		const tokens = estimateBranchSummaryTokens(message, tokenizer);
 
@@ -387,13 +364,8 @@ export async function generateBranchSummary(
 		return { error: incompleteOutputError("Summarization failed") };
 	}
 
-	let summary = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-
 	// Prepend preamble to provide context about the branch summary
-	summary = BRANCH_SUMMARY_PREAMBLE + summary;
+	let summary = BRANCH_SUMMARY_PREAMBLE + joinTextContent(response.content);
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = snapcompact.computeFileLists(fileOps);

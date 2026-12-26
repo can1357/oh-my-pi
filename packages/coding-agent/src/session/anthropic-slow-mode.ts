@@ -111,6 +111,17 @@ export function formatSlowModeResetClock(resetsAtSec: number, now = Date.now()):
 		: at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+/**
+ * When a lane's {@link AnthropicSlowModeLane.status} answer `state` lapses by time alone
+ * (epoch ms): the low-priority window's reset grace or the wrap-up window's reset. Until
+ * then only a {@link AnthropicSlowModeController.onStatusChange} notice moves it.
+ */
+export function usageLimitStateExpiresAtMs(state: UsageLimitState | undefined): number {
+	if (state?.stage === "low_priority") return (state.resetsAtSec + RESET_GRACE_SEC) * 1000;
+	if (state?.resetsAtSec !== undefined) return state.resetsAtSec * 1000;
+	return Number.POSITIVE_INFINITY;
+}
+
 /** TUI status-line label for a usage-limit state. */
 export function formatUsageLimitLabel(status: UsageLimitState | undefined, now = Date.now()): string | undefined {
 	if (status?.stage === "low_priority") {
@@ -194,6 +205,22 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 	#maxWaitMs = DEFAULT_MAX_WAIT_MS;
 	#wrapUp: WrapUpWindow | undefined;
 	#wrapUpEpoch = 0;
+	readonly #statusListeners = new Set<() => void>();
+
+	/**
+	 * Calls `listener` whenever {@link status} may have moved for a reason other than time
+	 * passing (see {@link usageLimitStateExpiresAtMs}); returns the unsubscribe.
+	 */
+	onStatusChange(listener: () => void): () => void {
+		this.#statusListeners.add(listener);
+		return () => {
+			this.#statusListeners.delete(listener);
+		};
+	}
+
+	#statusChanged(): void {
+		for (const listener of this.#statusListeners) listener();
+	}
 
 	/** Whether requests currently carry the slow header. Expires the window once its limit resets. */
 	isActive(now = Date.now()): boolean {
@@ -220,7 +247,10 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 	/** The open wrap-up window, if any. Expires it once its limit resets. */
 	#currentWrapUp(now: number): WrapUpWindow | undefined {
 		const wrapUp = this.#wrapUp;
-		if (wrapUp?.resetsAtSec !== undefined && now >= wrapUp.resetsAtSec * 1000) this.#wrapUp = undefined;
+		if (wrapUp?.resetsAtSec !== undefined && now >= wrapUp.resetsAtSec * 1000) {
+			this.#wrapUp = undefined;
+			this.#statusChanged();
+		}
 		return this.#wrapUp;
 	}
 
@@ -316,6 +346,7 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 		if (reason !== "user" && reason !== "max_wait") this.#offerResetsAtSec = undefined;
 		this.#stoppedResetsAtSec = reason === "user" ? phase.resetsAtSec : undefined;
 		this.#phase = { kind: "idle" };
+		this.#statusChanged();
 		return true;
 	}
 
@@ -331,11 +362,13 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 		this.#maxWaitMs = DEFAULT_MAX_WAIT_MS;
 		this.#wrapUp = undefined;
 		this.#wrapUpEpoch = 0;
+		this.#statusChanged();
 	}
 
 	#activate(resetsAtSec: number, now: number): void {
 		this.#stoppedResetsAtSec = undefined;
 		this.#phase = { kind: "active", resetsAtSec, acceptedAtMs: now, requestsServed: 0, requestsStandard: 0 };
+		this.#statusChanged();
 	}
 
 	#end(reason: AnthropicSlowModeEndReason, options: AnthropicSlowModeHookOptions): void {
@@ -356,7 +389,10 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 		if (signal.maxWaitMs !== undefined) {
 			this.#maxWaitMs = Math.min(MAX_MAX_WAIT_MS, Math.max(MIN_MAX_WAIT_MS, Math.round(signal.maxWaitMs)));
 		}
-		if (signal.budgetUtilization !== undefined) this.#budgetUtilization = signal.budgetUtilization;
+		if (signal.budgetUtilization !== undefined && signal.budgetUtilization !== this.#budgetUtilization) {
+			this.#budgetUtilization = signal.budgetUtilization;
+			this.#statusChanged();
+		}
 	}
 
 	/** Track the wrap-up window from a response's unified-limit headers. */
@@ -364,7 +400,9 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 		const grace = signal.graceUtilization;
 		if (!grace) return;
 		if (Math.max(grace.fiveHour, grace.sevenDay) <= 0) {
+			if (this.#wrapUp === undefined) return;
 			this.#wrapUp = undefined;
+			this.#statusChanged();
 			return;
 		}
 		// Past resets are stale; drop them.
@@ -395,6 +433,8 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 			epoch: previous?.epoch ?? ++this.#wrapUpEpoch,
 		};
 		this.#wrapUp = wrapUp;
+		if (!previous || previous.resetsAtSec !== wrapUp.resetsAtSec || previous.extraUsage !== wrapUp.extraUsage)
+			this.#statusChanged();
 		if (previous) return;
 		const resets =
 			wrapUp.resetsAtSec === undefined ? "" : ` (resets ${formatSlowModeResetClock(wrapUp.resetsAtSec, now)})`;
@@ -460,7 +500,10 @@ export class AnthropicSlowModeController implements AnthropicSlowModeLane {
 			if (!rateLimited) return undefined;
 			// A session-limit wall closes the wrap-up window: its allowance is spent.
 			const afterWrapUp = this.#currentWrapUp(now) !== undefined;
-			if (signal?.unifiedLimitClaim || signal?.offer !== undefined) this.#wrapUp = undefined;
+			if ((signal?.unifiedLimitClaim || signal?.offer !== undefined) && this.#wrapUp !== undefined) {
+				this.#wrapUp = undefined;
+				this.#statusChanged();
+			}
 			const lowPriority = options.lowPriority?.() ?? true;
 			// Another request activated the lane while this one was in flight.
 			if (this.isActive(now)) return lowPriority ? { delayMs: 0, capacityWait: false } : undefined;

@@ -36,7 +36,7 @@ describe("serviceTier → tier.* settings migration", () => {
 
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
-		tempDir = TempDir.createSync("@test-service-tier-migration-");
+		tempDir = TempDir.createSync("test-service-tier-migration-");
 		agentDir = path.join(tempDir.path(), "agent");
 		projectDir = path.join(tempDir.path(), "project");
 		fs.mkdirSync(agentDir, { recursive: true });

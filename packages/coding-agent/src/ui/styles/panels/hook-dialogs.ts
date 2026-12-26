@@ -15,7 +15,8 @@ import type { TspEditorProps, TspInputProps } from "@oh-my-pi/pi-wire";
 import { type ComposerChromeContext, composerRowLines, composerShape } from "../composer/shapes";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { keyLabel } from "../../keys/hints";
-import { bindingGlyph, boxRows, findNode, keyLabels, propsOf, termOf } from "./common";
+import { bindingGlyph, boxRows, keyLabels, propsOf, termOf } from "./common";
+import { findNode } from "../../node-tree";
 import { appExternalEditorKeys, appFollowUpKeys, appInterruptKeys } from "../../../config/keybindings/matchers";
 
 /** The interrupt key (`app.interrupt`) as hint glyphs. */

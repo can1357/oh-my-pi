@@ -33,3 +33,14 @@ export interface Converter {
 	/** Convert the source to markdown. */
 	convert(input: Buffer, streamInfo: StreamInfo, options?: MarkitOptions): Promise<ConversionResult>;
 }
+
+/** Whether a stream's extension or mimetype prefix is one a converter handles; the common `accepts` rule. */
+export function streamMatches(
+	streamInfo: StreamInfo,
+	extensions: readonly string[],
+	mimetypes: readonly string[],
+): boolean {
+	if (streamInfo.extension && extensions.includes(streamInfo.extension)) return true;
+	const { mimetype } = streamInfo;
+	return !!mimetype && mimetypes.some(m => mimetype.startsWith(m));
+}

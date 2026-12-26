@@ -95,6 +95,8 @@ function stalled(prefix: string, init: ResponseInit): Response {
 	);
 }
 
+const methodsOf = (seen: Seen[]) => seen.map(entry => entry.method);
+
 function paramsOf(seen: Seen): Record<string, unknown> {
 	const params = seen.body.params;
 	if (typeof params !== "object" || params === null) throw new Error("request without params");
@@ -569,7 +571,7 @@ describe("era probe of a remote server", () => {
 	it("falls back to initialize when a 32022 lists a compatible legacy revision, whatever status carries it", async () => {
 		// Not one of the statuses a handshake-era endpoint gives an unknown POST: the advertised revision decides.
 		const { url, seen } = serveLegacy(
-			({ body }) => rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: ["2025-06-18"] }),
+			({ body }) => rpcError(409, body.id, -32022, "Unsupported protocol version", { supported: ["2025-06-18"] }),
 			OLD_HTTP,
 		);
 
@@ -618,6 +620,30 @@ describe("era probe of a remote server", () => {
 			"initialize",
 			"notifications/initialized",
 		]);
+	});
+
+	it("connects to a legacy server that answers discovery with a plain 422", async () => {
+		const { url, seen } = serveLegacy(
+			() => new Response("Unexpected message, expect initialize request", { status: 422 }),
+		);
+
+		const result = await mcpUpstreams.probe(httpSpec(url), realDeps());
+
+		expect(result.era).toBe("legacy");
+		expect(seen.filter(entry => entry.method === "POST").map(entry => entry.body.method)).toEqual([
+			"server/discover",
+			"initialize",
+			"notifications/initialized",
+		]);
+	});
+
+	it("keeps a recognized modern protocol error on 422 in the modern era", async () => {
+		const { url, seen } = serve(({ body }) =>
+			rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: [MCP_PROTOCOL_VERSION] }),
+		);
+
+		expect(await mcpUpstreams.probe(httpSpec(url), realDeps())).toEqual({ era: "modern" });
+		expect(seen.map(entry => entry.body.method)).toEqual(["server/discover"]);
 	});
 
 	it("passes an auth challenge through instead of guessing an era", async () => {
@@ -1163,8 +1189,6 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		);
 	}
 
-	const methodsOf = (seen: Seen[]) => seen.map(entry => entry.method);
-
 	it("resumes a response stream the server closed with Last-Event-ID, after the delay the server asked for", async () => {
 		const times: number[] = [];
 		const { url, seen } = serveResumable(20, () => {
@@ -1263,5 +1287,77 @@ describe("handshake-era Streamable HTTP resumption", () => {
 
 		expect(methods).toEqual(["notifications/first", "notifications/second"]);
 		expect(seen.map(entry => entry.headers.get("Last-Event-ID"))).toEqual([null, "poll-1"]);
+	});
+});
+
+describe("handshake-era Streamable HTTP GET listener", () => {
+	it("opens a fresh GET for an established listener with no cursor", async () => {
+		const { url, seen } = serve(() =>
+			seen.length === 1
+				? new Response("retry: 10\n\n", SSE)
+				: stalled('data: {"jsonrpc":"2.0","method":"notifications/second"}\n\n', SSE),
+		);
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+		const notification = Promise.withResolvers<string>();
+		upstream.onNotification = notification.resolve;
+
+		await upstream.startSSEListener();
+
+		expect(await withTimeout(notification.promise, SETTLE_MS, "the listener never reopened")).toBe(
+			"notifications/second",
+		);
+		expect(methodsOf(seen)).toEqual(["GET", "GET"]);
+		expect(seen[1].headers.has("Last-Event-ID")).toBe(false);
+		await withTimeout(upstream.close(), SETTLE_MS, "the replacement listener outlived close");
+	});
+
+	it("stops reopening a listener that repeatedly closes without messages", async () => {
+		const fourth = Promise.withResolvers<void>();
+		const { url, seen } = serve(() => {
+			if (seen.length === 4) fourth.resolve();
+			return new Response("retry: 10\n\n", SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+
+		await withTimeout(fourth.promise, SETTLE_MS, "the listener never reached its retry budget");
+		await Bun.sleep(100);
+		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET"]);
+	});
+
+	it("keeps polling a server that primes each listener with an event id and closes it", async () => {
+		const sixth = Promise.withResolvers<void>();
+		let id = 0;
+		const { url, seen } = serve(() => {
+			if (seen.length === 6) sixth.resolve();
+			return new Response(`id: ${++id}\nretry: 10\ndata:\n\n`, SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+
+		await withTimeout(sixth.promise, SETTLE_MS, "the listener stopped polling a live server");
+		await upstream.close();
+	});
+
+	it.each<[string, () => Response]>([
+		// Not spec-compliant (a server without a listener should answer 405), but other clients tolerate it.
+		["answers 200 with a JSON body", () => Response.json({ name: "asp", status: "ok" })],
+		["refuses GET", () => new Response(null, { status: 405 })],
+	])("keeps the session when the server %s", async (_label, listener) => {
+		const { url, seen } = serve(entry => (entry.method === "GET" ? listener() : json(entry.body.id, { tools: [] })));
+		const upstream = await legacyUpstream(url);
+		let closes = 0;
+		upstream.onClose = () => closes++;
+
+		await upstream.startSSEListener();
+		// A full round trip outlasts reading the already-delivered GET body to its end.
+		expect(await upstream.request<unknown>("tools/list")).toEqual({ resultType: "complete", tools: [] });
+		expect(await upstream.request<unknown>("tools/list")).toEqual({ resultType: "complete", tools: [] });
+
+		expect(closes).toBe(0);
+		expect(upstream.connected).toBe(true);
+		expect(methodsOf(seen)).toEqual(["GET", "POST", "POST"]);
 	});
 });

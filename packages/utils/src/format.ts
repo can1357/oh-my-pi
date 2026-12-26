@@ -42,9 +42,11 @@ export function formatNumber(n: number, maxFractionDigits?: number): string {
 		return Number(n.toFixed(maxFractionDigits)).toString();
 	}
 	if (n < 10_000) return `${trim1(n / 1_000)}K`;
-	if (n < 1_000_000) return `${Math.round(n / 1_000)}K`;
+	// Switch units where the rounded value would reach 1000, not at 1000 exactly:
+	// 999,600 rounds to 1000K, which should read 1M.
+	if (n < 999_500) return `${Math.round(n / 1_000)}K`;
 	if (n < 10_000_000) return `${trim1(n / 1_000_000)}M`;
-	if (n < 1_000_000_000) return `${Math.round(n / 1_000_000)}M`;
+	if (n < 999_500_000) return `${Math.round(n / 1_000_000)}M`;
 	if (n < 10_000_000_000) return `${trim1(n / 1_000_000_000)}B`;
 	return `${Math.round(n / 1_000_000_000)}B`;
 }
@@ -55,15 +57,22 @@ function trim1(n: number): string {
 	return s.endsWith(".0") ? s.slice(0, -2) : s;
 }
 
+const BYTE_UNITS = ["KB", "MB", "GB"] as const;
+
 /**
  * Format a byte count to a human-readable string.
  * Examples: "512B", "1.5KB", "2.3MB", "1.2GB"
  */
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes}B`;
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-	if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-	return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)}GB`;
+	let value = bytes / 1024;
+	let unit = 0;
+	// Move up a unit when the one-decimal value would print as 1024.0 (e.g. 1 MiB - 1 byte).
+	while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(1)) >= 1024) {
+		value /= 1024;
+		unit++;
+	}
+	return `${value.toFixed(1)}${BYTE_UNITS[unit]}`;
 }
 
 /**
@@ -82,13 +91,22 @@ export function countNewlines(text: string): number {
 	return count;
 }
 
+/** Every whitespace run (line breaks and tabs included) collapsed to one space, trimmed. */
+export function flattenLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
 /**
  * Truncate a string to maxLen characters, appending an ellipsis if truncated.
  * For display-width-aware truncation (terminals), use `truncate` from @oh-my-pi/pi-tui/text/width.
  */
 export function truncate(str: string, maxLen: number, ellipsis = "…"): string {
 	if (str.length <= maxLen) return str;
-	const sliceLen = Math.max(0, maxLen - ellipsis.length);
+	let sliceLen = Math.max(0, maxLen - ellipsis.length);
+	// Don't cut between the two halves of a surrogate pair (emoji, many CJK
+	// extension characters): a lone high surrogate renders as U+FFFD.
+	const last = str.charCodeAt(sliceLen - 1);
+	if (last >= 0xd800 && last <= 0xdbff) sliceLen--;
 	return `${str.slice(0, sliceLen)}${ellipsis}`;
 }
 
@@ -122,6 +140,22 @@ export function formatAge(ageSeconds: number | null | undefined): string {
 }
 
 /**
+ * Compact suffix-free age of a span of at least a minute (`5m`, `3h`, `2d`, `1w`, `4mo`, `1y`),
+ * shared by dense UI columns that print ages without "ago".
+ */
+export function formatCompactAge(seconds: number): string {
+	const minutes = Math.floor(seconds / 60);
+	if (minutes < 60) return `${minutes}m`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return `${hours}h`;
+	const days = Math.floor(hours / 24);
+	if (days < 7) return `${days}d`;
+	if (days < 30) return `${Math.floor(days / 7)}w`;
+	if (days < 365) return `${Math.floor(days / 30)}mo`;
+	return `${Math.floor(days / 365)}y`;
+}
+
+/**
  * Pluralize a label based on the count.
  */
 export function pluralize(label: string, count: number): string {
@@ -129,6 +163,35 @@ export function pluralize(label: string, count: number): string {
 	if (/(?:ch|sh|s|x|z)$/i.test(label)) return `${label}es`;
 	if (/[^aeiou]y$/i.test(label)) return `${label.slice(0, -1)}ies`;
 	return `${label}s`;
+}
+
+const ROMAN_NUMERALS: readonly (readonly [number, string])[] = [
+	[1000, "M"],
+	[900, "CM"],
+	[500, "D"],
+	[400, "CD"],
+	[100, "C"],
+	[90, "XC"],
+	[50, "L"],
+	[40, "XL"],
+	[10, "X"],
+	[9, "IX"],
+	[5, "V"],
+	[4, "IV"],
+	[1, "I"],
+];
+
+/** One-based ASCII roman numeral (I, II, IV, …; "" below 1); shared by every todo phase header renderer. */
+export function romanNumeral(oneBasedIndex: number): string {
+	let out = "";
+	let rest = oneBasedIndex;
+	for (const [value, symbol] of ROMAN_NUMERALS) {
+		while (rest >= value) {
+			out += symbol;
+			rest -= value;
+		}
+	}
+	return out;
 }
 
 /**

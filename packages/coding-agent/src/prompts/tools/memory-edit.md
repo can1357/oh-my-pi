@@ -9,4 +9,4 @@ Fact ids — `recall` results marked `[facts]`: read-only. Inspect with `read me
 
 Prefer `invalidate` for stale memory whose history may still be useful. Use `forget` only for content requiring hard deletion.
 
-MUST read full memory before `update`. Recall previews clipped: trailing `…` marks truncation; `full_length` original size. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.
+MUST read full memory before `update`. Recall previews clipped: leading or trailing `…` marks truncation. `update` replaces content wholesale → updating a preview deletes its unseen tail. First `read memory://<id>`; pass merged content in `content`.

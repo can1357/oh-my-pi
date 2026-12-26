@@ -1,5 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { OutputMeta } from "../output-meta-format";
+import type { ToolCommandRenderDispatch } from "./tool-commands";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 
 /** Runtime backend that an eval cell dispatches to. */
@@ -49,7 +50,7 @@ export interface EvalCellResult {
 	title?: string;
 	code: string;
 	language?: EvalLanguage;
-	/** What the model saw: the cell's printed text plus image notes. */
+	/** The cell's printed text plus image notes; the model's result adds the `log()` lines of `statusEvents`. */
 	output: string;
 	/** Pretty views of spans of `output`, in print order. */
 	views?: EvalViewEntry[];
@@ -65,6 +66,8 @@ export interface EvalCellResult {
 export interface EvalToolDetails {
 	cells?: EvalCellResult[];
 	images?: ImageContent[];
+	/** Still-running Bash jobs whose handles were returned to this cell, independent of display history. */
+	backgroundJobs?: readonly { id: string; label: string }[];
 	/**
 	 * Call-level status events, written by older builds beside or instead of `cells`; current results
 	 * keep them on each cell only.
@@ -72,8 +75,14 @@ export interface EvalToolDetails {
 	statusEvents?: EvalStatusEvent[];
 	/** Evictable events dropped from the front of `statusEvents` (see {@link recordStatusEvent}). */
 	statusEventsElided?: number;
-	/** Text the cell's tool calls sent to `out://`, oldest first; transcripts draw each as a reply after the call. */
-	replies?: string[];
+	/**
+	 * The files the cell changed outside the edit tools (its own file I/O, `sh()`, `write()`), each as the
+	 * edit or write call that would have made the change; transcripts draw each as that card after the call.
+	 * At most 32 cards and 256 KiB of card text, in the order first changed.
+	 */
+	changes?: ToolCommandRenderDispatch[];
+	/** Changed files past the {@link changes} caps, which got no card; absent when every change has one. */
+	changesOmitted?: number;
 	isError?: boolean;
 	meta?: OutputMeta;
 	/** First backend that produced cells. Kept for transcript compatibility. */
@@ -152,33 +161,4 @@ export function recordStatusEvent(log: StatusEventLog, event: EvalStatusEvent): 
 	if (oldest < 0) return;
 	events.splice(oldest, 1);
 	log.statusEventsElided = (log.statusEventsElided ?? 0) + 1;
-}
-
-/** One ordered piece of a cell's output: printed text, or a view shown in place of the text it matched. */
-export type EvalOutputPart = { kind: "text"; text: string } | { kind: "view"; view: EvalView };
-
-/**
- * Split `output` around its views, in order: each view's `text` is searched
- * from the end of the previous match, unmatched entries are skipped, and
- * blank text between views is dropped (newlines bordering a view trimmed).
- */
-export function splitEvalOutput(output: string, views: readonly EvalViewEntry[] | undefined): EvalOutputPart[] {
-	const parts: EvalOutputPart[] = [];
-	const pushText = (chunk: string, trimStart: boolean, trimEnd: boolean): void => {
-		let text = chunk;
-		if (trimStart) text = text.replace(/^\n+/, "");
-		if (trimEnd) text = text.replace(/\n+$/, "");
-		if (text.trim().length > 0) parts.push({ kind: "text", text });
-	};
-	let cursor = 0;
-	for (const entry of views ?? []) {
-		if (!entry.text) continue;
-		const at = output.indexOf(entry.text, cursor);
-		if (at < 0) continue;
-		pushText(output.slice(cursor, at), cursor > 0, true);
-		parts.push({ kind: "view", view: entry.view });
-		cursor = at + entry.text.length;
-	}
-	pushText(output.slice(cursor), cursor > 0, cursor > 0);
-	return parts;
 }

@@ -49,7 +49,7 @@ describe("RegisteredTool provenance (upstream pi compatibility)", () => {
 	});
 
 	test("uses the resolved file for omitted or relative tool sourcePath", async () => {
-		using project = TempDir.createSync("@registered-tool-source-");
+		using project = TempDir.createSync("registered-tool-source-");
 		const resolvedPath = project.join("plugin.ts");
 		await Bun.write(
 			resolvedPath,

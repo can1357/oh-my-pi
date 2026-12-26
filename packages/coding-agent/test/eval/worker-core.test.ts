@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,7 +11,9 @@ import type {
 	WorkerInbound,
 	WorkerOutbound,
 } from "@oh-my-pi/pi-coding-agent/eval/js/worker-protocol";
+import { withPreludeArguments } from "@oh-my-pi/pi-coding-agent/tools/prelude-arguments";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { consumeWorkerInbox, installWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 
 const SAME_REALM_RUN_ERROR = "Cannot run code while another same-realm JS runtime is running";
 
@@ -139,7 +142,9 @@ const moduleUrl = (rel: string) => JSON.stringify(pathToFileURL(path.resolve(imp
 
 describe("WorkerCore", () => {
 	it("keeps state and reports a late bridge rejection once without killing the worker", async () => {
-		const browserPrelude = await Bun.file(path.resolve(import.meta.dir, "../../src/tools/browser/prelude.js")).text();
+		const browserPrelude = withPreludeArguments(
+			await Bun.file(path.resolve(import.meta.dir, "../../src/tools/browser/prelude.js")).text(),
+		);
 		const { stdout, stderr, exitCode } = await runProbe(`
 import { WorkerCore } from ${moduleUrl("../../src/eval/js/worker-core.ts")};
 process.once("uncaughtException", () => process.exit(17));
@@ -405,5 +410,43 @@ process.exit(0);
 		expect(stderr).not.toContain("[Unhandled Rejection]");
 		expect(stderr).not.toContain("[Uncaught Exception]");
 		expect(stderr).not.toContain("another same-realm JS runtime is running");
+	});
+
+	// The CLI host buffers the parent's messages until the eval worker module binds its handler, then replays them
+	// inside `onMessage`. If a close queued there breaks the core, the worker module fails to load and the worker
+	// crashes instead of exiting after its `closed`.
+	it("answers a close replayed before the constructor returns and takes nothing queued after it", () => {
+		const port = new EventEmitter();
+		const inbox = installWorkerInbox(port);
+		// The core binds this inbox through its transport; leave none pending for a later worker in this process.
+		consumeWorkerInbox();
+		const snapshot = { cwd: process.cwd(), sessionId: `early-close-${crypto.randomUUID()}`, localRoots: {} };
+		port.emit("message", { type: "init", snapshot } satisfies WorkerInbound);
+		port.emit("message", { type: "close" } satisfies WorkerInbound);
+		// A core that took this would answer it with a second `ready`.
+		port.emit("message", { type: "init", snapshot } satisfies WorkerInbound);
+		const events: string[] = [];
+		const transport: Transport = {
+			send: message => {
+				events.push(message.type);
+			},
+			onMessage: handler => {
+				const unbind = inbox.bind(data => handler(data as WorkerInbound));
+				return () => {
+					events.push("unsubscribe");
+					unbind();
+				};
+			},
+			close: () => {
+				events.push("close");
+			},
+		};
+		// The isolated core's rejection guard is a process `unhandledRejection` listener.
+		const listenersBefore = process.listenerCount("unhandledRejection");
+		new WorkerCore(transport, { mode: "isolated" });
+
+		expect(events.filter(event => event !== "unsubscribe")).toEqual(["ready", "closed", "close"]);
+		expect(events.filter(event => event === "unsubscribe")).toEqual(["unsubscribe"]);
+		expect(process.listenerCount("unhandledRejection")).toBe(listenersBefore);
 	});
 });

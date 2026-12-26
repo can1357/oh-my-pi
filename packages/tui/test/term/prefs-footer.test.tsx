@@ -8,7 +8,8 @@ import type { UiNode } from "../../src";
 import "../../src/term/painters/prefs";
 import { renderBlock } from "../../src/term/render";
 import { setKeyHintPlatform } from "../../src/theme/keys";
-import { loadThemeSync } from "../../src/theme/loader";
+import { loadThemeJsonSync, loadThemeSync } from "../../src/theme/loader";
+import { createTheme } from "../../src/theme/theme";
 
 afterEach(() => setKeyHintPlatform(undefined));
 
@@ -37,4 +38,34 @@ test.each([
 	) as UiNode;
 	const { rows } = renderBlock(prefs, 120, { theme: loadThemeSync("dark", { symbolPreset: preset }), height: 20 });
 	expect(Bun.stripANSI(rows.at(-2)!)).toContain(hint);
+});
+
+const sectionFocusFooter = (overrides: Record<string, string>): string => {
+	setKeyHintPlatform("darwin");
+	const theme = createTheme({ ...loadThemeJsonSync("dark"), symbols: { preset: "unicode", overrides } });
+	const prefs = (
+		<prefs
+			title="Settings"
+			page="a"
+			pages={[{ id: "a", label: "A" }]}
+			sections={[
+				{ id: "s1", title: "S1", rows: [{ id: "x", label: "x", control: { k: "switch" as const, on: true } }] },
+			]}
+			term={{ sectionFocus: true }}
+		/>
+	) as UiNode;
+	const { rows } = renderBlock(prefs, 120, { theme, height: 20 });
+	return Bun.stripANSI(rows.at(-2)!);
+};
+
+test("prefs section-jump footer drops a key the theme blanked", () => {
+	const footer = sectionFocusFooter({ "key.up": "" });
+	expect(footer).toContain("↓ to jump sections · ⇥/⏎ to settings");
+	expect(footer).not.toContain("/↓");
+});
+
+test("prefs section-jump footer drops the whole jump phrase when the theme blanks both arrows", () => {
+	const footer = sectionFocusFooter({ "key.up": "", "key.down": "" });
+	expect(footer).not.toContain("to jump sections");
+	expect(footer).toContain("⇥/⏎ to settings · ←/→ to switch tabs");
 });

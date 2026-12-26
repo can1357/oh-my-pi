@@ -15,7 +15,7 @@ import { bankedResetCreditExpiryMs } from "./usage-display";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { formatActiveAccountLabel, usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
-import { formatResetProviderName } from "../slash-commands/helpers/reset-usage";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	type ClaudeResetAction,
 	type ClaudeResetSkip,
@@ -68,6 +68,8 @@ export interface ResetExpiryWarning {
 	usedFraction: number;
 	/** Window whose consent governs spending the warned reset; absent when either chat window could. */
 	window: ResetWindow | undefined;
+	/** Id of the warned reset, so a spend command can name exactly it. */
+	creditId?: string;
 }
 
 /**
@@ -134,6 +136,7 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 		usableNow: spendableNow(provider, report.resetCredits, warned.credit),
 		...fullest,
 		window,
+		creditId: "id" in warned.credit && typeof warned.credit.id === "string" ? warned.credit.id : undefined,
 	};
 }
 
@@ -284,7 +287,7 @@ export function claimResetExpiryNotice(
 	}
 	if (!soonest) return undefined;
 	const { report, warning } = soonest;
-	const provider = formatResetProviderName(warning.provider);
+	const provider = providerDisplayName(warning.provider);
 	// Email and organization come from the provider; keep escapes and layout characters out of the TUI.
 	const label = sanitizeText(formatActiveAccountLabel(usageReportIdentity(report)) ?? "")
 		.replace(/\s+/g, " ")

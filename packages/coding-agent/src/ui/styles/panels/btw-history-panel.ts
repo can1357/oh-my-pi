@@ -12,7 +12,6 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import { getBtwCopyText, getBtwLatestTurn } from "../../../session/btw-history-model";
 import {
@@ -24,7 +23,8 @@ import {
 	listStamp,
 	topicLabel,
 } from "../../overlays/panels/btw-history-panel-model";
-import { bindingGlyph, findNode, keyGlyph, roleOf, selectNavGlyphs, termOf } from "./common";
+import { bindingGlyph, keyGlyph, roleOf, selectNavGlyphs, termOf } from "./common";
+import { findNode } from "../../node-tree";
 
 const SPLIT_AT = 96;
 const LIST_RATIO = 0.42;
@@ -97,7 +97,7 @@ function listRows(theme: Theme, model: BtwHistoryModel, width: number, height: n
 			: " ";
 		const prefix = `${cursor} ${theme.fg("dim", listStamp(record.createdAt, now))} ${theme.fg(status.color, status.label)} `;
 		const snippet = truncate(
-			sanitizeDisplayLine(topicLabel(record)),
+			topicLabel(record, model.options.obfuscator),
 			Math.max(0, content - (span === 2 ? 2 : visibleWidth(prefix))),
 		);
 		const question = picked ? theme.style("strong", snippet) : snippet;
@@ -231,7 +231,7 @@ defineRolePainter("col", "omp.btw.sheet", (node, cx): Block => {
 		const available = Math.max(1, height - chrome - 1);
 		if (available >= 2)
 			composerLines.push(
-				theme.fg("dim", truncate(`Topic: ${sanitizeDisplayLine(record ? topicLabel(record) : "")}`, inner)),
+				theme.fg("dim", truncate(`Topic: ${record ? topicLabel(record, model.options.obfuscator) : ""}`, inner)),
 			);
 		if (composer.notice && available >= 3)
 			composerLines.push(theme.fg(model.followUpPending ? "dim" : "warning", truncate(composer.notice, inner)));

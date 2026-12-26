@@ -27,6 +27,27 @@ export function formatPersistenceDurabilityFailure(message: string): string {
 }
 
 /**
+ * Write one persistence diagnostic line to stderr and resolve once it is handed off: `process.stderr.write` is
+ * fire-and-forget, so a line buffered behind a backpressured pipe would otherwise be lost when the process exits.
+ * Rejects when the write itself throws (EPIPE).
+ */
+export async function writeStderrLineFlushed(line: string): Promise<void> {
+	if (process.stderr.write(`${line}\n`)) return;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	// A closed stream never emits `drain`; resolve on error/close too so an undeliverable line cannot strand the caller.
+	const settle = (): void => {
+		process.stderr.off("drain", settle);
+		process.stderr.off("error", settle);
+		process.stderr.off("close", settle);
+		resolve();
+	};
+	process.stderr.on("drain", settle);
+	process.stderr.on("error", settle);
+	process.stderr.on("close", settle);
+	await promise;
+}
+
+/**
  * A {@link SessionPersistenceNotice}: saving continues, so this claims no
  * failure. Not truncated, because the notice names the session files the user
  * may need to find.

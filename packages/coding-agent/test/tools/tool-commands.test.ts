@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolContext, AgentToolUpdateCallback } from "@oh-m
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { withEvalBridgeToolCall } from "@oh-my-pi/pi-coding-agent/eval/tool-bridge-policy";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -226,6 +227,44 @@ describe("tool command prompt docs", () => {
 	});
 });
 
+describe("MCP commands", () => {
+	function mcpTool(server: string, tool: string) {
+		return { ...queryTool(createMCPToolName(server, tool)), mcpServerName: server, mcpToolName: tool };
+	}
+	const builtin = queryTool("builtin_tool");
+	const big = [
+		"auth_get_user",
+		"auth_list_users",
+		"auth_delete_user",
+		"build_start",
+		"build_stop",
+		"build_logs",
+		"ping",
+	].map(tool => mcpTool("big", tool));
+	const small = mcpTool("small", "echo");
+	const tools = [builtin, ...big, small];
+	function thresholdState(threshold: number): ToolCommandState {
+		return { ...stateOf(tools, { builtIn: [builtin.name] }), mcpNamespaceThreshold: () => threshold };
+	}
+
+	it("collapses a large server into one mcp-<base> entry at its first member's position", () => {
+		const entries = toolCommandEntries(thresholdState(2));
+		expect(entries.map(entry => entry.name)).toEqual([builtin.name, "mcp-big", small.name]);
+		expect(entries[1]).toMatchObject({ name: "mcp-big", dynamic: true });
+		expect(entries[1]?.summary).toContain("auth, build");
+	});
+
+	it("presents every tool individually when the threshold is 0", () => {
+		expect(toolCommandEntries(thresholdState(0)).map(entry => entry.name)).toEqual(tools.map(tool => tool.name));
+	});
+
+	it("lists an MCP command in the catalog and inlines none of its members", () => {
+		const docs = planToolCommandPromptDocs(thresholdState(2), "inline");
+		expect(docs.sections.map(sectionName)).toEqual([builtin.name, small.name]);
+		expect([...docs.catalog.keys()]).toEqual(["mcp-big"]);
+	});
+});
+
 describe("dispatchToolCommand", () => {
 	const authStorage = createInMemoryAuthStorage();
 	const context: AgentToolContext = {
@@ -341,14 +380,14 @@ describe("dispatchToolCommand", () => {
 		expect(dispatch.inner).toEqual({ step: 2 });
 	});
 
-	it.each(["pr_create", "pr_view"])("redacts the body only in records of a Github %s", async op => {
-		const schema = type({ op: "string", repo: "string", body: "string" });
+	it.each(["pr_create", "pr_update", "pr_view"])("redacts the body only in records of a Github %s", async op => {
+		const schema = type({ op: "string", repo: "string", title: "string", body: "string" });
 		const execute = vi.fn<AgentTool<typeof schema>["execute"]>(async () => ({ content: [] }));
 		const { run } = fixture({ ...queryTool("github"), parameters: schema, execute });
-		const args = { op, repo: "o/r", body: "long body" };
+		const args = { op, repo: "o/r", title: "Fix", body: "long body" };
 		const { dispatch } = await run(args);
 		expect(execute.mock.calls[0]?.[1]).toEqual(args);
-		expect(dispatch.args).toEqual(op === "pr_create" ? { op, repo: "o/r" } : args);
+		expect(dispatch.args).toEqual(op === "pr_view" ? args : { op, repo: "o/r", title: "Fix" });
 	});
 
 	it.each([false, true])(

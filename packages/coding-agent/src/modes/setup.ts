@@ -4,18 +4,24 @@
  * standalone startup splash as fullscreen apps, and binds the scenes to the
  * application's settings, theme service and model registry.
  */
-import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { type JSXNode, jsx, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
+import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils";
 import { canSelfUpdate } from "../cli/update-cli";
 import { cfgDisabledProviders, cfgModelRoleStorage } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { CURRENT_SETUP_VERSION } from "../config/setup-version";
 import { presentFullscreen } from "../ui/apps/fullscreen";
+import { changedDefaultScene } from "../ui/setup/scenes/changed-default";
 import { StartupSplash } from "../ui/setup/splash";
 import type { GlyphPreset, SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
-import { ALL_SCENES, SetupWizard } from "../ui/setup/wizard";
+import { ALL_SCENES, SetupWizard, wizardFocus } from "../ui/setup/wizard";
+import {
+	acknowledgeDefaultChange,
+	DEFAULT_CHANGES,
+	type DefaultChange,
+	pendingDefaultChanges,
+} from "./default-changes";
 import {
 	endThemePreview,
 	getAvailableThemesWithPaths,
@@ -29,6 +35,7 @@ import { createModelBrowserSource } from "./model-browser-source";
 import {
 	cfgColorBlindMode,
 	cfgComposerShape,
+	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgSymbolPreset,
 	cfgThemeDark,
@@ -37,13 +44,15 @@ import {
 } from "./settings";
 import type { InteractiveModeContext } from "./types";
 import {
+	defaultChangePromptsAllowed,
 	type RunSetupWizardOptions,
 	type SetupSceneSelectionOptions,
 	setupWizardAllowed,
 } from "./view-model/setup/wizard";
 
 export type { SetupScene } from "../ui/setup/types";
-export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
+export * from "./default-changes";
+export { ALL_SCENES, CURRENT_SETUP_VERSION, defaultChangePromptsAllowed, setupWizardAllowed };
 
 /** The setup page (wizard and startup splash) as Tern draws it: a screen of its own role, all `main`. */
 const SETUP_PAGE: PageProps = { role: "omp.app.setup" };
@@ -64,7 +73,7 @@ const TERMINAL_ONLY_SCENES: Record<string, true> = {
 /** Scenes whose question only applies on some installs. */
 const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 	// A terminal serving Glyph Protocol draws omp's icons without a Nerd Font.
-	"glyph-mode": () => !terminalIdentity().glyphs,
+	"glyph-mode": () => !terminalCapabilities().glyphs,
 	// Self-update is not offered in a source checkout or a package-manager install.
 	"auto-update": () => canSelfUpdate(),
 };
@@ -82,6 +91,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		get composerShape() {
 			return cfgComposerShape.get(ctx.settings);
 		},
+		composerPreviewStatus: ctx.statusLine,
 		get symbolPreset() {
 			return cfgSymbolPreset.get(ctx.settings) as GlyphPreset;
 		},
@@ -148,9 +158,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			await ctx.settings.flush();
 		},
 		refreshProvider: async provider => {
-			// An OAuth alias (`openai-codex-device`) stores its credential under the base provider.
-			await ctx.session.modelRegistry.refreshProvider(getOAuthCredentialProvider(provider), "online");
-			await ctx.session.refreshScopedModels();
+			await ctx.session.refreshAfterLogin(provider);
 		},
 		openInBrowser: url => ctx.openInBrowser(url),
 	};
@@ -178,6 +186,41 @@ export async function selectSetupScenes(
 	return selected;
 }
 
+/**
+ * One changed-default scene per setting whose active global value differs from the new default
+ * (respecting each change's `audience`) and has not yet acknowledged that default in
+ * `seen-defaults.json`.
+ */
+export async function selectDefaultChangeScenes(
+	settings: Settings,
+	options: SetupSceneSelectionOptions = {},
+	changes: readonly DefaultChange[] = DEFAULT_CHANGES,
+): Promise<SetupScene[]> {
+	if (!defaultChangePromptsAllowed(options)) return [];
+	const pending = await pendingDefaultChanges(settings, changes);
+	return pending.map(({ setting, current, previous, copy }) =>
+		changedDefaultScene({
+			setting,
+			current,
+			previous,
+			copy,
+			useDefault: async () => {
+				setting.unset(settings);
+				await Promise.all([acknowledgeDefaultChange(settings, setting), settings.flush()]);
+			},
+			keep: async () => {
+				await acknowledgeDefaultChange(settings, setting);
+			},
+		}),
+	);
+}
+
+/** A clock frozen at its start, for setup without animation. */
+function stillClock(): { now: () => number; stop(): void } {
+	const start = Date.now();
+	return { now: () => start, stop: () => {} };
+}
+
 /** A ticking clock for setup animations; `stop` ends it. */
 function setupClock(): { now: () => number; stop(): void } {
 	const now = signal(Date.now());
@@ -196,10 +239,13 @@ export async function runSetupWizard(
 	options: RunSetupWizardOptions = {},
 ): Promise<void> {
 	if (scenes.length === 0) return;
+	const chrome = options.chrome ?? "onboarding";
 	const shown = ctx.shell.native() ? scenes.filter(scene => !TERMINAL_ONLY_SCENES[scene.id]) : scenes;
 	if (shown.length > 0) {
 		const host = createSetupHost(ctx);
-		const clock = setupClock();
+		// Reduced/no motion or lightweight prompts: no splash, dissolve or outro, so no ticking clock.
+		const animate = chrome === "onboarding" && cfgMotionResolved.get(ctx.settings).effects;
+		const clock = animate ? setupClock() : stillClock();
 		await presentFullscreen<void>(ctx.shell, screen => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			return {
@@ -210,18 +256,32 @@ export async function runSetupWizard(
 						version: VERSION,
 						now: clock.now,
 						rows: screen.rows,
+						animate,
+						chrome,
 						focus: (node: UiNode) => ctx.shell.focus(node),
 						onDone: () => resolve(),
 					}),
 				done: promise,
+				// Without the splash the wizard opens on a scene: keys go to it from the start.
+				focus: root => wizardFocus(root.children()[0] ?? root),
 				page: SETUP_PAGE,
 				mouse: "click",
 				dispose: () => clock.stop(),
 			};
 		});
 	}
-	if (options.markComplete !== false) await markSetupWizardComplete(ctx.settings);
-	if (options.playWelcomeIntro !== false) ctx.playWelcomeIntro();
+	ctx.statusLine.refresh();
+	ctx.updateEditorBorderColor();
+	if (options.markComplete ?? chrome === "onboarding") await markSetupWizardComplete(ctx.settings);
+	if (options.playWelcomeIntro ?? chrome === "onboarding") ctx.playWelcomeIntro();
+}
+
+/** Present changed-default prompts in a lightweight frame without onboarding splash, outro, or welcome intro. */
+export async function runDefaultChangePrompts(
+	ctx: InteractiveModeContext,
+	scenes: readonly SetupScene[],
+): Promise<void> {
+	await runSetupWizard(ctx, scenes, { chrome: "prompt", markComplete: false, playWelcomeIntro: false });
 }
 
 /** Open provider sign-in alone, without completing onboarding or replaying the welcome intro. */

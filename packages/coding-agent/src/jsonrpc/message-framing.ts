@@ -196,3 +196,25 @@ export class MessageFramer {
 				: Buffer.concat(this.#pendingChunks, this.#pendingLen);
 	}
 }
+
+/** Byte-stream reader surface {@link readFramedMessages} consumes; global and `node:stream/web` readers both fit. */
+interface ByteChunkReader {
+	read(): Promise<{ done: true; value?: Uint8Array } | { done: false; value: Uint8Array }>;
+}
+
+/**
+ * Reads `reader` to its end, yielding the JSON text of each complete message as it arrives; `onResync` sees every
+ * dropped non-protocol header block (see {@link MessageFramer.drain}). Shared by the LSP and DAP stdio readers.
+ */
+export async function* readFramedMessages(
+	reader: ByteChunkReader,
+	onResync: (headerText: string) => void,
+): AsyncGenerator<string> {
+	const framer = new MessageFramer(Buffer.alloc(0));
+	while (true) {
+		const { done, value } = await reader.read();
+		if (done) return;
+		framer.push(value);
+		yield* framer.drain(onResync);
+	}
+}

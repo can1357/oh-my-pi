@@ -67,8 +67,13 @@ interface ImageGenToolDetails {
 type ImageInput = NonNullable<ImageGenParams["input"]>[number];
 
 function assemblePrompt(params: ImageGenParams): string {
-	const subject = [params.subject, params.action, params.scene].filter(Boolean).join(", ");
-	const parts = [subject, params.composition, params.lighting, params.style].filter((part): part is string => !!part);
+	const subject = [params.subject];
+	if (params.action) subject.push(params.action);
+	if (params.scene) subject.push(params.scene);
+	const parts = [subject.join(", ")];
+	if (params.composition) parts.push(params.composition);
+	if (params.lighting) parts.push(params.lighting);
+	if (params.style) parts.push(params.style);
 	let result = `${parts.map(part => part.replace(/[.!,;:]+$/, "")).join(". ")}.`;
 	if (params.text) result += `\n\nText: ${params.text}`;
 	if (params.changes?.length) result += `\n\nChanges:\n${params.changes.map(change => `- ${change}`).join("\n")}`;

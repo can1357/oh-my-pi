@@ -71,10 +71,8 @@ export interface BenchmarkTrace {
 	tracePath: string | null;
 }
 
-/** Uniform aggregate and traces read from benchmark-native artifacts. */
-export interface BenchmarkSnapshot {
-	traces: BenchmarkTrace[];
-	total: number;
+/** Progress, outcome, cost and token totals of a benchmark job; snapshots carry them and stored runs persist them. */
+export interface BenchmarkAggregate {
 	done: number;
 	pass: number;
 	fail: number;
@@ -84,8 +82,16 @@ export interface BenchmarkSnapshot {
 	tokIn: number;
 	tokOut: number;
 	tokCache: number;
+	/** Benchmark-native aggregate score, when the benchmark exposes one. */
 	score: number | null;
+	/** Values keyed by the adapter's metric definitions. */
 	metrics: Record<string, number | null>;
+}
+
+/** Uniform aggregate and traces read from benchmark-native artifacts. */
+export interface BenchmarkSnapshot extends BenchmarkAggregate {
+	traces: BenchmarkTrace[];
+	total: number;
 }
 
 interface EditRun {
@@ -158,10 +164,16 @@ function emptySnapshot(): BenchmarkSnapshot {
 	};
 }
 
-function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
+/** A job directory's parsed `result.json`, or undefined before the adapter writes it. */
+function readResultFile<T>(jobDir: string): T | undefined {
 	const file = path.join(jobDir, "result.json");
-	if (!fs.existsSync(file)) return emptySnapshot();
-	const result: EditResult = JSON.parse(fs.readFileSync(file, "utf8"));
+	if (!fs.existsSync(file)) return undefined;
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
+	const result = readResultFile<EditResult>(jobDir);
+	if (result === undefined) return emptySnapshot();
 	const traces: BenchmarkTrace[] = [];
 	let tokIn = 0;
 	let tokOut = 0;
@@ -253,9 +265,8 @@ function readSnapcompactSnapshot(jobDir: string): BenchmarkSnapshot {
 }
 
 function readScopeSnapshot(jobDir: string): BenchmarkSnapshot {
-	const file = path.join(jobDir, "result.json");
-	if (!fs.existsSync(file)) return emptySnapshot();
-	const result: ScopeResult = JSON.parse(fs.readFileSync(file, "utf8"));
+	const result = readResultFile<ScopeResult>(jobDir);
+	if (result === undefined) return emptySnapshot();
 	const traces = result.runs.map((run): BenchmarkTrace => ({
 		name: `${run.task}__${run.attempt}`,
 		task: run.task,

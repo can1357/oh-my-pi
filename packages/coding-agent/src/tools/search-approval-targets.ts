@@ -2,6 +2,8 @@
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
+import { shortenPath } from "../utils/render-utils";
+import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
@@ -13,6 +15,23 @@ export const APPROVAL_ROOT_DELIMITERS = /[;,\s]+/;
 export function approvalRootCandidates(rawRoot: string): string[] {
 	const parts = rawRoot.split(APPROVAL_ROOT_DELIMITERS).filter(part => part.length > 0);
 	return parts.length <= 1 ? [rawRoot] : [rawRoot, ...parts];
+}
+
+/**
+ * Approval prompt rows for a search call: `match` (what it looks for, e.g. the grep pattern) when the
+ * tool takes one, then the roots it searches as given — the cwd when none are — so the prompt names
+ * what an approval covers.
+ */
+export function searchApprovalDetails(
+	cwd: string,
+	roots: readonly string[],
+	match?: { label: string; value: unknown },
+): string[] {
+	const given = roots.map(root => root.trim()).filter(root => root.length > 0);
+	const where = `Path: ${truncateForPrompt(given.length > 0 ? given.join("; ") : shortenPath(cwd))}`;
+	if (!match) return [where];
+	const value = typeof match.value === "string" ? truncateForPrompt(match.value) : "(missing)";
+	return [`${match.label}: ${value}`, where];
 }
 
 /**

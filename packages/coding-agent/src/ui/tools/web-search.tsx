@@ -9,7 +9,7 @@
  * with Query / Answer / Sources / Metadata sections; plain-text results as a
  * `Response` tree.
  */
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatCompactAge, sanitizeText } from "@oh-my-pi/pi-utils";
 import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../../utils/render-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
@@ -128,15 +128,7 @@ export function providerName(provider: string | undefined): string {
 /** A source's age: `5m`, `3h`, `2d`, `1w`, `4mo`, `2y`; none when fresh. */
 export function formatAge(seconds: number | undefined): string | undefined {
 	if (!seconds || seconds < 60) return undefined;
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) return `${minutes}m`;
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return `${hours}h`;
-	const days = Math.floor(hours / 24);
-	if (days < 7) return `${days}d`;
-	if (days < 30) return `${Math.floor(days / 7)}w`;
-	if (days < 365) return `${Math.floor(days / 30)}mo`;
-	return `${Math.floor(days / 365)}y`;
+	return formatCompactAge(seconds);
 }
 
 function domainOf(url: string): string {

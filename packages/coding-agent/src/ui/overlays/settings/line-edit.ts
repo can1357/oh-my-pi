@@ -84,3 +84,15 @@ export function editLine(line: LineState, key: KeyEvent): LineState | undefined 
 	if (typed === undefined || typed === "" || /[\x00-\x1f\x7f]/.test(typed)) return undefined;
 	return { text: text.slice(0, cursor) + typed + text.slice(cursor), cursor: cursor + typed.length };
 }
+
+/**
+ * `key` applied to a type-to-search field; `undefined` when it is not a line edit or would only pad an empty
+ * query (Backspace, a leading space), so a list's own bindings get those keys.
+ */
+export function editSearchLine(line: LineState, key: KeyEvent): LineState | undefined {
+	if (line.text.length === 0) {
+		if (key.id === "backspace") return undefined;
+		if (key.text !== undefined && key.text.trim().length === 0) return undefined;
+	}
+	return editLine(line, key);
+}

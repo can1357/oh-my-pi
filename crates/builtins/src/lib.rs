@@ -21,6 +21,8 @@ mod host;
 #[cfg(unix)]
 pub use host::read_process_umask;
 mod openfile;
+/// The out-of-memory killer's choice between an agent host and its children.
+pub mod oom;
 /// The embedding application's speech synthesizer, as `say` reaches it.
 mod speech;
 #[cfg(feature = "util.perl")]
@@ -215,6 +217,9 @@ mod pkill;
 /// Shared process-matching engine behind `pgrep`, `pkill`, and `pidwait`.
 #[cfg(feature = "util.proc-match")]
 mod proc_match;
+/// The POSIX ERE pattern dialect of the process-matching engine.
+#[cfg(feature = "util.proc-match")]
+mod proc_pattern;
 /// Process selector lists shared by `ps` and the process-matching engine.
 #[cfg(any(feature = "util.ps", feature = "util.proc-match"))]
 mod proc_select;

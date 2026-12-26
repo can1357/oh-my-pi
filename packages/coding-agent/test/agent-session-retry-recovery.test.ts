@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { setTimeout as abortableDelay } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -20,6 +22,8 @@ const SOCKET_CLOSE_MID_STREAM =
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
 const CODEX_STEER_REJECTION =
 	"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
+const CODEX_UPSTREAM_TRUNCATION =
+	"Codex error event: upstream stream ended before a completion event; this turn may be incomplete (code=upstream_stream_truncated)";
 const CREDENTIAL_NOTE = "rate-limited; switched account; retried";
 
 function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
@@ -73,7 +77,8 @@ describe("AgentSession retry recovery", () => {
 	 * to the session model, and a virtual scheduler clock; collects `auto_retry_end` events.
 	 */
 	function start(options: SessionOptions & { retry?: Record<string, unknown> } = {}) {
-		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const sessionManager =
+			options.sessionManager ?? SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
 		harness.defer(() => sessionManager.close());
 		const created = harness.create({
 			...options,
@@ -89,7 +94,7 @@ describe("AgentSession retry recovery", () => {
 			},
 			agent: { getApiKey: model => harness.registry.resolver(model, created.agent.sessionId) },
 		});
-		mockSchedulerWaitWithClock();
+		const schedulerWait = mockSchedulerWaitWithClock();
 		const retryEndEvents: AutoRetryEndEvent[] = [];
 		created.session.subscribe(event => {
 			if (event.type === "auto_retry_end") retryEndEvents.push(event);
@@ -99,7 +104,19 @@ describe("AgentSession retry recovery", () => {
 			await created.session.waitForIdle();
 			await sessionManager.flush();
 		};
-		return { ...created, sessionManager, retryEndEvents, prompt };
+		/** Holds the retry's scheduled continuation (its 1 ms dispatch delay) until `release()`. */
+		const holdRetryContinuation = () => {
+			const held = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const advanceClock = schedulerWait.getMockImplementation()!;
+			schedulerWait.mockImplementation(async (delayMs, options) => {
+				if (delayMs !== 1) return advanceClock(delayMs, options);
+				held.resolve();
+				await gate.promise;
+			});
+			return { held: held.promise, release: () => gate.resolve() };
+		};
+		return { ...created, sessionManager, retryEndEvents, prompt, schedulerWait, holdRetryContinuation };
 	}
 
 	it("waitForIdle waits for retry recovery event delivery", async () => {
@@ -239,6 +256,184 @@ describe("AgentSession retry recovery", () => {
 		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "resumed on request" }] });
 	});
 
+	it("an abort during a recovered retry's slow end delivery neither hangs nor ends the retry twice", async () => {
+		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const endReached = Promise.withResolvers<void>();
+		const releaseHandler = Promise.withResolvers<void>();
+		const extensionRunner = await harness.extensions(pi => {
+			pi.on("auto_retry_end", async () => {
+				endReached.resolve();
+				await releaseHandler.promise;
+			});
+		}, sessionManager);
+		const { session, agent, retryEndEvents, prompt } = start({
+			sessionManager,
+			extensionRunner,
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["recovered"] },
+					{ content: ["answered the next prompt"] },
+				],
+			},
+		});
+		try {
+			const recoveringPrompt = session.prompt("Recover, then get interrupted while observers hear about it");
+			await endReached.promise;
+			// The extension still holds the success end; abort must not wait for it or cancel the closed retry.
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await recoveringPrompt;
+			expect(retryEndEvents.splice(0)).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+
+			await prompt("Ask a new question");
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				content: [{ type: "text", text: "answered the next prompt" }],
+			});
+			expect(retryEndEvents).toEqual([]);
+		} finally {
+			releaseHandler.resolve();
+		}
+	});
+
+	it("an abort while a recovered retry records its result ends the retry once, as recovered", async () => {
+		const { session, sessionManager, retryEndEvents } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered"] }] },
+		});
+		const rewriteStarted = Promise.withResolvers<void>();
+		const resumeRewrite = Promise.withResolvers<void>();
+		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			rewriteStarted.resolve();
+			await resumeRewrite.promise;
+			await rewriteEntries();
+		});
+		const recoveringPrompt = session.prompt("Recover, then get interrupted while the recovery is recorded");
+		await rewriteStarted.promise;
+		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+		// Let abort reach its retry cleanup while the recovered retry is still being recorded.
+		const nextImmediate = Promise.withResolvers<void>();
+		setImmediate(nextImmediate.resolve);
+		await nextImmediate.promise;
+		resumeRewrite.resolve();
+		await aborting;
+		await recoveringPrompt;
+		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+	});
+
+	it("ends a retry cancelled on its own while the continuation is queued, without dispatching it", async () => {
+		const { session, agent, mock, retryEndEvents, prompt, holdRetryContinuation } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["answered the next prompt"] }] },
+		});
+		const continuation = holdRetryContinuation();
+		const retrying = session.prompt("Cancel the queued retry");
+		await continuation.held;
+		session.abortRetry();
+		continuation.release();
+		await retrying;
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+
+		await prompt("Ask a new question");
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			content: [{ type: "text", text: "answered the next prompt" }],
+		});
+		expect(retryEndEvents).toEqual([]);
+	});
+
+	it("ends a retry cancelled during its start notification without waiting or retrying", async () => {
+		const { session, mock, retryEndEvents, schedulerWait } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },
+		});
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") session.abortRetry();
+		});
+		await session.prompt("Cancel as the retry is announced");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		// No backoff was slept once the cancel arrived.
+		expect(schedulerWait.mock.calls.some(([delayMs]) => delayMs > 1)).toBe(false);
+		expect(retryEndEvents).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+	});
+
+	it("one cancel stops a retried request in flight and ends the retry", async () => {
+		const inFlight = Promise.withResolvers<void>();
+		const { session, agent, mock, retryEndEvents, prompt } = start({
+			retry: { "retry.maxRetries": 3 },
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					() => {
+						inFlight.resolve();
+						return { content: ["must not finish"], delayMs: 60_000 };
+					},
+					{ content: ["answered the next prompt"] },
+				],
+			},
+		});
+		const retrying = session.prompt("Cancel while the retried request is in flight");
+		await inFlight.promise;
+		session.abortRetry();
+		await retrying;
+		await session.waitForIdle();
+		expect(session.isStreaming).toBe(false);
+		expect(mock.calls).toHaveLength(2);
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+
+		await prompt("Ask a new question");
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			content: [{ type: "text", text: "answered the next prompt" }],
+		});
+		expect(retryEndEvents).toEqual([]);
+	});
+
+	it.each(["before dispatch", "in flight"])("ends a retry cancelled %s before the next prompt", async phase => {
+		const retryReady = Promise.withResolvers<void>();
+		const inFlightResponse = () => {
+			retryReady.resolve();
+			return { content: ["cancelled retry"], delayMs: 60_000 };
+		};
+		const beforeDispatch = phase === "before dispatch";
+		const { session, agent, mock, retryEndEvents, prompt, schedulerWait } = start({
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					...(beforeDispatch ? [] : [inFlightResponse]),
+					{ content: ["answered the next prompt"] },
+				],
+			},
+		});
+		if (beforeDispatch) {
+			const advanceClock = schedulerWait.getMockImplementation()!;
+			schedulerWait.mockImplementation((delayMs, options) => {
+				// Hold the scheduled continuation after the retry backoff has elapsed.
+				if (delayMs !== 1) return advanceClock(delayMs, options);
+				retryReady.resolve();
+				return abortableDelay(60_000, undefined, options);
+			});
+		}
+		const interruptedPrompt = session.prompt("Cancel while the provider is retrying");
+		await retryReady.promise;
+		expect(mock.calls).toHaveLength(beforeDispatch ? 1 : 2);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await interruptedPrompt;
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+
+		await prompt("Ask a new question");
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			content: [{ type: "text", text: "answered the next prompt" }],
+		});
+		expect(retryEndEvents).toEqual([]);
+	});
+
 	it("collapses exhausted retries into one terminal error naming the spent budget", async () => {
 		const { sessionManager, mock, retryEndEvents, prompt } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { throw: RETRIABLE_SERVER_ERROR }] },
@@ -273,12 +468,19 @@ describe("AgentSession retry recovery", () => {
 	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
+	// The Codex provider classifies the in-band truncation frame as transient.
+	const truncation = (content?: MockResponse["content"]): MockResponse => ({
+		content,
+		stopReason: "error",
+		errorMessage: CODEX_UPSTREAM_TRUNCATION,
+		errorId: AIError.create(AIError.Flag.Transient),
+	});
 	type Route = "primary" | "fallback";
 
-	// A transport drop or Codex steering rejection after streamed reasoning says nothing about
-	// model health, so the first attempt replays the primary; the chain applies once that
-	// same-model retry is spent or unavailable (`maxRetries: 0`). A drop with no streamed
-	// progress switches routes immediately.
+	// A transport drop, gateway truncation, or Codex steering rejection after streamed reasoning
+	// says nothing about model health, so the first attempt replays the primary; the chain
+	// applies once that same-model retry is spent or unavailable (`maxRetries: 0`). A drop with
+	// no streamed progress switches routes immediately.
 	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
 		["second socket drop falls through to the chain", sonnetToGpt, [drop, drop], 2, ["primary", "fallback"]],
@@ -286,6 +488,27 @@ describe("AgentSession retry recovery", () => {
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
 		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+		[
+			"Codex gateway truncation after reasoning retries the same model",
+			codex,
+			[truncation(thinking)],
+			2,
+			["primary"],
+		],
+		[
+			"second Codex gateway truncation falls through to the chain",
+			codex,
+			[truncation(thinking), truncation(thinking)],
+			2,
+			["primary", "fallback"],
+		],
+		[
+			"Codex gateway truncation with no streamed content falls back immediately",
+			codex,
+			[truncation()],
+			2,
+			["fallback"],
+		],
 	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,
@@ -341,6 +564,35 @@ describe("AgentSession retry recovery", () => {
 			isError: false,
 			...(retryRoutes.at(-1) === "fallback" && { text: expect.stringMatching(recoveredOn) }),
 		});
+	});
+
+	it("does not replay a Codex gateway truncation after visible text", async () => {
+		const routes = [codex.primary, codex.fallback].map(model => `${model.provider}/${model.id}`);
+		harness.auth.keys.setRuntime(codex.primary.provider, "primary-test-key");
+		const mock = createMockModel({
+			id: codex.primary.id,
+			provider: codex.primary.provider,
+			responses: [truncation(["The answer is"]), { content: ["replayed"] }],
+		});
+		const requestedModels: string[] = [];
+		const { sessionManager, prompt } = start({
+			model: codex.primary,
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				return mock.stream(model, context, options);
+			},
+			retry: {
+				"retry.maxRetries": 2,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [routes[1]] },
+			},
+		});
+		await prompt("Trigger a truncation after text");
+
+		expect(requestedModels).toEqual([routes[0]]);
+		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
+		expect(errors).toHaveLength(1);
+		expect(errors[0].content).toEqual([expect.objectContaining({ type: "text", text: "The answer is" })]);
 	});
 
 	const recovered = (note: string, model?: string): AssistantRetryRecovery => ({

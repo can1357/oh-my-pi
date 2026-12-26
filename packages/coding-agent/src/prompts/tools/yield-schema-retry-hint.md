@@ -1,0 +1,1 @@
+ Call yield again with the corrected shape — {% if remaining > 0 %}{{ remaining }} retry attempt(s) remain{% else %}this is the final retry{% endif %} before {% if strict %}the run is set to fail with a schema violation{% else %}the schema constraint is dropped{% endif %}.

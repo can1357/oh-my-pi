@@ -19,20 +19,14 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { keyLabel } from "../../../keys/hints";
 import { keyLabels } from "../../panels/common";
-import {
-	currentResults,
-	findBaselineMetric,
-	findBaselineRunNumber,
-	findBaselineSecondary,
-	formatElapsed,
-} from "../../../../autoresearch/results-data";
+import { currentResults, formatElapsed } from "../../../../autoresearch/results-data";
 import { type ExperimentResult, formatNum } from "../../../../autoresearch/tool-details";
 import {
 	type AutoresearchDashboardRuntime,
 	findBestResult,
 	modeStatus,
 	secondaryCell,
-	secondarySummary,
+	segmentSummary,
 	statusCounts,
 } from "../../../apps/autoresearch/model";
 
@@ -203,12 +197,7 @@ export function dashboardLines(
 		return [theme.fg("dim", "No experiments logged yet.")];
 	}
 
-	const current = currentResults(state.results, state.currentSegment);
-	const counts = statusCounts(current);
-	const baseline = findBaselineMetric(state.results, state.currentSegment);
-	const baselineRun = findBaselineRunNumber(state.results, state.currentSegment);
-	const baselineSecondary = findBaselineSecondary(state.results, state.currentSegment, state.secondaryMetrics);
-	const best = findBestResult(state);
+	const { current, counts, baseline, baselineRun, baselineSecondary, best, bestSecondary } = segmentSummary(state);
 	const lines = [
 		cut(
 			`Current segment: ${current.length} runs  ${counts.keep} kept  ${counts.discard} discarded  ${counts.crash} crashed  ${counts.checks_failed} checks_failed`,
@@ -232,17 +221,7 @@ export function dashboardLines(
 		}
 		if (state.confidence !== null) progress += `  conf ${state.confidence.toFixed(1)}x`;
 		lines.push(cut(progress));
-		const details = state.secondaryMetrics
-			.map(metric =>
-				secondarySummary(
-					metric.name,
-					best.result.metrics[metric.name],
-					baselineSecondary[metric.name],
-					metric.unit,
-				),
-			)
-			.filter(detail => detail !== null);
-		if (details.length > 0) lines.push(cut(`Secondary: ${details.join("  ")}`));
+		if (bestSecondary.length > 0) lines.push(cut(`Secondary: ${bestSecondary.join("  ")}`));
 	}
 
 	const secondary = state.secondaryMetrics.length;

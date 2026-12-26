@@ -73,7 +73,8 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   the ONNX provider: the per-model worker is `mlx-server.py` running from a pinned `mlx-lm` venv
   that omp installs under `~/.omp/agent/cache/tiny-mlx-runtime/` on first use (via `uv`, else
   `python3 -m venv` with Python ≥ 3.10). It downloads the model's pre-quantized 4-bit MLX export
-  (`mlxRepo` in the registry) into `~/.omp/agent/cache/tiny-models/mlx/` with per-byte progress,
+  (`mlxRepo` in the registry) into `~/.omp/agent/cache/tiny-models/mlx/` with per-byte progress
+  (both directories sit under `$XDG_CACHE_HOME/omp/cache/` instead when XDG caching is enabled),
   loads it with `mlx_lm.load`, and speaks the exact protocol the ONNX worker speaks, so titles,
   memory completions, and local typed judgments use the same backend. Inference runs in the
   Python worker. `PI_TINY_DTYPE` is ignored by MLX. If the venv bootstrap fails (no Python,
@@ -132,7 +133,7 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
 | LFM2.5-350M        | 292MB |     166 / 266ms |      4/30 | Aggressively terse, often a one-word label      |
 
 **Shipped local options**: `lfm2.5-230m`, `lfm2.5-350m`, `falcon-h1-90m`.
-When `modelRoles.tiny` is unset, title generation resolves its built-in online role path; no local weights are downloaded automatically. A local primary is an explicit no-billing boundary: if its worker fails or returns no title, the session stays untitled instead of falling through to an online model. The default download for a bare `omp tiny-models` command is `lfm2.5-230m`.
+When `modelRoles.tiny` is unset, title generation resolves its built-in online role path; no local weights are downloaded automatically. A local primary is an explicit no-billing boundary: if its worker fails or returns no title, the session stays untitled instead of falling through to an online model. `display.stepSummaries` captions follow the same rule: a failing local primary leaves the step uncaptioned and sends no step text online. The default download for a bare `omp tiny-models` command is `lfm2.5-230m`.
 
 ## Task 2: Mnemopi memory (`modelRoles.memory`)
 
@@ -225,9 +226,12 @@ Use these canonical catalog model ids:
 | `local/whisper-large-v3-turbo`     | `onnx-community/whisper-large-v3-turbo`                                           | transformers.js q4  | ~600 MB  | Whisper large-v3-turbo, 99 languages       |
 | `local/fluid-speech-pro`           | `FluidVoice-Labs/fluid-speech-pro-onnx`                                           | sherpa-onnx int8    | ~800 MB  | Default; 25 European languages             |
 | `local/parakeet-tdt-0.6b-v2`       | `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`                           | sherpa-onnx int8    | ~650 MB  | Most accurate English option               |
+| `local/gigaam-multilingual-v2`     | `mercxry/sherpa-onnx-gigaam-multilingual-v2-e2e-int8` (pinned revision)           | sherpa-onnx int8    | ~800 MB  | 21 languages incl. Russian, Kazakh, Tatar  |
 | `local/nemotron-streaming-en-0.6b` | `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25` | sherpa-onnx int8    | ~630 MB  | Native streaming; English only             |
 
-The transformers.js Whisper models read `providers.tinyModelDevice` / `PI_TINY_DEVICE` and `providers.tinyModelDtype` / `PI_TINY_DTYPE`; the default precision comes from each speech model's spec, not the text models' q4 default. Phonon runs on CPU through omp-natives and ignores these settings. MLX is a text-model backend, so selecting it leaves speech inference on CPU. Fluid Speech Pro, Parakeet, and Nemotron use their shipped sherpa-onnx int8 files on CPU. Keep `stt.language`, `stt.submitTrigger`, `tts.localVoice`, and the other speech/live settings for behavior; only model selection moved into roles.
+The transformers.js Whisper models read `providers.tinyModelDevice` / `PI_TINY_DEVICE` and `providers.tinyModelDtype` / `PI_TINY_DTYPE`; the default precision comes from each speech model's spec, not the text models' q4 default. Phonon runs on CPU through omp-natives and ignores these settings. MLX is a text-model backend, so selecting it leaves speech inference on CPU. Fluid Speech Pro, Parakeet, GigaAM, and Nemotron use their shipped sherpa-onnx int8 files on CPU. Keep `stt.language`, `stt.submitTrigger`, `tts.localVoice`, and the other speech/live settings for behavior; only model selection moved into roles.
+
+GigaAM Multilingual v2 always detects the language itself: `stt.language` has no effect on it. It accepts at most 30 s of audio per pass, so longer utterances and recordings are decoded in consecutive windows of up to 30 s, each cut at the quietest moment in its last 5 s.
 
 Every model except Nemotron decodes whole utterances. During live dictation, Silero VAD (`istupakov/silero-vad-onnx`, ~2 MB, fetched with the model) splits the recording at pauses of 0.5 s or more. Each utterance is padded with 240 ms before and 120 ms after, decoded once, and committed; the utterance in progress is re-decoded for the live preview. The detector force-splits an utterance that runs past 20 s. Silero does not count singing as speech, so if it detects no speech in the whole recording, the recording is transcribed in one pass when you stop, in 20 s windows. Windows quieter than about −50 dBFS are skipped.
 

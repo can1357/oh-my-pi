@@ -4,7 +4,7 @@ import { readLines, TempDir } from "@oh-my-pi/pi-utils";
 
 describe("set_event_filter over RPC", () => {
 	test("rejects invalid replacements atomically and echoes projection resets in v1 and v2", async () => {
-		const dir = TempDir.createSync("@omp-rpc-filter-");
+		const dir = TempDir.createSync("omp-rpc-filter-");
 		const model = "claude-sonnet-4-5";
 		const sse = [
 			{

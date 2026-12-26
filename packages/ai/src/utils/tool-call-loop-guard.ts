@@ -136,6 +136,7 @@ export class ToolCallLoopGuard {
 	#lastNormalizedHash: string | undefined;
 	#lastAssistantText: string | undefined;
 	#unresolvedCount = 0;
+	#noopPollCount = 0;
 
 	/** Keeps transport-specific exemption policy outside the shared repetition detector. */
 	constructor(options: ToolCallLoopGuardOptions) {
@@ -151,6 +152,11 @@ export class ToolCallLoopGuard {
 		return alias !== undefined && this.#exemptTools.has(alias);
 	}
 
+	/** A poll flagged `noop` is an ordinary call even when its tool is exempt; a turn made only of them is counted by the empty-poll streak instead. */
+	#isExemptCall(call: ToolCall, toolResults: readonly ToolResultMessage[]): boolean {
+		return this.#isExempt(call) && toolResults.find(result => result.toolCallId === call.id)?.noop !== true;
+	}
+
 	/** Records one completed turn and reports repetitions at or beyond the threshold. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
 		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
@@ -160,15 +166,31 @@ export class ToolCallLoopGuard {
 			this.#lastNormalizedHash = undefined;
 			this.#lastAssistantText = undefined;
 			this.#unresolvedCount = 0;
+			this.#noopPollCount = 0;
 			return null;
 		}
+		// An exempt poll its tool flagged `noop` (a wait with nothing to wait
+		// for) is transparent to the repetition streaks below — alternating one
+		// with a repeated call hides neither loop — but a run of them is its own
+		// loop, reported once the streak reaches the threshold.
+		const emptyPoll = toolCalls.every(
+			tc => this.#isExempt(tc) && turn.toolResults.find(result => result.toolCallId === tc.id)?.noop === true,
+		);
+		if (emptyPoll) {
+			this.#noopPollCount++;
+			if (this.#noopPollCount >= this.#threshold) {
+				return this.#detection("repeated_tool_call", toolCalls[0]!, this.#noopPollCount, turn);
+			}
+			return null;
+		}
+		this.#noopPollCount = 0;
 		const unresolvedIds = turn.unresolvedToolCallIds;
 		if (unresolvedIds !== undefined && toolCalls.every(tc => unresolvedIds.includes(tc.id))) {
 			// Nothing ran, so no state changed: varying the missing name or its
 			// arguments is still no progress. Exemptions cover real polling
 			// tools; a call that resolved to nothing polls nothing.
 			this.#unresolvedCount++;
-		} else if (toolCalls.every(tc => this.#isExempt(tc))) {
+		} else if (toolCalls.every(tc => this.#isExemptCall(tc, turn.toolResults))) {
 			// An exempt poll its tool flagged useless (a wait that elapsed or found
 			// nothing to wait for) is skipped, so alternating it with a repeated call
 			// cannot hide the loop. Any other exempt turn, failures included, may have
@@ -224,7 +246,7 @@ export class ToolCallLoopGuard {
 			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
 		}
 		if (this.#count < this.#threshold) return null;
-		const reportCall = toolCalls.find(tc => !this.#isExempt(tc)) ?? toolCalls[0]!;
+		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
 		return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
 	}
 

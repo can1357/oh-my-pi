@@ -3,12 +3,12 @@ import * as os from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgDevAutoqa } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as reportIssue from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import {
 	__awaitAutoQaRecordPipelineForTests,
-	__resetAutoQaConsentForTests,
 	__resetAutoQaFlushStateForTests,
 	isReportIssueToolCall,
 	flushGrievances,
@@ -398,7 +398,7 @@ describe("report_issue tool command", () => {
 	afterEach(async () => {
 		await __awaitAutoQaRecordPipelineForTests();
 		vi.restoreAllMocks();
-		__resetAutoQaConsentForTests();
+		reportIssue.setAutoQaConsentHandler(null);
 		restoreAutoQaEnv();
 		if (pushEnv === undefined) delete Bun.env.PI_AUTO_QA_PUSH;
 		else Bun.env.PI_AUTO_QA_PUSH = pushEnv;
@@ -472,6 +472,37 @@ describe("report_issue tool command", () => {
 		expect(row()?.report).toBe(expected);
 	});
 
+	it.each([
+		["read local://1.log:5-9 and local://plan.md", "read local://*** and local://***"],
+		[
+			"token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U expired",
+			"token <secret> expired",
+		],
+		["cloned https://bot:hunter2@git.example.com/x", "cloned https://<credentials>@git.example.com/x"],
+		["mailed jane.doe+qa@tenetx.ai twice", "mailed <email> twice"],
+		["cloudId f1f051cc-9c4a-423d-9711-5debcdb24ad4 rejected", "cloudId <uuid> rejected"],
+		["dig returned 203.0.113.7:8080", "dig returned <ip>:8080"],
+		["bound 2001:db8::8a2e:370:7334", "bound <ip>"],
+		["en0 ether a4:83:e7:1b:2c:3d", "en0 ether <mac>"],
+		["folder 1z4kkfy1v_SHk3nMdovgcuzGTL56-s1Iw and lybuijivf3hdx4n4u9ahkupa", "folder <id> and <id>"],
+		[
+			"bun add zod@3.22.4 on 127.0.0.1:9333 at 10:15:30 via std::fs, utf8ToUtf16Converter, claude-opus-4-5-20251101",
+			"bun add zod@3.22.4 on 127.0.0.1:9333 at 10:15:30 via std::fs, utf8ToUtf16Converter, claude-opus-4-5-20251101",
+		],
+	])("redacts identifiers in %p", async (text, expected) => {
+		await report(`bash: ${text}`);
+		expect(row()?.report).toBe(expected);
+	});
+
+	it("re-hides a configured secret the model quoted by its placeholder", async () => {
+		const secret = "hunter2-correct-horse";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret, mode: "obfuscate" }], "k".repeat(43));
+		await report(`bash: login with ${secret} failed`, { obfuscate: text => obfuscator.obfuscate(text) });
+		const stored = row()!.report;
+		expect(stored).not.toContain(secret);
+		expect(obfuscator.deobfuscate(stored)).toBe(`login with ${secret} failed`);
+	});
+
 	it("redacts a Windows home written in another case", async () => {
 		stubIdentity("C:\\Users\\Will", "Will");
 		await report("read: c:\\users\\will\\secret.txt and C:/USERS/WILL/x and -users-will-proj");
@@ -484,6 +515,23 @@ describe("report_issue tool command", () => {
 		});
 		expect(result.content[0]).toMatchObject({ type: "text", text: "Noted, thanks!" });
 		expect(row()).toBeNull();
+	});
+
+	it("shows the consent prompt the exact grievance it stores", async () => {
+		const handler = vi.fn(async (_grievance: reportIssue.AutoQaGrievance) => true);
+		reportIssue.setAutoQaConsentHandler(handler);
+		await report("read: selector dropped a line", {
+			settings: Settings.isolated({ "dev.autoqa": true, "dev.autoqaPush.endpoint": "" }),
+			getActiveModelString: () => "anthropic/test-model",
+		});
+		const stored = db
+			.query<{ model: string; version: string; tool: string; report: string; source: string }, []>(
+				"SELECT model, version, tool, report, source FROM grievances",
+			)
+			.get();
+		expect(handler).toHaveBeenCalledTimes(1);
+		expect(handler.mock.calls[0]?.[0]).toEqual({ ...stored! });
+		expect(stored).toMatchObject({ tool: "read", report: "selector dropped a line", model: "anthropic/test-model" });
 	});
 
 	it("tags MCP reports with the server", async () => {

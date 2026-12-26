@@ -8,12 +8,12 @@ import {
 import type { MarketplaceManager } from "../extensibility/plugins/marketplace/manager";
 import type { InteractiveModeContext } from "../modes/types";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
-import { subcommands, thenClear } from "./helpers/spec-handlers";
+import { clearThen, subcommands } from "./helpers/spec-handlers";
 import { parseMarketplaceInstallArgs, parsePluginScopeArgs } from "./marketplace-install-parser";
 import type { SlashCommandSpec } from "./types";
 
 // Lazy loaders: keep marketplace/plugin/MCP-controller modules off interactive-mode startup
-// until the user actually invokes `/marketplace`, `/plugins`, or `/reload-plugins`.
+// until the user actually invokes `/marketplace`, `/plugins`, or `/reload keep`.
 async function loadMarketplaceHelper() {
 	return await import("./helpers/marketplace-manager");
 }
@@ -25,8 +25,7 @@ async function loadPluginManager() {
  * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
  * caches, rediscover skills, file slash commands, and task agents, reset the
  * capability cache, and reconnect MCP servers (rebinding the session's MCP
- * tools). Shared by `/reload-plugins`'s TUI handler and the `handle`-adapter's
- * `reloadPlugins` hook so both honor the command's documented reload scope.
+ * tools). Backs the TUI runtime's `reloadPlugins` hook (`/reload`, `/plugins`).
  * Extension hooks, tools, and modules are bound once at session creation and
  * are not rebuilt here; changing them requires restarting omp.
  */
@@ -71,7 +70,7 @@ interface MarketplaceIo {
 	tui: boolean;
 	output: (text: string) => Promise<void> | void;
 	/** Reload plugin state after install, uninstall, or upgrade (ACP only). */
-	reload?: () => Promise<void>;
+	reload?: () => Promise<void> | undefined;
 }
 
 /** Run one `/marketplace` subcommand; returns false when it was rejected (the reason is already reported). */
@@ -248,14 +247,18 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 			}
 			try {
 				const { createMarketplaceManager } = await loadMarketplaceHelper();
-				const io: MarketplaceIo = { tui: false, output: runtime.output, reload: runtime.reloadPlugins };
+				const io: MarketplaceIo = {
+					tui: false,
+					output: text => runtime.output(text),
+					reload: () => runtime.reloadPlugins?.(),
+				};
 				const ok = await runMarketplaceVerb(verb, rest, await createMarketplaceManager(runtime), io);
 				if (!ok) return commandConsumed({ failed: true });
 			} catch (err) {
 				return usage(`Marketplace error: ${errorMessage(err)}`, runtime);
 			}
 		},
-		handleTui: thenClear(async (ctx, command) => {
+		handleTui: clearThen(async (ctx, command) => {
 			const [verb = "", ...restTokens] = command.args.trim().split(/\s+/);
 			const rest = restTokens.join(" ").trim();
 			// Bare /marketplace or /marketplace install → interactive browser.
@@ -354,23 +357,5 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				return usage(`Plugin error: ${errorMessage(err)}`, runtime);
 			}
 		},
-	},
-	{
-		name: "reload-plugins",
-		icon: "restart",
-		description: "Reload plugin skills, commands, agents, and MCP (restart for extension hooks/tools)",
-		acpDescription: "Reload plugin skills and commands (restart for extension hooks/tools)",
-		handle: async (_command, runtime) => {
-			await runtime.reloadPlugins();
-			await runtime.output(
-				"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
-			);
-		},
-		handleTui: thenClear(async ctx => {
-			await reloadTuiPluginState(ctx);
-			ctx.showStatus(
-				"Reloaded skills, slash commands, task agents, and MCP servers. Extension hooks and tools are unchanged; restart omp to apply their changes.",
-			);
-		}),
 	},
 ];

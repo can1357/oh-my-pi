@@ -39,6 +39,7 @@ import toolCommandDescriptionCutPrompt from "../prompts/system/tool-command-desc
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import { resolveToolTier, type ToolTier } from "./approval";
 import type { Tool } from "./index";
+import { type MCPCommand, mcpCommands, mcpCommandTools, renderMCPCommandSummary } from "./mcp-commands";
 import { renderError, ToolAbortError } from "./tool-errors";
 
 /**
@@ -135,6 +136,11 @@ export interface ToolCommandState {
 	readonly resolve?: (name: string) => Tool | undefined;
 	/** Optional execution-only decorator, such as the ACP permission gate. */
 	decorateExecution?(tool: Tool): Tool;
+	/**
+	 * Mounted MCP servers with more than this many tools present as one `mcp-<base>`
+	 * command each instead of per-tool commands; absent or `<= 0` disables grouping.
+	 */
+	readonly mcpNamespaceThreshold?: () => number;
 }
 
 /** Tool that hosts tool commands: mounted tools run as commands inside its shell. */
@@ -261,11 +267,64 @@ export function listToolCommands(state: ToolCommandState): Tool[] {
 	});
 }
 
-/** `{name, summary, dynamic}` triples for prompt templates and `/tools` display. */
+/** MCP commands over the mounted tools: servers with more than `mcpNamespaceThreshold` tools. */
+export function mountedMCPCommands(state: ToolCommandState): MCPCommand[] {
+	return mcpCommands(listToolCommands(state), state.mcpNamespaceThreshold?.() ?? 0);
+}
+
+/** A presented command: one mounted tool, or the MCP command standing for its server's tools. */
+type PresentedToolCommand = { readonly tool: Tool } | { readonly command: MCPCommand };
+
+/** Mounted tools in presentation order, each MCP command at the position of its first member. */
+function presentedToolCommands(state: ToolCommandState): PresentedToolCommand[] {
+	const tools = listToolCommands(state);
+	const commands = mcpCommands(tools, state.mcpNamespaceThreshold?.() ?? 0);
+	if (commands.length === 0) return tools.map(tool => ({ tool }));
+	const owners = new Map<string, MCPCommand>();
+	for (const command of commands) for (const tool of mcpCommandTools(command)) owners.set(tool.name, command);
+	const presented: PresentedToolCommand[] = [];
+	const placed = new Set<MCPCommand>();
+	for (const tool of tools) {
+		const command = owners.get(tool.name);
+		if (!command) presented.push({ tool });
+		else if (!placed.has(command)) {
+			placed.add(command);
+			presented.push({ command });
+		}
+	}
+	return presented;
+}
+
+/** Mounted tools outside every MCP command, in presentation order. */
+export function listUngroupedToolCommands(state: ToolCommandState): Tool[] {
+	return presentedToolCommands(state).flatMap(entry => ("tool" in entry ? [entry.tool] : []));
+}
+
+/** Catalog summary of an MCP command: third-party server names, so always sanitized and capped. */
+function mcpCommandCatalogSummary(command: MCPCommand): string {
+	return (
+		sanitizeCatalogSummary(renderMCPCommandSummary(command), TOOL_COMMAND_EXTERNAL_DESCRIPTION_CAP) || command.name
+	);
+}
+
+/** One-line summary of an MCP command's member tool as its help lists it. */
+export function mcpCommandMemberSummary(tool: Tool): string {
+	return promptCatalogSummary(tool, TOOL_COMMAND_EXTERNAL_DESCRIPTION_CAP);
+}
+
+/**
+ * `{name, summary, dynamic}` triples of the presented commands for prompt
+ * templates and `/tools` display: ungrouped mounted tools plus one entry per
+ * MCP command.
+ */
 export function toolCommandEntries(
 	state: ToolCommandState,
 ): Array<{ name: string; summary: string; dynamic: boolean }> {
-	return listToolCommands(state).map(tool => {
+	return presentedToolCommands(state).map(entry => {
+		if ("command" in entry) {
+			return { name: entry.command.name, summary: mcpCommandCatalogSummary(entry.command), dynamic: true };
+		}
+		const { tool } = entry;
 		// Built-ins are first-party; anything else carries third-party metadata. One
 		// boolean drives both the description cap and the flag callers present, so
 		// the two can never disagree about which summaries are untrusted.
@@ -293,7 +352,8 @@ export interface ToolCommandPromptDocs {
 /**
  * Place mounted tools under the configured prompt-doc policy and budgets.
  * A tool the policy does not inline, or whose help exceeds a cap, becomes a
- * catalog entry.
+ * catalog entry. An MCP command is always a catalog entry, in place of its
+ * member tools.
  */
 export function planToolCommandPromptDocs(
 	state: ToolCommandState,
@@ -304,7 +364,12 @@ export function planToolCommandPromptDocs(
 	const catalog = new Map<string, string>();
 	const inlineGlobs = compileInlineGlobs(inlinePatterns);
 	let used = 0;
-	for (const tool of listToolCommands(state)) {
+	for (const entry of presentedToolCommands(state)) {
+		if ("command" in entry) {
+			catalog.set(entry.command.name, mcpCommandCatalogSummary(entry.command));
+			continue;
+		}
+		const { tool } = entry;
 		const descriptionCap = state.builtInNames.has(tool.name) ? undefined : TOOL_COMMAND_EXTERNAL_DESCRIPTION_CAP;
 		if (shouldInlineToolCommand(state, tool, mode, inlineGlobs)) {
 			const section = renderHelpSection(tool, descriptionCap);
@@ -347,7 +412,7 @@ export function toolCommandDocsAll(
 	return renderToolCommandPromptDocs(planToolCommandPromptDocs(state, mode, inlinePatterns));
 }
 
-/** Help sections for selected mounted tools under the configured prompt-doc policy. */
+/** Help sections for selected ungrouped mounted tools under the configured prompt-doc policy. */
 export function toolCommandDocsFor(
 	state: ToolCommandState,
 	names: Iterable<string>,
@@ -356,10 +421,13 @@ export function toolCommandDocsFor(
 ): string {
 	const sections: string[] = [];
 	const inlineGlobs = compileInlineGlobs(inlinePatterns);
+	const grouped = new Set(
+		mountedMCPCommands(state).flatMap(command => mcpCommandTools(command).map(tool => tool.name)),
+	);
 	let used = 0;
 	for (const name of names) {
 		const tool = resolveMountedToolCommand(state, name);
-		if (!tool || !shouldInlineToolCommand(state, tool, mode, inlineGlobs)) continue;
+		if (!tool || grouped.has(name) || !shouldInlineToolCommand(state, tool, mode, inlineGlobs)) continue;
 		const descriptionCap = state.builtInNames.has(tool.name) ? undefined : TOOL_COMMAND_EXTERNAL_DESCRIPTION_CAP;
 		const section = renderHelpSection(tool, descriptionCap);
 		if (section.length > TOOL_COMMAND_DOCS_PER_TOOL_CAP || used + section.length > TOOL_COMMAND_DOCS_TOTAL_BUDGET)
@@ -448,10 +516,10 @@ export async function dispatchToolCommand(
 		} catch {
 			tier = undefined;
 		}
-		// PR creation renders only its operation and repository. Keep the body
-		// in the validated execution input, not a second copy in result details.
-		const renderArgs =
-			name === "github" && validated.op === "pr_create" ? { op: validated.op, repo: validated.repo } : validated;
+		// PR creation/update records every argument but the body, so multi-KB markdown
+		// stays only in the validated execution input, not a second copy in result details.
+		const isGithubPrWrite = name === "github" && (validated.op === "pr_create" || validated.op === "pr_update");
+		const renderArgs = isGithubPrWrite ? { ...validated, body: undefined } : validated;
 		dispatch = { ...dispatch, args: renderArgs, tier };
 		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) dispatch.readOnlyHint = true;
 		const innerOnUpdate: AgentToolUpdateCallback | undefined = onUpdate

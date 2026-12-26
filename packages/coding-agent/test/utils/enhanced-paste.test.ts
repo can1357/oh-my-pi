@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { EnhancedPasteController } from "@oh-my-pi/pi-coding-agent/utils/enhanced-paste";
 
 const OSC = "\x1b]5522;";
@@ -13,11 +14,13 @@ const PASTE_EVENT = b64("Paste event");
 function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } = {}) {
 	const writes: string[] = [];
 	const pasted: string[] = [];
+	const images: Promise<ImageContent | null>[] = [];
 	const controller = new EnhancedPasteController({
 		write: data => writes.push(data),
 		pasteText: text => pasted.push(`text:${text}`),
-		pasteImage: image => {
-			pasted.push(`image:${image.mimeType}:${image.data}`);
+		pasteImage: (image, mimeType) => {
+			pasted.push(`image:${mimeType}`);
+			images.push(image);
 		},
 		acceptsHtml: () => options.acceptsHtml ?? false,
 		pasteHtml: html => {
@@ -37,12 +40,12 @@ function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } =
 		handled.push(controller.handleInput(packet("type=read:status=DONE")));
 		return handled;
 	};
-	return { controller, writes, pasted, exchange };
+	return { controller, writes, pasted, images, exchange };
 }
 
 describe("EnhancedPasteController", () => {
-	it("requests image data from an OSC 5522 paste event and preserves chunk boundaries", () => {
-		const { controller, writes, pasted, exchange } = harness();
+	it("hands an image paste over as soon as it is chosen, its bytes once they are in", async () => {
+		const { controller, writes, pasted, images, exchange } = harness();
 		controller.enable();
 		expect(writes).toEqual(["\x1b[?5522h"]);
 
@@ -50,12 +53,22 @@ describe("EnhancedPasteController", () => {
 		const password = b64("secret123");
 		exchange(`:pw=${password}`, [[b64("text/plain")], [imageMime]]);
 		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${PASTE_EVENT}:mime=${imageMime}${BEL}`);
+		// Its chip can show while the data arrives.
+		expect(pasted).toEqual(["image:image/png"]);
 
 		exchange("", [
 			[imageMime, b64("image-")],
 			[imageMime, b64("bytes")],
 		]);
-		expect(pasted).toEqual([`image:image/png:${b64("image-bytes")}`]);
+		expect(await images[0]).toEqual({ type: "image", data: b64("image-bytes"), mimeType: "image/png" });
+	});
+
+	it("settles a handed-over image with none when its read fails", async () => {
+		const { controller, pasted, images, exchange } = harness();
+		exchange("", [[b64("image/png")]]);
+		controller.handleInput(packet("type=read:status=EIO"));
+		expect(await images[0]).toBeNull();
+		expect(pasted).toEqual(["image:image/png", "status:Enhanced paste failed: EIO"]);
 	});
 
 	it("falls back to text/plain and carries primary-selection location into the read request", () => {

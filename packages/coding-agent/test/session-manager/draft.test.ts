@@ -12,7 +12,7 @@ function unansweredSession(tempDir: TempDir): SessionManager {
 
 describe("SessionManager draft", () => {
 	it("is consumed once, and saving an empty string clears it", async () => {
-		using tempDir = TempDir.createSync("@pi-session-draft-");
+		using tempDir = TempDir.createSync("pi-session-draft-");
 		const session = unansweredSession(tempDir);
 		await session.saveDraft("stale");
 		await session.saveDraft("");
@@ -23,7 +23,7 @@ describe("SessionManager draft", () => {
 	});
 
 	it("forces the session onto disk and lives in the artifacts dir so dropSession cleans it", async () => {
-		using tempDir = TempDir.createSync("@pi-session-draft-");
+		using tempDir = TempDir.createSync("pi-session-draft-");
 		// Unanswered: without ensureOnDisk no session file exists and --resume could never reach the draft.
 		const session = unansweredSession(tempDir);
 		await session.saveDraft("queued for next time");

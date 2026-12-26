@@ -39,17 +39,24 @@ mod error;
 mod file;
 mod fs;
 mod metadata;
+pub mod msys;
 mod native;
 mod options;
 mod path;
+mod pool;
 mod provider;
 mod runtime;
 mod types;
 
+pub mod testing;
 #[cfg(test)]
 mod tests;
 
-pub use changes::{ChangeGuard, ChangeSink};
+pub use changes::{
+	ChangeCollector, ChangeGuard, ChangeSink, FileAccess, TouchDisposition, TouchRoute, TouchSplice,
+	canonical_host_path, change_path, decode_touch_path, report_filtered_touch, report_splice,
+	report_touch, report_touch_changes,
+};
 pub use dir::{DirEntry, ReadDir};
 pub use error::{
 	cancelled, crosses_devices, invalid_argument, is_a_directory, is_cancelled, no_provider,

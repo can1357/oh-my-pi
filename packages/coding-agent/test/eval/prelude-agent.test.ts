@@ -16,6 +16,11 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { loadPrelude, type PreludeBridge } from "../helpers/prelude-sandbox";
 
+/** Host side of the helpers' text writes, without a session to journal them. */
+async function writeText(file: string, text: string): Promise<void> {
+	await Bun.write(file, text);
+}
+
 /**
  * Runs the shipped JS prelude against a stubbed host bridge and returns an evaluator for prelude code
  * plus the bridge calls it made. Unknown bridge names fail loudly.
@@ -123,6 +128,115 @@ describe("eval js wait() timeout (issue #12549)", () => {
 		await expect(run(code)).rejects.toThrow(/do not mix both forms/);
 		expect(timeouts()).toEqual([]);
 	});
+
+	it("caches settled sibling results and failures before throwing TimeoutError for a running handle", async () => {
+		let nextId = 0;
+		let waitCalls = 0;
+		const { calls, run } = prelude({
+			__agent__: () => ({ id: `a-${++nextId}`, agent: "task" }),
+			__wait__: () => {
+				waitCalls++;
+				return {
+					items: [
+						{ kind: "agent", id: "a-1", status: "running" },
+						{ kind: "agent", id: "a-2", status: "completed", text: "fast-done" },
+						{ kind: "agent", id: "a-3", status: "failed", error: "boom" },
+						{ kind: "agent", id: "a-4", status: "cancelled", error: "stopped" },
+					],
+				};
+			},
+		});
+		const result = await run(`(async () => {
+			const slow = await agent("slow");
+			const fast = await agent("fast");
+			const failed = await agent("failed");
+			const cancelled = await agent("cancelled");
+			let timeoutName;
+			try {
+				await wait([slow, fast, failed, cancelled], { timeout: 0.05 });
+			} catch (error) {
+				timeoutName = error.name;
+			}
+			const cached = await wait([fast, failed, cancelled], { raiseErrors: false });
+			let singleError;
+			try {
+				await failed.wait();
+			} catch (error) {
+				singleError = error.message;
+			}
+			return {
+				timeoutName,
+				cached: [cached[0], cached[1].message, cached[2].message],
+				singleError,
+			};
+		})()`);
+		expect(result).toEqual({
+			timeoutName: "TimeoutError",
+			cached: ["fast-done", "boom", "stopped"],
+			singleError: "boom",
+		});
+		expect(waitCalls).toBe(1);
+		expect(calls.filter(call => call.name === "__wait__")).toHaveLength(1);
+	});
+
+	it("does not cache synthetic unresolved handle errors", async () => {
+		let waitCalls = 0;
+		const { run } = prelude({
+			__agent__: () => ({ id: "a-1", agent: "task" }),
+			__wait__: () => {
+				waitCalls++;
+				return waitCalls === 1
+					? {
+							items: [
+								{
+									kind: "agent",
+									id: "a-1",
+									status: "failed",
+									error: "unknown agent handle a-1",
+									unresolved: true,
+								},
+							],
+						}
+					: { items: [{ kind: "agent", id: "a-1", status: "completed", text: "recovered" }] };
+			},
+		});
+		const result = await run(`(async () => {
+			const handle = await agent("flaky");
+			const first = await wait([handle], { raiseErrors: false });
+			const second = await wait([handle]);
+			return { first: first[0].message, second };
+		})()`);
+		expect(result).toEqual({ first: "unknown agent handle a-1", second: ["recovered"] });
+		expect(waitCalls).toBe(2);
+	});
+
+	it("forwards raiseErrors: false and keeps per-handle failure snapshots alongside sibling results", async () => {
+		const { calls, run } = prelude({
+			__agent__: () => ({ id: "ok-1", agent: "task" }),
+			__wait__: () => ({
+				items: [
+					{ kind: "agent", id: "missing", status: "failed", error: "unknown agent handle missing" },
+					{ kind: "agent", id: "ok-1", status: "completed", text: "ok" },
+				],
+			}),
+		});
+		const result = await run(`(async () => {
+			const ok = await agent("ok");
+			const values = await wait(["missing", ok], { raiseErrors: false });
+			return [values[0].message, values[1]];
+		})()`);
+		expect(result).toEqual(["unknown agent handle missing", "ok"]);
+		expect(calls.at(-1)).toEqual({
+			name: "__wait__",
+			args: {
+				items: [
+					{ kind: "agent", id: "missing" },
+					{ kind: "agent", id: "ok-1" },
+				],
+				raiseErrors: false,
+			},
+		});
+	});
 });
 
 describe("eval js read() URI delegation", () => {
@@ -138,18 +252,29 @@ describe("eval js read() URI delegation", () => {
 		]);
 	});
 
+	it("rejects write() when the write tool reports a failed delivery", async () => {
+		const failed = "Failed: Lemmas is not running. ENOENT: no such file or directory";
+		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, isError: true }) });
+		sandbox.__omp_helpers__ = { hasRoot: () => false };
+
+		await expect(run(`write("agent://Lemmas", "resume")`)).rejects.toThrow(
+			`write() to agent://Lemmas failed: ${failed}`,
+		);
+	});
+
 	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
 		// Over the 50 KB a bare `:raw` read through the read tool inlines, with a line wider than any column cap.
 		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
 			"\n",
 		);
-		using tmp = TempDir.createSync("@eval-prelude-spill-");
+		using tmp = TempDir.createSync("eval-prelude-spill-");
 		await Bun.write(tmp.join("7.log"), largeSpill);
 		const { sandbox, calls, run } = prelude({});
 		sandbox.__omp_helpers__ = createHelpers({
 			cwd: () => process.cwd(),
 			env: new Map(),
 			localRoots: () => ({ local: tmp.path() }),
+			writeText,
 			emitStatus: () => {},
 		});
 
@@ -204,13 +329,14 @@ describe("eval js output() options (issue #17455)", () => {
 			cwd: () => tmp.path(),
 			env: new Map(),
 			localRoots: () => ({}),
+			writeText,
 			emitStatus: () => {},
 		});
 		return (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));
 	}
 
 	it("selects windows, queries JSON, and formats output", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-");
+		using tmp = TempDir.createSync("eval-prelude-output-");
 		const out = await outputPrelude(tmp);
 
 		expect(await out(`output("Scout", { offset: 3990, limit: 2 })`)).toBe(`${rows[3989]}\n${rows[3990]}`);
@@ -241,7 +367,7 @@ describe("eval js output() options (issue #17455)", () => {
 	});
 
 	it("keeps the previous-run banner while the agent streams a follow-up, but queries the published data", async () => {
-		using tmp = TempDir.createSync("@eval-prelude-output-superseded-");
+		using tmp = TempDir.createSync("eval-prelude-output-superseded-");
 		const out = await outputPrelude(tmp);
 		const registry = AgentRegistry.global();
 		for (const id of ["Scout", "Report"]) {

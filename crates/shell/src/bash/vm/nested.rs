@@ -22,12 +22,12 @@ use super::{
 	Cx, Kernel, builtins,
 	command::command_probe,
 	exec::{self, Flow, push_script},
-	imported_function, is_ident, probe,
+	exported_function_name, imported_function, is_ident, probe,
 	proc::{
 		Awaited, ExecState, Frame, FrameKind, PendingWrite, Probe, ProbeResult, ScriptKind, Stage,
 		Vproc,
 	},
-	startup_values,
+	shadowed_legacy_export, startup_values,
 	state::{self, Var},
 };
 use crate::bash::{
@@ -35,7 +35,7 @@ use crate::bash::{
 	fs::{Stat, StatKind},
 	host::EnvView,
 	ids::{Dialect, ModeId},
-	invocation::{self, Input, ShellArgs},
+	invocation::{Input, ShellArgs},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 };
 
@@ -98,10 +98,10 @@ pub fn start(
 		Err(err) => return reply(vp, 2, err.render(&argv[0]), err.status()),
 	};
 	if args.help {
-		return reply(vp, 1, invocation::help_text(&args.shell_name), 0);
+		return reply(vp, 1, args.help_text(), 0);
 	}
 	if args.version {
-		return reply(vp, 1, invocation::version_text(), 0);
+		return reply(vp, 1, args.version_text(), 0);
 	}
 	if args.pretty_print {
 		let diag = crate::bash::diag::Diag::Unsupported {
@@ -525,10 +525,10 @@ fn fresh_shell(
 	// The environment, as `Shell::create` imports it.
 	let mut foreign = Vec::new();
 	for (name, value) in env {
-		if let Some(func) = name
-			.strip_prefix(b"BASH_FUNC_")
-			.and_then(|n| n.strip_suffix(b"%%"))
-		{
+		if let Some(func) = exported_function_name(name) {
+			if shadowed_legacy_export(env, name, func) {
+				continue;
+			}
 			if let Some(rec) = imported_function(k, func, value) {
 				if let Record::Func { unit, .. } = &rec
 					&& let Some(unit) = k.engine.cached(unit)
@@ -585,7 +585,7 @@ fn fresh_shell(
 	let mut child =
 		Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(image), true);
 	child.rlimits.clone_from(&vp.rlimits);
-	child.lineage = vp.lineage;
+	child.lineage.clone_from(&vp.lineage);
 	child.source_snapshot.clone_from(&vp.source_snapshot);
 	// A new shell's options, then the invocation's.
 	state::reset_options(&mut k.root, cx.store, &mut child);

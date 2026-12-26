@@ -147,7 +147,12 @@ export class ModelDocument {
 				const node = this.nodes.get(op[1]);
 				if (!node) return "no node";
 				const text = (node.p.text as string | undefined) ?? "";
-				node.p.text = text.slice(0, op[2]) + op[4] + text.slice(op[2] + op[3]);
+				const [, , at, del, inserted] = op;
+				if (at + del > text.length) return `splice range ${at}+${del} is outside the text`;
+				// Offset `end` splits a pair when the code point starting one unit before it takes two units.
+				if ([at, at + del].some(end => (text.codePointAt(end - 1) ?? 0) > 0xffff))
+					return `splice range ${at}+${del} splits a surrogate pair`;
+				node.p.text = text.slice(0, at) + inserted + text.slice(at + del);
 				return undefined;
 			}
 			case "move": {
@@ -161,6 +166,7 @@ export class ModelDocument {
 				const old = this.nodes.get(node.parent)!;
 				old.c.splice(old.c.indexOf(id), 1);
 				node.parent = parentId;
+				this.settled.delete(id);
 				return this.#insert(parent, id, before);
 			}
 			case "del": {
@@ -263,11 +269,14 @@ const CAPABILITIES: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: null,
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: true,
 	emoji: { vs16Wide: false, bareFits: false },
 	styledUnderlines: false,
+	italics: true,
+	glyphs: false,
 };
 
 /** See the module docs. */
@@ -283,6 +292,8 @@ export class FakeTern implements TerminalDriver {
 	readonly blobs = new Map<string, Uint8Array>();
 	/** Raw APC strings written. */
 	readonly apc: string[] = [];
+	/** Frames still to lose in transit: each reaches the terminal corrupted, which reports it as Tern does and drops it. */
+	lose = 0;
 	#listeners = new Set<(event: InputEvent) => void>();
 	#inbox: InputEvent[] = [];
 	#chunks = new Map<string, { verb: string; params: Record<string, string>; body: string; count: number }>();
@@ -455,6 +466,11 @@ export class FakeTern implements TerminalDriver {
 				return;
 			}
 			case "f": {
+				if (this.lose > 0) {
+					this.lose--;
+					this.event({ ev: "error", msg: "malformed f body: control character (\\u0000-\\u001F) found" });
+					return;
+				}
 				const frame = JSON.parse(message.body) as TspFrame;
 				this.frames.push(frame);
 				const doc = this.docs.get(frame.sf);

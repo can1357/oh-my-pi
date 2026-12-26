@@ -41,6 +41,7 @@ function usageSession(
 		model: undefined,
 		getUsageReportingModelSelectors: () => [],
 		fetchUsageReports,
+		settings: Settings.isolated(),
 		modelRegistry: {
 			authStorage: {
 				credentials: { snapshot: () => ({ credentials }) },
@@ -85,6 +86,7 @@ const pickerSession = {
 		getAvailable: () => [],
 		getAll: () => [],
 		refreshIfStale: async () => false,
+		onCatalogLanded: () => () => {},
 	},
 };
 

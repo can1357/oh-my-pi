@@ -2,7 +2,8 @@
  * `status`: a one-row bar of `seg` children in a left and a right group.
  *
  * Each group is padded by a space on both ends and its segments are joined
- * by a dim `·`; the groups sit at the row's edges with at least one space
+ * by a separator (default a dim `·`) with a space either side; the groups
+ * sit at the row's edges with at least one space
  * between them (a lone group starts at the left edge).
  *
  * When the bar is wider than the row, the lowest-priority segment yields
@@ -20,8 +21,11 @@ export type StatusGroups = "both" | "left" | "right";
 
 /** How {@link statusRow} draws a bar. */
 export interface StatusRowOptions {
-	/** Styled separator glyph between segments of a group (default a dim `·`). */
-	readonly separator?: string;
+	/**
+	 * Styled separator glyph between segments of a group (default a dim `·`),
+	 * or one per group (of equal width); `""` joins segments with the spaces alone.
+	 */
+	readonly separator?: string | { readonly left: string; readonly right: string };
 	/** Groups to draw (default both). */
 	readonly groups?: StatusGroups;
 }
@@ -170,16 +174,17 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 export function statusRow(cx: PaintContext, segs: readonly UiNode[], options: StatusRowOptions = {}): StatusRow {
 	const width = cx.width;
 	const separator = options.separator ?? cx.theme.style("dim", "·");
-	const sepWidth = visibleWidth(separator);
+	const separators = typeof separator === "string" ? { left: separator, right: separator } : separator;
 	const { left, right, leftWidth, rightWidth } = fitStatus(cx, segs, {
-		separatorWidth: sepWidth,
+		separatorWidth: Math.max(visibleWidth(separators.left), visibleWidth(separators.right)),
 		...(options.groups ? { groups: options.groups } : {}),
 	});
 	if (left.length === 0 && right.length === 0) return { row: "", hits: [] };
 
 	const hits: Hit[] = [];
-	const group = (slots: readonly FittedSeg[], at: number): string => {
+	const group = (slots: readonly FittedSeg[], at: number, separator: string): string => {
 		if (slots.length === 0) return "";
+		const sepWidth = visibleWidth(separator);
 		let col = at + 1;
 		const parts: string[] = [];
 		for (const slot of slots) {
@@ -189,10 +194,12 @@ export function statusRow(cx: PaintContext, segs: readonly UiNode[], options: St
 		}
 		return ` ${parts.join(` ${separator} `)} \x1b[0m`;
 	};
-	const leftGroup = group(left, 0);
-	if (left.length === 0 || right.length === 0) return { row: leftGroup + group(right, leftWidth), hits };
+	const leftGroup = group(left, 0, separators.left);
+	if (left.length === 0 || right.length === 0) {
+		return { row: leftGroup + group(right, leftWidth, separators.right), hits };
+	}
 	const gap = Math.max(1, width - leftWidth - rightWidth);
-	return { row: leftGroup + spaces(gap) + group(right, leftWidth + gap), hits };
+	return { row: leftGroup + spaces(gap) + group(right, leftWidth + gap, separators.right), hits };
 }
 
 function paintStatus(node: UiNode, cx: PaintContext): Block {

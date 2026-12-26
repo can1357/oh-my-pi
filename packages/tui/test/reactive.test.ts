@@ -215,6 +215,65 @@ describe("reactive tracking", () => {
 		s.set(1);
 		expect(runs).toBe(1);
 	});
+	it("never runs a computation disposed by a source refresh while checking", () => {
+		const s = signal(0);
+		const t = signal(0);
+		let runs = 0;
+		let disposeOwner = () => {};
+		const source = computed(() => {
+			if (s() === 1) {
+				// Dirty the dependent (it also reads `t`), then dispose its owner —
+				// the For/Index shape: a structural rerun updates a reused signal and
+				// disposes the removed entry's computations.
+				t.set(5);
+				disposeOwner();
+			}
+			return s();
+		});
+		const derived = createRoot(disposeRoot => {
+			disposeOwner = disposeRoot;
+			return computed(() => {
+				runs++;
+				source();
+				return t() * 2;
+			});
+		});
+		derived();
+		s.set(1);
+		// The pull refreshes `source`, which dirties and disposes `derived`: the pull
+		// must return the last value, never a run of the dead computation.
+		expect(derived()).toBe(0);
+		expect(runs).toBe(1);
+	});
+
+	it("stops refreshing its remaining sources once a source refresh disposed it", () => {
+		const s = signal(0);
+		const u = signal(0);
+		let downstreamRuns = 0;
+		let disposeOwner = () => {};
+		const disposer = computed(() => {
+			if (s() === 1) disposeOwner();
+			return s();
+		});
+		const downstream = computed(() => {
+			downstreamRuns++;
+			return u();
+		});
+		const derived = createRoot(disposeRoot => {
+			disposeOwner = disposeRoot;
+			return computed(() => {
+				disposer();
+				return downstream();
+			});
+		});
+		derived();
+		s.set(1);
+		u.set(1);
+		// `disposer` disposes `derived` without dirtying it; the check must stop instead
+		// of refreshing `downstream` for a dead observer.
+		derived();
+		expect(downstreamRuns).toBe(1);
+	});
 });
 
 describe("reactive errors", () => {
@@ -269,5 +328,43 @@ describe("reactive errors", () => {
 			expect(after).toBe(2);
 			dispose();
 		});
+	});
+
+	it("does not rerun an effect whose own cleanup disposed its root", () => {
+		const count = signal(0);
+		let runs = 0;
+		createRoot(dispose =>
+			effect(() => {
+				count();
+				runs++;
+				onCleanup(dispose);
+			}),
+		);
+		count.set(1);
+		count.set(2);
+		expect(runs).toBe(1);
+	});
+
+	it("does not run an effect that its root's epoch read disposed", () => {
+		const tick = signal(0);
+		let runs = 0;
+		let disposeRoot = (): void => {};
+		createRoot(
+			dispose => {
+				disposeRoot = dispose;
+				effect(() => {
+					runs++;
+				});
+			},
+			() => {
+				const now = tick();
+				if (now === 1) disposeRoot();
+				return now;
+			},
+		);
+		expect(runs).toBe(1);
+		tick.set(1);
+		tick.set(2);
+		expect(runs).toBe(1);
 	});
 });

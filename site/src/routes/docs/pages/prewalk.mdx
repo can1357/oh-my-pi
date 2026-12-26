@@ -1,0 +1,189 @@
+---
+group: Models & accounts
+slug: prewalk
+title: Prewalk
+lede: Let a strong model plan a task and start it, then hand the rest to a faster, cheaper model.
+---
+
+Many tasks need their hard thinking up front: find the right files, understand the design, decide the approach. After that, the remaining edits are routine. Prewalk splits the task at that point. Your current model reads the code, writes a todo list, and makes the first edit. Then omp switches the session to a faster model, which works through the list.
+
+The handoff happens once per task and stays in the same session, so the faster model sees everything the planner did.
+
+Prewalk is different from [Plan mode](/docs/plan), where you approve a plan before any edit, and from fallbacks, which switch models only when one fails. Prewalk is off by default.
+
+## Try it on one task
+
+Before you send the task, run:
+
+```text
+/prewalk
+```
+
+omp confirms with the target model:
+
+```text
+Prewalk on: switching to openai/gpt-5-mini at the next edit/write (todo-gated).
+```
+
+Now send your prompt. The current model plans and writes its todo list. At its first file edit, omp switches models and tells you:
+
+```text
+Prewalk: switched to openai/gpt-5-mini after first edit call.
+```
+
+The target defaults to your `smol` role. To pick another target for this handoff, name a model, or a role with `@`:
+
+```text
+/prewalk openai/gpt-5-mini
+/prewalk @task
+```
+
+## When the handoff happens
+
+Two things must happen, in order:
+
+1. The planning model creates a todo list. omp nudges it to plan first.
+2. The planning model makes its first file edit or write.
+
+omp switches at the end of that step. Reading files, searching, and running commands do not trigger the handoff.
+
+After the switch, prewalk is used up. The session stays on the target model until you change it or run `/prewalk restart`.
+
+If you pick a model or thinking level yourself while the switch is in progress, your choice wins and omp reports **Prewalk: cancelled the switch …**.
+
+## Prewalk commands
+
+| Command | What it does |
+|---|---|
+| `/prewalk` | Arm a handoff from the current model to `prewalk.into`. |
+| `/prewalk <model-or-role>` | Arm a handoff to that target instead. |
+| `/prewalk restart` | After a handoff, return to the planning model (`prewalk.from`) and arm the handoff again. Use it before the next big task. |
+| `/prewalk restart <from> <into>` | The same, with a planning model and target for this one command. |
+| `/prewalk off` | Cancel a pending handoff. The current model does not change. |
+
+## Use prewalk for every session
+
+Turn on **Enable Prewalk** in `/settings` (**Model** tab), or set it from a shell:
+
+```sh
+omp config set prewalk.enabled true
+```
+
+Every new session then starts armed. To plan on one model and build on another, set both ends in `~/.omp/agent/config.yml`:
+
+```yaml
+prewalk:
+  enabled: true
+  from: "@slow"
+  into: "@default"
+```
+
+`/new` starts a fresh cycle: omp returns to the planning model and arms the handoff again. Resuming an old session does not re-arm it.
+
+For a single launch, use flags instead:
+
+| Flag | What it does |
+|---|---|
+| `--prewalk` | Arm prewalk for this session. |
+| `--prewalk-into <model-or-role>` | Arm prewalk with this target. |
+| `--no-prewalk` | Start without prewalk, even when `prewalk.enabled` is on. |
+
+## Let omp decide per task
+
+Not every task suits prewalk. A one-line fix has no planning phase worth handing off from, and a subtle concurrency bug needs the strong model the whole way. With `prewalk.auto`, omp judges each new task you send and arms the handoff only when the task fits.
+
+| `prewalk.auto` | What it does |
+|---|---|
+| `off` (default) | Never judges tasks. |
+| `suggest` | Judges each task and shows the verdict. Changes nothing. |
+| `on` | When a task fits, arms a handoff from your current model to `prewalk.autoTarget`. |
+| `escalate` | When a task fits, first moves the task to `prewalk.from` to plan, then hands off from there. |
+
+Start with `suggest` to see how omp judges your prompts:
+
+```text
+Auto-prewalk: prewalk 0.84
+Auto-prewalk: primary (prewalk 0.18)
+Auto-prewalk: direct (prewalk 0.06)
+Auto-prewalk: prewalk 0.55 (below threshold)
+```
+
+| Verdict | Meaning |
+|---|---|
+| `prewalk` | The hard thinking comes first, and the rest is bounded. A good fit. |
+| `primary` | Strong reasoning is needed all the way through. Stay on the current model. |
+| `direct` | Nothing to plan: a question, or a small, fully specified edit. |
+
+omp arms the handoff only when `prewalk` wins with a score of at least 0.70. When in doubt it does nothing, because a wrong handoff costs more than a missed one.
+
+An automatic handoff belongs to one task. When you send the next task, omp returns to the model that task started on and judges again. If you choose a model yourself after a handoff, the session stays where you put it.
+
+`prewalk.autoTarget` sets where automatic handoffs go. It defaults to your `smol` role.
+
+> **Note:** The automatic modes need a judge model: a model built to return a scored verdict, assigned to the `judge` role. A chat model in that role does not count. Without a judge model, omp judges nothing and shows nothing. See [Models & roles](/docs/roles).
+
+## Escalate hard tasks to a stronger model
+
+With `escalate`, you can work on a fast everyday model and borrow a stronger one only to plan tasks that need it:
+
+```yaml
+prewalk:
+  auto: escalate
+  from: "anthropic/claude-opus-4-5"
+  autoTarget: "@initial"
+```
+
+When a task fits:
+
+1. omp switches to the model in `prewalk.from` before the task starts.
+2. That model plans and makes the first edit.
+3. omp hands off to `prewalk.autoTarget`. The special value `@initial` means "the model and thinking level this task started on", so the session ends up back on your everyday model.
+
+Tasks that do not fit stay on your everyday model the whole time.
+
+`@initial` only works with `escalate`. Under `on`, omp warns once and hands off to your `smol` role instead.
+
+## Use prewalk in subagents
+
+Subagents have their own prewalk switch, separate from the session's. Open `/agents`, press `Enter` on an agent, and set its prewalk to on, off, or a target model. To turn it on for the general-purpose `task` agent only, enable **Generic Task Prewalk** (`task.prewalk`) in `/settings`. See [Subagents](/docs/subagents).
+
+## Settings
+
+All of these are in `/settings` on the **Model** tab, under **Prewalk**.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `prewalk.enabled` | `false` | Arms prewalk in every new session. |
+| `prewalk.into` | `@smol` | Model or role that `/prewalk`, `--prewalk`, and `prewalk.enabled` hand off to. |
+| `prewalk.from` | `@default` | Planning model or role. `/prewalk restart` returns to it, and `escalate` plans on it. |
+| `prewalk.auto` | `off` | Judges each task: `off`, `suggest`, `on`, or `escalate`. |
+| `prewalk.autoTarget` | `@smol` | Model or role that automatic handoffs go to. `@initial` hands back to the starting model (`escalate` only). |
+
+Values starting with `@` are roles. Anything else is a model, such as `openai/gpt-5-mini`.
+
+## Limits
+
+- **One handoff per task.** Prewalk does not switch back and forth inside a task.
+- **Your choices win.** A handoff you armed with `/prewalk`, `--prewalk`, or `prewalk.enabled` is never replaced by an automatic one. `/prewalk off` and `--no-prewalk` also keep the automatic modes out of the session until `/new`.
+- **Only your own tasks are judged.** The automatic modes skip steering messages, short replies such as "ok", plan mode, and subagents.
+- **The target must be usable.** If the target model has no working sign-in, omp warns and stays on the current model.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| **Prewalk not armed: …** | The target did not resolve to a usable model. Check the `smol` role in `/model`, or name a target with `/prewalk <model-or-role>`. |
+| **Auto-prewalk not armed: target …** | `prewalk.autoTarget` did not resolve to a usable model. Fix the setting or the role it points to. |
+| **Prewalk: target … already matches the active model and thinking level; nothing to switch.** | The planning model and the target are the same. Switch to a stronger model first, or pick a different target. |
+| **Prewalk: already armed for …, waiting for the first edit/write.** | A handoff is already pending. Send your task, or run `/prewalk off` to cancel it. |
+| `prewalk.auto` is on but nothing is ever reported. | No judge model is assigned to the `judge` role. |
+| The model never switches. | The handoff waits for a todo list and then a first edit. A task that only reads or answers a question never triggers it. |
+| A resumed session did not arm prewalk. | `prewalk.enabled` arms new sessions only. Run `/prewalk` in the resumed session. |
+| The session stayed on the fast model for the next task. | A handoff you armed yourself is not undone. Run `/prewalk restart` to return to the planning model and arm the next handoff. |
+
+## Related
+
+- [Models & roles](/docs/roles): set the `default`, `smol`, `slow`, and `judge` roles that prewalk uses
+- [Plan mode](/docs/plan): review and approve a plan before any edit
+- [Speed, usage & cost](/docs/usage): other ways to trade speed against cost
+- [Subagents](/docs/subagents): per-agent prewalk in `/agents`

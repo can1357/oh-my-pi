@@ -12,7 +12,7 @@
  *
  * @example
  * ```ts ignore
- * if (!(await order.enter(callId, exclusive))) return; // the run ended while waiting
+ * if (!(await order.enter(callId, effect))) return; // the run ended while waiting
  * try {
  * 	await runFrame();
  * } finally {
@@ -21,8 +21,10 @@
  * ```
  */
 
+import { effectWaitsFor, type ToolEffect } from "../../tool-effects";
+
 interface OrderedCall {
-	readonly exclusive: boolean;
+	readonly effect: ToolEffect | undefined;
 	readonly done: Promise<void>;
 	readonly release: () => void;
 }
@@ -33,19 +35,21 @@ export class CursorExecOrder {
 	readonly #closed = Promise.withResolvers<false>();
 
 	/**
-	 * Takes the call's place behind every unfinished call it must follow, and
-	 * resolves once they are done. Must be called in frame arrival order. A call
-	 * that already holds a place (a StrReplace's write frame) proceeds at once.
-	 * Resolves `false` when the run closes first.
+	 * Takes the call's place behind every unfinished earlier call it waits for,
+	 * and resolves once they are done. Must be called in frame arrival order. A
+	 * call that already holds a place (a StrReplace's write frame) proceeds at
+	 * once. Resolves `false` when the run closes first.
 	 */
-	enter(callId: string, exclusive: boolean): Promise<boolean> {
+	enter(callId: string, effect: ToolEffect | undefined): Promise<boolean> {
 		if (this.#calls.has(callId)) return Promise.resolve(true);
 		const blockers: Promise<void>[] = [];
-		for (const call of this.#calls.values()) {
-			if (exclusive || call.exclusive) blockers.push(call.done);
+		if (effect !== undefined) {
+			for (const call of this.#calls.values()) {
+				if (call.effect !== undefined && effectWaitsFor(effect, call.effect)) blockers.push(call.done);
+			}
 		}
 		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#calls.set(callId, { exclusive, done: promise, release: resolve });
+		this.#calls.set(callId, { effect, done: promise, release: resolve });
 		if (blockers.length === 0) return Promise.resolve(true);
 		return Promise.race([Promise.all(blockers).then(() => true), this.#closed.promise]);
 	}

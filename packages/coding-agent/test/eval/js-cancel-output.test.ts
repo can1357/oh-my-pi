@@ -9,7 +9,8 @@ import {
 	executeInVmContext,
 	setJsEvalWorkerFactoriesForTests,
 } from "../../src/eval/js/context-manager";
-import { executeJs, type JsResult } from "../../src/eval/js/executor";
+import type { EvalCellResult } from "../../src/eval/executor-base";
+import { executeJs } from "../../src/eval/js/executor";
 import type { ToolSession } from "../../src/tools";
 
 const cleanups: Array<() => void> = [];
@@ -55,7 +56,7 @@ function toolSession(cwd: string, tool?: AgentTool): ToolSession {
  * Returns what the run observed, in order: each output chunk, then how the run settled.
  */
 async function abortAfterUnhandledPrint(): Promise<string[]> {
-	using dir = TempDir.createSync("@omp-js-cancel-output-");
+	using dir = TempDir.createSync("omp-js-cancel-output-");
 	const go = path.join(dir.path(), "go");
 	const printed = path.join(dir.path(), "printed");
 	const sessionKey = `js-cancel-output:${crypto.randomUUID()}`;
@@ -118,7 +119,7 @@ interface StoppedRun {
 	/** Whether the host operation saw its cancellation. */
 	aborted: boolean;
 	/** What the caller was told. */
-	result: JsResult;
+	result: EvalCellResult;
 }
 
 /**
@@ -130,7 +131,7 @@ interface StoppedRun {
  * drain the stop is waiting on.
  */
 async function runtimeDiesWithBridgeCallOutstanding(): Promise<StoppedRun> {
-	using dir = TempDir.createSync("@omp-js-stop-held-result-");
+	using dir = TempDir.createSync("omp-js-stop-held-result-");
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	let aborted = false;

@@ -46,6 +46,7 @@ describe("SelectorController.showHistorySearch", () => {
 		let dialog: { close: Mock<() => void> } | undefined;
 		const ctx = {
 			historyStorage: storage,
+			editorAreaDialogOpen: () => false,
 			composer,
 			promptPasteTarget: prompt,
 			shell: { focused: () => (focusedPrompt ? promptNode : null) },
@@ -103,6 +104,7 @@ describe("SelectorController session replacement overlay", () => {
 			},
 			shell: {
 				focus: vi.fn(),
+				native: () => false,
 				size: () => ({ columns: 80, rows: 24 }),
 				overlays: {
 					show: vi.fn((factory: () => unknown) => ({ ...fakeHandle(factory), close })),
