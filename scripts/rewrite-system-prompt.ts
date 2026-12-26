@@ -6,8 +6,8 @@
  * leaving every structural token byte-exact.
  *
  * The file is processed line by line. Lines that are blank, Markdown headings,
- * XML tags, or Handlebars directives are preserved verbatim. Prose lines have
- * their list/indent prefix and any wrapping `{{#…}}`/`{{/…}}` block tokens
+ * XML tags, or template directives are preserved verbatim. Prose lines have
+ * their list/indent prefix and any wrapping `{{…}}`/`{%…%}`/`{#…#}` tokens
  * peeled off; the remaining sentence keeps its inline code/tags/URLs/template
  * expressions visible and is sent to an LLM (Sonnet 5.6 via OpenRouter by
  * default) in small id-keyed JSON batches that run in parallel. Each response
@@ -58,8 +58,12 @@ const PROMPT_GLOBS = [
 	"packages/typescript-edit-benchmark/src/prompts/*.md",
 ];
 
+/** One Handlebars or Jinja tag: `{{…}}`, `{%…%}` or `{#…#}`. */
+const TEMPLATE_TAG = String.raw`(?:\{\{[^}]*\}\}|\{%(?:(?!%\}).)*%\}|\{#(?:(?!#\}).)*#\})`;
+const LEADING_TAGS = new RegExp(String.raw`^(?:\s*${TEMPLATE_TAG})+\s*`);
+const TRAILING_TAGS = new RegExp(String.raw`(?:\s*${TEMPLATE_TAG})+\s*$`);
 /** Matches one inline token that must survive a rewrite untouched. */
-const FRAGILE_RE = /\{\{[^}]*\}\}|<[^>]*>|`[^`]*`|[A-Za-z][\w+.-]*:\/\/\S+/g;
+const FRAGILE_RE = new RegExp(`${TEMPLATE_TAG}|${/<[^>]*>|`[^`]*`|[A-Za-z][\w+.-]*:\/\/\S+/.source}`, "g");
 
 export interface ProseEntry {
 	/** Index into the file's line array. */
@@ -96,25 +100,14 @@ export type RewriteChunk = (items: RewriteItem[]) => Promise<Map<number, string>
  * Split a line into a verbatim `prefix`, a rewritable `core`, and a verbatim
  * `suffix`. Invariant: `prefix + core + suffix === line`.
  *
- * `prefix` absorbs leading whitespace, any leading `{{…}}` block tokens, and a
- * single list/ordered marker. `suffix` absorbs trailing `{{…}}` tokens.
+ * `prefix` absorbs leading whitespace, any leading template tags, and a
+ * single list/ordered marker. `suffix` absorbs trailing template tags.
  */
 export function peel(line: string): { prefix: string; core: string; suffix: string } {
-	let s = line;
-	let suffix = "";
-	for (;;) {
-		const m = s.match(/(\s*\{\{[^}]*\}\}\s*)$/);
-		if (!m) break;
-		suffix = m[1] + suffix;
-		s = s.slice(0, s.length - m[1].length);
-	}
-	let prefix = "";
-	for (;;) {
-		const m = s.match(/^(\s*\{\{[^}]*\}\}\s*)/);
-		if (!m) break;
-		prefix += m[1];
-		s = s.slice(m[1].length);
-	}
+	const suffix = line.match(TRAILING_TAGS)?.[0] ?? "";
+	let s = line.slice(0, line.length - suffix.length);
+	let prefix = s.match(LEADING_TAGS)?.[0] ?? "";
+	s = s.slice(prefix.length);
 	const marker = s.match(/^(\s*(?:[-*+]\s+|\d+\.\s+))/);
 	if (marker) {
 		prefix += marker[1];
@@ -127,22 +120,18 @@ export function peel(line: string): { prefix: string; core: string; suffix: stri
  * Decide whether a line is structural (kept verbatim) rather than prose.
  *
  * Verbatim when: blank, a Markdown heading or horizontal rule, or — after
- * stripping Handlebars expressions, XML tags, code spans, and URLs — it carries
+ * stripping template tags, XML tags, code spans, and URLs — it carries
  * fewer than three alphabetic words and no sentence-ending punctuation. That
- * leaves XML tags, Handlebars directives, template-data list items, and short
+ * leaves XML tags, template directives, template-data list items, and short
  * `token: label` definition rows untouched while still catching wrapped prose
- * such as `{{#has tools "read"}}- file/dir reads …{{/has}}`.
+ * such as `{% if "read" in tools %}- file/dir reads …{% endif %}`.
  */
 export function isVerbatimLine(line: string): boolean {
 	const t = line.trim();
 	if (t === "") return true;
 	if (/^#{1,6}\s/.test(t)) return true; // markdown heading
 	if (/^[-*=_]{3,}\s*$/.test(t)) return true; // rule / heading underline
-	const residue = t
-		.replace(/\{\{[^}]*\}\}/g, " ")
-		.replace(/<[^>]*>/g, " ")
-		.replace(/`[^`]*`/g, " ")
-		.replace(/[A-Za-z][\w+.-]*:\/\/\S+/g, " ");
+	const residue = t.replace(FRAGILE_RE, " ");
 	const words = residue.match(/[A-Za-z]{2,}/g) ?? [];
 	if (words.length === 0) return true;
 	const hasSentencePunct = /[.;?!]/.test(residue);
