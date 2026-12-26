@@ -141,6 +141,8 @@
 
 ### Fixed
 
+- Live shell-visualization progress frames are now bounded: a trace that grows past 256 KiB stops carrying expanded values, keeps only the newest replay records that fit the frame cap (`historyTruncated`), and frames omit the trace entirely when even the stripped structure exceeds it — a long-running loop no longer floods RPC stdout with multi-megabyte frames every poll ([#23127](https://github.com/can1357/oh-my-pi/pull/23127) by [@koeria](https://github.com/koeria))
+
 - Sessions with server-managed context no longer compact or switch models just because the local transcript is large when the server reports enough headroom ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
 - When a provider rejects a history rebuild, omp tries compaction up to twice in a row, then stops without switching models or silently continuing if the request still fails or compaction cannot help ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
 - In Tern, a minimized aside or `/btw` note with long text now ends in an ellipsis instead of running past the edge of the transcript, and code in the request it passed on shows as code instead of with raw backticks.
