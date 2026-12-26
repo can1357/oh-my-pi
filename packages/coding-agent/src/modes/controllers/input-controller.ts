@@ -4418,7 +4418,7 @@ export class InputController {
 			// The first registration of a chord wins.
 			if (this.#extensionShortcuts.has(id)) continue;
 			this.#extensionShortcuts.set(id, () => {
-				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
+				// A live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
 				const ctx = runner.createCommandContext(shortcut.extensionPath);
 				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {
