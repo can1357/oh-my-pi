@@ -1293,6 +1293,15 @@ function isEvalActivity(message: AgentMessage): boolean {
 	);
 }
 
+/** True for a delivered owner turn: user-authored, not agent-attributed, not a synthetic user message. */
+function isDeliveredUserTurn(message: AgentMessage): boolean {
+	return (
+		isUserAuthoredMessage(message) &&
+		!("attribution" in message && message.attribution === "agent") &&
+		!(message.role === "user" && message.synthetic === true)
+	);
+}
+
 /** True for context-reset entries that end a tool-call batch's cut resolution. */
 function isBatchBoundary(entry: SessionEntry): boolean {
 	return entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
@@ -3962,9 +3971,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetPlanReference: () => {
 				this.#planReferenceSent = false;
 			},
-			syncTodoPhasesFromBranch: resetReminder => {
+			syncTodoPhasesFromBranch: options => {
 				this.#todo.syncFromBranch();
-				if (resetReminder) this.#todo.resetReminderMemory();
+				if (options?.resetReminder) this.#todo.resetReminderMemory();
 				this.#syncBranchRegistries();
 			},
 			resetAdvisorRuntimes: (reason, options) => this.#advisors.resetAllRuntimes(reason, options),
@@ -5718,11 +5727,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		// Only the user's own prompt, steer or follow-up lifts the computer-use stop their Escape set;
 		// synthetic continues and agent-sent messages (subagent budget steers) never do.
-		const userTurnDelivered =
-			event.type === "message_start" &&
-			isUserAuthoredMessage(event.message) &&
-			!("attribution" in event.message && event.message.attribution === "agent") &&
-			!(event.message.role === "user" && event.message.synthetic === true);
+		const userTurnDelivered = event.type === "message_start" && isDeliveredUserTurn(event.message);
 		if (userTurnDelivered) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
 			// A delivered user turn re-arms the unchanged todo completion reminder, including
@@ -12576,9 +12581,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircAwaitingAssignment = false;
 			this.#foldIdleDeliveriesIntoPrompt();
 
-			this.#todo.resetCycle(
-				options?.rearmTodoReminder ?? !("attribution" in message && message.attribution === "agent"),
-			);
+			this.#todo.resetCycle(options?.rearmTodoReminder ?? isDeliveredUserTurn(message));
 			this.#resetPromptMaintenanceState();
 			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 

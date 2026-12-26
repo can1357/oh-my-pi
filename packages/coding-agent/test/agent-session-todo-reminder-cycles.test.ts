@@ -156,5 +156,11 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		await session.followUp("The signed artifact is available now");
 		await session.waitForIdle();
 		expect(reminders).toEqual([1, 1, 1, 1, 1, 1]);
+
+		// Status is part of the open-set identity: starting a task re-arms an agent prompt.
+		session.setTodoPhases([{ name: "Ship", tasks: [{ content: "Build\npending:Test", status: "in_progress" }] }]);
+		await session.prompt("continue", { synthetic: true });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1]);
 	});
 });

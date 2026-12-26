@@ -661,7 +661,7 @@ export interface SessionMaintenanceHost {
 	closeCodexProviderSessionsForHistoryRewrite(): void;
 	resetCodexProviderAfterCompaction(compaction: CodexCompactionContext): void;
 	resetPlanReference(): void;
-	syncTodoPhasesFromBranch(resetReminder?: boolean): void;
+	syncTodoPhasesFromBranch(options?: { resetReminder?: boolean }): void;
 	/** `compacted` marks a rewrite that replaced history with a summary. */
 	resetAdvisorRuntimes(reason?: string, options?: { compacted?: boolean }): void;
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
@@ -3553,7 +3553,7 @@ export class SessionMaintenance {
 		// the plan from disk and re-injects it on the next turn (issue #1246).
 		this.#host.resetPlanReference();
 		this.#host.resetAdvisorRuntimes(args.advisorResetReason, { compacted: true });
-		this.#host.syncTodoPhasesFromBranch(true);
+		this.#host.syncTodoPhasesFromBranch({ resetReminder: true });
 		if (args.codexCompaction) {
 			this.#host.resetCodexProviderAfterCompaction(args.codexCompaction);
 		} else {
@@ -6333,7 +6333,7 @@ export class SessionMaintenance {
 		// history.
 		this.#host.resetPlanReference();
 		this.#host.resetAdvisorRuntimes("compaction-rescue", { compacted: true });
-		this.#host.syncTodoPhasesFromBranch(true);
+		this.#host.syncTodoPhasesFromBranch({ resetReminder: true });
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 		// Extensions must see the entry that is now active, not (only) the one
 		// this rebuild just superseded — mirror the regular append path's hook.
