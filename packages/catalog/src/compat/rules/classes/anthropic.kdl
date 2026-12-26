@@ -383,6 +383,37 @@ class "anthropic" {
 			}
 		}
 	}
+	// Tool definitions inside a system message (beta inline-tools-2026-09-15), on
+	// the models that take tool changes. Documented for the Claude API; Bedrock and
+	// Google-managed Vertex lack it, and the Cloudflare gateway is unverified.
+	// https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#define-tools-in-a-message-beta
+	on "anthropic" {
+		family "fable" {
+			revision ">=5" {
+				tool-redefinition "any"
+			}
+		}
+		family "mythos" {
+			revision ">=5" {
+				tool-redefinition "any"
+			}
+		}
+		family "sonnet" {
+			revision ">=5.5" {
+				tool-redefinition "any"
+			}
+		}
+		family "haiku" {
+			revision ">=5.5 <6" {
+				tool-redefinition "any"
+			}
+		}
+		family "opus" {
+			revision ">=4.8" {
+				tool-redefinition "any"
+			}
+		}
+	}
 	// Thinking titles: short status lines in place of each block's summary, under
 	// `thinking.display: "titles"` (beta thinking-display-titles-2026-12-01).
 	// Claude 4 and later; Vertex and Bedrock stay off until verified.
