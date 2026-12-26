@@ -28,6 +28,7 @@ import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { resolveToCwd } from "../path-utils";
 import {
+	CELL_BUDGET_SLACK_MS,
 	bindRunFacade,
 	installBrowserWorkerRejectionGuard,
 	isBrowserRunOwnedRejection,
@@ -2034,6 +2035,11 @@ export function describeInflight(inflight: Map<number, InflightOp>): string {
 const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
+/**
+ * How long a finished run's result waits for the title and size of a page kept busy by its own script. With the dialog
+ * look before it, this stays inside {@link CELL_BUDGET_SLACK_MS}.
+ */
+const READY_INFO_WAIT_MS = 500;
 
 export class WorkerCore {
 	#transport: Transport;
@@ -2604,19 +2610,30 @@ export class WorkerCore {
 		}
 	}
 
-	async #currentReadyInfo(): Promise<ReadyInfo> {
+	/**
+	 * The tab's address, title and size. With `budgetMs`, what the page has not answered in time is left out: it gets
+	 * {@link READY_INFO_WAIT_MS}, or all of `budgetMs` while Chromium holds the question for a navigation in flight.
+	 */
+	async #currentReadyInfo(budgetMs?: number): Promise<ReadyInfo> {
 		const page = this.#requirePage();
 		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
-		const dialogPending = this.#dialogs?.state().open ?? false;
-		return {
-			url: redactUrlCredentials(page.url()),
-			title: dialogPending ? undefined : await page.title().catch(() => undefined),
-			viewport: dialogPending
-				? (page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT)
-				: await this.#viewport().catch(() => this.#lastViewport ?? DEFAULT_VIEWPORT),
-			targetId,
-		};
+		let title: string | undefined;
+		let viewport = page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT;
+		if (!this.#dialogs?.state().open) {
+			const asked = (async () => {
+				title = await page.title().catch(() => undefined);
+				viewport = await this.#viewport().catch(() => this.#lastViewport ?? DEFAULT_VIEWPORT);
+				return true;
+			})();
+			if (budgetMs === undefined) await asked;
+			else {
+				const within = (ms: number) => withTimeout(asked, ms, "The page did not answer").catch(() => false);
+				if (!(await within(READY_INFO_WAIT_MS)) && this.#network?.hasPendingMainFrameNavigation())
+					await within(Math.max(0, budgetMs - READY_INFO_WAIT_MS));
+			}
+		}
+		return { url: redactUrlCredentials(page.url()), title, viewport, targetId };
 	}
 
 	async #viewport(signal?: AbortSignal): Promise<ReadyInfo["viewport"]> {
@@ -2636,9 +2653,9 @@ export class WorkerCore {
 			);
 	}
 
-	async #postReadyInfo(): Promise<void> {
+	async #postReadyInfo(budgetMs: number): Promise<void> {
 		try {
-			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
+			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo(budgetMs) });
 		} catch (error) {
 			this.#log("debug", "Failed to refresh tab info", {
 				error: error instanceof Error ? error.message : String(error),
@@ -2676,6 +2693,7 @@ export class WorkerCore {
 			});
 			return;
 		}
+		const startedAt = Date.now();
 		const timeoutSignal = AbortSignal.timeout(msg.timeoutMs);
 		const ac = new AbortController();
 		const runAc = new AbortController();
@@ -2886,7 +2904,7 @@ export class WorkerCore {
 		}
 		if (completed) {
 			for (const notice of nativeNotices) output.push({ type: "text", text: notice });
-			await this.#postReadyInfo();
+			await this.#postReadyInfo(startedAt + msg.timeoutMs - CELL_BUDGET_SLACK_MS - Date.now());
 			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
 			this.#sendResult({
