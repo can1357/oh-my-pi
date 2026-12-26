@@ -36,7 +36,7 @@ export function resolveTranscriptModel(session: ToolSession): ResolvedMediaModel
 export function transcriptHint(session: ToolSession, displayPath: string): string {
 	try {
 		const { model } = resolveTranscriptModel(session);
-		return `\nRead ${displayPath}:transcript for a timestamped transcript by ${model.provider}/${model.id}.`;
+		return `\nFor timestamped speech only, ${displayPath}:transcript sends the audio to ${model.provider}/${model.id}.`;
 	} catch (error) {
 		if (error instanceof ToolError) return "";
 		throw error;

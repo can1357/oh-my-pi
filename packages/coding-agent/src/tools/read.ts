@@ -1828,17 +1828,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const activeModel = this.session.getActiveModel?.();
 		const supportsAudio = activeModel?.input.includes("audio") === true;
 		if (!supportsAudio) {
+			const target = range ? `${resolvedDisplayPath}:${range.start}-${range.end}` : resolvedDisplayPath;
+			const speech = transcriptHint(this.session, target);
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
 				contentType: mimeType,
 				fileSize,
 				suffixResolution,
 			})
-				.text(
-					applySuffix(
-						`${detailsLine}\n(active model does not support native audio input)${transcriptHint(this.session, resolvedDisplayPath)}`,
-					),
-				)
+				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)${speech}`))
 				.sourcePath(absolutePath)
 				.done();
 		}
@@ -2022,7 +2020,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.done();
 		}
 		// Neither the preview nor the metadata carries the soundtrack.
-		const speech = selector === null && meta.audioCodec !== undefined ? transcriptHint(this.session, filePath) : "";
+		const speech =
+			frame === null && meta.audioCodec !== undefined ? transcriptHint(this.session, resolvedDisplayPath) : "";
 		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
@@ -2985,8 +2984,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
 			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
-			if (question === undefined && !isVideoPath(literalSplit.path)) {
+			// Media selectors can start at zero (`:0`, `:0-30`), which the line parser rejects.
+			if (question === undefined && !isVideoPath(literalSplit.path) && !isAudioPath(literalSplit.path)) {
 				const binaryParsed = parseSel(literalSplit.sel);
 				if (!isRawSelector(binaryParsed)) {
 					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);

@@ -361,6 +361,8 @@ describeMedia("client-side video_read and native audio understanding", () => {
 
 		expect(resultText(await read("tone.wav"))).toContain("tone.wav:transcript");
 		expect(resultText(await read("clip.mp4"))).toContain("clip.mp4:transcript");
+		expect(resultText(await read("tone.wav:0-1"))).toContain("tone.wav:0-1:transcript");
+		expect(resultText(await read("clip.mp4:1-3"))).toContain("clip.mp4:1-3:transcript");
 		expect(requests).toHaveLength(0);
 
 		expect(resultText(await read("clip.mp4:0:01-0:03:transcript"))).toContain(

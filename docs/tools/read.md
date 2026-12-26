@@ -179,10 +179,12 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 ### Transcripts
 
+For sounds, tone of voice, or background noise, read the recording directly with a model that takes audio. A transcript captures speech only, and its timestamps are approximate.
+
 - `talk.mp3:transcript` or `clip.mp4:transcript` returns what is said as `[mm:ss.s] text` lines, whatever the active model takes. `:10:00-12:00:transcript` transcribes part of a recording; its times still count from the start of the file. Requires `ffmpeg`.
 - Each `:transcript` read is one request to a model that takes audio, chosen like the model for `?q=` image questions, with the same `images.questionRouting` and `images.questionTimeoutMs`: set `modelRoles.vision` to a model that takes audio to pick it. No other read makes that request, and a silent recording is reported without one.
 - One read covers up to 20 minutes; read a longer recording in clips.
-- When the active model is not sent the sound, a bare read of an audio file (metadata) or video (metadata or preview) names the model `:transcript` would use, if there is one.
+- When a recording or clip returns metadata or a preview without sound, the result names the model `:transcript` would use, if there is one. The suggested selector keeps the clip's bounds.
 
 ### Profiler reports
 
