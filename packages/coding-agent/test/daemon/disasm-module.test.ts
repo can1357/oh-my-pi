@@ -28,7 +28,7 @@ const PYTHON3 = Bun.which("python3");
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-disasm-worker.py");
 
 interface JournalEvent {
-	event: "start" | "opening" | "open" | "recv" | "done" | "interrupted" | "save" | "close" | "orphaned";
+	event: "start" | "opening" | "open" | "recv" | "run" | "done" | "interrupted" | "save" | "close" | "orphaned";
 	pid: number;
 	tag?: string | null;
 	save?: boolean;
@@ -181,7 +181,8 @@ describe.skipIf(!PYTHON3 || process.platform === "win32")("daemon disasm module"
 		// A cancelled call interrupts the running worker request, keeping the worker.
 		const abort = new AbortController();
 		const long = first.request("exec", { tag: "long", sleep: 120 }, { signal: abort.signal });
-		await waitFor(() => eventsOf("recv").some(event => event.tag === "long"), "the long call to start");
+		// `recv` is the reader thread's. An interrupt before the main thread runs the call is dropped as one between requests.
+		await waitFor(() => eventsOf("run").some(event => event.tag === "long"), "the long call to start");
 		abort.abort();
 		await expect(long).rejects.toThrow();
 		await waitFor(() => eventsOf("interrupted").some(event => event.tag === "long"), "the worker to be interrupted");

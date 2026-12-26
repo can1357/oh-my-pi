@@ -7,11 +7,12 @@ NDJSON `{"id", "method", "params"}` with `{"id", "ok": true, "result", "dirty"}`
 `{"id", "ok": false, "error": {"type", "message"}}`.
 
 Requests run one at a time on the main thread so SIGINT interrupts the running one. Every
-observable step is appended as one JSON line to `$FAKE_DISASM_JOURNAL`:
-  start / open / save / close {save} / recv {id, method, tag} (reader thread, on arrival) /
-  done {id, tag} / interrupted {id, tag}
-`exec` params: `sleep` (seconds), `tag`. `open` journals `opening`, then takes `$FAKE_DISASM_OPEN_S`
-(default 0) seconds, like an initial auto-analysis. Without a daemon connection for `$FAKE_DISASM_ORPHAN_S`
+observable step is appended as one JSON line to $FAKE_DISASM_JOURNAL$:
+  start / opening / open / save / close {save} / recv {id, method, tag} (reader thread, on arrival) /
+  run {id, tag} (main thread, once an interrupt reaches the exec) / done {id, tag} /
+  interrupted {id, tag}
+exec params: sleep (seconds), tag. open journals opening, then takes $FAKE_DISASM_OPEN_S$
+(default 0) seconds, like an initial auto-analysis. Without a daemon connection for $FAKE_DISASM_ORPHAN_S$
 (default 60) seconds the worker exits, so a test that dies early never leaks it for long.
 """
 
@@ -164,6 +165,7 @@ def handle(frame):
     elif method == "exec":
         tag = params.get("tag")
         try:
+            record("run", id=req_id, tag=tag)
             time.sleep(float(params.get("sleep", 0)))
         except KeyboardInterrupt:
             record("interrupted", id=req_id, tag=tag)

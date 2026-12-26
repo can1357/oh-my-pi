@@ -486,6 +486,50 @@ describe("daemon client", () => {
 		expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
 	});
 
+	it("completes a strict probe whose dial answers after 250 ms", async () => {
+		const old = await scriptedDaemon([]);
+		const realDial = IpcConnection.connect.bind(IpcConnection);
+		const dialStarted = Promise.withResolvers<void>();
+		// A starved host's dial answers after 300 ms. Like the native dial, the stand-in gives
+		// up with ETIMEDOUT once its budget is spent, so the wait runs inside the budget.
+		const dialMs = 300;
+		const dial = vi.spyOn(IpcConnection, "connect").mockImplementation(async (endpoint, options) => {
+			const budgetMs = options.timeoutMs ?? 3_000;
+			dialStarted.resolve();
+			const delay = Promise.withResolvers<void>();
+			setTimeout(delay.resolve, Math.min(dialMs, budgetMs));
+			await delay.promise;
+			if (budgetMs < dialMs) {
+				throw Object.assign(new Error(`connect ${endpoint} timed out after ${budgetMs} ms`), {
+					code: "ETIMEDOUT",
+				});
+			}
+			return realDial(endpoint, options);
+		});
+		// A probe never spawns a daemon. It dials only once a token exists.
+		await fs.writeFile(daemonTokenPath(), "stand-in-token", { mode: 0o600 });
+		vi.useFakeTimers();
+		try {
+			// Strict, like the session lease probe: a timed-out dial rejects instead of reading as no daemon.
+			const probing = probeDaemon({ strict: true });
+			// The probe reached its dial. Await its signal.
+			await dialStarted.promise;
+			// The dial answers past the former 250 ms budget, in fake time.
+			vi.advanceTimersByTime(dialMs);
+			const client = await probing;
+			if (!client) throw new Error("The slow dial made the probe report no daemon");
+			try {
+				expect((await client.request({ op: "ping" })).pid).toBe(process.pid);
+			} finally {
+				client.close();
+			}
+		} finally {
+			vi.useRealTimers();
+			dial.mockRestore();
+			await old.close();
+		}
+	});
+
 	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {
 		expect(await probeDaemon()).toBeUndefined();
 		// No token is created for a daemon that may not exist.

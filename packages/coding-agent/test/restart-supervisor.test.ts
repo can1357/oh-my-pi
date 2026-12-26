@@ -80,7 +80,8 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 				},
 				cols: 100,
 				rows: 40,
-				timeoutMs: 20_000,
+				// Three cold starts from source take over 30 s on a loaded host.
+				timeoutMs: 90_000,
 			},
 			(error, chunk) => {
 				if (error) changed.reject(error);
@@ -132,4 +133,4 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 		if (!settled) pty.kill();
 		await done;
 	}
-}, 25_000);
+}, 100_000);
