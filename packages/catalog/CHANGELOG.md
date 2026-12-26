@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Custom chat models such as `deepseek` no longer lose native tool calls or inherit metadata from a bundled search engine with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24
