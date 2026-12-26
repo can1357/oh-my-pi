@@ -11,10 +11,11 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
+import type { SupermemoryForkedRecall, SupermemorySessionStateApi } from "../supermemory/state";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
-export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
+export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter" | "supermemory";
 
 export interface MemoryBackendStatus {
 	backend: MemoryBackendId;
@@ -91,6 +92,9 @@ export interface MemoryBackendStartOptions {
 	taskDepth: number;
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
+	parentSupermemorySessionState?: SupermemorySessionStateApi;
+	/** A top-level fork's (`/tan`) copy of its parent's delivered Supermemory recall. */
+	forkedSupermemoryRecall?: SupermemoryForkedRecall;
 }
 
 /** A successful recall, including an empty result, staged until user-turn delivery. */
@@ -104,6 +108,14 @@ export interface MemoryPromptPreparation {
 	notice?: { content: string; details: unknown };
 	/** Commit synchronously after delivery validation; false rejects lost ownership without state writes. */
 	commit(): boolean;
+}
+
+/** Available on the first prompt build, before the backend has started or a session exists. */
+export interface MemoryInstructionOptions {
+	taskDepth?: number;
+	sessionManager?: SessionManager;
+	/** Backend whose state the subagent can alias, if any. */
+	parentMemoryBackend?: MemoryBackendId;
 }
 
 export interface MemoryBackend {
@@ -133,8 +145,7 @@ export interface MemoryBackend {
 		cwd: string,
 		settings: Settings,
 		session?: AgentSession,
-		taskDepth?: number,
-		sessionManager?: SessionManager,
+		options?: MemoryInstructionOptions,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */

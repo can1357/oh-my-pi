@@ -35,6 +35,7 @@ Then work as usual. In a later session, run `/memory` to see what omp now brings
 | Searchable memory you can add to, correct, and forget one item at a time | `mnemopi` | A database on your machine |
 | A summary of past sessions, built without any effort from you | `local` | Files on your machine, per project |
 | Memory on a server, shared across machines or with a team | `hindsight` | Your Hindsight server |
+| Hosted memory you can search, correct, and forget one item at a time | `supermemory` | Your Supermemory account |
 | No memory | `off` (default) | Nothing |
 
 Only one backend is active at a time. Switching backends does not move memories between them, and turning a backend off does not delete what it stored.
@@ -182,6 +183,7 @@ To forget everything the active backend holds for the current project, run:
 | `mnemopi` | The stored memories for the current scope |
 | `local` | The project's summary and saved lessons |
 | `hindsight` | Only this session's local copy. Memories on the server stay. Delete them on the Hindsight server. |
+| `supermemory` | Only the cached recall, after waiting writes are sent. Memories on the server stay. Delete them in the Supermemory console. |
 
 Clearing memory never deletes your session history. Memory that a session already recalled also stays in that session's transcript.
 
@@ -202,7 +204,7 @@ Clearing memory never deletes your session history. Memory that a session alread
 | **Hindsight backend is not active for this session.** | `/memory mm` needs `memory.backend: hindsight`. |
 | Sharpshooter records nothing from short answers | Lower `sharpshooter.minPromptLength`. |
 | The local backend shows nothing after a day of work | It reads sessions only after they have been idle for some hours, and builds the summary at startup. Start a new session later. |
-| omp keeps using an outdated fact | Ask it to forget or correct the memory (`mnemopi`), or run `/memory clear`. |
+| omp keeps using an outdated fact | Ask it to forget or correct the memory (`mnemopi`, `supermemory`), or run `/memory clear`. For `supermemory`, correct or forget it: `/memory clear` only drops the cached recall, and the server can return the fact again. |
 
 ## Related
 

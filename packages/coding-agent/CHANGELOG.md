@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Hindsight keeps newer transcript updates when the server rejects an older snapshot still in flight ([#24557](https://github.com/can1357/oh-my-pi/pull/24557) by [@panosAthDBX](https://github.com/panosAthDBX))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
@@ -32,6 +33,9 @@
 - On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
 ### Added
 
+- Added the `supermemory` memory backend (Supermemory v5): automatic recall and retention, `recall`/`retain`/`learn`/`memory_edit` and `read memory://<id>`; explicit `retain`/`learn` writes are queued for retry when the server is unreachable ([#18755](https://github.com/can1357/oh-my-pi/pull/18755) by [@panosAthDBX](https://github.com/panosAthDBX))
+- Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
+- Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))

@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
@@ -291,6 +292,44 @@ describe("memory tool factories", () => {
 			() => MemoryEditTool.createIf(mnemopi)!.execute("call", { op: "forget", id: "anything" }),
 		];
 		for (const call of calls) await expect(call()).rejects.toThrow(/not initialised/i);
+	});
+});
+
+describe("Supermemory tools", () => {
+	const SUPERMEMORY_ENV = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"] as const;
+	const savedSupermemoryEnv = new Map(SUPERMEMORY_ENV.map(name => [name, Bun.env[name]]));
+	const supermemorySession = () => makeSession(Settings.isolated({ "memory.backend": "supermemory" }));
+	beforeEach(() => {
+		Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-key";
+		Bun.env.SUPERMEMORY_BASE_URL = "http://127.0.0.1:1";
+		delete Bun.env.SUPERMEMORY_NAMESPACE;
+	});
+	afterEach(() => {
+		for (const [name, value] of savedSupermemoryEnv) {
+			if (value === undefined) delete Bun.env[name];
+			else Bun.env[name] = value;
+		}
+	});
+
+	it("factories offer recall/retain/memory_edit but never reflect, and only once configured", () => {
+		const configured = supermemorySession();
+		expect(MemoryRetainTool.createIf(configured)).toBeInstanceOf(MemoryRetainTool);
+		expect(MemoryRecallTool.createIf(configured)).toBeInstanceOf(MemoryRecallTool);
+		expect(MemoryEditTool.createIf(configured)).toBeInstanceOf(MemoryEditTool);
+		expect(MemoryReflectTool.createIf(configured)).toBeNull();
+
+		Bun.env.SUPERMEMORY_BASE_URL = "http://sm.test";
+		expect(MemoryRecallTool.createIf(supermemorySession())).toBeNull();
+		expect(MemoryEditTool.createIf(supermemorySession())).toBeNull();
+	});
+
+	it("retain rejects a global item instead of queueing it in the project namespace", async () => {
+		const enqueueRetain = vi.fn(async () => {});
+		const session = Object.assign(supermemorySession(), { getSupermemorySessionState: () => ({ enqueueRetain }) });
+		await expect(
+			retain(session as never, [{ content: "project fact" }, { content: "cross-project fact", scope: "global" }]),
+		).rejects.toThrow("Global memory scope is not available with the supermemory memory backend.");
+		expect(enqueueRetain).not.toHaveBeenCalled();
 	});
 });
 
@@ -1121,6 +1160,12 @@ describe("Mnemopi backend lifecycle", () => {
 });
 
 describe("Mnemopi recall, reflect, and edit", () => {
+	it("rejects id-less edits and semantic deletion at schema validation", () => {
+		const { parameters } = MemoryEditTool.createIf(mnemopiSession())!;
+		expect(parameters({ op: "forget" })).toBeInstanceOf(type.errors);
+		expect(parameters({ op: "preview_forget", id: "m1", query: "old facts" })).toBeInstanceOf(type.errors);
+	});
+
 	it("tolerates a failing scoped recall target but surfaces the failure when every target fails", async () => {
 		const [project, shared] = registerMnemopiState(taggedConfig()).getScopedRecallTargets();
 		const failure = new TypeError("mmrRerankIndices is not a function");

@@ -89,14 +89,9 @@ describe("resumed session memory block (issue #15704)", () => {
 			await saveLearnedLesson(agentDir, cwd, { content: "Lesson added by another session" });
 
 			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
-			const initialBuild = await localBackend.buildDeveloperInstructions(
-				agentDir,
-				cwd,
-				settings,
-				undefined,
-				0,
-				resumed,
-			);
+			const initialBuild = await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, {
+				sessionManager: resumed,
+			});
 
 			expect(initialBuild).toBe(beforeResume);
 		} finally {
@@ -293,7 +288,9 @@ describe("resumed session memory block (issue #15704)", () => {
 			const sessionFile = session.getSessionFile();
 			if (!sessionFile) throw new Error("session has no file");
 
-			const initial = await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, 0, session);
+			const initial = await localBackend.buildDeveloperInstructions(agentDir, cwd, settings, undefined, {
+				sessionManager: session,
+			});
 			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
 			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 				{ sessionManager: resumed },

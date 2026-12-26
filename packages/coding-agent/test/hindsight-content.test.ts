@@ -96,6 +96,13 @@ describe("retention content", () => {
 		expect(stripMemoryTags("<memories>a</memories><memories>b</memories>tail")).toBe("tail");
 	});
 
+	it("stripMemoryTags removes Supermemory profile and recall blocks", () => {
+		const stripped = stripMemoryTags(
+			"keep <supermemory_profile>\nfact\n</supermemory_profile> and <supermemory_recall>\nold\n</supermemory_recall> end",
+		);
+		expect(stripped).toBe("keep  and  end");
+	});
+
 	it("uses only the last turn by default and every message with retainFullWindow", () => {
 		const messages = [user("earlier"), assistant("earlier reply"), user("latest"), assistant("latest reply")];
 		expect(prepareRetentionTranscript(messages)).toEqual({

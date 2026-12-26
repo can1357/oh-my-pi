@@ -120,11 +120,11 @@ Memory is off until you pick a backend with `memory.backend`.
 
 | Tool | What it lets omp do | Available when |
 |---|---|---|
-| `recall` | Search long-term memory. | `memory.backend` is `hindsight` or `mnemopi` |
-| `retain` | Store a fact in long-term memory. | `memory.backend` is `hindsight` or `mnemopi` |
+| `recall` | Search long-term memory. | `memory.backend` is `hindsight`, `mnemopi`, or `supermemory` |
+| `retain` | Store a fact in long-term memory. | `memory.backend` is `hindsight`, `mnemopi`, or `supermemory` |
 | `reflect` | Answer a question from what memory holds. | `memory.backend` is `hindsight` or `mnemopi` |
-| `memory_edit` | Edit or forget stored memories. | `memory.backend` is `mnemopi` |
-| `learn` | Save a reusable lesson. | `autolearn.enabled` is on and `memory.backend` is `local`, `hindsight`, or `mnemopi` |
+| `memory_edit` | Edit or forget stored memories. | `memory.backend` is `mnemopi` or `supermemory` |
+| `learn` | Save a reusable lesson. | `autolearn.enabled` is on and `memory.backend` is `local`, `hindsight`, `mnemopi`, or `supermemory` |
 | `manage_skill` | Create, update, or delete skills that omp maintains itself. | `autolearn.enabled` is on |
 
 See [Memory](/docs/memory) and [Skills](/docs/skills).
