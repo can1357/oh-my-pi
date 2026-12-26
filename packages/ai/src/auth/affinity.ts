@@ -68,7 +68,7 @@ export type AccountSwitchReason =
 	| "accounts-changed"
 	/** Another request moved the session while this one was choosing. */
 	| "concurrent-request"
-	/** The user pinned another account. */
+	/** `sessions.pin` named another account: the user chose it, or omp matched a side session to its main session. */
 	| "pinned";
 
 /** The account a session's dropped pin named, kept until the next selection records its replacement. */
@@ -296,8 +296,8 @@ export class SessionAffinity implements SessionsApi {
 	 * refreshes, so a `/session pin` can land mid-flight; that pin wins.
 	 *
 	 * Logs the move when it takes the session to another OAuth account. `reason`
-	 * is the rule that moved selection off `basis`; a pin dropped since carries
-	 * its own.
+	 * is the rule that moved selection off `basis`; a pin dropped before
+	 * selection began, or whose login selection disabled, carries its own.
 	 */
 	recordSelection(
 		provider: string,
@@ -314,12 +314,14 @@ export class SessionAffinity implements SessionsApi {
 			current?.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration);
 		if (pinnedSince) return;
 		const from = this.#lastAccount(provider, sessionId, current);
-		const cause =
-			current === undefined
-				? (reason ?? this.#departures.get(provider)?.get(sessionId)?.reason)
-				: current.credentialId === basis?.credentialId
-					? reason
-					: "concurrent-request";
+		let cause = reason;
+		if (current === undefined) {
+			const dropped = this.#departures.get(provider)?.get(sessionId)?.reason;
+			const basisStored = this.#pool.entries(provider).some(entry => entry.id === basis?.credentialId);
+			cause = basisStored ? (reason ?? dropped) : dropped;
+		} else if (current.credentialId !== basis?.credentialId) {
+			cause = "concurrent-request";
+		}
 		this.record(provider, sessionId, type, index);
 		if (type === "oauth") {
 			this.#logSwitch(provider, sessionId, from, this.#pool.entries(provider)[index]?.id, cause, model);

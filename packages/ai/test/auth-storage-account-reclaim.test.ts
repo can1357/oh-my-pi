@@ -424,6 +424,19 @@ describe("account switch log", () => {
 				});
 			},
 		},
+		{
+			// The refresh before selection finds the dead grant and disables the login.
+			cause: "a revoked grant",
+			reason: "accounts-changed",
+			serviceTier: undefined,
+			leaveA: async (auth: AuthStorage) => {
+				vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async (_provider, credentials) => {
+					if (credentials.accountId === "a") throw new Error("invalid_grant");
+					return { ...credentials, expires: Date.now() + WEEK };
+				});
+				await advance(auth, A, WEEK);
+			},
+		},
 	])("names $reason once when a session moves after $cause", async ({ reason, serviceTier, leaveA }) => {
 		const auth = await setup(
 			A,
@@ -431,12 +444,11 @@ describe("account switch log", () => {
 				{ provider: A, account: { accountId: "a" }, priority: 10, reservePct: 15 },
 				{ provider: A, account: { accountId: "b" }, priority: 5 },
 			],
-			["a", "b"],
+			["b", "a"],
 		);
 		const info = vi.spyOn(logger, "info").mockImplementation(() => {});
 		const switches = () => info.mock.calls.map(([, context]) => context).filter(context => context?.fromCredentialId);
-		const credentialId = (accountId: string) =>
-			auth.oauth.accounts(A).find(account => account.accountId === accountId)?.credentialId;
+		const ids = new Map(auth.oauth.accounts(A).map(account => [account.accountId, account.credentialId]));
 		const serve = () => auth.keys.get(A, "S1", { modelId: model, serviceTier });
 		setUsage(A, "a", 0.3, 0.3);
 		setUsage(A, "b", 0.1, 0.1);
@@ -454,8 +466,8 @@ describe("account switch log", () => {
 				provider: A,
 				model,
 				reason,
-				fromCredentialId: credentialId("a"),
-				toCredentialId: credentialId("b"),
+				fromCredentialId: ids.get("a"),
+				toCredentialId: ids.get("b"),
 			},
 		]);
 	});
