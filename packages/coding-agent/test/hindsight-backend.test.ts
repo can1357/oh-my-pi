@@ -510,6 +510,30 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 		// Otherwise a mental-model POST lands against a never-created bank and FK-fails.
 		expect(callOrder[0]).toBe("createBank");
 	});
+
+	it("first-turn auto-seed renders the block from a single content listing", async () => {
+		const listSpy = vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({
+			items: [{ id: "user-preferences", name: "User preferences", content: "Prefer tabs" }],
+		} as never);
+		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
+		const createSpy = vi.spyOn(HindsightApi.prototype, "createMentalModel").mockResolvedValue({} as never);
+		const session = await startSession(
+			hsSettings({
+				"hindsight.mentalModelsEnabled": true,
+				"hindsight.mentalModelAutoSeed": true,
+				"hindsight.scoping": "global",
+			}),
+			{ sessionId: "s-mm-single-list" },
+		);
+		await state(session).mentalModelsLoadPromise;
+
+		// One content listing serves both the seed check and the block (#22544).
+		expect(listSpy).toHaveBeenCalledTimes(1);
+		expect(listSpy.mock.calls[0]).toEqual([state(session).bankId, { detail: "content" }]);
+		expect(state(session).mentalModelsSnippet).toContain("Prefer tabs");
+		// The seed already exists in that listing, so no create round trip.
+		expect(createSpy).not.toHaveBeenCalled();
+	});
 });
 
 describe("hindsightBackend cwd rebind", () => {
