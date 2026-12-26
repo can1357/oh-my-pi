@@ -12,7 +12,7 @@
 ### Fixed
 
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
-- Primary sessions now stop with a warning instead of looping until timeout when a model repeats tool calls or multi-turn cycles across repeated loop-guard redirects
+- Primary sessions now stop with a warning instead of looping until timeout when a model repeats tool calls or multi-turn cycles across repeated loop-guard redirects ([#24558](https://github.com/can1357/oh-my-pi/pull/24558) by [@eggpeat](https://github.com/eggpeat))
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
