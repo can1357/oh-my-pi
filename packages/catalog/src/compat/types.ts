@@ -633,6 +633,12 @@ export interface CompiledAuthProvider {
 	 * settings entry may lower it, never raise it.
 	 */
 	maxInFlight?: number;
+	/**
+	 * Default concurrent request limit when no settings entry exists: fewer
+	 * than {@linkcode maxInFlight} when only part of the plan's capacity is
+	 * granted by default, the rest opt-in through `providers.maxInFlightRequests`.
+	 */
+	maxInFlightDefault?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
