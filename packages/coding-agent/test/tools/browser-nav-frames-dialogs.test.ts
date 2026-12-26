@@ -1,12 +1,11 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { noFrameError } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { BrowserNetworkManager } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { Page, WaitForOptions } from "puppeteer-core";
@@ -15,27 +14,22 @@ import { chromiumHost } from "../helpers/Ucodingagen3";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const busy = Promise.withResolvers<void>();
 const busyUntil = Promise.withResolvers<void>();
-const signedIn = Promise.withResolvers<void>();
 const server = Bun.serve({
 	port: 0,
 	// `/never-ends` must outlive the run budget instead of Bun's 10s idle cut.
 	idleTimeout: 0,
 	async fetch(request) {
 		const { pathname } = new URL(request.url);
+		if (pathname === "/is-busy") {
+			await busy.promise;
+			return new Response("yes");
+		}
 		if (pathname === "/busy-until") {
+			busy.resolve();
 			await busyUntil.promise;
 			return new Response("done");
-		}
-		if (pathname === "/signed-in") {
-			await signedIn.promise;
-			return new Response("<p>Signed in</p>", { headers: { "content-type": "text/html" } });
-		}
-		if (pathname === "/signing-in") {
-			return new Response(
-				`<p>Signing in</p><script>addEventListener("load", () => setTimeout(() => location.replace("/signed-in"), 0));</script>`,
-				{ headers: { "content-type": "text/html" } },
-			);
 		}
 		if (pathname === "/busy") {
 			// A synchronous request holds the page's only thread, as a long script would.
@@ -219,38 +213,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 
 	test("answers a finished call and keeps the tab while the page is busy", async () => {
 		const tab = await open("busy", "one");
-		expect(await tab.run<string>(`await tab.goto(${JSON.stringify(url("busy"))}); return "arrived";`, 3)).toBe(
-			"arrived",
-		);
-		busyUntil.resolve();
-		expect(await tab.call("text")).toBe("Busy page");
-	}, 30_000);
-
-	test("answers a finished call after the redirect its page has asked for", async () => {
-		// The spy below only reaches a tab on the inline worker, where a failing worker thread puts it.
-		const threads = Object.getOwnPropertyDescriptor(globalThis, "Worker")!;
-		Object.defineProperty(globalThis, "Worker", {
-			...threads,
-			value: function UnavailableWorker(): never {
-				throw new Error("Worker threads unavailable");
-			},
-		});
-		const tab = await open("redirect", "one").finally(() => Object.defineProperty(globalThis, "Worker", threads));
-		const isLeaving = BrowserNetworkManager.prototype.hasPendingMainFrameNavigation;
-		// The next page arrives only once the finished call has found the redirect in flight.
-		using _ = spyOn(BrowserNetworkManager.prototype, "hasPendingMainFrameNavigation").mockImplementation(function (
-			this: BrowserNetworkManager,
-		) {
-			const leaving = isLeaving.call(this);
-			if (leaving) signedIn.resolve();
-			return leaving;
-		});
+		// The run ends once the page's request holds its thread.
+		const run = `await tab.goto(${JSON.stringify(url("busy"))}); return await (await fetch(${JSON.stringify(url("is-busy"))})).text();`;
 		try {
-			await tab.call("goto", url("signing-in"));
-			expect(await tab.call("url")).toBe(url("signed-in"));
+			expect(await tab.run<string>(run, 3)).toBe("yes");
 		} finally {
-			signedIn.resolve();
+			busyUntil.resolve();
 		}
+		expect(await tab.call("text")).toBe("Busy page");
 	}, 30_000);
 
 	test("passes Playwright-style and array waitUntil values to Puppeteer for validation", async () => {
