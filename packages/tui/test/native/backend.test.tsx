@@ -364,6 +364,17 @@ describe("native reconciler", () => {
 		expect(h.doc().tree("main/0").p).toEqual({ stream: true, text: "Bye" });
 	});
 
+	it("splices whole emoji when a neighbour shares half of their surrogate pair", async () => {
+		const text = signal("Thank you! 🙂😊");
+		const h = await mount(() => ({ dock: <editor text={text} /> }));
+		// 🙂, 😊 and 💜 share their first half; 🔥 and 🤥 share their second.
+		expect(h.run(() => text.set("Thank you! 😊"))).toEqual([["splice", "dock/0", 11, 2, ""]]);
+		for (const next of ["Thank you! 💜😊", "Thank you! 💜🔥", "Thank you! 💜🤥", "Thank you! 🤥"]) {
+			h.run(() => text.set(next));
+			expect(h.doc().tree("dock/0").p).toMatchObject({ text: next });
+		}
+	});
+
 	it("holds a streaming md's partial table row until its line ends", async () => {
 		const text = signal("| a | b |\n|---|---|\n| 1 | 2 |\n| 3");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));

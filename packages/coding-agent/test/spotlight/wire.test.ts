@@ -5,7 +5,10 @@ import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -877,6 +880,11 @@ describe("spotlight raw reads and path lists", () => {
 	const WIDE = Array.from({ length: 50 }, (_, i) => `const row${i} = "${String(i).repeat(600)}";`).join("\n");
 	/** Short lines: a range of them stays under the size a bounded range is shown whole up to. */
 	const NARROW = Array.from({ length: 50 }, (_, i) => `const row${i} = ${i};`).join("\n");
+	/** Multi-line source past `READ_WHOLE` (3,000 chars) that one read page still holds. */
+	const LONG_RAW = Array.from(
+		{ length: 120 },
+		(_, i) => `const editRow${i} = "abcdefghijklmnopqrstuvwxyz0123456789";`,
+	).join("\n");
 
 	async function sessions() {
 		const shaped = await experimentSession(undefined, {}, { scoreFree: 1 });
@@ -885,6 +893,7 @@ describe("spotlight raw reads and path lists", () => {
 			await Bun.write(path.join(session.cwd, "raw.py"), SOURCE);
 			await Bun.write(path.join(session.cwd, "wide.ts"), WIDE);
 			await Bun.write(path.join(session.cwd, "narrow.ts"), NARROW);
+			await Bun.write(path.join(session.cwd, "edit.ts"), LONG_RAW);
 			await Bun.write(path.join(session.cwd, "b.txt"), "b\n");
 		}
 		return { shaped, plain };
@@ -917,6 +926,35 @@ describe("spotlight raw reads and path lists", () => {
 		const journal = entries(shaped.manager, SPOTLIGHT_ENTRY.shape);
 		expect(journal.map(entry => (entry.stats as Record<string, number>).rawReads ?? 0)).toEqual([1, 1, 1, 1, 1]);
 		expect(journal.map(entry => entry.steps)).toEqual([["none"], ["none"], ["none"], ["raw-truncated"], ["none"]]);
+	});
+
+	it("keeps Cursor's edit reads verbatim and out of Spotlight state", async () => {
+		const { shaped } = await sessions();
+		const target = `${path.join(shaped.session.cwd, "edit.ts")}:raw`;
+		const handlers = new CursorExecHandlers({
+			cwd: shaped.session.cwd,
+			tools: new Map([["read", new ReadTool(shaped.session) as AgentTool]]),
+			getToolContext: () => ({ settings: shaped.session.settings }) as AgentToolContext,
+		});
+		const result = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-1", path: target }), {
+			editMaterialization: true,
+		});
+		expect(resultText(result)).toBe(LONG_RAW);
+		expect(spotlightDetails(result.details)).toBeUndefined();
+		expect((shaped.session.spotlight as SpotlightExperiment).shapeState.calls).toBe(0);
+
+		// Handing back part of a file would have Cursor write that part over the whole.
+		const huge = path.join(shaped.session.cwd, "huge.txt");
+		await Bun.write(huge, `${"x".repeat(1023)}\n`.repeat(4 * 1024 + 1));
+		const refused = await handlers.read(create(ReadArgsSchema, { toolCallId: "edit-2", path: `${huge}:raw` }), {
+			editMaterialization: true,
+		});
+		expect(refused.isError).toBe(true);
+		expect(resultText(refused)).toContain("line-range read");
+
+		// The same read as the model's own call is still shaped: the bypass covers only the edit's read.
+		const ownRead = await new ReadTool(shaped.session).execute("own-1", { path: target });
+		expect(spotlightDetails(ownRead.details)).toBeDefined();
 	});
 
 	it("returns a URL `:raw` read's fetched bytes", async () => {

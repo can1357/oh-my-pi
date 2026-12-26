@@ -85,6 +85,7 @@ import type {
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
+	HeadReload,
 } from "../session/agent-session-types";
 import {
 	asyncJobSnapshot,
@@ -959,7 +960,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	reloadContext(keepCache?: boolean): Promise<boolean> {
+	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return this.#command("reloadContext", keepCache);
 	}
 

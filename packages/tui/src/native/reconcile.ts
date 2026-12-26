@@ -836,7 +836,8 @@ export class Reconciler {
 	/**
 	 * The op taking a node's primary text from `before` to `after`: an append when it only grew,
 	 * else a splice of the changed range for an edited field or a streaming answer (whose
-	 * speculatively closed tail is rewritten as it arrives), else a replace.
+	 * speculatively closed tail is rewritten as it arrives), else a replace. A splice takes in whole
+	 * surrogate pairs: Tern refuses one that splits a pair, leaving its text behind for good.
 	 */
 	#textOp(id: string, kind: TspKind, before: string, after: string): void {
 		if (after.length > before.length && after.startsWith(before)) {
@@ -847,6 +848,9 @@ export class Reconciler {
 			const limit = Math.min(before.length, after.length);
 			let prefix = 0;
 			while (prefix < limit && before.charCodeAt(prefix) === after.charCodeAt(prefix)) prefix++;
+			// Neighbouring emoji often share a half, so the common prefix or suffix can end inside a pair:
+			// the code point starting on its last unit then takes two.
+			if (before.codePointAt(prefix - 1)! > 0xffff) prefix--;
 			// A Markdown source rewritten from its start re-renders whole either way.
 			if (kind !== "md" || prefix > 0) {
 				let suffix = 0;
@@ -855,6 +859,7 @@ export class Reconciler {
 					before.charCodeAt(before.length - 1 - suffix) === after.charCodeAt(after.length - 1 - suffix)
 				)
 					suffix++;
+				if (before.codePointAt(before.length - suffix - 1)! > 0xffff) suffix--;
 				this.#ops.push([
 					"splice",
 					id,

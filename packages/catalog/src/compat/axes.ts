@@ -261,6 +261,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-long-cache-retention": wire("supportsLongCacheRetention", ["anthropic"]),
 	"supports-mid-conversation-system": wire("supportsMidConversationSystem", ["anthropic"]),
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
+	"tool-redefinition": wire("toolRedefinition", ["anthropic", "openai-responses"], "scalar", ["any", "added"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
 	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
 	"supports-thinking-display-titles": wire("supportsThinkingDisplayTitles", ["anthropic"]),
