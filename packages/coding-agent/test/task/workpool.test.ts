@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { AsyncJobManager } from "../../src/async";
+import { type AsyncJobManagerOptions, AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
+import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import type { AgentSession } from "../../src/session/agent-session";
 import { WaitTool } from "../../src/tools/wait";
 import type { CustomMessage } from "../../src/session/messages";
+import * as discovery from "../../src/task/discovery";
 import * as executor from "../../src/task/executor";
 import type {
 	EffectiveSubagentPolicy,
@@ -42,13 +44,22 @@ const POLICY = {
 
 const managers = new Set<AsyncJobManager>();
 
-function makeSession(
-	cards: CustomMessage[] = [],
+interface SessionOptions {
+	cards?: CustomMessage[];
+	concurrency?: number;
+	freshAgents?: boolean;
+	deliveries?: Array<{ id: string; text: string }>;
+	maxRunningJobs?: AsyncJobManagerOptions["maxRunningJobs"];
+}
+
+function makeSession({
+	cards = [],
 	concurrency = 2,
 	freshAgents = false,
-	deliveries?: Array<{ id: string; text: string }>,
-): ToolSession {
-	const manager = new AsyncJobManager({});
+	deliveries,
+	maxRunningJobs,
+}: SessionOptions = {}) {
+	const manager = new AsyncJobManager({ maxRunningJobs });
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -184,9 +195,118 @@ afterEach(async () => {
 });
 
 describe("WorkPool dispatch", () => {
+	it("leaves a rejected aggregate push retryable when capacity becomes available", async () => {
+		const session = makeSession({ concurrency: 1, maxRunningJobs: 1 });
+		const manager = session.asyncJobManager;
+		const gate = Promise.withResolvers<string>();
+		const blocker = manager.register("bash", "blocker", () => gate.promise);
+		const blockerJob = manager.getJob(blocker)!;
+		const workpool = pool(session, "admission");
+
+		expect(() => workpool.push(["rejected"])).toThrow("Background job limit reached");
+		expect(workpool.peek()).toEqual({ batches: [], pending: 0 });
+		expect(workpool.status().agents).toEqual([]);
+		expect(manager.getJob(workpool.name)).toBeUndefined();
+		gate.resolve("released");
+		await blockerJob.promise;
+
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			const id = request.identity?.id ?? "missing";
+			markIdle(id);
+			return execution(id, "accepted after capacity returned");
+		});
+		expect(workpool.push(["accepted"])).toEqual(["admission#1"]);
+		const poolJob = manager.getJob(workpool.name)!;
+		await poolJob.promise;
+		expect(poolJob.resultText).toContain("accepted after capacity returned");
+		expect(workpool.status().items).toEqual({ queued: 0, running: 0, completed: 1, failed: 0, cancelled: 0 });
+		expect(manager.getRunningJobs()).toEqual([]);
+	});
+
+	it("rejects every push against a disposed manager without retaining pending work", async () => {
+		const session = makeSession();
+		const manager = session.asyncJobManager;
+		const workpool = pool(session, "disposed");
+		await manager.dispose();
+
+		expect(() => workpool.push(["first"])).toThrow("Async job manager is disposed");
+		expect(() => workpool.push(["second"])).toThrow("Async job manager is disposed");
+		expect(workpool.peek()).toEqual({ batches: [], pending: 0 });
+		expect(workpool.close()).toEqual({ dropped: [] });
+		expect(manager.getRunningJobs()).toEqual([]);
+	});
+
+	it("cancels only owned jobs when a new worker was rejected", async () => {
+		const session = makeSession({ maxRunningJobs: 2 });
+		const manager = session.asyncJobManager;
+		const first = Promise.withResolvers<void>();
+		const blocker = Promise.withResolvers<string>();
+		const unrelated = manager.register("bash", "Unrelated job", () => blocker.promise, {
+			id: "capacity-2-b1",
+			ownerId: "Main",
+		});
+		stubFirstTurns(() => first.promise);
+		const workpool = pool(session, "capacity");
+		try {
+			workpool.push(["admitted", "rejected"]);
+			await until(() => workpool.status().items.failed === 1 && workpool.agents.length === 1);
+			expect(workpool.peek().batches[1]).toMatchObject({ id: unrelated, status: "failed", items: ["capacity#2"] });
+			expect(manager.cancel(workpool.name, { ownerId: "Main" })).toBe(true);
+			expect(manager.getJob(unrelated)?.status).toBe("running");
+		} finally {
+			first.resolve();
+			blocker.resolve("unrelated result");
+		}
+		await finishPool(session, workpool);
+		expect(manager.getRunningJobs()).toEqual([]);
+	});
+
+	it("returns a rejected follow-up through wait while the unrelated result stays available", async () => {
+		let limit = 2;
+		const session = makeSession({ concurrency: 1, maxRunningJobs: () => limit });
+		const manager = session.asyncJobManager;
+		const first = Promise.withResolvers<void>();
+		const blocker = Promise.withResolvers<string>();
+		const unrelated = manager.register("bash", "Unrelated pressure", () => blocker.promise, {
+			id: "batch-capacity-1-b2",
+			ownerId: "Main",
+		});
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue(POLICY.discovery);
+		stubFirstTurns(() => first.promise);
+		const followUp = stubFollowUps();
+		const name = "batch-capacity";
+		const wait = new WaitTool(session);
+		try {
+			await runEvalWorkpool({ op: "create", name, agent: "scout" }, { session });
+			await runEvalWorkpool({ op: "push", name, items: ["first", "second", "third"] }, { session });
+			const workpool = WorkPoolRegistry.global().get("Main", name)!;
+			await until(() => workpool.agents[0]?.queue.length === 2);
+			limit = 1;
+			first.resolve();
+			const signal = AbortSignal.timeout(3000);
+			const result = await wait.execute("wait-for-pool", {}, signal);
+			expect(result.details?.jobs).toContainEqual(expect.objectContaining({ id: name, status: "completed" }));
+			expect(result.content).toEqual([
+				{ type: "text", text: expect.stringContaining("Background job limit reached") },
+			]);
+			expect(await runEvalWorkpool({ op: "peek", name }, { session })).toMatchObject({
+				pending: 0,
+				batches: [{ status: "completed" }, { id: unrelated, status: "failed", items: [`${name}#2`, `${name}#3`] }],
+			});
+			expect(followUp).not.toHaveBeenCalled();
+			expect(manager.getJob(unrelated)?.status).toBe("running");
+		} finally {
+			first.resolve();
+			blocker.resolve("independent result");
+		}
+		const result = await wait.execute("wait-for-independent-job", {}, AbortSignal.timeout(1000));
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([[unrelated, "completed"]]);
+		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("independent result") }]);
+	});
+
 	it("spawns while there is room, then queues round-robin, and dispatches to an idle agent", async () => {
 		const cards: CustomMessage[] = [];
-		const session = makeSession(cards);
+		const session = makeSession({ cards });
 		const { gates } = gatedFirstTurns();
 		stubFollowUps(undefined, id => singleResult(id, "follow-up done"));
 		const workpool = pool(session);
@@ -206,8 +326,8 @@ describe("WorkPool dispatch", () => {
 		expect(cards.map(cardMode)).toContain("completed");
 	});
 
-	it("hands a queued batch to a follow-up turn after the first turn settles", async () => {
-		const session = makeSession([], 1);
+	it("hands a queued batch to a follow-up turn after the first turn releases its only slot", async () => {
+		const session = makeSession({ concurrency: 1, maxRunningJobs: 1 });
 		const first = Promise.withResolvers<void>();
 		const follow = Promise.withResolvers<void>();
 		stubFirstTurns(() => first.promise);
@@ -231,7 +351,7 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("marks only the submitted error item failed after a mixed-result batch", async () => {
-		const session = makeSession([], 1);
+		const session = makeSession({ concurrency: 1 });
 		const first = Promise.withResolvers<void>();
 		stubFirstTurns(() => first.promise);
 		const failed = { error: "review unavailable" };
@@ -258,7 +378,7 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("tombstones the worker session when clearing the yield contract fails", async () => {
-		const session = makeSession([], 1);
+		const session = makeSession({ concurrency: 1 });
 		let workerId = "";
 		let disposed = false;
 		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
@@ -294,7 +414,7 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("requeues a dead agent's queued items onto another worker", async () => {
-		const session = makeSession([], 2);
+		const session = makeSession();
 		const gates = new Map<string, PromiseWithResolvers<void>>();
 		let firstId = "";
 		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
@@ -318,9 +438,9 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("uses the pool name as the aggregate job id and label", async () => {
-		const session = makeSession([], 1);
+		const session = makeSession({ concurrency: 1 });
 		stubFirstTurns();
-		const manager = session.asyncJobManager!;
+		const manager = session.asyncJobManager;
 		const consume = vi.spyOn(manager, "consumeJobResults");
 		const workpool = pool(session, "waiter");
 		workpool.push(["one"]);
@@ -336,7 +456,7 @@ describe("WorkPool dispatch", () => {
 	it("auto-delivers one aggregate completion under the pool id", async () => {
 		const deliveries: Array<{ id: string; text: string }> = [];
 		const cards: CustomMessage[] = [];
-		const session = makeSession(cards, 1, false, deliveries);
+		const session = makeSession({ cards, concurrency: 1, deliveries });
 		stubFirstTurns();
 		const workpool = pool(session, "aggregate");
 		workpool.push(["one"]);
@@ -350,7 +470,7 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("sends new work to the least context-loaded idle agent", async () => {
-		const session = makeSession([], 3);
+		const session = makeSession({ concurrency: 3 });
 		const gates = new Map<string, PromiseWithResolvers<void>>();
 		const load: Record<string, number> = { "loaded-1": 80, "loaded-2": 20, "loaded-3": 50 };
 		stubFirstTurns((id, request) => {
@@ -390,7 +510,7 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("spawns a fresh agent per item when eval.workpool.freshAgents is enabled", async () => {
-		const session = makeSession([], 1, true);
+		const session = makeSession({ concurrency: 1, freshAgents: true });
 		const { gates, spy } = gatedFirstTurns();
 		const followSpy = vi.spyOn(executor, "runSubagentFollowUpTurn");
 		const workpool = pool(session, "fresh");
@@ -409,15 +529,18 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("per-pool freshAgents overrides the setting for that pool only", async () => {
-		const session = makeSession([], 1, false);
+		const session = makeSession({ concurrency: 1 });
 		const { gates, spy } = gatedFirstTurns();
 		const followSpy = vi.spyOn(executor, "runSubagentFollowUpTurn");
 		const fresh = new WorkPool(session, { name: "audit", policy: POLICY, freshAgents: true });
 		const reuse = pool(session, "impl");
 		expect(reuse.status().freshAgents).toBe(false);
 		expect(
-			new WorkPool(makeSession([], 1, true), { name: "pinned", policy: POLICY, freshAgents: false }).status()
-				.freshAgents,
+			new WorkPool(makeSession({ concurrency: 1, freshAgents: true }), {
+				name: "pinned",
+				policy: POLICY,
+				freshAgents: false,
+			}).status().freshAgents,
 		).toBe(false);
 
 		fresh.push(["one", "two"]);
@@ -434,7 +557,7 @@ describe("WorkPool dispatch", () => {
 	});
 
 	it("close drops queued items but lets the in-flight turn finish", async () => {
-		const session = makeSession([], 1);
+		const session = makeSession({ concurrency: 1 });
 		const first = Promise.withResolvers<void>();
 		stubFirstTurns(() => first.promise);
 		const workpool = pool(session, "closing");
@@ -452,7 +575,7 @@ describe("WorkPool model selection", () => {
 	const selected = "p/reviewer:high";
 
 	it("forwards the pool model to every fresh worker", async () => {
-		const session = makeSession([], 1, true);
+		const session = makeSession({ concurrency: 1, freshAgents: true });
 		const initial = stubFirstTurns();
 		const follow = vi.spyOn(executor, "runSubagentFollowUpTurn");
 		const workpool = pool(session, "fresh-models", selected);
@@ -468,7 +591,7 @@ describe("WorkPool model selection", () => {
 	});
 
 	it("selects each worker on the first turn and reuses its session on subsequent turns", async () => {
-		const session = makeSession([], 1);
+		const session = makeSession({ concurrency: 1 });
 		const first = Promise.withResolvers<void>();
 		const initial = stubFirstTurns(() => first.promise);
 		const follow = stubFollowUps();
