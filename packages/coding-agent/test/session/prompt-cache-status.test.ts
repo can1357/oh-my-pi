@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
+import { type StreamFn, ThinkingLevel, wireModelKey } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, StopReason, Usage } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -48,6 +49,9 @@ describe("AgentSession prompt-cache status", () => {
 	/** Holds a sent warm refresh's response back. */
 	let responseGate: Promise<void> | undefined;
 
+	/** What a side turn's request reports. */
+	let sideUsage: Usage;
+
 	function createSession(sessionModel: Model): void {
 		warmer?.cancel();
 		model = sessionModel;
@@ -71,7 +75,16 @@ describe("AgentSession prompt-cache status", () => {
 				};
 			},
 		});
-		session = harness.create({ model, settings, cacheWarmer: warmer }).session;
+		const sideStreamFn: StreamFn = sideModel => {
+			const stream = new AssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: { ...reply(sideModel, sideUsage), timestamp: Date.now() },
+			});
+			return stream;
+		};
+		session = harness.create({ model, settings, cacheWarmer: warmer, sideStreamFn }).session;
 	}
 
 	/** One main-loop request to `model` whose response wrote the prompt cache. */
@@ -79,6 +92,14 @@ describe("AgentSession prompt-cache status", () => {
 		const sentAt = Date.now();
 		session.startCacheWarming(model, { messages: [] }, { cacheRetention: "short" });
 		warmer.onResponse(reply(model, usage({ cacheWrite: 50_000 })));
+		return sentAt;
+	}
+
+	/** One recap of the live conversation whose request read `cacheRead` tokens of the prompt cache. */
+	async function recap(cacheRead: number): Promise<number> {
+		const sentAt = Date.now();
+		sideUsage = usage({ cacheRead, cacheWrite: 400 });
+		await session.runEphemeralTurn({ promptText: "Recap", purpose: "recap" });
 		return sentAt;
 	}
 
@@ -92,15 +113,6 @@ describe("AgentSession prompt-cache status", () => {
 		expect(session.getPromptCacheStatus(at)).toMatchObject(expected);
 	const user = () => session.agent.appendMessage({ role: "user", content: "question", timestamp: Date.now() });
 	const append = (replyUsage: Usage) => session.sessionManager.appendMessage(reply(model, replyUsage));
-	/** A finished side turn (recap, composer prediction) of the session's model, recorded `duration` ms after its send. */
-	const sideTurn = (sideUsage: Usage, duration: number) => {
-		const { api, provider, id } = model;
-		const sm = session.sessionManager;
-		sm.appendModelUsage(
-			{ purpose: "recap", api, provider, model: id, usage: sideUsage, stopReason: "stop", duration },
-			{ sessionId: sm.getSessionId(), parentId: sm.getLeafId() },
-		);
-	};
 	const compactAfter = (replyUsage: Usage) =>
 		session.sessionManager.appendCompaction("summary", undefined, append(replyUsage), 50_000);
 
@@ -194,19 +206,26 @@ describe("AgentSession prompt-cache status", () => {
 			refreshUsage = usage({});
 			await tick();
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
+
+			// A side turn that then reads the whole entry shows it is cached after all.
+			const readAt = await recap(100_000);
+			expectStatus(readAt, { state: "warm", touchedAt: readAt });
 		});
 
-		it("restarts the lifetime when a side turn reads the whole entry, not when it reads part of it", () => {
+		it("restarts the lifetime when a side turn reads all the entry holds, also once the session is reopened", async () => {
 			const sentAt = send();
 			append(usage({ cacheWrite: 50_000 }));
 			vi.advanceTimersByTime(200_000);
-			sideTurn(usage({ cacheRead: 20_000 }), 2_000);
+			await recap(20_000);
 			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 
-			sideTurn(usage({ cacheRead: 50_000, cacheWrite: 400 }), 2_000);
-			const readAt = Date.now() - 2_000;
+			const readAt = await recap(50_000);
 			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: false, touchedAt: readAt });
 			expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
+
+			// Without the warmer's entry the branch answers.
+			warmer.cancel();
+			expectStatus(sentAt + SHORT_TTL_MS, { state: "warm", inferred: true, touchedAt: readAt });
 		});
 
 		it("records no refresh outcome for a failed refresh or one the conversation moved on from", async () => {
@@ -270,12 +289,13 @@ describe("AgentSession prompt-cache status", () => {
 			expect(session.sessionManager.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 		});
 
-		it("reports a model's own entry after a switch to another model and back", () => {
+		it("reports a model's own entry after a switch to another model and back", async () => {
 			const sentAt = send();
 			vi.advanceTimersByTime(10_000);
 			session.agent.setModel(opus());
 			session.startCacheWarming(opus(), { messages: [] }, { cacheRetention: "short" });
 			warmer.onResponse(reply(opus(), usage({ cacheWrite: 50_000 })));
+			await recap(50_000);
 			session.agent.setModel(model);
 
 			// The other model's newer entry would read cold with a model change; the switch-back
@@ -453,13 +473,12 @@ describe("AgentSession prompt-cache status", () => {
 			refresh(usage({ cacheWrite: 50_000 }), { sentAt: rewrittenAt, hit: false });
 			expectStatus(Date.now(), { state: "warm", touchedAt: rewrittenAt });
 
+			// A refresh sent earlier but recorded later does not move the lifetime back.
+			refresh(usage({ cacheRead: 50_000 }), { sentAt: refreshedAt, hit: true });
+			expectStatus(Date.now(), { state: "warm", touchedAt: rewrittenAt });
+
 			refresh(usage({}), { sentAt: Date.now(), hit: false });
 			expectStatus(Date.now(), { state: "cold", reason: { kind: "refresh-missed" } });
-
-			// A side turn that then read the whole entry shows it is cached after all.
-			vi.advanceTimersByTime(5_000);
-			sideTurn(usage({ cacheRead: 50_000 }), 2_000);
-			expectStatus(Date.now(), { state: "warm", touchedAt: Date.now() - 2_000 });
 		});
 	});
 });

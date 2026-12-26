@@ -13,6 +13,7 @@ import {
 	parseComposerPredictionReply,
 	renderComposerPredictionPrompt,
 } from "../../session/composer-prediction";
+import type { CacheRefreshOutcome } from "../../session/cache-warmer";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
@@ -269,18 +270,18 @@ export class ComposerPredictionController {
 		let offeredReply: string | undefined;
 		// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
 		// offered. Attempts that did not finish are journaled as they arrive.
-		let pendingUsage: AssistantMessage | undefined;
+		let pendingUsage: { message: AssistantMessage; cacheRefresh?: CacheRefreshOutcome } | undefined;
 		try {
 			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
 				promptText: renderComposerPredictionPrompt(alternatives),
 				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
-				onUsage: message => {
-					if (pendingUsage) this.#recordUsage(source, pendingUsage);
+				onUsage: (message, cacheRefresh) => {
+					if (pendingUsage) this.#recordUsage(source, pendingUsage.message, pendingUsage.cacheRefresh);
 					pendingUsage = undefined;
-					if (message.stopReason === "stop") pendingUsage = message;
-					else this.#recordUsage(source, message);
+					if (message.stopReason === "stop") pendingUsage = { message, cacheRefresh };
+					else this.#recordUsage(source, message, cacheRefresh);
 				},
 			});
 			const choices = parseComposerPredictionReply(replyText, alternatives);
@@ -300,7 +301,9 @@ export class ComposerPredictionController {
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
-			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
+			if (pendingUsage) {
+				this.#recordUsage(source, pendingUsage.message, pendingUsage.cacheRefresh, offeredReply);
+			}
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
@@ -319,7 +322,12 @@ export class ComposerPredictionController {
 	 * Journal one billed attempt. A finished reply records whether it was `offered`, the only kind `restore()` revives;
 	 * an offered one keeps the text that was offered, which a provider's final message can lack.
 	 */
-	#recordUsage(source: PredictionSource, message: AssistantMessage, offeredReply?: string): void {
+	#recordUsage(
+		source: PredictionSource,
+		message: AssistantMessage,
+		cacheRefresh: CacheRefreshOutcome | undefined,
+		offeredReply?: string,
+	): void {
 		try {
 			// The prompt is a static template, so only the reply is kept.
 			const completion = completionRecord(undefined, message);
@@ -340,6 +348,7 @@ export class ComposerPredictionController {
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
+					...(cacheRefresh ? { cacheRefresh } : {}),
 					completion,
 				},
 				{ sessionId: source.sessionId, parentId: source.leafId },

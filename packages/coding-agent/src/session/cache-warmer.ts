@@ -458,6 +458,8 @@ interface TrackedCacheEntry {
 	change: () => PromptCacheChange | undefined;
 	refreshMissed?: boolean;
 	promptTokens?: number;
+	/** What the latest response read from or wrote to the cache: the prefix the entry holds. */
+	cachedTokens?: number;
 	/** Provider session the request went out under: the keepalive registry's key. */
 	sessionId?: string;
 	/** Provider request id of the response that confirmed the entry: the keepalive record that may hold it. */
@@ -725,6 +727,7 @@ export class CacheWarmer {
 			if (message.stopReason !== "error" && (message.usage.cacheRead > 0 || message.usage.cacheWrite > 0)) {
 				if (observed !== undefined) pending.tier = observed;
 				pending.promptTokens = promptTokensOf(message.usage);
+				pending.cachedTokens = message.usage.cacheRead + message.usage.cacheWrite;
 				pending.requestId = message.requestId;
 				this.#publish(pending);
 			} else if (
@@ -750,6 +753,20 @@ export class CacheWarmer {
 		run.tier = observed;
 		run.delayMs = delayMs;
 		this.#schedule(run);
+	}
+
+	/**
+	 * A side turn (recap, composer prediction, `/btw`) on `model` replayed the live conversation. One that read all
+	 * `model`'s entry holds shows it cached and restarts its lifetime from the send, as a refresh hit does. A shorter
+	 * read says nothing: a side turn can miss for reasons of its own.
+	 */
+	onSideTurn(model: Model<Api>, message: AssistantMessage): CacheRefreshOutcome | undefined {
+		const entry = this.#entries.get(wireModelKey(model));
+		if (entry?.cachedTokens === undefined || message.usage.cacheRead < entry.cachedTokens) return undefined;
+		const sentAt = message.timestamp;
+		entry.touchedAt = Math.max(entry.touchedAt, sentAt);
+		entry.refreshMissed = false;
+		return { sentAt, hit: true };
 	}
 
 	onAgentSettled(): void {
@@ -805,8 +822,10 @@ export class CacheWarmer {
 
 	/** A refresh sent at `sentAt` left the run's entry in the cache: its lifetime restarts then, at the replay's size. */
 	#touch(run: ActiveRun, sentAt: number, usage: Usage): void {
-		run.entry.touchedAt = sentAt;
+		// A side turn sent during the refresh may have touched it later.
+		run.entry.touchedAt = Math.max(run.entry.touchedAt, sentAt);
 		run.entry.promptTokens = promptTokensOf(usage);
+		run.entry.cachedTokens = usage.cacheRead + usage.cacheWrite;
 		this.#publish(run.entry);
 		if (this.#pendingEntry === run.entry) this.#pendingEntry = undefined;
 	}
@@ -1026,7 +1045,7 @@ export class CacheWarmer {
 				outcome = "miss";
 				// What it wrote, though, the next request reads: a new lifetime from the refresh's send.
 				if (message.usage.cacheWrite > 0) this.#touch(run, sentAt, message.usage);
-				else run.entry.refreshMissed = true;
+				else if (run.entry.touchedAt <= sentAt) run.entry.refreshMissed = true;
 				this.#stop("refresh missed the cache");
 				return;
 			}

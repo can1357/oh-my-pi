@@ -17,7 +17,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
-import type { CompletionRecord } from "./session-entries";
+import type { CompletionRecord, ModelUsageEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 /** Session journal surface that records off-transcript model calls; journal-only managers omit it. */
@@ -67,7 +67,11 @@ export interface CompletionJournalOptions {
 }
 
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */
-export type CompletionJournal = (message: AssistantMessage, prompt?: string) => void;
+export type CompletionJournal = (
+	message: AssistantMessage,
+	prompt?: string,
+	cacheRefresh?: ModelUsageEntry["cacheRefresh"],
+) => void;
 
 /**
  * Build a reporter that journals every attempt of one side-channel request on
@@ -83,7 +87,7 @@ export function journalCompletion(
 ): CompletionJournal | undefined {
 	if (!isModelUsageLedger(manager)) return undefined;
 	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
-	return (message, prompt) => {
+	return (message, prompt, cacheRefresh) => {
 		try {
 			manager.appendModelUsage(
 				{
@@ -97,6 +101,7 @@ export function journalCompletion(
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
+					...(cacheRefresh ? { cacheRefresh } : {}),
 					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
 				},
 				owner,

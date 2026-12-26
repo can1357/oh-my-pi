@@ -1672,7 +1672,7 @@ export class TurnRecovery {
 				maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: predictionController.signal,
-				onUsage: usageMessage => {
+				onUsage: (usageMessage, cacheRefresh) => {
 					try {
 						const completion = completionRecord(undefined, usageMessage);
 						if (usageMessage.stopReason === "stop" && usageMessage.content.length > 0) {
@@ -1693,6 +1693,7 @@ export class TurnRecovery {
 								errorMessage: usageMessage.errorMessage,
 								duration: usageMessage.duration,
 								ttft: usageMessage.ttft,
+								...(cacheRefresh ? { cacheRefresh } : {}),
 								completion,
 							},
 							{ sessionId, parentId: leafId },

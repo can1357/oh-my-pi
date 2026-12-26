@@ -40,7 +40,7 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult, MCPManagerApi } from "../mcp";
-import type { CacheWarmer } from "./cache-warmer";
+import type { CacheRefreshOutcome, CacheWarmer } from "./cache-warmer";
 import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -821,8 +821,9 @@ export interface EphemeralTurnOptions {
 	 * Receives the provider's message for every side turn it billed, as soon as the
 	 * provider settles it (including an error event that never returns a reply), so
 	 * off-transcript callers can journal the spend. A throw is logged, never surfaced.
+	 * `cacheRefresh` is set when the turn read all the conversation has cached; journal it with the usage.
 	 */
-	onUsage?: (message: AssistantMessage) => void;
+	onUsage?: (message: AssistantMessage, cacheRefresh?: CacheRefreshOutcome) => void;
 	/**
 	 * Names the turn in the session journal (`recap`, `btw`). When set and no
 	 * `onUsage` is given, every billed attempt is written as a `model_usage` entry

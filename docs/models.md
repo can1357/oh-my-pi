@@ -717,8 +717,8 @@ available only where both catalog metadata and the request wire support it. Clau
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
 request support; an explicit `long` request falls back to `short` when unsupported. A tier
 without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
-compaction on a cold resume count from it. A recap, composer prediction or other side turn that
-reads everything the last reply left cached restarts the lifetime, as the provider does.
+compaction on a cold resume count from it. omp also counts a recap, composer prediction or other side
+turn that reads everything the conversation has cached as a use that restarts the lifetime.
 
 Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
 catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic

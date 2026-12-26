@@ -211,7 +211,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 					},
 				}),
 				signal,
-				onUsage: message => {
+				onUsage: (message, cacheRefresh) => {
 					if (!message.usage) return;
 					session.sessionManager.appendModelUsage(
 						{
@@ -224,6 +224,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 							errorMessage: message.errorMessage,
 							duration: message.duration,
 							ttft: message.ttft,
+							...(cacheRefresh ? { cacheRefresh } : {}),
 							// The prompt is a rendered template, so only the reply is kept.
 							completion: completionRecord(undefined, message),
 						},

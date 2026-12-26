@@ -1077,24 +1077,15 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		}
 		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
 		if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
-			if (!observation) continue;
+			const observed = scan.byModel.get(cacheModelKey(entry.provider, entry.model)) ?? observation;
+			if (!observed) continue;
 			const { sentAt, hit } = entry.cacheRefresh;
+			// Recorded once complete: a refresh and a side turn that overlap can land out of send order.
+			if (sentAt < observed.warmedAt) continue;
 			// A refresh that wrote the prefix again left it cached from its send, as a hit does.
 			const cached = hit || entry.usage.cacheWrite > 0;
-			observation.warmedAt = cached ? sentAt : 0;
-			observation.refreshMissed = !cached;
-			continue;
-		}
-		// A side turn (recap, composer prediction, /btw) replays the live prefix. One that read everything the reply
-		// left cached restarted its lifetime; a shorter read is another request's prefix, or a miss.
-		if (entry.type === "model_usage") {
-			const observed = scan.byModel.get(cacheModelKey(entry.provider, entry.model));
-			if (!observed) continue;
-			const { cacheRead, cacheWrite } = observed.reply.usage;
-			if (entry.usage.cacheRead < cacheRead + cacheWrite) continue;
-			const sentAt = Date.parse(entry.timestamp) - (entry.duration ?? 0);
-			observed.warmedAt = Math.max(observed.warmedAt, sentAt);
-			observed.refreshMissed = false;
+			observed.warmedAt = cached ? sentAt : 0;
+			observed.refreshMissed = !cached;
 			continue;
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -7932,13 +7923,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
 		const live = confirmed !== undefined && change?.kind !== "history";
-		// The warmer follows its own refreshes; the branch also records side turns that read the entry.
-		const readAt = confirmed
-			? this.#branchPromptCacheScanned().byModel.get(cacheModelKey(confirmed.model.provider, confirmed.model.id))
-					?.warmedAt
-			: undefined;
 		const entry: ObservedPromptCacheEntry | undefined = live
-			? { ...confirmed, touchedAt: Math.max(confirmed.touchedAt, readAt ?? 0), change, inferred: false }
+			? { ...confirmed, change, inferred: false }
 			: this.#inferredPromptCacheEntry();
 		if (!entry) return undefined;
 		return promptCacheStatus(entry, {
@@ -14975,7 +14961,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}),
 			// Journaled where the billed message exists, so a fork that ends in a
 			// provider error still records its spend before rejecting.
-			onUsage: message => this.#reportTitleUsage(usageOwner, "title-fork", message),
+			onUsage: (message, cacheRefresh) =>
+				this.#reportTitleUsage(usageOwner, "title-fork", message, undefined, cacheRefresh),
 			signal: AbortSignal.any([signal, AbortSignal.timeout(TITLE_FORK_TIMEOUT_MS)]),
 		})
 			.then(
@@ -15204,6 +15191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		purpose: "title" | "title-fork",
 		message: AssistantMessage,
 		prompt?: string,
+		cacheRefresh?: CacheRefreshOutcome,
 	): void {
 		try {
 			this.sessionManager.appendModelUsage(
@@ -15217,6 +15205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
+					...(cacheRefresh ? { cacheRefresh } : {}),
 					completion: completionRecord(prompt, message),
 				},
 				owner,
@@ -17697,8 +17686,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		assertEphemeralTurnReady();
 		const cacheSessionId = this.sessionId;
 		// Created with the snapshot so the entry sits on the leaf the turn read.
-		const usageReporter =
-			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
+		const journal = args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined;
+		const usageReporter: EphemeralTurnOptions["onUsage"] =
+			args.onUsage ?? (journal && ((message, cacheRefresh) => journal(message, undefined, cacheRefresh)));
 		if (args.readTools && args.tools === false)
 			throw new Error("readTools needs the tool catalog; omit tools: false.");
 		// Only names the factory can build: the reminder never offers a tool that would not run.
@@ -17779,8 +17769,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let assistantMessage: AssistantMessage | undefined;
 		// Reported where the provider settles the request, before any later step can throw it away.
 		const reportUsage = (message: AssistantMessage) => {
+			// The prefix it read is the live conversation's, unless that was replaced while it ran.
+			const cacheRefresh =
+				this.#sessionGeneration === sessionGeneration ? this.#cacheWarmer?.onSideTurn(model, message) : undefined;
 			try {
-				usageReporter?.(message);
+				usageReporter?.(message, cacheRefresh);
 			} catch (error) {
 				logger.debug("ephemeral-turn: usage reporter failed", {
 					error: error instanceof Error ? error.message : String(error),
