@@ -5,11 +5,14 @@ const LEGACY_INTENT_FIELD = "__intent";
 const RESULT_SUMMARY_LIMIT = 200;
 const RESULT_FINGERPRINT_LIMIT = 500;
 const RESULT_FINGERPRINT_HALF = RESULT_FINGERPRINT_LIMIT / 2;
+const RESULT_FINGERPRINT_OVERSAMPLE = RESULT_FINGERPRINT_HALF + 64;
 const ARGUMENT_SUMMARY_LIMIT = 400;
 /** Longest multi-turn cycle (`[A, B, ..., F]`) tracked by the history window. */
 const MAX_CYCLE_PERIOD = 6;
 /** Minimum full consecutive repetitions before a multi-turn cycle (`period >= 2`) triggers. */
 const MIN_CYCLE_REPEATS = 3;
+/** Result token that keeps digits verbatim: path separator or letter-leading stem + letter-leading extension (not `0.41s`). */
+const RESULT_PATH_TOKEN = /[/\\]|[A-Za-z_][A-Za-z0-9_-]*\.[A-Za-z][A-Za-z0-9_-]{0,7}$/;
 const PATH_ARGUMENT_KEY =
 	/(?:^|[_-])(?:paths?|files?|filepaths?|filenames?|dirs?|directories?|cwd|urls?|uris?)(?:[_-]|$)/i;
 /** Argument keys whose changing value advances through a result set instead of repeating it. */
@@ -135,13 +138,29 @@ function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCall
 	return summarizeText(textParts.join("\n"), RESULT_SUMMARY_LIMIT);
 }
 
+function normalizeResultDigits(value: string): string {
+	return value
+		.split(/(\s+)/)
+		.map(part => (RESULT_PATH_TOKEN.test(part) ? part : part.replace(/\d+(?:\.\d+)*/g, "<n>")))
+		.join("");
+}
+
 function fingerprintResultText(text: string): string {
 	const collapsed = text.replace(/\s+/g, " ").trim();
-	const sampled =
-		collapsed.length > RESULT_FINGERPRINT_LIMIT
-			? `${collapsed.slice(0, RESULT_FINGERPRINT_HALF)}\0${collapsed.slice(-RESULT_FINGERPRINT_HALF)}`
-			: collapsed;
-	return normalizeStringDigits(sampled);
+	if (collapsed.length <= RESULT_FINGERPRINT_LIMIT + 128) {
+		const normalized = normalizeResultDigits(collapsed);
+		return normalized.length > RESULT_FINGERPRINT_LIMIT
+			? `${normalized.slice(0, RESULT_FINGERPRINT_HALF)}\0${normalized.slice(-RESULT_FINGERPRINT_HALF)}`
+			: normalized;
+	}
+	// Oversample before normalizing so a digit-width change (`9.8s` -> `10.2s`)
+	// inside the head or tail window does not shift the final slice boundary.
+	const head = normalizeResultDigits(collapsed.slice(0, RESULT_FINGERPRINT_OVERSAMPLE)).slice(
+		0,
+		RESULT_FINGERPRINT_HALF,
+	);
+	const tail = normalizeResultDigits(collapsed.slice(-RESULT_FINGERPRINT_OVERSAMPLE)).slice(-RESULT_FINGERPRINT_HALF);
+	return `${head}\0${tail}`;
 }
 
 /**
@@ -189,10 +208,10 @@ function fingerprintToolResults(toolCalls: readonly ToolCall[], toolResults: rea
 }
 
 interface TurnFingerprint {
-	readonly exactHash: string;
-	readonly normalizedHash: string;
-	readonly assistantText: string;
-	readonly resultFingerprint: string;
+	readonly exactHash: number | bigint;
+	readonly normalizedHash: number | bigint;
+	readonly assistantTextHash: number | bigint | undefined;
+	readonly resultHash: number | bigint;
 }
 
 /**
@@ -204,10 +223,10 @@ export class ToolCallLoopGuard {
 	#threshold: number;
 	#exemptTools: ReadonlySet<string>;
 	#exemptionAlias: ((call: ToolCall) => string | undefined) | undefined;
-	#lastHash: string | undefined;
+	#lastHash: number | bigint | undefined;
 	#count = 0;
-	#lastNormalizedHash: string | undefined;
-	#lastAssistantText: string | undefined;
+	#lastNormalizedHash: number | bigint | undefined;
+	#lastAssistantTextHash: number | bigint | undefined;
 	#unresolvedCount = 0;
 	#noopPollCount = 0;
 	#history: TurnFingerprint[] = [];
@@ -290,12 +309,13 @@ export class ToolCallLoopGuard {
 		const canonicalCalls = toolCalls
 			.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]))
 			.sort();
-		const turnHash = JSON.stringify(canonicalCalls);
+		const exactHash = Bun.hash(JSON.stringify(canonicalCalls));
 		const normalizedCalls = toolCalls
 			.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)]))
 			.sort();
-		const normalizedHash = JSON.stringify(normalizedCalls);
+		const normalizedHash = Bun.hash(JSON.stringify(normalizedCalls));
 		const assistantText = normalizeAssistantText(turn.message);
+		const assistantTextHash = assistantText.length > 0 ? Bun.hash(assistantText) : undefined;
 		// The normalized fingerprint only continues the run when the assistant's
 		// own text repeats too, which keeps narration-varying iteration out of
 		// the detector. Argument keys that name paths, files or URLs, and keys
@@ -304,23 +324,23 @@ export class ToolCallLoopGuard {
 		// (shell commands) stay too. Legitimate pagination and sweeps over
 		// distinct files read as distinct turns.
 		const normalizedRepeat =
-			assistantText.length > 0 &&
+			assistantTextHash !== undefined &&
 			normalizedHash === this.#lastNormalizedHash &&
-			assistantText === this.#lastAssistantText;
-		if (turnHash === this.#lastHash || normalizedRepeat) {
+			assistantTextHash === this.#lastAssistantTextHash;
+		if (exactHash === this.#lastHash || normalizedRepeat) {
 			this.#count++;
 		} else {
 			this.#count = 1;
 		}
-		this.#lastHash = turnHash;
-		this.#lastNormalizedHash = assistantText.length > 0 ? normalizedHash : undefined;
-		this.#lastAssistantText = assistantText.length > 0 ? assistantText : undefined;
+		this.#lastHash = exactHash;
+		this.#lastNormalizedHash = assistantTextHash !== undefined ? normalizedHash : undefined;
+		this.#lastAssistantTextHash = assistantTextHash;
 
 		const fingerprint: TurnFingerprint = {
-			exactHash: turnHash,
+			exactHash,
 			normalizedHash,
-			assistantText,
-			resultFingerprint: fingerprintToolResults(toolCalls, turn.toolResults),
+			assistantTextHash,
+			resultHash: Bun.hash(fingerprintToolResults(toolCalls, turn.toolResults)),
 		};
 		this.#pushHistory(fingerprint);
 
@@ -344,7 +364,7 @@ export class ToolCallLoopGuard {
 		this.#lastHash = undefined;
 		this.#count = 0;
 		this.#lastNormalizedHash = undefined;
-		this.#lastAssistantText = undefined;
+		this.#lastAssistantTextHash = undefined;
 		this.#unresolvedCount = 0;
 		this.#history = [];
 	}
@@ -374,10 +394,10 @@ export class ToolCallLoopGuard {
 				const prior = this.#history[i - period]!;
 				const sameCall =
 					current.exactHash === prior.exactHash ||
-					(current.assistantText.length > 0 &&
-						current.assistantText === prior.assistantText &&
+					(current.assistantTextHash !== undefined &&
+						current.assistantTextHash === prior.assistantTextHash &&
 						current.normalizedHash === prior.normalizedHash);
-				if (current.resultFingerprint === prior.resultFingerprint && sameCall) {
+				if (current.resultHash === prior.resultHash && sameCall) {
 					matched++;
 				} else {
 					break;

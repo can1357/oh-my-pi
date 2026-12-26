@@ -238,7 +238,11 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(mock.calls).toHaveLength(11);
 		expect(redirects).toHaveLength(5);
 		expect(notices).toHaveLength(1);
-		expect(lastAssistant).toMatchObject({ stopReason: "aborted" });
+		expect(notices[0]).toContain("loop-redirect limit");
+		expect(lastAssistant).toMatchObject({
+			stopReason: "aborted",
+			errorMessage: expect.stringContaining("loop-redirect limit"),
+		});
 	});
 
 	it("does not let interleaved idle waits reset consecutive redirects", async () => {

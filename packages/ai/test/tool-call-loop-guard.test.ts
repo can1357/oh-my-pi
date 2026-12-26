@@ -361,12 +361,14 @@ describe("ToolCallLoopGuard multi-turn cycles", () => {
 		expect(guard.recordTurn(turn([{ name: "edit", args: { path: "flags.ts" }, result: "updated" }]))).toBeNull();
 	});
 
-	test("detects a 2-turn cycle whose tool results vary only by timing digits", () => {
+	test("detects a 2-turn cycle whose tool results vary by decimal timings or width shifts", () => {
 		const guard = guardOf(2);
+		const durations = ["0.41s", "9.8s", "10.23s"];
+		const longBody = "assert failed in src/file2.ts: ".repeat(20);
 		const step = (i: number) =>
 			i % 2 === 0
 				? turn([{ name: "read", args: { path: "a.ts" }, result: "const x = 1;" }])
-				: turn([bash("bun test a.test.ts", `1 fail [took ${100 + i}ms]`)]);
+				: turn([bash("pytest -q", `${longBody}1 failed in ${durations[Math.floor(i / 2)]}`)]);
 		// Two cycles (4 turns) stay clear; the third cycle (6th turn) trips with period 2.
 		const detections = Array.from({ length: 6 }, (_, i) => guard.recordTurn(step(i)));
 		expect(detections.slice(0, 5)).toEqual([null, null, null, null, null]);

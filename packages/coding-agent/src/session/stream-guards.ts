@@ -40,10 +40,11 @@ const TOOL_CALL_LOOP_NOTICE_SOURCE = "tool-call-loop";
  */
 const TOOL_CALL_LOOP_CONSECUTIVE_REDIRECT_LIMIT = 2;
 /**
- * Total loop redirects allowed within one user prompt even when the model
+ * Total loop redirects allowed within one continuous run even when the model
  * emits a distinct turn between loops before falling back into another loop.
+ * Resets when a run yields cleanly to idle or a new prompt starts.
  */
-const TOOL_CALL_LOOP_PROMPT_REDIRECT_LIMIT = 5;
+const TOOL_CALL_LOOP_RUN_REDIRECT_LIMIT = 5;
 // Prefix of the native no-op diagnostic emitted by the Rust edit engine when a
 // preview produces byte-identical content. Kept in sync with
 // crates/edit/src/modes/replace.rs and crates/edit/src/hashline/preview.rs
@@ -196,7 +197,10 @@ export class StreamingEditGuard {
 	}
 }
 
-function formatPersistentLoopAbortReason(detection: RepeatedToolCallDetection): string {
+function formatPersistentLoopAbortReason(detection: RepeatedToolCallDetection, hitRunLimit: boolean): string {
+	if (hitRunLimit) {
+		return `Stopped after hitting the loop-redirect limit (${TOOL_CALL_LOOP_RUN_REDIRECT_LIMIT} redirects in one run; latest: ${detection.toolName}).`;
+	}
 	if (detection.kind === "unresolved_tool_call") {
 		return `Stopped after ${detection.count} turns calling nonexistent tools (latest: ${detection.toolName}) ignored loop redirects.`;
 	}
@@ -211,12 +215,12 @@ export class LoopGuards {
 	readonly #host: StreamGuardsHost;
 	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard(() => {
 		this.#consecutiveRedirects = 0;
-		this.#promptRedirects = 0;
+		this.#runRedirects = 0;
 	});
 	#promptGeneration = -1;
 	#promptSequence = -1;
 	#consecutiveRedirects = 0;
-	#promptRedirects = 0;
+	#runRedirects = 0;
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
@@ -230,7 +234,7 @@ export class LoopGuards {
 			this.#promptGeneration = generation;
 			this.#promptSequence = sequence;
 			this.#consecutiveRedirects = 0;
-			this.#promptRedirects = 0;
+			this.#runRedirects = 0;
 			this.#toolCallLoopGuard.reset();
 		}
 		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
@@ -238,33 +242,35 @@ export class LoopGuards {
 			if (!this.#toolCallLoopGuard.lastTurnTransparent) {
 				this.#consecutiveRedirects = 0;
 			}
+			if (context?.willContinue === false) {
+				this.#runRedirects = 0;
+			}
 			return;
 		}
 		if (context?.willContinue === false) return;
-		if (
-			this.#consecutiveRedirects >= TOOL_CALL_LOOP_CONSECUTIVE_REDIRECT_LIMIT ||
-			this.#promptRedirects >= TOOL_CALL_LOOP_PROMPT_REDIRECT_LIMIT
-		) {
-			this.#abortPersistentLoop(detection);
+		const hitConsecutiveLimit = this.#consecutiveRedirects >= TOOL_CALL_LOOP_CONSECUTIVE_REDIRECT_LIMIT;
+		const hitRunLimit = this.#runRedirects >= TOOL_CALL_LOOP_RUN_REDIRECT_LIMIT;
+		if (hitConsecutiveLimit || hitRunLimit) {
+			this.#abortPersistentLoop(detection, !hitConsecutiveLimit && hitRunLimit);
 			return;
 		}
 		this.#consecutiveRedirects++;
-		this.#promptRedirects++;
+		this.#runRedirects++;
 		this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
-	#abortPersistentLoop(detection: RepeatedToolCallDetection): void {
-		const reason = formatPersistentLoopAbortReason(detection);
+	#abortPersistentLoop(detection: RepeatedToolCallDetection, hitRunLimit: boolean): void {
+		const reason = formatPersistentLoopAbortReason(detection, hitRunLimit);
 		logger.warn("cross-turn tool-call loop persisted after redirects; aborting run", {
 			kind: detection.kind,
 			toolName: detection.toolName,
 			count: detection.count,
 			...(detection.cycleLength !== undefined ? { cycleLength: detection.cycleLength } : {}),
 			consecutiveRedirects: this.#consecutiveRedirects,
-			promptRedirects: this.#promptRedirects,
+			runRedirects: this.#runRedirects,
 		});
 		this.#consecutiveRedirects = 0;
-		this.#promptRedirects = 0;
+		this.#runRedirects = 0;
 		this.#toolCallLoopGuard.reset();
 		this.#host.emitNotice("warning", reason, TOOL_CALL_LOOP_NOTICE_SOURCE);
 		this.#host.agent.abort(new Error(reason));
