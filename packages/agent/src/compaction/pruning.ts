@@ -50,6 +50,8 @@ export interface PruneConfig extends CacheLookbackConfig {
 	 * unchanged.
 	 */
 	supersedeKey?: SupersedeKeyFn;
+	/** Whether a non-error result can replace earlier successes (see {@link SupersedePruneConfig.supersedeEligible}). */
+	supersedeEligible?: SupersedeEligibleFn;
 	/** Whether a keyed result shows its whole target (see {@link SupersedePruneConfig.supersedeComplete}). */
 	supersedeComplete?: SupersedeCompleteFn;
 	/** Useless-flagged results bypass the protect window (see {@link USELESS_NOTICE}). Default true. */
@@ -149,6 +151,9 @@ export type SupersedeKeyFn = (
 	result?: ToolResultMessage,
 ) => string | undefined;
 
+/** Whether a non-error result counts as a success for supersession. */
+export type SupersedeEligibleFn = (message: ToolResultMessage) => boolean;
+
 /**
  * Whether a successful keyed result shows its whole target, so a result for a
  * parent key (e.g. a selector-free read) may supersede child-key results (e.g.
@@ -159,6 +164,8 @@ export type SupersedeCompleteFn = (message: ToolResultMessage) => boolean;
 export interface SupersedePruneConfig extends CacheLookbackConfig {
 	/** Supersede key function; a newer successful result with the same key supersedes older ones (see {@link SupersedeKeyFn}). */
 	supersedeKey?: SupersedeKeyFn;
+	/** Defaults to true. A result rejected here can replace only earlier failures of the same key. */
+	supersedeEligible?: SupersedeEligibleFn;
 	/**
 	 * Whether a successful keyed result is complete. Absent, every successful
 	 * result is complete. Child-key results are superseded only when the parent
@@ -381,8 +388,8 @@ interface NewerResults {
  * whose paired call resolves a supersede key, a LATER successful result of the
  * same key supersedes it, as does its `"\u0000"`-prefix parent key when that
  * key's newest successful result is complete. A failed result supersedes only
- * older failed results. Notice-only results that opt out via `canSupersede`
- * count as failures here. An older failed result is superseded by any later
+ * older failed results. Results rejected by `supersedeEligible` count as
+ * failures here. An older failed result is superseded by any later
  * result of its key or a later successful result of its parent key.
  */
 function collectSupersededResults(
@@ -390,10 +397,10 @@ function collectSupersededResults(
 	start: number,
 	tokenizer: Tokenizer,
 	toolCalls: SentToolCalls,
-	supersedeKey: SupersedeKeyFn,
-	supersedeComplete: SupersedeCompleteFn | undefined,
-	protectedTools: readonly ProtectedToolMatcher[],
+	config: PruneConfig | SupersedePruneConfig,
 ): SupersedeCandidate[] {
+	const { supersedeKey, supersedeEligible, supersedeComplete, protectedTools } = config;
+	if (!supersedeKey) return [];
 	// Walk newest → oldest: supersession only depends on NEWER results, so
 	// stopping at `start` yields exactly the full scan's candidates at/after it.
 	const candidates: SupersedeCandidate[] = [];
@@ -410,8 +417,7 @@ function collectSupersededResults(
 		const separator = key.indexOf("\u0000");
 		const sameKey = newerByKey.get(key);
 		const parent = separator >= 0 ? newerByKey.get(key.slice(0, separator)) : undefined;
-		const details = message.details as { canSupersede?: boolean } | undefined;
-		const success = !message.isError && details?.canSupersede !== false;
+		const success = !message.isError && (supersedeEligible?.(message) ?? true);
 		const superseded = !success
 			? sameKey !== undefined || parent?.success === true
 			: sameKey?.success === true || parent?.complete === true;
@@ -478,17 +484,7 @@ function selectSupersededCandidates(
 ): SupersedeCandidate[] {
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
 	const toolCalls = new SentToolCalls(entries, boundaryIndex);
-	const candidates = config.supersedeKey
-		? collectSupersededResults(
-				entries,
-				boundaryIndex,
-				tokenizer,
-				toolCalls,
-				config.supersedeKey,
-				config.supersedeComplete,
-				config.protectedTools,
-			)
-		: [];
+	const candidates = collectSupersededResults(entries, boundaryIndex, tokenizer, toolCalls, config);
 	if (config.pruneUseless) {
 		const exclude = new Set(candidates.map(candidate => candidate.message));
 		for (const candidate of collectUselessResults(
@@ -606,15 +602,9 @@ export function pruneToolOutputs(
 	const toolCalls = new SentToolCalls(entries, boundaryIndex);
 	const supersededMessages = config.supersedeKey
 		? new Set(
-				collectSupersededResults(
-					entries,
-					boundaryIndex,
-					tokenizer,
-					toolCalls,
-					config.supersedeKey,
-					config.supersedeComplete,
-					config.protectedTools,
-				).map(candidate => candidate.message),
+				collectSupersededResults(entries, boundaryIndex, tokenizer, toolCalls, config).map(
+					candidate => candidate.message,
+				),
 			)
 		: undefined;
 	const uselessMessages =

@@ -1,6 +1,12 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ReadToolDetails } from "./details/read";
 
+/** Bounds notices contain no source lines. Older results without the flag keep their usual behavior. */
+export function canSupersedeReadResult(message: ToolResultMessage): boolean {
+	const details = message.details as ReadToolDetails | undefined;
+	return details?.canSupersede !== false;
+}
+
 /**
  * Whether a successful `read` result shows its whole file, so it may supersede earlier range reads of it
  * (`supersedeComplete` for `pruneSupersededToolResults`). Needs positive proof: a scanned line count or a

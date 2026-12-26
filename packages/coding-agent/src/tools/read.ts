@@ -4155,6 +4155,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const { offset, limit } = selToOffsetLimit(resolveTailSelector(parsed, allLines.length));
 			const start = offset ? Math.max(0, offset - 1) : 0;
 			if (start >= allLines.length) {
+				details.canSupersede = false;
 				const suggestion =
 					allLines.length === 0
 						? "The listing is empty."
