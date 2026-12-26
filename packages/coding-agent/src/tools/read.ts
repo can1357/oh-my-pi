@@ -222,6 +222,7 @@ import {
 import { isSqliteFile, parseSqlitePathCandidates } from "./sqlite-reader";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
+import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
 import { ToolError } from "./tool-errors";
@@ -3034,7 +3035,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							);
 						}
 					}
-					throw new ToolError(`Path '${localReadPath}' not found`);
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new ToolError(`Path '${localReadPath}' not found${hint}`);
 				}
 			} else {
 				throw error;
@@ -3236,7 +3238,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				notebookJson = await Bun.file(absolutePath).text();
 			} catch (error) {
-				if (isEnoent(error)) throw new Error(`File not found: ${resolvedDisplayPath}`);
+				if (isEnoent(error)) {
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new Error(`File not found: ${resolvedDisplayPath}${hint}`);
+				}
 				throw error;
 			}
 			const notebookText = notebookToEditableText(notebookJson, resolvedDisplayPath);
