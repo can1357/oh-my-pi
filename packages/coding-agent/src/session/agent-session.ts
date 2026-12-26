@@ -11862,6 +11862,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				userInitiated: options?.userInitiated,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11943,6 +11944,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, imagesWithKeptVideos, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				userInitiated: options?.userInitiated,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12011,7 +12013,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				onPromptAdmitted: onPromptReachedAdmitted,
-				rearmTodoReminder: options?.userInitiated ?? promptAttribution === "user",
+				rearmTodoReminder: options?.userInitiated ?? isDeliveredUserTurn(message),
 				followUpBatch: followUps,
 				clientOwned: true,
 				images: normalizedImages,
@@ -13350,6 +13352,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
+			/** Explicit prompt cycle classification; queued turns carry it to `message_start`. */
+			userInitiated?: boolean;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13477,6 +13481,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				content,
 				...(richText && { richText }),
 				attribution,
+				...(options?.userInitiated === false ? { userInitiated: false } : {}),
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -13501,6 +13506,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
+			options?.userInitiated,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13525,6 +13531,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
+		userInitiated?: boolean,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -13533,6 +13540,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
 			attribution,
+			...(userInitiated === false ? { userInitiated: false } : {}),
 			timestamp,
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(userMessage);

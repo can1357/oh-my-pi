@@ -174,5 +174,10 @@ describe("AgentSession todo reminder across prompt cycles", () => {
 		await session.prompt("continue", { synthetic: true });
 		await session.waitForIdle();
 		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+
+		// A synthetic prompt with attribution:"user" still does not re-arm.
+		await session.prompt("attributed continuation", { synthetic: true, attribution: "user" });
+		await session.waitForIdle();
+		expect(reminders).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
 	});
 });
