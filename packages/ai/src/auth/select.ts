@@ -765,7 +765,7 @@ export class CredentialSelector {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthResolutionResult | undefined> {
-		await this.#deps.pool.adoptExternalChanges();
+		await this.#deps.pool.adoptExternalChanges(provider);
 		const stored = this.#deps.pool
 			.credentials(provider)
 			.map((credential, index) => ({ credential, index }))

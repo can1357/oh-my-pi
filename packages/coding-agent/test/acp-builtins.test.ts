@@ -137,7 +137,7 @@ function createRuntime() {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: (async () => {}) as SlashCommandRuntime["reloadPlugins"],
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -321,27 +321,63 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reloads without folding on /reload keep and reports what stays for a restart", async () => {
+	it("reloads without folding on /reload keep", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
 		runtime.reloadPlugins = async () => {
 			reloads++;
 		};
-		let folds = 0;
+		const kept: (boolean | undefined)[] = [];
 		Object.assign(runtime.session, {
 			agentKind: "main",
 			headChangeHeld: true,
-			foldHead: async () => {
-				folds++;
-				return true;
+			reloadAll: async (reload: () => Promise<void>, keepCache?: boolean) => {
+				await reload();
+				kept.push(keepCache);
+				return { head: "unchanged", errors: [] };
 			},
 		});
 		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
-		expect(folds).toBe(0);
-		expect(output).toEqual([
-			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
-		]);
+		expect(kept).toEqual([true]);
+		expect(output).toEqual(["Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."]);
+	});
+
+	it("returns at once from a /reload during a reply and reports it when it ran", async () => {
+		const { output, runtime } = createRuntime();
+		const yielded = Promise.withResolvers<void>();
+		const reported = Promise.withResolvers<void>();
+		const emit = runtime.output;
+		runtime.output = async (text, ...rest) => {
+			await emit(text, ...rest);
+			if (output.length === 2) reported.resolve();
+		};
+		Object.assign(runtime.session, {
+			reloadWouldWait: true,
+			reloadAll: async () => {
+				await yielded.promise;
+				return { head: "unchanged", errors: [{ path: "/ext/broken.ts", error: "no" }] };
+			},
+		});
+		expect(await run("/reload", runtime)).toEqual(CONSUMED);
+		expect(output).toEqual(["Reload queued; it runs once the agent yields."]);
+		yielded.resolve();
+		await reported.promise;
+		expect(output[1]).toContain("/ext/broken.ts");
+	});
+
+	it("restarts extensions on /reload, folds them in and reports the cache break", async () => {
+		const { output, runtime } = createRuntime();
+		const reload = spyOn(runtime, "reloadPlugins");
+		Object.assign(runtime.session, {
+			reloadAll: async (reloadState: () => Promise<void>) => {
+				await reloadState();
+				return { head: "folded", errors: [] };
+			},
+		});
+		expect(await run("/reload", runtime)).toEqual(CONSUMED);
+		expect(reload.mock.calls).toEqual([[true]]);
+		expect(output).toEqual(["Reloaded. The next request rewrites the cached prompt (one cache break)."]);
 	});
 
 	it("toggles extended context with explicit controls and reports state", async () => {

@@ -40,6 +40,7 @@ import type {
 	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
+	HeadReload,
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
@@ -190,8 +191,8 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
-	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/** `/reload` on this session: reload skills and commands, re-render and apply its head. */
+	reloadContext(keepCache?: boolean): Promise<HeadReload>;
 	/**
 	 * Render this session's full branch transcript (compacted turns and
 	 * running tool calls included) on its home thread; null when the home is
