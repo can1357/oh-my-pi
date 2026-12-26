@@ -253,11 +253,11 @@ export class GithubMentionPart implements MentionPart {
 		const trimmed = q.query.trim().replace(/^#/, "");
 		const wantPr = !q.subKind || q.subKind === "pr" || q.subKind === "github";
 		const wantIssue = !q.subKind || q.subKind === "issue" || q.subKind === "github";
-		const filtered = entries.filter(e => (e.kind === "pr" ? wantPr : wantIssue));
 
 		// Bare query: show most recently updated open PRs/issues first.
 		if (!trimmed) {
-			const ordered = [...filtered].sort((a, b) => {
+			const ordered = entries.filter(e => (e.kind === "pr" ? wantPr : wantIssue));
+			ordered.sort((a, b) => {
 				const aOpen = a.state === "open" ? 0 : 1;
 				const bOpen = b.state === "open" ? 0 : 1;
 				return aOpen - bOpen || b.updatedAt.localeCompare(a.updatedAt) || b.number - a.number;
@@ -267,29 +267,30 @@ export class GithubMentionPart implements MentionPart {
 				category: "vcs",
 				items,
 				bestTier: items.length > 0 ? MATCH_TIER.Medium : MATCH_TIER.None,
-				total: filtered.length,
+				total: ordered.length,
 				loading,
 				available: true,
 			};
 		}
 
-		const isNumeric = POSITIVE_INT_RE.test(trimmed);
+		const queryNumber = POSITIVE_INT_RE.test(trimmed) ? Number(trimmed) : undefined;
 		const lower = trimmed.toLowerCase();
 		const fuzzyQuery = new FuzzyQuery(trimmed);
 		const scored: Array<{ item: MentionItem; score: number }> = [];
-		/** Numbers the index already names, whatever their kind (GitHub shares the number space). */
-		const knownNumbers = new Set<string>();
+		let knownNumber = false;
 
-		for (const entry of filtered) {
-			const numStr = String(entry.number);
+		for (const entry of entries) {
+			// GitHub shares numbers across kinds, even when the query only shows one kind.
+			const exact = entry.number === queryNumber;
+			if (exact) knownNumber = true;
+			if (entry.kind === "pr" ? !wantPr : !wantIssue) continue;
 			const titleLower = entry.title.toLowerCase();
 			const authorLower = entry.author.toLowerCase();
 			let tier: MatchTier | null = null;
 			let score = 0;
-			if (numStr === trimmed) {
+			if (exact) {
 				tier = MATCH_TIER.Exact;
-				knownNumbers.add(numStr);
-			} else if (isNumeric && numStr.startsWith(trimmed)) {
+			} else if (queryNumber !== undefined && String(entry.number).startsWith(trimmed)) {
 				tier = MATCH_TIER.Strong;
 				score = 5;
 			} else if (titleLower.startsWith(lower)) {
@@ -313,13 +314,15 @@ export class GithubMentionPart implements MentionPart {
 			scored.push({ item: buildIndexedItem(entry, tier), score: score + openBonus });
 		}
 
-		// Instant synthetic `#<N>` suggestions, only while the prefetched index doesn't already
-		// name that number: GitHub shares the issue/PR number space, so a known `#12` says the kind.
-		if (isNumeric && (q.trigger === "#" || q.subKind === "github" || q.subKind === "pr" || q.subKind === "issue")) {
-			if (wantPr && !knownNumbers.has(trimmed)) {
+		if (
+			queryNumber !== undefined &&
+			!knownNumber &&
+			(q.trigger === "#" || q.subKind === "github" || q.subKind === "pr" || q.subKind === "issue")
+		) {
+			if (wantPr) {
 				scored.unshift({ item: buildSyntheticItem("pr", trimmed, MATCH_TIER.Exact), score: -1 });
 			}
-			if (wantIssue && !knownNumbers.has(trimmed)) {
+			if (wantIssue) {
 				scored.unshift({ item: buildSyntheticItem("issue", trimmed, MATCH_TIER.Exact), score: 0 });
 			}
 		}
