@@ -69,7 +69,7 @@ describe("browser launch stealth defaults", () => {
 });
 
 describe("shared browser launch", () => {
-	it("suppresses the broker-owned blank startup window", async () => {
+	it("suppresses the broker-owned blank startup window and caps the kept profile's page caches", async () => {
 		const previousExecutable = process.env.PUPPETEER_EXECUTABLE_PATH;
 		process.env.PUPPETEER_EXECUTABLE_PATH = "/test/chrome";
 		try {
@@ -79,6 +79,7 @@ describe("shared browser launch", () => {
 			});
 
 			expect(launch?.args).toContain("--no-startup-window");
+			expect(launch?.args).toContain("--disk-cache-size=104857600");
 		} finally {
 			if (previousExecutable === undefined) delete process.env.PUPPETEER_EXECUTABLE_PATH;
 			else process.env.PUPPETEER_EXECUTABLE_PATH = previousExecutable;
