@@ -2712,6 +2712,16 @@ export class WorkerCore {
 		try {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
+			this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
+				computer: msg.session.computerWindows === true,
+				notice: text => this.#notice(text),
+				pageDialog: () => this.#dialogs?.state().open === true,
+			});
+			if (msg.settle) {
+				const { quickOpMs } = resolveOpTimeouts(msg.timeoutMs);
+				const settle = (sig: AbortSignal) => this.#settleAfterAction(sig, quickOpMs);
+				await this.#runOp(active, "waiting for the last action", signal, quickOpMs, settle, { dialog: "blocks" });
+			}
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);
@@ -2782,11 +2792,6 @@ export class WorkerCore {
 			if (signal.aborted) onCancel();
 			else signal.addEventListener("abort", onCancel, { once: true });
 			try {
-				this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
-					computer: msg.session.computerWindows === true,
-					notice: text => this.#notice(text),
-					pageDialog: () => this.#dialogs?.state().open === true,
-				});
 				const hooks = this.#hooksForActiveRun();
 				if (!hooks) throw new ToolError("Browser runtime started without an active run");
 				returnValue = await withBrowserPromiseCombinatorTracking(

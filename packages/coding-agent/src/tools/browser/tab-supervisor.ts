@@ -300,7 +300,11 @@ export type RunInTabOptions = {
 	 * once rather than with the run's result, so a run that later fails or hangs still shows it.
 	 */
 	onNotice?: (text: string) => void;
-} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
+} & (
+	| { code: string; callChain?: undefined; settle?: undefined }
+	/** `settle`: on a Chromium tab, let the actions before the call land first, as `tab.observe()` does. */
+	| { callChain: readonly TabCallStep[]; code?: undefined; settle?: boolean }
+);
 
 export interface ReleaseTabOptions {
 	kill?: boolean;
@@ -1393,6 +1397,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				signal: opts.signal,
 				session: opts.session,
 				waitsForDownload: opts.waitsForDownload,
+				settle: opts.settle,
 				onNotice: opts.onNotice,
 			}
 		: {
@@ -1441,6 +1446,7 @@ type RunTabOptions = {
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
 	readopted?: boolean;
 	waitsForDownload?: boolean;
+	settle?: boolean;
 	onNotice?: (text: string) => void;
 } & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
@@ -1679,6 +1685,7 @@ async function dispatchRun(
 				code,
 				timeoutMs: opts.timeoutMs,
 				session: snapshot,
+				settle: opts.settle,
 			});
 		} catch (error) {
 			// Bun throws `InvalidStateError` once the worker is gone, which can precede its exit event.
