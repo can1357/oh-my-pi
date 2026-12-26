@@ -801,22 +801,30 @@ struct WalkNode {
 	children: Vec<Self>,
 }
 
+/// What a walk reads of each element beyond what `find()` matches on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkExtras {
+	None,
+	Actions,
+	/// Actions, and the states only `ax()` lines print.
+	Lines,
+}
+
 struct WalkState {
-	visited:     u32,
-	skipped:     u32,
+	visited:   u32,
+	skipped:   u32,
 	/// The skipped nodes the app destroyed before the walk read them, as
 	/// Activity Monitor does with its rows while the walk is under way.
-	vanished:    u32,
+	vanished:  u32,
 	/// Whether a node was read with [`AxProps::partial`] set.
-	partial:     bool,
-	max_nodes:   u32,
-	max_depth:   u32,
-	truncated:   bool,
+	partial:   bool,
+	max_nodes: u32,
+	max_depth: u32,
+	truncated: bool,
 	/// Children left unread under elements with too many to read whole.
-	unread:      u32,
-	bounds:      WalkBounds,
-	/// Whether the walk reads the states only `ax()` lines print.
-	line_states: bool,
+	unread:    u32,
+	bounds:    WalkBounds,
+	extras:    WalkExtras,
 }
 
 impl WalkState {
@@ -831,13 +839,12 @@ impl WalkState {
 			truncated: false,
 			unread: 0,
 			bounds,
-			line_states: false,
+			extras: WalkExtras::None,
 		}
 	}
 
-	/// Reads the states only `ax()` lines print.
-	const fn line_states(mut self) -> Self {
-		self.line_states = true;
+	const fn with(mut self, extras: WalkExtras) -> Self {
+		self.extras = extras;
 		self
 	}
 
@@ -894,7 +901,7 @@ fn walk_raw_with(
 	} else {
 		0
 	};
-	let (props, child_handles) = match read(backend, &handle, state.bounds, max_children) {
+	let (mut props, child_handles) = match read(backend, &handle, state.bounds, max_children) {
 		Ok(node) => node,
 		// An app that stops answering would make every node left wait it out,
 		// and every read after a cancel fails the same way.
@@ -915,7 +922,7 @@ fn walk_raw_with(
 		state.unread = state.unread.saturating_add(props.unread_children);
 	}
 	let in_web = in_web || props.role == "webarea";
-	let writable = if state.line_states {
+	let writable = if state.extras == WalkExtras::Lines {
 		writable(backend, &handle, &props, in_web)
 	} else {
 		Writable::Unmarked
@@ -928,6 +935,11 @@ fn walk_raw_with(
 		if state.truncated && state.visited >= state.max_nodes {
 			break;
 		}
+	}
+	// Asked for its actions, a Contacts group can replace its children: the
+	// ones listed above are read first.
+	if state.extras != WalkExtras::None {
+		backend.read_actions(&handle, &mut props)?;
 	}
 	Ok(Some(WalkNode { handle, props, writable, children }))
 }
@@ -1469,7 +1481,7 @@ pub(super) fn snapshot(
 		options.max_depth.unwrap_or(FIND_MAX_DEPTH),
 		WalkBounds::Skip,
 	)
-	.line_states();
+	.with(WalkExtras::Lines);
 	let tree = walk_raw(backend, root.clone(), 0, false, &mut state)?;
 	if tree.is_some() {
 		registry.finish_visible_read(window);
@@ -1532,7 +1544,7 @@ pub(super) fn structural_read(
 			"structural AX reads support at most {FIND_MAX_NODES} nodes and {FIND_MAX_DEPTH} levels"
 		)));
 	}
-	let mut state = WalkState::new(max_nodes, max_depth, WalkBounds::Skip);
+	let mut state = WalkState::new(max_nodes, max_depth, WalkBounds::Skip).with(WalkExtras::Actions);
 	#[cfg(target_os = "windows")]
 	let condition = if matches!(window.element, AxHandle::Uia(_, _)) {
 		Some(
@@ -1726,6 +1738,8 @@ pub(super) fn query(
 			&& contains(node.props.value.as_deref(), value.as_ref())
 		{
 			let mut props = node.props;
+			control::check()?;
+			backend.read_actions(&node.handle, &mut props)?;
 			props.focused = !matches!(window.state, RootState::Minimized)
 				&& focus.holds(backend, &node.handle, &props);
 			let reference =
@@ -2496,6 +2510,9 @@ mod tests {
 		cancelled:      HashSet<u64>,
 		/// Bounds read by tree walks.
 		bounds_reads:   u32,
+		/// The nodes whose actions were read, in a backend whose walk leaves
+		/// them out and whose app then destroys the node's children.
+		action_reads:   Option<Vec<u64>>,
 		/// The window element, when not node 1.
 		root:           Option<u64>,
 		/// Window root lookups.
@@ -2577,12 +2594,27 @@ mod tests {
 				WalkBounds::Read => self.bounds_reads += u32::from(props.bounds.is_some()),
 				WalkBounds::Skip => props.bounds = None,
 			}
+			if self.action_reads.is_some() {
+				props.actions.clear();
+			}
 			let mut children = self.children(h)?;
 			if let Some(&count) = self.long.get(&node(h)) {
 				children.truncate(max_children as usize);
 				props.unread_children = count - children.len() as u32;
 			}
 			Ok((props, children))
+		}
+
+		fn read_actions(&mut self, h: &AxHandle, props: &mut AxProps) -> CoreResult<()> {
+			if let Some(reads) = &mut self.action_reads {
+				let id = node(h);
+				reads.push(id);
+				props.actions = self.props(h)?.actions;
+				self
+					.destroyed
+					.extend(self.children.get(&id).into_iter().flatten());
+			}
+			Ok(())
 		}
 
 		fn parent(&mut self, _: &AxHandle) -> CoreResult<Option<AxHandle>> {
@@ -3079,6 +3111,56 @@ mod tests {
 		assert!(matches!(registry.resolve("e2").unwrap(), AxHandle::Test(2)));
 		assert_eq!(registry.resolve("e3").err().map(|error| error.code), Some(ErrorCode::StaleRef));
 	}
+
+	/// A window whose app destroys an element's children when asked for its
+	/// actions: an unnamed row, kept in `ax()` for its action, around a button.
+	fn app_replacing_children() -> Mock {
+		let press = |role, title| AxProps { actions: vec!["AXPress".into()], ..p(role, title) };
+		Mock {
+			props: [
+				(1, p("window", Some("Title"))),
+				(2, press("row", None)),
+				(3, press("button", Some("Go"))),
+			]
+			.into(),
+			children: [(1, vec![2]), (2, vec![3])].into(),
+			action_reads: Some(Vec::new()),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn reads_keep_the_children_an_action_read_destroys() {
+		let mut m = app_replacing_children();
+		let lines =
+			snapshot(&mut m, &mut AxRegistry::default(), &window(), &AxSnapshotOptions::default())
+				.unwrap();
+		assert!(lines.text.contains("- row"), "{}", lines.text);
+		assert!(lines.text.contains("- button \"Go\""), "{}", lines.text);
+		m.destroyed.clear();
+		let root = WindowRoot::listed(&mut m, window()).unwrap();
+		let (nodes, complete) =
+			structural_read(&mut m, &mut AxRegistry::default(), &root, &AxSnapshotOptions::default())
+				.unwrap();
+		assert!(complete);
+		assert_eq!(nodes[2].actions, ["AXPress"]);
+	}
+
+	#[test]
+	fn find_reads_the_actions_of_its_matches_alone() {
+		let mut m = app_replacing_children();
+		let mut registry = AxRegistry::default();
+		let found = query(&mut m, &mut registry, &window(), &AxQuery {
+			role:  Some("button".into()),
+			title: None,
+			value: None,
+			limit: None,
+		})
+		.unwrap();
+		assert_eq!(found[0].actions.as_deref(), Some(["AXPress".to_string()].as_slice()));
+		assert_eq!(m.action_reads, Some(vec![3]));
+	}
+
 	#[test]
 	fn ax_reads_no_bounds_while_find_returns_them() {
 		let mut button = p("button", Some("Go"));

@@ -1259,8 +1259,29 @@ impl AxBackend for MacAx {
 		let children = walk_children(&mut props, values.get(CHILDREN), max_children, |name| {
 			copy_attribute_result(element, name)
 		});
-		props.actions = copy_strings_from_action_names(element).unwrap_or_default();
 		Ok((props, children))
+	}
+
+	fn read_actions(&mut self, h: &AxHandle, props: &mut AxProps) -> CoreResult<()> {
+		let element = mac_handle(h)?;
+		set_timeout(element)?;
+		match copy_strings_from_action_names(element) {
+			Ok(actions) => props.actions = actions,
+			// Every element left would wait out an app that stopped answering.
+			Err(error)
+				if error.code != ErrorCode::StaleRef
+					&& matches!(
+						copy_attribute_result(element, NODE_ATTRIBUTES[ROLE]),
+						Err(AXError::CannotComplete)
+					) =>
+			{
+				return Err(DesktopError::timeout(
+					"the application did not answer the accessibility action read or the AXRole probe",
+				));
+			},
+			Err(_) => {},
+		}
+		Ok(())
 	}
 
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>> {
