@@ -3661,6 +3661,21 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	if (stableMessageEnd < messageEnd && stableMessageEnd >= 0) decorate(stableMessageEnd);
 	for (const index of trailingCandidates) decorate(index);
+	// Spend any unused breakpoint (for example Turn 1 with a single user message) on a
+	// trailing `<project-context>` block. Because the trailing message is already marked,
+	// Anthropic already bills that prefix write; marking `<project-context>` lets other
+	// sessions in the same workspace hit the full system prompt cache at zero extra cost.
+	if (appliedCount < messageBudget && Array.isArray(params.system) && params.system.length > 1) {
+		const lastSystem = params.system[params.system.length - 1];
+		if (
+			lastSystem &&
+			typeof lastSystem !== "string" &&
+			lastSystem.cache_control == null &&
+			lastSystem.text.startsWith("<project-context>")
+		) {
+			lastSystem.cache_control = { ...cacheControl };
+		}
+	}
 }
 
 /** Anchor cache_control on the stable head (last non-deferred tool, last stable system block). */

@@ -29,7 +29,16 @@ export const MCP_LEGACY_INITIALIZE_PARAMS: MCPInitializeParams = {
  *
  * @throws MCPTransportError when a step fails or the server's answer is not an `initialize` result; the abort reason when `signal` aborts. The transport is left open either way; the caller closes it.
  */
-export async function openLegacySession(transport: MCPTransport, signal?: AbortSignal): Promise<MCPInitializeResult> {
+export interface OpenLegacySessionOptions {
+	/** Open the optional Streamable HTTP GET SSE listener after `notifications/initialized`. Default `true`. */
+	openSse?: boolean;
+}
+
+export async function openLegacySession(
+	transport: MCPTransport,
+	signal?: AbortSignal,
+	options?: OpenLegacySessionOptions,
+): Promise<MCPInitializeResult> {
 	const session = parseInitializeResult(
 		await transport.request<unknown>("initialize", { ...MCP_LEGACY_INITIALIZE_PARAMS }, { signal }),
 	);
@@ -39,7 +48,9 @@ export async function openLegacySession(transport: MCPTransport, signal?: AbortS
 	transport.setProtocolVersion?.(session.protocolVersion);
 	await transport.notify("notifications/initialized");
 	signal?.throwIfAborted();
-	if (transport instanceof HttpUpstream) await transport.startSSEListener(signal);
+	if (options?.openSse !== false && transport instanceof HttpUpstream) {
+		await transport.startSSEListener(signal);
+	}
 	signal?.throwIfAborted();
 	return session;
 }
