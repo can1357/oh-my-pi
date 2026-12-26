@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Typing stays responsive while the session file is being saved to a slow disk.
+- Typing stays responsive while the session file is being saved to a slow disk. ([#24470](https://github.com/can1357/oh-my-pi/pull/24470) by [@Xytronix](https://github.com/Xytronix))
 - Tools, model requests and subagent results now wait until the session file is saved. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 - The first message of a new session is now saved before it is sent, so a crash before the reply no longer loses it. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 - After switching sessions, new messages no longer go to the previous session's file when something was still recorded there during the switch. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
