@@ -47,6 +47,33 @@ fn portal_displays(geometries: &[PortalGeometry]) -> Vec<DesktopDisplay> {
 		.collect()
 }
 
+const UNPLACED: &str = "the screen-share portal did not report where each shared monitor is, so \
+                        they cannot be combined, matched to a window or clicked on; capture one \
+                        by its display id, or share a single monitor";
+
+/// Whether the monitors' places are known as far as they matter: a lone one
+/// is not told apart from others by its place.
+fn all_placed(geometries: &[PortalGeometry]) -> bool {
+	geometries.len() <= 1 || geometries.iter().all(|geometry| geometry.placed)
+}
+
+/// The monitors that `selector` picks for one image. `focused` is asked for
+/// the focused window only when its place decides.
+fn selected_displays(
+	geometries: &[PortalGeometry],
+	selector: &DisplaySelector,
+	focused: impl FnOnce() -> CoreResult<Option<DesktopWindow>>,
+) -> CoreResult<Vec<DesktopDisplay>> {
+	let placed = all_placed(geometries);
+	let by_window = placed && geometries.len() > 1 && matches!(selector, DisplaySelector::Active);
+	let focused = if by_window { focused()? } else { None };
+	let selected = selector.select(portal_displays(geometries), focused.as_ref())?;
+	if selected.len() > 1 && !placed {
+		return Err(DesktopError::capture_failed(UNPLACED));
+	}
+	Ok(selected)
+}
+
 /// Logical monitor geometry from the portal `ScreenCast` stream, paired with
 /// the physical `PipeWire` buffer size.
 ///
@@ -63,6 +90,8 @@ struct PortalGeometry {
 	logical_height: u32,
 	pixel_width:    u32,
 	pixel_height:   u32,
+	/// Whether the monitor's position was reported and its size is known.
+	placed:         bool,
 }
 
 impl PortalGeometry {
@@ -81,7 +110,16 @@ impl PortalGeometry {
 			Some((w, h)) if w > 0 && h > 0 => (w as u32, h as u32),
 			_ => (pixel_width, pixel_height),
 		};
-		Self { logical_x, logical_y, logical_width, logical_height, pixel_width, pixel_height }
+		let placed = position.is_some() && logical_width > 0 && logical_height > 0;
+		Self {
+			logical_x,
+			logical_y,
+			logical_width,
+			logical_height,
+			pixel_width,
+			pixel_height,
+			placed,
+		}
 	}
 
 	/// Synthetic single-monitor display describing the captured buffer, with
@@ -504,6 +542,9 @@ impl Backend for WaylandBackend {
 			))
 		})?;
 		self.displays = portal_displays(&geometries);
+		if !all_placed(&geometries) {
+			return Err(DesktopError::invalid_coordinate_frame(UNPLACED));
+		}
 		frame.validate_layout(&self.displays)
 	}
 
@@ -565,7 +606,7 @@ impl Backend for WaylandBackend {
 			self.shares.geometry(self.pipewire)?;
 		}
 		let share = self.shares.open(self.pipewire)?;
-		let layout = portal_displays(&share.geometries());
+		let geometries = share.geometries();
 		let (selected, window) = match target {
 			Target::Desktop | Target::Display(_) => {
 				let explicit = target.display_selector();
@@ -573,15 +614,14 @@ impl Backend for WaylandBackend {
 					.or(explicit.as_ref())
 					.unwrap_or(&self.display)
 					.clone();
-				let focused = if layout.len() > 1 && matches!(selector, DisplaySelector::Active) {
-					self.focused_window()?
-				} else {
-					None
-				};
-				(selector.select(layout, focused.as_ref())?, None)
+				(selected_displays(&geometries, &selector, || self.focused_window())?, None)
+			},
+			Target::Window(_) if !all_placed(&geometries) => {
+				return Err(DesktopError::capture_failed(UNPLACED));
 			},
 			Target::Window(id) => {
 				let entry = self.window_to_capture(target, id)?;
+				let layout = portal_displays(&geometries);
 				(DisplaySelector::Active.select(layout, Some(&entry.window))?, Some(entry))
 			},
 		};
@@ -1198,6 +1238,29 @@ mod tests {
 		// Degenerate (zero) portal dimensions take the same fallback.
 		let degenerate = PortalGeometry::new(Some((0, 0)), Some((0, 0)), 1920, 1080);
 		assert_eq!(degenerate.display().width, 1920);
+	}
+
+	/// With several monitors, a guessed place could show or click the wrong
+	/// one, so without every place only a single monitor is captured.
+	#[test]
+	fn monitors_without_a_known_place_are_not_combined_or_matched_to_a_window() {
+		let known = PortalGeometry::new(Some((0, 0)), Some((1920, 1080)), 0, 0);
+		let no_position = PortalGeometry::new(None, Some((1920, 1080)), 0, 0);
+		let no_size = PortalGeometry::new(Some((1920, 0)), None, 0, 0);
+		let pick = |share: &[PortalGeometry], selector: DisplaySelector| {
+			selected_displays(share, &selector, || panic!("no window can be matched to a monitor"))
+		};
+		for share in [[no_position; 2], [known, no_size]] {
+			let named = pick(&share, DisplaySelector::Id("wayland-portal-1".into()))
+				.expect("a named monitor needs no place");
+			assert_eq!(named[0].id, "wayland-portal-1");
+			let active = pick(&share, DisplaySelector::Active).expect("one monitor is picked");
+			assert_eq!(active.len(), 1);
+			let error = pick(&share, DisplaySelector::All).expect_err("the places are unknown");
+			assert_eq!(error.code.as_str(), "CaptureFailed");
+		}
+		let lone = pick(&[no_position], DisplaySelector::All).expect("a lone monitor needs no place");
+		assert_eq!(lone.len(), 1);
 	}
 
 	/// A 4K monitor at 1.3x beside a lower 1440p one at 1x: each monitor's

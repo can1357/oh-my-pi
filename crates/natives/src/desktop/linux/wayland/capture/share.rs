@@ -159,11 +159,7 @@ impl Shares {
 		pw: pipewire::Loaded,
 	) -> CoreResult<Vec<PortalGeometry>> {
 		match self {
-			Self::PerCapture => Ok(OpenShare::open(pw)?
-				.read(|_| false)?
-				.into_iter()
-				.map(|monitor| monitor.geometry)
-				.collect()),
+			Self::PerCapture => OpenShare::open(pw)?.measure(),
 			Self::Kept(share) => Ok(vec![share.geometry(pw)?]),
 		}
 	}
@@ -499,7 +495,7 @@ impl Live {
 		};
 		// The portals of the compositors that keep a share open
 		// (xdg-desktop-portal-hyprland, -wlr) share one source per session.
-		let Some(ScreenCast { node, fd, position, size }) = monitors.into_iter().next() else {
+		let Some(ScreenCast { node, fd, position, size, .. }) = monitors.into_iter().next() else {
 			close(&session);
 			return Err(DesktopError::capture_failed("ScreenCast returned no monitor stream"));
 		};
