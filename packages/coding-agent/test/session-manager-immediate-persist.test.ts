@@ -297,3 +297,167 @@ describe("SessionManager JSONL software-crash durability", () => {
 		});
 	});
 });
+
+/**
+ * `pendingSaves()` on a file store. An append is on disk when it returns, except while an atomic batch or a
+ * title change goes through the async disk queue.
+ */
+describe("SessionManager.pendingSaves on a file store", () => {
+	const saved = (file: string, text: string) => fs.readFileSync(file, "utf8").includes(text);
+	const isPending = async (wait: Promise<void>) =>
+		(await Promise.race([wait.then(() => "done"), Bun.sleep(20).then(() => "pending")])) === "pending";
+
+	/** Full rewrites of the session wait for `release(n)`, then publish, or fail when listed in `failing`. */
+	class HeldRewrites extends FileSessionStorage {
+		holding = false;
+		failing: number[] = [];
+		afterPublish: ((index: number) => unknown) | undefined;
+		#count = 0;
+		readonly #gates: { reached: PromiseWithResolvers<void>; released: PromiseWithResolvers<void> }[] = [];
+
+		#gate(index: number) {
+			this.#gates[index] ??= { reached: Promise.withResolvers<void>(), released: Promise.withResolvers<void>() };
+			return this.#gates[index];
+		}
+		reached = (index: number) => this.#gate(index).reached.promise;
+		release = (index: number) => this.#gate(index).released.resolve();
+
+		override async writeTextAtomic(filePath: string, content: string, options?: WriteTextAtomicOptions) {
+			if (!this.holding) return super.writeTextAtomic(filePath, content, options);
+			const index = this.#count++;
+			this.#gate(index).reached.resolve();
+			await this.#gate(index).released.promise;
+			if (this.failing.includes(index)) throw new Error(`rewrite ${index} failed`);
+			await super.writeTextAtomic(filePath, content, options);
+			this.afterPublish?.(index);
+		}
+	}
+
+	async function heldSession(failing: number[] = []) {
+		const storage = new HeldRewrites();
+		const session = createFileSession(storage);
+		session.manager.appendMessage(assistant("seed"));
+		await session.manager.flush();
+		storage.holding = true;
+		storage.failing = failing;
+		return { storage, ...session };
+	}
+
+	it("has nothing to wait for after an ordinary append", async () => {
+		const { manager } = await heldSession();
+		manager.appendMessage(user("plain"));
+		expect(manager.pendingSaves()).toBeUndefined();
+	});
+
+	it("waits for the rewrite that holds a message recorded while an atomic batch is written", async () => {
+		const { storage, manager, sessionFile } = await heldSession();
+		const batch = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged"));
+		await storage.reached(0);
+		manager.appendMessage(user("during the batch"));
+		const wait = manager.pendingSaves();
+		expect(wait).toBeDefined();
+		// The first rewrite was serialized before the message.
+		storage.release(0);
+		await storage.reached(1);
+		expect(saved(sessionFile, "during the batch")).toBe(false);
+		expect(await isPending(wait!)).toBe(true);
+		storage.release(1);
+		await wait;
+		expect(saved(sessionFile, "during the batch")).toBe(true);
+		await batch;
+		expect(manager.pendingSaves()).toBeUndefined();
+	});
+
+	it("waits for the repair after a failed atomic batch", async () => {
+		const { storage, manager, sessionFile } = await heldSession([0]);
+		const batch = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged"));
+		const outcome = batch.catch((error: unknown) => String(error));
+		await storage.reached(0);
+		manager.appendMessage(user("during the batch"));
+		const wait = manager.pendingSaves()!;
+		storage.release(0);
+		await storage.reached(1);
+		manager.appendMessage(user("during the repair"));
+		const repairWait = manager.pendingSaves()!;
+		expect(await isPending(wait)).toBe(true);
+		expect(await isPending(repairWait)).toBe(true);
+		storage.release(1);
+		storage.release(2);
+		await Promise.all([wait, repairWait]);
+		expect(saved(sessionFile, "during the batch")).toBe(true);
+		expect(saved(sessionFile, "during the repair")).toBe(true);
+		expect(await outcome).toContain("rewrite 0 failed");
+	});
+
+	it("ends the wait and reports the error when the repair fails too", async () => {
+		const { storage, manager } = await heldSession([0, 1]);
+		const reported: Error[] = [];
+		manager.onPersistenceError(error => reported.push(error));
+		const batch = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged"));
+		const outcome = batch.catch(() => "failed");
+		await storage.reached(0);
+		manager.appendMessage(user("during the batch"));
+		const wait = manager.pendingSaves()!;
+		storage.release(0);
+		storage.release(1);
+		await wait;
+		expect(reported).toHaveLength(1);
+		expect(await outcome).toBe("failed");
+	});
+
+	it("waits for a title change", async () => {
+		const { storage, manager, sessionFile } = createHeldTitle();
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+		const rename = manager.setSessionName("A new title", "user");
+		const wait = manager.pendingSaves();
+		expect(wait).toBeDefined();
+		await storage.reached.promise;
+		expect(await isPending(wait!)).toBe(true);
+		storage.released.resolve();
+		await wait;
+		expect(saved(sessionFile, "title_change")).toBe(true);
+		await rename;
+		await Bun.sleep(0);
+		expect(manager.pendingSaves()).toBeUndefined();
+	});
+
+	class HeldTitle extends FileSessionStorage {
+		readonly reached = Promise.withResolvers<void>();
+		readonly released = Promise.withResolvers<void>();
+		override async updateSessionTitle(...args: Parameters<FileSessionStorage["updateSessionTitle"]>) {
+			this.reached.resolve();
+			await this.released.promise;
+			return super.updateSessionTitle(...args);
+		}
+	}
+	function createHeldTitle() {
+		const storage = new HeldTitle();
+		return { storage, ...createFileSession(storage) };
+	}
+
+	// The batch closes a few microtasks after its last rewrite was published: no entry may slip in between.
+	it.each([
+		{ after: "its rewrite", failing: [] as number[], last: 0 },
+		{ after: "its repair", failing: [0] as number[], last: 1 },
+	])("saves a message recorded just as a batch closes after $after", async ({ failing, last }) => {
+		const unsaved: number[] = [];
+		for (let ticks = 0; ticks < 40; ticks++) {
+			const { storage, manager, sessionFile } = await heldSession(failing);
+			const recorded = Promise.withResolvers<void>();
+			storage.afterPublish = async index => {
+				if (index !== last) return;
+				for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+				manager.appendMessage(user("just in time"));
+				recorded.resolve(manager.pendingSaves());
+			};
+			for (let index = 0; index < 5; index++) storage.release(index);
+			const batch = manager.appendEntriesAtomically(() => manager.appendCustomEntry("staged"));
+			const settled = batch.catch(() => {});
+			await recorded.promise;
+			if (!saved(sessionFile, "just in time")) unsaved.push(ticks);
+			await settled;
+		}
+		expect(unsaved).toEqual([]);
+	});
+});

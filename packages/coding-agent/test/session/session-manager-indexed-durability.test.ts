@@ -118,6 +118,23 @@ describe("SessionManager + indexed backend durability", () => {
 		await expectDurable("hot turn", "probe");
 	});
 
+	it("keeps pendingSaves open until the repair of a failed batch holds an entry recorded meanwhile", async () => {
+		const { backend, manager, sessionFile, user, expectDurable } = await setup(true);
+		backend.failWrites = 1;
+		backend.holdNextWrite = Promise.withResolvers<void>();
+		const { resolve: release } = backend.holdNextWrite;
+		const batch = manager.appendEntriesAtomically(() => manager.appendCustomEntry("probe")).catch(() => "failed");
+		// The first write fails, the repair's is held.
+		await backend.writeHeld.promise;
+		user("during the repair");
+		const wait = manager.pendingSaves()!;
+		release();
+		await wait;
+		expect(backend.files.get(sessionFile)).toContain("during the repair");
+		expect(await batch).toBe("failed");
+		await expectDurable("during the repair");
+	});
+
 	it("recovers a rejected indexed full rewrite instead of staying on an unpublished size", async () => {
 		const { backend, user, assistant, settle, expectDurable } = await setup(false);
 		backend.failWrites = 1;

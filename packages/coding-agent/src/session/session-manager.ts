@@ -1441,6 +1441,8 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
+	/** The newest title change until its entry is saved or its failure was reported; never rejects. */
+	#titleSave: Promise<void> | undefined;
 	/** Observer notifications withheld until their entries are proven durable. */
 	#pendingDurabilityNotifications: SessionEntry[] = [];
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
@@ -2373,13 +2375,14 @@ export class SessionManager {
 	 * cannot open a fresh writer that the pending replacement would then detach
 	 * from the current JSONL path. A `commitGuard` also prevents a superseding
 	 * synchronous rewrite from being overwritten by the stale body serialized
-	 * before it ran.
+	 * before it ran. Returns whether this call published the body.
 	 */
-	async #rewriteAtomically(): Promise<void> {
-		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#released) return;
+	async #rewriteAtomically(): Promise<boolean> {
+		if (!this.#persist || !this.#sessionFile) return false;
+		if (this.#released) return false;
 
 		const startEpoch = this.#diskEpoch;
+		let published = false;
 		await this.#scheduleDiskWork(
 			async () => {
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
@@ -2387,10 +2390,12 @@ export class SessionManager {
 					this.#materializeBreadcrumb();
 					this.#rewriteRequired = false;
 					this.#hasTitleSlot = true;
+					published = true;
 				}
 			},
 			{ epoch: startEpoch },
 		);
+		return published;
 	}
 
 	/**
@@ -3901,7 +3906,10 @@ export class SessionManager {
 				batch.collecting = false;
 			}
 			if (batch.appendOnly) await this.flush();
-			else await this.#rewriteAtomically();
+			else {
+				// An entry recorded after the last pass read the journal, while the batch is still open, needs another.
+				while ((await this.#rewriteAtomically()) && this.#atomicRewriteDirty);
+			}
 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -3930,7 +3938,9 @@ export class SessionManager {
 						}
 					}
 				}
-				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				// As above: an entry can be recorded between the repair's last pass and the end of the batch.
+				do await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				while (this.#atomicRewriteDirty && !this.#released);
 			} catch (repairError) {
 				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 				this.#pendingDurabilityNotifications.push(...retainedNotifications);
@@ -3964,19 +3974,28 @@ export class SessionManager {
 	}
 
 	/**
-	 * Resolves once every entry handed to the store so far reached it, or its failure was reported;
-	 * `undefined` when nothing can be pending. A file store has written an entry when its append
-	 * returns; a store that defers its publishes (`defersSyncPublish`) has only queued it.
+	 * Resolves once every entry recorded so far is in the store, or its failure was reported;
+	 * `undefined` when nothing can be pending. A store that defers its publishes (`defersSyncPublish`)
+	 * has only queued an entry when its append returns. A file store has written it, except for a title
+	 * change and for an entry recorded while an atomic batch replaces the file: that one is in memory
+	 * until the batch, or the repair after it failed, writes it. Nothing under the atomic persistence
+	 * lock or in the disk queue may await this.
 	 */
 	pendingSaves(): Promise<void> | undefined {
-		if (!this.#persist || !this.#sessionFile || !this.#storage.defersSyncPublish) return undefined;
-		return this.#deferredPublishesSettled();
+		if (!this.#persist || !this.#sessionFile) return undefined;
+		if (this.#storage.defersSyncPublish) return this.#deferredPublishesSettled();
+		if (this.#atomicEntryBatch && !this.#atomicEntryBatch.appendOnly) {
+			return this.#atomicPersistenceTail.then(() => this.#titleSave);
+		}
+		return this.#titleSave;
 	}
 
 	async #deferredPublishesSettled(): Promise<void> {
 		let generation: number;
 		do {
 			generation = this.#deferredPublishGen;
+			// A repair replaces `#diskTail` and publishes outside it.
+			await this.#atomicPersistenceTail;
 			await this.#diskTail;
 			// The publish that failed reports it (`#noteDiskFailure`).
 			if (this.#sessionFile) await this.#storage.confirmWrites?.(this.#sessionFile).catch(() => {});
@@ -4659,7 +4678,14 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		const persisted = this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		// A repair supersedes the queued title and writes its entry itself.
+		const saved = persisted.catch(() => {}).then(() => this.#atomicPersistenceTail);
+		this.#titleSave = saved;
+		void saved.then(() => {
+			if (this.#titleSave === saved) this.#titleSave = undefined;
+		});
+		await persisted;
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
