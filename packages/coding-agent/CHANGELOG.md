@@ -52,6 +52,9 @@
 ### Fixed
 
 - Lines made only of tool commands no longer raise a critical bash prompt when a quoted argument contains `$`, `<`, `>`, or a backtick, such as a regex ending in `$` ([#24201](https://github.com/can1357/oh-my-pi/issues/24201)).
+### Fixed
+
+- The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
 
 ## [19.8.14] - 2026-12-24
 
