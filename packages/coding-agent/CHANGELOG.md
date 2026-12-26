@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Web search now uses the session's own settings for search engines, timeouts and provider options, so a host running several sessions no longer mixes them, and a one-off search works without loading global settings; a SearXNG login is only sent to the server its own settings name ([#23842](https://github.com/can1357/oh-my-pi/pull/23842) by [@eggpeat](https://github.com/eggpeat))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))

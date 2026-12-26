@@ -131,12 +131,16 @@ describe("OpenAI API-billed Responses web search", () => {
 	it.each([
 		{ live: true, tool: { type: "web_search" } },
 		{ live: false, tool: { type: "web_search", external_web_access: false } },
-	])("sends $tool for providers.openaiExternalWebAccess=$live", async ({ live, tool }) => {
-		await Settings.init({ inMemory: true, overrides: { "providers.openaiExternalWebAccess": live } });
+	])("sends $tool for a session's providers.openaiExternalWebAccess=$live", async ({ live, tool }) => {
+		// The process-wide settings say the opposite; the session's own value wins.
+		const host = await Settings.init({ inMemory: true, overrides: { "providers.openaiExternalWebAccess": !live } });
 		const { params, seen } = setup({
 			output: [searchCall({ type: "search", query: "lookup" }), answer("Found it.")],
 		});
-		await searchOpenAIResponses(params);
+		await searchOpenAIResponses({
+			...params,
+			settings: host.overlay({ "providers.openaiExternalWebAccess": live }),
+		});
 		expect(seen.body?.tools).toEqual([tool]);
 	});
 

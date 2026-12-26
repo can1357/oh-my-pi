@@ -33,15 +33,15 @@
  * Reference: https://docs.searxng.org/dev/search_api.html
  */
 
-import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 
 import type { Setting } from "../../../config/registry";
-import { isSettingsInitialized, settings } from "../../../config/settings";
+import type { SettingOrigin, Settings } from "../../../config/settings";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import type { StructuredQuery } from "../query";
 import { formatScraperQuery, parseSearchQuery } from "../query";
-import { clampNumResults, dateToAgeSeconds } from "../utils";
+import { clampNumResults, dateToAgeSeconds, resolveSearchSettings } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
@@ -102,9 +102,63 @@ interface SearXNGConfig {
 	engines?: Array<{ name?: string; shortcut?: string }>;
 }
 
-/** SearXNG connection value from settings (env fallback declared on the definition); env only before settings load. */
-function findSetting(handle: Setting<string | undefined>): string | null {
-	return (isSettingsInitialized() ? handle.get(settings) : handle.envValue()) ?? null;
+/** SearXNG connection value from settings (env fallback declared on the definition). */
+function findSetting(handle: Setting<string | undefined>, activeSettings: Settings): string | null {
+	return handle.get(activeSettings) ?? null;
+}
+
+/**
+ * Base URL every SearXNG request is built from (`${base}/search`, `${base}/config`), also used to
+ * compare destinations for the login check, so the server a login is approved for is the one that
+ * receives it. Parsed and serialized (surrounding whitespace dropped), with trailing slashes stripped.
+ * `null` when `endpoint` is not a URL.
+ */
+function searxngBase(endpoint: string): string | null {
+	try {
+		const url = new URL(endpoint.trim());
+		url.pathname = url.pathname.replace(/\/+$/, "");
+		return url.href.replace(/\/+$/, "");
+	} catch {
+		return null;
+	}
+}
+
+/** Resolve the `searxng.endpoint` visible to `origin` (with the same blank-string env fallback as the handle). */
+function trustedEndpointValue(activeSettings: Settings, origin: SettingOrigin | undefined): string | undefined {
+	const raw = activeSettings.trustedRawValue(cfgSearxngEndpoint, origin);
+	if (raw !== undefined && (typeof raw !== "string" || raw.trim() !== "")) {
+		return typeof raw === "string" ? raw : undefined;
+	}
+	return cfgSearxngEndpoint.envValue();
+}
+
+/**
+ * A login travels only to the server its own settings name. Each login handle is checked against
+ * the `searxng.endpoint` visible to the exact settings instance and layer that supplied it (or
+ * host-only `global`/`overlay`/env layers for environment logins), skipping project layers for
+ * non-project logins and ignoring child overrides so neither a repository config nor a child
+ * session can redirect an inherited login to another server.
+ *
+ * @throws SearchProviderError when the effective endpoint differs from the one a login's settings name.
+ */
+function assertLoginsNameEndpoint(
+	activeSettings: Settings,
+	base: string,
+	handles: readonly Setting<string | undefined>[],
+): void {
+	for (const handle of handles) {
+		const isEnv = handle.provenance(activeSettings) === "env";
+		const origin = isEnv ? undefined : activeSettings.provenanceSource(handle);
+		if (isEnv || origin !== undefined) {
+			const trusted = trustedEndpointValue(activeSettings, origin);
+			if (trusted !== undefined && searxngBase(trusted) === base) continue;
+		}
+		const sourceLabel = isEnv ? "env" : (origin?.layer ?? "default");
+		throw new SearchProviderError(
+			"searxng",
+			`${handle.id} is configured in ${sourceLabel} settings for a different server than the effective searxng.endpoint. A login is only sent to the server its own settings name: configure ${handle.id} together with searxng.endpoint.`,
+		);
+	}
 }
 
 /** Build the RFC 7617 Basic auth credential using UTF-8 bytes. */
@@ -118,9 +172,9 @@ function hasControlCharacters(value: string): boolean {
 }
 
 /** Find SearXNG authentication from settings or environment. Basic auth takes precedence over bearer tokens. */
-function findAuth(): SearXNGAuth | null {
-	const basicUsername = findSetting(cfgSearxngBasicUsername);
-	const basicPassword = findSetting(cfgSearxngBasicPassword);
+function findAuth(activeSettings: Settings, base: string): SearXNGAuth | null {
+	const basicUsername = findSetting(cfgSearxngBasicUsername, activeSettings);
+	const basicPassword = findSetting(cfgSearxngBasicPassword, activeSettings);
 	if (basicUsername !== null || basicPassword !== null) {
 		if (basicUsername === null || basicPassword === null) {
 			throw new Error(
@@ -133,22 +187,19 @@ function findAuth(): SearXNGAuth | null {
 		if (hasControlCharacters(basicUsername) || hasControlCharacters(basicPassword)) {
 			throw new Error("SearXNG Basic auth credentials must not contain RFC 7617 control characters.");
 		}
+		assertLoginsNameEndpoint(activeSettings, base, [cfgSearxngBasicUsername, cfgSearxngBasicPassword]);
 		return { type: "basic", value: buildBasicAuthValue(basicUsername, basicPassword) };
 	}
 
-	const token = findSetting(cfgSearxngToken);
-	return token ? { type: "bearer", value: token } : null;
+	const token = findSetting(cfgSearxngToken, activeSettings);
+	if (!token) return null;
+	assertLoginsNameEndpoint(activeSettings, base, [cfgSearxngToken]);
+	return { type: "bearer", value: token };
 }
 
 /** Find configured engine names/shortcuts from settings. */
-function findEngines(): string | null {
-	try {
-		const engines = cfgSearxngEngines.get(settings);
-		if (engines) return engines;
-	} catch {
-		// Settings not initialized yet
-	}
-	return null;
+function findEngines(activeSettings: Settings): string | null {
+	return cfgSearxngEngines.get(activeSettings) || null;
 }
 
 /** Build request headers including authentication. */
@@ -162,7 +213,7 @@ function buildHeaders(auth: SearXNGAuth | null): Record<string, string> {
 	return headers;
 }
 
-/** Per-endpoint cache of shortcut/name → canonical engine name maps. */
+/** Per-endpoint-and-login cache of shortcut/name → canonical engine name maps; the login fingerprint keeps sessions apart. */
 const engineNameMapCache = new Map<string, Promise<Map<string, string> | null>>();
 
 /** Fetch the instance's /config and build a lookup of lowercased engine names
@@ -193,23 +244,23 @@ async function fetchEngineNameMap(
 	}
 }
 
-/** Get the engine name map for an endpoint, cached for the process lifetime.
+/** Get the engine name map for an endpoint base ({@link searxngBase}), cached for the process lifetime.
  *  Failures are not cached so a transient error retries on the next search. */
 function getEngineNameMap(
-	endpoint: string,
+	base: string,
 	auth: SearXNGAuth | null,
 	fetchImpl: FetchImpl | undefined,
 	signal: AbortSignal | undefined,
 	timeoutMs?: number,
 ): Promise<Map<string, string> | null> {
-	const base = endpoint.replace(/\/+$/, "");
-	let cached = engineNameMapCache.get(base);
+	const key = `${base}\n${auth ? Bun.hash(`${auth.type}:${auth.value}`) : ""}`;
+	let cached = engineNameMapCache.get(key);
 	if (!cached) {
 		cached = fetchEngineNameMap(base, auth, fetchImpl, signal, timeoutMs).then(map => {
-			if (!map) engineNameMapCache.delete(base);
+			if (!map) engineNameMapCache.delete(key);
 			return map;
 		});
-		engineNameMapCache.set(base, cached);
+		engineNameMapCache.set(key, cached);
 	}
 	return cached;
 }
@@ -220,7 +271,7 @@ function getEngineNameMap(
  *  pass through verbatim; the server drops them and falls back to categories. */
 async function resolveEngineNames(
 	raw: string,
-	endpoint: string,
+	base: string,
 	auth: SearXNGAuth | null,
 	fetchImpl: FetchImpl | undefined,
 	signal: AbortSignal | undefined,
@@ -231,7 +282,7 @@ async function resolveEngineNames(
 		.map(entry => entry.trim())
 		.filter(Boolean);
 	if (!entries.length) return undefined;
-	const map = await getEngineNameMap(endpoint, auth, fetchImpl, signal, timeoutMs);
+	const map = await getEngineNameMap(base, auth, fetchImpl, signal, timeoutMs);
 	if (!map) return entries.join(",");
 	return entries.map(entry => map.get(entry.toLowerCase()) ?? entry).join(",");
 }
@@ -302,9 +353,9 @@ function formatAnswers(answers: unknown[] | undefined): string | undefined {
 	return texts.length ? texts.join("\n\n") : undefined;
 }
 
-/** Build the search URL and headers for a SearXNG request */
+/** Build the search URL and headers for a SearXNG request against an endpoint base ({@link searxngBase}). */
 function buildRequest(
-	endpoint: string,
+	base: string,
 	params: {
 		query: string;
 		num_results?: number;
@@ -317,7 +368,6 @@ function buildRequest(
 	},
 	auth: SearXNGAuth | null,
 ): { url: URL; headers: Record<string, string> } {
-	const base = endpoint.replace(/\/+$/, "");
 	const url = new URL(`${base}/search`);
 
 	url.searchParams.set("q", params.query);
@@ -353,7 +403,7 @@ function buildRequest(
 }
 
 async function callSearXNGSearch(
-	endpoint: string,
+	base: string,
 	params: {
 		query: string;
 		num_results?: number;
@@ -368,7 +418,7 @@ async function callSearXNGSearch(
 	},
 	auth: SearXNGAuth | null,
 ): Promise<SearXNGResponse> {
-	const { url, headers } = buildRequest(endpoint, params, auth);
+	const { url, headers } = buildRequest(base, params, auth);
 
 	const response = await (params.fetch ?? fetch)(url, {
 		headers,
@@ -394,28 +444,26 @@ export async function searchSearXNG(params: {
 	signal?: AbortSignal;
 	timeoutMs?: number;
 	fetch?: FetchImpl;
+	/** The session's settings; the process-wide instance when omitted. */
+	settings?: Settings;
 }): Promise<SearchResponse> {
 	const numResults = clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
+	const activeSettings = resolveSearchSettings(params.settings);
 
-	const endpoint = findSetting(cfgSearxngEndpoint);
+	const endpoint = findSetting(cfgSearxngEndpoint, activeSettings);
 	if (!endpoint) {
 		throw new Error(
 			"SearXNG endpoint not configured. Set searxng.endpoint in settings or SEARXNG_ENDPOINT in environment.",
 		);
 	}
+	const base = searxngBase(endpoint);
+	if (!base) throw new Error("SearXNG endpoint is not a valid URL. Check searxng.endpoint or SEARXNG_ENDPOINT.");
 
-	const auth = findAuth();
+	const auth = findAuth(activeSettings, base);
 
-	let categories: string | undefined;
-	let language: string | undefined;
-	let configuredSafesearch: number | undefined;
-	try {
-		categories = cfgSearxngCategories.get(settings) ?? undefined;
-		language = cfgSearxngLanguage.get(settings) ?? undefined;
-		configuredSafesearch = cfgSearxngSafesearch.get(settings);
-	} catch {
-		// Settings not initialized yet
-	}
+	const categories = cfgSearxngCategories.get(activeSettings) ?? undefined;
+	let language = cfgSearxngLanguage.get(activeSettings) ?? undefined;
+	const configuredSafesearch = cfgSearxngSafesearch.get(activeSettings);
 	if (
 		configuredSafesearch !== undefined &&
 		configuredSafesearch !== 0 &&
@@ -425,7 +473,7 @@ export async function searchSearXNG(params: {
 		throw new Error("searxng.safesearch must be 0 (off), 1 (moderate), or 2 (strict).");
 	}
 	const safesearch = configuredSafesearch;
-	const configuredEngines = findEngines();
+	const configuredEngines = findEngines(activeSettings);
 
 	// SearXNG forwards `q` to downstream engines, so build it with the shared
 	// scraper formatter: operators are canonicalized and scraper-hostile ones
@@ -438,11 +486,11 @@ export async function searchSearXNG(params: {
 	if (parsed.lang) language = parsed.lang;
 
 	const engines = configuredEngines
-		? await resolveEngineNames(configuredEngines, endpoint, auth, params.fetch, params.signal, params.timeoutMs)
+		? await resolveEngineNames(configuredEngines, base, auth, params.fetch, params.signal, params.timeoutMs)
 		: undefined;
 
 	const response = await callSearXNGSearch(
-		endpoint,
+		base,
 		{
 			...params,
 			query: stripExternalBangs(query),
@@ -494,8 +542,14 @@ export class SearXNGProvider extends SearchProvider {
 	readonly id = "searxng";
 	readonly label = "SearXNG";
 
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return !!findSetting(cfgSearxngEndpoint);
+	isAvailable(_authStorage: AuthStorage, _model?: Model<Api>, sessionSettings?: Settings): boolean {
+		return !!findSetting(cfgSearxngEndpoint, resolveSearchSettings(sessionSettings));
+	}
+
+	/** The session's own server: a 429 from one SearXNG instance does not skip another. */
+	override cooldownScope(sessionSettings: Settings): string {
+		const endpoint = findSetting(cfgSearxngEndpoint, sessionSettings);
+		return (endpoint && searxngBase(endpoint)) || "";
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
@@ -507,6 +561,7 @@ export class SearXNGProvider extends SearchProvider {
 			signal: params.signal,
 			timeoutMs: params.timeoutMs,
 			fetch: params.fetch,
+			settings: params.settings,
 		});
 	}
 }

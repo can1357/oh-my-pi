@@ -16,7 +16,7 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
-import { settings, type Settings } from "../../config/settings";
+import type { Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
@@ -37,6 +37,7 @@ import {
 } from "./provider";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
+import { resolveSearchSettings } from "./utils";
 import {
 	DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
@@ -199,8 +200,8 @@ function fallbackNotes(failed: readonly SearchFailureDetail[], served: { label: 
 /** How long an engine that answered HTTP 429 is skipped by the automatic chain. */
 const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
 /**
- * Engines (`provider/id`) that answered HTTP 429, with when the automatic chain may
- * try them again. A keyless engine's free tier (Parallel, Exa) rate-limits for minutes,
+ * Engines (`provider/id`, plus the server of a self-hosted backend) that answered HTTP 429,
+ * with when the automatic chain may try them again. A keyless engine's free tier (Parallel, Exa) rate-limits for minutes,
  * so retrying it on every call only adds the 429's latency before the fallback answers.
  */
 const rateLimitedUntil = new Map<string, number>();
@@ -325,7 +326,7 @@ async function executeSearch(
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
 	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
-	const activeSettings = options.settings ?? settings;
+	const activeSettings = resolveSearchSettings(options.settings);
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
@@ -375,13 +376,9 @@ async function executeSearch(
 	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
-	try {
-		const configuredSeconds = cfgProvidersWebSearchTimeoutSeconds.get(activeSettings);
-		if (Number.isFinite(configuredSeconds) && configuredSeconds > 0) {
-			timeoutMs = Math.ceil(Math.min(configuredSeconds, MAX_WEB_SEARCH_TIMEOUT_SECONDS) * 1_000);
-		}
-	} catch {
-		// Preserve the default for one-shot callers that do not initialize Settings.
+	const configuredSeconds = cfgProvidersWebSearchTimeoutSeconds.get(activeSettings);
+	if (Number.isFinite(configuredSeconds) && configuredSeconds > 0) {
+		timeoutMs = Math.ceil(Math.min(configuredSeconds, MAX_WEB_SEARCH_TIMEOUT_SECONDS) * 1_000);
 	}
 
 	// Only a one-shot CLI selector reaches a keyless service once the user turned them off; a
@@ -405,20 +402,7 @@ async function executeSearch(
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 		lastProvider = candidateMeta;
-		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
-		const cooldownEnds = rateLimitedUntil.get(engineKey);
-		// Only a one-shot CLI selector retries an engine inside its rate-limit cooldown.
-		if (cooldownEnds !== undefined && selector === undefined) {
-			if (cooldownEnds > Date.now()) {
-				const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
-				failures.push({
-					provider: candidateMeta,
-					error: new Error(`skipped: rate-limited (429) within the last ${minutes} minutes`),
-				});
-				continue;
-			}
-			rateLimitedUntil.delete(engineKey);
-		}
+		let engineKey = `${candidate.model.provider}/${candidate.model.id}`;
 		try {
 			const model = candidate.model;
 			if (isHostedPlaceholder(model)) {
@@ -431,6 +415,22 @@ async function executeSearch(
 				provider = await getGroundedSearchProvider(model.webSearch);
 			} else {
 				throw new Error(`Model ${model.provider}/${model.id} does not support web search`);
+			}
+			// A self-hosted backend cools down per server, so another session's server stays in the chain.
+			const backend = provider.cooldownScope?.(activeSettings);
+			if (backend) engineKey = `${engineKey}\n${backend}`;
+			const cooldownEnds = rateLimitedUntil.get(engineKey);
+			// Only a one-shot CLI selector retries an engine inside its rate-limit cooldown.
+			if (cooldownEnds !== undefined && selector === undefined) {
+				if (cooldownEnds > Date.now()) {
+					const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
+					failures.push({
+						provider: candidateMeta,
+						error: new Error(`skipped: rate-limited (429) within the last ${minutes} minutes`),
+					});
+					continue;
+				}
+				rateLimitedUntil.delete(engineKey);
 			}
 			if (!keylessAllowed && (await provider.isKeyless(authStorage, model))) {
 				keylessSkipped = true;
@@ -445,8 +445,8 @@ async function executeSearch(
 				extensionSearch && modelKind(model) !== "search"
 					? authStorage.keys.source(model.provider) !== undefined
 					: candidate.explicit
-						? await provider.isExplicitlyAvailable(authStorage, model)
-						: await provider.isAvailable(authStorage, model);
+						? await provider.isExplicitlyAvailable(authStorage, model, activeSettings)
+						: await provider.isAvailable(authStorage, model, activeSettings);
 			if (!available && !candidate.explicit) continue;
 			if (!available && candidate.explicit) {
 				throw new SearchProviderError(
@@ -476,6 +476,7 @@ async function executeSearch(
 				explicit: candidate.explicit,
 				keylessAllowed,
 				sessionId,
+				settings: activeSettings,
 			};
 			const response = await (extensionSearch ? extensionSearch(searchParams) : provider.search(searchParams));
 			// Before any rejection below: a response a later check discards was still billed.
@@ -702,7 +703,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 	 * user configured.
 	 */
 	get parameters(): typeof webSearchSchema {
-		const activeSettings = this.#session.settings ?? settings;
+		const activeSettings = resolveSearchSettings(this.#session.settings);
 		const modelRegistry = this.#session.modelRegistry;
 		if (!modelRegistry || !cfgProvidersWebSearchProviderChoice.get(activeSettings)) return webSearchSchema;
 		if (!this.#providerChoiceSchema) {
@@ -773,6 +774,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 			modelRegistry: ctx.modelRegistry,
 			sessionId,
 			sessionModel: ctx.model,
+			settings: ctx.settings,
 			signal,
 		});
 	},
