@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,7 +17,13 @@ import {
 	resetForTests as resetCacheForTests,
 	upsertForgeIndex,
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { parseMentionQuery } from "../../src/autocomplete/mentions/parse";
+import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge";
+import * as ghCommon from "../../src/tools/gh-common";
+import * as githubCache from "../../src/tools/github-cache";
+import { github } from "../../src/utils/github";
 
 const TEST_REPO = "Owner/Example";
 const OTHER_REPO = "Owner/Other";
@@ -33,6 +39,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	resetCacheForTests();
 	if (originalEnv === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
 	else process.env.OMP_GITHUB_CACHE_DB = originalEnv;
@@ -85,7 +92,7 @@ describe("github_forge_index storage helpers", () => {
 		upsertForgeIndex("owner/example", [updated], "auth-a");
 
 		expect(keys("OWNER/EXAMPLE", "auth-a")).toEqual(["issue#10", "pr#30", "pr#25"]);
-		expect(readForgeIndexSync(TEST_REPO, "auth-a")[0]).toMatchObject(updated);
+		expect(readForgeIndexSync(TEST_REPO, "auth-a")[0]).toMatchObject({ ...updated, state: "closed" });
 		const freshness = getForgeIndexFreshnessSync("owner/example", "auth-a")!;
 		expect(freshness).toBeGreaterThanOrEqual(before);
 		expect(freshness).toBeLessThanOrEqual(after + 50);
@@ -124,9 +131,11 @@ describe("opportunistic indexing on github_view_cache writes", () => {
 			number: 99,
 			title: "Unified @ mention palette",
 			state: "OPEN",
+			isDraft: true,
 			author: "bob",
 			updatedAt: "2026-05-02T12:00:00Z",
 		};
+		upsertForgeIndex(TEST_REPO, [entry("pr", 99, pr.updatedAt, { state: "draft" })], "auth-1");
 		await getOrFetchView({
 			repo: TEST_REPO,
 			kind: "pr",
@@ -155,8 +164,53 @@ describe("opportunistic indexing on github_view_cache writes", () => {
 		expect(getCached(TEST_REPO, "issue", 42, true, "auth-1")?.rendered).toBe("# Issue #42");
 		const entries = readForgeIndexSync(TEST_REPO, "auth-1");
 		expect(entries).toHaveLength(2);
-		expect(entries[0]).toMatchObject({ kind: "pr", ...pr });
-		expect(entries[1]).toMatchObject({ kind: "issue", ...issue, author: "alice", fetchedAt: issueFetchedAt });
+		expect(getCached(TEST_REPO, "pr", 99, false, "auth-1")?.payload).toMatchObject({ state: "OPEN", isDraft: true });
+		expect(entries[0]).toMatchObject({
+			kind: "pr",
+			number: 99,
+			title: pr.title,
+			state: "draft",
+			author: pr.author,
+			updatedAt: pr.updatedAt,
+		});
+		expect(entries[1]).toMatchObject({
+			kind: "issue",
+			...issue,
+			state: "open",
+			author: "alice",
+			fetchedAt: issueFetchedAt,
+		});
+	});
+
+	it("ranks viewed and legacy open issues ahead of a newer closed match in bare and typed mentions", async () => {
+		vi.spyOn(vcs, "git").mockReturnValue({} as never);
+		vi.spyOn(github, "available").mockReturnValue(true);
+		const run = vi.spyOn(github, "run").mockRejectedValue(new Error("Unexpected gh invocation"));
+		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue(TEST_REPO);
+		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
+		upsertForgeIndex(TEST_REPO, [entry("issue", 1, "2026-05-01", { state: "OPEN" })], "key");
+		for (const payload of [
+			entry("issue", 2, "2026-05-02", { state: "OPEN" }),
+			entry("issue", 3, "2026-05-03", { state: "CLOSED" }),
+		]) {
+			putCached({
+				repo: TEST_REPO,
+				kind: "issue",
+				number: payload.number,
+				includeComments: false,
+				payload,
+				rendered: payload.title,
+				authKey: "key",
+			});
+		}
+
+		const part = new GithubMentionPart(() => tempDir);
+		const bare = await part.queryAsync(parseMentionQuery("@git:issue:")!, new AbortController().signal, () => {});
+		const typed = part.querySync(parseMentionQuery("@git:issue:issue")!);
+		const expected = ["issue://2", "issue://1", "issue://3"];
+		expect(bare?.items.map(item => item.insertText)).toEqual(expected);
+		expect(typed.items.map(item => item.insertText)).toEqual(expected);
+		expect(run).not.toHaveBeenCalled();
 	});
 });
 

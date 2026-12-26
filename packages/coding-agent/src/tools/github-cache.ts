@@ -468,6 +468,11 @@ function stringField(record: Record<string, unknown>, key: string): string | und
 	return typeof value === "string" ? value : undefined;
 }
 
+export function normalizeForgeIndexState(kind: ForgeIndexEntry["kind"], state: unknown, isDraft: unknown): string {
+	if (kind === "pr" && isDraft === true) return "draft";
+	return typeof state === "string" ? state : "open";
+}
+
 function extractForgeIndexSummary(kind: CacheKind, number: number, payload: unknown): ForgeIndexSummary | null {
 	if (kind !== "pr" && kind !== "issue") return null;
 	if (payload === null || typeof payload !== "object") return null;
@@ -482,7 +487,7 @@ function extractForgeIndexSummary(kind: CacheKind, number: number, payload: unkn
 		kind,
 		number,
 		title,
-		state: stringField(record, "state") ?? "",
+		state: normalizeForgeIndexState(kind, record.state, record.isDraft),
 		author: author ?? "",
 		updatedAt: stringField(record, "updatedAt") ?? stringField(record, "updated_at") ?? "",
 	};
@@ -509,8 +514,9 @@ function upsertForgeIndexRows(
 export function readForgeIndexSync(repo: string, authKey?: string | null): ForgeIndexEntry[] {
 	if (authKey === null) return [];
 	return withDb("forge index read", [], db => {
+		// Normalize once per row, including entries cached before view and list writes shared state handling.
 		const query = db.query(
-			"SELECT kind, number, title, state, author, updated_at AS updatedAt, fetched_at AS fetchedAt FROM github_forge_index WHERE auth_key = ? AND repo = ? ORDER BY updated_at DESC, number DESC LIMIT ?",
+			"SELECT kind, number, title, lower(state) AS state, author, updated_at AS updatedAt, fetched_at AS fetchedAt FROM github_forge_index WHERE auth_key = ? AND repo = ? ORDER BY updated_at DESC, number DESC LIMIT ?",
 		);
 		return query.all(
 			authKey ?? DEFAULT_CACHE_AUTH_KEY,
