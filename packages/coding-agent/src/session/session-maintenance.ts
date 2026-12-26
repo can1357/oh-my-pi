@@ -3798,9 +3798,10 @@ export class SessionMaintenance {
 		// A cold prompt cache does not invalidate server-managed history. A new model still needs the local replay.
 		const occupancy =
 			!modelSwitched && this.#managesServerContext(model) ? this.#host.getServerManagedOccupancy(model) : undefined;
+		const storedTokens = this.#estimateStoredContextTokens();
 		const contextTokens =
-			occupancy?.tokens ??
-			Math.max(this.#estimateStoredContextTokens(), this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+			occupancy?.tokens ?? Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		const lastAssistant = this.#host.findLastAssistantMessage();
 		return evaluateIdleCompactionGate({
 			mode: "cold-resume",
 			model,
@@ -3817,7 +3818,9 @@ export class SessionMaintenance {
 				? { compactionTriggerTokens: resolveThresholdTokens(contextWindow, settings) }
 				: {}),
 			promptCacheStatus: this.#host.getPromptCacheStatus(),
-			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			// The idle-timeout fallback counts from the reply's settle, not its request
+			// start: a long turn otherwise reads as idle seconds after its reply lands (#23263).
+			lastAssistantTimestamp: lastAssistant?.completedAt ?? lastAssistant?.timestamp,
 		});
 	}
 
