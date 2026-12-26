@@ -18,6 +18,7 @@ import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { quotePosixArgv } from "../utils/shell-quote";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -57,6 +58,35 @@ export interface EvalShellResult {
 	timedOut?: boolean;
 }
 
+/** The command line an `sh` call runs, and the text `bashInterception` checks. */
+interface EvalShellCommand {
+	command: string;
+	/** Literal arguments for the interceptor. */
+	argv?: string[];
+}
+
+/**
+ * The command line an `sh` call runs. A `command` string goes to the shell as written; an `argv`
+ * list runs its first element with the rest as literal arguments, every element single-quoted so
+ * the shell expands, substitutes, and splits none of them, and reads no keyword such as `time`.
+ * `bashInterception` checks one argv candidate with literal boundaries, so `sh(["sed", "-i", …])`
+ * matches the same rules as the string form `sed -i …`.
+ */
+function evalShellCommand(args: Record<string, unknown>): EvalShellCommand {
+	if (typeof args.command === "string") return { command: args.command };
+	const { argv } = args;
+	if (!Array.isArray(argv)) throw new ToolError("sh() expects a command string or an argv list");
+	if (argv.length === 0) throw new ToolError("sh() argv list must name a program");
+	const words: string[] = [];
+	for (const word of argv) {
+		if (typeof word !== "string") throw new ToolError("sh() argv list must contain only strings");
+		if (word.includes("\0")) throw new ToolError("sh() argv elements cannot contain NUL characters");
+		words.push(word);
+	}
+	if (words[0] === "") throw new ToolError("sh() argv list must name a program");
+	return { command: quotePosixArgv(words), argv: words };
+}
+
 /**
  * Run an `sh` command for an eval cell.
  *
@@ -64,8 +94,9 @@ export interface EvalShellResult {
  * the shell reports no exit status. A non-zero exit or timeout is a result, not a throw.
  */
 export async function runEvalShell(args: unknown, options: EvalShellBridgeOptions): Promise<EvalShellResult> {
-	if (!isRecord(args) || typeof args.command !== "string") throw new ToolError("sh() expects a command string");
-	const { command, timeout } = args;
+	if (!isRecord(args)) throw new ToolError("sh() expects a command string or an argv list");
+	const { command, argv } = evalShellCommand(args);
+	const { timeout } = args;
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
@@ -83,10 +114,11 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const interception = bashInterception(
 		session.settings,
 		command,
-		extractLeadingCdTarget(command)?.rest ?? command,
+		argv ? command : (extractLeadingCdTarget(command)?.rest ?? command),
 		undefined,
 		toolContext?.toolNames ?? [],
 		new Set(names),
+		argv,
 	);
 	if (interception) {
 		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: interception, hasError: true });

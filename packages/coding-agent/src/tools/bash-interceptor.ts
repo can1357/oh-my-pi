@@ -40,7 +40,15 @@ export function checkBashInterception(
 	rules: BashInterceptorRule[] = DEFAULT_BASH_INTERCEPTOR_RULES,
 	originalCommand = command,
 ): InterceptionResult {
-	const candidates = interceptionCandidates(command);
+	return checkCandidates(interceptionCandidates(command), availableTools, rules, originalCommand);
+}
+
+function checkCandidates(
+	candidates: string[],
+	availableTools: string[],
+	rules: BashInterceptorRule[],
+	originalCommand: string,
+): InterceptionResult {
 	for (const rule of rules) {
 		if (!availableTools.includes(rule.tool)) continue;
 		let regex: RegExp;
@@ -75,9 +83,16 @@ export function bashInterception(
 	name: string | undefined,
 	toolNames: string[],
 	toolCommands: ReadonlySet<string>,
+	argv?: readonly string[],
 ): string | undefined {
 	if (!cfgBashInterceptorEnabled.get(settings)) return undefined;
 	const rules = cfgBashInterceptorPatterns.get(settings).filter(rule => !name || rule.tool !== "bash");
+	if (argv) {
+		if (toolCommands.has(argv[0])) return undefined;
+		// One expanded command. Keep simple flags visible to rules and quote literal data.
+		const candidate = argv.map(word => Bun.$.escape(word)).join(" ");
+		return checkCandidates([candidate], toolNames, rules, candidate).message;
+	}
 	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
 		const first = tokenizeShellSegments(commandToCheck)[0]?.[0];
 		if (first !== undefined && toolCommands.has(first)) continue;
