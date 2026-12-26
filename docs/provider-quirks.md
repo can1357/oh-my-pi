@@ -419,7 +419,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/moon
    - `openai`: Retains `model.baseUrl` (`https://api.kimi.com/coding/v1`; `https://api.kimi.ai/coding/v1` for `kimi-code-global`), injects `getKimiCommonHeaders()`, passes `reasoning` effort, and streams via `streamOpenAICompletions`.
 - **Turn & Token Invariants**:
    - `alwaysSendMaxTokens: isKimiModel` in `packages/catalog/src/compat/resolve.ts`: Kimi calculates rate limits (TPM) based on `max_tokens` rather than emitted tokens, requiring explicit max tokens on every request.
-   - `requiresReasoningContentForToolCalls`: True for Kimi models on non-OpenCode providers (`packages/catalog/src/compat/resolve.ts`). Prior assistant tool-call turns must carry `reasoning_content` on thinking follow-ups, with synthetic placeholder `"."` allowed when raw reasoning is missing (`allowsSyntheticReasoningContentForToolCalls`).
+   - `requiresReasoningContentForToolCalls`: True for Kimi models on Moonshot and Kimi Code hosts (`packages/catalog/src/compat/resolve.ts`); other hosts replay only real reasoning (`replayReasoningContent`). Prior assistant tool-call turns must carry `reasoning_content` on thinking follow-ups, with synthetic placeholder `"."` allowed when raw reasoning is missing (`allowsSyntheticReasoningContentForToolCalls`).
    - `requiresAssistantContentForToolCalls`: Forces non-empty text content in assistant tool-calling turns.
 
 ### Stream behavior
