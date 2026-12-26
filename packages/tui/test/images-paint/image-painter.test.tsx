@@ -7,7 +7,7 @@ import { kittyPlacementRows, kittyTransmit } from "@oh-my-pi/pi-tui/driver/image
 import { TerminalImages, type TerminalImagesOptions } from "@oh-my-pi/pi-tui/driver/images/store";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { driverImages, TermBackend } from "@oh-my-pi/pi-tui/term/backend";
-import { type PaintEnvironment, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { type PaintEnvironment, paintNode, releasePaintCache, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import "@oh-my-pi/pi-tui/term/painters/index";
 import { startProcessDriver } from "@oh-my-pi/pi-tui/testing/process-driver";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -66,9 +66,16 @@ describe("image painter", () => {
 			const sequences = uploads + commands;
 			const id = Number(/i=(\d+)/.exec(sequences)?.[1]);
 			expect(sequences).toBe(kittyTransmit(PNG_1PX, id));
-			expect(rows).toEqual(kittyPlacementRows({ id, widthPx: 100, heightPx: 100 }, 4, 2, 1));
-			// A parent fixing one row caps the box.
-			expect(paint(env, node, 40, 1)).toHaveLength(1);
+			const first = Number(/,p=(\d+),/.exec(rows[0]!)?.[1]);
+			expect(rows).toEqual(kittyPlacementRows({ id, widthPx: 100, heightPx: 100 }, 4, 2, first));
+			// A parent fixing one row uses its own fitted band; returning to the former
+			// size reuses its IDs even when the cached rows have been discarded.
+			const smaller = paint(env, node, 40, 1);
+			expect(smaller).toHaveLength(1);
+			expect(smaller[0]).not.toContain(`,p=${first},`);
+			expect(smaller[0]).not.toContain(`,p=${first + 1},`);
+			releasePaintCache(node);
+			expect(paint(env, node, 40)).toEqual(rows);
 			dispose();
 		});
 	});

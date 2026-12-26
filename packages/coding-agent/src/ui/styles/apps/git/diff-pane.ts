@@ -489,7 +489,12 @@ function assetLines(
 				widthPx: image.widthPx,
 				heightPx: image.heightPx,
 			};
-			return images.rows(source, { maxColumns: Math.max(1, width - 2), maxRows: height, fallback: label }).rows;
+			return images.rows(source, {
+				occurrence: side,
+				maxColumns: Math.max(1, width - 2),
+				maxRows: height,
+				fallback: label,
+			}).rows;
 		}
 		case "empty":
 			details = ["No file"];

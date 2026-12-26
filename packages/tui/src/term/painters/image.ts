@@ -55,6 +55,16 @@ export interface Picture {
 	readonly term?: { readonly max?: TspImageProps["max"] };
 }
 
+/** Placement and fallback options for one painted picture. */
+export interface PictureDraw {
+	/** Stable identity of this occurrence, even if another picture uses the same blob. */
+	readonly occurrence: object;
+	/** Styled text to show if the picture cannot be drawn. */
+	readonly label: string;
+	/** Draw only via text cells so other content can share the picture's rows. */
+	readonly cells?: boolean;
+}
+
 /**
  * What the terminal draws for `picture` at the context's size: its rows, the
  * cells they span and whether they show the image, with `label` (styled) as
@@ -62,11 +72,7 @@ export interface Picture {
  * (no image protocol, no registered blob, no pixel size). `cells` draws it
  * only as cells of text, for a caller that puts other text on its rows.
  */
-export function pictureRows(
-	picture: Picture,
-	cx: PaintContext,
-	options: { readonly label: string; readonly cells?: boolean },
-): ImageRows | undefined {
+export function pictureRows(picture: Picture, cx: PaintContext, options: PictureDraw): ImageRows | undefined {
 	const fallback = truncate(options.label, cx.width);
 	const entry = picture.blob ? getBlob(picture.blob) : undefined;
 	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
@@ -90,6 +96,7 @@ export function pictureRows(
 		},
 		{
 			...(fits ? {} : { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
+			occurrence: options.occurrence,
 			fallback,
 			...(options.cells ? { cells: true } : {}),
 		},
@@ -100,14 +107,14 @@ export function pictureRows(
  * The rows of `picture` at the context's size, with `label` (styled) as the
  * text shown when it cannot be drawn.
  */
-export function paintPicture(picture: Picture, cx: PaintContext, label: string): Block {
+export function paintPicture(picture: Picture, cx: PaintContext, options: PictureDraw): Block {
 	if (cx.height === 0) return EMPTY_BLOCK;
-	return { rows: pictureRows(picture, cx, { label })?.rows ?? [truncate(label, cx.width)] };
+	return { rows: pictureRows(picture, cx, options)?.rows ?? [truncate(options.label, cx.width)] };
 }
 
 /** How image `node` draws at this size, when the terminal can try its blob. */
 export function imageRows(node: UiNode, cx: PaintContext, label: string): ImageRows | undefined {
-	return pictureRows(node.props() as TspImageProps, cx, { label });
+	return pictureRows(node.props() as TspImageProps, cx, { label, occurrence: node });
 }
 
 /** The rows of image `node` at the context's size (`label`: its fallback text, styled). */

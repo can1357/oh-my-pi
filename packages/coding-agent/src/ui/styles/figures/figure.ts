@@ -95,7 +95,10 @@ export function paintEmbed(node: UiNode, cx: PaintContext): Block {
 		return ` ${cx.theme.fg("dim", truncate(text, room))} ${uriLink(cx, cx.theme.fg("accent", VISIT), visit)}`;
 	};
 	if (cx.images && picture?.blob) {
-		const drawn = paintPicture(picture, figureRoom(cx, term.maxRows), cx.theme.fg("dim", `▣ ${label}`));
+		const drawn = paintPicture(picture, figureRoom(cx, term.maxRows), {
+			occurrence: node,
+			label: cx.theme.fg("dim", `▣ ${label}`),
+		});
 		const room = cx.height === undefined || drawn.rows.length < cx.height;
 		return visit && room ? { rows: [...drawn.rows, visitRow(`▣ ${label}`)] } : drawn;
 	}

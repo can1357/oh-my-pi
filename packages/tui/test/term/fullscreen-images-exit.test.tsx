@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, it } from "bun:test";
-import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
+import { decodeSixelToPng, rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { signal } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
@@ -112,6 +112,59 @@ function expectUploadAfterSwitch(bytes: string, change: string): void {
 
 /** Rows of one-row placements `cols` cells wide. */
 const bands = (cols: number, rows: number[]): number[][] => rows.map(row => [row, cols, 1]);
+
+it("keeps both same-size copies of a Kitty image on the inline screen", async () => {
+	using vt = KittyTerminal.createSync({ columns: 110, rows: 60, scrollback: 100 });
+	const png = await rasterizeSvg(
+		new TextEncoder().encode('<svg width="600" height="216"><rect width="600" height="216" fill="red"/></svg>'),
+		600,
+		216,
+	);
+	const blob = registerBlob(png, "image/png");
+	try {
+		const repeat = signal(false);
+		await using s = await memoryHost(
+			() => ({
+				main: [
+					<rows lines={["First reply"]} />,
+					<image w={600} h={216} blob={blob} />,
+					() =>
+						repeat() ? [<rows lines={["Second reply"]} />, <image w={600} h={216} blob={blob} />] : undefined,
+				],
+				dock: <rows lines={["> draft"]} />,
+			}),
+			{
+				terminal: {
+					columns: vt.columns,
+					rows: vt.rows,
+					env: { PI_FORCE_IMAGE_PROTOCOL: "kitty", PI_KITTY_PLACEHOLDERS: "0" },
+					onWrite: data => vt.write(data),
+					cursor: () => vt.cursor,
+				},
+				host: { screen: () => "inline", separator: () => 0, frameInterval: 0 },
+			},
+		);
+		// Kitty replaces the previous placement with the same (image ID, placement ID).
+		const visible = () => new Map(vt.graphicsPlacements().map(p => [`${p.imageId}:${p.placementId}`, p.row]));
+		const first = visible();
+		expect(first.size).toBe(12);
+		const before = s.term.output.length;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const off = s.host.onFrame(() => {
+			off();
+			resolve();
+		});
+		repeat.set(true);
+		s.host.requestFrame();
+		await promise;
+		const both = visible();
+		expect(both.size).toBe(24);
+		for (const [id, row] of first) expect(both.get(id)).toBe(row);
+		expect(s.term.output.slice(before).join("")).not.toContain(UPLOAD);
+	} finally {
+		releaseBlob(blob);
+	}
+});
 
 describe("fullscreen image frames on a real terminal grid", () => {
 	it("uploads Kitty images into the destination buffer and retires only hidden bands when scrolling, resizing or opening a sheet", async () => {

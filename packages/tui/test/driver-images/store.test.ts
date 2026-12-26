@@ -38,8 +38,9 @@ interface Painted {
 }
 
 /** A painter-like computation drawing one image, cached until its reads change. */
-function paint(images: TerminalImages, source: ImageSource, request: ImageRequest): Painted {
-	return createRoot(dispose => ({ block: computed(() => images.rows(source, request)), dispose }));
+function paint(images: TerminalImages, source: ImageSource, request: Omit<ImageRequest, "occurrence">): Painted {
+	const draw = { ...request, occurrence: {} };
+	return createRoot(dispose => ({ block: computed(() => images.rows(source, draw)), dispose }));
 }
 
 interface Rig {
@@ -85,20 +86,21 @@ describe("TerminalImages: kitty", () => {
 		const first = frame(images, [block]);
 		const [id] = ids(first.sequences, "t");
 		expect(first.sequences).toBe(kittyTransmit(PNG_1PX, id!));
-		expect(first.rows[0]).toEqual({
-			rows: [
-				`\x1b_Ga=p,q=2,C=1,i=${id},p=1,x=0,y=0,w=100,h=50,c=2,r=1\x1b\\`,
-				`\x1b_Ga=p,q=2,C=1,i=${id},p=2,x=0,y=50,w=100,h=50,c=2,r=1\x1b\\`,
-			],
-			columns: 2,
-			state: "image",
-		});
-		// Later frames, and other painters of the same image, reuse the data.
+		const placements = first.rows[0]!.rows;
+		const firstId = Number(/,p=(\d+),/.exec(placements[0]!)?.[1]);
+		expect(placements).toEqual([
+			`\x1b_Ga=p,q=2,C=1,i=${id},p=${firstId},x=0,y=0,w=100,h=50,c=2,r=1\x1b\\`,
+			`\x1b_Ga=p,q=2,C=1,i=${id},p=${firstId + 1},x=0,y=50,w=100,h=50,c=2,r=1\x1b\\`,
+		]);
+		// Other painters of the same image reuse the data, not the placements.
 		const twin = paint(images, image("a"), { maxColumns: 4, maxRows: 4, fallback: "[a]" });
 		const second = frame(images, [block, twin]);
 		expect(second.sequences).toBe("");
-		expect(second.rows[1]!.rows).toHaveLength(4);
-		expect(second.rows[1]!.rows[0]).toContain(`i=${id},p=4097,`);
+		const twinRows = second.rows[1]!.rows;
+		expect(twinRows).toHaveLength(4);
+		const pairs = [...placements, ...twinRows].map(row => new RegExp(`i=${id},p=\\d+,`).exec(row)?.[0]);
+		expect(pairs).not.toContain(undefined);
+		expect(new Set(pairs).size).toBe(6);
 	});
 
 	it("draws Unicode placeholder rows and sends one virtual placement per cell box", () => {
@@ -449,7 +451,7 @@ it("fits against a 9x18 cell until the terminal reports one", () => {
 
 it("requires a reactive owner", () => {
 	const { images } = rig();
-	expect(() => images.rows(image("a"), { fallback: "x" })).toThrow(/reactive owner/);
+	expect(() => images.rows(image("a"), { occurrence: {}, fallback: "x" })).toThrow(/reactive owner/);
 });
 
 describe("TerminalImages: kitty file transfer", () => {

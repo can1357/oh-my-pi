@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Custom picture painters must pass a stable `occurrence` object for each copy to `pictureRows`, `paintPicture`, or `TerminalImages.rows`; `paintPicture` now takes `{ label, occurrence }` instead of a label string.
+
 ### Fixed
 
+- Repeating the same inline image in two replies no longer makes the first copy disappear in terminals using Kitty graphics ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
 
 ## [19.8.13] - 2026-12-24

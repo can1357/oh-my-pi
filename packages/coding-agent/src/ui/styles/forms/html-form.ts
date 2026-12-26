@@ -375,15 +375,21 @@ export function blockLines(
 			// An svg draws from its raster: loading until it is ready, its source type if it does not draw.
 			if (media?.kind === "ready" && block.kind === "svg" && media.raster)
 				return [
-					...paintPicture(media.raster, { ...cx, width }, theme.fg("muted", rasterLabel("svg", media.raster)))
-						.rows,
+					...paintPicture(
+						media.raster,
+						{ ...cx, width },
+						{
+							occurrence: block,
+							label: theme.fg("muted", rasterLabel("svg", media.raster)),
+						},
+					).rows,
 				];
 			if (media?.kind === "ready" && block.kind === "image" && media.w && media.h)
 				return [
 					...paintPicture(
 						{ blob: media.blob, w: media.w, h: media.h, max: { h: `${pictureRows}lines` } },
 						{ ...cx, width },
-						theme.fg("muted", `[Image: ${block.alt || media.mime}]`),
+						{ occurrence: block, label: theme.fg("muted", `[Image: ${block.alt || media.mime}]`) },
 					).rows,
 				];
 			if (media?.kind === "ready" && (block.kind === "image" || media.raster === null))
