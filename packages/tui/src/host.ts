@@ -292,7 +292,8 @@ export function nativeFeature(name: string): boolean {
 /**
  * {@link nativeFeature} as first read on a connection whose `hello` is confirmed: a row that chose
  * its form by a feature keeps it when an older window joining or leaving moves the feature, instead
- * of the whole transcript going out again. Another connection decides afresh.
+ * of the whole transcript going out again. That window draws a kept row its own way: Tern shows an
+ * `elapsed` of `format: "ago"` as a running `short` timer there. Another connection decides afresh.
  */
 export function pinnedNativeFeature(name: string): Accessor<boolean> {
 	let settled: { readonly connection: TspConnection; readonly value: boolean } | undefined;

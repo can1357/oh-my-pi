@@ -128,8 +128,9 @@ function describedProps(props: Props): Props | undefined {
  */
 function agedProps(kind: TspKind, props: Props): Props {
 	if (kind !== "elapsed" || typeof props.at !== "number") return props;
-	const { at, ...rest } = props;
-	return { ...rest, age: new AgeSince(at as number) };
+	const age = new AgeSince(props.at);
+	const { at: _at, ...rest } = props;
+	return { ...rest, age };
 }
 
 /** A record's wire node with `props` and `children`. */

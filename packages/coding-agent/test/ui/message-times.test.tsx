@@ -52,4 +52,23 @@ describe("message times", () => {
 	test("the plain terminal strip carries the exact time and its zone", () => {
 		expect(usageMetrics(request)[0]?.value).toBe(`2026-12-24 14:32:05 ${hostZone(AT)}`);
 	});
+
+	test("the zone name follows daylight saving and a changed TZ", () => {
+		const winter = Date.UTC(2026, 0, 2);
+		const summer = Date.UTC(2026, 6, 2);
+		const named = (timeZone: string, ms: number) =>
+			new Intl.DateTimeFormat([], { timeZone, timeZoneName: "short" })
+				.formatToParts(ms)
+				.find(part => part.type === "timeZoneName")!.value;
+		const previous = process.env.TZ ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+		try {
+			for (const zone of ["America/Los_Angeles", "Europe/Berlin", "America/Los_Angeles"]) {
+				process.env.TZ = zone;
+				expect([hostZone(winter), hostZone(summer)]).toEqual([named(zone, winter), named(zone, summer)]);
+				expect(hostZone(winter)).not.toBe(hostZone(summer));
+			}
+		} finally {
+			process.env.TZ = previous;
+		}
+	});
 });

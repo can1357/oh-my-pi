@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import {
 	createSurface,
 	For,
@@ -1821,11 +1821,12 @@ describe("native events", () => {
 });
 
 describe("an elapsed start time", () => {
-	afterEach(() => vi.useRealTimers());
+	afterEach(() => {
+		setSystemTime();
+	});
 
 	it("goes out as its age at each send, never as `at`, and alone sends nothing again", async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(1_000_000);
+		setSystemTime(1_000_000);
 		const tone = signal("a");
 		const h = await mount(() => ({
 			main: <elapsed key="t" at={700_000} role={tone} format="ago" />,
@@ -1833,17 +1834,16 @@ describe("an elapsed start time", () => {
 		const sent = () => h.doc().nodes.get("main/t")?.p;
 		expect(sent()).toMatchObject({ age: 300_000, format: "ago" });
 		expect(sent()).not.toHaveProperty("at");
-		vi.setSystemTime(1_060_000);
+		setSystemTime(1_060_000);
 		expect(h.run(() => tone.set("b"))).toEqual([["set", "main/t", { role: "b" }]]);
 		// A host clock set back past the start: now, not the future.
-		vi.setSystemTime(600_000);
+		setSystemTime(600_000);
 		const early = await mount(() => ({ main: <elapsed key="t" at={700_000} format="ago" /> }));
 		expect(early.doc().nodes.get("main/t")?.p).toMatchObject({ age: 0 });
 	});
 
 	it("ages to the frame that carries it when a split reconciliation waits for the terminal", async () => {
-		vi.useFakeTimers();
-		vi.setSystemTime(1_000_000);
+		setSystemTime(1_000_000);
 		const logged: TspFrame[] = [];
 		const filled = signal(false);
 		const start = signal(100_000);
@@ -1876,7 +1876,7 @@ describe("an elapsed start time", () => {
 		expect(h.frames()).toBe(before + 1);
 		// A hidden pane acknowledges nothing: each further batch waits for the credits to reset.
 		for (let batch = 0; batch < 2; batch++) {
-			vi.setSystemTime(Date.now() + STALLED_ACK_MS);
+			setSystemTime(Date.now() + STALLED_ACK_MS);
 			h.clock.advance(STALLED_ACK_MS);
 			h.settle();
 		}
