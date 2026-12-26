@@ -610,8 +610,12 @@ export function buildJobResult(
 		...(cancelOutcomes.length ? { cancelled: cancelOutcomes.map(({ id, status }) => ({ id, status })) } : {}),
 		...(agents.length ? { agents } : {}),
 	};
+	// This report replaces the jobs' own deliveries, so it carries their images too.
+	const images = completed
+		.filter(job => !alreadyConsumed.has(job.id))
+		.flatMap(job => manager.getJob(job.id)?.latestDetails?.images ?? []);
 	return {
-		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
+		content: [{ type: "text", text: lines.join("\n").trimEnd() }, ...images],
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
