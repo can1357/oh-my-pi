@@ -643,22 +643,6 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					...(news ? {} : { useless: true, noop: true }),
 				};
 			}
-			// A batch's results reach the model together, and later calls run only
-			// after this one: blocking for a message would withhold both (#24146).
-			// A program's own `wait` (a bridged call) is not part of the batch.
-			if (!caller && !signal?.aborted && (context?.toolCall?.total ?? 1) > 1) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "No job or service of yours is running, so this `wait` did not hold back the other calls of its batch. Call `wait` alone if you still need a message.",
-						},
-					],
-					details: { op: "wait", jobs: [] },
-					useless: true,
-					noop: true,
-				};
-			}
 		}
 		return this.#blockUntilWake({
 			jobs,

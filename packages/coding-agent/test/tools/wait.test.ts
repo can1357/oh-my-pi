@@ -256,16 +256,6 @@ async function idleText(waiting: Promise<WaitResult>) {
 
 const OWES_NONE = "no agent you messaged this run owes a reply";
 
-/** Context of a `wait` at `index` in a batch of two; `earlier` settles with the call before it. */
-function batch(index: 0 | 1, earlier?: Promise<void>): AgentToolContext {
-	const names = index === 0 ? ["wait", "read"] : ["bash", "wait"];
-	const toolCalls = names.map(name => ({ id: name, name }));
-	const context: Pick<AgentToolContext, "toolCall"> = {
-		toolCall: { batchId: "batch", index, total: toolCalls.length, toolCalls, earlierSettled: () => earlier },
-	};
-	return context as AgentToolContext;
-}
-
 describe("wait", () => {
 	beforeEach(() => {
 		AgentRegistry.resetGlobalForTests();
@@ -1178,62 +1168,24 @@ describe("wait", () => {
 	});
 
 	describe("a reply wait", () => {
-		test("a leading wait does not hold back the calls after it", async () => {
-			registerParentAndChild({ subagent: true });
+		test("a wait batched after other calls keeps blocking for its reply once they returned", async () => {
+			const { child } = registerParentAndChild();
+			await ask();
+			const earlier = Promise.withResolvers<void>();
+			const toolCalls = ["bash", "read", "bash", "wait"].map((name, index) => ({ id: `${name}-${index}`, name }));
+			const context: Pick<AgentToolContext, "toolCall"> = {
+				toolCall: { batchId: "batch", index: 3, total: 4, toolCalls, earlierSettled: () => earlier.promise },
+			};
 			const waiting = new WaitTool(session(quietManager(), "Child")).execute(
 				"w",
 				{},
 				undefined,
 				undefined,
-				batch(0),
+				context as AgentToolContext,
 			);
-			const pending = await stillPending(waiting);
-			if (pending) await answer();
-			expect(pending).toBe(false);
-			// The loop guard counts batches of nothing but waits as empty polls.
-			expect(await waiting).toMatchObject({ useless: true, noop: true, details: { op: "wait", jobs: [] } });
-		});
-
-		test("a trailing wait releases the finished call before it, and a lone wait still gets the reply", async () => {
-			const { child } = registerParentAndChild();
-			await ask();
-			const tool = new WaitTool(session(quietManager(), "Child"));
-			const earlier = Promise.withResolvers<void>();
-			const waiting = tool.execute("w", {}, undefined, undefined, batch(1, earlier.promise));
-			expect(await stillPending(waiting)).toBe(true);
 			earlier.resolve();
-			const pending = await stillPending(waiting);
-			if (pending) await answer();
-			await waiting;
-			expect(pending).toBe(false);
-			expect(await blocksUntilAnswer(tool.execute("again", {}), child)).toMatchObject([{ body: "heliotrope" }]);
-		});
-
-		test("a batched wait still blocks for the job the call before it started", async () => {
-			const manager = quietManager();
-			const earlier = Promise.withResolvers<void>();
-			const waiting = new WaitTool(session(manager)).execute(
-				"w",
-				{},
-				undefined,
-				undefined,
-				batch(1, earlier.promise),
-			);
-			const job = runningJob(manager);
-			earlier.resolve();
-			expect(await stillPending(waiting)).toBe(true);
-			job.resolve("built");
-			expect((await waiting).details?.jobs).toMatchObject([
-				{ id: job.id, status: "completed", resultText: "built" },
-			]);
-		});
-
-		test("a batched wait reports the interrupt that landed before it", async () => {
-			registerParentAndChild({ subagent: true });
-			const signal = AbortSignal.abort(TOOL_INTERRUPT_ABORT_REASON);
-			const tool = new WaitTool(session(quietManager(), "Child"));
-			const result = await tool.execute("w", {}, signal, undefined, batch(1));
-			expect(result.details).toMatchObject({ op: "wait", interrupted: true });
+			await earlier.promise;
+			expect(await blocksUntilAnswer(waiting, child)).toMatchObject([{ from: "Main", body: "heliotrope" }]);
 		});
 
 		test("a reply wait ends on the next change when the agent asked became unable to answer as it began", async () => {
@@ -1248,15 +1200,6 @@ describe("wait", () => {
 			const release = registry.awaits.hold("Main", ["Peer"], { interruptible: true });
 			await withTimeout(waiting, 1_000, "the wait ignored the change");
 			release();
-		});
-
-		test("a wait bridged from a program in a batched call still blocks for its reply", async () => {
-			const { child } = registerParentAndChild();
-			await ask();
-			const context = { ...batch(1), parentToolCallId: "eval-call" } as AgentToolContext;
-			const tool = new WaitTool(session(quietManager(), "Child"));
-			const waiting = tool.execute("w", {}, undefined, undefined, context);
-			expect(await blocksUntilAnswer(waiting, child)).toMatchObject([{ body: "heliotrope" }]);
 		});
 
 		interface Parties {
