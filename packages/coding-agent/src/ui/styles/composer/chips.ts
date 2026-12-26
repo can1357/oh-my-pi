@@ -110,7 +110,8 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 		}
 	} else {
 		const picture = children.find(child => child.kind === "image");
-		const drawn = picture && pictureRows(picture.props() as TspImageProps, cx, { label: "", cells: true });
+		const drawn =
+			picture && pictureRows(picture.props() as TspImageProps, cx, { occurrence: picture, label: "", cells: true });
 		if (drawn?.state === "image") {
 			interior = centred(drawn.rows, drawn.columns);
 		} else {

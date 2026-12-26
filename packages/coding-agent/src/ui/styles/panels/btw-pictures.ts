@@ -44,7 +44,7 @@ export function appendPictures(node: UiNode, cx: PaintContext, rows: string[]): 
 		const cap = termOf<EmbedTerm>(image).maxRows;
 		const height = share === undefined ? cap : Math.min(share, cap ?? share);
 		const area: PaintContext = height === undefined ? cx : Object.create(cx, { height: { value: height } });
-		const preview = pictureRows(pictureOf(image)!, area, { label: "" });
+		const preview = pictureRows(pictureOf(image)!, area, { occurrence: image, label: "" });
 		if (preview && preview.state !== "fallback") rows.push("", ...preview.rows);
 	}
 	return pictures.length > 0;

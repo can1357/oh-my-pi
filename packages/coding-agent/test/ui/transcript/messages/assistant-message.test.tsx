@@ -429,6 +429,30 @@ test("assistant embeds draw their image and page still, but do not load when ima
 	}
 });
 
+test("two assistant replies draw separate Kitty placements for the same embedded PNG", async () => {
+	const shell = new Transcript();
+	transcript = shell;
+	const caps = () => KITTY;
+	const images = new TerminalImages({ capabilities: caps });
+	const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps) });
+	const message = assistant([{ type: "text", text: img("Sample") }], 2);
+	const append = () =>
+		shell.append(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />);
+	const first = append();
+	const second = append();
+	paintNode(env, first.node, 110);
+	paintNode(env, second.node, 110);
+	await figureWorkSettled();
+	const firstRows = paintNode(env, first.node, 110).rows;
+	const secondRows = paintNode(env, second.node, 110).rows;
+	const pattern = /a=p,[^\x1b]*?i=(\d+),p=(\d+),/;
+	const firstPlacement = pattern.exec(firstRows.join("\n"));
+	const secondPlacement = pattern.exec(secondRows.join("\n"));
+	expect(firstPlacement?.[1]).toBeDefined();
+	expect(secondPlacement?.[1]).toBe(firstPlacement?.[1]);
+	expect(secondPlacement?.[2]).not.toBe(firstPlacement?.[2]);
+});
+
 test("embeds at a reply's edges keep their image rows in the transcript block", async () => {
 	const text = [img("Lead"), "", "Between", "", img("Tail")].join("\n");
 	const view = mountSixel(() => (

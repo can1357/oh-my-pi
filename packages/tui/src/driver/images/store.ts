@@ -79,8 +79,10 @@ export interface ImageSource {
 	readonly heightPx: number;
 }
 
-/** How to draw an image: cell caps plus the text shown when it cannot be drawn. */
+/** How to draw an image: its occurrence, cell caps and fallback text. */
 export interface ImageRequest extends ImageBounds {
+	/** Stable identity of this occurrence, distinct from other copies of the same image. */
+	readonly occurrence: object;
 	/** Fallback label (already styled), cut to `maxColumns`. */
 	readonly fallback: string;
 	/**
@@ -159,8 +161,11 @@ interface Entry {
 	readonly live: Signal<boolean>;
 	/** Kitty: the screens whose image store holds the data. */
 	readonly held: Set<Screen>;
-	/** Kitty placement-id slots by cell box (`CxR`); a slot owns a range of placement ids. */
-	readonly slots: Map<string, number>;
+	/** Kitty virtual placements, shared by copies of the same cell box (`CxR`). */
+	readonly virtualSlots: Map<string, number>;
+	/** First direct placement ID by occurrence and cell box (`CxR`); does not keep painters alive. */
+	direct?: WeakMap<object, Map<string, number>>;
+	nextDirect: number;
 	/** Kitty: virtual placements each screen's store holds, by slot. */
 	readonly virtual: Record<Screen, Set<number>>;
 	/** Kitty: the PNG conversion of a non-PNG source (undefined while running, null when it failed). */
@@ -171,8 +176,8 @@ interface Entry {
 	readonly sixel: Map<string, SixelResult>;
 }
 
-/** Placement ids one slot spans (one per image row in direct mode). */
-const SLOT_SPAN = 4096;
+/** Above the 24-bit virtual IDs and the alternate screen's row-addressed IDs. */
+const FIRST_INLINE_PLACEMENT = 0x200_0000;
 /** SIXEL encodes kept per image (sizes × backgrounds). */
 const MAX_SIXEL_ENCODES = 4;
 /** Ids handed out by one store before wrapping (keeps ids clear of the 24-bit limit). */
@@ -267,11 +272,11 @@ export class TerminalImages {
 				if (data === undefined || this.#kittyFile(entry, data) === undefined || !this.#kittyReady()) {
 					return { rows: reservedRows(box.rows), columns: box.columns, state: "pending" };
 				}
-				const slot = this.#slot(entry, box);
+				const size = `${box.columns}x${box.rows}`;
 				if (placeholders) {
 					const rows = kittyPlaceholderRows({
 						id: entry.id,
-						placement: slot + 1,
+						placement: this.#virtualSlot(entry, size) + 1,
 						columns: box.columns,
 						rows: box.rows,
 					});
@@ -280,8 +285,8 @@ export class TerminalImages {
 				const rows = kittyPlacementRows(
 					{ id: entry.id, widthPx: source.widthPx, heightPx: source.heightPx },
 					box.columns,
-					Math.min(box.rows, SLOT_SPAN - 1),
-					slot * SLOT_SPAN + 1,
+					box.rows,
+					this.#directPlacement(entry, request.occurrence, size, box.rows),
 					caps.multiplexer,
 				);
 				return { rows, columns: box.columns, state: "image" };
@@ -358,7 +363,7 @@ export class TerminalImages {
 						entry.held.add(screen);
 					}
 					const virtual = entry.virtual[screen];
-					for (const [box, slot] of entry.slots) {
+					for (const [box, slot] of entry.virtualSlots) {
 						if (virtual.has(slot) || !placements.has(slot + 1)) continue;
 						const [columns, rows] = box.split("x").map(Number) as [number, number];
 						if (!kittyPlaceholdersFit(columns, rows)) continue;
@@ -465,7 +470,8 @@ export class TerminalImages {
 				refs: 0,
 				live: signal(true),
 				held: new Set(),
-				slots: new Map(),
+				virtualSlots: new Map(),
+				nextDirect: FIRST_INLINE_PLACEMENT,
 				virtual: { main: new Set(), alternate: new Set() },
 				png: undefined,
 				file: undefined,
@@ -499,14 +505,27 @@ export class TerminalImages {
 		}
 	}
 
-	#slot(entry: Entry, box: ImageBox): number {
-		const key = `${box.columns}x${box.rows}`;
-		let slot = entry.slots.get(key);
+	#virtualSlot(entry: Entry, size: string): number {
+		let slot = entry.virtualSlots.get(size);
 		if (slot === undefined) {
-			slot = entry.slots.size;
-			entry.slots.set(key, slot);
+			slot = entry.virtualSlots.size;
+			entry.virtualSlots.set(size, slot);
 		}
 		return slot;
+	}
+
+	#directPlacement(entry: Entry, occurrence: object, size: string, rows: number): number {
+		const direct = (entry.direct ??= new WeakMap());
+		let sizes = direct.get(occurrence);
+		if (!sizes) direct.set(occurrence, (sizes = new Map()));
+		let first = sizes.get(size);
+		if (first === undefined) {
+			first = entry.nextDirect;
+			// Committed rows may still use these IDs after the occurrence is collected.
+			entry.nextDirect += rows;
+			sizes.set(size, first);
+		}
+		return first;
 	}
 
 	#sixel(entry: Entry, box: ImageBox, background: number): SixelResult {

@@ -189,7 +189,14 @@ function draftRows(
 		else rasters.set(key, (slot = new DraftRaster(draw)));
 		const raster = slot.raster();
 		if (!raster) return blockLines(cx, block, width, undefined, 0);
-		const rows = paintPicture(raster, { ...cx, width }, theme.fg("muted", rasterLabel("svg", raster))).rows;
+		const rows = paintPicture(
+			raster,
+			{ ...cx, width },
+			{
+				occurrence: slot,
+				label: theme.fg("muted", rasterLabel("svg", raster)),
+			},
+		).rows;
 		// Where the picture lands: `lines` grows by these rows next.
 		pictures.push({ start: lines.length, end: lines.length + rows.length });
 		return [...rows];
