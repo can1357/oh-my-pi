@@ -58,6 +58,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
+import rpcPlanNotApprovedPrompt from "../../prompts/system/rpc-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import {
@@ -2828,6 +2829,13 @@ export class AcpAgent implements Agent {
 		}
 		if (modeId === ACP_PLAN_MODE_ID) {
 			const previous = session.getPlanModeState();
+			// Mirror `InteractiveMode.#enterPlanMode`: register the plan-proposal
+			// handler that consumes `propose` submissions from plan mode. Without
+			// this, proposal dispatch falls through and plan mode has no approval
+			// path (issue #1869).
+			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+			// Picking Plan again keeps the state an open review compares against.
+			if (previous?.enabled) return;
 			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
 				enabled: true,
@@ -2835,12 +2843,6 @@ export class AcpAgent implements Agent {
 				workflow: previous?.workflow ?? "parallel",
 				reentry: previous !== undefined,
 			});
-			// Mirror `InteractiveMode.#enterPlanMode`: register the plan-proposal
-			// handler that consumes `propose` submissions from plan mode. Without
-			// this, proposal dispatch falls through and plan mode has no approval
-			// path (issue #1869).
-			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
-			if (previous?.enabled) return;
 			session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			await this.#syncPlanModel(record);
 		} else {
@@ -2991,29 +2993,35 @@ export class AcpAgent implements Agent {
 			readPlan: url => readPlanFile(url, planFileOptions),
 			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		// Leaving and re-entering plan mode replaces the state, even when the plan path is unchanged.
+		// Don't open a stale review after the read or apply an old answer to the new plan.
+		const approved =
+			session.getPlanModeState() === state &&
+			(await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent));
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
 			planExists: true,
 		};
+		const current = session.getPlanModeState();
+		if (current !== state) {
+			const stillPlanning = current?.enabled === true;
+			if (stillPlanning) session.awaitUserBeforePlanDecision();
+			const text = prompt.render(rpcPlanNotApprovedPrompt, {
+				stillPlanning,
+				title: normalizePlanTitle(resolvedTitle).title,
+			});
+			return { content: [{ type: "text" as const, text }], details };
+		}
 		if (!approved) {
-			// Rejection keeps plan mode active for another planning turn. Promote the
-			// reviewed path into plan-mode state so the next `#buildPlanModeMessage()`
-			// targets the plan just reviewed, not the stale state path.
-			// Re-read the state: a Default switch during the awaited plan read clears it, and
-			// writing back the stale snapshot would re-enable plan mode.
-			const current = session.getPlanModeState();
-			if (current?.enabled && current.planFilePath !== planFilePath) {
-				session.setPlanModeState({ ...current, planFilePath });
-				// Like the TUI, journal the promoted path so a resumed session plans against it.
+			// A refinement continues on the reviewed file, including after a resume.
+			if (state.planFilePath !== planFilePath) {
+				session.setPlanModeState({ ...state, planFilePath });
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			}
-			// Without elicitation.form a retried propose hits the same refusal; a Default mode switch
-			// (#applyModeChange) is the way out, and it may already have cleared plan mode.
 			const text = prompt.render(acpPlanNotApprovedPrompt, {
 				noForm: this.#clientCapabilities?.elicitation?.form == null,
-				stillPlanning: current?.enabled === true,
+				stillPlanning: true,
 				title: normalizePlanTitle(resolvedTitle).title,
 			});
 			return { content: [{ type: "text" as const, text }], details };

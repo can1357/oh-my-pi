@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
+import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -159,7 +160,6 @@ const messageUpdate = (message: object, assistantMessageEvent: object) => ({
 const textDelta = (message: object, delta: string) => messageUpdate(message, { type: "text_delta", delta });
 
 type QueuedText = { text: string; images: unknown[] };
-type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
 type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
@@ -410,6 +410,10 @@ class FakeAgentSession {
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
 	setPlanModeState(state: PlanModeState | undefined): void {
 		this.planModeState = state;
+	}
+	planDecisionAwaitsUser = false;
+	awaitUserBeforePlanDecision(): void {
+		this.planDecisionAwaitsUser = true;
 	}
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
 		this.planProposalHandler = handler ?? undefined;
@@ -1259,6 +1263,62 @@ describe("ACP agent", () => {
 
 		expect(session.planModeState?.enabled).toBeFalsy();
 		expect(text).not.toMatch(/Plan mode stays on/);
+	});
+
+	it("does not open a plan review after switching to Default during the plan read", async () => {
+		const elicit = vi.fn(async (): Promise<CreateElicitationResponse> => ({ action: "cancel" }));
+		const { harness, sessionId, session, writePlan } = await openPlanSession({ elicitationHandler: elicit });
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		await pending;
+		expect(elicit).not.toHaveBeenCalled();
+		expect(session.planModeState).toBeUndefined();
+	});
+
+	it.each(["accept", "cancel"] as const)("ignores a late %s after leaving and re-entering plan mode", async action => {
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<CreateElicitationResponse>();
+		const { harness, sessionId, session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => {
+				opened.resolve();
+				return answer.promise;
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		await opened.promise;
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		const newPath = session.planModeState!.planFilePath;
+		answer.resolve(action === "accept" ? { action, content: { value: "Approve and execute" } } : { action });
+
+		const [block] = (await pending).content;
+		expect(block?.type === "text" && block.text).toMatch(/did not approve plan/);
+		expect(session.planDecisionAwaitsUser).toBe(true);
+		expect(session.planModeState?.planFilePath).toBe(newPath);
+		expect(session.planReferencePath).toBeUndefined();
+		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe(newPath);
+	});
+
+	it("accepts an approval after Plan was picked again during the review", async () => {
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<CreateElicitationResponse>();
+		const { harness, sessionId, session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => {
+				opened.resolve();
+				return answer.promise;
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		await opened.promise;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		answer.resolve({ action: "accept", content: { value: "Approve and execute" } });
+
+		const [block] = (await pending).content;
+		expect(block?.type === "text" && block.text).toMatch(/Plan approved/);
+		expect(session.planModeState).toBeUndefined();
 	});
 
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
