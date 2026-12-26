@@ -42,6 +42,7 @@ import {
 	PROTOCOL_VERSION,
 	type PromptRequest,
 	type PromptResponse,
+	type PromptSuggestion,
 	RequestError,
 	type ResumeSessionRequest,
 	type ResumeSessionResponse,
@@ -84,6 +85,12 @@ import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
+import {
+	COMPOSER_PREDICTION_MAX_TOKENS,
+	composerPredictionCapFits,
+	parseComposerPrediction,
+	renderComposerPredictionPrompt,
+} from "../../session/composer-prediction";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -452,6 +459,12 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	/** Latest ACP prompt prediction. A new prompt cancels the superseded side turn. */
+	promptSuggestionAbort: AbortController | undefined;
+	/** Whether the client currently has a non-empty prediction from this session. */
+	promptSuggestionVisible: boolean;
+	/** Serializes suggestion updates so a withdrawal cannot be overtaken by an older prediction. */
+	promptSuggestionDelivery: Promise<void>;
 	closedError: RequestError | undefined;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
@@ -1296,6 +1309,9 @@ export class AcpAgent implements Agent {
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#activateLifetimeUpdates(record);
+		record.promptSuggestionAbort?.abort();
+		record.promptSuggestionAbort = undefined;
+		this.#clearPromptSuggestion(record);
 		const activeTurn = record.promptTurn;
 		// A `_session/steering` refusal (`promptRequired`) now only ever
 		// happens while no client prompt owns the turn (idle, or an
@@ -2169,6 +2185,9 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
+			promptSuggestionAbort: undefined,
+			promptSuggestionVisible: false,
+			promptSuggestionDelivery: Promise.resolve(),
 		};
 	}
 
@@ -2401,7 +2420,66 @@ export class AcpAgent implements Agent {
 				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
+			if (outcome === "end_turn") this.#requestPromptSuggestion(record, event);
 		}
+	}
+
+	#enqueuePromptSuggestion(record: ManagedSessionRecord, suggestions: PromptSuggestion[]): void {
+		record.promptSuggestionDelivery = record.promptSuggestionDelivery
+			.then(() =>
+				this.#connection.sessionUpdate({
+					sessionId: record.protocolSessionId,
+					update: { sessionUpdate: "prompt_suggestions_update", suggestions },
+				}),
+			)
+			.catch((error: unknown) => logger.debug("ACP prompt suggestion delivery failed", { error: String(error) }));
+	}
+
+	#clearPromptSuggestion(record: ManagedSessionRecord): void {
+		if (this.#clientCapabilities?.session?.promptSuggestions === undefined) return;
+		if (!record.promptSuggestionVisible) return;
+		record.promptSuggestionVisible = false;
+		this.#enqueuePromptSuggestion(record, []);
+	}
+
+	#requestPromptSuggestion(
+		record: ManagedSessionRecord,
+		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+	): void {
+		if (this.#clientCapabilities?.session?.promptSuggestions === undefined) return;
+		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
+		if (!lastAssistant || lastAssistant.stopReason !== "stop") return;
+
+		record.promptSuggestionAbort?.abort();
+		const abort = new AbortController();
+		record.promptSuggestionAbort = abort;
+		const maxTokens = composerPredictionCapFits(record.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined;
+		void record.session
+			.runEphemeralTurn({
+				promptText: renderComposerPredictionPrompt(),
+				tools: false,
+				...(maxTokens === undefined ? {} : { maxTokens }),
+				minimizeEffort: true,
+				signal: abort.signal,
+			})
+			.then(async ({ replyText }) => {
+				if (
+					abort.signal.aborted ||
+					record.promptSuggestionAbort !== abort ||
+					this.#sessions.get(record.protocolSessionId) !== record
+				)
+					return;
+				const text = parseComposerPrediction(replyText);
+				if (text === undefined) return;
+				record.promptSuggestionVisible = true;
+				this.#enqueuePromptSuggestion(record, [{ prompt: [{ type: "text", text }] }]);
+			})
+			.catch((error: unknown) => {
+				if (!abort.signal.aborted) logger.debug("ACP prompt suggestion failed", { error: String(error) });
+			})
+			.finally(() => {
+				if (record.promptSuggestionAbort === abort) record.promptSuggestionAbort = undefined;
+			});
 	}
 
 	/**
@@ -3826,6 +3904,8 @@ export class AcpAgent implements Agent {
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
+		record.promptSuggestionAbort?.abort();
+		record.promptSuggestionAbort = undefined;
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;

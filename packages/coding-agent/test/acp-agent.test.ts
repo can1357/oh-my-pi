@@ -7,7 +7,7 @@ import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -181,6 +181,9 @@ class FakeAgentSession {
 	clientBridge: ClientBridge | undefined;
 	forcedToolChoice: string | undefined;
 	promptCalls: string[] = [];
+	ephemeralPromptCalls: Array<{ promptText: string; tools?: false; maxTokens?: number; minimizeEffort?: boolean }> =
+		[];
+	promptSuggestionReply = "";
 	steerCalls: QueuedText[] = [];
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
@@ -260,6 +263,24 @@ class FakeAgentSession {
 		this.sessionManager.appendMessage(userMessage(text));
 		this.finishTurn();
 		this.isStreaming = false;
+		return true;
+	}
+
+	async runEphemeralTurn(options: {
+		promptText: string;
+		tools?: false;
+		maxTokens?: number;
+		minimizeEffort?: boolean;
+	}): Promise<{ replyText: string; assistantMessage: AssistantMessage; messages: Message[] }> {
+		this.ephemeralPromptCalls.push(options);
+		return {
+			replyText: this.promptSuggestionReply,
+			assistantMessage: makeAssistantMessage(this.promptSuggestionReply),
+			messages: [],
+		};
+	}
+
+	ephemeralMaxTokensPreservesRequest(): boolean {
 		return true;
 	}
 
@@ -1858,6 +1879,111 @@ describe("ACP agent", () => {
 			expect(thoughts).toHaveLength(1);
 			expect(getChunkMessageId(messageChunks[0]!)).toBe(getChunkMessageId(thoughts[0]!));
 		}
+	});
+
+	it("sends an ACP prompt suggestion after a completed turn when the client opts in", async () => {
+		const { harness, sessionId, session } = await openSession({
+			clientCapabilities: { session: { promptSuggestions: {} } },
+		});
+		session.promptSuggestionReply = "Please add a regression test.";
+		scriptPrompt(session, () => session.finishTurn());
+
+		await promptText(harness, sessionId, "Review this change.");
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(updatesOf(harness, "prompt_suggestions_update", sessionId)).toEqual([
+			{
+				sessionUpdate: "prompt_suggestions_update",
+				suggestions: [{ prompt: [{ type: "text", text: "Please add a regression test." }] }],
+			},
+		]);
+		expect(session.ephemeralPromptCalls).toHaveLength(1);
+		expect(session.ephemeralPromptCalls[0]).toMatchObject({ tools: false, minimizeEffort: true });
+	});
+
+	it("does not run ACP prompt prediction when the client does not advertise it", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.promptSuggestionReply = "This must not be requested.";
+		scriptPrompt(session, () => session.finishTurn());
+
+		await promptText(harness, sessionId, "Review this change.");
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(session.ephemeralPromptCalls).toHaveLength(0);
+		expect(updatesOf(harness, "prompt_suggestions_update", sessionId)).toHaveLength(0);
+	});
+
+	it("serializes a stale suggestion before its withdrawal", async () => {
+		const firstSending = Promise.withResolvers<void>();
+		const secondSending = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		let nonEmptyCount = 0;
+		const { harness, sessionId, session } = await openSession({
+			clientCapabilities: { session: { promptSuggestions: {} } },
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate !== "prompt_suggestions_update") return;
+				if (notification.update.suggestions.length === 0) return;
+				nonEmptyCount += 1;
+				if (nonEmptyCount === 1) {
+					firstSending.resolve();
+					await releaseFirst.promise;
+				} else if (nonEmptyCount === 2) {
+					secondSending.resolve();
+				}
+			},
+		});
+		session.promptSuggestionReply = "First follow-up.";
+		scriptPrompt(session, () => session.finishTurn());
+		await promptText(harness, sessionId, "First turn.");
+		await firstSending.promise;
+
+		session.promptSuggestionReply = "Second follow-up.";
+		await promptText(harness, sessionId, "Use that suggestion.");
+		releaseFirst.resolve();
+		await secondSending.promise;
+		await Promise.resolve();
+
+		expect(updatesOf(harness, "prompt_suggestions_update", sessionId)).toEqual([
+			{
+				sessionUpdate: "prompt_suggestions_update",
+				suggestions: [{ prompt: [{ type: "text", text: "First follow-up." }] }],
+			},
+			{ sessionUpdate: "prompt_suggestions_update", suggestions: [] },
+			{
+				sessionUpdate: "prompt_suggestions_update",
+				suggestions: [{ prompt: [{ type: "text", text: "Second follow-up." }] }],
+			},
+		]);
+	});
+
+	it("withdraws a previous ACP prompt suggestion when the client sends the next prompt", async () => {
+		const { harness, sessionId, session } = await openSession({
+			clientCapabilities: { session: { promptSuggestions: {} } },
+		});
+		session.promptSuggestionReply = "First follow-up.";
+		scriptPrompt(session, () => session.finishTurn());
+		await promptText(harness, sessionId, "First turn.");
+		await Promise.resolve();
+		await Promise.resolve();
+
+		session.promptSuggestionReply = "Second follow-up.";
+		await promptText(harness, sessionId, "Use that suggestion.");
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(updatesOf(harness, "prompt_suggestions_update", sessionId)).toEqual([
+			{
+				sessionUpdate: "prompt_suggestions_update",
+				suggestions: [{ prompt: [{ type: "text", text: "First follow-up." }] }],
+			},
+			{ sessionUpdate: "prompt_suggestions_update", suggestions: [] },
+			{
+				sessionUpdate: "prompt_suggestions_update",
+				suggestions: [{ prompt: [{ type: "text", text: "Second follow-up." }] }],
+			},
+		]);
 	});
 
 	it.each([

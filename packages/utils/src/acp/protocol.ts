@@ -149,6 +149,8 @@ export interface ClientCapabilities {
 	terminal?: boolean;
 	auth?: { terminal?: boolean };
 	elicitation?: { form?: Record<string, unknown>; url?: Record<string, unknown> };
+	/** UNSTABLE ACP prompt-suggestions capability. Omit it to keep the feature disabled. */
+	session?: { promptSuggestions?: Record<string, unknown> };
 	_meta?: Record<string, unknown>;
 }
 /** Implementation identity sent during initialization. */
@@ -317,6 +319,15 @@ export interface PlanEntry extends Meta {
 	priority: "high" | "medium" | "low";
 	status: "pending" | "in_progress" | "completed";
 }
+/** UNSTABLE ACP RFD. A prompt the Agent predicts the user will send next. */
+export interface PromptSuggestion {
+	prompt: ContentBlock[];
+}
+/** UNSTABLE ACP RFD session update replacing the client's current predictions. */
+export interface PromptSuggestionsUpdate extends Meta {
+	sessionUpdate: "prompt_suggestions_update";
+	suggestions: PromptSuggestion[];
+}
 /** Session update payload. */
 export type SessionUpdate =
 	| ({
@@ -336,7 +347,8 @@ export type SessionUpdate =
 			size: number;
 			used: number;
 			cost?: { amount: number; currency: string } | null;
-	  } & Meta);
+	  } & Meta)
+	| PromptSuggestionsUpdate;
 /** Notification containing a session update. */
 export interface SessionNotification extends Meta {
 	sessionId: SessionId;

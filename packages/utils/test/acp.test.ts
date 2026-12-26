@@ -82,6 +82,21 @@ describe("ACP JSON-RPC transport", () => {
 		});
 	});
 
+	it("accepts the unstable prompt suggestions session update shape", () => {
+		expect(
+			schema.zSessionNotification.parse({
+				sessionId: "session-1",
+				update: {
+					sessionUpdate: "prompt_suggestions_update",
+					suggestions: [{ prompt: [{ type: "text", text: "Run the tests" }] }],
+				},
+			}),
+		).toMatchObject({
+			sessionId: "session-1",
+			update: { sessionUpdate: "prompt_suggestions_update" },
+		});
+	});
+
 	it("correlates out-of-order responses", async () => {
 		const { stream, reader, writer } = rpcPair();
 		const connection = new RpcConnection(stream, () => undefined);
