@@ -5,7 +5,7 @@ import { formatCount, prompt } from "@oh-my-pi/pi-utils";
 import retainDescription from "../prompts/tools/retain.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const retainItem = {
@@ -59,7 +59,7 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		if (cfgActiveMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.
 			const globalTarget = anyGlobal ? state.getGlobalRetainTarget() : undefined;

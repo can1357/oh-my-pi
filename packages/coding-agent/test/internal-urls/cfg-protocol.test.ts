@@ -208,6 +208,41 @@ describe("CfgProtocolHandler", () => {
 		expect(cfgMemoryBackend.get(settings)).toBe("mnemopi");
 	});
 
+	it("keeps a session off after leaving an excluded directory with Mnemopi configured globally", async () => {
+		await using dir = TempDir.createSync("omp-cfg-memory-");
+		const agentDir = dir.join("agent");
+		const cwd = dir.join("scratch");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			YAML.stringify({ memory: { backend: "mnemopi" }, mnemopi: { excludedDirectories: [cwd] } }),
+		);
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		const url = "cfg://memory/backend";
+		const configured = await read(url, settings);
+		expect(configured.content).toStartWith('memory.backend: "mnemopi"');
+		expect(configured.content).toContain("source: global config");
+		const asked = captureApproval(settings);
+		await write(url, "off", settings);
+		expect(asked[0]?.previous).toBe('"mnemopi"');
+		await settings.reloadForCwd(dir.path());
+		expect(cfgMemoryBackend.get(settings)).toBe("off");
+	});
+
+	it("credits the directory exclusion when project config agrees with a saved backend", async () => {
+		await using dir = TempDir.createSync("omp-cfg-project-memory-");
+		const cwd = dir.join("project");
+		await Bun.write(
+			path.join(cwd, ".omp", "config.yml"),
+			YAML.stringify({ memory: { backend: "mnemopi" }, mnemopi: { excludedDirectories: [cwd] } }),
+		);
+		const settings = await Settings.loadIsolated({ cwd, agentDir: dir.join("agent") });
+		const asked = captureApproval(settings);
+		const result = await write("cfg://memory/backend/save", "mnemopi", settings);
+		expect(asked[0]?.shadowedBy).toBe("mnemopi.excludedDirectories");
+		expect(result.details?.cfg?.effective).toBe('"off"');
+		expect(textOf(result)).toContain("mnemopi.excludedDirectories");
+	});
+
 	it("writes a record as a patch naming only the entries it changes", async () => {
 		const settings = Settings.isolated();
 		cfgModelRoles.set(settings, { default: "anthropic/a", smol: "anthropic/s" });

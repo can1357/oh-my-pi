@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import { mkdir, symlink } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -18,11 +18,16 @@ import {
 	rebindMemoryBackendForCwd,
 } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { cfgHindsightApiUrl, cfgHindsightMentalModelsEnabled } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
-import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgActiveMemoryBackend, cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/memory-backend/tool-names";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { computeMnemopiBankScope } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { cfgMnemopiBank, cfgMnemopiRecallLimit, cfgMnemopiScoping } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
+import {
+	cfgMnemopiBank,
+	cfgMnemopiExcludedDirectories,
+	cfgMnemopiRecallLimit,
+	cfgMnemopiScoping,
+} from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -156,7 +161,7 @@ describe("AgentSession memory backend lifecycle", () => {
 			toolRegistry: new Map([[read.name, read]]),
 			builtInToolNames: [read.name],
 			rebuildSystemPrompt: async toolNames => ({
-				systemPrompt: [`backend:${cfgMemoryBackend.get(settings)};tools:${toolNames.sort().join(",")}`],
+				systemPrompt: [`backend:${cfgActiveMemoryBackend.get(settings)};tools:${toolNames.sort().join(",")}`],
 			}),
 		});
 		return session;
@@ -166,7 +171,7 @@ describe("AgentSession memory backend lifecycle", () => {
 	const toolsWhile =
 		(backend: string, ...names: string[]) =>
 		async () =>
-			cfgMemoryBackend.get(settings) === backend ? names.map(createTool) : [];
+			cfgActiveMemoryBackend.get(settings) === backend ? names.map(createTool) : [];
 
 	/** The real built-in memory tools, bound to the live session's backend state. */
 	const builtinMemoryTools = (cwd: string) => async () => {
@@ -410,12 +415,12 @@ describe("AgentSession memory backend lifecycle", () => {
 	it("skips Mnemopi in excluded directories and restores it outside the subtree", async () => {
 		const root = tempDir.join("scratch");
 		const child = tempDir.join("alias", "worker");
-		await mkdir(path.join(root, "worker"), { recursive: true });
-		await symlink(root, tempDir.join("alias"), "junction");
+		await fs.mkdir(path.join(root, "worker"), { recursive: true });
+		await fs.symlink(root, tempDir.join("alias"), "junction");
 		const sibling = tempDir.join("scratch-project");
-		await mkdir(sibling);
+		await fs.mkdir(sibling);
 		const link = path.join(root, "outside");
-		await symlink(sibling, link, "junction");
+		await fs.symlink(sibling, link, "junction");
 		const dbPath = tempDir.join("memory.db");
 		const agentDir = tempDir.join("agent");
 		await Bun.write(
@@ -440,6 +445,13 @@ describe("AgentSession memory backend lifecycle", () => {
 			await rebindMemoryBackendForCwd(current, before);
 			if (cwd === sibling) {
 				expect(getMnemopiSessionState(current)?.memory.dbPath).toBe(dbPath);
+				expect(current.getActiveToolNames()).toContain("recall");
+				cfgMnemopiExcludedDirectories.override(settings, [sibling]);
+				await current.settleMemoryBackend();
+				expect(getMnemopiSessionState(current)).toBeUndefined();
+				expect(current.getAllToolNames()).not.toContain("recall");
+				cfgMnemopiExcludedDirectories.clearOverride(settings);
+				await current.settleMemoryBackend();
 				expect(current.getActiveToolNames()).toContain("recall");
 			} else {
 				expect(getMnemopiSessionState(current)).toBeUndefined();

@@ -3,7 +3,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 import { requireMnemopi } from "./memory-tool-support";
 
 const memoryEditSchema = type({
@@ -31,7 +31,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryEditTool | null {
-		return cfgMemoryBackend.get(session.settings) === "mnemopi" ? new MemoryEditTool(session) : null;
+		return cfgActiveMemoryBackend.get(session.settings) === "mnemopi" ? new MemoryEditTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryEditParams): Promise<AgentToolResult> {

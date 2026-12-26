@@ -28,7 +28,6 @@ import {
 	isRecord,
 	logger,
 	MAIN_CONFIG_FILENAMES,
-	pathIsWithin,
 	pathIsWithinLexical,
 	procmgr,
 } from "@oh-my-pi/pi-utils";
@@ -67,8 +66,6 @@ import {
 	hasSessionModelPresetEdits,
 	type SessionModelPreset,
 } from "./model-settings";
-import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgMnemopiExcludedDirectories } from "../mnemopi/settings";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
@@ -1297,19 +1294,7 @@ export class Settings {
 	 * says is impossible (#13183).
 	 */
 	rawValue(setting: AnySetting): unknown {
-		const value = configuredValue(this.#mergedView(), setting, this.#cwd);
-		// Resolve before startup so tools, the prompt and cwd moves all see the same backend.
-		if (setting === cfgMemoryBackend && value === "mnemopi" && this.isMnemopiExcluded()) return "off";
-		return value;
-	}
-
-	isMnemopiExcluded(): boolean {
-		return cfgMnemopiExcludedDirectories.get(this).some(dir => {
-			if (typeof dir !== "string" || !dir.trim()) return false;
-			const root = normalizePathPrefix(dir);
-			// The launcher can canonicalize the cwd (e.g. /private/tmp to /tmp on macOS).
-			return pathIsWithinLexical(root, this.#cwd) || pathIsWithin(root, this.#cwd, { throughMissing: true });
-		});
+		return configuredValue(this.#mergedView(), setting, this.#cwd);
 	}
 
 	/**
@@ -1632,24 +1617,6 @@ export class Settings {
 	 * unsubscribe. Consumers observe settings through handles instead.
 	 */
 	onEffectiveChange(sources: readonly AnySetting[], listener: SettingChangeListener): () => void {
-		// A list edit can change the effective backend even in a child that pins its own backend.
-		if (sources.includes(cfgMemoryBackend)) {
-			const watchesList = sources.includes(cfgMnemopiExcludedDirectories);
-			if (!watchesList) sources = [...sources, cfgMnemopiExcludedDirectories];
-			const notify = listener;
-			let backend = cfgMemoryBackend.get(this);
-			listener = changed => {
-				if (changed === cfgMemoryBackend || changed === cfgMnemopiExcludedDirectories) {
-					const next = cfgMemoryBackend.get(this);
-					if (next !== backend) {
-						backend = next;
-						notify(cfgMemoryBackend);
-					}
-					if (changed === cfgMemoryBackend || !watchesList) return;
-				}
-				notify(changed);
-			};
-		}
 		for (const source of sources) (this.#changeListeners[source.slot] ??= new Set()).add(listener);
 		return () => {
 			for (const source of sources) this.#changeListeners[source.slot]?.delete(listener);

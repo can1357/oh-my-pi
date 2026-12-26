@@ -4,7 +4,7 @@ import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryReflectSchema = type({
@@ -42,7 +42,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	}
 
 	#reflect({ query, context }: MemoryReflectParams): Promise<string> {
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		if (cfgActiveMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
 				const extra = context?.trim();
