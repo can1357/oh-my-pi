@@ -31,7 +31,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, MAX_TIMER_DELAY_MS } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -141,6 +141,7 @@ import type { ExtensionUISearchSource } from "./search-select";
 
 import {
 	cfgExtensionAssistantTextRenderers,
+	cfgExtensionHandlersSessionStopTimeoutMs,
 	cfgExtensionHandlersToolCallTimeoutMs,
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
@@ -180,8 +181,8 @@ export function testSetExtensionHandlerTimeoutMs(timeoutMs: number): void {
 	extensionHandlerTimeoutMs = timeoutMs;
 }
 
-function normalizeHandlerTimeout(timeoutMs: number): number {
-	return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : EXTENSION_HANDLER_TIMEOUT_MS;
+function normalizeHandlerTimeout(timeoutMs: number, maxMs = Number.POSITIVE_INFINITY): number {
+	return Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= maxMs ? timeoutMs : EXTENSION_HANDLER_TIMEOUT_MS;
 }
 
 /**
@@ -198,12 +199,6 @@ let sessionShutdownHandlerTimeoutMs = SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS;
 
 export function testSetSessionShutdownHandlerTimeoutMs(timeoutMs: number): void {
 	sessionShutdownHandlerTimeoutMs = timeoutMs;
-}
-
-/** Per-event handler budget. Defaults to the generic cap; `session_shutdown`
- *  uses its own short cap so teardown stays prompt. */
-function handlerTimeoutForEvent(eventType: string): number {
-	return eventType === "session_shutdown" ? sessionShutdownHandlerTimeoutMs : extensionHandlerTimeoutMs;
 }
 
 const EXTENSION_HANDLER_TIMEOUT = Symbol("extensionHandlerTimeout");
@@ -1032,6 +1027,19 @@ export class ExtensionRunner {
 		return this.settings;
 	}
 
+	/** Per-event handler budget (`session_shutdown` short cap, `session_stop` setting, else generic cap). */
+	#handlerTimeoutForEvent(eventType: string): number {
+		if (eventType === "session_shutdown") return sessionShutdownHandlerTimeoutMs;
+		if (eventType === "session_stop") {
+			return normalizeHandlerTimeout(
+				(this.settings ? cfgExtensionHandlersSessionStopTimeoutMs.get(this.settings) : undefined) ??
+					extensionHandlerTimeoutMs,
+				MAX_TIMER_DELAY_MS,
+			);
+		}
+		return extensionHandlerTimeoutMs;
+	}
+
 	/**
 	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
 	 * billed to this session's usage ledger and backed by the shared judgment cache.
@@ -1229,7 +1237,7 @@ export class ExtensionRunner {
 					event,
 					ctx,
 					ext,
-					handlerTimeoutForEvent(event.type),
+					this.#handlerTimeoutForEvent(event.type),
 				)) as CacheWarmingDecisionEventResult | undefined;
 				if (result?.action !== undefined) action = result.action;
 			}
@@ -1847,7 +1855,7 @@ export class ExtensionRunner {
 	 * handler budget runs out: a hung backend must not hold exit.
 	 */
 	async todoBackendSettled(): Promise<void> {
-		await awaitDeliveryTurn(this.#todoCalls, performance.now() + handlerTimeoutForEvent("session_shutdown"));
+		await awaitDeliveryTurn(this.#todoCalls, performance.now() + this.#handlerTimeoutForEvent("session_shutdown"));
 	}
 
 	/**
@@ -2487,7 +2495,7 @@ export class ExtensionRunner {
 		let result: SessionBeforeEventResult | SessionCompactingResult | SessionStopEventResult | undefined;
 
 		if (this.#isSessionShutdownEvent(event)) {
-			const timeoutMs = handlerTimeoutForEvent(event.type);
+			const timeoutMs = this.#handlerTimeoutForEvent(event.type);
 			const promises: Promise<unknown>[] = [];
 			for (const ext of extensions) {
 				const handlers = ext.handlers.get(event.type);
@@ -2501,12 +2509,14 @@ export class ExtensionRunner {
 			return result as RunnerEmitResult<TEvent>;
 		}
 
-		const timeoutMs = handlerTimeoutForEvent(event.type);
+		const timeoutMs = this.#handlerTimeoutForEvent(event.type);
+		// Keep delivery waits on the generic budget so per-event timeouts cannot overtake earlier events.
+		const deliveryTimeoutMs = extensionHandlerTimeoutMs;
 		const signal =
 			RELEASING_SIGNAL_EVENTS[event.type] && "signal" in event && event.signal instanceof AbortSignal
 				? event.signal
 				: undefined;
-		const turns = this.#reserveDeliveryTurns(extensions, event.type, timeoutMs);
+		const turns = this.#reserveDeliveryTurns(extensions, event.type, deliveryTimeoutMs);
 		try {
 			for (const ext of extensions) {
 				const handlers = ext.handlers.get(event.type);
@@ -2516,7 +2526,7 @@ export class ExtensionRunner {
 					logger.warn("Extension still handling an earlier event; delivering out of order", {
 						extensionPath: ext.path,
 						event: event.type,
-						timeoutMs,
+						timeoutMs: deliveryTimeoutMs,
 					});
 				}
 				ctx ??= this.createContext();
