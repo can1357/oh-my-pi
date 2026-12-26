@@ -323,6 +323,23 @@ function definesToolInline(message: MessageCreateParamsStreaming["messages"][num
 }
 
 /**
+ * Whether a request needs the inline-tools beta: it defines a tool by value, or replays a compaction
+ * block whose tool changes do.
+ */
+function carriesInlineTools(messages: MessageCreateParamsStreaming["messages"]): boolean {
+	return messages.some(
+		message =>
+			definesToolInline(message) ||
+			(Array.isArray(message.content) &&
+				message.content.some(
+					block =>
+						block.type === "compaction" &&
+						block.tool_changes?.some(({ tool }) => isRecord(tool) && tool.type === "tool_definition"),
+				)),
+	);
+}
+
+/**
  * Whether the endpoint refused a request over a tool it defines by value. Validators name the block
  * or its beta, or only the position of the message holding it (`messages.3.content.0`).
  */
@@ -2181,7 +2198,7 @@ const streamAnthropicOnce = (
 						betas.push(effortBeta);
 					}
 					if (carriesThinkingBinding(params.thinking)) betas.push(THINKING_BINDING_CONTROLS_BETA);
-					if (params.messages.some(definesToolInline)) betas.push(inlineToolsBeta);
+					if (carriesInlineTools(params.messages)) betas.push(inlineToolsBeta);
 					const displayBeta = thinkingDisplayBeta(params.thinking);
 					if (displayBeta) betas.push(displayBeta);
 					if (carriesSignedCompaction(params)) betas.push(COMPACTION_BETA);
@@ -2228,7 +2245,7 @@ const streamAnthropicOnce = (
 					perRequestHeaders = { ...perRequestHeaders, "anthropic-beta": rawBetas.join(",") };
 				}
 				// Replayed definitions are part of the history, so a credit redemption carries them too.
-				if (options?.client === undefined && params.messages.some(definesToolInline)) {
+				if (options?.client === undefined && carriesInlineTools(params.messages)) {
 					perRequestHeaders = withBeta(inlineToolsBeta);
 				}
 				// Betas riding with finalized body fields (block_binding, clear_thinking #3288).
