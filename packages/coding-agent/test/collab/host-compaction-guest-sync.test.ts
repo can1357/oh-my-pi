@@ -236,3 +236,47 @@ describe("collab host → guest: entries linked past entries guests never receiv
 		expect(contextView(session.messages)).toEqual([{ role: "user", content: "under the cycle" }]);
 	});
 });
+
+describe("collab host → guest: custom message entries", () => {
+	it("appends a live custom message to the guest's model context", async () => {
+		const { manager } = seeded("seed");
+		const session = await joinedGuest(manager);
+		await until(() => session.messages.length === 1, "snapshot never replicated");
+		const lastId = manager.appendCustomMessageEntry(
+			"collab-prompt",
+			"hello from the guest",
+			true,
+			{ from: "Guest" },
+			"user",
+		);
+		expect(await expectHostContext(session, manager, lastId)).toEqual(["user", "custom"]);
+		expect(contextView(session.buildDisplaySessionContext().messages)).toEqual(contextView(session.messages));
+	});
+
+	it("keeps an in-flight tool call when a custom message lands before its result", async () => {
+		const { manager } = seeded("seed");
+		const session = await joinedGuest(manager);
+		await until(() => session.messages.length === 1, "snapshot never replicated");
+		manager.appendMessage({ role: "user", content: "run a tool", timestamp: 1 });
+		const call: AssistantMessage = {
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.txt" } }],
+			stopReason: "toolUse",
+		};
+		manager.appendMessage(call);
+		manager.appendCustomMessageEntry("collab-prompt", "mid-tool note", true, { from: "Guest" }, "user");
+		manager.appendMessage(readResult("heavy tool output"));
+		manager.appendMessage(createAssistantMessage("done"));
+		const lastId = manager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		expect(await expectHostContext(session, manager, lastId)).toEqual([
+			"user",
+			"user",
+			"assistant",
+			"custom",
+			"toolResult",
+			"assistant",
+			"user",
+		]);
+		expect(contextView(session.buildDisplaySessionContext().messages)).toEqual(contextView(session.messages));
+	});
+});

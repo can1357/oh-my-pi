@@ -25,6 +25,7 @@ import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
 	getReadableCompactionEntry,
 	type SessionContext,
+	trailingToolCallIds,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
 import type { SessionManager } from "./session-manager";
@@ -118,9 +119,12 @@ export class SessionProviderBoundary {
 	 * frame budget, standing on the newest compaction it can replay (the active model unless a caller is about
 	 * to adopt another).
 	 */
-	buildDisplaySessionContext(model = this.#host.model()): SessionContext {
+	buildDisplaySessionContext(
+		model = this.#host.model(),
+		inFlightToolCallIds: ReadonlySet<string> | undefined = this.#inFlightToolCallIds(),
+	): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
-			inFlightToolCallIds: this.#inFlightToolCallIds(),
+			inFlightToolCallIds,
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
@@ -136,25 +140,10 @@ export class SessionProviderBoundary {
 		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
 	}
 
-	/**
-	 * Tool call ids of the assistant turn the running agent loop is still executing.
-	 * Only tool results can follow that turn; a later user message means the last
-	 * assistant belongs to an earlier, finished turn and its unpaired calls are dead.
-	 */
+	/** Tool call ids of the assistant turn the running agent loop is still executing. */
 	#inFlightToolCallIds(): Set<string> | undefined {
 		const { isStreaming, messages } = this.#host.agent.state;
-		if (!isStreaming) return undefined;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const message = messages[i];
-			if (message.role === "user") return undefined;
-			if (message.role !== "assistant") continue;
-			const ids = new Set<string>();
-			for (const block of message.content) {
-				if (block.type === "toolCall") ids.add(block.id);
-			}
-			return ids.size > 0 ? ids : undefined;
-		}
-		return undefined;
+		return isStreaming ? trailingToolCallIds(messages) : undefined;
 	}
 
 	/**

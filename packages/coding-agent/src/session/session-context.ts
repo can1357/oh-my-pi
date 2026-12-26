@@ -441,6 +441,25 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+/**
+ * Tool call ids of the last assistant turn. Only tool results can follow a turn
+ * that is still running; a later user message means it finished and its unpaired
+ * calls are dead.
+ */
+export function trailingToolCallIds(messages: readonly AgentMessage[]): Set<string> | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role === "user") return undefined;
+		if (message.role !== "assistant") continue;
+		const ids = new Set<string>();
+		for (const block of message.content) {
+			if (block.type === "toolCall") ids.add(block.id);
+		}
+		return ids.size > 0 ? ids : undefined;
+	}
+	return undefined;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
