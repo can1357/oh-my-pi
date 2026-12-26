@@ -403,7 +403,14 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 			return false;
 		}
 		if (batch.length === 1) {
-			result.quarantined += await this.#quarantine([batch[0].file]);
+			const { file, body, event } = batch[0];
+			// A refusal applies only to the version sent, not a newer snapshot under the same id.
+			result.quarantined +=
+				event.documentId === undefined
+					? await this.#quarantine([file])
+					: await withFileLock(path.join(this.#dir, "queue"), async () =>
+							(await holds(file, body)) ? this.#quarantine([file]) : 0,
+						);
 			return true;
 		}
 		// One refused item fails the whole request; resend singly so only refused items are quarantined.
