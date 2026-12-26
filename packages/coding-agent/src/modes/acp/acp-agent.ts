@@ -1082,6 +1082,7 @@ export class AcpAgent implements Agent {
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
+	#airTasks = false;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
@@ -1098,6 +1099,16 @@ export class AcpAgent implements Agent {
 	async initialize(params: InitializeRequest): Promise<InitializeResponse> {
 		this.#registerConnectionCleanup();
 		this.#clientCapabilities = params.clientCapabilities;
+		const vendor = params.clientCapabilities?._meta?.jetbrains as
+			| { air?: { version?: number; capabilities?: unknown } }
+			| undefined;
+		const air = vendor?.air;
+		this.#airTasks =
+			typeof air?.version === "number" &&
+			Number.isInteger(air.version) &&
+			air.version >= 1 &&
+			Array.isArray(air.capabilities) &&
+			air.capabilities.includes("asyncTasks");
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -1144,6 +1155,7 @@ export class AcpAgent implements Agent {
 			// agent-shell gate `_session/steering` on it.
 			_meta: {
 				steering: { supported: true },
+				...(this.#airTasks ? { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } } : {}),
 			},
 		};
 	}
@@ -2235,9 +2247,69 @@ export class AcpAgent implements Agent {
 		);
 	}
 
+	#watchAirJobs(record: ManagedSessionRecord): void {
+		const manager = record.session.asyncJobManager;
+		if (!manager) return;
+		const ownerId = record.session.getAgentId();
+		if (!ownerId) return;
+		const filter = { ownerId };
+		const active = new Map<string, string>();
+		const send = (update: Record<string, unknown>) =>
+			this.#trackLifetimeDelivery(
+				record,
+				"asyncTasks",
+				this.#connection.notify("session/update", { sessionId: record.protocolSessionId, update }),
+			);
+		const publish = () => {
+			// Keep the same task live until the result has reached the session.
+			const ids = new Set<string>();
+			for (const job of manager.getAllJobs(filter)) {
+				if (job.status === "running" || job.waveHeldUntil !== undefined) ids.add(job.id);
+			}
+			for (const id of manager.getDeliveryState(filter).pendingJobIds) ids.add(id);
+			for (const id of ids) {
+				if (active.has(id)) continue;
+				const asyncTaskId = `omp-job-${crypto.randomUUID()}`;
+				active.set(id, asyncTaskId);
+				const type = manager.getJob(id)?.type;
+				send({
+					sessionUpdate: "async_task_spawned",
+					asyncTaskId,
+					taskType: type === "bash" ? "shell" : "task",
+					name: "OMP background job",
+					description: type ?? "Job result",
+					showInTranscript: false,
+					canStop: false,
+				});
+			}
+			for (const [id, asyncTaskId] of active) {
+				if (ids.has(id)) continue;
+				active.delete(id);
+				const status = manager.getJob(id)?.status;
+				const state = status === "completed" || status === "failed" ? status : "stopped";
+				send({ sessionUpdate: "async_task_state_update", asyncTaskId, state });
+			}
+		};
+		const stopJobs = manager.onJobsChanged(publish);
+		const stopDeliveries = manager.onDeliverySettled(publish);
+		const unsubscribe = record.lifetimeUnsubscribe;
+		record.lifetimeUnsubscribe = () => {
+			stopJobs();
+			stopDeliveries();
+			if (!this.#connection.signal.aborted) {
+				for (const asyncTaskId of active.values())
+					send({ sessionUpdate: "async_task_state_update", asyncTaskId, state: "stopped" });
+			}
+			active.clear();
+			unsubscribe?.();
+		};
+		publish();
+	}
+
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
+		if (this.#airTasks) this.#watchAirJobs(record);
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);

@@ -11,6 +11,7 @@ import type { Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -509,6 +510,7 @@ interface HarnessOptions {
 }
 
 interface AgentHarness {
+	initializeMeta?: unknown;
 	agent: AcpAgent;
 	updates: SessionNotification[];
 	extNotifications: Array<{ method: string; params: Record<string, unknown> }>;
@@ -595,6 +597,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const setToolUIContextSpies: SetToolUIContextSpy[] = [];
 	const sessionFactoryOptions: AgentHarness["sessionFactoryOptions"] = [];
 	const connection = {
+		notify: async (method: string, params: SessionNotification) => {
+			expect(method).toBe("session/update");
+			updates.push(params);
+		},
 		sessionUpdate: async (notification: SessionNotification) => {
 			// Only await when a hook is configured: `await undefined` would insert a
 			// microtask before the push and perturb ordering-sensitive tests.
@@ -638,11 +644,12 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession);
 	const clientCapabilities =
 		options.clientCapabilities ?? (options.elicitationHandler ? { elicitation: { form: {} } } : undefined);
-	if (clientCapabilities) {
-		await agent.initialize({ protocolVersion: 1, clientCapabilities } as InitializeRequest);
-	}
+	const initialized = clientCapabilities
+		? await agent.initialize({ protocolVersion: 1, clientCapabilities } as InitializeRequest)
+		: undefined;
 
 	const harness: AgentHarness = {
+		initializeMeta: initialized?._meta,
 		agent,
 		updates,
 		extNotifications,
@@ -3379,6 +3386,161 @@ describe("ACP agent", () => {
 			expect(updatesOf(harness, "plan")).toEqual([]);
 		} finally {
 			release.resolve();
+		}
+	});
+
+	it("keeps AIR wave members live until their delivery settles", async () => {
+		const { harness, session } = await openWithFakeTimers(
+			{ clientCapabilities: { _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } } } },
+			false,
+		);
+		expect(harness.initializeMeta).toEqual({
+			steering: { supported: true },
+			jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } },
+		});
+		const manager = new AsyncJobManager({ waveHoldMs: () => 1000 });
+		Object.assign(session, { asyncJobManager: manager, getAgentId: () => "owner" });
+		const delivered = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		manager.registerDeliverySink("owner", async () => {
+			started.resolve();
+			await delivered.promise;
+		});
+		const events = () =>
+			harness.updates
+				.map(frame => frame.update)
+				.filter(update => String(update.sessionUpdate).startsWith("async_task_"));
+		const first = Promise.withResolvers<string>();
+		const last = Promise.withResolvers<string>();
+		try {
+			await advanceBootstrapGuard();
+			const options = { ownerId: "owner", deliveryGroup: "wave:1" };
+			const a = manager.register("task", "a", () => first.promise, options);
+			const b = manager.register("task", "b", () => last.promise, options);
+			const ids = events().map(update => Reflect.get(update, "asyncTaskId"));
+			expect(new Set(ids).size).toBe(2);
+			expect(events()).toHaveLength(2);
+			for (const event of events())
+				expect(event).toMatchObject({ sessionUpdate: "async_task_spawned", asyncTaskId: expect.any(String) });
+			first.resolve("a done");
+			await manager.getJob(a)?.promise;
+			expect(events()).toHaveLength(2);
+			last.resolve("b done");
+			await manager.getJob(b)?.promise;
+			await started.promise;
+			expect(events()).toHaveLength(2);
+			delivered.resolve();
+			await manager.drainDeliveries();
+			expect(events()).toHaveLength(4);
+			for (const asyncTaskId of ids)
+				expect(
+					events()
+						.slice(2)
+						.find(event => Reflect.get(event, "asyncTaskId") === asyncTaskId),
+				).toMatchObject({
+					sessionUpdate: "async_task_state_update",
+					asyncTaskId,
+					state: "completed",
+				});
+		} finally {
+			first.resolve("a");
+			last.resolve("b");
+			delivered.resolve();
+			await manager.dispose();
+		}
+	});
+
+	it("stops open AIR jobs on close and detaches the listeners", async () => {
+		const { harness, session, sessionId } = await openWithFakeTimers(
+			{ clientCapabilities: { _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } } } },
+			false,
+		);
+		const manager = new AsyncJobManager({});
+		Object.assign(session, { asyncJobManager: manager, getAgentId: () => "owner" });
+		const done = Promise.withResolvers<string>();
+		const events = () =>
+			harness.updates
+				.map(frame => frame.update)
+				.filter(update => String(update.sessionUpdate).startsWith("async_task_"));
+		try {
+			await advanceBootstrapGuard();
+			const id = manager.register("bash", "work", () => done.promise, { ownerId: "owner" });
+			expect(events()).toHaveLength(1);
+			await harness.agent.closeSession({ sessionId });
+			expect(events()).toHaveLength(2);
+			expect(events()[1]).toMatchObject({
+				sessionUpdate: "async_task_state_update",
+				asyncTaskId: Reflect.get(events()[0], "asyncTaskId"),
+				state: "stopped",
+			});
+			done.resolve("done");
+			await manager.getJob(id)?.promise;
+			expect(events()).toHaveLength(2);
+		} finally {
+			done.resolve("done");
+			await manager.dispose();
+		}
+	});
+
+	it("keeps owned passive jobs visible through delivery", async () => {
+		const { harness, session } = await openWithFakeTimers(
+			{ clientCapabilities: { _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } } } },
+			false,
+		);
+		const manager = new AsyncJobManager({});
+		const done = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
+		const delivered = Promise.withResolvers<void>();
+		Object.assign(session, { asyncJobManager: manager, getAgentId: () => "owner" });
+		manager.registerDeliverySink("owner", async () => {
+			started.resolve();
+			await delivered.promise;
+		});
+		const events = () =>
+			harness.updates
+				.map(frame => frame.update)
+				.filter(update => String(update.sessionUpdate).startsWith("async_task_"));
+		try {
+			manager.register("bash", "other", () => done.promise, { ownerId: "other" });
+			manager.register("bash", "own", () => done.promise, {
+				ownerId: "owner",
+				holdsRun: false,
+				origin: "shellChild",
+			});
+			await advanceBootstrapGuard();
+			expect(events()).toHaveLength(1);
+			expect(events()[0]).toMatchObject({ sessionUpdate: "async_task_spawned", taskType: "shell", canStop: false });
+
+			done.resolve("finished");
+			await started.promise;
+			expect(events()).toHaveLength(1);
+			delivered.resolve();
+			await manager.drainDeliveries();
+			expect(events()).toHaveLength(2);
+			expect(events()[1]).toMatchObject({
+				sessionUpdate: "async_task_state_update",
+				state: "completed",
+				asyncTaskId: Reflect.get(events()[0], "asyncTaskId"),
+			});
+		} finally {
+			done.resolve("done");
+			delivered.resolve();
+			await manager.dispose();
+		}
+	});
+
+	it("requires an AIR version and asyncTasks to negotiate reporting", async () => {
+		for (const air of [
+			undefined,
+			{ version: 0, capabilities: ["asyncTasks"] },
+			{ version: 1.5, capabilities: ["asyncTasks"] },
+			{ version: 1, capabilities: [] },
+			{ version: 1, capabilities: "asyncTasks" },
+		]) {
+			const { harness } = await openSession({
+				clientCapabilities: { _meta: { jetbrains: { air } } },
+			});
+			expect(harness.initializeMeta).toEqual({ steering: { supported: true } });
 		}
 	});
 
