@@ -649,6 +649,107 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside", "third aside"));
 	});
 
+	describe("held for a second Enter while an extension command's branch has its new session but is not done yet", () => {
+		/** Keeps each message held for a second Enter until its function, in the order they were sent, is called. */
+		function heldTimers(): (() => void)[] {
+			const ends: (() => void)[] = [];
+			const sleep = Bun.sleep.bind(Bun);
+			vi.spyOn(Bun, "sleep").mockImplementation(ms => {
+				if (ms !== 400) return sleep(ms);
+				const { promise, resolve } = Promise.withResolvers<void>();
+				ends.push(resolve);
+				return promise;
+			});
+			return ends;
+		}
+
+		/** Branches from the prompt and stops in that window; `finish` completes the branch. */
+		async function branchWindow(): Promise<{ finish: () => Promise<void> }> {
+			const prompt = await promptEntryId();
+			const manager = h.session.sessionManager;
+			const left = manager.getSessionId();
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+				this: SessionSecrets,
+				...args
+			) {
+				entered.resolve();
+				await gate.promise;
+				await load.apply(this, args);
+			});
+			const branching = h.session.extensionRunner!.createCommandContext().branch(prompt);
+			await entered.promise;
+			expect(manager.getSessionId()).not.toBe(left);
+			return {
+				finish: async () => {
+					gate.resolve();
+					expect(await branching).toEqual({ cancelled: false });
+					await h.term.settle();
+				},
+			};
+		}
+
+		it.each([
+			["runs out", "", []],
+			["runs out", "my draft", ["first aside", "second aside"]],
+			["ends with a second Enter", "", []],
+			["ends with a second Enter", "my draft", ["first aside", "second aside"]],
+		] as const)("which %s, with the draft %p and %j before it", async (end, draft, asides) => {
+			await working();
+			if (asides.length > 0) await ask("", asides);
+			const ends = heldTimers();
+			const enteredAt = Date.now();
+			const { sent } = await hold();
+			const { finish } = await branchWindow();
+			h.mode.composer.setText(draft);
+			if (end === "ends with a second Enter") {
+				const now = vi.spyOn(Date, "now").mockReturnValue(enteredAt);
+				await h.mode.composer.onSubmit?.("", []);
+				now.mockRestore();
+			} else ends[0]!();
+			await sent;
+			const returned = [...asides, "held note", draft];
+			expect(h.mode.composer.text()).toBe(joined(...returned));
+			await finish();
+			expect(h.mode.composer.text()).toBe(joined("Long task", ...returned));
+			expect(JSON.stringify(mainRequests)).not.toContain("held note");
+			expect(h.session.agent.hasQueuedMessages()).toBe(false);
+		});
+
+		it("together with one held after it", async () => {
+			await working();
+			const ends = heldTimers();
+			const { sent } = await hold();
+			const later = Promise.resolve(h.mode.composer.onSubmit?.("later note", ["later note"]));
+			await h.term.waitFor(() => ends.length === 2);
+			await h.term.waitFor(() => h.term.screen().join("\n").includes("later note"));
+			const { finish } = await branchWindow();
+			ends[0]!();
+			await sent;
+			await later;
+			expect(h.mode.composer.text()).toBe(joined("held note", "later note"));
+			ends[1]!();
+			await finish();
+			expect(h.mode.composer.text()).toBe(joined("Long task", "held note", "later note"));
+		});
+
+		it("without taking back one sent in the new session since", async () => {
+			await working();
+			const ends = heldTimers();
+			const { sent } = await hold();
+			const { finish } = await branchWindow();
+			await h.mode.askBtwWhileWorking({ question: "new aside", draft: { text: "new aside" } });
+			ends[0]!();
+			await sent;
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe("held note");
+			await finish();
+			expect(h.mode.composer.text()).toBe(joined("Long task", "held note", "new aside"));
+		});
+	});
+
 	it("behind the prompt an extension command branches from once it has stopped the agent", async () => {
 		await working();
 		await ask("");

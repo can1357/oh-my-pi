@@ -2080,8 +2080,10 @@ export class InputController {
 					// the run already sent or returned a staged message, in order with the other asides.
 					if (stage?.taken) return;
 					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
-						stage?.cancel();
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						// A branch has its new session but has yet to say so. The side conversation still holds a staged
+						// message, and returns it with its others, in order.
+						if (stage) this.ctx.returnAsides();
+						else restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 						return;
 					}
 					const { isStreaming, isCompacting } = this.ctx.session;
