@@ -404,7 +404,7 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Record cut diagnostics the body must not carry (raw reads): appended by `formatOutputNotice` after any spill. */
+	/** Record cut diagnostics the body must not carry (raw reads): appended by `formatOutputNotice` only alongside a spill/truncation, so unspilled raw text stays verbatim. */
 	notices(notices: readonly string[]): this {
 		if (notices.length > 0) this.#meta.notices = [...notices];
 		return this;

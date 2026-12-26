@@ -1732,6 +1732,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const notice = `Note: interpreted as ${parts.length} paths: ${parts.join(", ")}`;
 		const notes = [notice];
+		// Raw cut notices a part kept out of its verbatim body ride the outer result's meta, so the
+		// wrapper can append them after a spill of the joined text; a bare `:raw:` continuation is
+		// rewritten to name the part it came from, since the list call itself is not that path.
+		const rawNotices: string[] = [];
 		const list: ReadList = { notice, entries: [] };
 		const displayReadTargets: string[] = [];
 		const displayReadTargetLinks: Array<string | null> = [];
@@ -1742,6 +1746,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				const result = await readPart(part);
 				const partDetails: ReadDetailsWithWindow | undefined = result.details;
+				for (const partNotice of partDetails?.meta?.notices ?? []) {
+					rawNotices.push(
+						partNotice.includes("Use :raw:")
+							? partNotice.replace("Use :raw:", `Use ${splitPathAndSel(part).path}:raw:`)
+							: partNotice,
+					);
+				}
 				const nested = partDetails?.[kReadList];
 				list.entries.push(
 					nested
@@ -1777,6 +1788,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 
 		const details: ReadDetailsWithWindow = { notes, displayReadTargets, displayReadTargetLinks, [kReadList]: list };
+		if (rawNotices.length > 0) {
+			const meta = outputMeta().notices(rawNotices).get();
+			if (meta) details.meta = meta;
+		}
 		return toolResult<ReadToolDetails>(details)
 			.content(joinReadList(list, part => part.result).content)
 			.done();
@@ -2338,11 +2353,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				endsTerminated =
 					!window.reachedEof || rangeStart + collectedLines.length < totalFileLines || window.hasTrailingNewline;
 				if (spillTarget) spillBytes += window.collectedBytes;
-				// A line larger than the whole budget cannot be continued by line range.
+				// A line larger than the whole budget cannot be continued by line range: naming the
+				// range again would retry the identical selection with no progress. Spill reads share
+				// one budget, and a raw range charges source bytes on either path, so both name the
+				// single-line byte-capped read instead.
 				const limitLine = window.byteLimitLine;
 				if (
-					spillTarget &&
-					!rawSelector &&
+					(spillTarget || rawSelector) &&
 					stoppedInRange &&
 					collectedLines.length === 0 &&
 					limitLine &&
@@ -2364,11 +2381,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const nextLine = range.startLine + collectedLines.length;
 			if (oversizedLine) {
 				const lineNumber = oversizedLine.index + 1;
-				notices.push(
-					`[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
-						readBudget,
-					)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
-				);
+				const oversizedNotice = `[Line ${lineNumber} is ${formatBytes(oversizedLine.byteLength)}, exceeds the ${formatBytes(
+					readBudget,
+				)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`;
+				notices.push(oversizedNotice);
+				if (rawSelector) rawNotices.push(oversizedNotice);
 			} else if (stoppedInRange) {
 				// A spill read's ranges share the budget, so the continuation carries every later range too.
 				budgetSpent = spillTarget !== undefined;
