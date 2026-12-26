@@ -27,6 +27,8 @@ export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
 	idleStopMs?: number;
 	/** Auth storage used to resolve OAuth credentials before initial MCP connect */
 	authStorage?: AuthStorage;
+	/** Hard session-level allowlist enforced by the created manager after startup too. */
+	enforcedAllowedServers?: readonly string[];
 }
 
 /**
@@ -38,6 +40,9 @@ export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
  */
 export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoadOptions): Promise<MCPToolsLoadResult> {
 	const manager = new MCPManager(cwd, undefined, options?.idleStopMs);
+	if (options?.enforcedAllowedServers !== undefined) {
+		manager.setEnforcedAllowedServers(options.enforcedAllowedServers);
+	}
 	if (options?.authStorage) {
 		manager.setAuthStorage(options.authStorage);
 	}

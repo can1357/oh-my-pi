@@ -45,7 +45,7 @@ export interface Args extends TableFlagFields {
 	models?: string[];
 	tools?: string[];
 	skills?: string[];
-	/** `--only-mcp <names>`: ephemeral `mcp.allowedServers` override — load only these MCP servers. */
+	/** `--only-mcp <names>`: ephemeral `mcp.allowedServers` override — load only these MCP servers (combines with `--no-tools` for MCP-only sessions). */
 	onlyMcp?: string[];
 	/** `--spinner-interval <ms>`: ephemeral `tui.spinnerInterval` override for every spinner (0 = static). */
 	spinnerInterval?: number;
