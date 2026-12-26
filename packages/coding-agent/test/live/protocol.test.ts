@@ -113,7 +113,7 @@ describe("Frameless Bidi client payloads", () => {
 		const payload = buildLiveSessionPayload("Be concise.", { voice: "glimmer" });
 
 		expect(JSON.stringify(payload)).toBe(
-			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"glimmer"}},"delegation":{"type":"client"}}',
+			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"glimmer"}},"delegation":{"type":"client"},"initial_items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be concise."}]}]}',
 		);
 	});
 

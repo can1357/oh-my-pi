@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import * as attestation from "@oh-my-pi/pi-coding-agent/live/attestation";
-import { buildLiveInitialItems, type LiveSessionPayload } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import {
+	buildLiveInitialItems,
+	type LiveInitialItem,
+	type LiveSessionPayload,
+} from "@oh-my-pi/pi-coding-agent/live/protocol";
 import { LiveTransport } from "@oh-my-pi/pi-coding-agent/live/transport";
 
 afterEach(() => {
@@ -24,10 +28,7 @@ const authStorage = {
 /**
  * Records and refuses signaling so `connect` stops right after sending the session payload.
  */
-async function signalCodex(
-	options: { voice?: string; initialItems?: LiveSessionPayload["initial_items"] },
-	voices = VOICES.voices,
-) {
+async function signalCodex(options: { voice?: string; initialItems?: LiveInitialItem[] }, voices = VOICES.voices) {
 	vi.spyOn(attestation, "generateCodexAttestation").mockResolvedValue(undefined);
 	const voiceRequests: Request[] = [];
 	const signals: { headers: Headers; session: LiveSessionPayload }[] = [];
@@ -127,7 +128,7 @@ describe("Codex live voice", () => {
 		expect(signals[0]?.session).not.toHaveProperty("audio");
 	});
 
-	test("signaling carries the earlier conversation and a per-call voice session id", async () => {
+	test("signaling leads with the instructions as a developer message, then the earlier conversation", async () => {
 		const initialItems = buildLiveInitialItems([
 			{ role: "user", text: "Rename the kvd flag" },
 			{ role: "assistant", text: "Renamed it. Update the docs too?" },
@@ -135,6 +136,7 @@ describe("Codex live voice", () => {
 		const { signals } = await signalCodex({ initialItems });
 
 		expect(signals[0]?.session.initial_items).toEqual([
+			{ type: "message", role: "developer", content: [{ type: "input_text", text: "Be brief." }] },
 			{ type: "message", role: "user", content: [{ type: "input_text", text: "Rename the kvd flag" }] },
 			{
 				type: "message",

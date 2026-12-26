@@ -29,13 +29,20 @@ export interface LiveSessionOptions {
 	initialItems?: readonly LiveInitialItem[];
 }
 
+/** The live instructions as the message Codex follows them from. */
+type LiveInstructionsItem = {
+	type: "message";
+	role: "developer";
+	content: [LiveInputTextContent];
+};
+
 /** Session object posted alongside the SDP when opening a live call. */
 export type LiveSessionPayload = {
 	model: typeof LIVE_MODEL;
 	instructions: string;
 	audio?: { output: { voice: string } };
 	delegation: { type: "client" };
-	initial_items?: LiveInitialItem[];
+	initial_items: [LiveInstructionsItem, ...LiveInitialItem[]];
 };
 
 /**
@@ -298,9 +305,20 @@ function sessionSettings({ voice, initialItems }: LiveSessionOptions) {
 	};
 }
 
-/** Build the session object posted in the multipart WebRTC call request. */
+/**
+ * Build the session object posted in the multipart WebRTC call request. Codex accepts `instructions` but its
+ * voice model ignores them, so they also lead the initial items as a developer message, which it follows.
+ */
 export function buildLiveSessionPayload(instructions: string, options: LiveSessionOptions = {}): LiveSessionPayload {
-	return { model: LIVE_MODEL, instructions, ...sessionSettings(options) };
+	return {
+		model: LIVE_MODEL,
+		instructions,
+		...sessionSettings(options),
+		initial_items: [
+			{ type: "message", role: "developer", content: [{ type: "input_text", text: instructions }] },
+			...(options.initialItems ?? []),
+		],
+	};
 }
 
 /** Build the `session.update` that configures a custom endpoint's call. */
