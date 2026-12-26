@@ -25,8 +25,18 @@ import { resolveAgentModelPatterns } from "../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+	MAIN_AGENT_ID,
+} from "../registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	isCurrentSessionRosterRef,
+	resolveRosterRoot,
+	sessionFileBelongsToRoot,
+} from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -172,6 +182,7 @@ interface OutputTarget {
 	outputId: string;
 	segments: string[];
 	dirs: string[];
+	foundPath?: string;
 	registry?: AgentRegistryApi;
 	root?: string;
 	storage?: SessionStorage;
@@ -183,14 +194,6 @@ interface OutputTarget {
 
 /** Upper bound on the ids a `Not found` error suggests. */
 const MAX_ID_SUGGESTIONS = 5;
-
-/** Result of scanning the caller's artifact dirs for `<id>.md`. */
-interface OutputScan {
-	foundPath?: string;
-	jsonPath?: string;
-	anyDirExists: boolean;
-	availableIds: Set<string>;
-}
 
 /** True when the URL extracts a `/<json-path>` value instead of naming the whole output. */
 function hasPathExtraction(url: InternalUrl): boolean {
@@ -267,17 +270,17 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 }
 
 /**
- * The registered agent a message to `named` means: the id itself when
- * registered (or `all`), the sender's parent for `parent`, else the one agent
- * whose id matches ignoring case. Anything else stays as named, and delivery
- * reports it unknown.
+ * An exact id, `all`, or the sender's parent. These need no case folding or discovery.
  */
-function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
+function directRecipient(registry: AgentRegistryApi, senderId: string, named: string): string | undefined {
 	if (named === "all" || registry.get(named)) return named;
-	if (named.toLowerCase() === "parent") {
-		const parentId = registry.get(senderId)?.parentId;
-		if (parentId) return parentId;
-	}
+	if (named.toLowerCase() === "parent") return registry.get(senderId)?.parentId;
+	return undefined;
+}
+
+function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
+	const direct = directRecipient(registry, senderId, named);
+	if (direct !== undefined) return direct;
 	const lower = named.toLowerCase();
 	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
 	return match && others.length === 0 ? match.id : named;
@@ -391,12 +394,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		const { dirs, root, storage } = await this.#outputScope(context);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		const { foundPath, root, storage } = await this.#outputScope(registry, outputId, context);
 		const ref = registry.get(outputId);
 		if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
-		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
@@ -450,27 +451,43 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
-		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
-		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start. An
-		// agent run elsewhere never gets one; its bus receiver takes the message.
-		const recipient = registry.get(to);
-		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
-				? undefined
-				: session.asyncJobManager?.getJob(to);
-		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
+		const bus = IrcBus.global();
+		// A spawn waiting for a slot or still opening its session can take messages before it
+		// has a registry ref. An agent run elsewhere instead takes messages through its receiver.
+		const isStarting = (id: string): boolean => {
+			if (remote || id === "all") return false;
+			const ref = registry.get(id);
+			if (ref?.session || (ref && ref.status !== "running") || bus.hasReceiver(id)) return false;
+			const job = session.asyncJobManager?.getJob(id);
+			return job?.agentId === id && job.status === "running";
+		};
+		let to = remote ? named : directRecipient(registry, senderId, named);
+		let starting = isStarting(to ?? named);
+		if (starting) to ??= named;
+
+		const sessionFileHint = session.getSessionFile?.();
+		const discover = to === undefined && !!sessionFileHint;
+		if (discover) {
+			// The caller's cold `Worker` must win over a live `worker` before case folding.
+			const sender = registry.get(senderId);
+			await ensurePersistedRoster(registry, sessionFileHint, sender && agentTranscriptStorage(sender));
+		}
+		if (to === undefined) {
+			to = resolveRecipient(registry, senderId, named);
+			starting = isStarting(to);
+		}
+		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
+		if (starting) {
+			bus.park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
 			return {
 				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{ registry, senderId, sessionFileHint: discover ? undefined : sessionFileHint },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
@@ -498,10 +515,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const id = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
 		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
+			outputId: id,
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			...(await this.#outputScope(context)),
+			...(await this.#outputScope(registry, id, context)),
 			registry,
 		});
 	}
@@ -565,10 +583,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			agent && sessionFileBelongsToRoot(agent.sessionFile, sessionFile)
 				? agent.sessionFile
 				: path.join(dir, `${id}.jsonl`);
+		const dirs = [dir];
 		return this.#resolveOutput(url, {
 			outputId: id,
 			segments: target.segments,
-			dirs: [dir],
+			dirs,
+			foundPath: await this.#findOutput(dirs, id),
 			remoteStatus: agent?.status,
 			remoteProgress: async () => {
 				const exists = await Bun.file(transcript).exists();
@@ -585,9 +605,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
-		const { outputId, dirs, registry } = target;
+		const { outputId, dirs, foundPath, registry } = target;
 		const extraction = target.segments.length > 0;
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
 		const { root, storage } = target;
 		const candidate = registry?.get(outputId);
 		const ref =
@@ -600,25 +619,26 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const sessionFile = (await transcriptFiles(root, storage)).get(outputId);
 			return sessionFile ? { id: outputId, status: "not registered", session: null, sessionFile } : undefined;
 		};
-		if (!scan?.foundPath) {
+		if (!foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const progress = await progressSource();
 			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main", storage });
-			if (!scan) throw new Error("No session - agent outputs unavailable");
-			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
+			if (dirs.length === 0) throw new Error("No session - agent outputs unavailable");
+			const availableIds = await this.#availableOutputIds(dirs);
+			if (!availableIds) throw new Error("No artifacts directory found");
 			const registered =
 				registry
 					?.list()
 					.filter(candidate => candidate.kind !== "advisor" && isTranscriptRefInScope(candidate, root, storage))
 					.map(candidate => candidate.id) ?? [];
-			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
+			throw notFoundError(outputId, [...availableIds, ...registered]);
 		}
 
 		const decodedSegments = target.segments;
 
-		const rawContent = await Bun.file(scan.foundPath).text();
+		const rawContent = await Bun.file(foundPath).text();
 		// A run that failed or was cancelled can publish an empty output; a blank
 		// read would pass for success, so show what the agent did instead.
 		if (!extraction && !rawContent.trim()) {
@@ -635,7 +655,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
 		if (!extraction && (registry ? ref && isSuperseded(registry, outputId) : target.remoteStatus === "running")) {
-			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
+			const publishedAt = (await fs.stat(foundPath)).mtimeMs;
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
 				age: formatDuration(Math.max(0, Date.now() - publishedAt)),
@@ -645,22 +665,20 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		let contentType: InternalResource["contentType"] = "text/markdown";
 
-		let extractedFrom = scan.foundPath;
+		let extractedFrom = foundPath;
 		const shape: InternalResource["shape"] = extraction ? "value" : "document";
 		let absent: true | undefined;
 		if (extraction) {
 			let jsonValue: unknown;
 			let parsed = false;
-			if (scan.jsonPath) {
-				try {
-					jsonValue = JSON.parse(await Bun.file(scan.jsonPath).text());
-					extractedFrom = scan.jsonPath;
-					parsed = true;
-				} catch {
-					// Corrupt or partially written sidecar: fall back to <id>.md.
-				}
-			}
-			if (!parsed) {
+			// Only a sidecar beside the selected output belongs to that agent.
+			const sidecar = `${foundPath.slice(0, -".md".length)}.json`;
+			try {
+				jsonValue = JSON.parse(await Bun.file(sidecar).text());
+				extractedFrom = sidecar;
+				parsed = true;
+			} catch {
+				// Missing, corrupt or partially written sidecar: fall back to <id>.md.
 				try {
 					jsonValue = JSON.parse(rawContent);
 				} catch (err) {
@@ -684,7 +702,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				contentType = "application/json";
 			}
 			notes.push(`Extracted: /${decodedSegments.join("/")}`);
-			if (parsed) notes.push(`Source: ${path.basename(extractedFrom!)}`);
+			if (parsed) notes.push(`Source: ${path.basename(extractedFrom)}`);
 			if (absent) notes.push("JSON path not found");
 		}
 
@@ -750,45 +768,81 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	/**
-	 * Artifact dirs to scan for the caller's outputs, in priority order.
-	 *
-	 * The caller root's canonical artifact directory (its session file minus
-	 * the `.jsonl` suffix) is scanned FIRST, ahead of every process-global
-	 * registry dir. The roster ref the refresh installs for the caller's
-	 * parked id contributes only its nested child dir, not the root dir that
-	 * actually holds `<id>.md` — and with two coexisting roots the global
-	 * `Main` ref can belong to the other root, whose dir would otherwise win
-	 * the first-hit id map for a shared id. No caller session file: keep the
-	 * pre-existing global scan untouched.
-	 */
-	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
+	/** Locate a caller-tree output before accepting one from the global registry. */
+	async #outputScope(
+		registry: AgentRegistryApi,
+		outputId: string,
+		context: ResolveContext | undefined,
+	): Promise<Pick<OutputTarget, "dirs" | "foundPath" | "root" | "storage">> {
 		const storage = callerTranscriptStorage(context);
-		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
-		const root = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile, storage)
-			: undefined;
-		const preferredDir = root?.slice(0, -6);
-		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
-		const dirs = new Set<string>();
-		if (preferredDir) dirs.add(preferredDir);
-		for (const ref of registry.list()) {
-			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {
-				dirs.add(path.dirname(ref.sessionFile));
+		const hint = context?.sessionFile;
+		let root = hint ? await resolveRosterRoot(registry, hint, storage) : undefined;
+		for (let refreshed = false; ; refreshed = true) {
+			if (refreshed) root = await ensurePersistedRoster(registry, hint, storage);
+			const ref = registry.get(outputId);
+			const scoped = ref && isTranscriptRefInScope(ref, root, storage) ? ref : undefined;
+			if (!refreshed && hint && (!scoped || !isCurrentSessionRosterRef(scoped, root))) continue;
+
+			const preferred: string[] = [];
+			if (root) {
+				const rootDir = root.slice(0, -".jsonl".length);
+				preferred.push(rootDir);
+				if (scoped?.sessionFile && sessionFileBelongsToRoot(scoped.sessionFile, root)) {
+					const childDir = path.dirname(scoped.sessionFile);
+					if (childDir !== rootDir) preferred.push(childDir);
+				}
 			}
+			const preferredPath = await this.#findOutput(preferred, outputId);
+			if (preferredPath) return { dirs: preferred, foundPath: preferredPath, root, storage };
+
+			const dirs = this.#outputDirs(registry, root, storage, preferred);
+			const foundPath = await this.#findOutput(dirs, outputId, preferred.length);
+			// The known ref had no output in this tree, but discovery could still
+			// find a retained output here before we fall back to another root.
+			if (!refreshed && hint && root && foundPath && !sessionFileBelongsToRoot(foundPath, root)) continue;
+			return { dirs, foundPath, root, storage };
 		}
-		return { dirs: [...dirs], root, storage };
 	}
 
-	/**
-	 * Scan every registered artifacts dir (in priority order) for `<id>.md`.
-	 * Returns the resolved path and its same-dir `.json` sidecar, plus the set
-	 * of available ids gathered from the scanned dirs for the not-found message.
-	 */
-	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
-		const byId = new Map<string, string>();
-		const jsonById = new Map<string, string>();
-		let anyDirExists = false;
+	#outputDirs(
+		registry: AgentRegistryApi,
+		root: string | undefined,
+		storage: SessionStorage | undefined,
+		preferred: string[],
+	): string[] {
+		if (!root && !storage) return artifactsDirsFromRegistry();
+		const dirs = new Set(preferred);
+		if (!storage) {
+			const registered = artifactsDirsFromRegistry();
+			for (const dir of registered) {
+				if (root && sessionFileBelongsToRoot(dir, root)) dirs.add(dir);
+			}
+			for (const dir of registered) dirs.add(dir);
+		} else {
+			for (const ref of registry.list()) {
+				if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {
+					dirs.add(path.dirname(ref.sessionFile));
+				}
+			}
+		}
+		return [...dirs];
+	}
+
+	/** Find the requested artifact without listing the directories on a hit. */
+	async #findOutput(dirs: string[], id: string, start = 0): Promise<string | undefined> {
+		const file = `${id}.md`;
+		// An id names a file in an artifacts directory, never a path into it.
+		if (path.basename(file) !== file) return undefined;
+		for (let index = start; index < dirs.length; index++) {
+			const candidate = path.join(dirs[index]!, file);
+			if (await Bun.file(candidate).exists()) return candidate;
+		}
+		return undefined;
+	}
+
+	/** Enumerate artifact IDs only for suggestions or completion. */
+	async #availableOutputIds(dirs: string[]): Promise<Set<string> | undefined> {
+		let ids: Set<string> | undefined;
 		for (const dir of dirs) {
 			let files: string[];
 			try {
@@ -797,44 +851,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				if (isEnoent(err)) continue;
 				throw err;
 			}
-			anyDirExists = true;
-			for (const f of files) {
-				if (f.endsWith(".json")) {
-					const jsonId = f.slice(0, -5);
-					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
-					continue;
-				}
-				if (!f.endsWith(".md")) continue;
-				const id = f.slice(0, -3);
-				if (!byId.has(id)) byId.set(id, path.join(dir, f));
+			ids ??= new Set();
+			for (const file of files) {
+				if (file.endsWith(".md")) ids.add(file.slice(0, -".md".length));
 			}
 		}
-		const availableIds = new Set(byId.keys());
-		const foundPath = byId.get(id);
-		if (!foundPath) return { anyDirExists, availableIds };
-		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
-		// coexisting roots can both hold `Worker`, and a first-hit sidecar
-		// from the other root would answer with a foreign agent's payload
-		// (see the `preferredDir` comment above and caller-root-ab.test.ts).
-		const sidecar = jsonById.get(id);
-		const jsonPath = sidecar && path.dirname(sidecar) === path.dirname(foundPath) ? sidecar : undefined;
-		return { foundPath, jsonPath, anyDirExists, availableIds };
+		return ids;
 	}
 
 	async complete(): Promise<UrlCompletion[]> {
-		const ids = new Set<string>();
-		for (const dir of artifactsDirsFromRegistry()) {
-			let files: string[];
-			try {
-				files = await fs.readdir(dir);
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
-			}
-			for (const f of files) {
-				if (f.endsWith(".md")) ids.add(f.slice(0, -3));
-			}
-		}
-		return [...ids].sort().map(value => ({ value }));
+		const ids = await this.#availableOutputIds(artifactsDirsFromRegistry());
+		return ids ? [...ids].sort().map(value => ({ value })) : [];
 	}
 }

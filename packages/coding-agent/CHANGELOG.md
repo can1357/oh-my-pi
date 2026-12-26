@@ -67,6 +67,7 @@
 
 ### Fixed
 
+- Creating or reopening a subagent session no longer waits for a transcript scan, and reads of known agents skip the scan on a match in the caller's tree. Lookups still scan on demand, and a message to a parked agent can scan before reviving it ([#24137](https://github.com/can1357/oh-my-pi/pull/24137) by [@sjawhar](https://github.com/sjawhar)).
 - Compaction and stale-read cleanup now distinguish literal filenames such as `notes:-60` from line selections on `notes` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
 - List prices covered by a plan now display with a correctly positioned strikethrough in the model picker, `/models`, and model mentions.
 - `commit.draft()` uses less memory when a large file has been edited and committed repeatedly, and now includes changes made by LSP renames and code actions ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203), [#23670](https://github.com/can1357/oh-my-pi/issues/23670)).

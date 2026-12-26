@@ -30,7 +30,12 @@ import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompa
 import type { AgentRef } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	isSessionTreeRef,
+	resolveRosterRoot,
+	sessionFileBelongsToRoot,
+} from "../registry/persisted-agents";
 import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
@@ -196,10 +201,16 @@ function parseTurns(text: string): number | [number, number] {
 /** Registry lookup for a `history://<id>` URL, bound to the caller's root. */
 interface RefLookup {
 	ref?: AgentRef;
-	/** Registered, non-advisor refs. */
-	visible: AgentRef[];
+	retained?: RetainedTranscript;
+	/** Registered, non-advisor refs, collected only after a lookup miss. */
+	visible?: AgentRef[];
 	root?: string;
 	storage?: SessionStorage;
+}
+
+interface RetainedTranscript {
+	id: string;
+	file: string;
 }
 
 /**
@@ -569,27 +580,20 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (current === "full") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
-		const { ref, root, storage } = await this.#lookup(agentId, context);
-		if (!ref && current === "bare") return null;
+		const { ref, retained, root, storage } = await this.#lookup(agentId, context);
+		if (!ref && !retained && current === "bare") return null;
 		// A custom storage key is not a physical path a caller can open.
 		if (storage) return null;
+		if (retained) return retained.file;
 		if (ref?.sessionFile) return ref.sessionFile;
 		if (ref?.session) return null;
 		return (await this.#findTranscript(ref?.id ?? agentId, root, undefined))?.file ?? null;
 	}
 
-	/**
-	 * The registry roster as the caller sees it: the caller root's persisted
-	 * roster is refreshed first, and its own backend bounds transcript reads.
-	 * Both the bare index and `history://<id>` lookups read this one source.
-	 */
-	async #roster(context: ResolveContext | undefined): Promise<Omit<RefLookup, "ref">> {
+	/** Discover parked agents for the index, completion, or a lookup miss. */
+	async #roster(context: ResolveContext | undefined) {
 		const storage = callerTranscriptStorage(context);
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
-		// A caller resolving a possibly-parked id refreshes its own root's
-		// persisted roster first: a same-named parked ref restored by another
-		// root's scan must not be served (or listed as known) in its place.
-		// The refresh is latched per root, so a settled roster never re-scans.
 		const root = context?.sessionFile
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
@@ -601,16 +605,48 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * Find the registry ref for `agentId` (exact, then case-insensitive),
-	 * skipping advisor transcripts.
+	 * Read an exact live or in-tree ref without scanning. Discover before
+	 * falling back by case or accepting a retained transcript.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
+		const storage = callerTranscriptStorage(context);
+		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+		const candidate = registry.get(agentId);
+		if (candidate && candidate.kind !== "advisor") {
+			const root = context?.sessionFile
+				? await resolveRosterRoot(registry, context.sessionFile, storage)
+				: undefined;
+			if (
+				isTranscriptRefInScope(candidate, root, storage) &&
+				(candidate.session || isSessionTreeRef(candidate, root))
+			) {
+				return { ref: candidate, root, storage };
+			}
+		}
+		return this.#lookOnceMore(agentId, context);
+	}
+
+	async #lookOnceMore(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
 		const { visible, root, storage } = await this.#roster(context);
-		let ref = visible.find(candidate => candidate.id === agentId);
+		const exact = visible.find(candidate => candidate.id === agentId);
+		let ref = exact;
 		if (!ref) {
-			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
 			const lower = agentId.toLowerCase();
-			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
+			for (const candidate of visible) {
+				if (candidate.id.toLowerCase() !== lower) continue;
+				if (candidate.session || isSessionTreeRef(candidate, root)) {
+					ref = candidate;
+					break;
+				}
+				// Keep the first visible match in registry order, but prefer the caller's tree.
+				ref ??= candidate;
+			}
+		}
+		// A transcript that discovery could not register can still win over a
+		// foreign ref. Only fold case when there is no exact registry match.
+		if (root && ref && !ref.session && !isSessionTreeRef(ref, root)) {
+			const retained = await this.#findTranscript(agentId, root, storage, exact ? "exact" : "ignore-case");
+			if (retained) return { retained, visible, root, storage };
 		}
 		return { ref, visible, root, storage };
 	}
@@ -670,25 +706,25 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			};
 		}
 
-		const { ref, visible, root, storage } = await this.#lookup(agentId, context);
+		const { ref, retained, visible, root, storage } = await this.#lookup(agentId, context);
 		const reader = context?.session ? (context.session.getActiveModel?.() ?? null) : undefined;
 		// No agent is named `current`: the caller means its own session's history.
-		if (!ref && current === "bare") return this.#resolveCurrentFull(url, context);
+		if (!ref && !retained && current === "bare") return this.#resolveCurrentFull(url, context);
 		if (!ref) {
 			// A registry miss can still have a retained transcript in the caller's tree.
-			const retained = await this.#resolveRetained(url, agentId, root, storage, reader);
-			if (retained) return { ...retained, url: url.href };
+			const match = retained ?? (await this.#findTranscript(agentId, root, storage));
+			if (match) return this.#renderRetained(url, match, storage, reader);
 
-			const known = visible.map(candidate => candidate.id);
-			const knownStr = known.length > 0 ? known.join(", ") : "none";
+			const known = visible?.map(candidate => candidate.id);
+			const knownStr = known?.length ? known.join(", ") : "none";
 			throw new Error(`Unknown agent: ${agentId}\nKnown agents: ${knownStr}\nList all with history://`);
 		}
 
 		if (!ref.session && !ref.sessionFile) {
 			// No live session and no retained sessionFile: the transcript may still
 			// be present in the caller's artifacts tree.
-			const retained = await this.#resolveRetained(url, ref.id, root, storage, reader);
-			if (retained) return { ...retained, url: url.href };
+			const match = await this.#findTranscript(ref.id, root, storage);
+			if (match) return this.#renderRetained(url, match, storage, reader);
 			if (ref.status === "running") {
 				// Registered before its session or JSONL exists: the worker is alive,
 				// its transcript just has not been written yet.
@@ -733,26 +769,19 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	/**
-	 * Load a retained transcript. A caller root has priority for disk-backed lookups
-	 * and is the only tree searched for custom backends.
-	 */
-	async #resolveRetained(
+	async #renderRetained(
 		url: InternalUrl,
-		agentId: string,
-		root: string | undefined,
+		match: RetainedTranscript,
 		storage: SessionStorage | undefined,
 		reader: Model | null | undefined,
-	): Promise<InternalResource | undefined> {
-		const match = await this.#findTranscript(agentId, root, storage);
-		if (!match) return undefined;
+	): Promise<InternalResource> {
 		const messages = await loadSessionTranscriptReadOnly(match.file, storage);
 		const content = renderTranscriptMessages(
 			messages,
 			historyViewOptions(url, `# ${match.id} (${storage ? "stored" : "on disk"})`, reader),
 		).text;
 		return {
-			url: "",
+			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
@@ -766,15 +795,16 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		agentId: string,
 		root: string | undefined,
 		storage: SessionStorage | undefined,
-	): Promise<{ id: string; file: string } | undefined> {
+		callerTree?: "exact" | "ignore-case",
+	): Promise<RetainedTranscript | undefined> {
 		const files = await transcriptFiles(root, storage);
 		const lower = agentId.toLowerCase();
-		let match: { id: string; file: string } | undefined;
+		let match: RetainedTranscript | undefined;
 		for (const [id, file] of files) {
-			if (id === agentId || id.toLowerCase() === lower) {
-				match = { id, file };
-				if (id === agentId) break;
-			}
+			if (id !== agentId && (callerTree === "exact" || id.toLowerCase() !== lower)) continue;
+			if (callerTree && (!root || !sessionFileBelongsToRoot(file, root))) continue;
+			match = { id, file };
+			if (id === agentId) break;
 		}
 		return match;
 	}
