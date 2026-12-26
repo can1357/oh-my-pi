@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Streaming terminal Markdown reuses cached blocks when inline marks are present, when hyperlinks are disabled, or when a link target key is provided ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
 ### Fixed
 
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).

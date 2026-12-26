@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { plainRows } from "../../src/testing/cells";
+import { cellGrid, plainRows } from "../../src/testing/cells";
 import {
 	holdPartialTableRow,
 	repairOrphanClosingFence,
@@ -234,5 +234,73 @@ describe("repairOrphanClosingFence", () => {
 		expect(repairOrphanClosingFence(example)).toBe(example);
 		const matched = "text\n```\ncode\n```\n### H\n| A | B |\n| --- | --- |";
 		expect(repairOrphanClosingFence(matched)).toBe(matched);
+	});
+});
+
+describe("streaming cache keys", () => {
+	const options: MarkdownOptions = {
+		...stream,
+		colorful: true,
+		mermaid: false,
+		linkUrls: true,
+		codeFrame: false,
+	};
+	const osc8 = (target: string): string => `\x1b]8;;${target}\x07`;
+
+	it("renders settled links with new targets when the link target key changes", () => {
+		const source = "See [file](keyed-cache-test-token.ts)";
+		const draw = (tail: string, key: string, target: string): string =>
+			renderMarkdownFrame(`${source}\n\n${tail}`, 40, {
+				...options,
+				hyperlinks: true,
+				linkTargetKey: key,
+				linkTarget: () => target,
+			}).rows.join("\n");
+		const oldTarget = "file:///old-test-token";
+		const newTarget = "file:///new-test-token";
+
+		expect(draw("Tail one", "v1", oldTarget)).toContain(osc8(oldTarget));
+		const updated = draw("Tail two", "v2", newTarget);
+		expect(updated).toContain(osc8(newTarget));
+		expect(updated).not.toContain(osc8(oldTarget));
+	});
+
+	it("resolves settled links again between frames when no link target key is provided", () => {
+		const source = "See [file](unkeyed-cache-test-token.ts)";
+		let target = "file:///old-test-token";
+		const draw = (tail: string): string =>
+			renderMarkdownFrame(`${source}\n\n${tail}`, 40, {
+				...options,
+				hyperlinks: true,
+				linkTarget: () => target,
+			}).rows.join("\n");
+
+		expect(draw("Tail one")).toContain(osc8(target));
+		target = "file:///new-test-token";
+		const updated = draw("Tail two");
+		expect(updated).toContain(osc8(target));
+		expect(updated).not.toContain(osc8("file:///old-test-token"));
+	});
+
+	it("renders settled marks with a new style when the style changes", () => {
+		const label = "mark-cache-test-token";
+		const source = `See ${label}`;
+		const draw = (tail: string, style: string) =>
+			renderMarkdownFrame(`${source}\n\n${tail}`, 40, {
+				...options,
+				marks: [{ t: label, s: style }],
+			}).rows;
+		const foreground = (rows: readonly string[]): Set<string> => {
+			const at = plainRows(rows)[0]!.indexOf(label);
+			return new Set(
+				cellGrid(rows)[0]!
+					.slice(at, at + label.length)
+					.map(cell => cell.fg),
+			);
+		};
+		const expected = (style: string): string => cellGrid([theme.style(style, "x")])[0]![0]!.fg;
+
+		expect(foreground(draw("Tail one", "muted"))).toEqual(new Set([expected("muted")]));
+		expect(foreground(draw("Tail two", "accent"))).toEqual(new Set([expected("accent")]));
 	});
 });

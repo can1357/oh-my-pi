@@ -189,7 +189,7 @@ function renderLink(env: InlineEnvironment, ctx: InlineContext, token: Tokens.Li
 		return extensionLinkMarker(href, label) + restoreStyle(ctx, sgr);
 	}
 	const label = styles.link(styles.underline(renderInline(labelEnv, token.tokens, ctx, sgr)));
-	const target = env.linkTarget?.(href) ?? href;
+	const target = env.hyperlinks ? (env.linkTarget?.(href) ?? href) : href;
 	const bare = token.text === href || href === `mailto:${token.text}`;
 	let out = env.hyperlinks ? osc8(target, label) : label;
 	// A label with nothing visible to click (empty, whitespace, an alt-less image)

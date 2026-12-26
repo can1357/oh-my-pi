@@ -75,6 +75,13 @@ export interface MarkdownOptions {
 	/** The hyperlink target of an href; the href itself when undefined. */
 	readonly linkTarget?: (href: string) => string | undefined;
 	/**
+	 * Stable cache key for {@link linkTarget} when `hyperlinks` is on: callers whose resolver depends
+	 * only on immutable data pass a key that changes whenever its outputs can change, keeping block
+	 * and settled-head caches active. Without it, blocks are not cached when both `hyperlinks` and
+	 * `linkTarget` are set.
+	 */
+	readonly linkTargetKey?: string;
+	/**
 	 * Link schemes the host routes itself (lowercase, without `:`): such a
 	 * link draws its label alone, underlined in `mdExtensionLink`, inside an
 	 * extension link marker (`./links`) the host takes out of the rows.
@@ -1344,11 +1351,14 @@ const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
 
 /**
  * A cache key for blocks rendered under `options` at `width` with the
- * document's reference definitions `links`; undefined when options hold
- * callbacks.
+ * document's reference definitions `links`; undefined when `hyperlinks` is on
+ * with a {@link MarkdownOptions.linkTarget} callback lacking a
+ * {@link MarkdownOptions.linkTargetKey}.
  */
 function blockKey(width: number, options: MarkdownOptions, links: string): string | undefined {
-	if (options.linkTarget || options.marks) return undefined;
+	if (options.hyperlinks && options.linkTarget && options.linkTargetKey === undefined) return undefined;
+	const linkKey = options.hyperlinks && options.linkTarget ? `1:${options.linkTargetKey}` : "0";
+	const marks = options.marks?.length ? JSON.stringify(options.marks.map(mark => [mark.t, mark.s])) : "";
 	return [
 		themeCacheId(options.theme),
 		width,
@@ -1363,8 +1373,10 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
 		options.linkSchemes?.join(",") ?? "",
+		JSON.stringify(linkKey),
 		links,
-	].join("|");
+		marks,
+	].join("\0");
 }
 
 /** Whether named links draw their ` (href)` suffix: always without OSC 8, where the label alone loses the target. */

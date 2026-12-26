@@ -112,6 +112,17 @@ interface ReplyFrame {
 // The markdown renderer already reuses the settled paragraphs of the open block. Earlier message
 // blocks (often the entire thinking trace) are *not* streams: keep their final render with the node.
 const kCompleted = Symbol("omp.assistant.completed-markdown");
+const linkTargetKeys = new WeakMap<ReadonlyMap<string, string>, string>();
+
+function linkTargetKey(links: ReadonlyMap<string, string>): string {
+	let key = linkTargetKeys.get(links);
+	if (key === undefined) {
+		// Transcript rebuilds allocate equal maps; their entries still identify the resolver's outputs.
+		key = `omp.assistant:${JSON.stringify([...links])}`;
+		linkTargetKeys.set(links, key);
+	}
+	return key;
+}
 
 interface MarkdownNode extends UiNode {
 	[kCompleted]?: {
@@ -123,6 +134,7 @@ interface MarkdownNode extends UiNode {
 		textStyle: string | undefined;
 		schemes: readonly string[] | undefined;
 		look: MarkdownLook;
+		links: ReadonlyMap<string, string> | undefined;
 		frame: ReplyFrame;
 	};
 }
@@ -142,8 +154,9 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 	const schemes = thinking ? undefined : routedLinkSchemes();
 	const look = markdownLook();
 	const links = thinking ? undefined : term.links;
-	// A host link resolver can change its targets in place.
-	const cacheable = !props.stream && !links?.size;
+	// Link target maps are replaced immutably on update, so reference equality tracks changes.
+	const activeLinks = hyperlinks && links?.size ? links : undefined;
+	const cacheable = !props.stream;
 	if (cacheable) {
 		const last = child[kCompleted];
 		if (
@@ -155,7 +168,8 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 			last.hyperlinks === hyperlinks &&
 			last.textStyle === textStyle &&
 			last.schemes === schemes &&
-			last.look === look
+			last.look === look &&
+			last.links === activeLinks
 		)
 			return last.frame;
 	}
@@ -166,12 +180,13 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		textStyle,
 		stream: props.stream === true,
 		hyperlinks,
-		linkTarget: links?.size
+		linkTarget: activeLinks
 			? href => {
-					const target = links.get(href);
+					const target = activeLinks.get(href);
 					return target === undefined || providerDisplayText(target) !== target ? undefined : target;
 				}
 			: undefined,
+		linkTargetKey: activeLinks ? linkTargetKey(activeLinks) : undefined,
 		linkSchemes: schemes?.length ? schemes : undefined,
 	});
 	if (schemes?.length) {
@@ -184,7 +199,19 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		});
 		frame = { rows, stable: frame.stable, ...(hits.length > 0 ? { hits } : {}) };
 	}
-	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
+	if (cacheable)
+		child[kCompleted] = {
+			source,
+			width,
+			theme,
+			paddingX,
+			hyperlinks,
+			textStyle,
+			schemes,
+			look,
+			links: activeLinks,
+			frame,
+		};
 	return frame;
 }
 
