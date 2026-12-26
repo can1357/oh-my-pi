@@ -1932,7 +1932,7 @@ fn keys_reach(
 /// and Chromium ignores its clicks, until it believes it is active. The
 /// application-activated event `AppKit` builds for a real activation gives it
 /// that belief, and [`activate_then_await`] waits until an inactive
-/// application reports it; a press and release just outside the window's
+/// application reports it; a press and release outside the window's
 /// frame then make exactly `wid` key among its windows without reaching any
 /// of its controls.
 /// `WindowServer`'s front process and key-focus application, which route the
@@ -2146,11 +2146,18 @@ const fn left_background(front: Option<libc::pid_t>, pid: libc::pid_t) -> bool {
 	}
 }
 
+/// Window-local point of the presses sent outside a window's frame: the one
+/// that makes it key and [`background_left_click`]'s first. A resizable
+/// window takes a press just outside its frame as the start of a resize, and
+/// on macOS 27 it takes the point from this stamp: the window followed the
+/// next press's location, or replayed the press to the view the input reached.
+const OUTSIDE_WINDOW: CGPoint = CGPoint::new(-10_000.0, -10_000.0);
+
 /// Global and window-local points of the press that makes a window key: one
-/// point beyond its top-left corner, outside its frame.
+/// point beyond its top-left corner on the screen, stamped clear of its
+/// resize edge.
 fn activating_press(window: &DesktopWindow) -> (CGPoint, CGPoint) {
-	let local = CGPoint::new(-1.0, -1.0);
-	(CGPoint::new(f64::from(window.x) + local.x, f64::from(window.y) + local.y), local)
+	(CGPoint::new(f64::from(window.x) - 1.0, f64::from(window.y) - 1.0), OUTSIDE_WINDOW)
 }
 
 /// Waits until `pid` reports `wid` as its focused window; the application
@@ -4018,10 +4025,11 @@ fn background_left_click(
 	post(CGEventType::MouseMoved, target, local, 2, 0, flags)?;
 	control::wait(Duration::from_millis(15))?;
 	before_press(false)?;
-	post(CGEventType::LeftMouseDown, offscreen, offscreen, 1, 1, unmodified)?;
+	post(CGEventType::LeftMouseDown, offscreen, OUTSIDE_WINDOW, 1, 1, unmodified)?;
 	let result = control::wait(Duration::from_millis(1));
-	let release =
-		control::cleanup(|| post(CGEventType::LeftMouseUp, offscreen, offscreen, 2, 1, unmodified));
+	let release = control::cleanup(|| {
+		post(CGEventType::LeftMouseUp, offscreen, OUTSIDE_WINDOW, 2, 1, unmodified)
+	});
 	skylight::after_cleanup(result, release)?;
 	control::wait(Duration::from_millis(100))?;
 	let count = count.max(1);
@@ -8701,6 +8709,40 @@ mod tests {
 			unsafe { get_event_timestamp(std::ptr::from_ref::<CGEvent>(&event).cast_mut()) };
 		let after = control::uptime_ns();
 		assert!((before..=after).contains(&stamped), "{before} <= {stamped} <= {after}");
+	}
+
+	#[test]
+	fn a_background_left_click_keeps_its_first_press_off_the_window_edge() {
+		// On the resize edge, macOS 27 replays the press to the clicked view.
+		type GetWindowLocation = unsafe extern "C" fn(*mut CGEvent) -> CGPoint;
+		let window_location: GetWindowLocation =
+			super::super::route::symbol(c"CGEventGetWindowLocation").expect("window location getter");
+		let source = source().expect("event source");
+		let window = background_window("Electron");
+		let presses = std::cell::RefCell::new(Vec::new());
+		background_left_click(
+			&source,
+			7,
+			42,
+			&window,
+			(10.0, 10.0, 1),
+			CGEventFlags::empty(),
+			|_| Ok(()),
+			|_, event: &CGEvent| {
+				if CGEvent::r#type(Some(event)) == CGEventType::LeftMouseDown {
+					// SAFETY: `event` is a live CGEvent.
+					let stamp =
+						unsafe { window_location(std::ptr::from_ref::<CGEvent>(event).cast_mut()) };
+					presses.borrow_mut().push(stamp);
+				}
+				Ok(())
+			},
+		)
+		.expect("click");
+		let presses = presses.into_inner();
+		assert_eq!(presses.len(), 2);
+		assert!(presses[0].x < -100.0 && presses[0].y < -100.0, "{:?}", presses[0]);
+		assert_eq!(presses[1], window_local(&window, 10.0, 10.0));
 	}
 
 	#[test]
