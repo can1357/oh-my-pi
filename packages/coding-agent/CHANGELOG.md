@@ -140,6 +140,7 @@
 
 ### Added
 
+- Extensions can track manual compactions and handoffs with `manual_compaction_start` and `manual_compaction_end`, including failures, cancellations and skips ([#22668](https://github.com/can1357/oh-my-pi/pull/22668) by [@wufei-png](https://github.com/wufei-png)).
 - `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
