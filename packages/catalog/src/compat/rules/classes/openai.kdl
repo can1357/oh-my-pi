@@ -82,7 +82,7 @@ class "openai" {
 		uncached-instructions #true
 	}
 	// Cache entries last at least 30 minutes from their latest write or read.
-	// `long` retention gives only the system prompt head 12 hours; conversation
+	// `long` retention can give the system prompt head 12 hours; conversation
 	// writes keep the 30-minute lifetime, so both tiers declare it.
 	// https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime
 	on "openai" "stencil" {
