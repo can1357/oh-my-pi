@@ -485,6 +485,40 @@ it("still reports a finished step when the runtime limit passes during its save"
 	]);
 });
 
+it("sends no report and no further step when a restored agent is killed during a step's save", async () => {
+	const send = vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
+	const asked = Promise.withResolvers<void>();
+	const child = fakeSession({
+		onPrompt: session => session.emit(yieldEnd({ report: "second done" })),
+		extra: {
+			sessionManager: { appendCustomEntry: () => {} },
+			setWorkPoolYieldItems: () => {},
+			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
+			restoreInterruptedTurn: async () => child.emit(yieldEnd({ report: "first done" })),
+			waitForSaves: () => {
+				asked.resolve();
+				return new Promise<void>(() => {});
+			},
+		},
+	});
+	registerRunning("Restored", child.session);
+	const run = runSubagentFollowUpTurn({
+		id: "Restored",
+		agent: taskAgent,
+		message: "first",
+		restore: true,
+		steps: { prompts: ["first", "second"], sent: 1 },
+		outputSchema: {},
+	});
+	await asked.promise;
+	// The kill of a cancelled job: the agent is released before the job's own signal is aborted.
+	await AgentLifecycleManager.global().release("Restored", undefined, { tombstone: true });
+	await run;
+	expect(send).not.toHaveBeenCalled();
+	expect(child.prompts).toHaveLength(0);
+});
+
 it("sends no further step when a turn during a step's save uses up the request budget", async () => {
 	vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
 	const { asked, fake, run, save } = heldRun(
