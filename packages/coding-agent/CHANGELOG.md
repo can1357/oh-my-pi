@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Hindsight keeps newer transcript updates when the server rejects an older snapshot still in flight ([#24557](https://github.com/can1357/oh-my-pi/pull/24557) by [@panosAthDBX](https://github.com/panosAthDBX))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
