@@ -1074,8 +1074,19 @@ describe("anthropic cache control for OpenAI-compatible chat completions", () =>
 		["compat requests Anthropic markers", claudeProxy({ cacheControlFormat: "anthropic" })],
 		["OpenRouter Anthropic detection", sonnet],
 	])("injects cache_control when %s", async (_name, model) => {
-		const part = lastTextPart(lastContent(await capturePayload(model, userContext("cache me"))));
+		const payload = await capturePayload(model, userContext("cache me"));
+		const part = lastTextPart(lastContent(payload));
 		expect(part).toEqual({ type: "text", text: "cache me", cache_control: { type: "ephemeral" } });
+		expect(JSON.stringify(payload.messages).match(/"cache_control":/g)).toHaveLength(1);
+	});
+
+	it.each([
+		["custom proxy", claudeProxy({ cacheControlFormat: "anthropic" })],
+		["OpenRouter", sonnet],
+	])("leaves user content unwrapped on %s when caching is disabled", async (_, model) => {
+		const payload = await capturePayload(model, userContext("cache me"), { cacheRetention: "none" });
+		expect(lastContent(payload)).toBe("cache me");
+		expect(JSON.stringify(payload.messages)).not.toContain('"cache_control":');
 	});
 
 	it("anchors Anthropic cache_control on the trailing tool result during a tool loop", async () => {
@@ -1083,9 +1094,10 @@ describe("anthropic cache control for OpenAI-compatible chat completions", () =>
 			provider: sonnet.provider,
 			model: sonnet.id,
 		});
-		const payload = await capturePayload(sonnet, {
+		const context = {
 			messages: [user("cache me"), call, toolResult("call_read", "Read image", { toolName: "read" })],
-		});
+		};
+		const payload = await capturePayload(sonnet, context);
 		const [first, assistant, tool] = payload.messages;
 		// Empty tool-call content stays a string: a cache_control'd empty text part is rejected.
 		expect(assistant?.content).toBe("");
@@ -1094,6 +1106,12 @@ describe("anthropic cache control for OpenAI-compatible chat completions", () =>
 			role: "tool",
 			content: [{ type: "text", text: "Read image", cache_control: { type: "ephemeral" } }],
 		});
+		expect(JSON.stringify(payload.messages).match(/"cache_control":/g)).toHaveLength(1);
+
+		const uncached = await capturePayload(sonnet, context, { cacheRetention: "none" });
+		expect(uncached.messages[1]?.content).toBe("");
+		expect(uncached.messages[2]?.content).toBe("Read image");
+		expect(JSON.stringify(uncached.messages)).not.toContain('"cache_control":');
 	});
 
 	it("does not infer Anthropic cache_control for custom Claude ids without compat", async () => {

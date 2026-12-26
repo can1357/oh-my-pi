@@ -51,6 +51,7 @@ import {
 	cfgProvidersWebKeyless,
 	cfgProvidersWebSearchProviderChoice,
 	cfgProvidersWebSearchTimeoutSeconds,
+	configuredCacheRetention,
 } from "../../session/settings";
 
 /** Web search tool parameters schema */
@@ -459,6 +460,7 @@ async function executeSearch(
 
 			const sentAt = Date.now();
 			const searchParams: SearchParams = {
+				cacheRetention: configuredCacheRetention(activeSettings),
 				query: params.query,
 				parsedQuery,
 				limit: params.limit,

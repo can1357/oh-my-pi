@@ -2631,7 +2631,7 @@ function buildParams(
 				.map(tool => tool.function)
 		: [];
 	const messages = convertMessages(model, context, compat, emittedTools);
-	maybeAddAnthropicCacheControl(compat, messages);
+	if (cacheRetention !== "none") maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
 		field: compat.maxTokensField,

@@ -15,6 +15,7 @@ import {
 	type FetchImpl,
 	type Model,
 	resolveAnthropicMetadataUserId,
+	resolveCacheRetention,
 	stripClaudeToolPrefix,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
@@ -108,6 +109,7 @@ function planQuery(rawQuery: string, parsed: StructuredQuery): AnthropicQueryPla
 function buildSystemBlocks(
 	isOAuth: boolean,
 	injectClaudeCodeInstruction: boolean,
+	dropCacheControl: boolean,
 	systemPrompt?: string,
 ): AnthropicSystemBlock[] | undefined {
 	// Match the streaming path: the CC billing header + system instruction are
@@ -119,6 +121,7 @@ function buildSystemBlocks(
 
 	return buildAnthropicSystemBlocks(systemPrompt ? [systemPrompt] : undefined, {
 		includeClaudeCodeInstruction: includeClaudeCode,
+		dropCacheControl,
 		extraInstructions,
 	});
 }
@@ -231,6 +234,7 @@ async function callSearch(
 	endpoint: AnthropicSearchEndpoint,
 	model: Model<Api>,
 	plan: AnthropicQueryPlan,
+	dropCacheControl: boolean,
 	metadataUserId?: string,
 	systemPrompt?: string,
 	maxTokens?: number,
@@ -243,7 +247,12 @@ async function callSearch(
 		model.compat === undefined ||
 		!("injectClaudeCodeInstruction" in model.compat) ||
 		model.compat.injectClaudeCodeInstruction !== false;
-	const systemBlocks = buildSystemBlocks(endpoint.isOAuth, injectClaudeCodeInstruction, systemPrompt);
+	const systemBlocks = buildSystemBlocks(
+		endpoint.isOAuth,
+		injectClaudeCodeInstruction,
+		dropCacheControl,
+		systemPrompt,
+	);
 
 	const body: Record<string, unknown> = {
 		model: model.id,
@@ -486,6 +495,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				endpoint,
 				params.model,
 				plan,
+				resolveCacheRetention(params.cacheRetention) === "none",
 				metadataUserId,
 				params.systemPrompt,
 				params.maxOutputTokens,

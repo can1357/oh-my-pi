@@ -475,6 +475,22 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(cacheAt(payload.messages?.[0]?.content)).toEqual(H1);
 	});
 
+	it("preserves OAuth billing and identity without cache markers when caching is disabled", async () => {
+		const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] }, { cacheRetention: "none" });
+		expect(payload.system).toHaveLength(2);
+		expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
+		expect(payload.system?.[0]?.cache_control).toBeUndefined();
+		expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
+		expect(JSON.stringify(payload.messages)).not.toContain('"cache_control":');
+	});
+
+	it("omits OAuth cache markers across caller instructions, tools and messages when disabled", async () => {
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [LOOKUP] }, "Use the tool"), {
+			cacheRetention: "none",
+		});
+		expect(JSON.stringify(payload)).not.toContain('"cache_control":');
+	});
+
 	it("caches tool-result-only user messages in OAuth request payloads", async () => {
 		const payload = await capture(
 			ANTHROPIC_MODEL,

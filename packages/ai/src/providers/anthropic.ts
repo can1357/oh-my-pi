@@ -4300,7 +4300,7 @@ function buildParams(
 			: "",
 		claudeCodeTurn,
 		cacheControl,
-		dropCacheControl,
+		dropCacheControl: dropCacheControl || !cacheControl,
 	});
 
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.

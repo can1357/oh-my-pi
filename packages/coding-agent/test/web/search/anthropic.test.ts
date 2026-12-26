@@ -116,6 +116,12 @@ function respond(body: Record<string, unknown>, id = "claude-haiku-4-5") {
 }
 
 describe("Anthropic search session headers", () => {
+	it("keeps the OAuth fingerprint without cache markers when caching is disabled", async () => {
+		const fx = fixture({ key: "sk-ant-oat-fake-oauth-token" });
+		const { body } = await request(fx, { cacheRetention: "none" });
+		expect(JSON.stringify(body?.system)).toContain("x-anthropic-billing-header:");
+		expect(JSON.stringify(body)).not.toContain('"cache_control":');
+	});
 	// Copilot's `/v1/messages` proxy answers with a `msg_blocked` placeholder
 	// unless the Copilot CLI's session header is present (#20678).
 	it("reaches GitHub Copilot-hosted Claude like streaming Messages does", async () => {
