@@ -24,6 +24,7 @@
 - A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
 - A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
+- Fixed composer predictions on Claude models with per-message effort re-billing much of the conversation as uncached input in sessions of 30 or more user turns ([#24491](https://github.com/can1357/oh-my-pi/issues/24491))
 
 ## [19.8.13] - 2026-12-24
 
