@@ -18,7 +18,6 @@ import { type ReadArgs, registerReadScheme } from "./read";
 
 /** A background job as proc reads report it. */
 export interface ProcJob {
-	readonly waiting?: string;
 	readonly id: string;
 	readonly type: string;
 	readonly status: "running" | "completed" | "failed" | "cancelled";
@@ -45,7 +44,6 @@ export interface ProcService {
 
 /** A sub-agent as proc reads report it. */
 export interface ProcAgent {
-	readonly waiting?: string;
 	readonly id: string;
 	readonly live?: boolean;
 	readonly ageMs: number;
@@ -137,8 +135,7 @@ export function serviceFacts(service: ServiceView, now: number): string[] {
 
 /** A job's name: its intent, else its label. */
 export function jobLabel(job: ProcJob): string {
-	const label = job.intent ? toolIntentLabel(job.intent) : job.label;
-	return job.waiting ? `${job.waiting} · ${label}` : label;
+	return job.intent ? toolIntentLabel(job.intent) : job.label;
 }
 
 /** Tabs expanded, carriage returns dropped. */
@@ -299,7 +296,6 @@ function resultView(result: ToolResult<{ proc?: ProcReadDetails }>, now: number,
 				{agents.map(agent => (
 					<item
 						key={`agent:${agent.id}`}
-						detail={agent.waiting ? [{ s: "muted", t: safeText(agent.waiting) }] : undefined}
 						label={[
 							{ s: agent.live ? "accent" : "warning", t: "agent" },
 							{ t: " " },
