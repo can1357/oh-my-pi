@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { mkdir, symlink } from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -404,6 +405,44 @@ describe("AgentSession memory backend lifecycle", () => {
 		const rebuilt = getMnemopiSessionState(current);
 		expect(rebuilt).not.toBe(started);
 		expect(rebuilt?.config.recallLimit).toBe(2);
+	});
+
+	it("skips Mnemopi in excluded directories and restores it outside the subtree", async () => {
+		const root = tempDir.join("scratch");
+		const child = tempDir.join("alias", "worker");
+		await mkdir(path.join(root, "worker"), { recursive: true });
+		await symlink(root, tempDir.join("alias"), "junction");
+		const sibling = tempDir.join("scratch-project");
+		const dbPath = tempDir.join("memory.db");
+		const agentDir = tempDir.join("agent");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			Bun.YAML.stringify({
+				memory: { backend: "mnemopi" },
+				mnemopi: { ...MNEMOPI, dbPath, excludedDirectories: [root] },
+			}),
+		);
+		settings = await Settings.loadIsolated({ cwd: child, agentDir });
+		const current = createSession(builtinMemoryTools(child));
+		current.sessionManager.setCwdWithoutRelocation(child);
+		await current.applyMemoryBackend();
+		expect(await Bun.file(dbPath).exists()).toBe(false);
+		expect(getMnemopiSessionState(current)).toBeUndefined();
+		expect(current.getAllToolNames()).not.toContain("recall");
+
+		for (const cwd of [sibling, root]) {
+			const before = await memoryBeforeCwdMove(current);
+			current.sessionManager.setCwdWithoutRelocation(cwd);
+			await settings.reloadForCwd(cwd);
+			await rebindMemoryBackendForCwd(current, before);
+			if (cwd === sibling) {
+				expect(getMnemopiSessionState(current)?.memory.dbPath).toBe(dbPath);
+				expect(current.getActiveToolNames()).toContain("recall");
+			} else {
+				expect(getMnemopiSessionState(current)).toBeUndefined();
+				expect(current.getAllToolNames()).not.toContain("recall");
+			}
+		}
 	});
 
 	it("switches runtime state, memory tools, and prompt in one apply", async () => {

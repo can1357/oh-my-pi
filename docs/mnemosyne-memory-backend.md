@@ -18,6 +18,14 @@ mnemopi:
    scoping: per-project-tagged
 ```
 
+To skip Mnemopi in disposable workspaces, set `mnemopi.excludedDirectories`
+to a list of directory paths, for example `["~/scratch/workers", "/tmp/evals"]`.
+The default is `[]`. A directory and its descendants match by path component,
+so `/tmp/evals-other` still uses memory. Paths match by name or through
+symlinks after expanding `~`. In a matching working directory
+the effective backend is `off` for all Mnemopi scoping modes. No bank is
+opened or created, and existing banks are left intact.
+
 With this backend enabled, the coding agent:
 
 1. Opens one or more local Mnemopi SQLite databases according to the configured bank scoping.

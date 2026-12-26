@@ -28,6 +28,7 @@ import {
 	isRecord,
 	logger,
 	MAIN_CONFIG_FILENAMES,
+	pathIsWithin,
 	pathIsWithinLexical,
 	procmgr,
 } from "@oh-my-pi/pi-utils";
@@ -66,6 +67,8 @@ import {
 	hasSessionModelPresetEdits,
 	type SessionModelPreset,
 } from "./model-settings";
+import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgMnemopiExcludedDirectories } from "../mnemopi/settings";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
@@ -728,6 +731,18 @@ function resolvePathScopedObjects(
 function configuredValue(merged: RawSettings, setting: AnySetting, cwd: string): unknown {
 	const value = getByPath(merged, setting.segments);
 	if (value === undefined || value === null) return undefined;
+	// Resolve before startup so tools, the prompt and cwd moves all see the same backend.
+	if (setting === cfgMemoryBackend && value === "mnemopi") {
+		const excluded = getByPath(merged, cfgMnemopiExcludedDirectories.segments);
+		if (Array.isArray(excluded)) {
+			for (const dir of excluded) {
+				if (typeof dir !== "string" || !dir.trim()) continue;
+				const root = normalizePathPrefix(dir);
+				// The launcher can canonicalize the cwd (e.g. /private/tmp to /tmp on macOS).
+				if (pathIsWithinLexical(root, cwd) || pathIsWithin(root, cwd, { throughMissing: true })) return "off";
+			}
+		}
+	}
 	return resolvePathScopedArray(setting, value, cwd) ?? value;
 }
 
