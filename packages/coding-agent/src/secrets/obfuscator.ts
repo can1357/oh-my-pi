@@ -27,11 +27,12 @@ import {
 	deobfuscateGeneratedPlaceholderRanges,
 	extendPastAdjacentPlaceholders,
 	firstOutsidePlaceholderRange,
+	firstPlaceholderRangeEndingAfter,
+	isContainedByPlaceholderRange,
 	mapReplaceRegexMatch,
 	outsidePlaceholderRangesAnyIndependentlyMatch,
 	placeholderInnerText,
 	redactWithFixedReplacementOutsidePlaceholders,
-	replaceRange,
 	textOutsidePlaceholderRanges,
 	trailingOutsidePreservedPlaceholderChunk,
 	transformOutsidePlaceholdersTracked,
@@ -1130,21 +1131,32 @@ export class SecretObfuscator {
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(result, entry.regex, entry.mode, origin, entry.replacement);
 
+			const sequential = hasOverlappingMatches(matches);
+			let edits: TrackedEdit[] | undefined;
 			for (const match of matches) {
 				if (entry.mode === "replace") {
 					if (match.preserveGeneratedPlaceholders) {
 						if (this.#keepsPreservedPlaceholderMatch(match, origin, entry)) continue;
 						let replaceEnd = match.end;
 						let span = result.slice(match.start, replaceEnd);
+						let spanOrigin = origin.slice(match.start, replaceEnd);
+						let consumeCount = 0;
+						let partialTrim = 0;
 						if (entry.replacement !== undefined) {
 							const trailingChunk = trailingOutsidePreservedPlaceholderChunk(span, placeholder =>
 								this.#isGeneratedPlaceholder(placeholder),
 							);
 							if (trailingChunk.length > 0 && entry.replacement.startsWith(trailingChunk)) {
 								const trailingSuffix = entry.replacement.slice(trailingChunk.length);
-								if (trailingSuffix.length > 0 && result.slice(replaceEnd).startsWith(trailingSuffix)) {
-									replaceEnd += trailingSuffix.length;
-									span = result.slice(match.start, replaceEnd);
+								if (trailingSuffix.length > 0) {
+									const tail = matchTrailingSuffix(result, origin, edits, replaceEnd, trailingSuffix);
+									if (tail !== undefined) {
+										span += trailingSuffix;
+										spanOrigin += tail.origin;
+										replaceEnd = tail.end;
+										consumeCount = tail.consumeCount;
+										partialTrim = tail.partialTrim;
+									}
 								}
 							}
 						}
@@ -1159,21 +1171,32 @@ export class SecretObfuscator {
 						// whole redacted span "I" would relabel a same-call-fresh ("F")
 						// placeholder as prior-call, wrongly triggering the spillover-skip
 						// above for a LATER regex entry over content this call just redacted.
-						const redacted = this.#redactAroundPreservedPlaceholders(
-							span,
-							origin.slice(match.start, replaceEnd),
-							entry,
-							match,
-						);
-						result = replaceRange(result, match.start, replaceEnd, redacted.text);
-						origin = replaceRange(origin, match.start, replaceEnd, redacted.origin);
+						const redacted = this.#redactAroundPreservedPlaceholders(span, spanOrigin, entry, match);
+						if (sequential) {
+							result = replaceRange(result, match.start, replaceEnd, redacted.text);
+							origin = replaceRange(origin, match.start, replaceEnd, redacted.origin);
+						} else {
+							edits ??= [];
+							consumePendingTail(edits, consumeCount, partialTrim);
+							edits.push({ start: match.start, end: replaceEnd, text: redacted.text, origin: redacted.origin });
+						}
 					} else {
 						const replacement = entry.replacement ?? match.defaultReplacement;
 						if (replacement === undefined) {
 							throw new Error("regex replace match missing a generated replacement");
 						}
-						result = replaceRange(result, match.start, match.end, replacement);
-						origin = replaceRange(origin, match.start, match.end, "I".repeat(replacement.length));
+						const replacementOrigin = "I".repeat(replacement.length);
+						if (sequential) {
+							result = replaceRange(result, match.start, match.end, replacement);
+							origin = replaceRange(origin, match.start, match.end, replacementOrigin);
+						} else {
+							(edits ??= []).push({
+								start: match.start,
+								end: match.end,
+								text: replacement,
+								origin: replacementOrigin,
+							});
+						}
 					}
 				} else {
 					if (match.scanMatchLength < MIN_OBFUSCATE_SECRET_LEN) {
@@ -1204,8 +1227,17 @@ export class SecretObfuscator {
 						const span = result.slice(match.start, match.end);
 						const spanOrigin = origin.slice(match.start, match.end);
 						const obfuscated = this.#obfuscateOutsidePlaceholdersTracked(span, spanOrigin, entry.friendlyName);
-						result = replaceRange(result, match.start, match.end, obfuscated.text);
-						origin = replaceRange(origin, match.start, match.end, obfuscated.origin);
+						if (sequential) {
+							result = replaceRange(result, match.start, match.end, obfuscated.text);
+							origin = replaceRange(origin, match.start, match.end, obfuscated.origin);
+						} else {
+							(edits ??= []).push({
+								start: match.start,
+								end: match.end,
+								text: obfuscated.text,
+								origin: obfuscated.origin,
+							});
+						}
 						continue;
 					}
 					const placeholder = this.#placeholderForRegexChunk(
@@ -1213,9 +1245,22 @@ export class SecretObfuscator {
 						entry.friendlyName,
 						match.recursive,
 					);
-					result = replaceRange(result, match.start, match.end, placeholder);
-					origin = replaceRange(origin, match.start, match.end, "F".repeat(placeholder.length));
+					const placeholderOrigin = "F".repeat(placeholder.length);
+					if (sequential) {
+						result = replaceRange(result, match.start, match.end, placeholder);
+						origin = replaceRange(origin, match.start, match.end, placeholderOrigin);
+					} else {
+						(edits ??= []).push({
+							start: match.start,
+							end: match.end,
+							text: placeholder,
+							origin: placeholderOrigin,
+						});
+					}
 				}
+			}
+			if (edits !== undefined) {
+				({ text: result, origin } = applyTrackedEditsReverse(result, origin, edits));
 			}
 			if (entry.mode === "replace") {
 				for (const secretValue of this.#collectRegexSecretValues(result)) {
@@ -1446,6 +1491,8 @@ export class SecretObfuscator {
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(result, entry.regex, entry.mode, currentOrigin, entry.replacement);
 			entry.regex.lastIndex = 0;
+			const sequential = hasOverlappingMatches(matches);
+			let edits: TrackedEdit[] | undefined;
 			for (const match of matches) {
 				if (!match.preserveGeneratedPlaceholders) continue;
 				if (this.#keepsPreservedPlaceholderMatch(match, currentOrigin, entry)) continue;
@@ -1457,8 +1504,20 @@ export class SecretObfuscator {
 					match,
 				);
 				if (redacted.text === span) continue;
-				result = replaceRange(result, match.start, match.end, redacted.text);
-				currentOrigin = replaceRange(currentOrigin, match.start, match.end, redacted.origin);
+				if (sequential) {
+					result = replaceRange(result, match.start, match.end, redacted.text);
+					currentOrigin = replaceRange(currentOrigin, match.start, match.end, redacted.origin);
+				} else {
+					(edits ??= []).push({
+						start: match.start,
+						end: match.end,
+						text: redacted.text,
+						origin: redacted.origin,
+					});
+				}
+			}
+			if (edits !== undefined) {
+				({ text: result, origin: currentOrigin } = applyTrackedEditsReverse(result, currentOrigin, edits));
 			}
 		}
 		return { text: result, origin: currentOrigin };
@@ -1786,14 +1845,33 @@ export class SecretObfuscator {
 			);
 			entry.regex.lastIndex = 0;
 			if (matches.length === 0) continue;
-			for (const match of [...matches].sort((a, b) => b.start - a.start)) {
+			const sequential = hasOverlappingMatches(matches);
+			let edits: TrackedEdit[] | undefined;
+			for (const match of matches) {
 				const replacement = entry.replacement ?? match.defaultReplacement;
 				if (replacement === undefined) continue;
 				for (const secretValue of this.#collectRegexSecretValues(replacement)) {
 					values.add(secretValue);
 				}
-				simulated = replaceRange(simulated, match.start, match.end, replacement);
-				simulatedOrigin = replaceRange(simulatedOrigin, match.start, match.end, "I".repeat(replacement.length));
+				const replacementOrigin = "I".repeat(replacement.length);
+				if (sequential) {
+					simulated = replaceRange(simulated, match.start, match.end, replacement);
+					simulatedOrigin = replaceRange(simulatedOrigin, match.start, match.end, replacementOrigin);
+				} else {
+					(edits ??= []).push({
+						start: match.start,
+						end: match.end,
+						text: replacement,
+						origin: replacementOrigin,
+					});
+				}
+			}
+			if (edits !== undefined) {
+				({ text: simulated, origin: simulatedOrigin } = applyTrackedEditsReverse(
+					simulated,
+					simulatedOrigin,
+					edits,
+				));
 			}
 			for (const secretValue of this.#collectRegexSecretValues(simulated)) {
 				values.add(secretValue);
@@ -2148,9 +2226,19 @@ export class SecretObfuscator {
 			// raw bytes surround it, they still need redaction; branch-specific
 			// replacement below keeps prior placeholders while covering the
 			// non-placeholder chunks.
-			const overlapsInputPlaceholder = knownPlaceholderRanges.some(
-				range => start < range.end && end > range.start && origin[range.start] === "I",
-			);
+			let overlapsInputPlaceholder = false;
+			for (
+				let i = firstPlaceholderRangeEndingAfter(knownPlaceholderRanges, start);
+				i < knownPlaceholderRanges.length;
+				i++
+			) {
+				const range = knownPlaceholderRanges[i]!;
+				if (range.start >= end) break;
+				if (origin[range.start] === "I") {
+					overlapsInputPlaceholder = true;
+					break;
+				}
+			}
 			preserveInputPlaceholders = overlapsInputPlaceholder;
 			if (overlapsInputPlaceholder) {
 				const firstOutside = firstOutsidePlaceholderRange(start, end, knownPlaceholderRanges);
@@ -2167,8 +2255,7 @@ export class SecretObfuscator {
 					}
 				}
 				inputPlaceholderOutside = textOutsidePlaceholderRanges(text, start, end, knownPlaceholderRanges);
-				inputPlaceholderOutsideStart =
-					firstOutsidePlaceholderRange(start, end, knownPlaceholderRanges)?.start ?? -1;
+				inputPlaceholderOutsideStart = firstOutside?.start ?? -1;
 				inputPlaceholderOutsideChunkCount = countOutsidePlaceholderRanges(start, end, knownPlaceholderRanges);
 				if (inputPlaceholderOutside.length === 0) continue;
 				const resumeIndex = regex.lastIndex;
@@ -2211,9 +2298,7 @@ export class SecretObfuscator {
 				canonicalValue = scanMatchValue;
 				recursive = mapped.recursive;
 			} else {
-				const overlappingRanges = knownPlaceholderRanges.filter(range => start < range.end && end > range.start);
-				const containedByPlaceholder = overlappingRanges.some(range => start >= range.start && end <= range.end);
-				if (containedByPlaceholder) {
+				if (isContainedByPlaceholderRange(start, end, knownPlaceholderRanges)) {
 					continue;
 				}
 				const canonical = deobfuscateGeneratedPlaceholderRanges(
@@ -2257,4 +2342,122 @@ export class SecretObfuscator {
 		}
 		return matches.reverse();
 	}
+}
+
+interface TrackedEdit {
+	start: number;
+	end: number;
+	text: string;
+	origin: string;
+}
+
+interface TrailingSuffixMatch {
+	end: number;
+	origin: string;
+	consumeCount: number;
+	partialTrim: number;
+}
+
+/**
+ * Check whether the pending post-edit text at `start` begins with `suffix`, reading
+ * directly from already-queued descending edits only when `suffix` reaches into them.
+ */
+function matchTrailingSuffix(
+	text: string,
+	origin: string,
+	edits: ReadonlyArray<TrackedEdit> | undefined,
+	start: number,
+	suffix: string,
+): TrailingSuffixMatch | undefined {
+	if (edits === undefined || edits.length === 0 || start + suffix.length <= edits[edits.length - 1]!.start) {
+		if (!text.startsWith(suffix, start)) return undefined;
+		return {
+			end: start + suffix.length,
+			origin: origin.slice(start, start + suffix.length),
+			consumeCount: 0,
+			partialTrim: 0,
+		};
+	}
+	let pos = start;
+	let remaining = suffix.length;
+	let idx = edits.length - 1;
+	let matchedOrigin = "";
+	let consumeCount = 0;
+	while (remaining > 0) {
+		if (idx < 0 || pos < edits[idx]!.start) {
+			const stop = idx < 0 ? text.length : edits[idx]!.start;
+			const take = Math.min(remaining, stop - pos);
+			if (take <= 0) return undefined;
+			const offset = suffix.length - remaining;
+			if (!text.startsWith(suffix.slice(offset, offset + take), pos)) return undefined;
+			matchedOrigin += origin.slice(pos, pos + take);
+			pos += take;
+			remaining -= take;
+		} else {
+			const edit = edits[idx]!;
+			const take = Math.min(remaining, edit.text.length);
+			const offset = suffix.length - remaining;
+			if (take > 0 && !edit.text.startsWith(suffix.slice(offset, offset + take))) return undefined;
+			matchedOrigin += edit.origin.slice(0, take);
+			remaining -= take;
+			if (take < edit.text.length) {
+				// Stopped partway through `edit`: drop `take` chars from its front
+				// and end the new edit at `edit.start` so assembly continues cleanly
+				// with the untrimmed remainder of `edit`.
+				return { end: edit.start, origin: matchedOrigin, consumeCount, partialTrim: take };
+			}
+			consumeCount++;
+			pos = edit.end;
+			idx--;
+		}
+	}
+	return { end: pos, origin: matchedOrigin, consumeCount, partialTrim: 0 };
+}
+
+function consumePendingTail(edits: TrackedEdit[], consumeCount: number, partialTrim: number): void {
+	if (consumeCount > 0) edits.length -= consumeCount;
+	if (partialTrim > 0) {
+		const partial = edits[edits.length - 1]!;
+		partial.text = partial.text.slice(partialTrim);
+		partial.origin = partial.origin.slice(partialTrim);
+	}
+}
+
+/**
+ * Whether descending-by-start matches overlap (or are out of order), in which case
+ * sequential right-to-left splicing is required to preserve pre-batch semantics.
+ */
+function hasOverlappingMatches(matches: ReadonlyArray<{ start: number; end: number }>): boolean {
+	for (let i = 1; i < matches.length; i++) {
+		if (matches[i]!.end > matches[i - 1]!.start) return true;
+	}
+	return false;
+}
+
+function replaceRange(text: string, start: number, end: number, replacement: string): string {
+	return text.slice(0, start) + replacement + text.slice(end);
+}
+
+/**
+ * Apply disjoint edits ordered descending by `start` to `text` and `origin`
+ * in a single forward pass.
+ */
+function applyTrackedEditsReverse(
+	text: string,
+	origin: string,
+	edits: ReadonlyArray<TrackedEdit>,
+): { text: string; origin: string } {
+	if (edits.length === 0) return { text, origin };
+	const textParts: string[] = [];
+	const originParts: string[] = [];
+	let cursor = 0;
+	for (let i = edits.length - 1; i >= 0; i--) {
+		const edit = edits[i]!;
+		textParts.push(text.slice(cursor, edit.start), edit.text);
+		originParts.push(origin.slice(cursor, edit.start), edit.origin);
+		cursor = edit.end;
+	}
+	textParts.push(text.slice(cursor));
+	originParts.push(origin.slice(cursor));
+	return { text: textParts.join(""), origin: originParts.join("") };
 }
