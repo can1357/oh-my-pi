@@ -191,6 +191,10 @@ describe("fitOutputTokensToContextWindow", () => {
 		);
 	});
 
+	test("never raises a cap the caller set below the floor", () => {
+		expect(fitOutputTokensToContextWindow(deepseek, promptOf(999_000), 300, tokenizer).maxTokens).toBe(300);
+	});
+
 	test("leaves the cap alone on hosts that stop generation at the window", () => {
 		// Claude 4.5+ on the Claude API ends at the window with
 		// `model_context_window_exceeded` instead of a 400, so fitting only
