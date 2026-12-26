@@ -31,6 +31,11 @@ const server = Bun.serve({
 				{ headers: { "content-type": "text/html" } },
 			);
 		}
+		if (pathname === "/unstyled") {
+			return new Response(`<!doctype html><link rel="stylesheet" href="/never-ends"><p>Unstyled</p>`, {
+				headers: { "content-type": "text/html" },
+			});
+		}
 		if (pathname === "/stuck-frame") {
 			return new Response(`<!doctype html><title>stuck</title><iframe src="/never-ends"></iframe>`, {
 				headers: { "content-type": "text/html" },
@@ -173,6 +178,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await tab.run(loads)).toBe(before + 1);
 		expect(await tab.call("pushState", url("spa"))).toBe(url("spa"));
 		expect(await tab.run(loads)).toBe(before + 1);
+	}, 30_000);
+
+	test("takes a screenshot of a page whose stylesheet never arrives", async () => {
+		const tab = await open("unstyled", "one");
+		await tab.call("goto", url("unstyled"), { waitUntil: "domcontentloaded" });
+		expect(await tab.call("screenshot", { silent: true })).toEqual(expect.any(String));
+		expect(await tab.call("text")).toBe("Unstyled");
+		await tab.call("goto", url("one"));
+		expect(await tab.call("screenshot", { silent: true })).toEqual(expect.any(String));
 	}, 30_000);
 
 	test("navigates while a child frame never finishes loading", async () => {

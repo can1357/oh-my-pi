@@ -444,6 +444,8 @@ export async function emitScreenshot(
 const RENDER_FRAME_WAIT_MS = 1_500;
 /** How long a capture of a stalled renderer may take before it fails with a named error. */
 const STALLED_CAPTURE_MS = 5_000;
+/** How long of that a page that has painted nothing yet may go on loading, leaving the rest to draw and capture it. */
+const UNPAINTED_LOAD_MS = 4_000;
 
 /**
  * Let pending style and layout changes paint before a capture. A hidden page (a
@@ -483,14 +485,36 @@ async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined): 
 }
 
 /**
+ * Stop the load of a page that has painted nothing yet: a stylesheet in its head that never arrives keeps
+ * Chromium from drawing it at all. False when it had painted or finished loading, so something else is wrong.
+ */
+async function stopLoadBeforeFirstPaint(page: Page, signal: AbortSignal | undefined): Promise<boolean> {
+	return await untilAborted(signal, () =>
+		page.evaluate(() => {
+			const pageGlobal = globalThis as unknown as {
+				document: { readyState: string };
+				performance: { getEntriesByType(type: string): unknown[] };
+				stop(): void;
+			};
+			if (pageGlobal.document.readyState === "complete") return false;
+			if (pageGlobal.performance.getEntriesByType("paint").length > 0) return false;
+			pageGlobal.stop();
+			return true;
+		}),
+	);
+}
+
+/**
  * Capture once the page has drawn a frame. A renderer that drew none gets a capture
  * from the view (`fromSurface: false`), which needs no new frame, bounded so a dead
- * compositor fails fast with a named error instead of the op timeout.
+ * compositor fails fast with a named error instead of the op timeout. When the page's
+ * own load is what keeps it from drawing, that load is stopped, which `notice` tells.
  */
 async function captureAfterFrame(
 	page: Page,
 	signal: AbortSignal | undefined,
 	capture: (fromSurface: boolean | undefined) => Promise<Uint8Array>,
+	notice: ((text: string) => void) | undefined,
 ): Promise<Uint8Array> {
 	if (await waitForRenderFrame(page, signal)) return await untilAborted(signal, () => capture(undefined));
 	logger.debug("Browser screenshot: page drew no animation frame; capturing from the view");
@@ -504,10 +528,21 @@ async function captureAfterFrame(
 			),
 		STALLED_CAPTURE_MS,
 	);
+	let stopping: Promise<boolean> | undefined;
+	const unpainted = setTimeout(() => {
+		stopping = stopLoadBeforeFirstPaint(page, signal).catch(() => false);
+	}, UNPAINTED_LOAD_MS);
 	try {
-		return await untilAborted(signal, () => Promise.race([capture(false), stalled]));
+		const captured = await untilAborted(signal, () => Promise.race([capture(false), stalled]));
+		if (await stopping) {
+			notice?.(
+				"The page had drawn nothing because it was still loading, so its load was stopped to take the screenshot.",
+			);
+		}
+		return captured;
 	} finally {
 		clearTimeout(timer);
+		clearTimeout(unpainted);
 	}
 }
 
@@ -556,6 +591,7 @@ export async function captureScreenshotBuffer(
 	signal: AbortSignal | undefined,
 	resolveSelector: (selector: string) => Promise<ElementHandle | null>,
 	format: ScreenshotFormat = opts.format ?? "png",
+	notice?: (text: string) => void,
 ): Promise<Uint8Array> {
 	const quality = format === "png" ? undefined : screenshotQuality({ ...opts, format });
 	if (opts.selector) {
@@ -570,16 +606,29 @@ export async function captureScreenshotBuffer(
 					target.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 				}),
 			).catch(() => undefined);
-			return await captureAfterFrame(page, signal, fromSurface => {
-				const shotOptions: ElementScreenshotOptions = { type: format, quality, scrollIntoView: false, fromSurface };
-				return handle.screenshot(shotOptions);
-			});
+			return await captureAfterFrame(
+				page,
+				signal,
+				fromSurface => {
+					const shotOptions: ElementScreenshotOptions = {
+						type: format,
+						quality,
+						scrollIntoView: false,
+						fromSurface,
+					};
+					return handle.screenshot(shotOptions);
+				},
+				notice,
+			);
 		} finally {
 			await handle.dispose().catch(() => undefined);
 		}
 	}
-	return await captureAfterFrame(page, signal, fromSurface =>
-		page.screenshot({ type: format, quality, fullPage: opts.fullPage ?? false, fromSurface }),
+	return await captureAfterFrame(
+		page,
+		signal,
+		fromSurface => page.screenshot({ type: format, quality, fullPage: opts.fullPage ?? false, fromSurface }),
+		notice,
 	);
 }
 
