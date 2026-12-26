@@ -392,6 +392,30 @@ describe("GitHub command runner", () => {
 		expect(error).toBeInstanceOf(Error);
 		expect((error as Error).message).toBe(expected);
 	});
+
+	const eof = 'Post "https://api.github.com/graphql": unexpected EOF';
+	const handshake = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout';
+	const lookup = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: i/o timeout';
+	const notFound = "gh: Not Found (HTTP 404)";
+	it.each([
+		["repeats a JSON read whose connection closed", "json", [eof], 2, undefined],
+		["repeats a JSON read whose TLS handshake timed out", "json", [handshake], 2, undefined],
+		["repeats a JSON read whose connection was reset", "json", ["read: connection reset by peer"], 2, undefined],
+		["repeats a JSON read that never connected", "json", ["dial tcp 192.0.2.1:443: i/o timeout"], 2, undefined],
+		["reports the second connection failure", "json", [eof, handshake], 2, handshake],
+		["does not repeat a JSON read GitHub answered", "json", [notFound], 1, notFound],
+		["does not repeat a failed name lookup", "json", [lookup], 1, lookup],
+		["does not repeat a text command, which may have written", "text", [eof], 1, eof],
+	] as const)("%s", async (_label, method, failures, attempts, error) => {
+		const run = vi.spyOn(github, "run").mockResolvedValue({ exitCode: 0, stdout: '{"number":42}', stderr: "" });
+		for (const stderr of failures) run.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr });
+		const outcome = await github[method]("/tmp", ["issue", "view", "42"]).then(
+			value => ({ value }),
+			(caught: Error) => ({ error: caught.message }),
+		);
+		expect(outcome).toEqual(error ? { error } : { value: { number: 42 } });
+		expect(run).toHaveBeenCalledTimes(attempts);
+	});
 });
 
 describe("github tool", () => {

@@ -98,9 +98,19 @@ export const github = {
 		return runForgeCli(GH_SPEC, cwd, args, signal, options?.trimOutput !== false);
 	},
 
-	/** Run `gh` and parse stdout as JSON. Throws on non-zero exit or invalid JSON. */
+	/**
+	 * Run `gh` and parse stdout as JSON. Throws on non-zero exit or invalid JSON. Callers only read, so a
+	 * connection that dropped or never opened is tried once more.
+	 */
 	async json<T>(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<T> {
-		const result = await github.run(cwd, args, signal, options);
+		let result = await github.run(cwd, args, signal, options);
+		if (
+			result.exitCode !== 0 &&
+			/(?:unexpected EOF|TLS handshake timeout|connection reset by peer|i\/o timeout)\s*$/.test(result.stderr) &&
+			!/(?:^|: )lookup /m.test(result.stderr)
+		) {
+			result = await github.run(cwd, args, signal, options);
+		}
 		if (result.exitCode !== 0) {
 			throw new ToolError(formatGhJsonFailure(args, result.stdout, result.stderr, options));
 		}
