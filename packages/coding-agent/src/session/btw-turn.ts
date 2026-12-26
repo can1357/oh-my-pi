@@ -2,7 +2,7 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
@@ -95,6 +95,39 @@ export function btwPromptMessage(
 	};
 }
 
+/** A topic's saved turns as messages, for turns with no record of how they ran: questions and visible answers only. */
+export function btwHistoryMessages(
+	model: Pick<Model, "api" | "provider" | "id">,
+	turns: readonly BtwHistoryTurn[],
+	flags: BtwPromptFlags,
+): Message[] {
+	const messages: Message[] = [];
+	for (const turn of turns) {
+		messages.push(btwPromptMessage(turn.question, turn.images, flags, turn.createdAt));
+		if (!turn.answer) continue;
+		// Saved BTW history contains visible text, not provider-native reasoning
+		// or replay signatures. These are context messages, not new billed turns.
+		messages.push({
+			role: "assistant",
+			content: [{ type: "text", text: turn.answer }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: turn.updatedAt,
+		});
+	}
+	return messages;
+}
+
 /**
  * Run one `/btw` question as an ephemeral turn; earlier turns of its topic are replayed as context.
  * Not `async`: returns the session's own promise so callers settle on the same tick as the turn.
@@ -118,32 +151,7 @@ export function runBtwTurn(
 ): Promise<EphemeralTurnResult> {
 	const model = session.model;
 	if (!model) throw new Error("No active model available for /btw.");
-	const history: Message[] = args.replay ? [...args.replay] : [];
-	if (!args.replay) {
-		for (const turn of args.history ?? []) {
-			history.push(btwPromptMessage(turn.question, turn.images, args, turn.createdAt));
-			if (!turn.answer) continue;
-			// Saved BTW history contains visible text, not provider-native reasoning
-			// or replay signatures. These are context messages, not new billed turns.
-			history.push({
-				role: "assistant",
-				content: [{ type: "text", text: turn.answer }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "stop",
-				timestamp: turn.updatedAt,
-			});
-		}
-	}
+	const history = args.replay ? [...args.replay] : btwHistoryMessages(model, args.history ?? [], args);
 	return session.runEphemeralTurn({
 		promptText: prompt.render(btwUserPrompt, {
 			question: args.question,
