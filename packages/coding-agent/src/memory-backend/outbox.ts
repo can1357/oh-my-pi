@@ -8,7 +8,15 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { shortenPath } from "../utils/render-utils";
-import { errorMessage, isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	isEnoent,
+	isRecord,
+	logger,
+	sanitizeText,
+	tryAcquireFileLock,
+	withFileLock,
+} from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { memoryNoticeErrorText } from "./messages";
 import { redactMemorySecrets } from "./redact";
@@ -87,7 +95,7 @@ export interface MemoryOutboxOptions<E extends MemoryOutboxEvent> {
 	/** Backend name in error messages. */
 	label: string;
 	/** Backend fields of a parsed event; `version` and `id` are checked already. */
-	isEvent: (event: E) => boolean;
+	isEvent: (event: Record<string, unknown>) => event is E & Record<string, unknown>;
 	/** Delivers one batch; map failures with {@link sendFailure}. */
 	send: (batch: E[]) => Promise<OutboxSendOutcome>;
 	/** Runs once per drain before the first send, e.g. creating the destination. */
@@ -172,7 +180,8 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 	 * Persists one snapshot (an event carrying `documentId`), replacing a pending one with the same id:
 	 * the newest snapshot supersedes a stale one.
 	 */
-	async enqueueSnapshot(event: E): Promise<SnapshotReceipt> {
+	async enqueueSnapshot(event: E & { documentId: string }): Promise<SnapshotReceipt> {
+		if (typeof event.documentId !== "string" || !event.documentId) throw new Error("Snapshot requires a document ID");
 		const [body] = await this.#publish([event], true);
 		return { id: event.id, body };
 	}
@@ -201,6 +210,12 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 	 */
 	async #publish(events: E[], replace = false): Promise<string[]> {
 		const { label } = this.#options;
+		const ids = new Set<string>();
+		for (const { id } of events) {
+			eventFile(id);
+			if (ids.has(id)) throw new Error(`${label}: duplicate outbox event ID`);
+			ids.add(id);
+		}
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		return withFileLock(path.join(this.#dir, "queue"), async () => {
 			const names = await eventFiles(this.#dir);
@@ -489,9 +504,11 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		if (published < now - EVENT_TTL_MS) return undefined;
 		try {
 			const body = await Bun.file(file).text();
-			const event = JSON.parse(body) as E;
+			const event: unknown = JSON.parse(body);
 			const valid =
+				isRecord(event) &&
 				event.version === 1 &&
+				typeof event.id === "string" &&
 				eventFile(event.id) === path.basename(file) &&
 				(event.documentId === undefined || typeof event.documentId === "string") &&
 				(event.sequence === undefined || isSequence(event.sequence)) &&
@@ -574,7 +591,7 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 	 * the shutdown deadline) waits for the next start's drain, so a flush already in flight must not
 	 * re-drain it alongside that send.
 	 */
-	persistSnapshot(event: E): Promise<SnapshotReceipt> {
+	persistSnapshot(event: E & { documentId: string }): Promise<SnapshotReceipt> {
 		return this.#box.enqueueSnapshot(event);
 	}
 
@@ -687,7 +704,9 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 }
 
 function eventFile(id: string): string {
-	return `${id}.json`;
+	const name = `${id}.json`;
+	if (typeof id !== "string" || !EVENT_FILE.test(name)) throw new Error("Invalid outbox event ID");
+	return name;
 }
 
 async function eventFiles(dir: string): Promise<string[]> {
