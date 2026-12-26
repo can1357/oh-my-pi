@@ -2725,7 +2725,13 @@ export class InputController {
 			this.restartRequest();
 			return;
 		}
-		const didRetry = await this.ctx.viewSession.retry();
+		let didRetry: boolean;
+		try {
+			didRetry = await this.ctx.viewSession.retry();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			return;
+		}
 		// Composer text is an unsent draft, not the request retry() resends.
 		if (!didRetry) {
 			this.ctx.showStatus("Nothing to retry");
@@ -2924,7 +2930,11 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			try {
+				await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			} catch (error) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			}
 			return;
 		}
 

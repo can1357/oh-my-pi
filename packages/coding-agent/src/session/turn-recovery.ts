@@ -84,6 +84,7 @@ import {
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
 	isUserAuthoredMessage,
+	isUserInterruptAbort,
 	operatorTitleText,
 } from "./messages";
 import {
@@ -114,6 +115,7 @@ import {
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { RETRY_DISCARD_CUSTOM_TYPE } from "./session-context";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
@@ -223,12 +225,14 @@ function failedTurnStart(messages: readonly AgentMessage[], tail: number): numbe
 	return index;
 }
 
-function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
+function retryableAssistantTurnEnd(
+	messages: readonly AgentMessage[],
+): { turnEnd: number; message: AssistantMessage } | undefined {
 	const turnEnd = syntheticToolResultTailStart(messages);
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
-	return turnEnd;
+	return { turnEnd, message };
 }
 /** An assistant turn cut off before any text or tool call; no provider replays it. */
 function isCutOffAssistant(message: AgentMessage): boolean {
@@ -258,7 +262,7 @@ function isSkippedToolResult(message: AgentMessage): boolean {
 
 /** Whether `messages` ends in a failed/aborted turn whose most recent activity was a tool call. */
 function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
-	const turnEnd = retryableAssistantTurnEnd(messages);
+	const turnEnd = retryableAssistantTurnEnd(messages)?.turnEnd;
 	if (turnEnd === undefined) return false;
 	// Synthetic tool results only ever trail a turn that emitted tool calls.
 	if (isSyntheticToolResultMessage(messages[turnEnd])) return true;
@@ -493,6 +497,8 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/** A {@link retry} call is still running; a second one is refused. */
+	#manualRetryPending = false;
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -4364,26 +4370,56 @@ export class TurnRecovery {
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
 	 *
+	 * Discarding a user-interrupted turn is recorded as a branch-local
+	 * {@link RETRY_DISCARD_CUSTOM_TYPE} entry, written before the continuation is
+	 * scheduled. If that write fails the retry is rolled back and the error thrown.
+	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
-		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
+		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying || this.#manualRetryPending) {
+			return false;
+		}
+		this.#manualRetryPending = true;
+		try {
+			return await this.#retryFailedTurn(prunedTerminalFailure, options);
+		} finally {
+			this.#manualRetryPending = false;
+		}
+	}
 
+	async #retryFailedTurn(
+		prunedTerminalFailure: AssistantMessage | undefined,
+		options: { replayTools?: boolean } | undefined,
+	): Promise<boolean> {
 		const replayTools = options?.replayTools !== false;
+		// Read before any yield: a tool replay waits, and an abort() meanwhile must drop the continuation.
+		const generation = this.#host.promptGeneration();
 		const messages = this.#host.agent.state.messages;
-		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
-		if (activeTurnEnd !== undefined) {
+		const failed = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
+		if (failed) {
+			const { turnEnd, message } = failed;
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
+			// Context rebuilds keep user-interrupted turns, so discarding one must be recorded. A tool
+			// replay anchored on the interrupted turn keeps it. Written before any strip or leaf move:
+			// a failed write leaves nothing to undo, and a replay that is interrupted before it appends
+			// anything reopens with the executed calls and results.
+			const discards = replayStart === undefined || turnEnd - 1 >= replayStart;
+			// Taken before the write: a prompt that arrives while it is pending must survive the strip.
+			const end = conversationEnd(messages);
+			if (discards && message.stopReason === "aborted" && isUserInterruptAbort(message)) {
+				const marker = await this.#recordRetryDiscard(message);
+				// Tree navigation during the write moved to a branch this retry must not strip.
+				if (marker && !this.#host.sessionManager.getBranchView().some(entry => entry.id === marker)) return true;
+			}
 			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(messages, replayStart);
+				await this.#stripForToolReplay(this.#host.agent.state.messages, replayStart);
 			} else {
 				// Remove the failed/aborted assistant message plus its synthetic tool
 				// results (same as auto-retry does before re-attempting), keeping the
 				// trailing context deliveries the continuation is sent with.
-				this.#host.agent.replaceMessages([
-					...messages.slice(0, activeTurnEnd - 1),
-					...messages.slice(conversationEnd(messages)),
-				]);
+				const current = this.#host.agent.state.messages;
+				this.#host.agent.replaceMessages([...current.slice(0, turnEnd - 1), ...current.slice(end)]);
 			}
 		} else if (!prunedTerminalFailure) {
 			// A restored session already dropped the failed assistant turn (and its
@@ -4400,9 +4436,21 @@ export class TurnRecovery {
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1, generation });
 
 		return true;
+	}
+	/** Append the branch-local marker that drops `message` from context; a failed write leaves no marker behind. */
+	async #recordRetryDiscard(message: AssistantMessage): Promise<string | undefined> {
+		let entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
+		if (!entry) {
+			await this.#host.waitForSessionMessagePersistence(message);
+			entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
+		}
+		if (!entry) return;
+		return this.#host.sessionManager.appendEntriesAtomically(() =>
+			this.#host.sessionManager.appendCustomEntry(RETRY_DISCARD_CUSTOM_TYPE, { entryId: entry.id }),
+		);
 	}
 	/**
 	 * Ready a bare resume of the prompt the model still owes a reply — an Esc or

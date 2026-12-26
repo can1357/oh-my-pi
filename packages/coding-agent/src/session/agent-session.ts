@@ -6327,6 +6327,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (event.type === "agent_end") {
 			this.requests.release();
+			// An interrupt after the run's last assistant `message_end` has nothing to label.
+			this.#pendingAbortErrorId = undefined;
 			// A model call the run captured but never sent leaves its head and fold as they were.
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
@@ -15513,7 +15515,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}): Promise<void> {
 		while (this.#projectMoveInput) await this.#projectMoveInput.promise;
 		const userInterrupt = isInterruptReason(options?.reason);
-		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
+		// Only a live loop emits the aborted `message_end` that consumes this id; set otherwise, it
+		// would label a later turn's abort (a TTSR discard) as the user's.
+		this.#pendingAbortErrorId =
+			userInterrupt && this.agent.state.isStreaming ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
 		// stopping it ends the wait, so the jobs it awaited fold their results into context.
