@@ -24,6 +24,11 @@
 - A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 
+### Fixed
+
+- Invalid tool-call JSON validation errors now include a truncation hint when the raw payload was cut off mid-JSON, including payloads longer than the 512-character diagnostic preview.
+- Invalid tool-call JSON validation errors now include retry guidance when the argument payload ended before completion.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

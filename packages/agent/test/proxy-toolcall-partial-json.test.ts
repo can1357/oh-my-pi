@@ -7,6 +7,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ProxyAssistantMessageEvent } from "@oh-my-pi/pi-agent-core/proxy";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { firstToolCall, runProxy, THROTTLED_LS_DELTAS, ZERO_USAGE } from "./helpers/uagent1";
 
@@ -84,4 +85,43 @@ describe("streamProxy — tool-call streaming and partialJson isolation", () => 
 			).toThrow("Tool call arguments are not valid JSON");
 		},
 	);
+
+	it.each([true, false])(
+		"preserves incomplete JSON retry guidance across deserialized terminal content (toolcall_end=%s)",
+		async withEnd => {
+			const raw = `{"path":"long.txt","content":"${"x".repeat(900)}`;
+			const serializedArgs = JSON.parse(JSON.stringify(parseToolCallArguments(raw))) as Record<string, unknown>;
+			const { result } = await runProxy([
+				...toolStart("write"),
+				delta(raw),
+				...(withEnd ? [END] : []),
+				done("write", serializedArgs),
+			]);
+			const toolCall = firstToolCall(result);
+			let message = "";
+			try {
+				validateToolArguments({ name: "write", description: "", parameters: { type: "object" } }, toolCall);
+			} catch (error) {
+				message = error instanceof Error ? error.message : String(error);
+			}
+			expect(message).toContain("Tool call arguments are not valid JSON.");
+			expect(message).toContain("ended before completion");
+			expect(message).toContain("smaller payload");
+		},
+	);
+
+	it("omits incomplete JSON retry guidance for long malformed JSON across deserialized terminal content", async () => {
+		const raw = `{"path":"long.txt","content":"${"a".repeat(900)}" nope}`;
+		const serializedArgs = JSON.parse(JSON.stringify(parseToolCallArguments(raw))) as Record<string, unknown>;
+		const { result } = await runProxy([...toolStart("write"), delta(raw), END, done("write", serializedArgs)]);
+		const toolCall = firstToolCall(result);
+		let message = "";
+		try {
+			validateToolArguments({ name: "write", description: "", parameters: { type: "object" } }, toolCall);
+		} catch (error) {
+			message = error instanceof Error ? error.message : String(error);
+		}
+		expect(message).toContain("Tool call arguments are not valid JSON.");
+		expect(message).not.toContain("ended before completion");
+	});
 });

@@ -43,6 +43,7 @@ import {
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -624,6 +625,37 @@ describe("agentLoop with AgentMessage", () => {
 		expect(eventsOf(events, "tool_execution_end")).toHaveLength(1);
 		// Start args drop __rawJson but keep __parseError so the failure stays visible.
 		expect(start.args).toEqual({ __parseError: parseError.__parseError });
+	});
+
+	it("preserves incomplete JSON retry guidance for long payloads through snapshot and intent extraction", async () => {
+		const raw = `{"value":"${"z".repeat(2000)}`;
+		const parsed = parseToolCallArguments(raw);
+		let turn = 0;
+		const { messages } = await runLoop({
+			tools: [echoTool()],
+			intentTracing: true,
+			streamFn: () => {
+				const stream = new AssistantMessageEventStream();
+				const assistant =
+					turn++ === 0
+						? createAssistantMessage([call("echo", parsed, "tool-1")], "toolUse")
+						: createAssistantMessage([{ type: "text", text: "done" }], "stop");
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: assistant.stopReason === "toolUse" ? "toolUse" : "stop",
+						message: assistant,
+					});
+				});
+				return stream;
+			},
+		});
+
+		const resultText = toolResultText(toolResults(messages)[0]);
+		expect(resultText).toContain("Tool call arguments are not valid JSON.");
+		expect(resultText).toContain("ended before completion");
+		expect(resultText).toContain("smaller payload");
+		expect(resultText).toContain("[truncated");
 	});
 
 	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {

@@ -62,6 +62,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { hasVisibleAssistantContent } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
+import { copyTruncatedToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -540,13 +541,15 @@ function snapshotAssistantContentBlock(block: AssistantContentBlock): AssistantC
 		case "fallback":
 			return { ...block, from: { ...block.from }, to: { ...block.to } };
 		case "toolCall": {
+			const clonedArgs = cloneJsonTree(block.arguments);
+			copyTruncatedToolCallArguments(clonedArgs, block.arguments);
 			const snap = {
 				...block,
 				// Providers mutate streaming arguments in place (owned-stream, GLM)
 				// as well as replacing them, so containers are always copied; the
 				// strings inside are immutable and shared, keeping the per-delta
 				// cost independent of the argument payload size.
-				arguments: cloneJsonTree(block.arguments),
+				arguments: clonedArgs,
 				providerMetadata: snapshotToolCallProviderMetadata(block.providerMetadata),
 			};
 			// Object spread copies enumerable symbols in Bun, but the Cursor
@@ -1274,6 +1277,7 @@ export function extractIntent(
 } {
 	if (tool && schemaDefinesProperty(toolWireSchema(tool), INTENT_FIELD)) return { strippedArgs: args };
 	const { [INTENT_FIELD]: intent, ...strippedArgs } = args;
+	copyTruncatedToolCallArguments(strippedArgs, args);
 	if (typeof intent !== "string") {
 		return { strippedArgs };
 	}
