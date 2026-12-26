@@ -18,7 +18,13 @@
  */
 import { type Judge, judgeQuestions, type Model } from "@oh-my-pi/pi-ai";
 import { compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/compat/revision";
-import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import {
+	billingVariantPlain,
+	classifyModel,
+	collapseVocabulary,
+	frontierMarkerPlain,
+} from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import type { ModelIdentity } from "@oh-my-pi/pi-catalog/compat/types";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import { getTimeRangeConfig } from "./aggregator";
@@ -125,18 +131,33 @@ export function getFrustrationJobStatus(): FrustrationJobStatus {
 }
 
 /**
- * Merge per-(model, provider) rows into catalog identities (`class/family/revision`)
+ * Merges per-(model, provider) rows into catalog identities (`class/family/revision`)
  * so provider and spelling variants share a row. Classified rows sort by class,
  * then revision ascending, then family; unclassified rows follow by first use.
+ *
+ * Identity refinements over the raw taxonomy:
+ * - GPT tiers (`gpt-5.6-luna`): the taxonomy keeps every tier in family `gpt`,
+ *   so stats split the trailing tier token into its own family. Splitting only
+ *   here keeps compat policies matching on family `gpt` intact.
+ * - DeepSeek releases (`deepseek-v4.1-flash-1214`): one version number ships
+ *   several distinct models, so the trailing release date joins the key/label.
+ *   Undated ids stay in their own row unless a reviewed override already
+ *   names a release (its `logicalId` carries one).
+ * - Known classes without a revision (`kimi-k3`, `muse-glimmer`): rows key on
+ *   the class plus the normalized bare id (namespace, billing and effort
+ *   suffixes stripped), so provider namespaces (`cline-pass/kimi-k3`) and
+ *   local-build spellings still merge while distinct models stay apart.
  */
 export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): FrustrationModelStats[] {
+	const effortSuffixes = collapseVocabulary().suffixes.filter(rule => rule.effort !== undefined);
 	const merged = new Map<string, FrustrationModelStats>();
 	for (const row of rows) {
 		const identity = classifyModel(row.provider ?? "", row.model, { lenient: true });
-		const classified = identity.class !== "unknown" && identity.revision !== undefined;
-		const family = identity.family ?? null;
-		const key = classified ? `${identity.class}/${family ?? ""}/${identity.revision}` : row.model;
-		const existing = merged.get(key);
+		const merge =
+			identity.class === "unknown"
+				? { key: row.model, label: row.model, family: null as string | null, revision: null as string | null }
+				: displayIdentity(row.model, identity, effortSuffixes);
+		const existing = merged.get(merge.key);
 		if (existing) {
 			existing.messages += row.messages;
 			existing.judged += row.judged;
@@ -147,15 +168,12 @@ export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): Frus
 			if (!existing.models.includes(row.model)) existing.models.push(row.model);
 			continue;
 		}
-		const revision = classified ? (identity.revision ?? null) : null;
-		// `4.5.0` → `4.5`, `5.0.0` → `5`.
-		const shortRevision = revision?.replace(/(?:\.0)+$/, "");
-		merged.set(key, {
-			key,
-			label: shortRevision ? [family, shortRevision].filter(Boolean).join(" ") : row.model,
+		merged.set(merge.key, {
+			key: merge.key,
+			label: merge.label,
 			modelClass: identity.class,
-			family,
-			revision,
+			family: merge.family,
+			revision: merge.revision,
 			models: [row.model],
 			firstSeen: row.firstSeen,
 			messages: row.messages,
@@ -166,6 +184,91 @@ export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): Frus
 		});
 	}
 	return [...merged.values()].sort(compareModelStats);
+}
+
+interface RowIdentity {
+	key: string;
+	label: string;
+	family: string | null;
+	revision: string | null;
+}
+
+/** Effort-tier token of a GPT id (`gpt-5.6-luna` → `luna`), when one is spelled out. */
+const GPT_TIER_PATTERN = /^gpt-\d+(?:[.-]\d+)*-([a-z][a-z-]*)$/;
+/** Trailing DeepSeek release date (`…-flash-1214`, `…-flash-1214-fast` → `1214`). */
+const DEEPSEEK_RELEASE_PATTERN = /-(\d{4})(?=$|[-:])/;
+/** Serving/routing variants the catalog vocabulary does not cover as suffixes. */
+const SERVING_SUFFIXES = [":batch", "-1m", "-fast", "-wm"];
+
+/**
+ * Lowercased bare id for row keying: provider namespace, billing variants,
+ * frontier markers, effort suffixes and serving/routing variants stripped,
+ * applied repeatedly so stacked suffixes collapse.
+ */
+function normalizeBareId(
+	wireModel: string,
+	logicalId: string | undefined,
+	effortSuffixes: readonly { suffix: string }[],
+): string {
+	let id = logicalId ?? wireModel;
+	const billing = billingVariantPlain(id);
+	if (billing) id = billing;
+	id = id.toLowerCase();
+	const slash = id.lastIndexOf("/");
+	if (slash >= 0) id = id.slice(slash + 1);
+	let previous = "";
+	while (id !== previous) {
+		previous = id;
+		const frontier = frontierMarkerPlain(id);
+		if (frontier) id = frontier;
+		for (const rule of effortSuffixes) {
+			if (id.length > rule.suffix.length && id.endsWith(rule.suffix)) {
+				id = id.slice(0, id.length - rule.suffix.length);
+				break;
+			}
+		}
+		for (const suffix of SERVING_SUFFIXES) {
+			if (id.endsWith(suffix)) id = id.slice(0, id.length - suffix.length);
+		}
+	}
+	return id;
+}
+
+function displayIdentity(
+	wireModel: string,
+	identity: ModelIdentity,
+	effortSuffixes: readonly { suffix: string }[],
+): RowIdentity {
+	const family = identity.family ?? null;
+	const normalized = normalizeBareId(wireModel, identity.logicalId, effortSuffixes);
+	if (identity.revision === undefined) {
+		// Revision-less rows key on the class plus the normalized bare id so
+		// provider namespaces and spellings merge (`cline-pass/kimi-k3` beside
+		// `kimi-k3`) without collapsing distinct models (`llama-3.1-8b` and
+		// `llama-4-maverick` stay apart).
+		return { key: `${identity.class}/${normalized}`, label: normalized, family, revision: null };
+	}
+	// `4.5.0` → `4.5`, `5.0.0` → `5`.
+	const shortRevision = identity.revision.replace(/(?:\.0)+$/, "");
+	// GPT tiers split only in stats: compat policies match on family `gpt`.
+	const tier = identity.class === "openai" && family === "gpt" ? GPT_TIER_PATTERN.exec(normalized)?.[1] : undefined;
+	// DeepSeek releases are distinct models under one version number.
+	const release = identity.class === "deepseek" ? DEEPSEEK_RELEASE_PATTERN.exec(normalized)?.[1] : undefined;
+	const displayFamily = tier ?? family;
+	if (release) {
+		return {
+			key: `${identity.class}/${displayFamily ?? ""}/${identity.revision}/${release}`,
+			label: `${displayFamily ?? ""} ${shortRevision}-${release}`.trim(),
+			family: displayFamily,
+			revision: identity.revision,
+		};
+	}
+	return {
+		key: `${identity.class}/${displayFamily ?? ""}/${identity.revision}`,
+		label: `${displayFamily ?? ""} ${shortRevision}`.trim(),
+		family: displayFamily,
+		revision: identity.revision,
+	};
 }
 
 function compareModelStats(a: FrustrationModelStats, b: FrustrationModelStats): number {

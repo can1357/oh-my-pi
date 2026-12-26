@@ -239,18 +239,121 @@ describe("frustration dashboard", () => {
 
 		const { byModel } = await getFrustrationDashboardStats("all");
 		expect(byModel.map(row => [row.key, row.label, row.messages])).toEqual([
-			["deepseek/flash/4.0.0", "flash 4", 5],
+			["deepseek/flash/4.0.0", "flash 4", 3],
+			["deepseek/flash/4.0.0/0731", "flash 4-0731", 2],
 			["deepseek/pro/4.0.0", "pro 4", 1],
-			["deepseek/flash/4.1.0", "flash 4.1", 3],
+			["deepseek/flash/4.1.0/1017", "flash 4.1-1017", 1],
+			["deepseek/flash/4.1.0", "flash 4.1", 2],
 		]);
 		expect(byModel[0].models.toSorted()).toEqual([
 			"cline-free/deepseek-v4-flash",
 			"deepseek-v4-flash",
-			"deepseek-v4-flash-0731",
 			"deepseek-v4-flash-free",
-			"deepseek/deepseek-v4-flash-0731",
 		]);
-		expect(byModel[2].models.toSorted()).toEqual(["deepseek-flash", "deepseek-v4.1-flash"]);
+		expect(byModel[1].models.toSorted()).toEqual(["deepseek-v4-flash-0731", "deepseek/deepseek-v4-flash-0731"]);
+		expect(byModel[3].models).toEqual(["deepseek-flash"]);
+		expect(byModel[4].models.toSorted()).toEqual(["deepseek-flash", "deepseek-v4.1-flash"]);
+	});
+
+	it("splits GPT tiers, merges Kimi namespace variants, and classifies Muse Glimmer", async () => {
+		await initDb();
+		const t = Date.now() - 60_000;
+		insertUserMessageStats([
+			userMessage("m0", {}, "gpt-5.6-luna", "openai", t),
+			userMessage("m1", {}, "gpt-5.6-luna", "openai-codex", t + 1),
+			userMessage("m2", {}, "gpt-5.6-sol", "openai", t + 2),
+			userMessage("m3", {}, "gpt-5.6-luna-high", "openai", t + 3),
+			userMessage("m4", {}, "gpt-6.2-sol", "openai", t + 4),
+			userMessage("m5", {}, "cline-pass/kimi-k3", "cline-pass", t + 5),
+			userMessage("m6", {}, "kimi-k3", "moonshotai", t + 6),
+			userMessage("m7", {}, "muse-glimmer-30b", "ollama", t + 7),
+			userMessage("m8", {}, "glimmer-3.0bpw-uncensored", "lmstudio", t + 8),
+			userMessage("m9", {}, "stealth/ox-alpha", "openrouter", t + 9),
+		]);
+
+		const { byModel } = await getFrustrationDashboardStats("all");
+		expect(byModel.map(row => [row.key, row.label, row.family, row.messages])).toEqual([
+			["openai/luna/5.6.0", "luna 5.6", "luna", 3],
+			["openai/sol/5.6.0", "sol 5.6", "sol", 1],
+			["openai/sol/6.2.0", "sol 6.2", "sol", 1],
+			["kimi/kimi-k3", "kimi-k3", "k3", 2],
+			["meta/muse-glimmer-30b", "muse-glimmer-30b", "muse-glimmer", 1],
+			["meta/glimmer-3.0bpw-uncensored", "glimmer-3.0bpw-uncensored", "muse-glimmer", 1],
+			["stealth/ox-alpha", "stealth/ox-alpha", null, 1],
+		]);
+		expect(byModel[0].models.toSorted()).toEqual(["gpt-5.6-luna", "gpt-5.6-luna-high"]);
+	});
+
+	it("merges namespaced, dash-spelled and serving-variant GPT tier ids into one row", async () => {
+		await initDb();
+		const t = Date.now() - 60_000;
+		insertUserMessageStats([
+			userMessage("m0", {}, "gpt-5.6-luna", "openai", t),
+			userMessage("m1", {}, "openai/gpt-5.6-luna", "openrouter", t + 1),
+			userMessage("m2", {}, "gpt-5-6-luna", "devin", t + 2),
+			userMessage("m3", {}, "openai/gpt-5.6-sol", "vercel-ai-gateway", t + 3),
+			userMessage("m4", {}, "gpt-5.6-luna:batch", "openai", t + 4),
+			userMessage("m5", {}, "gpt-5.6-luna-1m", "openai", t + 5),
+			userMessage("m6", {}, "gpt-5.6-luna-fast", "cursor", t + 6),
+			// Dated ids have no tier token: the date is not a tier.
+			userMessage("m7", {}, "gpt-5-mini-2025-08-07", "openai", t + 7),
+		]);
+
+		const { byModel } = await getFrustrationDashboardStats("all");
+		expect(byModel.map(row => [row.key, row.label, row.messages])).toEqual([
+			["openai/gpt/5.0.0", "gpt 5", 1],
+			["openai/luna/5.6.0", "luna 5.6", 6],
+			["openai/sol/5.6.0", "sol 5.6", 1],
+		]);
+		expect(byModel[1].models.toSorted()).toEqual([
+			"gpt-5-6-luna",
+			"gpt-5.6-luna",
+			"gpt-5.6-luna-1m",
+			"gpt-5.6-luna-fast",
+			"gpt-5.6-luna:batch",
+			"openai/gpt-5.6-luna",
+		]);
+	});
+
+	it("keeps distinct revision-less models apart while namespace variants merge", async () => {
+		await initDb();
+		const t = Date.now() - 60_000;
+		insertUserMessageStats([
+			userMessage("m0", {}, "llama-3.1-8b", "ollama", t),
+			userMessage("m1", {}, "meta-llama/llama-3.1-8b", "openrouter", t + 1),
+			userMessage("m2", {}, "llama-4-maverick", "ollama", t + 2),
+			userMessage("m3", {}, "gpt-4o", "openai", t + 3),
+			userMessage("m4", {}, "gpt-4o-mini", "openai", t + 4),
+		]);
+
+		const { byModel } = await getFrustrationDashboardStats("all");
+		expect(byModel.map(row => [row.key, row.messages])).toEqual([
+			["meta/llama-3.1-8b", 2],
+			["meta/llama-4-maverick", 1],
+			["openai/gpt-4o", 1],
+			["openai/gpt-4o-mini", 1],
+		]);
+	});
+
+	it("groups DeepSeek release dates across billing, frontier and serving suffixes", async () => {
+		await initDb();
+		const t = Date.now() - 60_000;
+		insertUserMessageStats([
+			userMessage("m0", {}, "deepseek/deepseek-v4-flash-0731:free", "openrouter", t),
+			userMessage("m1", {}, "deepseek-ai/DeepSeek-V4-Flash-0731-TEE", "openrouter", t + 1),
+			userMessage("m2", {}, "deepseek/deepseek-v4.1-flash-1214:tee", "openrouter", t + 2),
+			userMessage("m3", {}, "deepseek/deepseek-v4.1-flash-1214-fast", "openrouter", t + 3),
+			userMessage("m4", {}, "deepseek-ai/deepseek-v4.1-flash-1017-maas", "openrouter", t + 4),
+			userMessage("m5", {}, "deepseek-v4.1-flash", "cline-pass", t + 5),
+		]);
+
+		const { byModel } = await getFrustrationDashboardStats("all");
+		expect(byModel.map(row => [row.key, row.label, row.messages])).toEqual([
+			["deepseek/flash/4.0.0/0731", "flash 4-0731", 2],
+			["deepseek/flash/4.1.0/1017", "flash 4.1-1017", 1],
+			["deepseek/flash/4.1.0", "flash 4.1", 1],
+			["deepseek/flash/4.1.0/1214", "flash 4.1-1214", 2],
+		]);
 	});
 
 	it("quotes and runs the judge once per unique unjudged prose, streaming verdicts into the dashboard", async () => {
