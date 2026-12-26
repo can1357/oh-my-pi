@@ -213,8 +213,14 @@ export function planAdvisorUsageLimitWait(args: AdvisorUsageLimitWaitArgs): numb
 	// see an expired block, but does not extend the provider wait budget.
 	let credentialUnblockAtMs: number | undefined;
 	if (retryAfterMs !== undefined) {
-		// Provider-stated retry hint, merged with any longer persisted/shared block.
-		credentialUnblockAtMs = blockedUntilMs ?? nowMs + retryAfterMs;
+		// An explicit retry hint belongs to this response. Do not let a longer
+		// block merged from an earlier response on the same credential turn a
+		// short, recoverable limiter response into a maxDelayMs failure; the
+		// earlier block may have a different model or quota dimension. The
+		// response's own usage-report reset is still authoritative for this
+		// failure, so it outranks a shorter hint (but never the inherited
+		// block).
+		credentialUnblockAtMs = Math.max(nowMs + retryAfterMs, reportResetAtMs ?? 0);
 	} else if (reportResetAtMs !== undefined) {
 		// A complete usage report is authoritative for a hintless failure and
 		// replaces this call's heuristic block in either direction. Preserve a
