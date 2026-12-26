@@ -96,7 +96,8 @@ class "openai" {
 		revision ">=5.4" {
 			supports-additional-tools #true
 		}
-	}	// Cloud honors cache breakpoints. The marked system prompt head is then shared
+	}
+	// Cloud honors cache breakpoints. The marked system prompt head is then shared
 	// by sessions and subagents, which a per-session `prompt_cache_key` keeps apart.
 	// Older GPTs send the system prompt as `instructions` there, which cannot carry
 	// a breakpoint.
@@ -106,7 +107,6 @@ class "openai" {
 			prompt-cache-breakpoint-ttl "30m"
 		}
 	}
-
 	// GPT-6.2 drops a reasoning item from a later request when content before it
 	// was inserted or edited; the API reports the drop as `input_transformations`
 	// with `prefix_mismatch`. Prefix-bound models keep already-sent tool results
