@@ -18,6 +18,7 @@ import { tryResolveCurrentRepo } from "../../../tools/gh-common";
 import {
 	type ForgeIndexEntry,
 	getForgeIndexFreshnessSync,
+	normalizeForgeIndexState,
 	readForgeIndexSync,
 	resolveGithubCacheAuthKey,
 	upsertForgeIndex,
@@ -143,12 +144,11 @@ function toIndexEntries(kind: "pr" | "issue", rows: readonly GhListRow[]): Omit<
 		if (typeof row.number !== "number" || !Number.isInteger(row.number) || row.number <= 0) continue;
 		const title = typeof row.title === "string" ? row.title.trim() : "";
 		if (!title) continue;
-		const rawState = row.isDraft ? "draft" : typeof row.state === "string" ? row.state.toLowerCase() : "open";
 		out.push({
 			kind,
 			number: row.number,
 			title,
-			state: rawState,
+			state: normalizeForgeIndexState(kind, row.state, row.isDraft),
 			author: formatAuthor(row.author),
 			updatedAt: typeof row.updatedAt === "string" ? row.updatedAt : "",
 		});
