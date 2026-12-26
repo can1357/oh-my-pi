@@ -334,6 +334,7 @@ export class MCPCommandController {
 			return;
 		}
 
+		if (this.#ctx.refusePickerOverDialog()) return;
 		const model = new MCPAddWizardModel(
 			{ validateServerName, analyzeAuthError, discoverOAuthEndpoints, fetchResourceMetadataScopes },
 			{

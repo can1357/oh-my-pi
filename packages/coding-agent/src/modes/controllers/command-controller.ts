@@ -587,6 +587,7 @@ export class CommandController {
 			return;
 		}
 
+		if (this.ctx.refusePickerOverDialog()) return;
 		const loader = new AbortController();
 		const dialog = this.ctx.showEditorAreaDialog(() =>
 			loaderView("Sharing session...", () => {

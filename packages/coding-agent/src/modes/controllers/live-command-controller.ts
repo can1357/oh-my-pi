@@ -97,7 +97,7 @@ export class LiveCommandController {
 		}
 		while (this.#settling) await this.#settling;
 		// Another start may have claimed the slot while the previous session finished closing.
-		if (this.#session) return;
+		if (this.#session || this.#ctx.refusePickerOverDialog()) return;
 		// A connect failure was already shown; anything else (factory, mounting) propagates.
 		await this.#start(resolveLiveVoice(this.#ctx.settings));
 	}
@@ -112,6 +112,7 @@ export class LiveCommandController {
 			throw new Error("startLive requires a non-empty sdpOffer");
 		}
 		while (this.#settling) await this.#settling;
+		if (this.#ctx.refusePickerOverDialog()) throw new Error("A dialog is waiting for the user's answer");
 		const voice = resolveLiveVoice(this.#ctx.settings, options.voice);
 		const outcome = await this.#start(voice, options);
 		if ("error" in outcome) throw outcome.error;

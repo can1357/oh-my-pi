@@ -559,7 +559,8 @@ export interface ExtensionUIContext {
 	/**
 	 * Show a custom view with keyboard focus until `done` is called: pi-tui nodes (one root node,
 	 * which takes focus: handle keys with its `onKey`) or a rows object (keys arrive at its
-	 * `handleInput` as raw input).
+	 * `handleInput` as raw input). Unless it is an overlay, the view shows after a `select`, `confirm`,
+	 * `input` or `editor` dialog or an ask's answer editor that is open, and the dialogs queued behind it.
 	 */
 	custom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T>;
 
@@ -1143,7 +1144,8 @@ export interface ExtensionContext {
 	/**
 	 * Start a live voice session (`live.provider`) bound to this session, like `/live`, but with audio on the
 	 * extension's own WebRTC peer (for example a browser on another device). Delegated work runs as
-	 * normal turns of this session. Rejects while another live session is active.
+	 * normal turns of this session. Rejects while another live session is active, and while a `select`, `confirm`,
+	 * `input` or `editor` dialog or an ask's answer editor waits for the user.
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
 	 */
 	startLive?(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;

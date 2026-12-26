@@ -523,6 +523,11 @@ export interface InteractiveModeContext {
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
 	/** Whether a dialog holds the composer's place. */
 	editorAreaDialogOpen(): boolean;
+	/**
+	 * Whether an extension dialog or an ask's answer editor holds the composer's place; the user is then told to
+	 * answer it first. Check before a picker or panel takes that place: it would drop the dialog unanswered.
+	 */
+	refusePickerOverDialog(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;

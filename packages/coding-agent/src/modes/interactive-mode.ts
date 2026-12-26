@@ -7229,6 +7229,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#editorAreaDialog !== undefined;
 	}
 
+	refusePickerOverDialog(): boolean {
+		return this.#extensionUiController.refusePickerOverDialog();
+	}
+
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();

@@ -607,7 +607,7 @@ await peer.setRemoteDescription({ type: "answer", sdp: live.sdpAnswer });
 // later: await live.stop();
 ```
 
-The promise resolves once the call is signaled and its control socket is open; apply `sdpAnswer` right away. It rejects without a non-empty `sdpOffer` and while another live session is active. `voice` and `instructions` work as for RPC `live_start`. The peer does its own echo cancellation and mute: the TUI mute key only moves the phase to `muted`, so silence the peer's microphone track while that phase lasts. omp reports no audio levels and no `speaking` phase for these calls. `onEnd` is called exactly once, including when the call fails to start (before the promise rejects). Observer callbacks that throw are logged and do not end the call.
+The promise resolves once the call is signaled and its control socket is open; apply `sdpAnswer` right away. It rejects without a non-empty `sdpOffer`, while another live session is active, and while a `select`, `confirm`, `input` or `editor` dialog or an ask's answer editor waits for the user; call it again once the user has answered or cancelled. `voice` and `instructions` work as for RPC `live_start`. The peer does its own echo cancellation and mute: the TUI mute key only moves the phase to `muted`, so silence the peer's microphone track while that phase lasts. omp reports no audio levels and no `speaking` phase for these calls. `onEnd` is called exactly once, including when the call fails to start (before the promise rejects). Observer callbacks that throw are logged and do not end the call.
 
 omp has no media peer for these calls, so it cannot tell when yours goes away. Call `live.stop()` when the peer disconnects (`connectionstatechange` to `failed` or `closed`, or your relay socket closing); otherwise the call stays open and the TUI keeps the live visualizer up. `live.idleStopMinutes` does not end these calls, because omp cannot hear your peer's playback.
 
@@ -1190,6 +1190,9 @@ to remove a widget; setting a key again replaces it in place. Widgets and
 `custom(factory, options)` shows the factory's view with keyboard focus until it
 calls `done`: one root node (it takes focus, so handle keys with its `onKey`) or a
 rows object (keys and pastes arrive at its `handleInput` as raw input).
+The factory runs at once, but while a `select`, `confirm`, `input` or `editor` dialog
+or an ask's answer editor is open, the view shows only after that dialog and those
+queued behind it are answered or cancelled. An overlay does not wait.
 `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the
 alternate screen; `onHandle` receives `{ closed, close(), isFocused() }`
 (`isFocused()` is true while keyboard focus is on the overlay or a node inside it). The factory's `ui`
