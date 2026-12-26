@@ -623,8 +623,6 @@ function formatReloginDeadline(
 	return `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — re-login within ${formatDuration(remaining)} (${reason})`)}`;
 }
 
-export { actionableDisables };
-
 /** Label for a disabled tombstone, masking each identity part under `--redact`. */
 function disabledIdentityLabel(summary: DisabledCredentialSummary, redaction?: Map<string, string>): string {
 	const base = summary.email ?? summary.accountId ?? "OAuth account";

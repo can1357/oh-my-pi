@@ -526,7 +526,7 @@ class RemoteResets implements ResetsApi {
 
 class RemoteBlocks
 	extends remoteClass<AuthStorageProtocol>()(
-		{ list: "callSync", upsert: "notify", delete: "notify", deleteAll: "notify" },
+		{ scopeBlockedUntil: "callSync", list: "callSync", upsert: "notify", delete: "notify", deleteAll: "notify" },
 		"blocks.",
 	)
 	implements BlocksApi {}

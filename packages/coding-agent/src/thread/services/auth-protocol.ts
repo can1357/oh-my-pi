@@ -299,6 +299,10 @@ export type AuthStorageProtocol = {
 	"resets.list": RpcMethod<[options?: WireListResetCreditsOptions], ResetCreditAccountStatus[]>;
 	"resets.redeem": RpcMethod<[options: WireRedeemResetCreditOptions], ResetCreditRedeemOutcome>;
 
+	"blocks.scopeBlockedUntil": RpcMethod<
+		[credentialId: number, providerKey: string, blockScope: string],
+		number | undefined
+	>;
 	"blocks.list": RpcMethod<[credentialIds: readonly number[]], StoredCredentialBlock[]>;
 	"blocks.upsert": RpcMethod<[block: StoredCredentialBlock], void>;
 	"blocks.delete": RpcMethod<[credentialId: number, providerKey: string, blockScope: string], void>;

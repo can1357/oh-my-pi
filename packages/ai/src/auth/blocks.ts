@@ -406,6 +406,15 @@ export class CredentialBlocks implements BlocksApi {
 	}
 
 	/**
+	 * Effective deadline of one exact block scope for a credential (merged across
+	 * in-memory backoffs and persisted rows, without unscoped or protected scopes).
+	 * Store read failures are best-effort so local backoffs still apply.
+	 */
+	scopeBlockedUntil(credentialId: number, providerKey: string, blockScope: string): number | undefined {
+		return this.#exactBlockedUntil(credentialId, providerKey, blockScope);
+	}
+
+	/**
 	 * Whether exactly `blockScope` holds a live block for a credential, without
 	 * the protected and unscoped blocks {@link CredentialBlocks.blockedUntil} merges in.
 	 */
