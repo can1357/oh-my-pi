@@ -13,9 +13,9 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
-import { ModelRegistry } from "../../config/model-registry";
+import { ModelRegistry, getDisabledProviderIdsFromSettings } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
-import { roleCandidatePool } from "../../config/model-roles";
+import { getRoleInfo, roleCandidatePool } from "../../config/model-roles";
 import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
@@ -35,6 +35,7 @@ import {
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
+import { geminiModelAvailable } from "./providers/gemini-availability";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
@@ -86,8 +87,8 @@ function searchFamilyOf(model: Model<Api>): string | undefined {
 }
 
 /** Distinct search families of the `web` chain `auto` walks, in chain order. */
-function webChainFamilies(activeSettings: Settings, modelRegistry: ModelRegistry): string[] {
-	const chain = resolveRoleChain("web", activeSettings, roleCandidatePool("web", activeSettings, modelRegistry));
+function webChainFamilies(activeSettings: Settings, modelRegistry: ModelRegistry, authStorage: AuthStorage): string[] {
+	const chain = resolveRoleChain("web", activeSettings, webCandidatePool(activeSettings, modelRegistry, authStorage));
 	const families = new Set<string>();
 	for (const candidate of chain) {
 		const family = searchFamilyOf(candidate.model);
@@ -317,6 +318,25 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 	return model ? [{ model, explicit: false }, ...chain] : chain;
 }
 
+/**
+ * The web role's candidates: the registry's available models, plus the google models that Gemini web
+ * search takes on GOOGLE_CLOUD_API_KEY alone. The registry lists `google` only with a Developer API key
+ * (model-registry.ts, #createProviderAvailabilityCheck), so without this the Vertex endpoint is never reached.
+ * A provider the disabledProviders setting lists stays out, as the registry keeps it out.
+ */
+function webCandidatePool(activeSettings: Settings, modelRegistry: ModelRegistry, authStorage: AuthStorage): Model[] {
+	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const accepts = getRoleInfo("web", activeSettings).accepts;
+	const disabled = getDisabledProviderIdsFromSettings(activeSettings);
+	const listed = new Set(pool.map(model => `${model.provider}/${model.id}`));
+	const vertex: Model[] = [];
+	for (const model of modelRegistry.getProviderModels("google")) {
+		if (disabled.has(model.provider) || listed.has(`${model.provider}/${model.id}`) || !accepts(model)) continue;
+		if (geminiModelAvailable(authStorage, model)) vertex.push(model);
+	}
+	return vertex.length > 0 ? [...pool, ...vertex] : pool;
+}
+
 /** Execute web search */
 async function executeSearch(
 	_toolCallId: string,
@@ -328,7 +348,7 @@ async function executeSearch(
 	const activeSettings = options.settings ?? settings;
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
-	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const pool = webCandidatePool(activeSettings, modelRegistry, authStorage);
 	const selector = options.model || undefined;
 	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
 	// in; otherwise (or for `auto`) the whole configured chain runs.
@@ -706,7 +726,11 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		const modelRegistry = this.#session.modelRegistry;
 		if (!modelRegistry || !cfgProvidersWebSearchProviderChoice.get(activeSettings)) return webSearchSchema;
 		if (!this.#providerChoiceSchema) {
-			const families = webChainFamilies(activeSettings, modelRegistry);
+			const families = webChainFamilies(
+				activeSettings,
+				modelRegistry,
+				this.#session.authStorage ?? modelRegistry.authStorage,
+			);
 			// No usable chain yet (models still loading): offer nothing, and look again next read.
 			if (families.length === 0) return webSearchSchema;
 			// Same inferred shape at the call sites: `SearchToolParams` already carries `provider?: string`.

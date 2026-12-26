@@ -1,0 +1,19 @@
+/** When the Gemini search provider can serve a model. Kept apart from `./gemini`, which `provider.ts` loads lazily. */
+import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
+import { $env } from "@oh-my-pi/pi-utils";
+
+/**
+ * The GOOGLE_CLOUD_API_KEY that stands in for a missing Developer API key on the `google` provider.
+ * Vertex keys only work on the Vertex endpoint, so the search sends them there, not to generativelanguage.
+ */
+export function vertexApiKey(authStorage: AuthStorage, model: Model<Api>): string | undefined {
+	if (model.api !== "google-generative-ai" || model.provider !== "google") return undefined;
+	if (authStorage.keys.source("google") !== undefined) return undefined;
+	return $env.GOOGLE_CLOUD_API_KEY || undefined;
+}
+
+/** Whether Gemini web search has a transport and a credential for `model`. */
+export function geminiModelAvailable(authStorage: AuthStorage, model: Model<Api>): boolean {
+	if (model.api !== "google-generative-ai" && model.api !== "google-interactions") return false;
+	return authStorage.keys.source(model.provider) !== undefined || vertexApiKey(authStorage, model) !== undefined;
+}
