@@ -110,7 +110,7 @@ describe("/reload keep runtime refresh", () => {
 			return null;
 		});
 		const { refreshSlashCommandState, session, mcpTools } = await reloadPlugins(projectDir, {}, reloadExtensions);
-		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools]]);
+		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools, { userServers: [] }]]);
 		expect(steps).toEqual(["released title", "started extensions"]);
 		expect(release).toHaveBeenCalledTimes(1);
 		expect(refreshSlashCommandState.mock.invocationCallOrder[0]).toBeGreaterThan(
