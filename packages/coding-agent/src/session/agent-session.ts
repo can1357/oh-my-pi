@@ -297,6 +297,7 @@ import planModeActivePrompt from "../prompts/system/plan-mode-active.md" with { 
 import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" with { type: "text" };
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
+import asyncJobsDeadLetteredTemplate from "../prompts/system/async-jobs-dead-lettered.md" with { type: "text" };
 import sessionStopBlockedPrompt from "../prompts/system/session-stop-blocked.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
 import sideChannelReadToolsReminder from "../prompts/system/side-channel-read-tools.md" with { type: "text" };
@@ -454,6 +455,7 @@ import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from ".
 import { truncateMiddle } from "../tools/streaming-output";
 import {
 	ASYNC_INLINE_RESULT_MAX_CHARS,
+	ASYNC_JOBS_DEAD_LETTERED_TYPE,
 	ASYNC_PREVIEW_MAX_CHARS,
 	ASYNC_PREVIEW_TAIL_CHARS,
 	ASYNC_RESULT_MESSAGE_TYPE,
@@ -8842,6 +8844,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// dead-letter rather than enqueue a follow-up into a disposing session.
 		this.#unregisterAsyncDeliverySink?.();
 		this.#unregisterAsyncDeliverySink = undefined;
+		// Dead-letter record before cancelling: teardown is about to cancel this
+		// agent's running jobs and their completions can never be delivered, so
+		// name them in the transcript — a revived agent reads what was lost
+		// instead of confabulating job state (#11564). Mirrors
+		// #cancelOwnAsyncJobs' owner-scoped cancel set: subagent sessions hold no
+		// owned manager, their jobs live in the inherited one. Best-effort:
+		// teardown proceeds even if the entry cannot be recorded.
+		if (this.#agentId) {
+			const deadLettered = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }) ?? [];
+			if (deadLettered.length > 0) {
+				try {
+					this.sessionManager.appendCustomMessageEntry(
+						ASYNC_JOBS_DEAD_LETTERED_TYPE,
+						prompt.render(asyncJobsDeadLetteredTemplate, { jobs: deadLettered }),
+						false,
+						{
+							jobs: deadLettered.map(job => ({
+								id: job.id,
+								type: job.type,
+								label: job.label,
+								startedAt: job.startTime,
+							})),
+						},
+						"agent",
+					);
+				} catch (error) {
+					logger.warn("Failed to record dead-lettered owned jobs during dispose", { error: String(error) });
+				}
+			}
+		}
 		const manager = this.#ownedAsyncJobManager;
 		// The shutdown reason is reserved for the top-level session that OWNS the
 		// manager — the genuine process/handled-shutdown path — so the task

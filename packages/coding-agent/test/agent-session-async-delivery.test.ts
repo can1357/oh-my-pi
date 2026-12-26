@@ -29,6 +29,7 @@ import {
 	ASYNC_INLINE_RESULT_MAX_CHARS,
 	type AsyncResultDetails,
 	type AsyncResultEntry,
+	ASYNC_JOBS_DEAD_LETTERED_TYPE,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
 } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
@@ -41,7 +42,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import "../src/ui/styles/messages";
 import { printRows } from "../src/ui/print-rows";
@@ -1350,5 +1351,77 @@ describe("async result batch messages", () => {
 		}
 		const oldConsumerDetails: { jobs: Array<{ jobId: string; label?: string }> } = completed!.details!;
 		expect(oldConsumerDetails.jobs.map(job => `${job.jobId}:${job.label ?? ""}`)).toEqual(["render-job:render task"]);
+	});
+
+	it("a revived subagent sees only its own cancelled jobs in the persisted context", async () => {
+		await using temp = await TempDir.create("async-dead-letter-");
+		const saved = SessionManager.create(temp.path(), temp.path());
+		const { manager } = await startSession({ agentId: "SubAgent", sessionManager: saved });
+		await session.prompt("rebuild");
+		const sessionFile = saved.getSessionFile()!;
+		const never = Promise.withResolvers<string>();
+		for (const [id, ownerId, label] of [
+			["sub-job", "SubAgent", "long rebuild"],
+			["foreign-job", "OtherAgent", "foreign work"],
+		] as const) {
+			manager.register("bash", label, ({ signal }) => untilAborted(signal, never.promise), {
+				id,
+				ownerId,
+			});
+		}
+
+		await session.dispose();
+		expect(manager.getJob("sub-job")?.status).toBe("cancelled");
+		expect(manager.getJob("foreign-job")?.status).toBe("running");
+		manager.cancelAll();
+		never.resolve("too late");
+
+		const revived = await SessionManager.open(sessionFile);
+		try {
+			expect(
+				revived
+					.getEntries()
+					.filter(entry => entry.type === "custom_message" && entry.customType === ASYNC_JOBS_DEAD_LETTERED_TYPE),
+			).toHaveLength(1);
+			const notices = revived
+				.buildSessionContext()
+				.messages.filter(
+					(message): message is CustomMessage =>
+						message.role === "custom" && message.customType === ASYNC_JOBS_DEAD_LETTERED_TYPE,
+				);
+			expect(notices).toHaveLength(1);
+			expect(notices[0]!.display).toBe(false);
+			expect(textOf(notices[0]!.content)).toContain("sub-job");
+			expect(textOf(notices[0]!.content)).toContain("long rebuild");
+			expect(textOf(notices[0]!.content)).not.toContain("foreign work");
+			expect(notices[0]!.details).toMatchObject({
+				jobs: [{ id: "sub-job", type: "bash", label: "long rebuild" }],
+			});
+		} finally {
+			await revived.close();
+		}
+	});
+
+	it("revival contains no cancellation notice when teardown had no pending jobs", async () => {
+		await using temp = await TempDir.create("async-no-dead-letter-");
+		const saved = SessionManager.create(temp.path(), temp.path());
+		await startSession({ agentId: "SubAgent", sessionManager: saved });
+		await session.prompt("nothing pending");
+		const sessionFile = saved.getSessionFile()!;
+
+		await session.dispose();
+
+		const revived = await SessionManager.open(sessionFile);
+		try {
+			expect(
+				revived
+					.buildSessionContext()
+					.messages.filter(
+						message => message.role === "custom" && message.customType === ASYNC_JOBS_DEAD_LETTERED_TYPE,
+					),
+			).toHaveLength(0);
+		} finally {
+			await revived.close();
+		}
 	});
 });
