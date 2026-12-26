@@ -276,7 +276,7 @@ Inside `computer.run`, `wait(milliseconds)` sleeps and `wait(predicate, { timeou
 
 The Wayland PipeWire backend refreshes portal stream geometry before coordinate input and zoom so a changed monitor layout cannot silently reuse an old frame. This adds portal overhead and may require renewed consent if the saved ScreenCast permission is no longer reusable.
 
-The portal decides which monitors omp sees: each one you select in its dialog is a display, `wayland-portal-0`, `wayland-portal-1` and so on from left to right. The choice is remembered. To choose again, delete `~/.local/state/omp/screencast-token` (under `$XDG_STATE_HOME` if set); the next capture shows the dialog. Portals that share one source per session, such as those of Hyprland and wlroots compositors, offer one display.
+The portal decides which monitors omp sees: each one you select in its dialog is a display, `wayland-portal-0`, `wayland-portal-1` and so on from left to right. The choice is remembered. To choose again, delete `~/.local/state/omp/screencast-token` (under `$XDG_STATE_HOME` if set); the next capture shows the dialog. Portals that share one source per session, such as those of Hyprland and wlroots compositors, offer one display. If a portal shares several monitors without saying where they are, omp captures them only one at a time: `all`, window captures and coordinate input fail until you share a single monitor.
 
 On Wayland and X11 a window partly outside the captured monitor (on X11, the screen) is captured as its visible part, and the frame's coordinates are that part's. On Wayland that monitor is the shared one showing most of the window. A Wayland window with no part on a shared monitor, or whose toolkit reports no screen position, fails with `CaptureFailed`.
 
