@@ -2,8 +2,11 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
+import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
+import { startFakeDaemon } from "./tern-fake-daemon";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const { tab } = browserHarness();
@@ -339,4 +342,57 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			return true`),
 		).toBe(true);
 	}, 60_000);
+
+	it("makes non-native Tern waitForText match case-insensitively unless exact is set", async () => {
+		const daemon = await startFakeDaemon(async op => {
+			if (op.op !== "eval") return { ok: {} };
+			const source = String(op.function);
+			const args = Array.isArray(op.args) ? op.args : [];
+			const { value } = browserValue<{ value: unknown }>(
+				await main.run(
+					`return { value: await tab.evaluate((source, args) => (0, eval)("(" + source + ")")(...args), ${JSON.stringify(source)}, ${JSON.stringify(args)}) };`,
+				),
+			);
+			return { ok: { value } };
+		});
+		const client = new TernSocketClient({ socketPath: daemon.socketPath });
+		await main.run(`await tab.evaluate(() => {
+			delete globalThis.__ompTernKit;
+			const heading = document.createElement("div");
+			heading.id = "tern-heading-upper";
+			heading.textContent = "EXAMPLE HEADING";
+			document.body.append(heading);
+			const greek = document.createElement("div");
+			greek.id = "tern-greek";
+			greek.textContent = "ΚΟΣΜΟΣ";
+			document.body.append(greek);
+		});`);
+		try {
+			await client.connect();
+			const ternTab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
+			await ternTab.waitForText("Example Heading", { timeout: 2_000 });
+			await ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { selector: "#tern-greek", timeout: 2_000 });
+			await expect(ternTab.waitForText("Example Heading", { exact: true, timeout: 150 })).rejects.toThrow(
+				"tab.waitForText",
+			);
+			await expect(
+				ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", exact: true, timeout: 150 }),
+			).rejects.toThrow("tab.waitForText");
+			await ternTab.waitForText("EXAMPLE HEADING", {
+				selector: "#tern-heading-upper",
+				exact: true,
+				timeout: 2_000,
+			});
+		} finally {
+			client.close();
+			await daemon.close();
+			await main.run(`await tab.evaluate(() => {
+				document.querySelector("#tern-heading-upper")?.remove();
+				document.querySelector("#tern-greek")?.remove();
+				delete globalThis.__ompTernKit;
+			});`);
+		}
+	});
 });
