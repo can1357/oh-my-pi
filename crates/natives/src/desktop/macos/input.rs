@@ -5571,7 +5571,7 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 				global_click(
 					count,
 					aimed_row_check(&PointerEvent::Click { x, y, button, count, modifiers }),
-					|| post_arrival(source, point, flags),
+					|| arrive(source, point, flags),
 					|pressed, click_state| {
 						post_global_mouse(
 							source,
@@ -5609,8 +5609,7 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 			warp_pointer(point)?;
 			let flags = held_flags(&keys);
 			with_held_keys(source, &keys, KEY_GAP, post_global, || {
-				post_arrival(source, point, flags)?;
-				control::wait(ARRIVAL_SETTLE)?;
+				arrive(source, point, flags)?;
 				control::bounded_hold(duration, |pressed| {
 					post_global_mouse(
 						source,
@@ -5629,19 +5628,17 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 	}
 }
 
-/// Lets the target handle [`post_arrival`]'s move before a press there.
-const ARRIVAL_SETTLE: Duration = Duration::from_millis(12);
-
-/// Tells the target the pointer is at `point`, with `flags` held. A warp
-/// generates no mouse move, and an app that places a press where it last
-/// saw the pointer move, such as Blender, would press somewhere else; a
-/// modified press also extends the existing selection only after a move with
-/// the modifiers down.
-fn post_arrival(source: &CGEventSource, point: CGPoint, flags: CGEventFlags) -> CoreResult<()> {
-	post_global_mouse(source, CGEventType::MouseMoved, CGMouseButton::Left, point, 0, 0, flags)
+/// Tells the target the pointer is at `point`, with `flags` held, and lets it
+/// handle that before a press there. A warp generates no mouse move, and an
+/// app that places a press where it last saw the pointer move, such as
+/// Blender, would press somewhere else; a modified press also extends the
+/// existing selection only after a move with the modifiers down.
+fn arrive(source: &CGEventSource, point: CGPoint, flags: CGEventFlags) -> CoreResult<()> {
+	post_global_mouse(source, CGEventType::MouseMoved, CGMouseButton::Left, point, 0, 0, flags)?;
+	control::wait(Duration::from_millis(12))
 }
 
-/// Takeover click: the pointer's arrival (`arrive`), then `count` presses.
+/// Takeover click: the pointer's arrival ([`arrive`]), then `count` presses.
 /// Rechecks the aimed row immediately before every press, retaining the
 /// release of each press that already went out.
 fn global_click(
@@ -5651,7 +5648,6 @@ fn global_click(
 	post: impl Fn(bool, i64) -> CoreResult<()>,
 ) -> CoreResult<()> {
 	arrive()?;
-	control::wait(ARRIVAL_SETTLE)?;
 	button_presses(count, || before_press(true), post)
 }
 
