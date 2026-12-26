@@ -198,6 +198,7 @@ describe("SessionAnonymizer", () => {
 			purpose: "title",
 			duration: 640,
 			ttft: 410,
+			conversationReadAt: 1_790_000_000_000,
 			completion: { prompt: "<user>\nfind the launch codes\n</user>", reply: "<title>Find launch codes</title>" },
 		});
 
@@ -208,7 +209,12 @@ describe("SessionAnonymizer", () => {
 		const answers = at(judged, "judgment", "answers") as Record<string, unknown>;
 		expect(Object.keys(answers)).toEqual(Array(3).fill(expect.stringMatching(PLACEHOLDER)));
 		expect(Object.values(answers)).toEqual([0.46, [expect.stringMatching(PLACEHOLDER), 0.41], [1.7, 0.31]]);
-		expect(titled).toMatchObject({ purpose: "title", duration: 640, ttft: 410 });
+		expect(titled).toMatchObject({
+			purpose: "title",
+			duration: 640,
+			ttft: 410,
+			conversationReadAt: 1_790_000_000_000,
+		});
 		expect(at(titled, "completion", "prompt")).toMatch(redacted("\\d+", "3 lines"));
 		expect(at(titled, "completion", "reply")).toMatch(redacted("\\d+"));
 	});

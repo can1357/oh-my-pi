@@ -205,6 +205,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"requestedTimeoutSeconds",
 	]),
 	...fields("time", [
+		"conversationReadAt",
 		"timestamp",
 		"startedAt",
 		"recordedAt",
