@@ -692,6 +692,17 @@ async function acquireTabImpl(
 	// below cannot drop it to refCount 0 and dispose the instance we are about
 	// to reuse (e.g. reopening the sole tab with a different dialogs policy).
 	let tempHold = false;
+	// A release that rejects ends the open here, so the hold goes with it.
+	const releaseReplacedTab = async (): Promise<void> => {
+		holdBrowser(browser);
+		try {
+			await releaseTab(name, { kill: false });
+		} catch (error) {
+			await releaseBrowser(browser, { kill: false }).catch(() => undefined);
+			throw error;
+		}
+		tempHold = true;
+	};
 	// A tab whose worker exited is being reattached: the open reuses the tab the reattach leaves, or opens a fresh
 	// one if the reattach closed it, instead of reporting a tab whose worker is gone.
 	const reattaching = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
@@ -706,22 +717,16 @@ async function acquireTabImpl(
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
 			if (existing.backend === "cmux" && existing.cmuxAttachedSurface !== requestedCmuxSurface) {
 				claimTabName(existing, opts, "replace");
-				holdBrowser(browser);
-				tempHold = true;
-				await releaseTab(name, { kill: false });
+				await releaseReplacedTab();
 			} else if (opts.dialogs !== undefined && opts.dialogs !== existing.dialogPolicy) {
 				claimTabName(existing, opts, "replace");
-				holdBrowser(browser);
-				tempHold = true;
-				await releaseTab(name, { kill: false });
+				await releaseReplacedTab();
 			} else if (
 				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
 				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
 			) {
 				claimTabName(existing, opts, "replace");
-				holdBrowser(browser);
-				tempHold = true;
-				await releaseTab(name, { kill: false });
+				await releaseReplacedTab();
 			} else {
 				// Worker-init options cannot reach a live tab. An open recycles its own tab for them before it is
 				// queued; an ancestor's tab that was published while the open waited is not its to recycle.
@@ -837,11 +842,8 @@ async function acquireTabImpl(
 			}
 		} else {
 			claimTabName(existing, opts, "replace");
-			if (existing.browser === browser) {
-				holdBrowser(browser);
-				tempHold = true;
-			}
-			await releaseTab(name, { kill: false });
+			if (existing.browser === browser) await releaseReplacedTab();
+			else await releaseTab(name, { kill: false });
 		}
 	}
 
