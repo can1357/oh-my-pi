@@ -565,6 +565,106 @@ impl FrameGeometry {
 	}
 }
 
+/// A display and the pixels captured from it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct CapturedDisplay {
+	pub display: DesktopDisplay,
+	pub image:   RgbaImage,
+}
+
+/// One image of the captured displays and the frame mapping it to the desktop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct DesktopImage {
+	pub image: RgbaImage,
+	pub frame: FrameGeometry,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn scaled_edge(value: u32, scale: f64) -> u32 {
+	(f64::from(value) * scale)
+		.round()
+		.clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+/// Draws displays into one image, placed as they are on the desktop. All are
+/// drawn at the largest scale among them, so displays of different scales
+/// neither overlap nor drift apart; a lone display keeps its own pixels.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn compose_displays(mut captured: Vec<CapturedDisplay>) -> CoreResult<DesktopImage> {
+	if captured.len() == 1
+		&& let Some(CapturedDisplay { display, image }) = captured.pop()
+	{
+		let frame = FrameGeometry::for_displays(std::slice::from_ref(&display));
+		return Ok(DesktopImage { image, frame });
+	}
+	let displays = || captured.iter().map(|captured| &captured.display);
+	let render_scale = displays().fold(1.0f64, |scale, display| scale.max(display.scale));
+	let min_x = displays()
+		.map(|display| i64::from(display.x))
+		.min()
+		.unwrap_or(0);
+	let min_y = displays()
+		.map(|display| i64::from(display.y))
+		.min()
+		.unwrap_or(0);
+	let max_x = displays()
+		.map(|display| i64::from(display.x) + i64::from(display.width))
+		.max()
+		.unwrap_or(0);
+	let max_y = displays()
+		.map(|display| i64::from(display.y) + i64::from(display.height))
+		.max()
+		.unwrap_or(0);
+	let logical_width = u32::try_from(max_x - min_x)
+		.map_err(|_| DesktopError::capture_failed("desktop logical width overflow"))?;
+	let logical_height = u32::try_from(max_y - min_y)
+		.map_err(|_| DesktopError::capture_failed("desktop logical height overflow"))?;
+	let target_width = scaled_edge(logical_width, render_scale).max(1);
+	let target_height = scaled_edge(logical_height, render_scale).max(1);
+	if u64::from(target_width) * u64::from(target_height) > MAX_COMPOSITE_PIXELS {
+		return Err(DesktopError::capture_failed(format!(
+			"composite {target_width}x{target_height} exceeds the native safety limit",
+		)));
+	}
+	let mut placed = Vec::with_capacity(captured.len());
+	let image = compose(
+		target_width,
+		target_height,
+		Rgba([0, 0, 0, 255]),
+		captured
+			.into_iter()
+			.map(|CapturedDisplay { mut display, image }| {
+				let offset_x = u32::try_from(i64::from(display.x) - min_x)
+					.map_err(|_| DesktopError::capture_failed("display x offset overflow"))?;
+				let offset_y = u32::try_from(i64::from(display.y) - min_y)
+					.map_err(|_| DesktopError::capture_failed("display y offset overflow"))?;
+				// Both edges are rounded from the desktop's own, so that a tile
+				// ends where the canvas or the next tile does.
+				let right = scaled_edge(offset_x + display.width, render_scale);
+				let bottom = scaled_edge(offset_y + display.height, render_scale);
+				display.pixel_x = scaled_edge(offset_x, render_scale);
+				display.pixel_y = scaled_edge(offset_y, render_scale);
+				display.pixel_width = (right - display.pixel_x).max(1);
+				display.pixel_height = (bottom - display.pixel_y).max(1);
+				let rendered =
+					if image.width() == display.pixel_width && image.height() == display.pixel_height {
+						image
+					} else {
+						image::imageops::resize(
+							&image,
+							display.pixel_width,
+							display.pixel_height,
+							FilterType::Triangle,
+						)
+					};
+				let tile = (rendered, display.pixel_x, display.pixel_y);
+				placed.push(display);
+				Ok(tile)
+			}),
+	)?;
+	Ok(DesktopImage { image, frame: FrameGeometry::for_displays(&placed) })
+}
+
 /// Places each `(image, pixel_x, pixel_y)` tile onto a `width`×`height`
 /// canvas filled with `background`, clipping tiles at the canvas edge.
 ///
@@ -850,5 +950,37 @@ mod tests {
 		image::imageops::replace(&mut reference, &tile(2, 2, 1), 0, 0);
 		image::imageops::replace(&mut reference, &tile(3, 3, 2), 3, 1);
 		assert_eq!(canvas, reference);
+	}
+
+	/// An offset and a size can each round up where their sum does not. The
+	/// image and its frame must still agree, or every zoom is refused.
+	#[test]
+	fn a_composite_with_fractional_edges_can_be_zoomed() {
+		let captured = |id: &str, x, y, width, height, scale: f64| {
+			let display = DesktopDisplay {
+				id: id.into(),
+				x,
+				y,
+				width,
+				height,
+				pixel_width: scaled_edge(width, scale),
+				pixel_height: scaled_edge(height, scale),
+				..display(scale)
+			};
+			CapturedDisplay {
+				image: RgbaImage::new(display.pixel_width, display.pixel_height),
+				display,
+			}
+		};
+		let DesktopImage { image, frame } = compose_displays(vec![
+			captured("above", 0, 0, 1536, 864, 1.25),
+			captured("below", 202, 864, 1366, 768, 1.0),
+		])
+		.expect("both displays fit one image");
+		assert_eq!(image.dimensions(), frame.dimensions());
+		let corner = CaptureRegion { x: 1900.0, y: 1940.0, width: 60.0, height: 100.0 };
+		frame
+			.crop_region(image, &frame, &corner, &CaptureCaps::default())
+			.expect("the layout is unchanged");
 	}
 }

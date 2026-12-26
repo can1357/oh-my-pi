@@ -34,6 +34,8 @@ const SCREENCAST_TOKEN: &str = "screencast-token";
 /// Bounds each `ScreenCast` portal step that does not wait on the user.
 const PORTAL_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stream may take to agree on its format, which needs no frame.
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(1);
 /// The `Timeout` a `ScreenCast` step waiting on the share picker ends with.
 /// The step may also have been waiting on the portal itself, so it does not
 /// claim a picker was shown.
@@ -42,11 +44,22 @@ const PICKER_UNANSWERED: &str = "the screen-share portal did not answer before t
                                  picker, which can open behind other windows, ask the user to \
                                  answer it, then retry";
 
+/// One shared monitor's stream.
 struct ScreenCast {
 	node:     u32,
 	fd:       OwnedFd,
 	position: Option<(i32, i32)>,
 	size:     Option<(i32, i32)>,
+	/// A second connection, to read the size that the portal left out before one
+	/// of several monitors is chosen.
+	size_fd:  Option<OwnedFd>,
+}
+
+/// A started portal session and every monitor the user shared with it, ordered
+/// by desktop position so that a monitor keeps its index while the layout
+/// stays, whatever order the portal lists the streams in.
+struct ScreenShare {
+	monitors: Vec<ScreenCast>,
 	session:  std::sync::Arc<Session<Screencast>>,
 	pin:      Option<pinned::Pin>,
 }
@@ -83,7 +96,7 @@ fn picker_request<'a, T: 'a>(
 	}
 }
 
-async fn open_screencast(retained: bool) -> CoreResult<ScreenCast> {
+async fn open_screencast(retained: bool) -> CoreResult<ScreenShare> {
 	let portal = portal_request(async {
 		Screencast::new()
 			.await
@@ -134,36 +147,52 @@ async fn open_screencast(retained: bool) -> CoreResult<ScreenCast> {
 		.response()
 		.map_err(|err| DesktopError::capture_failed(format!("ScreenCast permission: {err}")))?;
 		store_token(SCREENCAST_TOKEN, response.restore_token());
-		let stream = response
-			.streams()
+		let streams = response.streams();
+		let first = streams
 			.first()
 			.ok_or_else(|| DesktopError::capture_failed("ScreenCast returned no monitor stream"))?;
-		let node = stream.pipe_wire_node_id();
-		let position = stream.position();
-		let size = stream.size();
 		if !pinned::identified_monitor(
-			response.streams().len(),
-			stream.source_type(),
-			node,
-			position,
-			size,
+			streams.len(),
+			first.source_type(),
+			first.pipe_wire_node_id(),
+			first.position(),
+			first.size(),
 		) {
 			pin = None;
 		}
-		let fd = portal_request(async {
-			portal
-				.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
-				.await
-				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
-		})
-		.await?;
-		Ok::<_, DesktopError>((node, fd, position, size, pin))
+		// Each stream is read over a PipeWire connection of its own.
+		let remote = || {
+			portal_request(async {
+				portal
+					.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+					.await
+					.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
+			})
+		};
+		let mut monitors = Vec::with_capacity(streams.len());
+		for stream in streams {
+			let size = stream
+				.size()
+				.filter(|(width, height)| *width > 0 && *height > 0);
+			let size_fd = if size.is_none() && streams.len() > 1 {
+				Some(remote().await?)
+			} else {
+				None
+			};
+			monitors.push(ScreenCast {
+				node: stream.pipe_wire_node_id(),
+				fd: remote().await?,
+				position: stream.position(),
+				size,
+				size_fd,
+			});
+		}
+		monitors.sort_by_key(|monitor| monitor.position);
+		Ok::<_, DesktopError>((monitors, pin))
 	}
 	.await;
 	match opened {
-		Ok((node, fd, position, size, pin)) => {
-			Ok(ScreenCast { node, fd, position, size, session, pin })
-		},
+		Ok((monitors, pin)) => Ok(ScreenShare { monitors, session, pin }),
 		Err(error) => {
 			let _ = tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await;
 			Err(error)
@@ -272,7 +301,7 @@ fn rgba_from_plane(
 		.map_err(DesktopError::capture_failed)
 }
 
-/// What the stream callbacks share with the loop waiting for a frame.
+/// What the stream callbacks share with the loop waiting on the stream.
 struct Listener {
 	pw:       &'static PipeWire,
 	stream:   *mut pipewire::Stream,
@@ -298,7 +327,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
 unsafe extern "C" fn on_process(data: *mut c_void) {
 	// SAFETY: as in `on_param_changed`.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	if listener.frame.is_some() {
+	if !listener.pixels || listener.frame.is_some() {
 		return;
 	}
 	let pw = listener.pw;
@@ -313,19 +342,10 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 		let format = listener.format.unwrap_or_default();
 		listener.frame = Some(if format.width == 0 || format.height == 0 {
 			Err(DesktopError::capture_failed("PipeWire negotiated an empty frame"))
-		} else if listener.pixels {
+		} else {
 			rgba_from_plane(&plane, format, listener.deadline).map(|image| CapturedFrame {
 				received: Some(received),
 				image:    Some(image),
-				width:    format.width,
-				height:   format.height,
-			})
-		} else {
-			// Validation needs the negotiated pixel extent, not a copy or
-			// conversion of the compositor's image buffer.
-			Ok(CapturedFrame {
-				received: None,
-				image:    None,
 				width:    format.width,
 				height:   format.height,
 			})
@@ -478,14 +498,18 @@ impl<L: StreamListener> Connection<L> {
 	}
 }
 
-fn grab_pipewire_frame(
+/// Runs a connection to the portal's `node` until `ready` takes a result from
+/// its listener. Frames are read only for `pixels`.
+fn read_stream<T>(
 	pw: &'static PipeWire,
 	node: u32,
 	fd: OwnedFd,
 	pixels: bool,
-) -> CoreResult<CapturedFrame> {
+	timeout: Duration,
+	ready: impl Fn(&mut Listener) -> Option<CoreResult<T>>,
+) -> CoreResult<T> {
 	control::check()?;
-	let deadline = Instant::now() + FRAME_TIMEOUT;
+	let deadline = Instant::now() + timeout;
 	let connection = Connection::open(
 		pw,
 		node,
@@ -498,17 +522,33 @@ fn grab_pipewire_frame(
 		control::check()?;
 		// SAFETY: the callbacks run only inside `pipewire::iterate`, so nothing
 		// else borrows the listener here.
-		if let Some(result) = unsafe { (*connection.listener).frame.take() } {
+		if let Some(result) = ready(unsafe { &mut *connection.listener }) {
 			return result;
 		}
 		if Instant::now() >= deadline {
-			return Err(DesktopError::capture_failed("PipeWire frame timed out"));
+			let missing = if pixels { "frame" } else { "format" };
+			return Err(DesktopError::capture_failed(format!("PipeWire {missing} timed out")));
 		}
 		// SAFETY: `pw_loop` belongs to this thread's live main loop.
 		if unsafe { pipewire::iterate(pw_loop, Duration::from_millis(10)) } < 0 {
 			return Err(DesktopError::capture_failed("PipeWire loop failed before producing a frame"));
 		}
 	}
+}
+
+fn grab_pipewire_frame(pw: &'static PipeWire, node: u32, fd: OwnedFd) -> CoreResult<CapturedFrame> {
+	read_stream(pw, node, fd, true, FRAME_TIMEOUT, |listener| listener.frame.take())
+}
+
+/// The format a stream agrees on, which carries its monitor's pixel size. It
+/// comes before any frame, so a stream that sends none still has one.
+fn stream_format(pw: &'static PipeWire, node: u32, fd: OwnedFd) -> CoreResult<VideoFormat> {
+	read_stream(pw, node, fd, false, FORMAT_TIMEOUT, |listener| {
+		listener
+			.format
+			.filter(|format| format.width > 0 && format.height > 0)
+			.map(Ok)
+	})
 }
 
 fn loaded(pw: pipewire::Loaded) -> CoreResult<&'static PipeWire> {
@@ -519,37 +559,113 @@ fn loaded(pw: pipewire::Loaded) -> CoreResult<&'static PipeWire> {
 	})
 }
 
-fn capture_stream(
-	pw: pipewire::Loaded,
-	pixels: bool,
-) -> CoreResult<(CapturedFrame, super::PortalGeometry)> {
-	control::check()?;
-	let pw = loaded(pw)?;
-	let runtime = super::portal::portal_runtime()?;
-	let ScreenCast { node, fd, position, size, session, .. } =
-		runtime.block_on(open_screencast(false))?;
-	let captured = grab_pipewire_frame(pw, node, fd, pixels);
-	let _ = runtime.block_on(async {
-		tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
-	});
-	control::check()?;
-	let captured = captured?;
-	let geometry = super::PortalGeometry::new(position, size, captured.width, captured.height);
-	Ok((captured, geometry))
+/// A shared monitor's geometry, with its pixels when they were asked for.
+pub(super) struct Monitor {
+	pub(super) geometry: super::PortalGeometry,
+	pub(super) image:    Option<RgbaImage>,
+	pub(super) received: Option<Instant>,
 }
 
-pub(super) fn capture(
-	pw: pipewire::Loaded,
-) -> CoreResult<(RgbaImage, super::PortalGeometry, Option<Instant>)> {
-	let (frame, geometry) = capture_stream(pw, true)?;
-	let image = frame
-		.image
-		.ok_or_else(|| DesktopError::internal("PipeWire capture omitted pixels"))?;
-	Ok((image, geometry, frame.received))
+/// A share opened for one capture. The portal names every monitor's place
+/// before any frame is read, so the caller can choose which to read. Dropping
+/// it ends the share.
+pub(super) struct OpenShare {
+	pw:       &'static PipeWire,
+	monitors: Vec<ScreenCast>,
+	session:  std::sync::Arc<Session<Screencast>>,
 }
 
-pub(super) fn geometry(pw: pipewire::Loaded) -> CoreResult<super::PortalGeometry> {
-	capture_stream(pw, false).map(|(_, geometry)| geometry)
+impl OpenShare {
+	fn open(pw: pipewire::Loaded) -> CoreResult<Self> {
+		control::check()?;
+		let pw = loaded(pw)?;
+		let ScreenShare { monitors, session, .. } =
+			super::portal::portal_runtime()?.block_on(open_screencast(false))?;
+		let mut share = Self { pw, monitors, session };
+		for monitor in &mut share.monitors {
+			let Some(fd) = monitor.size_fd.take() else {
+				continue;
+			};
+			match stream_format(pw, monitor.node, fd) {
+				Ok(format) => {
+					monitor.size = i32::try_from(format.width)
+						.ok()
+						.zip(i32::try_from(format.height).ok());
+				},
+				// The monitor stays unplaced, which refuses what needs its bounds.
+				Err(_) => control::check()?,
+			}
+		}
+		Ok(share)
+	}
+
+	/// Where each monitor is. Its pixel size is known only once it is read.
+	fn geometries(&self) -> Vec<super::PortalGeometry> {
+		self
+			.monitors
+			.iter()
+			.map(|monitor| super::PortalGeometry::new(monitor.position, monitor.size, 0, 0))
+			.collect()
+	}
+
+	/// Every monitor, with the pixels of those `wanted` by index. One that is
+	/// not wanted and does not answer is taken at scale 1; coordinate input
+	/// measures every monitor again and is refused if that was wrong.
+	fn read(mut self, wanted: impl Fn(usize) -> bool) -> CoreResult<Vec<Monitor>> {
+		let pw = self.pw;
+		let monitors = std::mem::take(&mut self.monitors)
+			.into_iter()
+			.enumerate()
+			.map(|(index, ScreenCast { node, fd, position, size, .. })| {
+				if wanted(index) {
+					let frame = grab_pipewire_frame(pw, node, fd)?;
+					return Ok(Monitor {
+						geometry: super::PortalGeometry::new(position, size, frame.width, frame.height),
+						image:    frame.image,
+						received: frame.received,
+					});
+				}
+				let format = stream_format(pw, node, fd);
+				control::check()?;
+				let (width, height) = size.unwrap_or_default();
+				let geometry = match format {
+					Ok(format) => {
+						super::PortalGeometry::new(position, size, format.width, format.height)
+					},
+					Err(_) => super::PortalGeometry::new(position, size, width as u32, height as u32),
+				};
+				Ok(Monitor { geometry, image: None, received: None })
+			})
+			.collect::<CoreResult<Vec<_>>>();
+		drop(self);
+		control::check()?;
+		monitors
+	}
+
+	/// Every monitor's geometry, or an error when any of them does not answer.
+	fn measure(mut self) -> CoreResult<Vec<super::PortalGeometry>> {
+		let pw = self.pw;
+		let geometries = std::mem::take(&mut self.monitors)
+			.into_iter()
+			.map(|ScreenCast { node, fd, position, size, .. }| {
+				let format = stream_format(pw, node, fd)?;
+				Ok(super::PortalGeometry::new(position, size, format.width, format.height))
+			})
+			.collect();
+		drop(self);
+		control::check()?;
+		geometries
+	}
+}
+
+impl Drop for OpenShare {
+	fn drop(&mut self) {
+		if let Ok(runtime) = super::portal::portal_runtime() {
+			let _ = runtime.block_on(async {
+				tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, self.session.close()).await
+			});
+		}
+	}
 }
 
 #[cfg(test)]
@@ -594,7 +710,9 @@ mod tests {
 		let source = control::CancellationSource::default();
 		let token = source.token();
 		source.cancel();
-		let result = control::with_token_for_test(&token, || geometry(Err("not loaded")));
+		let result = control::with_token_for_test(&token, || {
+			share::Shares::PerCapture.geometry(Err("not loaded"))
+		});
 		assert_eq!(result.unwrap_err().code, token.check().unwrap_err().code);
 	}
 }

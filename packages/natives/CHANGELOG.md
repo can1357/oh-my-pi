@@ -7,6 +7,11 @@
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
 
+### Added
+
+- On Wayland, `computer` now sees every monitor shared in the screen-share dialog instead of only the first. Each is its own display (`wayland-portal-0`, `wayland-portal-1`, …), `active` follows the focused window when its position is known, and `all` combines monitors of different scales ([#24459](https://github.com/can1357/oh-my-pi/pull/24459) by [@tdortman](https://github.com/tdortman)).
+- On KDE Plasma Wayland, `computer.windows()` now lists every window with its real position, also of applications without accessibility, so `computer.window(…)`, window screenshots and the `active` display work there ([#24460](https://github.com/can1357/oh-my-pi/pull/24460) by [@tdortman](https://github.com/tdortman)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

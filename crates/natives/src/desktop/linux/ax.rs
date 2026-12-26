@@ -34,8 +34,8 @@ mod menus;
 /// the action inside its D-Bus dispatch, so an action that opens a modal
 /// dialog leaves the app answering no request until that dialog closes.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-/// Most windows [`AtSpiAx::windows`] lists.
-const MAX_WINDOWS: usize = 48;
+/// Most windows a listing on Wayland returns.
+pub(crate) const MAX_WINDOWS: usize = 48;
 
 pub struct AtSpiAx {
 	rt:            Runtime,
