@@ -591,10 +591,14 @@ describe("ProcessWatch", () => {
 		await advance(30);
 		expect(JSON.stringify(judge.requests[0]!.state)).toContain("build.log");
 		expect(JSON.stringify(judge.requests[0]!.state)).not.toContain("quiet_for");
-		const { content, details } = drain(queue)[0]!;
-		expect(details?.jobs.map(flag => flag.jobId)).toEqual(["restored", "released", "unreadable", "promoted"]);
 		// Told that a job wrote nothing, the agent may stop one that is writing.
-		expect(content).not.toMatch(/nothing|no output/);
+		const flags = drain(queue)[0]!.details!.jobs;
+		expect(flags.map(flag => [flag.jobId, flag.quietMs, flag.silent])).toEqual([
+			["restored", undefined, undefined],
+			["released", undefined, undefined],
+			["unreadable", undefined, undefined],
+			["promoted", undefined, undefined],
+		]);
 	});
 
 	it("shows an unfinished last line, such as a prompt a job started with `cmd &` waits at", async () => {

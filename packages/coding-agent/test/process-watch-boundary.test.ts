@@ -18,7 +18,6 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const MOCK_API_SOURCE = "test/process-watch-boundary";
 const REPORT = "FULL_REPORT";
-const NOTICE = "A check on the background jobs running now found";
 
 let kit: LeanSessionKit;
 let release: PromiseWithResolvers<string>;
@@ -65,7 +64,18 @@ async function start(
 		...overrides,
 	});
 	const session = await kit.start({ model, settings, toolNames: ["read"], ...options });
-	const sawNotice = () => model.calls.map(call => JSON.stringify(call.context.messages).includes(NOTICE));
+	/** For each request so far, whether a notice the session took was in it. */
+	const sawNotice = () => {
+		const notices = session.messages.flatMap(message =>
+			message.role === "custom" && message.customType === PROCESS_WATCH_MESSAGE_TYPE
+				? [JSON.stringify(message.content).slice(1, -1)]
+				: [],
+		);
+		return model.calls.map(call => {
+			const sent = JSON.stringify(call.context.messages);
+			return notices.some(notice => sent.includes(notice));
+		});
+	};
 	return { session, settings, sawNotice };
 }
 
