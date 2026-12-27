@@ -128,8 +128,9 @@ fn loses_tracked_changes(
 	changed_assumed_unchanged(git, dir, &check.pathspecs, deadline)
 }
 
-/// The top of the work tree and the index, which counts as unreadable when
-/// it is missing or malformed.
+/// The top of the work tree and the index: one with no entries when there is
+/// no index file yet (`git init`, then `git fetch`), `None` when the file
+/// cannot be read.
 fn work_tree_index(
 	git: &cli::InertGit,
 	dir: &Path,
@@ -151,7 +152,7 @@ fn work_tree_index(
 		.parse::<gix::hash::Kind>()
 		.ok()
 		.and_then(|kind| {
-			gix::index::File::at(dir.join(index_path), kind, true, Default::default()).ok()
+			gix::index::File::at_or_default(dir.join(index_path), kind, true, Default::default()).ok()
 		});
 	Ok((PathBuf::from(top), index))
 }
@@ -697,6 +698,29 @@ mod tests {
 
 		fs::remove_file(root.join("a.txt"))?;
 		assert!(discards_work(root, &DISCOVERED, &HARD_RESET)?);
+		Ok(())
+	}
+
+	/// A fresh repository with only fetched refs has no index file: it tracks
+	/// nothing a reset could lose, but untracked files can be in the way.
+	#[test]
+	fn a_repository_without_an_index_has_no_tracked_changes() -> TestResult {
+		let origin = repo()?;
+		let dir = tempfile::tempdir()?;
+		let root = dir.path();
+		git(root, &["init", "-q", "-b", "main"])?;
+		git(root, &["remote", "add", "origin", &origin.path().to_string_lossy()])?;
+		git(root, &["fetch", "-q", "origin"])?;
+		assert!(!root.join(".git").join("index").exists());
+		let to_origin = DiscardCheck::Tracked(TrackedCheck {
+			source: Some("origin/main".to_owned()),
+			..TrackedCheck::default()
+		});
+		assert!(!discards_work(root, &DISCOVERED, &HARD_RESET)?);
+		assert!(!discards_work(root, &DISCOVERED, &to_origin)?);
+
+		fs::write(root.join("a.txt"), "mine\n")?;
+		assert!(discards_work(root, &DISCOVERED, &to_origin)?, "origin/main tracks a.txt");
 		Ok(())
 	}
 
