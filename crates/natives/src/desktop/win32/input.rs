@@ -11,7 +11,7 @@ use windows_sys::Win32::{
 use super::{
 	super::{
 		backend::{DeliveryMode, ElementInput, Modifiers, MouseButton, PointerEvent},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError},
 		keys::{KeyDirection, KeyName, hold_keys as with_held_keys},
 		types::Target,
@@ -148,10 +148,14 @@ fn global_pointer(event: PointerEvent) -> CoreResult<()> {
 			with_global_keys(&keys, || {
 				foreground::move_pointer(start_x, start_y)?;
 				control::check()?;
+				let mut held = cursor::Pressed::default();
 				let movement = global_button(button, true).and_then(|()| {
+					held = cursor::begin_drag((start_x, start_y));
 					path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(Duration::from_millis(16))?;
-						foreground::move_pointer(x, y)
+						foreground::move_pointer(x, y)?;
+						held.dragged((x, y));
+						Ok(())
 					})
 				});
 				let release = control::cleanup(|| global_button(button, false));
@@ -177,7 +181,10 @@ mod background {
 	use std::{ffi::c_void, time::Duration};
 
 	use windows_sys::Win32::{
-		Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, WPARAM},
+		Foundation::{
+			ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, POINT,
+			WPARAM,
+		},
 		UI::{
 			Input::KeyboardAndMouse::{
 				IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyExW, VK_BACK, VK_CAPITAL, VK_CONTROL,
@@ -200,7 +207,7 @@ mod background {
 
 	use super::{
 		CoreResult, DesktopError, KeyDirection, KeyName, Modifiers, MouseButton, PointerEvent,
-		control, with_held_keys,
+		control, cursor, with_held_keys,
 	};
 	use crate::desktop::win32::{
 		ax::Win32Ax,
@@ -297,19 +304,26 @@ mod background {
 
 	fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> CoreResult<()> {
 		control::check()?;
+		try_post(hwnd, message, wparam, lparam).map_err(post_failed)
+	}
+
+	/// Posts a message, or returns the Win32 error that refused it.
+	fn try_post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), u32> {
 		// SAFETY: Win32 copies these scalar message parameters into the validated
 		// target's queue and retains no borrowed memory.
 		if unsafe { PostMessageW(hwnd, message, wparam, lparam) } != 0 {
-			Ok(())
+			return Ok(());
+		}
+		// SAFETY: GetLastError has no preconditions and is read immediately.
+		Err(unsafe { GetLastError() })
+	}
+
+	fn post_failed(error: u32) -> DesktopError {
+		let message = format!("PostMessageW failed with Win32 error {error}");
+		if error == ERROR_ACCESS_DENIED {
+			DesktopError::permission_denied(message)
 		} else {
-			// SAFETY: GetLastError has no preconditions and is read immediately.
-			let error = unsafe { GetLastError() };
-			let message = format!("PostMessageW failed with Win32 error {error}");
-			Err(if error == ERROR_ACCESS_DENIED {
-				DesktopError::permission_denied(message)
-			} else {
-				DesktopError::input_failed(message)
-			})
+			DesktopError::input_failed(message)
 		}
 	}
 
@@ -501,6 +515,7 @@ mod background {
 				with_keys(target, &keys, || {
 					post(target, WM_MOUSEMOVE, 0, start)?;
 					post(target, down, button_flag, start)?;
+					let held = cursor::begin_drag((x, y));
 					let mut end = start;
 					let movement = (|| {
 						control::wait(CLICK_HOLD)?;
@@ -513,6 +528,7 @@ mod background {
 								control::check()?;
 								let next = client_point(target, x, y)?;
 								post(target, WM_MOUSEMOVE, button_flag, next)?;
+								held.dragged((x, y));
 								end = next;
 								control::sent_gap_wait(DRAG_STEP, index == last)
 							})
@@ -690,6 +706,22 @@ mod background {
 		/// ([`ensure_unmodified`]), so Alt is never down and no transition is a
 		/// `WM_SYSKEY*` message.
 		fn transition(&self, vk: u16, down: bool) -> CoreResult<()> {
+			let (message, lparam) = self.message(vk, down);
+			post(self.hwnd, message, usize::from(vk), lparam)
+		}
+
+		/// Releases a key [`KEY_GAP`] after its press. A window gone so soon was
+		/// most likely closed by the press, as Return does a dialog, and none is
+		/// left holding the key.
+		fn release_tap(&self, vk: u16) -> CoreResult<()> {
+			let (message, lparam) = self.message(vk, false);
+			match try_post(self.hwnd, message, usize::from(vk), lparam) {
+				Err(ERROR_INVALID_WINDOW_HANDLE) => Ok(()),
+				posted => posted.map_err(post_failed),
+			}
+		}
+
+		fn message(&self, vk: u16, down: bool) -> (u32, LPARAM) {
 			// SAFETY: MapVirtualKeyExW is a pure scalar lookup in the receiving
 			// layout.
 			let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, self.layout) } & 0xff;
@@ -700,18 +732,21 @@ mod background {
 			if !down {
 				bits |= (1 << 30) | (1 << 31);
 			}
-			post(
-				self.hwnd,
-				if down { WM_KEYDOWN } else { WM_KEYUP },
-				usize::from(vk),
-				i32::from_ne_bytes(bits.to_ne_bytes()) as isize,
-			)
+			(if down { WM_KEYDOWN } else { WM_KEYUP }, i32::from_ne_bytes(bits.to_ne_bytes()) as isize)
 		}
 
 		fn emit(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
 			match direction {
 				KeyDirection::Press => self.key(key, true),
 				KeyDirection::Release => control::cleanup(|| self.key(key, false)),
+			}
+		}
+
+		/// [`Self::emit`] for a key released [`KEY_GAP`] after its press.
+		fn tap(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
+			match direction {
+				KeyDirection::Press => self.key(key, true),
+				KeyDirection::Release => self.release_tap(virtual_key(key, self.layout)?.0),
 			}
 		}
 
@@ -785,7 +820,7 @@ mod background {
 	/// windows, when given). A shortcut fires on its last press, so the gap
 	/// before the releases settles: a cancel then stops the next call.
 	pub(super) fn key_chord(id: &str, keys: &[KeyName], element: Option<HWND>) -> CoreResult<()> {
-		with_window_keys(id, keys, element, || {
+		with_window_keys(id, keys, element, KeyEmitter::tap, || {
 			control::settle(KEY_GAP);
 			Ok(())
 		})
@@ -799,13 +834,14 @@ mod background {
 		duration: Duration,
 		element: Option<HWND>,
 	) -> CoreResult<()> {
-		with_window_keys(id, keys, element, || control::wait(duration))
+		with_window_keys(id, keys, element, KeyEmitter::emit, || control::wait(duration))
 	}
 
 	fn with_window_keys(
 		id: &str,
 		keys: &[KeyName],
 		element: Option<HWND>,
+		emit_transition: fn(&mut KeyEmitter, KeyName, KeyDirection) -> CoreResult<()>,
 		held: impl FnOnce() -> CoreResult<()>,
 	) -> CoreResult<()> {
 		control::check()?;
@@ -823,7 +859,7 @@ mod background {
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
-			KeyEmitter::emit,
+			emit_transition,
 			|_| held(),
 			super::completed,
 		)
@@ -850,8 +886,7 @@ mod background {
 					TextUnit::Enter => {
 						emitter.transition(VK_RETURN, true)?;
 						let result = control::sent_gap_wait(KEY_GAP, sent);
-						let release = control::cleanup(|| emitter.transition(VK_RETURN, false));
-						super::completed(result, release)?;
+						super::completed(result, emitter.release_tap(VK_RETURN))?;
 						control::sent_gap_wait(KEY_GAP + ENTER_SETTLE, sent)?;
 					},
 					TextUnit::Char(character) => {
@@ -874,8 +909,8 @@ mod background {
 			UI::{
 				HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
 				WindowsAndMessaging::{
-					BS_OWNERDRAW, BS_PUSHBUTTON, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow,
-					WS_VISIBLE,
+					BS_OWNERDRAW, BS_PUSHBUTTON, DefWindowProcW, DestroyWindow, GWLP_WNDPROC, GetParent,
+					SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WS_VISIBLE,
 				},
 			},
 		};
@@ -897,6 +932,49 @@ mod background {
 				count:     1,
 				modifiers: Modifiers::default(),
 			}
+		}
+
+		/// A field whose window closes when it reads a Return, as a dialog's
+		/// does.
+		unsafe extern "system" fn closing_field(
+			hwnd: HWND,
+			message: u32,
+			wparam: WPARAM,
+			lparam: LPARAM,
+		) -> isize {
+			// SAFETY: this fixture owns both windows; the arguments are the
+			// procedure's own.
+			unsafe {
+				if message == WM_KEYDOWN && wparam == usize::from(VK_RETURN) {
+					DestroyWindow(GetParent(hwnd));
+					return 0;
+				}
+				DefWindowProcW(hwnd, message, wparam, lparam)
+			}
+		}
+
+		#[test]
+		fn a_return_that_closes_its_window_succeeds_unless_more_was_to_follow() {
+			let fixture = ButtonThread::new();
+			let into_dialog = |input: fn(&str, Option<HWND>) -> CoreResult<()>| {
+				let (parent, field) = fixture.run(|| {
+					let parent = button_parent();
+					let field = button(parent, "STATIC", 0);
+					// SAFETY: this thread owns the field.
+					unsafe {
+						SetWindowLongPtrW(field, GWLP_WNDPROC, closing_field as *const () as isize)
+					};
+					(parent as usize, field as usize)
+				});
+				input(&parent.to_string(), Some(field as HWND))
+			};
+			into_dialog(|id, field| type_text(id, "name\n", field)).unwrap();
+			into_dialog(|id, field| key_chord(id, &[KeyName::Enter], field)).unwrap();
+			into_dialog(|id, field| type_text(id, "name\nmore", field)).unwrap_err();
+			into_dialog(|id, field| {
+				hold_keys(id, &[KeyName::Enter], Duration::from_millis(200), field)
+			})
+			.unwrap_err();
 		}
 
 		#[test]
@@ -986,6 +1064,7 @@ mod foreground {
 
 	use super::{
 		CoreResult, DesktopError, KeyName, Modifiers, MouseButton, PointerEvent, background, control,
+		cursor,
 	};
 	use crate::desktop::{
 		types::DesktopFocusReturn,
@@ -1503,9 +1582,12 @@ mod foreground {
 				let (down, up) = button_flags(button);
 				with_keys(Some(target), &keys, || {
 					send_to(target, &[start, mouse_event(down, 0)])?;
+					let held = cursor::begin_drag((x, y));
 					let movement = path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(DRAG_STEP)?;
-						send_to(target, &[move_event(x, y)?])
+						send_to(target, &[move_event(x, y)?])?;
+						held.dragged((x, y));
+						Ok(())
 					});
 					// Releases must still reach the system input state when
 					// focus changed or the operation was cancelled during a drag.

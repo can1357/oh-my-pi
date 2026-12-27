@@ -164,16 +164,26 @@ function addConversation(state: ShapeState, text: string): void {
 	for (const w of words(text)) state.words.add(w);
 }
 
-/** All blocks of a call compare to the same previous call; only applied cuts populate this call's set. */
+/**
+ * What a call's blocks share: the lines the previous call collapsed, this call's set (only applied cuts populate it),
+ * and what the call itself wrote.
+ */
 export interface CallCuts {
 	previous?: ReadonlySet<string>;
 	current?: Set<string>;
+	/**
+	 * The call's own text: a heredoc it wrote, a patch it applied, the code it ran with eval. Seen by this call's blocks
+	 * only, so an edit's echo of its rows collapses, while a later view of the file checks what landed there and is
+	 * shown whole.
+	 */
+	wrote: Seen;
 }
 
 /**
- * Records what the agent has said and run up to and including this call: the task, its last words, its earlier
- * commands and this call's command count as seen; the intent only feeds names and words (the seen set
- * leaves `i` out). What it notes for call `toolCallId` stays seen until its result is in the context ({@link syncSeen}).
+ * Records what the agent has said up to and including this call: the task and its last words count as seen; its
+ * intent and commands only feed names and words, and what this call wrote is seen by its own blocks alone
+ * ({@link CallCuts.wrote}). What it notes for call `toolCallId` stays seen until its result is in the context
+ * ({@link syncSeen}).
  */
 export function noteCall(
 	state: ShapeState,
@@ -194,23 +204,20 @@ export function noteCall(
 		addConversation(state, ctx.said);
 	}
 	if (ctx.intent) addConversation(state, ctx.intent);
-	for (const c of ctx.commands) {
-		addSeen(state, c.replace(/\\n/g, "\n"), toolCallId);
-		addConversation(state, c);
-	}
+	for (const c of ctx.commands) addConversation(state, c);
 	const source = command || ctx.source;
 	addConversation(state, source);
-	// A heredoc the agent wrote or a patch it applied is in its context; so is the code it ran with eval.
-	if (tool !== "read") addSeen(state, source.replace(/\\n/g, "\n"), toolCallId);
+	const wrote = emptySeen();
+	if (tool !== "read") addKeys(wrote, seenKeys(source.replace(/\\n/g, "\n")));
 
 	const previous = state.lastCollapsed;
 	if (tool === "edit" || tool === "write" || tool === "ast_edit") {
 		state.lastCollapsed = undefined;
-		return {};
+		return { wrote };
 	}
 	const current = new Set<string>();
 	state.lastCollapsed = current;
-	return { previous, current };
+	return { previous, current, wrote };
 }
 
 /** Records a result of call `toolCallId` as the agent is shown it. */

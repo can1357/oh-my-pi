@@ -83,7 +83,8 @@ impl SymbolType {
 		Self::ORDER
 			.iter()
 			.copied()
-			.find(|symbol| symbol.name().to_lowercase() == normalized)
+			// `normalized` is already lowercased and every name is ASCII.
+			.find(|symbol| symbol.name().eq_ignore_ascii_case(&normalized))
 	}
 }
 

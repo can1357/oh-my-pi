@@ -127,8 +127,10 @@ export type TspEffect = "shimmer" | "pulse" | "none";
  * One styled run of text. `s` holds space-separated semantic tokens
  * (`muted`, `dim`, `strong`, `em`, `accent`, `success`, `warning`, `error`,
  * `info`, `code`, `mono`, `path`, `key`, `link`, `num`, `ins`, `del`, `mark`,
- * `typo`, `icon`, `hide`) or omp theme token names (`thinkingText`,
- * `toolTitle`, …). `mark` highlights (a match, the selected row); `typo` is a
+ * `strike`, `typo`, `icon`, `hide`) or omp theme token names (`thinkingText`,
+ * `toolTitle`, …). `del` is deleted text in the deletion color; `strike` only
+ * strikes the run through, in whatever color it has (a list price the plan
+ * covers). `mark` highlights (a match, the selected row); `typo` is a
  * misspelled word, which the terminal underlines as its own spell checker does.
  * `icon` marks a run of icon glyphs (Nerd Font / Private Use Area codepoints):
  * the terminal draws it in its icon face and spaces it from neighbouring text
@@ -302,6 +304,10 @@ export interface TspColProps {
 	 * tray's agents itself.
 	 */
 	hub?: boolean;
+	/** On `omp.tray`: accepts grouped `tray.batch.*` actions with a JSON array of card refs. */
+	batch?: boolean;
+	/** On `omp.tray.card`: offers a session-only model switch for this agent. */
+	switchModel?: boolean;
 	/** On `omp.tray.card`: what the card stands for. */
 	item?: TspTrayItem;
 	/** On `omp.tray.card` and `omp.tray.peek`: the item's id (an agent id, a job id, or `done`). */
@@ -466,6 +472,11 @@ export interface TspMarkdownProps {
 	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
 	 */
 	marks?: readonly TspSpan[];
+	/**
+	 * Link schemes the program handles itself (Tern's `links` feature): Markdown links of them stay links, and
+	 * a click sends `action` `link` with the href as `value` instead of opening it.
+	 */
+	links?: readonly string[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
 export interface TspDocComment {
@@ -890,6 +901,13 @@ export interface TspEditorProps {
 	/** The program cannot read input yet: while the field has the focus, the terminal keeps
 	 *  what is typed into it, draws it at the caret, and sends it once this clears. */
 	typeahead?: boolean;
+	/** Keys whose holds the program wants reported (`hold` events) while the field has the focus,
+	 *  when `hello.features` lists `"hold"`. Each is a chord: optional `ctrl+`, `alt+`, `shift+`,
+	 *  `cmd+`, then one character or `space`, `enter`, `tab`, `escape`, `backspace`, `delete`,
+	 *  `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `f1`…`f20`; names the
+	 *  terminal can't parse are ignored. A listed key's press still reaches the program (a tap types);
+	 *  once held its repeats never do. Absent or empty: no holds. */
+	hold?: readonly string[];
 }
 export type TspInputProps = Omit<TspEditorProps, "maxLines">;
 export interface TspStatusProps {
@@ -915,6 +933,10 @@ export interface TspOverlayProps {
 	size?: "sm" | "md" | "lg" | "full";
 	modal?: boolean;
 	head?: TspText;
+	/** Muted text after the title. */
+	meta?: TspText;
+	/** The id of the child drawn at the title row's right end (a close or edit button) instead of in the body. */
+	end?: string;
 }
 export interface TspToastProps {
 	text: string;
@@ -1827,6 +1849,15 @@ export type TspEvent =
 	 * the supplied prompt.
 	 */
 	| { ev: "send"; sf: string; id: string; text: string }
+	/**
+	 * Key `key` (its name exactly as `editor`/`input` node `id`'s `hold` lists it) has been held
+	 * 300 ms with no other key pressed (`on`), or that hold ended: the key came up, another key went
+	 * down (this is written ahead of that key), the field lost the keys, or the window went to the
+	 * background. Exactly one `on: false` follows every `on: true`. What the press typed already
+	 * reached the program; it takes that back itself if a hold should not type. Sent only when
+	 * `hello` lists `"hold"`.
+	 */
+	| { ev: "hold"; sf: string; id: string; key: string; on: boolean }
 	/**
 	 * The user clicked into node `id` (an `editor`/`input` without the focus, or
 	 * a `prefs` sheet while the focus is outside it): the program moves its

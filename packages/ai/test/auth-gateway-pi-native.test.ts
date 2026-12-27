@@ -1,16 +1,29 @@
 import { describe, expect, it, vi } from "bun:test";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
+import { TUNNEL_MIN_BUN_VERSION } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	Context,
+	FetchImpl,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { assistant, eventsFor, rawStream, readSse, startGateway, startMockGateway, usage } from "./helpers/tai7";
+import { getAppName } from "@oh-my-pi/pi-utils";
+import {
+	assistant,
+	eventsFor,
+	GW_TOKEN,
+	rawStream,
+	readSse,
+	startGateway,
+	startMockGateway,
+	usage,
+} from "./helpers/tai7";
 
 const context: Context = {
 	systemPrompt: ["you are helpful"],
@@ -193,6 +206,53 @@ describe("pi-native gateway route", () => {
 		});
 		expect(response.ok).toBe(false);
 		expect(gw.calls).toHaveLength(3);
+	});
+
+	// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+	const itTunnel = it.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0);
+	itTunnel("streams pi-native turns through the gateway's delta tunnel under the client's attribution", async () => {
+		await using gw = await startMockGateway({ provider: "openrouter", id: "pi-native-tunnel" });
+		const recorded: Array<{ client?: { app?: string } }> = [];
+		vi.spyOn(gw.storage.usage, "observe").mockImplementation(entry => {
+			recorded.push(entry);
+		});
+		const model = buildModel({
+			id: "pi-native-tunnel",
+			name: "pi-native tunnel",
+			api: "openai-completions",
+			provider: "gateway",
+			baseUrl: gw.url,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1_024,
+			transport: "pi-native",
+		});
+		let httpPosts = 0;
+		const http: FetchImpl = (input, init) => {
+			httpPosts++;
+			return fetch(input, init);
+		};
+		const messages: Context["messages"] = [{ role: "user", content: "hi", timestamp: 0 }];
+		try {
+			for (const text of ["one", "two"]) {
+				gw.mock.push({ content: [text], usage: { input: 10, output: 2 } });
+				const reply = await streamSimple(
+					model,
+					{ messages },
+					{ apiKey: GW_TOKEN, sessionId: "pi-native-tunnel", deltaTunnel: true, fetch: http },
+				).result();
+				expect(reply.content).toEqual([{ type: "text", text }]);
+				messages.push(reply, { role: "user", content: "again", timestamp: 0 });
+			}
+			expect(httpPosts).toBe(0);
+			expect(gw.mock.calls.map(call => call.context.messages.length)).toEqual([1, 3]);
+			// The x-omp-* identity rode the upgrade: without it the gateway books the turns to itself.
+			expect(recorded.map(entry => entry.client?.app)).toEqual([getAppName(), getAppName()]);
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("records observed usage under the caller's x-omp-* identity, host-fallback when absent", async () => {

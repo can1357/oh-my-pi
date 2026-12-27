@@ -23,19 +23,18 @@
  * fences, so wrapping a provider that already heals (or wrapping twice) is a
  * harmless pass-through. Signatures are load-bearing for Google/Gemini/Vertex
  * thought round-tripping, so text sub-blocks carry the source `textSignature`,
- * forwarded thinking blocks their `thinkingSignature` and `summary` state, and forwarded tool calls
- * their `thoughtSignature`.
+ * forwarded thinking blocks keep their signature and display metadata, and
+ * forwarded tool calls carry their `thoughtSignature`.
  *
  * Modeled on {@link wrapInbandToolStream} / `InbandStreamProjector` in
  * `../dialect/owned-stream.ts`. Native tool-call events are forwarded verbatim;
  * with {@link LeakedMarkupOptions.toolCallPattern} the visible text also runs
  * through that model family's tool-call grammar (Kimi, DeepSeek DSML, Qwen XML),
  * so a call the model wrote as text becomes a structured call live, for
- * providers without such a healer of their own.
+ * providers that do not host {@link MarkupHealingScanner} themselves.
  */
 
-import { ThinkingInbandScanner } from "../dialect/thinking";
-import type { InbandScanEvent, InbandScanner } from "../dialect/types";
+import type { InbandScanEvent } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
 import type {
 	AnthropicServerToolContent,
@@ -53,17 +52,13 @@ import {
 	syncToolCallSymbols,
 } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
-import {
-	createToolCallHealingScanner,
-	generateHealedToolCallId,
-	type StreamMarkupHealingPattern,
-} from "./stream-markup-healing";
+import { generateHealedToolCallId, type MarkupHealingOptions, MarkupHealingScanner } from "./stream-markup-healing";
 
-/** Extra grammars {@link wrapLeakedThinkingStream} heals out of the visible text. */
-export interface LeakedMarkupOptions {
-	/** Tool-call grammar whose calls written as text become structured calls; `thinking` adds none. */
-	readonly toolCallPattern?: StreamMarkupHealingPattern;
-}
+/** What {@link wrapLeakedThinkingStream} heals out of the visible text besides reasoning. */
+export type LeakedMarkupOptions = Pick<
+	MarkupHealingOptions,
+	"toolCallPattern" | "context" | "callsRun" | "textCallLacksIntent"
+>;
 
 /** A natural `stop` becomes `toolUse` once a healed call joins the turn; any other finish stands. */
 function healedStopReason<T extends StopReason>(reason: T, healedToolCall: boolean): T | "toolUse" {
@@ -83,10 +78,14 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 	syncToolCallSymbols(target, source);
 }
 
-/** Copy the replay-relevant state a source thinking block has gained so far. */
-function adoptThinkingState(target: ThinkingContent, source: ThinkingContent | undefined): void {
-	if (source?.thinkingSignature !== undefined) target.thinkingSignature = source.thinkingSignature;
-	if (source?.summary !== undefined) target.summary = source.summary;
+/**
+ * Follow every field the provider has set on the source block except its text, which is projected
+ * separately. `for…in` leaves out symbol keys, the provider's own stream bookkeeping.
+ */
+function syncThinking(target: ThinkingContent, source: ThinkingContent | undefined): void {
+	const { thinking } = target;
+	for (const key in source) Reflect.set(target, key, source[key as keyof ThinkingContent]);
+	target.thinking = thinking;
 }
 
 /**
@@ -208,9 +207,7 @@ type AnchoredContent = { block: ProjectedContent; sourceIndex: number; order: nu
  */
 class LeakedThinkingProjector {
 	readonly #out: AssistantMessageEventStream;
-	readonly #healer = new ThinkingInbandScanner({ impliedOpen: true });
-	/** Tool-call grammar run ahead of {@link #healer}; its text is then healed for reasoning. */
-	readonly #toolScanner: InbandScanner | undefined;
+	readonly #scanner: MarkupHealingScanner;
 	#healedToolCall = false;
 	#partial: AssistantMessage;
 	#text: OpenBlock;
@@ -231,10 +228,12 @@ class LeakedThinkingProjector {
 	#thinkingBlocks = new Map<number, number>();
 	/** Native thinking blocks whose projected `thinking_end` awaits the source end event. */
 	#pendingThinkingEnds = new Set<number>();
+	/** The source block healed text last came from: where a refused call is anchored. */
+	#healedSource = 0;
 
 	constructor(out: AssistantMessageEventStream, seed: AssistantMessage, options: LeakedMarkupOptions) {
 		this.#out = out;
-		this.#toolScanner = options.toolCallPattern && createToolCallHealingScanner(options.toolCallPattern);
+		this.#scanner = new MarkupHealingScanner({ ...options, impliedOpen: true });
 		this.#partial = { ...seed, content: [] };
 		this.#out.push({ type: "start", partial: this.#partial });
 	}
@@ -262,10 +261,11 @@ class LeakedThinkingProjector {
 		this.#activeTextSourceIndex = srcIndex;
 		this.#fedTextLengths.set(srcIndex, (this.#fedTextLengths.get(srcIndex) ?? 0) + delta.length);
 		if (startsSource || signature !== undefined) this.#lastTextSignature = signature;
-		this.#apply(this.#feed(delta), this.#lastTextSignature, srcIndex);
+		this.#healedSource = srcIndex;
+		this.#apply(this.#scanner.feed(delta), this.#lastTextSignature, srcIndex);
 	}
 
-	/** Forward a native thinking delta, preserving its source block identity, signature and summary state. */
+	/** Forward a native thinking delta with its source identity and metadata. */
 	thinking(srcIndex: number, delta: string, source: ThinkingContent | undefined): void {
 		let index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
@@ -276,14 +276,14 @@ class LeakedThinkingProjector {
 		}
 		const block = this.#partial.content[index] as ThinkingContent;
 		block.thinking += delta;
-		adoptThinkingState(block, source);
+		syncThinking(block, source);
 		this.#out.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.#partial });
 	}
 
 	/**
 	 * Finalize a native thinking block by source identity. Its projected end is
-	 * deferred until this event so stream consumers observe the completed
-	 * signature before the block closes, even when later blocks started first.
+	 * deferred until this event so consumers see the completed signature and
+	 * narration flag before the block closes, even when later blocks started first.
 	 *
 	 * A block that never streamed a delta but closes with a signature is
 	 * projected here instead of dropped: Gemini thought signatures arrive via
@@ -299,7 +299,7 @@ class LeakedThinkingProjector {
 			return;
 		}
 		this.#appendThinkingTail(index, source);
-		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
+		syncThinking(this.#partial.content[index] as ThinkingContent, source);
 		if (!this.#pendingThinkingEnds.delete(index)) return;
 		if (this.#thinking?.index === index) this.#thinking = undefined;
 		this.#emitThinkingEnd(index);
@@ -314,7 +314,7 @@ class LeakedThinkingProjector {
 	#projectSignedThinking(srcIndex: number, source: ThinkingContent): void {
 		this.#closeTextSource();
 		const block: ThinkingContent = { type: "thinking", thinking: "" };
-		adoptThinkingState(block, source);
+		syncThinking(block, source);
 		this.#partial.content.push(block);
 		const index = this.#partial.content.length - 1;
 		this.#anchor(index, srcIndex);
@@ -435,6 +435,10 @@ class LeakedThinkingProjector {
 			if (block?.type === "text") this.#syncFinalText(srcIndex, block.text, block.textSignature);
 		}
 		this.#closeTextSource();
+		const madeCall = this.#partial.content.some(block => block.type === "toolCall");
+		for (const call of this.#scanner.refused(madeCall)) {
+			this.#emitHealedToolCall(call.name, call.arguments, this.#healedSource);
+		}
 		return this.#mergeServerToolHistory(message);
 	}
 
@@ -445,20 +449,6 @@ class LeakedThinkingProjector {
 			else if (event.type === "impliedThinkingEnd") this.#closeImpliedThinking(srcIndex);
 			else if (event.type === "toolEnd") this.#emitHealedToolCall(event.name, event.arguments, srcIndex);
 		}
-	}
-
-	#feed(text: string): InbandScanEvent[] {
-		return this.#toolScanner ? this.#healThinking(this.#toolScanner.feed(text)) : this.#healer.feed(text);
-	}
-
-	/** Pipe the tool scanner's text through the reasoning healer; its other events pass through in order. */
-	#healThinking(events: readonly InbandScanEvent[]): InbandScanEvent[] {
-		const out: InbandScanEvent[] = [];
-		for (const event of events) {
-			if (event.type === "text") out.push(...this.#healer.feed(event.text));
-			else out.push(event);
-		}
-		return out;
 	}
 
 	/** A call healed out of the visible text, emitted complete in stream order. */
@@ -544,9 +534,7 @@ class LeakedThinkingProjector {
 	#closeTextSource(): void {
 		const srcIndex = this.#activeTextSourceIndex;
 		if (srcIndex !== undefined) {
-			const events = this.#toolScanner ? this.#healThinking(this.#toolScanner.flush()) : [];
-			events.push(...this.#healer.flush());
-			this.#apply(events, this.#lastTextSignature, srcIndex);
+			this.#apply(this.#scanner.flush(), this.#lastTextSignature, srcIndex);
 		}
 		this.#activeTextSourceIndex = undefined;
 		this.#closeText();

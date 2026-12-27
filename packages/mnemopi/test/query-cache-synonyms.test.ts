@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { QueryCache } from "@oh-my-pi/pi-mnemopi/core/query-cache";
 import { getSynonyms } from "@oh-my-pi/pi-mnemopi/core/synonyms";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 function cache(options: ConstructorParameters<typeof QueryCache>[0] = {}) {
 	return closing(new QueryCache<string>(options));

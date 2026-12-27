@@ -27,6 +27,7 @@ import { followInlineImageLimits } from "../../../src/ui/transcript/messages/ima
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage, feed, zeroUsage } from "../../helpers/tcodingagen17";
+import { encodeRawPng } from "../../../src/utils/png-encode";
 import { blockText } from "../../helpers/transcript-text";
 
 beforeAll(() => initTheme());
@@ -158,12 +159,20 @@ describe("EventController read-group accretion", () => {
 		const svg = path.join(dir.path(), "curve.svg");
 		const source = '<svg viewBox="0 0 16 16"><path stroke="currentColor" d="M1 14Q8 1 15 3"/></svg>';
 		await Bun.write(svg, source);
+		// Read with `:img`: the model sees a rasterization, the gallery draws the file.
+		const chart = path.join(dir.path(), "chart.svg");
+		await Bun.write(chart, '<svg viewBox="0 0 8 8"><rect width="8" height="8"/></svg>');
+		// A photo the model got downscaled (the 1×1 `image`): the gallery draws the 2×3 file.
+		const photo = path.join(dir.path(), "photo.png");
+		await Bun.write(photo, encodeRawPng(new Uint8Array(2 * 3 * 3), 2, 3, 3));
 		const picture = "/tmp/grouped picture.png";
 		const pdf = "/tmp/grouped document.pdf";
 		const reads: readonly Pick<ToolResultMessage, "toolCallId" | "content" | "details">[] = [
 			{ toolCallId: "first", content: [image], details: { mediaPath: picture } },
 			{ toolCallId: "second", content: [image], details: { mediaPath: picture } },
 			{ toolCallId: "svg", content: [{ type: "text", text: source }], details: { mediaPath: svg } },
+			{ toolCallId: "chart", content: [image], details: { mediaPath: chart } },
+			{ toolCallId: "photo", content: [image], details: { mediaPath: photo } },
 			{ toolCallId: "pdf", content: [{ type: "text", text: "Extracted page" }], details: { mediaPath: pdf } },
 			{ toolCallId: "blob", content: [image], details: {} },
 		];
@@ -216,6 +225,8 @@ describe("EventController read-group accretion", () => {
 					c: [
 						tile("first:0", "grouped picture.png", picture),
 						tile("svg:0", "curve.svg", svg, {}),
+						tile("chart:0", "chart.svg", chart, {}),
+						tile("photo:0", "photo.png", photo, { w: 2, h: 3 }),
 						tile("blob:0", "Image"),
 					],
 				},

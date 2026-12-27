@@ -26,7 +26,7 @@ import {
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
-import { claimDaemonLaunch, liveHandover } from "./launch";
+import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon, startingDaemon } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -63,9 +63,10 @@ const DIAL_TIMEOUT_MS = 250;
 const START_TIMEOUT_MS = 10_000;
 const DIAL_RETRY_MS = 50;
 /**
- * Spawn again when nothing answered this long after the last spawn: that daemon
- * may have lost the lock to one that was still exiting. Also how long one
- * client's launch claim holds back every other client's spawn.
+ * Spawn again when nothing answered this long after the last spawn and that
+ * daemon exited: it may have lost the lock to one that was still exiting. Also
+ * how long one client's launch claim holds back every other client's spawn
+ * before it names the spawned daemon.
  */
 const RESPAWN_MS = 1_000;
 const HELLO_TIMEOUT_MS = 10_000;
@@ -100,6 +101,14 @@ function upgradeIsDeferred(reason: DaemonUpgradeRefusal | undefined): boolean {
 
 /** The daemon answered a request with an error. */
 export class DaemonRejectedError extends Error {}
+
+/** The daemon refused a request because it is exiting or re-executing; it carried out nothing. */
+export class DaemonRestartingError extends DaemonRejectedError {}
+
+/** The error for a daemon's `error` answer to a request. */
+function rejection(message: string): DaemonRejectedError {
+	return message === DAEMON_RESTARTING ? new DaemonRestartingError(message) : new DaemonRejectedError(message);
+}
 
 /** A request got no answer in time; the daemon may still be carrying it out. */
 export class DaemonTimeoutError extends Error {}
@@ -137,6 +146,8 @@ interface ConnectOptions {
 	onHandoff?: (waitMs: number) => void;
 	/** Re-dial after the connection drops while anything listens for events. */
 	reconnect: boolean;
+	/** Wait out a restarting daemon and retry once against its successor, instead of surfacing {@link DaemonRestartingError}. */
+	awaitRestart: boolean;
 	/** Dial even without a token to distinguish an absent daemon from one that cannot authenticate us. */
 	strictProbe?: boolean;
 }
@@ -221,11 +232,13 @@ function dial(): Promise<IpcConnection> {
  * PPID-walking tree killers would otherwise follow (issue #22618); on Windows
  * it breaks away from this process's job objects where they permit it (issue
  * #20722), and it has no console, so its units spawn hidden.
+ *
+ * Returns the daemon's pid.
  */
-function spawnDaemon(): void {
+function spawnDaemon(): number {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const [application, ...args] = spawn.cmd;
-	spawnBreakaway({
+	return spawnBreakaway({
 		application,
 		args,
 		env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
@@ -247,10 +260,13 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", abort));
 }
 
-function unreachableError(lastError: Error | undefined): Error {
+function unreachableError(lastError: Error | undefined, startingPid: number | undefined): Error {
 	return new Error(
 		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
+			(startingPid === undefined
+				? ""
+				: `Process ${startingPid} was launched but has not started; no other is launched until it exits. `) +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
 }
@@ -478,7 +494,7 @@ class DaemonConnection implements DaemonClient {
 			return await this.#request(operation, signal);
 		} catch (error) {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
-			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
+			if (!(error instanceof DaemonRestartingError) || !this.#options.awaitRestart) throw error;
 			const link = this.#link;
 			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
 			return this.#request(operation, signal);
@@ -605,7 +621,7 @@ class DaemonConnection implements DaemonClient {
 				}
 				if (response.id !== id) return;
 				if (!response.ok) {
-					settle(new DaemonRejectedError(response.error));
+					settle(rejection(response.error));
 					return;
 				}
 				const opened = new Tunnel((response.result as DaemonResult<"attach">).unit, conn);
@@ -622,7 +638,9 @@ class DaemonConnection implements DaemonClient {
 			() => {
 				if (!settled) conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
 			},
-			(error: unknown) => settle(toError(error)),
+			// A daemon on its way out refused or dropped the hello: it attached nothing.
+			(error: unknown) =>
+				settle(error instanceof DaemonTransientError ? new DaemonRestartingError(error.message) : toError(error)),
 		);
 		return promise;
 	}
@@ -737,8 +755,9 @@ class DaemonConnection implements DaemonClient {
 	/**
 	 * Dial and hello until a daemon welcomes this client. In `start` mode a
 	 * daemon re-exec'ing in place is waited for; otherwise the client holding
-	 * the shared launch claim spawns one, and the daemon's single-instance lock
-	 * settles any remaining race. A daemon that refuses new clients while it
+	 * the shared launch claim spawns one, never while the last one launched is
+	 * still starting, and the daemon's single-instance lock settles any
+	 * remaining race. A daemon that refuses new clients while it
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
@@ -762,7 +781,9 @@ class DaemonConnection implements DaemonClient {
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
+						await noteLaunchedDaemon(spawnDaemon());
+					}
 				}
 			}
 			if (conn) {
@@ -775,7 +796,7 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (Date.now() >= deadline) throw unreachableError(lastError, await startingDaemon());
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
@@ -847,8 +868,9 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	/**
-	 * The daemon declined `upgrade` while touch routes were open: ask again with backoff for as long as
-	 * `link` lives. A new connection runs its own upgrade check, so the retry ends with this link.
+	 * The daemon declined `upgrade` as busy (open touch routes, a project move; its log names which):
+	 * ask again with backoff for as long as `link` lives. A new connection runs its own upgrade check,
+	 * so the retry ends with this link.
 	 */
 	#deferUpgrade(link: Link): void {
 		if (this.#closed || this.#link !== link || link.conn.closed) return;
@@ -858,7 +880,7 @@ class DaemonConnection implements DaemonClient {
 		if (this.#upgradeRetryLink !== link) {
 			this.#upgradeRetryLink = link;
 			this.#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
-			logger.warn("The omp daemon deferred its upgrade while tool steps track file changes; retrying", {
+			logger.warn("The omp daemon deferred its upgrade while busy; retrying", {
 				build: link.welcome.daemon.build,
 				client: daemonBuildId(),
 			});
@@ -1040,7 +1062,7 @@ class DaemonConnection implements DaemonClient {
 		clearTimeout(pending.timer);
 		pending.removeAbort?.();
 		if (message.ok) pending.resolve(message.result);
-		else pending.reject(new DaemonRejectedError(message.error));
+		else pending.reject(rejection(message.error));
 	}
 
 	#onEvent(event: DaemonEvent): void {
@@ -1135,7 +1157,7 @@ let cancelExitCleanup: (() => void) | undefined;
 export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 	const startupOnly = mode === "startup-only";
 	if (!startupOnly && shared) return shared;
-	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly });
+	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly, awaitRestart: true });
 	const pending = client.connect().then(() => client);
 	if (startupOnly) {
 		pending.catch(() => client.close());
@@ -1292,19 +1314,23 @@ export async function closeDaemonClient(): Promise<void> {
  * Connect only if a daemon is running. A capability probe asks an older, incompatible daemon for
  * a handoff and checks the successor; a plain probe never upgrades. If the daemon declines or still
  * lacks the capability, return undefined. Only an accepted handoff may start a replacement.
- * The caller closes the client. Strict probes propagate timeouts, permission and handshake errors.
+ * The caller closes the client. Strict probes propagate timeouts, permission and handshake errors;
+ * a daemon that refuses or drops the hello on its way out counts as not running.
  */
 export async function probeDaemon(options?: {
 	strict?: boolean;
 	capability?: DaemonCapability;
 	/** Called before requesting a capability handoff, with its bounded wait in milliseconds. */
 	onHandoff?: (waitMs: number) => void;
+	/** False: a request refused by a restarting daemon rejects with {@link DaemonRestartingError} at once. */
+	awaitRestart?: boolean;
 }): Promise<DaemonClient | undefined> {
 	const client = new DaemonConnection({
 		spawn: false,
 		upgrade: options?.capability ?? false,
 		onHandoff: options?.onHandoff,
 		reconnect: false,
+		awaitRestart: options?.awaitRestart ?? true,
 		strictProbe: options?.strict,
 	});
 	try {
@@ -1317,7 +1343,13 @@ export async function probeDaemon(options?: {
 		return client;
 	} catch (error) {
 		client.close();
-		if (options?.strict && !isEnoent(error) && !hasFsCode(error, "ECONNREFUSED")) throw error;
+		if (
+			options?.strict &&
+			!isEnoent(error) &&
+			!hasFsCode(error, "ECONNREFUSED") &&
+			!(error instanceof DaemonTransientError)
+		)
+			throw error;
 		return undefined;
 	}
 }
@@ -1362,7 +1394,17 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
 			else process.env[DAEMON_DIR_ENV] = previousDir;
 			if (previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = previousTcp;
 		}
-		await fs.rm(root, { recursive: true, force: true });
+		// Windows keeps an exited daemon's files busy a moment after its pid is gone.
+		const deadline = Date.now() + SMOKE_DAEMON_EXIT_MS;
+		for (;;) {
+			try {
+				await fs.rm(root, { recursive: true, force: true });
+				return;
+			} catch (error) {
+				if (!hasFsCode(error, "EBUSY") || Date.now() >= deadline) throw error;
+				await Bun.sleep(100);
+			}
+		}
 	};
 }
 
@@ -1371,7 +1413,7 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
  * ping it (distribution smoke test). Run under {@link isolateDaemonForSmokeTest}.
  */
 export async function smokeTestDaemon(): Promise<void> {
-	const client = new DaemonConnection({ spawn: true, upgrade: false, reconnect: false });
+	const client = new DaemonConnection({ spawn: true, upgrade: false, reconnect: false, awaitRestart: true });
 	try {
 		await client.connect();
 		const ping = await client.request({ op: "ping" });

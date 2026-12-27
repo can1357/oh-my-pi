@@ -197,4 +197,6 @@ export interface InstallOptions {
 export interface DoctorOptions {
 	/** Attempt automatic fixes */
 	fix?: boolean;
+	/** Import and initialize enabled plugins' extension modules (default: false; file-existence check only). */
+	loadExtensions?: boolean;
 }

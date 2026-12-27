@@ -2,9 +2,11 @@
 //! any instant. Pure state, separate from any window, so its timing is tested
 //! without a display.
 
-use std::{
-	collections::VecDeque,
-	time::{Duration, Instant},
+use std::time::{Duration, Instant};
+
+use super::{
+	Appearance,
+	drag::{Drag, Marks, Scene},
 };
 
 /// A point in the backend's global input coordinates.
@@ -24,7 +26,7 @@ pub(super) const MAX_LEAD: Duration = Duration::from_millis(200);
 const TRACK: Duration = Duration::from_millis(48);
 const REVEAL: Duration = Duration::from_millis(120);
 const PRESS_IN: Duration = Duration::from_millis(60);
-const PRESS_OUT: Duration = Duration::from_millis(140);
+pub(super) const PRESS_OUT: Duration = Duration::from_millis(140);
 const CLICK_HOLD: Duration = Duration::from_millis(70);
 const RIPPLE: Duration = Duration::from_millis(420);
 const RIPPLE_STAGGER: Duration = Duration::from_millis(110);
@@ -132,16 +134,17 @@ impl Press {
 pub(super) struct Motion {
 	reduced:  bool,
 	/// Where the current glide ends, or where the cursor rests; `None` until
-	/// the first appearance. Queued drag segments continue from here.
+	/// the first appearance.
 	at:       Option<Point>,
 	glide:    Option<Glide>,
-	queue:    VecDeque<(Point, Duration)>,
 	/// When the cursor last appeared; `None` while hidden.
 	shown_at: Option<Instant>,
 	press:    Press,
 	ripples:  [Option<Instant>; RIPPLES],
 	/// When the cursor last received a cue.
 	touched:  Instant,
+	/// The current press and the path it took, until its marks are gone.
+	drag:     Option<Drag>,
 }
 
 impl Motion {
@@ -150,11 +153,11 @@ impl Motion {
 			reduced:  false,
 			at:       None,
 			glide:    None,
-			queue:    VecDeque::new(),
 			shown_at: None,
 			press:    Press { down: false, from: 0.0, since: now, release_at: None },
 			ripples:  [None; RIPPLES],
 			touched:  now,
+			drag:     None,
 		}
 	}
 
@@ -182,21 +185,25 @@ impl Motion {
 	}
 
 	/// Appear (fading in) if hidden; true when this call revealed it.
-	const fn reveal(&mut self, now: Instant) -> bool {
+	fn reveal(&mut self, now: Instant) -> bool {
 		if self.shown_at.is_some() {
 			return false;
 		}
 		self.shown_at = Some(now);
 		self.press = Press { down: false, from: 0.0, since: now, release_at: None };
 		self.ripples = [None; RIPPLES];
+		self.drag = None;
 		true
 	}
 
 	fn retarget(&mut self, to: Point, duration: Duration, now: Instant) {
-		self.queue.clear();
-		self.glide = self
-			.position(now)
-			.map(|from| Glide { from, to, start: now, duration });
+		let from = self.position(now);
+		if !self.held() {
+			self.drag = None;
+		} else if let (Some(from), Some(drag)) = (from, self.drag.as_mut()) {
+			drag.travel(from, to, now, now + duration);
+		}
+		self.glide = from.map(|from| Glide { from, to, start: now, duration });
 		self.at = Some(to);
 		self.touched = now;
 	}
@@ -217,36 +224,56 @@ impl Motion {
 		}
 	}
 
-	/// Queue a glide through each point after the current one, each paced by
-	/// [`glide_duration`] (a drag the backend is delivering meanwhile).
-	pub(super) fn follow(&mut self, path: &[Point], now: Instant) {
-		self.advance(now);
+	/// Drag points arrive at the backend's pace. Easing between them would
+	/// leave the cursor travelling after the button came up.
+	pub(super) fn drag(&mut self, at: Point, now: Instant) {
 		self.reveal(now);
-		let mut from = self.queue.back().map(|&(p, _)| p).or(self.at);
-		for &to in path {
-			let distance = from.map_or(0.0, |f: Point| (to.0 - f.0).hypot(to.1 - f.1));
-			self.queue.push_back((to, self.paced(distance, MAX_LEAD)));
-			from = Some(to);
+		if let (Some(from), Some(drag)) = (self.position(now), self.drag.as_mut()) {
+			drag.travel(from, at, now, now);
 		}
-		self.touched = now;
-		self.advance(now);
+		self.glide = None;
+		self.at = Some(at);
+		self.ripples = [None; RIPPLES];
+		self.press(true, now);
 	}
 
 	/// Follow a real-time point (a gesture step) without delaying it.
 	pub(super) fn track(&mut self, to: Point, now: Instant) {
 		self.advance(now);
-		self.reveal(now);
+		// A scoped capture hides the overlay, not the gesture. Restart
+		// from the last contact without reviving pre-capture marks.
+		let held = self.held();
+		if self.reveal(now) && held {
+			self.press(true, now);
+		}
 		let duration = self.paced(self.distance_to(to, now), TRACK);
 		self.retarget(to, duration, now);
 	}
 
+	/// A button change. A new press starts a drag where the cursor rests; its
+	/// release leaves the drag's marks to go out by themselves.
 	pub(super) fn press(&mut self, down: bool, now: Instant) {
-		if self.shown_at.is_none() {
+		if self.shown_at.is_none() && down {
 			return;
 		}
+		let held = self.held();
 		self.press.release_at = None;
 		self.press.set(down, now);
+		if self.reduced {
+			self.press.from = if down { 1.0 } else { 0.0 };
+		}
 		self.touched = now;
+		if down && !held {
+			// A gesture can press before its approach glide finishes. Land on
+			// the submitted contact so the approach never becomes a drag leg.
+			self.glide = None;
+			self.drag = self.at.map(|at| Drag::new(at, now));
+		} else if !down
+			&& held
+			&& let Some(drag) = self.drag.as_mut()
+		{
+			drag.release(now);
+		}
 	}
 
 	/// A click of `count` presses: a press pulse and one ripple per press.
@@ -254,6 +281,7 @@ impl Motion {
 		if self.shown_at.is_none() {
 			return;
 		}
+		self.drag = None;
 		self.press.set(true, now);
 		let presses = count.clamp(1, RIPPLES as u32);
 		self.press.release_at = Some(now + CLICK_HOLD + RIPPLE_STAGGER * (presses - 1));
@@ -269,32 +297,19 @@ impl Motion {
 
 	/// Hide at once (capture, cancellation); the next cue reveals it again
 	/// from where it was.
-	pub(super) fn conceal(&mut self) {
-		if let Some(&(last, _)) = self.queue.back() {
-			self.at = Some(last);
-		}
-		self.queue.clear();
+	pub(super) const fn conceal(&mut self) {
 		self.glide = None;
 		self.shown_at = None;
 		self.ripples = [None; RIPPLES];
 	}
 
-	/// Advance queued glides and the click release to `now`.
+	/// Advance the glide and the click release to `now`.
 	fn advance(&mut self, now: Instant) {
 		if let Some(at) = self.press.release_at
 			&& now >= at
 		{
 			self.press.release_at = None;
 			self.press.set(false, at);
-		}
-		while self.glide.is_none_or(|g| now >= g.end()) {
-			let Some((to, duration)) = self.queue.pop_front() else {
-				break;
-			};
-			let start = self.glide.map_or(now, |g| g.end());
-			let from = self.at.unwrap_or(to);
-			self.glide = Some(Glide { from, to, start, duration });
-			self.at = Some(to);
 		}
 		if self.glide.is_some_and(|g| now >= g.end()) {
 			self.glide = None;
@@ -317,14 +332,13 @@ impl Motion {
 		if let Some(g) = self.glide {
 			at = at.max(g.end());
 		}
-		at += self.queue.iter().map(|&(_, d)| d).sum::<Duration>();
 		for start in self.ripples.iter().flatten() {
 			at = at.max(*start + RIPPLE);
 		}
 		at
 	}
 
-	const fn held(&self) -> bool {
+	pub(super) const fn held(&self) -> bool {
 		self.press.down && self.press.release_at.is_none()
 	}
 
@@ -371,13 +385,46 @@ impl Motion {
 		})
 	}
 
+	/// Fill `marks` with what the current drag adds to `frame`, or nothing.
+	pub(super) fn decorate(
+		&mut self,
+		frame: &Frame,
+		now: Instant,
+		appearance: Appearance,
+		marks: &mut Marks,
+	) {
+		marks.clear();
+		let Some(drag) = self.drag.as_mut() else {
+			return;
+		};
+		if drag.finished(now, self.reduced) {
+			self.drag = None;
+			return;
+		}
+		let scene = Scene {
+			at: (frame.x, frame.y),
+			press: frame.press,
+			reduced: self.reduced,
+			now,
+			palette: appearance.palette,
+		};
+		drag.paint(&scene, marks);
+	}
+
 	/// When the next frame is due: soon while anything animates or fades, at
 	/// the idle deadline while resting, never while hidden or held at rest.
+	/// A drag's marks animate on top of the cursor's own settling; idling
+	/// still counts from the latter.
 	pub(super) fn next_wake(&self, now: Instant) -> Option<Instant> {
 		self.shown_at?;
 		let settled = self.settled_at();
 		let held = self.held();
-		if now < settled || (!held && now >= settled + IDLE) {
+		let busy = self
+			.drag
+			.as_ref()
+			.and_then(|d| d.settles_at(self.reduced))
+			.map_or(settled, |at| at.max(settled));
+		if now < busy || (!held && now >= settled + IDLE) {
 			Some(now + FRAME_INTERVAL)
 		} else if held {
 			None
@@ -498,17 +545,165 @@ mod tests {
 	}
 
 	#[test]
-	fn follow_walks_a_drag_path_segment_by_segment() {
+	fn a_drag_stops_at_the_last_point_sent_even_when_released_mid_path() {
 		let t0 = Instant::now();
 		let mut m = Motion::new(t0);
 		m.lead((0.0, 0.0), MAX_LEAD, t0);
-		let t1 = t0 + REVEAL;
-		m.follow(&[(600.0, 0.0), (600.0, 600.0)], t1);
-		let first = glide_duration(600.0, MAX_LEAD);
-		let at_corner = m.frame(t1 + first).unwrap();
-		assert!((at_corner.x - 600.0).abs() < 1e-6 && at_corner.y.abs() < 1e-6);
-		let end = m.frame(t1 + first * 2).unwrap();
-		assert_eq!((end.x, end.y), (600.0, 600.0));
+		let down = t0 + REVEAL;
+		m.drag((0.0, 0.0), down);
+		m.drag((600.0, 0.0), down + ms(16));
+		let corner = m.frame(down + ms(16)).unwrap();
+		assert_eq!((corner.x, corner.y), (600.0, 0.0));
+		let up = down + ms(32);
+		m.drag((100.0, 50.0), up);
+		m.press(false, up);
+		let released = m.frame(up).unwrap();
+		assert_eq!((released.x, released.y), (100.0, 50.0));
+		let settled = m.frame(up + PRESS_OUT).unwrap();
+		assert_eq!((settled.x, settled.y, settled.press), (100.0, 50.0, 0.0));
+	}
+
+	/// How many marks the drag adds to the frame at `now`.
+	fn marks_at(m: &mut Motion, marks: &mut Marks, now: Instant) -> usize {
+		let f = m.frame(now).unwrap();
+		m.decorate(&f, now, Appearance::default(), marks);
+		marks.dots().len()
+	}
+
+	#[test]
+	fn a_drag_animates_its_marks_then_needs_no_frames_while_held_still() {
+		let t0 = Instant::now();
+		let mut m = Motion::new(t0);
+		let mut marks = Marks::default();
+		m.lead((0.0, 0.0), MAX_LEAD, t0);
+		let down = t0 + REVEAL;
+		m.drag((0.0, 0.0), down);
+		assert_eq!(marks_at(&mut m, &mut marks, down), 0, "a press alone adds nothing");
+		assert_eq!(m.next_wake(down + PRESS_IN), None, "held without moving: no frames");
+		let moved = down + ms(100);
+		m.drag((150.0, 0.0), moved);
+		assert!(marks_at(&mut m, &mut marks, moved + ms(16)) > 0);
+		assert_eq!(m.next_wake(moved + ms(16)), Some(moved + ms(16) + FRAME_INTERVAL));
+		let still = moved + ms(700);
+		assert!(marks_at(&mut m, &mut marks, still) > 0, "Grip stays while held");
+		assert_eq!(m.next_wake(still), None, "held still: no idle wakeups");
+		m.press(false, still);
+		assert!(marks_at(&mut m, &mut marks, still + ms(60)) > 0, "letting go");
+		assert_eq!(marks_at(&mut m, &mut marks, still + PRESS_OUT), 0);
+		assert_eq!(m.next_wake(still + PRESS_OUT), Some(still + PRESS_OUT + IDLE), "idles as before");
+	}
+
+	#[test]
+	fn only_a_held_contact_leaves_marks_and_a_conceal_or_new_action_drops_them() {
+		let t0 = Instant::now();
+		let mut m = Motion::new(t0);
+		let mut marks = Marks::default();
+		m.lead((0.0, 0.0), MAX_LEAD, t0);
+		let t1 = t0 + ms(300);
+		m.track((200.0, 0.0), t1);
+		assert_eq!(marks_at(&mut m, &mut marks, t1 + ms(20)), 0, "a move without the button");
+		// A gesture: the button goes down where the cursor rests, a later step
+		// moves.
+		m.press(true, t1 + ms(100));
+		m.track((200.0, 150.0), t1 + ms(200));
+		assert!(marks_at(&mut m, &mut marks, t1 + ms(230)) > 0, "a held gesture step drags");
+		m.conceal();
+		let t2 = t1 + ms(300);
+		m.lead((300.0, 0.0), MAX_LEAD, t2);
+		assert_eq!(marks_at(&mut m, &mut marks, t2), 0, "nothing survives a conceal");
+		// A released drag's trail goes out by itself, or at the next click.
+		m.drag((300.0, 0.0), t2 + ms(200));
+		m.drag((300.0, 120.0), t2 + ms(216));
+		m.press(false, t2 + ms(266));
+		assert!(marks_at(&mut m, &mut marks, t2 + ms(300)) > 0, "the trail outlives the drop");
+		m.click(1, t2 + ms(320));
+		assert_eq!(marks_at(&mut m, &mut marks, t2 + ms(320)), 0);
+		// The glide to the next action is not part of the drag.
+		let t3 = t2 + ms(1000);
+		m.drag((300.0, 120.0), t3);
+		m.drag((300.0, 0.0), t3 + ms(16));
+		m.press(false, t3 + ms(66));
+		let wait = m.lead((300.0, 400.0), MAX_LEAD, t3 + ms(80));
+		assert_eq!(marks_at(&mut m, &mut marks, t3 + ms(80) + wait), 0);
+	}
+
+	#[test]
+	fn pressing_during_an_approach_starts_the_trail_at_contact() {
+		let now = Instant::now();
+		let mut m = Motion::new(now);
+		m.lead((100.0, 100.0), MAX_LEAD, now);
+		let down = now + REVEAL;
+		m.track((200.0, 100.0), down);
+		m.press(true, down);
+		m.track((200.0, 160.0), down + ms(5));
+		let moving = down + ms(30);
+		let frame = m.frame(moving).unwrap();
+		assert_eq!(frame.x, 200.0);
+		let mut marks = Marks::default();
+		m.decorate(&frame, moving, Appearance::default(), &mut marks);
+		assert!(marks.dots().iter().any(|p| p.y < -10), "the vertical drag is visible");
+		assert!(marks.dots().iter().all(|p| (-12..=21).contains(&p.x)), "no approach trail");
+	}
+
+	#[test]
+	fn finishing_during_a_gesture_glide_leaves_a_trail_into_the_drop() {
+		let now = Instant::now();
+		let mut m = Motion::new(now);
+		m.lead((0.0, 0.0), MAX_LEAD, now);
+		m.press(true, now);
+		m.track((200.0, 0.0), now + REVEAL);
+		m.press(false, now + REVEAL + ms(1));
+		let mut marks = Marks::default();
+		marks_at(&mut m, &mut marks, now + REVEAL + TRACK);
+		assert!(marks.dots().iter().any(|p| (-50..-10).contains(&p.x)));
+	}
+
+	#[test]
+	fn a_held_gesture_resumes_after_capture_but_a_hidden_release_ends_it() {
+		let now = Instant::now();
+		let mut m = Motion::new(now);
+		let mut marks = Marks::default();
+		m.lead((0.0, 0.0), MAX_LEAD, now);
+		m.press(true, now);
+		m.track((100.0, 0.0), now + ms(100));
+		m.conceal();
+		m.track((100.0, 100.0), now + ms(200));
+		assert!(marks_at(&mut m, &mut marks, now + ms(280)) > 0);
+		assert!(marks.dots().iter().all(|p| p.x > -12), "no old horizontal leg");
+		m.conceal();
+		m.press(false, now + ms(300));
+		m.track((200.0, 100.0), now + ms(400));
+		assert_eq!(marks_at(&mut m, &mut marks, now + ms(480)), 0);
+	}
+
+	#[test]
+	fn fractional_steps_eventually_light_grip() {
+		let now = Instant::now();
+		let mut m = Motion::new(now);
+		let mut marks = Marks::default();
+		for i in 0..=40 {
+			m.drag((f64::from(i) / 4.0, 0.0), now + ms(i as u64 * 16));
+		}
+		assert!(marks_at(&mut m, &mut marks, now + ms(650)) > 0);
+	}
+
+	#[test]
+	fn reduced_motion_keeps_the_same_rim_even_on_a_fast_jump() {
+		let now = Instant::now();
+		let mut m = Motion::new(now);
+		m.set_reduced(true);
+		m.drag((0.0, 0.0), now);
+		m.drag((250.0, 0.0), now + ms(16));
+		let mut marks = Marks::default();
+		assert!(marks_at(&mut m, &mut marks, now + ms(16)) > 0);
+		let first = marks.dots().to_vec();
+		assert!(first.iter().all(|mark| mark.x >= -2), "no trail behind the rim");
+		marks_at(&mut m, &mut marks, now + ms(200));
+		assert_eq!(marks.dots(), first);
+		assert_eq!(m.next_wake(now + ms(200)), None, "no animation while held");
+		let up = now + ms(600);
+		m.press(false, up);
+		assert_eq!(marks_at(&mut m, &mut marks, up), 0, "the rim vanishes on release");
 	}
 
 	#[test]

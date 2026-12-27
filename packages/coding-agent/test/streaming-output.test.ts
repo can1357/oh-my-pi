@@ -254,6 +254,34 @@ describe("OutputSink", () => {
 		expect(await sink.dump()).toMatchObject({ truncated: true, output: "bcdef", totalBytes: 6, outputBytes: 5 });
 	});
 
+	describe("inline windows past the spill threshold (#23172)", () => {
+		const stream = Array.from({ length: 40 }, (_, i) => `l${String(i + 1).padStart(2, "0")}\n`).join("");
+		const windows = { spillThreshold: 64, tailBytes: 16, tailLines: 2 };
+
+		test("cuts the head and tail windows to their byte and line budgets", async () => {
+			const sink = new OutputSink({ ...windows, headBytes: 16 });
+			sink.push(stream);
+			expect(await sink.dump()).toMatchObject({
+				truncated: true,
+				output: `l01\nl02\n${formatMiddleElisionMarker(36, 144)}\nl39\nl40\n`,
+				elidedLines: 36,
+				elidedBytes: 144,
+			});
+		});
+
+		test("tail-only output keeps the last tailBytes", async () => {
+			const sink = new OutputSink({ ...windows, tailBytes: 10, tailLines: 100 });
+			sink.push(stream);
+			expect((await sink.dump()).output).toBe("8\nl39\nl40\n");
+		});
+
+		test("output within the threshold stays whole", async () => {
+			const sink = new OutputSink({ ...windows, headBytes: 16, tailBytes: 4, tailLines: 1 });
+			sink.push(stream.slice(0, 60));
+			expect(await sink.dump()).toMatchObject({ truncated: false, output: stream.slice(0, 60) });
+		});
+	});
+
 	test("claims a spill file only on overflow, and an empty claim keeps the inline tail without an artifact", async () => {
 		let claims = 0;
 		const options = {
@@ -618,6 +646,20 @@ describe("OutputSink head-retain mode", () => {
 		sink.push("abcdefgh");
 		expect(await sink.dump()).toMatchObject({ output: "abcdefgh", truncated: false, elidedBytes: undefined });
 	});
+
+	test.each([
+		[2, ["a中q=xyz"]],
+		[2, ["a中q", "=xyz"]],
+		[2, ["a", "中", "q", "=xyz"]],
+		[4, ["a中q", "=xyz"]],
+	])(
+		"keeps byte order when a multi-byte char overflows the head (headBytes %p, chunks %p)",
+		async (headBytes, chunks) => {
+			const sink = new OutputSink({ headBytes, maxColumns: 0 });
+			for (const chunk of chunks) sink.push(chunk);
+			expect((await sink.dump()).output).toBe("a中q=xyz");
+		},
+	);
 
 	test("replace + push appends to the tail, realigns totals, and emits no elision marker", async () => {
 		// The bash-minimizer flow: stale pre-replace totals must not trigger middle elision.

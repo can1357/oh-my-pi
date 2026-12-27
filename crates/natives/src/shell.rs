@@ -197,6 +197,22 @@ pub fn get_windows_short_path(path: String) -> String {
 	}
 }
 
+/// The path under the system temp directory that the POSIX alias `/tmp/x`
+/// names, as the shell resolves it; `null` for any other path or off Windows.
+#[napi]
+#[allow(clippy::missing_const_for_fn, reason = "windows branch calls non-const path helpers")]
+pub fn msys_tmp_alias(path: String) -> Option<String> {
+	#[cfg(windows)]
+	{
+		omp_vfs::msys::tmp_alias(path.as_bytes()).map(|temp| temp.to_string_lossy().into_owned())
+	}
+	#[cfg(not(windows))]
+	{
+		drop(path);
+		None
+	}
+}
+
 /// The commands the embedded shell adds to bash's own builtins, sorted.
 ///
 /// For a session started with `sessionEnv` over this process's environment,
@@ -521,6 +537,18 @@ impl RunTrace {
 	#[napi]
 	pub fn snapshot(&self) -> String {
 		self.inner.snapshot_json()
+	}
+
+	/// Incremental JSON relative to a snapshot of this run (`since` is its
+	/// `seq`, or zero for the first poll). `historyStart` is the absolute
+	/// index of the first retained record. Keep `historyKeep` records from
+	/// there, then append `snapshot.history`, replacing any coalesced tail.
+	/// A null `unitIndices` replaces all units and the script; otherwise
+	/// retain the script and replace/append just the indexed `snapshot.units`.
+	/// All remaining `snapshot` fields replace their previous values.
+	#[napi]
+	pub fn snapshot_since(&self, since: f64) -> String {
+		self.inner.snapshot_since_json(since as u64)
 	}
 
 	/// Render directly over the borrowed native state; no snapshot or syntax

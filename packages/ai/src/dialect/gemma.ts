@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import type { Message, ToolCall } from "../types";
 import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
 import { mintToolCallId, scanToOpener } from "./coercion";
@@ -318,6 +319,8 @@ function gemmaTurn(role: "model" | "system" | "user", body: string): string {
 const definition: DialectDefinition = {
 	dialect: "gemma",
 	prompt: dialectPrompt,
+	resultOpeners: [RESPONSE_OPEN],
+	markup: literalOpeners([...OPEN_TAGS_THINK, RESPONSE_OPEN]),
 	createScanner: options => new GemmaInbandScanner(options),
 	renderToolCall,
 	renderAssistantToolCalls,

@@ -9,6 +9,7 @@ import {
 	detectBrowserPlatform,
 	getDownloadUrl,
 	install,
+	PARTIAL_BROWSER_DOWNLOAD_PREFIX,
 } from "../src/browsers";
 
 const BUILD_ID = "123.0.6312.58";
@@ -24,7 +25,7 @@ const SERVERS: Array<{ stop(closeActiveConnections?: boolean): void }> = [];
 const chrome = Bun.file(path.join(import.meta.dir, "fixtures/browsers/synthetic-chrome.zip"));
 const executable = "#!/bin/sh\necho synthetic chrome\n";
 
-async function installer(fetch: () => Response | Promise<Response>) {
+async function installer(fetch: (request: Request) => Response | Promise<Response>) {
 	const cacheDir = await makeRoot();
 	const server = Bun.serve({ port: 0, fetch });
 	SERVERS.push(server);
@@ -115,30 +116,66 @@ test("concurrent installs download once without replacing the winner's browser",
 	expect(requests).toBe(1);
 });
 
-test("a timed-out download releases its lock and partial archive so installation can be retried", async () => {
+test("an interrupted download releases its lock and the next install resumes it", async () => {
+	// Incompressible and large enough to flush past the HTTP server's small-chunk buffer before the first
+	// response stalls (getRandomValues fills at most 64 KiB per call).
+	const padding = new Uint8Array(192 * 1024);
+	for (let at = 0; at < padding.length; at += 65_536) crypto.getRandomValues(padding.subarray(at, at + 65_536));
+	const zip = await encodeArchive("zip", [
+		["chrome-linux64/chrome", new TextEncoder().encode(executable)],
+		["chrome-linux64/padding.bin", padding],
+	]);
+	const sent = 96 * 1024;
 	const progressed = Promise.withResolvers<void>();
 	const deadline = new AbortController();
-	let stall = true;
-	const options = await installer(() =>
-		stall
-			? new Response(
-					new ReadableStream({
-						// Flush beyond the HTTP server's small-chunk buffer before stalling.
-						start: controller => controller.enqueue(new Uint8Array(64 * 1024)),
-					}),
-				)
-			: new Response(chrome),
-	);
+	const ranges: Array<string | null> = [];
+	const options = await installer(request => {
+		const range = request.headers.get("range");
+		ranges.push(range);
+		if (!range) {
+			return new Response(new ReadableStream({ start: controller => controller.enqueue(zip.subarray(0, sent)) }), {
+				headers: { "content-length": String(zip.byteLength) },
+			});
+		}
+		const start = Number(range.match(/^bytes=(\d+)-$/)?.[1]);
+		return new Response(zip.subarray(start), {
+			status: 206,
+			headers: { "content-range": `bytes ${start}-${zip.byteLength - 1}/${zip.byteLength}` },
+		});
+	});
 	const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
-	const pending = install({ ...options, downloadProgressCallback: () => progressed.resolve() });
+	const pending = install({
+		...options,
+		downloadProgressCallback: ({ downloadedBytes }) => {
+			if (downloadedBytes >= sent) progressed.resolve();
+		},
+	});
 	await progressed.promise;
 	deadline.abort(new DOMException("Download deadline elapsed", "TimeoutError"));
 	await expect(pending).rejects.toThrow();
-	expect((await fs.readdir(options.cacheDir)).filter(name => name.startsWith(".browser-"))).toEqual([]);
 	timeout.mockRestore();
-	stall = false;
 	const installed = await install(options);
 	expect(await Bun.file(installed.executablePath).text()).toBe(executable);
+	expect(ranges).toEqual([null, `bytes=${sent}-`]);
+	expect((await fs.readdir(options.cacheDir)).filter(name => name.startsWith(".browser-"))).toEqual([]);
+});
+
+test("a corrupt partial archive is discarded so the next install downloads afresh", async () => {
+	let requests = 0;
+	const options = await installer(request => {
+		requests++;
+		// The partial already holds the whole (corrupt) archive.
+		if (request.headers.get("range")) return new Response(null, { status: 416 });
+		return new Response(chrome);
+	});
+	await fs.writeFile(
+		path.join(options.cacheDir, `${PARTIAL_BROWSER_DOWNLOAD_PREFIX}${options.platform}-${options.buildId}.zip`),
+		"not a zip",
+	);
+	await expect(install(options)).rejects.toThrow();
+	const installed = await install(options);
+	expect(await Bun.file(installed.executablePath).text()).toBe(executable);
+	expect(requests).toBe(2);
 });
 
 const networkTest = process.env.OMP_TEST_BROWSER_INSTALL ? test : test.skip;

@@ -9,6 +9,8 @@ provider "dynamo" {
 		// `context_window` is optional on frontend cards; `/live` covers the rest.
 		detect owned-by="nvidia" entry-has="context_window"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// The frontend renders the chat template itself and accepts the

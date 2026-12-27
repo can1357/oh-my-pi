@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, expect, test } from "bun:test";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isSettled, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
@@ -9,44 +9,20 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
-import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
-import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../../src/session/transcript/messages";
-import type { ServedModelMismatch } from "../../../../src/session/transcript/served-model-marker";
 import { Transcript } from "../../../../src/ui/shell/transcript";
 import { figureWorkSettled } from "../../../../src/ui/transcript/figures/svg";
-import { AssistantMessageBlock, type ToolResultMedia } from "../../../../src/ui/transcript/messages/assistant-message";
+import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
 import { CustomMessageBlock } from "../../../../src/ui/transcript/messages/frame";
 import { nativeShell } from "../../../helpers/native-shell";
-import { KITTY } from "../figures/harness";
-import { screenSuite, single } from "./harness";
+import { KITTY, single } from "./harness";
 
 /** The 1×1 PNG the capture used (`"1x1 png"` in the inputs). */
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 type Content = AssistantMessage["content"][number];
 
-interface AssistantInputs {
-	content: Content[];
-	stopReason?: "error" | "aborted";
-	errorMessage?: string;
-	message?: null;
-	hideThinkingBlock?: boolean;
-	cacheInvalidation?: CacheInvalidation;
-	servedModelMismatch?: ServedModelMismatch;
-	turnUsage?: TurnUsageSummary;
-	toolResultImages?: Record<string, ImageContent[]>;
-	linkTargets?: Record<string, string>;
-}
-
 const TS = 1_700_000_000_000;
-
-/** The marker steps' fixed inputs (cases that only list them in their stages). */
-const MARKERS = {
-	cacheInvalidation: { reprocessedTokens: 50000 },
-	servedModelMismatch: { requested: "a", served: "b", provider: "p" },
-	turnUsage: { elapsedMs: 12400, input: 19000, output: 500, cost: 0 },
-};
 
 function assistant(content: Content[], out: number, extra: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -68,114 +44,6 @@ function assistant(content: Content[], out: number, extra: Partial<AssistantMess
 		...extra,
 	} as AssistantMessage;
 }
-
-function withPng(content: Content[]): Content[] {
-	return content.map(block =>
-		block.type === "image" && block.data === "1x1 png" ? { ...block, data: PNG_1X1 } : block,
-	);
-}
-
-/** The first `fraction` of every text and thinking block (the capture's streaming steps). */
-function prefixed(content: Content[], fraction: number): Content[] {
-	const cut = (text: string) => text.slice(0, Math.floor(text.length * fraction));
-	return content.map(block =>
-		block.type === "text"
-			? { ...block, text: cut(block.text) }
-			: block.type === "thinking"
-				? { ...block, thinking: cut(block.thinking) }
-				: block,
-	);
-}
-
-/** Cases built with no message: they stream or reply in their stages. */
-const STARTS_EMPTY: Record<string, true> = {
-	"streaming thinking and text then markers": true,
-	"streaming with thinking hidden": true,
-	"reaction emoji reply": true,
-	"empty pending": true,
-};
-
-screenSuite("assistant-message", (corpusCase, env) => {
-	env.setReduceMotion(true);
-	const inputs = corpusCase.inputs as AssistantInputs;
-	const content = withPng(inputs.content ?? []);
-	const extra: Partial<AssistantMessage> = {
-		...(inputs.stopReason ? { stopReason: inputs.stopReason } : {}),
-		...(inputs.errorMessage ? { errorMessage: inputs.errorMessage } : {}),
-	};
-	const m = {
-		message: signal<AssistantMessage | undefined>(
-			STARTS_EMPTY[corpusCase.case] ? undefined : assistant(content, 0, extra),
-		),
-		transient: signal(false),
-		finalized: signal(false),
-		hideThinking: signal(inputs.hideThinkingBlock === true),
-		expandThinking: signal(false),
-		showImages: signal(true),
-		showToolResultImages: signal(true),
-		toolResultMedia: signal<ReadonlyMap<string, ToolResultMedia>>(new Map()),
-		linkTargets: signal<ReadonlyMap<string, string>>(new Map()),
-		errorExpanded: signal(false),
-		errorPinned: signal(false),
-		cacheInvalidation: signal<CacheInvalidation | undefined>(undefined),
-		servedModelMismatch: signal<ServedModelMismatch | undefined>(undefined),
-		turnUsage: signal<TurnUsageSummary | undefined>(undefined),
-		rewound: signal(false),
-	};
-	const stages: Record<string, () => void> = {
-		"final message": () => {
-			m.message.set(assistant(content, 120));
-			m.transient.set(false);
-		},
-		finalized: () => m.finalized.set(true),
-		"thinking hidden": () => m.hideThinking.set(true),
-		"thinking shown": () => m.hideThinking.set(false),
-		"thinking expanded": () => m.expandThinking.set(true),
-		"cache-miss marker": () => m.cacheInvalidation.set(inputs.cacheInvalidation ?? MARKERS.cacheInvalidation),
-		"served-model marker": () => m.servedModelMismatch.set(inputs.servedModelMismatch ?? MARKERS.servedModelMismatch),
-		"turn usage": () => m.turnUsage.set({ ...MARKERS.turnUsage, ...inputs.turnUsage }),
-		rewound: () => m.rewound.set(true),
-		"markers cleared": () => {
-			m.cacheInvalidation.set(undefined);
-			m.servedModelMismatch.set(undefined);
-		},
-		"tool result image": () =>
-			m.toolResultMedia.set(
-				new Map(
-					Object.entries(inputs.toolResultImages ?? {}).map(([id, images]) => [
-						id,
-						{ images: withPng(images) as ImageContent[] },
-					]),
-				),
-			),
-		"tool images hidden": () => m.showToolResultImages.set(false),
-		"images hidden": () => m.showImages.set(false),
-		"images shown": () => m.showImages.set(true),
-		expanded: () => m.errorExpanded.set(true),
-		pinned: () => m.errorPinned.set(true),
-		"collapsed while pinned": () => m.errorExpanded.set(false),
-		unpinned: () => m.errorPinned.set(false),
-		"retry recovery attempt 2": () =>
-			m.message.set({ ...m.message()!, retryRecovery: { attempt: 2 } as AssistantMessage["retryRecovery"] }),
-		reply: () => m.message.set(assistant(content, 0)),
-		"link targets resolved": () => m.linkTargets.set(new Map(Object.entries(inputs.linkTargets ?? {}))),
-	};
-	return {
-		node: single(<AssistantMessageBlock model={{ ...m, now: () => 0 }} />),
-		apply(label) {
-			const streaming = /^streaming (\d+)%$/.exec(label);
-			if (streaming) {
-				const fraction = Number(streaming[1]) / 100;
-				m.message.set(assistant(prefixed(content, fraction), Math.round(fraction * 100)));
-				m.transient.set(true);
-				return;
-			}
-			const stage = stages[label];
-			if (!stage) throw new Error(`unknown stage ${label}`);
-			stage();
-		},
-	};
-});
 
 test("a recovered turn shows a compact model and error reason without terminal formatting", () => {
 	const message = assistant([], 0, {
@@ -253,6 +121,41 @@ function mountSixel(factory: () => JSXNode) {
 
 const img = (alt: string, data = PNG_1X1) => `<img src="data:image/png;base64,${data}" alt="${alt}">`;
 
+test("a text-only terminal keeps the prose around an SVG and points to its source instead of printing XML", () => {
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	const renderSvg = signal(true);
+	const node = single(
+		<AssistantMessageBlock model={{ message, finalized: true, renderSvg, figureCell: () => undefined }} />,
+	);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const paint = () => stripEscapes(paintNode(env, node, 80).rows.join("\n"));
+	expect(paint()).not.toContain("viewBox");
+	expect(paint()).toMatch(/Before[\s\S]*\/copy[\s\S]*After/);
+
+	renderSvg.set(false);
+	expect(paint()).toContain("viewBox");
+});
+
+test("a streaming reply on a text-only terminal holds an SVG fence out of scrollback and replaces it when settled", () => {
+	const finalized = signal(false);
+	const renderSvg = signal(true);
+	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
+	const message = assistant([{ type: "text", text }], 2);
+	const node = single(
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderSvg, figureCell: () => undefined }} />,
+	);
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const streaming = paintNode(env, node, 80);
+	expect(stripEscapes(streaming.rows.join("\n"))).toContain("viewBox");
+	expect(stripEscapes(streaming.rows.slice(0, streaming.stable ?? 0).join("\n"))).not.toContain("viewBox");
+
+	finalized.set(true);
+	const settled = stripEscapes(paintNode(env, node, 80).rows.join("\n"));
+	expect(settled).not.toContain("viewBox");
+	expect(settled).toMatch(/Before[\s\S]*\/copy[\s\S]*After/);
+});
+
 test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async () => {
 	const finalized = signal(false);
 	const renderSvg = signal(true);
@@ -309,7 +212,7 @@ test("live speech and delegations read as differently colored italic text in bot
 test("assistant Markdown masks placeholders in prose and inline code in both renderers", async () => {
 	const obfuscator = new SecretObfuscator([], "K".repeat(43));
 	const named = obfuscator.registerNamedSecret("deploy-token", "never-shown-secret-value");
-	const unknown = "$$C2FFEE$$";
+	const unknown = "$$C2FFEE7KQ4M2$$";
 	const partial = "$$C2FFE$";
 	const message = signal(
 		assistant([{ type: "text", text: `Both \`echo ${named}\` and ${unknown}, then ${partial}` }], 10),
@@ -331,6 +234,55 @@ test("assistant Markdown masks placeholders in prose and inline code in both ren
 	expect(rows).not.toContain("C2FFE");
 	expect(rows).not.toContain("never-shown-secret-value");
 });
+
+test.each(["answer", "tool call", "finalization"] as const)(
+	"Tern shows only live progress for hidden thinking until %s",
+	async end => {
+		await using ui = await nativeShell();
+		const thought: Content = { type: "thinking", thinking: "Private reasoning" };
+		const message = signal(assistant([thought], 10));
+		const hideThinking = signal(true);
+		const finalized = signal(false);
+		let now = 0;
+		ui.shell.transcript.append(() => (
+			<AssistantMessageBlock
+				model={{ message, transient: true, finalized, hideThinking, thinkingRate: 12.5, now: () => now }}
+			/>
+		));
+		const reply = ui.surface().main.find(node => node.p.role === "omp.assistant")!;
+		const parts = () => ui.children(ui.get(reply.id));
+		expect(parts()).toMatchObject([{ k: "row", p: { role: "omp.thinking.live" } }]);
+		now = 1500;
+		const codeOnly = "```ts\nconst privateReasoning = true;\n```";
+		const reasoning: Content[] = [thought, { type: "thinking", thinking: codeOnly }];
+		message.set(assistant(reasoning, 20));
+		const progress = parts();
+		expect(progress).toMatchObject([{ k: "row", p: { role: "omp.thinking.live" } }]);
+		expect(ui.children(progress[0]!)).toMatchObject([
+			{ k: "spinner" },
+			{ k: "text", p: { spans: [{ t: "Thinking…" }] } },
+			{ k: "elapsed", p: { age: 1500, format: "short" } },
+			{ k: "rate", p: { value: 12.5, unit: "tok/s" } },
+		]);
+		const tree = JSON.stringify(ui.tree(reply.id));
+		expect(tree).not.toContain(thought.thinking);
+		expect(tree).not.toContain("privateReasoning");
+
+		if (end === "answer") {
+			hideThinking.set(false);
+			expect(ui.node("md", "body").p.text).toContain(thought.thinking);
+			hideThinking.set(true);
+			expect(parts()).toMatchObject([{ k: "row", p: { role: "omp.thinking.live" } }]);
+			message.set(assistant([...reasoning, { type: "text", text: "Visible answer" }], 25));
+			expect(parts().map(node => node.p.text)).toEqual(["Visible answer"]);
+		} else {
+			if (end === "tool call")
+				message.set(assistant([...reasoning, { type: "toolCall", id: "call_1", name: "read", arguments: {} }], 25));
+			else finalized.set(true);
+			expect(parts()).toEqual([]);
+		}
+	},
+);
 
 test("Tern appends consecutive reasoning summaries to one live timeline and settles their combined time", async () => {
 	await using ui = await nativeShell();

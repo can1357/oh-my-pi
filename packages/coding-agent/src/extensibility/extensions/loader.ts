@@ -17,6 +17,7 @@ import type {
 	TSchema,
 } from "@oh-my-pi/pi-ai";
 import { type KeyId } from "../../config/keybindings/key-id";
+import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
@@ -203,6 +204,57 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 }
 
+class ExtensionEventBus extends EventBus {
+	readonly #subscriptions = new Set<() => void>();
+	#disposed = false;
+
+	constructor(bus: EventBus) {
+		super();
+		this.emit = bus.emit;
+		this.hasListeners = bus.hasListeners;
+		this.on = (channel, handler) => this.#subscribe(() => bus.on(channel, handler));
+		this.watchListeners = (channel, handler) => this.#subscribe(() => bus.watchListeners(channel, handler));
+		this.clear = () => {
+			for (const unsubscribe of this.#subscriptions) unsubscribe();
+			this.#subscriptions.clear();
+		};
+	}
+
+	dispose = (): void => {
+		this.#disposed = true;
+		this.clear();
+	};
+
+	#subscribe(subscribe: () => () => void): () => void {
+		if (this.#disposed) return () => {};
+		const unsubscribe = subscribe();
+		this.#subscriptions.add(unsubscribe);
+		return () => {
+			if (this.#subscriptions.delete(unsubscribe)) unsubscribe();
+		};
+	}
+}
+
+async function bindFactory(
+	extension: Extension,
+	factory: ExtensionFactory,
+	cwd: string,
+	eventBus: EventBus,
+	binding: { runtime: IExtensionRuntime },
+): Promise<Extension> {
+	const events = new ExtensionEventBus(eventBus);
+	const api = new ConcreteExtensionAPI(extension, binding, cwd, events);
+	try {
+		await runExtensionFactory(factory, api, binding.runtime);
+	} catch (error) {
+		events.dispose();
+		throw error;
+	}
+	extension.disposeEvents = events.dispose;
+	if (!isFilesystemSourcePath(extension.resolvedPath)) extension.factory = factory;
+	return extension;
+}
+
 /**
  * ExtensionAPI implementation for an extension.
  * Registration methods write to the extension object.
@@ -224,9 +276,13 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return getCodingAgentApi();
 	}
 
+	get #runtime(): IExtensionRuntime {
+		return this.binding.runtime;
+	}
+
 	constructor(
 		private readonly extension: Extension,
-		private readonly runtime: IExtensionRuntime,
+		private readonly binding: { runtime: IExtensionRuntime },
 		private readonly cwd: string,
 		public readonly events: EventBus,
 	) {
@@ -292,7 +348,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	getShortcutConflict(shortcut: KeyId): ShortcutConflict | undefined {
-		return this.runtime.getShortcutConflict(shortcut, this.extension.path);
+		return this.#runtime.getShortcutConflict(shortcut, this.extension.path);
 	}
 
 	registerFlag(
@@ -301,7 +357,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	): void {
 		this.extension.flags.set(name, { name, extensionPath: this.extension.path, ...options });
 		if (options.default !== undefined) {
-			this.runtime.flagValues.set(name, options.default);
+			this.#runtime.flagValues.set(name, options.default);
 		}
 	}
 
@@ -404,22 +460,22 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	getFlag(name: string): boolean | string | undefined {
 		if (!this.extension.flags.has(name)) return undefined;
-		return this.runtime.flagValues.get(name);
+		return this.#runtime.flagValues.get(name);
 	}
 
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void {
-		this.runtime.sendMessage(message, options);
+		this.#runtime.sendMessage(message, options);
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
-		return this.runtime.sendUserMessage(content, options);
+		return this.#runtime.sendUserMessage(content, options);
 	}
 
 	appendEntry(customType: string, data?: unknown): void {
-		this.runtime.appendEntry(customType, data);
+		this.#runtime.appendEntry(customType, data);
 	}
 
 	exec(command: string, args: string[], options?: ExecOptions) {
@@ -427,59 +483,63 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	getActiveTools(): string[] {
-		return this.runtime.getActiveTools();
+		return this.#runtime.getActiveTools();
 	}
 
 	getAllTools(): ToolInfo[] {
-		return this.runtime.getAllTools();
+		return this.#runtime.getAllTools();
 	}
 
 	setActiveTools(toolNames: string[]): Promise<void> {
-		return this.runtime.setActiveTools(toolNames);
+		return this.#runtime.setActiveTools(toolNames);
 	}
 
 	getCommands() {
-		return this.runtime.getCommands();
+		return this.#runtime.getCommands();
 	}
 
 	setModel(model: Model): Promise<boolean> {
-		return this.runtime.setModel(model);
+		return this.#runtime.setModel(model);
 	}
 
 	getThinkingLevel(): ThinkingLevel | undefined {
-		return this.runtime.getThinkingLevel();
+		return this.#runtime.getThinkingLevel();
 	}
 
 	setThinkingLevel(level: ThinkingLevel, persist?: boolean): void {
-		this.runtime.setThinkingLevel(level, persist);
+		this.#runtime.setThinkingLevel(level, persist);
 	}
 
 	getServiceTiers(): Readonly<ServiceTierByFamily> {
-		return { ...this.runtime.getServiceTiers() };
+		return { ...this.#runtime.getServiceTiers() };
 	}
 
 	setServiceTier(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
 		if (!isServiceTierFamily(family) || (tier !== undefined && !isServiceTierForFamily(family, tier))) {
 			throw new TypeError(`Invalid service tier "${String(tier)}" for family "${String(family)}"`);
 		}
-		this.runtime.setServiceTier(family, tier);
+		this.#runtime.setServiceTier(family, tier);
 	}
 
 	getSessionName(): string | undefined {
-		return this.runtime.getSessionName();
+		return this.#runtime.getSessionName();
 	}
 
 	setSessionName(name: string): Promise<void> {
-		return this.runtime.setSessionName(name);
+		return this.#runtime.setSessionName(name);
 	}
 
 	registerProvider(name: string, config: ProviderConfig): void {
 		this.extension.registersProviders = true;
-		this.runtime.registerProvider(name, config, this.extension.path);
+		this.#runtime.registerProvider(name, config, this.extension.path);
 	}
 
 	unregisterProvider(name: string): void {
-		this.runtime.unregisterProvider(name, this.extension.path);
+		this.#runtime.unregisterProvider(name, this.extension.path);
+	}
+
+	supportsCatalogRule(name: string): boolean {
+		return isRuleDirective(name);
 	}
 }
 
@@ -559,7 +619,7 @@ async function bindExtension(
 	imported: PreparedExtension,
 	cwd: string,
 	eventBus: EventBus,
-	runtime: IExtensionRuntime,
+	binding: { runtime: IExtensionRuntime },
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	const factory = imported.factory;
 	if (imported.error !== null || factory === null) {
@@ -567,9 +627,7 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
-
+		await withHostGuard(() => bindFactory(extension, factory, cwd, eventBus, binding));
 		return { extension, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -587,10 +645,7 @@ export async function loadExtensionFromFactory(
 	runtime: IExtensionRuntime,
 	name = "<inline>",
 ): Promise<Extension> {
-	const extension = createExtension(name, name);
-	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
-	await runExtensionFactory(factory, api, runtime);
-	return extension;
+	return bindFactory(createExtension(name, name), factory, cwd, eventBus, { runtime });
 }
 
 /**
@@ -615,35 +670,45 @@ export async function loadExtensions(
  * Bind previously imported extension factories. A fresh session runtime is
  * created unless `runtime` is given: deferred startup extensions bind into the
  * live session's runtime so they share its flag values and wired actions.
+ * Reloads can provide `runtimeAfterBinding` to use startup registration and
+ * rollback semantics, then route the bound APIs to the initialized runtime, and
+ * `running` (by resolved path) to bind the version that ran before in place of
+ * one that fails; the failure is still reported.
  */
 export async function bindPreparedExtensions(
 	preparedExtensions: readonly PreparedExtension[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
+	runtimeAfterBinding?: IExtensionRuntime,
+	running?: ReadonlyMap<string, PreparedExtension>,
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
+	const binding = { runtime };
+	const bound: PreparedExtension[] = [];
 
-	for (const prepared of preparedExtensions) {
-		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, runtime);
-
-		if (error) {
-			errors.push({ path: prepared.path, error });
-			continue;
+	for (let prepared of preparedExtensions) {
+		let result = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, binding);
+		if (result.error) {
+			errors.push({ path: prepared.path, error: result.error });
+			const fallback = running?.get(prepared.resolvedPath);
+			if (fallback) {
+				prepared = fallback;
+				result = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, binding);
+			}
 		}
-
-		if (extension) {
-			extensions.push(extension);
-		}
+		bound.push(prepared);
+		if (result.extension) extensions.push(result.extension);
 	}
+	if (runtimeAfterBinding) binding.runtime = runtimeAfterBinding;
 
 	return {
 		extensions,
 		errors,
 		runtime,
-		preparedExtensions: [...preparedExtensions],
+		preparedExtensions: bound,
 	};
 }
 
@@ -704,17 +769,27 @@ export interface PackageExtensionModule {
  * path entries, in load order. Configured directories expand through their
  * manifest, index, or one-level scan.
  *
- * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT).
+ * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT) or its directory cannot be
+ * resolved, or an installed plugin's manifest is malformed, unless `skipInvalid` is set: then the path or the
+ * plugin is skipped with a warning.
  */
 export async function listPackageExtensionModules(
 	configuredPaths: readonly string[],
 	cwd: string,
-	options: { plugins: boolean; configuredLevel?: "user" | "project" },
+	options: { plugins: boolean; configuredLevel?: "user" | "project"; skipInvalid?: boolean },
 ): Promise<PackageExtensionModule[]> {
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
-		for (const plugin of await getEnabledPlugins(cwd)) {
-			for (const entry of resolvePluginExtensionPaths(plugin)) {
+		for (const plugin of await getEnabledPlugins(cwd, { skipInvalid: options.skipInvalid })) {
+			let entries: string[];
+			try {
+				entries = resolvePluginExtensionPaths(plugin);
+			} catch (err) {
+				if (!options.skipInvalid) throw err;
+				logger.warn("Skipping plugin with an invalid manifest", { path: plugin.path, error: String(err) });
+				continue;
+			}
+			for (const entry of entries) {
 				modules.push({ path: entry, level: plugin.scope, toggleable: true });
 			}
 		}
@@ -724,15 +799,17 @@ export async function listPackageExtensionModules(
 	for (const configuredPath of configuredPaths) {
 		const resolved = resolvePath(configuredPath, cwd);
 
-		let stat: fs1.Stats | null = null;
+		let directoryFiles: string[] | null;
 		try {
-			stat = await fs.stat(resolved);
+			directoryFiles = await listConfiguredDirectory(resolved);
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!options.skipInvalid) throw err;
+			logger.warn("Skipping unreadable extension path", { path: resolved, error: String(err) });
+			continue;
 		}
 
-		if (stat?.isDirectory()) {
-			for (const entry of resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files) {
+		if (directoryFiles) {
+			for (const entry of directoryFiles) {
 				modules.push({ path: entry, level, toggleable: true });
 			}
 			continue;
@@ -741,6 +818,18 @@ export async function listPackageExtensionModules(
 		modules.push({ path: resolved, level, toggleable: false });
 	}
 	return modules;
+}
+
+/** Entry files of a configured directory; null for a file or a missing path, which load as given. */
+async function listConfiguredDirectory(resolved: string): Promise<string[] | null> {
+	let stat: fs1.Stats;
+	try {
+		stat = await fs.stat(resolved);
+	} catch (err) {
+		if (isEnoent(err)) return null;
+		throw err;
+	}
+	return stat.isDirectory() ? resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files : null;
 }
 
 /**
@@ -758,6 +847,8 @@ export interface DiscoverExtensionPathOptions {
 	ambient?: boolean;
 	/** Include ambient hook factories. Disable for read-only catalog commands. */
 	includeAmbientHooks?: boolean;
+	/** Warn and skip an unreadable configured path or a malformed plugin manifest instead of throwing. */
+	skipInvalid?: boolean;
 }
 
 export async function discoverExtensionPaths(
@@ -824,13 +915,25 @@ export async function discoverExtensionPaths(
 		}
 	} else {
 		for (const configuredPath of configuredPaths) {
-			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
+			const root = resolvePath(configuredPath, cwd);
+			let hooks: string[];
+			try {
+				hooks = await discoverHooksInPackageRoot(root);
+			} catch (err) {
+				if (!options.skipInvalid) throw err;
+				logger.warn("Skipping unreadable extension hooks", { path: root, error: String(err) });
+				continue;
+			}
+			await addPaths(hooks);
 		}
 	}
 
 	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
 	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
+	for (const module of await listPackageExtensionModules(configuredPaths, cwd, {
+		plugins: ambient,
+		skipInvalid: options.skipInvalid,
+	})) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
 		await addPath(module.path);
 	}

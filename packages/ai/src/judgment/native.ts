@@ -5,10 +5,13 @@
  * Each judgment API is one wire dialect: TypeSafe's System One route
  * (`POST /v1/systemone`), OpenRouter Decisions (`POST /api/alpha/decisions`,
  * same body), Cloudflare Workers AI (`POST /ai/run/{model}`, same body plus
- * top-level data URL images; `systemone.ts`), OpenAI Decisions
- * (`POST /v1/decisions`, translated both ways; `openai-decisions.ts`), and
- * Gemini Decisions (`POST /v1beta/decisions`, positional question keys and an
- * `x-goog-api-key` credential; `google-decisions.ts`).
+ * top-level data URL images; `systemone.ts`), SubQ Snap
+ * (`POST /v1/systemone`, same body plus `{ mediaType, base64 }` images),
+ * Ollama (`POST /v1/systemone`, same body plus bare base64 images),
+ * OpenAI Decisions (`POST /v1/decisions`, translated both ways;
+ * `openai-decisions.ts`), and Gemini Decisions (`POST /v1beta/decisions`,
+ * positional question keys and an `x-goog-api-key` credential;
+ * `google-decisions.ts`).
  * Credentials flow through {@link withAuth}, so a stored key rotates on
  * 401/403 exactly like chat providers; transient 429/5xx responses retry with
  * bounded, `retry-after`-aware backoff, except a gateway's 502 that
@@ -45,8 +48,11 @@ import { openaiDecisionsWire } from "./openai-decisions";
 import {
 	liquidWire,
 	naceWire,
+	ollamaWire,
 	openrouterDecisionsWire,
 	referencedImageAssets,
+	subqWire,
+	stencilSystemOneWire,
 	typesafeWire,
 	workersAiWire,
 } from "./systemone";
@@ -76,6 +82,9 @@ const JUDGMENT_WIRES = {
 	"google-decisions": googleDecisionsWire,
 	"liquid-systemone": liquidWire,
 	"nace-systemone": naceWire,
+	"ollama-systemone": ollamaWire,
+	"subq-systemone": subqWire,
+	"stencil-systemone": stencilSystemOneWire,
 } as const satisfies Partial<Record<Api, JudgmentWire>>;
 
 /** APIs {@link NativeJudge} can serve. */
@@ -234,9 +243,9 @@ export interface NativeJudgeCallOptions extends JudgeOptions {
 	/** Assets keyed by their existing references; wires without asset transport reject them. */
 	imageAssets?: JudgmentImageAssets;
 	/**
-	 * Called before a split judgment rejects, with the summed usage of the chunks that had already
-	 * succeeded: billed upstream, but their answers are discarded with the failure. Not called when
-	 * no chunk succeeded or the request was not split.
+	 * Called before a judgment rejects with usage the provider billed for it: a rejected response's own
+	 * usage, or for a split judgment the summed usage of every chunk that answered or was rejected, as
+	 * their answers are discarded with the failure. Not called when no response reported usage.
 	 */
 	onPartialUsage?: (usage: Usage) => void;
 	/**
@@ -472,7 +481,7 @@ export class NativeJudge implements Judge {
 	 * Answer `request` in requests of at most `cap` questions each, {@link CHUNK_PARALLEL} at a time;
 	 * answers merge and usage sums. The first failing chunk aborts its in-flight siblings and stops
 	 * dispatch, so a doomed judgment stops spending; once every chunk settles, the usage of those that
-	 * succeeded goes to `onPartialUsage` before the judgment rejects.
+	 * answered or were rejected goes to `onPartialUsage` before the judgment rejects.
 	 */
 	async #judgeChunked<Q extends Questions>(
 		request: JudgmentRequest<Q>,
@@ -490,6 +499,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal ? AbortSignal.any([options.signal, failed.signal]) : failed.signal;
 		const imageAssets = options?.imageAssets;
 		const results: JudgmentResult[] = [];
+		const rejected: Usage[] = [];
 		let next = 0;
 		const drain = async (): Promise<void> => {
 			while (next < chunks.length && !signal.aborted) {
@@ -502,6 +512,7 @@ export class NativeJudge implements Judge {
 						signal,
 						imageAssets: chunkAssets,
 						priceUsage: options?.priceUsage,
+						onPartialUsage: usage => rejected.push(usage),
 					});
 				} catch (error) {
 					failed.abort(error);
@@ -524,9 +535,14 @@ export class NativeJudge implements Judge {
 			output += result.usage.output;
 			cost += result.usage.cost.total;
 		}
+		for (const usage of rejected) {
+			input += usage.input;
+			output += usage.output;
+			cost += usage.cost.total;
+		}
 		// Every chunk failure aborts `failed`, so `signal` carries the first failure or the caller's abort.
 		if (signal.aborted) {
-			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
+			if (settled > 0 || rejected.length > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
 		// Chunks are routed independently and priced at their own routes; any route marks the judgment as routed.
@@ -562,33 +578,43 @@ export class NativeJudge implements Judge {
 				kind: "envelope",
 			});
 		}
+		const gatewayRoute = bifrostGatewayRoute(headers, this.model);
+		const usage = decoded.usage;
+		// A rejected response was still billed: report its usage before throwing.
+		const reject = (message: string, kind: "content-blocked" | "envelope") => {
+			if (usage.totalTokens > 0 || usage.cost.total > 0) {
+				if (usage.cost.total === 0) options?.priceUsage?.(usage, gatewayRoute);
+				options?.onPartialUsage?.(usage);
+			}
+			return new AIError.ProviderResponseError(message, { provider: this.provider, kind });
+		};
 		const answers: Record<string, Answer> = idMap();
 		for (const id in request.questions) {
 			const type = request.questions[id].type;
 			if (decoded.refused.includes(id)) {
-				throw new AIError.ProviderResponseError(`${this.label} refused to answer question "${id}"`, {
-					provider: this.provider,
-					kind: "content-blocked",
-				});
+				throw reject(`${this.label} refused to answer question "${id}"`, "content-blocked");
 			}
 			const answer = decoded.answers[id];
 			if (!isAnswerOf(answer, type)) {
-				throw new AIError.ProviderResponseError(
-					`${this.label} response is missing a "${type}" answer for question "${id}"`,
-					{ provider: this.provider, kind: "envelope" },
+				throw reject(`${this.label} response is missing a "${type}" answer for question "${id}"`, "envelope");
+			}
+			// Wires forward `noul` verbatim; a value outside [0, 1] (NaN included) must not be cached as an answer.
+			if (answer.type === "noul" && !(typeof answer.noul === "number" && answer.noul >= 0 && answer.noul <= 1)) {
+				throw reject(
+					`${this.label} response has an out-of-range "noul" answer for question "${id}": ${answer.noul}`,
+					"envelope",
 				);
 			}
 			answers[id] = answer;
 		}
-		const gatewayRoute = bifrostGatewayRoute(headers, this.model);
-		if (decoded.usage.cost.total === 0) options?.priceUsage?.(decoded.usage, gatewayRoute);
+		if (usage.cost.total === 0) options?.priceUsage?.(usage, gatewayRoute);
 		return {
 			api: this.api,
 			provider: this.provider,
 			model: decoded.model ?? this.model,
 			// Each id was checked against its question's type above.
 			answers: answers as JudgmentResult<Q>["answers"],
-			usage: decoded.usage,
+			usage,
 			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 		};
 	}
