@@ -9,11 +9,18 @@
 ### Changed
 
 - In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- The waiting line and the Background jobs heading show agent and job counts with icons; the waiting line no longer lists job ids ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- The status line says `3 agents` or `6 jobs` when a theme blanks the icon, instead of a bare number ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- A job that runs an agent counts only as that agent ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- The unlabelled widget figure beside the job count is gone ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- Stopping a running job in Background jobs (`x` or the tab's ×) now asks first, with Keep running preselected ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
 - Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
 - On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz))
+- Background jobs offered to stop jobs a subagent started, which did nothing ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- Cancel job in a job line's menu could cancel a later job that had taken the same id ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.15] - 2026-12-27
 

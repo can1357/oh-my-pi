@@ -45,7 +45,7 @@ describe("/jobs in the native terminal", () => {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-		manager = new AsyncJobManager({});
+		manager = new AsyncJobManager({ maxRunningJobs: 40 });
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
@@ -91,6 +91,85 @@ describe("/jobs in the native terminal", () => {
 		term.press("escape");
 		await term.waitFor(() => !mode.shell.overlays.open());
 		expect(mode.shell.transcript.blocks()).toEqual(transcript);
+	});
+
+	it.each([
+		["a list taller than the terminal", 24, 24],
+		["a very low terminal", 3, 3],
+		["one row", 1, 1],
+		["a terminal cut below the list while the question is open", 40, 10],
+	])("shows which job a stop asks about and keeps it until Stop is picked: %s", async (_name, rows, resized) => {
+		native = false;
+		for (let i = 0; i < 29; i++) job(`background task ${i}`);
+		const target = job("build the search index");
+		term.resize(120, rows);
+		await term.settle();
+		mode.showJobsSheet(target);
+		await term.settle();
+		expect(term.text()).not.toContain("Stop “");
+
+		term.press("x");
+		await term.settle();
+		term.resize(120, resized);
+		await term.settle();
+		const question = term.screen().find(row => row.includes("Stop “build the search index”?"));
+		expect(question).toMatch(/\[\S+ keep running\]  \S+ stop/);
+		term.press("enter");
+		await term.settle();
+		expect(manager.getJob(target)?.status).toBe("running");
+		expect(term.screen().join("\n")).not.toContain("Stop “");
+
+		term.press("x");
+		term.press("down");
+		await term.settle();
+		expect(term.screen().join("\n")).toMatch(/\S+ keep running  \[\S+ stop\]/);
+		term.press("enter");
+		await term.settle();
+		expect(manager.getJob(target)?.status).toBe("cancelled");
+		expect(term.screen().join("\n")).not.toContain("Stop “");
+	});
+
+	it.each([
+		["asked while too narrow", 20, 24, 20, 24],
+		["narrowed while the question is open", 120, 24, 20, 24],
+		["narrowed and flattened together", 120, 24, 5, 2],
+	])(
+		"Enter stops nothing where the question does not fit: %s",
+		async (_name, columns, rows, nextColumns, nextRows) => {
+			native = false;
+			const target = job("build the search index");
+			term.resize(columns, rows);
+			await term.settle();
+			mode.showJobsSheet(target);
+			await term.settle();
+			term.press("x");
+			await term.settle();
+			term.resize(nextColumns, nextRows);
+			await term.settle();
+			expect(term.screen().join("\n")).not.toContain("Stop");
+
+			term.press("enter");
+			await term.settle();
+			expect(manager.getJob(target)?.status).toBe("running");
+		},
+	);
+
+	it("names the job and what Enter does on the narrowest and lowest terminal that asks", async () => {
+		native = false;
+		const target = job("build the search index");
+		term.resize(29, 1);
+		await term.settle();
+		mode.showJobsSheet(target);
+		await term.settle();
+		term.press("x");
+		await term.settle();
+		expect(term.screen()[0]).toMatch(/Stop “build the s…”\?.* keep$/);
+		term.press("down");
+		await term.settle();
+		expect(term.screen()[0]).toMatch(/Stop “build the s…”\?.* stop$/);
+		term.press("enter");
+		await term.settle();
+		expect(manager.getJob(target)?.status).toBe("cancelled");
 	});
 
 	it("`/jobs kill <id>` cancels the running job through the TUI dispatcher", async () => {

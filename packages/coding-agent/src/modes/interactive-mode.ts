@@ -286,9 +286,12 @@ import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
+	countRunningWork,
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
+	type RunningWork,
+	type WorkText,
 } from "./view-model/overlays/running-subagent-badge";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
@@ -1018,7 +1021,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const pills = this.hud.pills;
 		const showAgents = cfgDisplayPinnedAgents.get(this.settings) !== "off";
 		pills.showAgents.set(showAgents);
-		pills.agentsRunning.set(showAgents ? this.#runningSubagentCount : 0);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
 		this.#syncJobWidgetsListener();
 		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
@@ -1026,7 +1028,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const job of running) {
 			if (job.agentId === undefined) background.add(job.id);
 		}
-		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
 		this.#syncJobLines(running);
@@ -1042,9 +1043,24 @@ export class InteractiveMode implements InteractiveModeContext {
 			})),
 		);
 	}
-	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
+	/** What the pills and the status line last counted. */
+	#runningWork: RunningWork = { agents: 0, jobs: 0 };
+	/**
+	 * Feed the job lines (the main session's live background jobs that run no agent: an agent's job is its
+	 * card's) and the pills' and status line's counts, so a job counts as soon as its line shows.
+	 */
 	#syncJobLines(running: readonly AsyncJobSnapshotItem[]): void {
 		const manager = this.session.asyncJobManager;
+		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
+		const work = countRunningWork(getRunningSubagentBadgeAgentIds(registry), running);
+		const pills = this.hud.pills;
+		pills.agentsRunning.set(pills.showAgents.peek() ? work.agents : 0);
+		pills.jobsRunning.set(work.jobs);
+		const counted = this.#runningWork;
+		if (counted.agents !== work.agents || counted.jobs !== work.jobs) {
+			this.#runningWork = work;
+			this.statusLine.refreshJobs();
+		}
 		const jobs: AsyncJob[] = [];
 		for (const entry of running) {
 			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
@@ -7460,6 +7476,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					},
 					...(selected ? { selected } : {}),
 					refresh: tick,
+					columns: () => (this.shell.native() ? undefined : this.shell.size().columns),
 				}),
 			{ mouse: "off", onClose: () => this.#onSheetClosed("jobs") },
 		);
@@ -7571,7 +7588,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Set the working row's label (a function is re-read every frame); no argument restores the default. */
-	setWorkingMessage(message?: string | (() => string)): void {
+	setWorkingMessage(message?: string | (() => string | WorkText)): void {
 		this.#working.setMessage(message);
 	}
 

@@ -201,7 +201,7 @@ export interface StatusFacts {
 	readonly subagents: number;
 	/** Running background jobs. */
 	readonly jobs: number;
-	/** The freshest live widget among them: the jobs badge appends its headline and sparkline. */
+	/** The freshest live widget among them: the jobs badge appends its sparkline. */
 	readonly jobGlance?: JobWidgetView;
 	/** Active processing time this session, ms. */
 	readonly activeMs: number;

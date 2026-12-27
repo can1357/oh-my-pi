@@ -19,6 +19,7 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 			: undefined;
 	return {
 		id: job.id,
+		generation: job.generation,
 		type: job.type,
 		status: job.status,
 		label: job.label,
