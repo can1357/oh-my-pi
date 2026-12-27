@@ -59,7 +59,7 @@ const waitSchema = type({});
  * request. Without a known prompt-cache lifetime, the top window stays inside
  * the shortest (5-minute) prompt-cache lifetime; when the session tracks a
  * longer cache lifetime (see {@link waitTopMs}), both job/service waits and
- * reply/parent waits stretch to `ttlMs - margin` (capped at 30m) so idle
+ * reply/parent waits stretch to `ttlMs - margin` (capped at 10m) so idle
  * returns still hit a warm cache with far fewer requests per hour of waiting
  * (live job progress still streams to the UI via `onUpdate` every 500ms).
  */
@@ -67,8 +67,8 @@ const WAIT_SHORT_MS = 5_000;
 const WAIT_TOP_MIN_MS = 4 * 60_000;
 /** How long before its cache entry expires a wait's top window returns. */
 const WAIT_CACHE_MARGIN_MS = 60_000;
-/** Longest top window of a wait, whatever the cache lifetime. */
-const WAIT_TOP_MAX_MS = 30 * 60_000;
+/** Longest top window of a wait, whatever the cache lifetime: how long a stuck job can go unnoticed. */
+const WAIT_TOP_MAX_MS = 10 * 60_000;
 /** A gap this long since the last idle wait returned means the agent worked in between: the ladder restarts at the floor. */
 const WAIT_LADDER_RESET_MS = 60_000;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */
