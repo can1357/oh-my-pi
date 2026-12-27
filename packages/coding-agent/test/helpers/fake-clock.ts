@@ -17,7 +17,6 @@
  */
 import { afterEach, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 /** Bumped after every test, so a wait started by a test that has ended stops instead of spinning into the next one. */
 let testGeneration = 0;
@@ -56,22 +55,6 @@ export async function drive<T>(work: Promise<T>, holdClock: () => boolean = () =
 
 /** Wait for something the code under test settles by itself (focus, a rebuild, an idle barrier); the clock stays where it is. */
 export const wait = <T>(work: Promise<T>): Promise<T> => drive(work, () => true);
-
-/**
- * A turn of `session` through to its result: the clock is nudged until the run's `agent_end` is out and stands
- * still from there. `work` is whatever submits and awaits the turn.
- */
-export async function driveTurn<T>(session: Pick<AgentSession, "subscribe">, work: Promise<T>): Promise<T> {
-	let ended = false;
-	const stop = session.subscribe(event => {
-		if (event.type === "agent_end") ended = true;
-	});
-	try {
-		return await drive(work, () => ended);
-	} finally {
-		stop();
-	}
-}
 
 /** Let already-runnable async work reach its next real wait: `turns` event-loop turns, which sockets and files also get. */
 export async function flush(turns = 60): Promise<void> {

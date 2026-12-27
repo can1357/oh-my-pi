@@ -51,7 +51,7 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -278,6 +278,8 @@ export class ModelHubState {
 	readonly #currentSelector: ModelHubOptions["currentSelector"];
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
+	/** Stops following landings; set while the opening freshness check runs. */
+	#stopFollowing: (() => void) | undefined;
 
 	constructor(
 		source: ModelHubSource,
@@ -313,15 +315,20 @@ export class ModelHubState {
 		// An explicit --models scope does not depend on catalog freshness.
 		if (this.#scopedModels.length === 0) {
 			this.#catalogRefreshing = true;
+			const showError = (error: unknown): void => {
+				this.#configError = errorMessage(error);
+				this.#bump();
+			};
+			// Each provider's models show as they land, not once the slowest one answered.
+			this.#stopFollowing = this.registry.onCatalogLanded(() => void this.#afterRegistryRefresh().catch(showError));
 			this.registry
 				.refreshIfStale()
 				.then(changed => {
 					if (changed) return this.#afterRegistryRefresh();
 				})
-				.catch(error => {
-					this.#configError = errorMessage(error);
-				})
+				.catch(showError)
 				.finally(() => {
+					this.#stopFollowing?.();
 					this.#catalogRefreshing = false;
 					this.#bump();
 				});
@@ -331,6 +338,7 @@ export class ModelHubState {
 	/** Cancel pending provider refreshes (the host calls this when the hub closes). */
 	dispose(): void {
 		this.#disposed = true;
+		this.#stopFollowing?.();
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();
@@ -552,8 +560,9 @@ export class ModelHubState {
 	/** Thinking levels a role assignment can apply to `model` (none when it does not reason). */
 	thinkingOptionsFor(model: Model): ConfiguredThinkingLevel[] {
 		if (!model.reasoning) return [];
-		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ThinkingLevel.Off, ...getSupportedEfforts(model)];
-		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
+		const off = canTurnThinkingOff(model) ? [ThinkingLevel.Off] : [];
+		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ...off, ...getSupportedEfforts(model)];
+		return [ThinkingLevel.Inherit, ...off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
 	/** `t` edits the effective model, except in project mode where it targets the persisted scope. */
@@ -1296,7 +1305,7 @@ export class ModelHubState {
 		if (!resolved) return;
 		const options: ConfiguredThinkingLevel[] = [
 			ThinkingLevel.Inherit,
-			ThinkingLevel.Off,
+			...(canTurnThinkingOff(resolved.item.model) ? [ThinkingLevel.Off] : []),
 			...getSupportedEfforts(resolved.item.model),
 		];
 		const current =

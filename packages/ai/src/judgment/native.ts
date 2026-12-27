@@ -7,6 +7,7 @@
  * same body), Cloudflare Workers AI (`POST /ai/run/{model}`, same body plus
  * top-level data URL images; `systemone.ts`), SubQ Snap
  * (`POST /v1/systemone`, same body plus `{ mediaType, base64 }` images),
+ * Ollama (`POST /v1/systemone`, same body plus bare base64 images),
  * OpenAI Decisions (`POST /v1/decisions`, translated both ways;
  * `openai-decisions.ts`), and Gemini Decisions (`POST /v1beta/decisions`,
  * positional question keys and an `x-goog-api-key` credential;
@@ -47,6 +48,7 @@ import { openaiDecisionsWire } from "./openai-decisions";
 import {
 	liquidWire,
 	naceWire,
+	ollamaWire,
 	openrouterDecisionsWire,
 	referencedImageAssets,
 	subqWire,
@@ -80,6 +82,7 @@ const JUDGMENT_WIRES = {
 	"google-decisions": googleDecisionsWire,
 	"liquid-systemone": liquidWire,
 	"nace-systemone": naceWire,
+	"ollama-systemone": ollamaWire,
 	"subq-systemone": subqWire,
 	"stencil-systemone": stencilSystemOneWire,
 } as const satisfies Partial<Record<Api, JudgmentWire>>;

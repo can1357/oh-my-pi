@@ -88,13 +88,17 @@ class "openai" {
 	// Evidence per host (2026-12-15):
 	// - opencode-go: live-verified (gpt-5.6-luna, gpt-6-luna): a tool declared only by such an
 	//   item was called and the cached prefix kept.
+	// - stencil: live-verified 2026-12-26 (gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol): same.
+	// A later item redefines a tool an earlier one added; one naming a top-level tool is accepted and
+	// ignored (2026-12-26, opencode-go and stencil, every model above).
 	// - openai: enabled per the OpenAI spec above; not live-tested here.
 	// - openrouter: live-verified too (gpt-5.4-mini, gpt-5.6-luna), but not enabled.
 	// - openai-codex: not enabled; its persistent prompt cache folds tool changes at once.
 	// Other hosts, proxies included, are unverified: one could strip the item silently, hiding the tool.
-	on "openai" "opencode-go" {
+	on "openai" "opencode-go" "stencil" {
 		revision ">=5.4" {
 			supports-additional-tools #true
+			tool-redefinition "added"
 		}
 	}
 	// GPT-6.2 drops a reasoning item from a later request when content before it
@@ -110,6 +114,16 @@ class "openai" {
 		revision ">=6.2" {
 			thinking-prefix-binding #true
 		}
+		// Audio input carries its decoder's budget: at most 64 MiB of decoded audio per
+		// request across every recording in context, earlier turns and tool results
+		// included, on every Responses host (`audio_too_large` past it, #22686). The
+		// decoder counts every recording as 24 kHz mono 16-bit PCM, whatever its rate and
+		// channels (measured on Codex: 44.1 kHz stereo and 48 kHz mono counted at that rate,
+		// 16 kHz mono raised to it; 1,320 s accepted, 1,440 s rejected). The budget keeps
+		// 4 MiB below the limit for duration rounding. Models without audio input ignore it.
+		// https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits
+		decoded-audio-byte-budget 62914560
+		decoded-audio-bytes-per-second 48000
 		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) on every Responses
 		// host, Codex included (openai/codex#33932 forwards them). Video reads are a
 		// deployment contract: see `supports-video-read` in providers/openai.kdl.

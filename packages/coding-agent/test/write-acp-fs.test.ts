@@ -91,6 +91,25 @@ describe("write tool ACP fs routing", () => {
 		expect(await Bun.file(filePath).text()).toBe(persisted);
 		expect(text).toContain(`[formatted.ts#${hashlineFileHash(persisted)}]`);
 		expect(text).not.toContain(`[formatted.ts#${hashlineFileHash(requested)}]`);
+		expect(text).toMatch(/reformatted on write/);
+		expect(text).toContain("read it again before anchoring further edits");
+	});
+
+	it("reports no reformatting for a byte-perfect bridge write", async () => {
+		const filePath = path.join(tmpDir, "exact.ts");
+		const bridge: ClientBridge = {
+			capabilities: { writeTextFile: true },
+			writeTextFile: async ({ path: target, content }) => {
+				await Bun.write(target, content);
+			},
+		};
+		const session = createSession(tmpDir, { bridge });
+
+		const result = await new WriteTool(session).execute("call-exact", { path: filePath, content: FILE_CONTENT });
+		const text = resultText(result);
+
+		expect(await Bun.file(filePath).text()).toBe(FILE_CONTENT);
+		expect(text).not.toMatch(/reformatted on write/);
 	});
 
 	it("emits a progress snapshot before filesystem writes complete", async () => {

@@ -6,6 +6,8 @@
 //! records, so a caller asking "what just appeared" needs every row.
 #![cfg_attr(test, allow(dead_code, reason = "reached only from JavaScript, through napi"))]
 
+use std::cell::LazyCell;
+
 use objc2_core_foundation::{
 	CFArray, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CGRect,
 };
@@ -37,11 +39,11 @@ pub(in crate::desktop) fn window_roster() -> CoreResult<Vec<DesktopRosterWindow>
 	// SAFETY: CoreGraphics returns an immutable array of dictionaries whose
 	// documented window keys are CFStrings and whose values are CFTypes.
 	let snapshot = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(snapshot) };
-	let capture_granted = capture_permission();
+	let capture_granted = LazyCell::new(capture_permission);
 	let mut windows = Vec::with_capacity(snapshot.len());
 	// SAFETY: This copy-rule snapshot remains alive and is never mutated.
 	for dictionary in unsafe { snapshot.iter_unchecked() } {
-		if let Some(window) = roster_window(dictionary, capture_granted) {
+		if let Some(window) = roster_window(dictionary, || *capture_granted) {
 			windows.push(window);
 		}
 	}
@@ -50,7 +52,7 @@ pub(in crate::desktop) fn window_roster() -> CoreResult<Vec<DesktopRosterWindow>
 
 fn roster_window(
 	dictionary: &WindowDictionary,
-	capture_granted: bool,
+	capture_granted: impl FnOnce() -> bool,
 ) -> Option<DesktopRosterWindow> {
 	// SAFETY: The CoreGraphics key constants are process-lived. Typed
 	// downcasts below reject absent or malformed window metadata.

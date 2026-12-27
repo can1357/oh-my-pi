@@ -1108,20 +1108,19 @@ function diversifyByCoverage(
 	topK: number,
 ): RecallResult[] {
 	const selected: RecallResult[] = [];
-	const covered = new Set<string>();
-	const pool = [...results];
-	const querySet = new Set(tokens);
+	const uncovered = new Set(tokens);
+	const pool = results.map(row => ({ row, matches: tokenize(row.content).filter(uncovered.has, uncovered) }));
 	while (pool.length > 0 && selected.length < topK) {
 		let bestIdx = 0;
 		let bestScore = Number.NEGATIVE_INFINITY;
 		for (let i = 0; i < pool.length; i += 1) {
-			const row = pool[i];
-			if (row === undefined) continue;
+			const candidate = pool[i];
+			if (candidate === undefined) continue;
 			let additions = 0;
-			for (const token of tokenize(row.content)) {
-				if (querySet.has(token) && !covered.has(token)) additions += 1;
+			for (const token of candidate.matches) {
+				if (uncovered.has(token)) additions += 1;
 			}
-			const score = (row.score ?? 0) + 0.06 * additions;
+			const score = (candidate.row.score ?? 0) + 0.06 * additions;
 			if (score > bestScore) {
 				bestScore = score;
 				bestIdx = i;
@@ -1129,8 +1128,8 @@ function diversifyByCoverage(
 		}
 		const picked = pool.splice(bestIdx, 1)[0];
 		if (picked === undefined) break;
-		selected.push(picked);
-		for (const token of tokenize(picked.content)) if (querySet.has(token)) covered.add(token);
+		selected.push(picked.row);
+		for (const token of picked.matches) uncovered.delete(token);
 	}
 	return selected;
 }

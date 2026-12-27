@@ -109,7 +109,8 @@ Pattern grammar and language support exposed to the model:
 
 ## Errors
 
-- TS wrapper throws `ToolError` for empty patterns, invalid `skip`, empty path entries, internal URLs the URL filesystem cannot stat (`Cannot search <url>: <handler diagnosis or tier refusal>`), and missing paths. Supported external read URLs are materialized before search rather than rejected.
+- TS wrapper throws `ToolError` for empty patterns, invalid `skip`, empty path entries, internal URLs the URL filesystem cannot stat (`Cannot search <url>: <handler diagnosis or tier refusal>`), and missing paths.
+- A failed or blocked external URL fetch stops the entire search, even when other paths are valid. A successful download with an empty body is searched as an empty file.
 - Native code returns hard errors for:
    - unreadable search roots or bad glob compilation,
    - cancellation (`Aborted: Signal`) or timeout (`Aborted: Timeout`).
