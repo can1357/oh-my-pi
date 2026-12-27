@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as codingAgentRoot from "@oh-my-pi/pi-coding-agent";
@@ -504,9 +505,24 @@ describe("auto thinking classifier helpers", () => {
 		).rejects.toThrow("auto-thinking: resolver produced no supported buckets");
 	});
 
-	it("passes frozen defensive question and state views so returning undefined cannot mutate the judge request", async () => {
+	it("passes detached, deeply frozen model, question, and state views so returning undefined cannot mutate the judge request or shared model", async () => {
+		const base = ladder(XHIGH_LADDER);
+		const sharedModel: Model = {
+			...base,
+			requestModelId: "original",
+			headers: { "x-origin": "1" },
+			resolveHeaders: async () => ({ Authorization: "Bearer secret" }),
+		};
 		const mutationAttempts: boolean[] = [];
-		const mutatingResolver: AutoThinkingResolver = ctx => {
+		const seenModels: unknown[] = [];
+		const firstResolver: AutoThinkingResolver = ctx => {
+			seenModels.push(ctx.model);
+			expect(ctx.model).not.toBe(sharedModel);
+			expect(ctx.model.cost).not.toBe(sharedModel.cost);
+			expect(ctx.model.input).not.toBe(sharedModel.input);
+			expect(ctx.model.thinking).not.toBe(sharedModel.thinking);
+			expect(ctx.model.headers).not.toBe(sharedModel.headers);
+			expect("resolveHeaders" in ctx.model).toBe(false);
 			for (const attempt of [
 				() => {
 					(ctx.levelQuestion.criteria as Record<string, string | null>).high = "TAMPERED";
@@ -520,6 +536,28 @@ describe("auto thinking classifier helpers", () => {
 				() => {
 					(ctx.state as Record<string, string>).request = "TAMPERED";
 				},
+				() => {
+					// @ts-expect-error ctx.model is deeply read-only
+					ctx.model.requestModelId = "changed-in-resolver";
+				},
+				() => {
+					// @ts-expect-error nested model objects are read-only
+					ctx.model.cost.input = 999;
+				},
+				() => {
+					// @ts-expect-error nested model arrays are read-only
+					ctx.model.input.push("image");
+				},
+				() => {
+					// @ts-expect-error nested thinking efforts are read-only
+					ctx.model.thinking?.efforts?.push(Effort.Max);
+				},
+				() => {
+					if (ctx.model.headers) {
+						// @ts-expect-error nested model headers are read-only
+						ctx.model.headers["x-origin"] = "tampered";
+					}
+				},
 			]) {
 				let threw = false;
 				try {
@@ -531,15 +569,104 @@ describe("auto thinking classifier helpers", () => {
 			}
 			return undefined;
 		};
+		const secondResolver: AutoThinkingResolver = ctx => {
+			seenModels.push(ctx.model);
+			expect(ctx.model).not.toBe(seenModels[0]);
+			expect(ctx.model.requestModelId).toBe("original");
+			return undefined;
+		};
 
-		const fixture = onlineFixture(ladder(XHIGH_LADDER), "high");
+		const fixture = onlineFixture(sharedModel, "high");
 		expect(
-			await classifyDifficulty({ request: "original prompt" }, { ...fixture.deps, resolvers: [mutatingResolver] }),
+			await classifyDifficulty(
+				{ request: "original prompt" },
+				{ ...fixture.deps, resolvers: [firstResolver, secondResolver] },
+			),
 		).toBe(Effort.High);
-		expect(mutationAttempts).toEqual([true, true, true, true]);
+		expect(mutationAttempts).toEqual([true, true, true, true, true, true, true, true, true]);
+		expect(sharedModel.requestModelId).toBe("original");
+		expect(sharedModel.cost.input).toBe(0);
+		expect(sharedModel.input).toEqual(["text"]);
+		expect(sharedModel.thinking?.efforts).toEqual(XHIGH_LADDER);
+		expect(sharedModel.headers).toEqual({ "x-origin": "1" });
+		expect(typeof sharedModel.resolveHeaders).toBe("function");
 		const sentPrompt = JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1]);
 		expect(sentPrompt).toContain("original prompt");
 		expect(sentPrompt).not.toContain("TAMPERED");
+	});
+
+	it("keeps a shared session Model detached across sessions when a resolver attempts in-place mutation", async () => {
+		const dir = TempDir.createSync("omp-auto-thinking-model-isolation-");
+		const auth = await AuthStorage.create(dir.join("auth.db"));
+		auth.keys.setRuntime("muse-code", "test-key");
+		auth.keys.setRuntime(sonnet.provider, "test-key");
+		const sharedModel: Model = { ...muse, requestModelId: "original" };
+		const wireModels: Array<string | undefined> = [];
+		mockResponsesWire("Done.", ({ model, context, options }) => {
+			const { params } = buildParams(
+				model as Model<"openai-responses">,
+				context,
+				{
+					sessionId: options?.sessionId,
+					promptCacheKey: options?.promptCacheKey,
+					providerSessionState: options?.providerSessionState,
+				},
+				undefined,
+			);
+			wireModels.push(params.model);
+		});
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () =>
+			judgeResponse({ stopReason: "stop", content: [{ type: "text", text: "high" }] }),
+		);
+
+		const settings = Settings.isolated({
+			defaultThinkingLevel: "auto",
+			modelRoles: { judge: `${sonnet.provider}/${sonnet.id}` },
+			"marketplace.autoUpdate": "off",
+			"compaction.enabled": false,
+			"task.enableLsp": false,
+		});
+		let resolverCalls = 0;
+		let mutationThrew = false;
+		const sessionA = await openMockSession(dir, auth, {
+			settings,
+			model: sharedModel,
+			sessionManager: SessionManager.create(dir.path(), dir.join("session-a")),
+			systemPrompt: ["Review the code."],
+			autoThinkingResolvers: [
+				ctx => {
+					resolverCalls += 1;
+					try {
+						(ctx.model as { requestModelId?: string }).requestModelId = "changed-in-a";
+					} catch {
+						mutationThrew = true;
+					}
+					return undefined;
+				},
+			],
+		});
+		const sessionB = await openMockSession(dir, auth, {
+			settings,
+			model: sharedModel,
+			sessionManager: SessionManager.create(dir.path(), dir.join("session-b")),
+			systemPrompt: ["Review the code."],
+		});
+		try {
+			await sessionB.prompt("turn 1 on B");
+			await sessionA.prompt("turn 2 on A");
+			await sessionA.dispose();
+			await sessionB.prompt("turn 3 on B");
+
+			expect(resolverCalls).toBe(1);
+			expect(mutationThrew).toBe(true);
+			expect(sharedModel.requestModelId).toBe("original");
+			expect(wireModels).toEqual(["original", "original", "original"]);
+		} finally {
+			await sessionA.dispose();
+			await sessionB.dispose();
+			auth.close();
+			dir[Symbol.dispose]();
+		}
 	});
 
 	it("enforces the abort deadline on unsettled async resolvers and ignores results arriving after abort", async () => {

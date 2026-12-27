@@ -27,6 +27,15 @@ export interface ReadonlyAutoThinkingChoiceQuestion {
 	readonly criteria: Readonly<Record<string, string | null>>;
 }
 
+type DeepReadonly<T> = T extends (...args: never[]) => unknown
+	? T
+	: T extends object
+		? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+		: T;
+
+/** Deeply read-only snapshot of a {@link Model} passed to an {@link AutoThinkingResolver}. */
+export type ReadonlyAutoThinkingModel = DeepReadonly<Omit<Model, "resolveHeaders">>;
+
 /**
  * Partial override for either the online (`level`) or local (`bucket`) choice question.
  *
@@ -45,14 +54,15 @@ export interface AutoThinkingQuestionOverride<L extends string> {
 /**
  * Read-only snapshot passed to each {@link AutoThinkingResolver} for one `auto` turn.
  *
- * All nested structures (`input`, `state`, `levelQuestion`, `bucketQuestion`,
- * `supportedLevels`, `supportedBuckets`) are frozen defensive views so returning
- * `undefined` can never mutate the native classification request.
+ * All nested structures (`input`, `model`, `state`, `levelQuestion`, `bucketQuestion`,
+ * `supportedLevels`, `supportedBuckets`) are detached, deeply frozen snapshots so
+ * returning `undefined` can never mutate the native classification request or shared
+ * session model.
  */
 export interface AutoThinkingResolveContext {
 	readonly input: AutoThinkingInput;
 	readonly inputKind: AutoThinkingInputKind;
-	readonly model: Model;
+	readonly model: ReadonlyAutoThinkingModel;
 	readonly sessionId?: string;
 	readonly signal?: AbortSignal;
 	/** Active online ceiling (`xhigh` by default, or `max` when opted in and supported). */
