@@ -2,7 +2,7 @@
  * Reads and drives what the /btw controller mounts on a real {@link Shell}: the inline panel in
  * the `btw` slot, the history sheet overlay and Tern's transcript notes.
  */
-import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "./input-harness";
 import type { BtwNoteAction } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-note";
 import type { InteractiveModeContext, PresentOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -96,7 +96,7 @@ export function historySheet(shell: Shell): HistorySheet {
 	};
 }
 
-/** A side-answer card (held in `btwAside` or placed in the transcript). */
+/** A side-answer card in the transcript. */
 export interface NoteView {
 	readonly block: TranscriptBlock | undefined;
 	readonly node: UiNode;
@@ -181,39 +181,16 @@ function noteView(getRoot: () => UiNode | undefined, block?: TranscriptBlock): N
 	};
 }
 
-/** Side cards in transcript order, including any card currently held in `btwAside`. */
+/** Side cards in transcript order. */
 export function notesIn(shell: Shell): NoteView[] {
-	const out: NoteView[] = shell.transcript
+	return shell.transcript
 		.blocks()
 		.filter(isNoteBlock)
 		.map(block => noteView(() => block.node, block));
-	const held = shell.dock.slot("btwAside").view();
-	const heldCard = isUiNode(held) ? cardNode(held) : undefined;
-	if (isUiNode(held) && heldCard) {
-		const questionOf = (card: UiNode): string => {
-			const q = find(card, n => roleOf(n) === "omp.btw.aside.question");
-			return q ? nodeText(q) : "";
-		};
-		const question = questionOf(heldCard);
-		out.push(
-			noteView(() => {
-				const live = shell.dock.slot("btwAside").view();
-				const liveCard = isUiNode(live) ? cardNode(live) : undefined;
-				if (isUiNode(live) && liveCard && (liveCard === heldCard || questionOf(liveCard) === question)) return live;
-				// If it settled into the transcript after this NoteView was captured, follow it there.
-				const match = shell.transcript.blocks().findLast(block => {
-					const candidate = cardNode(block.node);
-					return candidate !== undefined && questionOf(candidate) === question;
-				});
-				return match?.node ?? shell.transcript.blocks().findLast(isNoteBlock)?.node;
-			}),
-		);
-	}
-	return out;
 }
 
 export function noteIn(shell: Shell): NoteView {
 	const [note] = notesIn(shell);
-	if (!note) throw new Error("expected a side card in the transcript or held slot");
+	if (!note) throw new Error("expected a side card in the transcript");
 	return note;
 }

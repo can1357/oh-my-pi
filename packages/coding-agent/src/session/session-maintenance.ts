@@ -83,7 +83,7 @@ import {
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { createSpotlightClient } from "../spotlight/access";
+import { createSpotlightClient, forgetSpotlightDenial } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
@@ -108,6 +108,7 @@ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
+import { ASYNC_RESULT_MESSAGE_TYPE, deliveredReports } from "./async-job-delivery";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { UsageResetWait } from "./usage-reset-wait";
 import {
@@ -143,6 +144,7 @@ import {
 	convertToLlm,
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isCustomMessageContent,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
@@ -175,6 +177,7 @@ import {
 	isAuthoritativeServerAnchor,
 } from "./session-stats";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -232,6 +235,28 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
 const PROVIDER_COMPACT_RECOVERY_MAX_RETRIES = 2;
+
+/** Both callers pass a fresh concatenation. Project each report as standalone output
+ * so it gets its own head/tail allowance without changing live developer notices. */
+function convertForSnapcompact(messages: AgentMessage[]): Message[] {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "custom") continue;
+		if (m.customType !== ASYNC_RESULT_MESSAGE_TYPE && m.customType !== ASYNC_NOTIFY_MESSAGE_TYPE) continue;
+		if (m.excludeFromContext || !isCustomMessageContent(m.content)) continue;
+		const reports = deliveredReports(m).map((text): Message => ({
+			role: "toolResult",
+			// Never pair a report with (or overwrite) a real call in the same archive.
+			toolCallId: crypto.randomUUID(),
+			toolName: m.customType,
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: m.timestamp,
+		}));
+		messages.splice(i, 1, ...reports);
+	}
+	return convertToLlm(messages);
+}
 
 /** Whether a configured preference list contains at least one automatic method. */
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
@@ -1094,7 +1119,7 @@ export class SessionMaintenance {
 	 * already carry skill protection). The matcher reads the current plan
 	 * reference path at match time, so retitled plans are covered.
 	 */
-	#withPlanProtection<T extends { protectedTools: ProtectedToolMatcher[] }>(config: T): T {
+	#withPlanProtection<T extends { protectedTools: readonly ProtectedToolMatcher[] }>(config: T): T {
 		const planMatcher = createPlanReadMatcher(() => this.#host.planReferencePath());
 		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
 	}
@@ -1793,6 +1818,7 @@ export class SessionMaintenance {
 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const explicitSpotlight = compactMode?.name === "spotlight";
+			if (explicitSpotlight) forgetSpotlightDenial(this.#host.settings, this.#host.modelRegistry.authStorage);
 			const spotlightAvailable = this.#isSpotlightAvailable();
 			const runsManually = (method: CompactionMethod): boolean => {
 				switch (method) {
@@ -2073,7 +2099,7 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: convertForSnapcompact,
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -5382,7 +5408,7 @@ export class SessionMaintenance {
 	): Promise<snapcompact.ShapeScan> {
 		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
-				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
+				convertForSnapcompact(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 				{ includeThinking },
 			);
 			return snapcompact.renderabilityProbeText(
@@ -5978,23 +6004,60 @@ export class SessionMaintenance {
 			replayedReasoningShift =
 				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
 		}
+		const sentMessages = this.#messagesAsRead(messages, branch, model);
+		const usage = this.#host.getContextBreakdown({ contextWindow });
 		const residualTokens = compactionContextTokens(
 			Math.max(
 				0,
-				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+				(usage?.usedTokens ?? 0) -
 					providerExcludedTokens +
-					replayedReasoningShift,
+					replayedReasoningShift +
+					this.#archiveTextShift(messages, sentMessages, branch, model, tokenizer, usage?.anchor),
 			),
-			Math.max(
-				0,
-				this.#estimateStoredContextTokens(
-					[],
-					tokenizer,
-					this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
-				) - storedExcludedTokens,
-			),
+			Math.max(0, this.#estimateStoredContextTokens([], tokenizer, sentMessages) - storedExcludedTokens),
 		);
 		return residualTokens <= fitBudget;
+	}
+
+	/**
+	 * Tokens to add to the session's usage for the snapcompact archives it priced in another form than `sentMessages`,
+	 * `messages` as `model`, a reader of text in place of frames, reads them: each at `model`'s count, less the form
+	 * the usage priced. Usage billed for `anchor` priced the frames its request carried, which image limits may have cut;
+	 * an archive whose sent frames were not recorded moves nothing. Zero for a reader of frames.
+	 */
+	#archiveTextShift(
+		messages: AgentMessage[],
+		sentMessages: AgentMessage[],
+		branch: readonly SessionEntry[],
+		model: Model,
+		tokenizer: Tokenizer,
+		anchor: AssistantMessage | undefined,
+	): number {
+		if (!archiveReader(model).withoutFrames) return 0;
+		if (!messages.some(message => message.role === "compactionSummary" && mayHoldArchive(message))) return 0;
+		// The replying model need not be the active one (a fallback that failed without replying). A local count priced
+		// the messages as they stand.
+		const biller = anchor && (this.#host.modelRegistry.find(anchor.provider, anchor.model) ?? this.#model);
+		const pricedMessages = biller ? this.#messagesAsRead(messages, branch, biller) : messages;
+		const pricedBy = biller && !this.#tokenizer.countsAlike(biller) ? new Tokenizer(biller) : this.#tokenizer;
+		let shift = 0;
+		for (const [index, sent] of sentMessages.entries()) {
+			let priced = pricedMessages[index]!;
+			// Readers with other text budgets get separate copies, equal when neither cut the text.
+			if (sent === priced || Bun.deepEquals(sent, priced)) continue;
+			if (anchor && priced.role === "compactionSummary" && priced.images?.length) {
+				const carried = anchor.contextSnapshot?.archiveFrames;
+				if (carried === undefined) continue;
+				let unsent = priced.images.length - carried;
+				if (unsent > 0) {
+					const images = priced.images.slice(unsent);
+					const blocks = priced.blocks?.filter(block => block.type !== "image" || unsent-- <= 0);
+					priced = { ...priced, images, blocks };
+				}
+			}
+			shift += tokenizer.countMessage(sent) - pricedBy.countMessage(priced);
+		}
+		return shift;
 	}
 
 	/**
@@ -7644,7 +7707,7 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: convertForSnapcompact,
 								model: this.#model,
 								shape,
 								maxFrames,
