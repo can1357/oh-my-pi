@@ -69,13 +69,18 @@ function sameAttributes(a: Readonly<CellAttributes>, b: Readonly<CellAttributes>
 	);
 }
 
+/** Maximum CSI numeric parameter value (matches xterm.js). */
+const MAX_CSI_PARAM = 0x7fffffff;
+/** Maximum buffered CSI parameter/intermediate length before ignoring the rest of the sequence. */
+const MAX_CSI_SEQUENCE_LENGTH = 1024;
+
 /** Parses CSI parameters (`;`/`:` separated); null when the body holds anything but digits. */
 function parseCsiParams(body: string): number[] | null {
 	const params: number[] = [];
 	let value = 0;
 	for (let index = 0; index < body.length; index++) {
 		const code = body.charCodeAt(index);
-		if (code >= 0x30 && code <= 0x39) value = value * 10 + (code - 0x30);
+		if (code >= 0x30 && code <= 0x39) value = Math.min(MAX_CSI_PARAM, value * 10 + (code - 0x30));
 		else if (code === 0x3b || code === 0x3a) {
 			params.push(value);
 			value = 0;
@@ -116,7 +121,7 @@ export class Terminal {
 	#pendingWrap = false;
 	#saved: SavedCursor | undefined;
 	#alternateSaved: SavedCursor | undefined;
-	#state: "ground" | "escape" | "csi" | "string" = "ground";
+	#state: "ground" | "escape" | "csi" | "csi-ignore" | "string" = "ground";
 	#sequence = "";
 	#stringEscape = false;
 	#decoder = new TextDecoder();
@@ -238,6 +243,11 @@ export class Terminal {
 				this.#handleEscape(char);
 				continue;
 			}
+			if (this.#state === "csi-ignore") {
+				if (char >= "@" && char <= "~") this.#state = "ground";
+				else if (char === "\x1b") this.#state = "escape";
+				continue;
+			}
 			if (char >= "@" && char <= "~") {
 				this.#handleCsi(this.#sequence, char);
 				this.#sequence = "";
@@ -245,6 +255,9 @@ export class Terminal {
 			} else if (char === "\x1b") {
 				this.#state = "escape";
 				this.#sequence = "";
+			} else if (this.#sequence.length + char.length > MAX_CSI_SEQUENCE_LENGTH) {
+				this.#sequence = "";
+				this.#state = "csi-ignore";
 			} else {
 				this.#sequence += char;
 			}
@@ -428,10 +441,10 @@ export class Terminal {
 				this.#eraseCells(amount);
 				break;
 			case "S":
-				for (let index = 0; index < amount; index++) this.#scrollUp();
+				this.#scrollUp(amount);
 				break;
 			case "T":
-				for (let index = 0; index < amount; index++) this.#scrollDown();
+				this.#scrollDown(amount);
 				break;
 			case "m":
 				this.#setRendition(params);
@@ -529,28 +542,40 @@ export class Terminal {
 		if (wrapped) this.#currentLine().isWrapped = true;
 	}
 
-	#scrollUp(): void {
+	#scrollUp(count = 1): void {
 		const top = this.#active.baseY + this.#scrollTop;
 		const bottom = this.#active.baseY + this.#scrollBottom;
+		const lines = this.#active.lines;
 		if (this.#scrollTop === 0 && this.#scrollBottom === this.rows - 1 && !this.#usingAlternate) {
 			const followedBottom = this.#active.viewportY === this.#active.baseY;
-			this.#active.lines.push(new BufferLine(this.cols, this.#attrs));
 			const capacity = this.rows + this.#scrollback;
-			if (this.#active.lines.length > capacity) this.#active.lines.splice(0, this.#active.lines.length - capacity);
-			this.#active.baseY = Math.max(0, this.#active.lines.length - this.rows);
+			const shift = Math.min(count, capacity);
+			if (shift === capacity) {
+				for (let row = 0; row < lines.length; row++) lines[row] = new BufferLine(this.cols, this.#attrs);
+				while (lines.length < capacity) lines.push(new BufferLine(this.cols, this.#attrs));
+			} else {
+				for (let index = 0; index < shift; index++) lines.push(new BufferLine(this.cols, this.#attrs));
+				if (lines.length > capacity) lines.splice(0, lines.length - capacity);
+			}
+			this.#active.baseY = Math.max(0, lines.length - this.rows);
 			if (followedBottom) this.#active.viewportY = this.#active.baseY;
 			else this.#active.viewportY = Math.min(this.#active.viewportY, this.#active.baseY);
 			return;
 		}
-		this.#active.lines.splice(top, 1);
-		this.#active.lines.splice(bottom, 0, new BufferLine(this.cols, this.#attrs));
+		const height = bottom - top + 1;
+		const shift = Math.min(count, height);
+		for (let row = top; row <= bottom - shift; row++) lines[row] = lines[row + shift]!;
+		for (let row = bottom - shift + 1; row <= bottom; row++) lines[row] = new BufferLine(this.cols, this.#attrs);
 	}
 
-	#scrollDown(): void {
+	#scrollDown(count = 1): void {
 		const top = this.#active.baseY + this.#scrollTop;
 		const bottom = this.#active.baseY + this.#scrollBottom;
-		this.#active.lines.splice(bottom, 1);
-		this.#active.lines.splice(top, 0, new BufferLine(this.cols, this.#attrs));
+		const lines = this.#active.lines;
+		const height = bottom - top + 1;
+		const shift = Math.min(count, height);
+		for (let row = bottom; row >= top + shift; row--) lines[row] = lines[row - shift]!;
+		for (let row = top; row < top + shift; row++) lines[row] = new BufferLine(this.cols, this.#attrs);
 	}
 
 	#reverseIndex(): void {
