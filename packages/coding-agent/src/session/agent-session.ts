@@ -2141,7 +2141,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * question. Once no such dialog is on screen, if a prompt is still in flight, the turn goes on: the run still active
 	 * in it (a dialog can be that run's control confirmation) and later runs hold the display again. Until it settles, on
 	 * screen or not, the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends.
-	 * A `timed` dialog settles on its own and the agent goes on, so neither applies to it.
+	 * A `timed` dialog settles on its own and the agent goes on, so neither applies to it. Beside one that
+	 * {@link UserWaitOptions.agentGoesOn} the agent can reply, so it does not count as blocked.
 	 *
 	 * The time since the run's last prompt stops for every dialog opened while a run is open, until it closes or that run
 	 * is interrupted or ends, unless the user opened it himself ({@link UserWaitOptions.userOpened}).
@@ -2156,16 +2157,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generation =
 			this.#runStartedAt === undefined || options?.userOpened ? undefined : this.#userWaitClock.generation;
 		const releaseUserHold =
-			this.#agentId && !timed
+			this.#agentId && !timed && !options?.agentGoesOn
 				? this.#agentRegistry?.awaits.hold(this.#agentId, [USER_AWAIT_ID], { interruptible: false })
 				: undefined;
-		let endWait: (() => void) | undefined;
+		try {
+			return await this.#whileOnScreen(dialog, options, () => this.#beginUserWait(timed, generation));
+		} finally {
+			releaseUserHold?.();
+		}
+	}
+
+	/**
+	 * Runs `dialog`, a question of a subagent's, with this session's computer turn ended while it is on screen. The
+	 * wait is the subagent's: this session's time goes on, and it is not blocked on the user.
+	 */
+	letDisplaySleep<T>(
+		dialog: (onScreen: OnScreen) => Promise<T>,
+		options?: Pick<UserWaitOptions, "shownLater">,
+	): Promise<T> {
+		return this.#whileOnScreen(dialog, options, () => this.#releaseDisplay());
+	}
+
+	/** Runs `dialog`; `begin` runs whenever it comes on screen, and what it returned once it leaves or settles. */
+	async #whileOnScreen<T>(
+		dialog: (onScreen: OnScreen) => Promise<T>,
+		options: Pick<UserWaitOptions, "shownLater"> | undefined,
+		begin: () => () => void,
+	): Promise<T> {
+		let end: (() => void) | undefined;
 		let settled = false;
 		const onScreen: OnScreen = shown => {
-			if (shown && !settled) endWait ??= this.#beginUserWait(timed, generation);
+			if (shown && !settled) end ??= begin();
 			else {
-				endWait?.();
-				endWait = undefined;
+				end?.();
+				end = undefined;
 			}
 		};
 		try {
@@ -2173,7 +2198,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return await dialog(onScreen);
 		} finally {
 			settled = true;
-			releaseUserHold?.();
 			onScreen(false);
 		}
 	}

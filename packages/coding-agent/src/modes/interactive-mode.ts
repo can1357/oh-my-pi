@@ -1820,8 +1820,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#toolUiContextSetter = setToolUIContext;
 		this.lspServers = lspServers;
 		this.mcpManager = mcpManager;
-		this.mcpManager?.setAuthHandler((serverName, challenge, waitForUser) =>
-			new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge, waitForUser),
+		this.mcpManager?.setAuthHandler(
+			(serverName, challenge, waitForUser) =>
+				new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge, waitForUser),
+			// A subagent's sign-in is no wait of this session, but it is on this session's screen.
+			wait => this.session.letDisplaySleep(wait),
 		);
 		if (this.mcpManager) {
 			// Every connect reports here, startup or not; a skipped login needs the user's action even under quiet
@@ -2587,7 +2590,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
 			(grievance, waitForUser) =>
-				waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen), { shownLater: true }),
+				waitForUser(
+					onScreen =>
+						// The report can be a subagent's, and the prompt is on this session's screen.
+						this.session.letDisplaySleep(
+							onMainScreen =>
+								this.#promptAutoQaConsent(grievance, shown => {
+									onScreen(shown);
+									onMainScreen(shown);
+								}),
+							{ shownLater: true },
+						),
+					// `report_issue` returned already.
+					{ shownLater: true, agentGoesOn: true },
+				),
 			Settings.instance,
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.

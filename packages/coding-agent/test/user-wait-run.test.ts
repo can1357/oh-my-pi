@@ -3,7 +3,7 @@
  * it and whether or not the run goes on beside it, except the dialogs the user opened himself. Each case opens a dialog
  * on one path of a real session and reads the wait while it is open.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
@@ -28,7 +28,9 @@ import {
 	resolveAutoQaConsent,
 	setAutoQaConsentHandler,
 } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import * as openUtil from "@oh-my-pi/pi-coding-agent/utils/open";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { presentFullscreen } from "../src/ui/apps/fullscreen";
@@ -62,6 +64,22 @@ const GRIEVANCE: AutoQaGrievance = {
 	model: "m",
 	version: "1",
 };
+
+/** Records each time `session`'s computer controller is told to let the display sleep. */
+function recordDisplayReleases(session: AgentSession) {
+	const releases: number[] = [];
+	const owner = session.getEvalKernelOwnerId();
+	const unregister = registerComputerController(owner, {
+		run: async () => {
+			throw new Error("not used");
+		},
+		capabilities: async () => undefined,
+		releaseDisplay: turn => releases.push(turn),
+		reset: async () => {},
+		close: async () => {},
+	});
+	return { releases, unregister, held: () => computerTurnInFlight(owner) !== undefined };
+}
 
 /** An extension that asks the user the first time `event` reaches it. */
 const askOnce =
@@ -253,6 +271,7 @@ describe("a dialog opened while a run is open", () => {
 	// A shortcut's context is a command context too.
 	it.each(["annotations", "select"] as const)("does not count for a command's ctx.%s", async kind => {
 		const { session, counted } = await start();
+		const hold = vi.spyOn(AgentRegistry.global().awaits, "hold");
 		session.agent.streamFn = createMockModel({
 			responses: [
 				async () => {
@@ -265,6 +284,9 @@ describe("a dialog opened while a run is open", () => {
 		}).stream;
 		await session.prompt("go");
 		expect(await counted).toBe(false);
+		// The run went on beside it, so the agent can still answer others.
+		expect(hold).not.toHaveBeenCalled();
+		hold.mockRestore();
 	});
 
 	it("counts for a question of the run a command started", async () => {
@@ -391,6 +413,151 @@ describe("a dialog of the app opened while a run is open", () => {
 		await h.session.waitForIdle();
 		expect(counted).toEqual([counts]);
 	});
+});
+
+describe("the consent to send a subagent's tool report", () => {
+	let mock: MockModel;
+	const h = useModeHarness({
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: { getApiKey: () => "test-key", streamFn: (...args) => mock.stream(...args) },
+	});
+	const kit = new LeanSessionKit("pi-consent-child-", { keys: ["openai"] });
+	beforeAll(() => registerMockApi());
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+	});
+	afterEach(async () => {
+		await kit.disposeSessions();
+		resetSettingsForTest();
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+	});
+	afterAll(() => kit[Symbol.asyncDispose]());
+
+	const waits = (session: AgentSession) => session.userWaits?.since !== undefined;
+	const onScreen = (text: string) => h.term.waitFor(rows => rows.join("\n").includes(text));
+	const subagent = (agentId: string, toolNames: string[]) =>
+		kit.start({
+			agentId,
+			taskDepth: 1,
+			toolNames,
+			settings: Settings.isolated({ "tools.approvalMode": "yolo", "dev.autoqa": true }),
+		});
+
+	/** Runs `step` during a run of main's, once `reporter` works on beside the consent its report asks for. */
+	async function besideConsent(reporter: AgentSession, step: () => Promise<void>): Promise<void> {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		let failure: unknown = new Error("the step did not run");
+		mock = createMockModel({
+			responses: [
+				async () => {
+					const working = Promise.withResolvers<void>();
+					const done = Promise.withResolvers<void>();
+					reporter.agent.streamFn = createMockModel({
+						responses: [
+							call("bash", { command: "report_issue 'read: wrong line'" }),
+							async () => {
+								working.resolve();
+								await done.promise;
+								return DONE;
+							},
+						],
+					}).stream;
+					const run = reporter.prompt("go");
+					try {
+						await working.promise;
+						await step();
+						failure = undefined;
+					} catch (error) {
+						failure = error;
+					} finally {
+						done.resolve();
+						await run.catch(() => {});
+					}
+					return DONE;
+				},
+			],
+		});
+		await h.session.prompt("go");
+		await h.session.waitForIdle();
+		if (failure) throw failure;
+	}
+
+	it.each(["on screen", "queued"])(
+		"lets another agent wait for the subagent's reply while it is %s",
+		async state => {
+			const reporter = await subagent("Reporter", ["bash"]);
+			const asker = await subagent("Asker", ["wait"]);
+			await h.mode.init({ suppressWelcomeIntro: true });
+			if (state === "queued") void h.mode.showHookSelector("Mine", ["a"]);
+			await besideConsent(reporter, async () => {
+				await onScreen(state === "queued" ? "Mine" : "wrong line");
+				expect(waits(reporter)).toBe(state === "on screen");
+				const waiting = Promise.withResolvers<void>();
+				asker.subscribe(event => {
+					if (event.type === "tool_execution_start") waiting.resolve();
+				});
+				let result = "";
+				asker.agent.streamFn = createMockModel({
+					responses: [
+						async () => {
+							await IrcBus.global().send({ from: "Asker", to: "Reporter", body: "which codeword?" });
+							return call("wait", {});
+						},
+						context => {
+							result = JSON.stringify(context.messages);
+							return DONE;
+						},
+					],
+				}).stream;
+				const asking = asker.prompt("go");
+				await waiting.promise;
+				// Past the check that ends a wait nobody can answer.
+				await Bun.sleep(50);
+				await IrcBus.global().send({ from: "Reporter", to: "Asker", body: "codeword heron" });
+				await asking;
+				expect(result).not.toContain("is waiting on the user");
+				expect(result).toContain("codeword heron");
+				// The consent was there all along. Reports share one prompt, so the next test needs it answered.
+				if (state === "queued") h.term.press("enter");
+				await onScreen("wrong line");
+				h.term.press("escape");
+				await __awaitAutoQaRecordPipelineForTests();
+			});
+		},
+		20_000,
+	);
+
+	it.each(["cancels it", "leaves it open and the subagent is disposed"])(
+		"lets main's display sleep only while it is on screen, until the user %s",
+		async how => {
+			const reporter = await subagent("Reporter", ["bash"]);
+			await h.mode.init({ suppressWelcomeIntro: true });
+			const own = h.mode.showHookSelector("Mine", ["a"]);
+			const display = recordDisplayReleases(h.session);
+			const blocked = () => AgentRegistry.global().awaits.blocksOn("Reporter", USER_AWAIT_ID, Date.now());
+			try {
+				await besideConsent(reporter, async () => {
+					await onScreen("Mine");
+					expect([display.held(), waits(reporter)]).toEqual([true, false]);
+					h.term.press("enter");
+					await own;
+					await onScreen("wrong line");
+					expect([display.held(), waits(reporter), waits(h.session)]).toEqual([false, true, false]);
+					if (how !== "cancels it") await reporter.dispose();
+					h.term.press("escape");
+					await __awaitAutoQaRecordPipelineForTests();
+					expect([display.held(), waits(reporter), blocked()]).toEqual([true, false, false]);
+				});
+			} finally {
+				display.unregister();
+			}
+			// One for the question, one for the end of main's turn.
+			expect(display.releases).toHaveLength(2);
+		},
+		20_000,
+	);
 });
 
 describe("a question whose view leaves the screen before it is answered", () => {
@@ -1365,6 +1532,57 @@ describe("an MCP server's sign-in while a run is open", () => {
 			});
 			expect(seen).toEqual([[true, true, false]]);
 			expect([waits(first), waits(second)]).toEqual([false, false]);
+		});
+
+		it.each([
+			["finishes it", (redirect: URL) => finish(redirect)],
+			[
+				"cancels it",
+				(redirect: URL) => {
+					redirect.searchParams.set("error", "access_denied");
+					return realFetch(redirect);
+				},
+			],
+			["leaves it open and the subagent is disposed", (_redirect: URL, child: AgentSession) => child.dispose()],
+		] as const)("lets main's display sleep, with main's time going on, until the user %s", async (_how, end) => {
+			await connect(true);
+			const child = await subagent("W1");
+			const display = recordDisplayReleases(h.session);
+			const seen: unknown[] = [];
+			let page: URL | undefined;
+			answerSignIn(redirect => {
+				page = new URL(redirect);
+				seen.push([display.held(), display.releases.length, waiting()]);
+				return end(redirect, child);
+			});
+			try {
+				await duringRun(async () => {
+					expect(display.held()).toBe(true);
+					await child.prompt("go").catch(() => {});
+					await waitFor(() => display.held(), "main's turn never held the display again");
+				});
+			} finally {
+				display.unregister();
+			}
+			expect(seen).toEqual([[false, 1, false]]);
+			// The second release is the end of main's turn.
+			expect(display.releases).toHaveLength(2);
+			expect(display.held()).toBe(false);
+			if (child.isDisposed) await finish(page!);
+		});
+
+		it("keeps main's display awake when no sign-in page is found", async () => {
+			await connect(false);
+			const child = await subagent("W1");
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					await child.prompt("go");
+					expect(display.releases).toEqual([]);
+				});
+			} finally {
+				display.unregister();
+			}
 		});
 	});
 

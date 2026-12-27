@@ -23,6 +23,8 @@ export interface UserWaitOptions {
 	shownLater?: boolean;
 	/** Set only for a dialog the user opened himself; left out, the dialog is a question to him. */
 	userOpened?: UserOpened;
+	/** The agent works on beside the dialog instead of waiting for its answer, so it can still reply to other agents. */
+	agentGoesOn?: boolean;
 }
 
 /**
@@ -53,11 +55,15 @@ type Method = (...args: unknown[]) => unknown;
 /** What each tracked UI wraps, for {@link userOpenedUI}. */
 const tracked = new WeakMap<ExtensionUIContext, { ui: ExtensionUIContext; track: UserWaitTracker }>();
 
-/** The tracked `ui` for something the user opened himself: its dialogs are not questions to him. */
+/**
+ * The tracked `ui` for something the user opened himself: its dialogs are not questions to him. Only a terminal is
+ * part of a call the agent waits for.
+ */
 export function userOpenedUI(ui: ExtensionUIContext, userOpened: UserOpened): ExtensionUIContext {
 	const source = tracked.get(ui);
+	const agentGoesOn = userOpened !== "terminal";
 	return source
-		? trackUserWaits(source.ui, (dialog, options) => source.track(dialog, { ...options, userOpened }))
+		? trackUserWaits(source.ui, (dialog, options) => source.track(dialog, { ...options, userOpened, agentGoesOn }))
 		: ui;
 }
 
