@@ -2,15 +2,15 @@
  * Live Wafer Serverless smoke. NOT part of the bun test suite — run manually:
  *   WAFER_SERVERLESS_API_KEY=wfr_... bun packages/ai/test/wafer.live.ts
  *
- * Validates that the bundled `wafer-serverless/GLM-5.1` entry round-trips a
- * real streaming chat completion against `https://pass.wafer.ai/v1`, with the
- * wire `model` field preserved verbatim (`GLM-5.1`, not lowercased) and a
- * non-empty assistant text returned.
+ * Validates that the bundled Wafer Serverless default round-trips a streaming
+ * completion against `https://pass.wafer.ai/v1`, with the canonical wire model
+ * ID preserved and non-empty assistant text returned.
  */
 
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 
 const apiKey = process.env.WAFER_SERVERLESS_API_KEY;
 if (!apiKey) {
@@ -18,7 +18,7 @@ if (!apiKey) {
 	process.exit(2);
 }
 
-const model = getBundledModel<"openai-completions">("wafer-serverless", "GLM-5.1");
+const model = getBundledModel<"openai-completions">("wafer-serverless", DEFAULT_MODEL_PER_PROVIDER["wafer-serverless"]);
 console.log(`Model: ${model.provider}/${model.id} -> ${model.baseUrl}`);
 console.log(`compat.thinkingFormat: ${model.compat?.thinkingFormat ?? "(none)"}`);
 
@@ -41,7 +41,7 @@ const context: Context = {
 	messages: [{ role: "user", content: "Say hi.", timestamp: Date.now() }],
 };
 
-const stream = streamOpenAICompletions(model as Model<"openai-completions">, context, { apiKey, fetch: fetchImpl });
+const stream = streamOpenAICompletions(model, context, { apiKey, fetch: fetchImpl });
 let text = "";
 let stopReason: string | undefined;
 let cost = 0;
@@ -62,8 +62,8 @@ for await (const ev of stream) {
 	}
 }
 
-const snapshot = (captured as { value: CapturedRequest | null }).value;
-const parsedBody = snapshot?.body ? (JSON.parse(snapshot.body) as { model?: unknown }) : null;
+const snapshot = captured.value;
+const parsedBody: { model?: unknown } | null = snapshot?.body ? JSON.parse(snapshot.body) : null;
 console.log("wire url:", snapshot?.url);
 console.log("wire model:", parsedBody?.model);
 console.log("text:", JSON.stringify(text.slice(0, 200)));
@@ -78,7 +78,7 @@ if (snapshot?.url !== "https://pass.wafer.ai/v1/chat/completions") {
 	console.error("\nLIVE FAIL — wire url was not the documented endpoint");
 	process.exit(1);
 }
-if (parsedBody?.model !== "GLM-5.1") {
+if (parsedBody?.model !== model.id) {
 	console.error("\nLIVE FAIL — wire model id was not preserved verbatim:", parsedBody?.model);
 	process.exit(1);
 }
@@ -88,6 +88,6 @@ if (text.trim().length === 0) {
 }
 
 console.log(
-	`\nLIVE OK — Wafer Serverless round-trip: GLM-5.1 endpoint preserved, ` +
+	`\nLIVE OK — Wafer Serverless round-trip: ${model.id} preserved, ` +
 		`${inputTokens}→${outputTokens} tokens, stopReason=${stopReason}.`,
 );
