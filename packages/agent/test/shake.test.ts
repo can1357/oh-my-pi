@@ -7,6 +7,7 @@ import {
 	applyShakeRegions,
 	collectAllShakeRegions,
 	collectShakeRegions,
+	DEFAULT_SHAKE_CONFIG,
 	planProgressiveShake,
 	RESCUE_SHAKE_CONFIG,
 	shakeRegionKey,
@@ -420,6 +421,31 @@ describe("planProgressiveShake", () => {
 		// A small input stays verbatim even when its output is elided.
 		const bash = bashCall.content[0];
 		expect(bash.type === "toolCall" && bash.arguments).toEqual({ command: "bun test" });
+	});
+
+	test.each([
+		["auto-shake", DEFAULT_SHAKE_CONFIG],
+		["overflow rescue", RESCUE_SHAKE_CONFIG],
+	])("keeps an answered ask form under a budget %s cannot meet", (_preset, preset) => {
+		const html = multilineOutput("<label>option</label>", 40);
+		const answer = multilineOutput("answer", 40);
+		const exchange = (id: string, name: string, args: Record<string, unknown>, output: string) => [
+			createAssistantMessage([{ type: "toolCall", id, name, arguments: args }]),
+			toolResult(name, output, { toolCallId: id }),
+		];
+		const entries = [
+			...exchange("ask-1", "ask", { html }, answer),
+			...exchange("b-1", "bash", { command: "old" }, multilineOutput("old", 3_000)),
+			...exchange("b-2", "bash", { command: "new" }, multilineOutput("new", 3_000)),
+		].map(messageEntry);
+
+		const plan = planProgressiveShake(entries, tokenizer, { ...preset, targetTokens: 1 }, { artifactId: "7" });
+		applyShakeRegions(plan.items);
+
+		expect(plan.items.length).toBeGreaterThan(0);
+		const [call, result] = entries.slice(0, 2).map(entry => convertMessageToLlm(entry.message));
+		expect(call?.content).toEqual([{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html } }]);
+		expect(result?.content).toEqual([{ type: "text", text: answer }]);
 	});
 
 	test("collapses low-relevance paired (toolCall, toolResult) exchanges atomically to protect high-relevance turns", () => {
