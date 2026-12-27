@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
 ### Added
 
 - Added the `tool-redefinition` model capability to distinguish models that can redefine any tool mid-conversation from those that can only redefine tools added mid-conversation. GPT models on Stencil Cloud now preserve the prompt cache when you enable a tool mid-conversation.

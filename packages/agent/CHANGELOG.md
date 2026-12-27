@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
 ### Added
 
 - `Agent.carryWireTools()` can now redefine declared tools on supported providers. The original tool definitions remain available in `WireTools.superseded`.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
 ### Added
 
 - Added `isProjectTrusted()` to check whether a project is trusted and `distrustProject()` to revoke that trust.

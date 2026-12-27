@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
 ### Added
 
 - Use `--untrusted-project` to ignore project-provided configuration, prompts, and code and disable LSP. Start omp outside the untrusted project and point `--cwd` at it.

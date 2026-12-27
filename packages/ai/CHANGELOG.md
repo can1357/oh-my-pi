@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
 ### Breaking Changes
 
 - Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export. Use `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead.

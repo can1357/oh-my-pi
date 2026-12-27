@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
 ### Fixed
 
 - Fixed a delay in the `omp stats` dashboard on macOS: new requests from active sessions now appear within about a second instead of taking up to five minutes ([#24433](https://github.com/can1357/oh-my-pi/pull/24433) by [@will-bogusz](https://github.com/will-bogusz)).
