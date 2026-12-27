@@ -7,6 +7,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { emptyUsage } from "../helpers/retry-fallback-harness";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-8";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const harness = useSessionHarness();
 const MAIN_TOOLS = [stubTool("read"), stubTool("grep"), stubTool("bash")];
@@ -289,7 +290,10 @@ describe("side turns with read tools", () => {
 					}),
 				},
 			});
-			await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"], tern } });
+			// The reminder names the session's own pane; the tool is only ever offered inside one.
+			await withEnv({ TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "5" }, () =>
+				session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"], tern } }),
+			);
 			expect(toolResults(contexts[1]!)[0]?.isError).toBe(!tern);
 		}
 		expect(ternBash).toHaveBeenCalledTimes(1);
