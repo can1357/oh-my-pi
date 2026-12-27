@@ -47,6 +47,8 @@ export class SentImages {
 	#inherited: ReadonlyMap<string, ReadonlySet<string>> | undefined;
 	/** What the newest request left out, until its reply is saved. */
 	#pending: { model: string; evicted: ReadonlySet<string> } | undefined;
+	/** Archive frames the newest request carried; see `ContextSnapshot.archiveFrames`. */
+	archiveFrames: number | undefined;
 	/** Prefix rewrites of this conversation's own, across models: a spare move only re-reads forms. */
 	#rewrites = 0;
 

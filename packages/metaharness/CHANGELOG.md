@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed an issue where raw template tags appeared in snapcompact benchmark handoffs when no additional focus was specified ([#24353](https://github.com/can1357/oh-my-pi/issues/24353)).
+
 ## [19.8.9] - 2026-12-22
 
 ### Changed

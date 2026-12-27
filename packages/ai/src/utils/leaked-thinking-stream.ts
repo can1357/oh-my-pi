@@ -23,8 +23,8 @@
  * fences, so wrapping a provider that already heals (or wrapping twice) is a
  * harmless pass-through. Signatures are load-bearing for Google/Gemini/Vertex
  * thought round-tripping, so text sub-blocks carry the source `textSignature`,
- * forwarded thinking blocks their `thinkingSignature` and `summary` state, and forwarded tool calls
- * their `thoughtSignature`.
+ * forwarded thinking blocks keep their signature and display metadata, and
+ * forwarded tool calls carry their `thoughtSignature`.
  *
  * Modeled on {@link wrapInbandToolStream} / `InbandStreamProjector` in
  * `../dialect/owned-stream.ts`. Native tool-call events are forwarded verbatim;
@@ -78,10 +78,14 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 	syncToolCallSymbols(target, source);
 }
 
-/** Copy the replay-relevant state a source thinking block has gained so far. */
-function adoptThinkingState(target: ThinkingContent, source: ThinkingContent | undefined): void {
-	if (source?.thinkingSignature !== undefined) target.thinkingSignature = source.thinkingSignature;
-	if (source?.summary !== undefined) target.summary = source.summary;
+/**
+ * Follow every field the provider has set on the source block except its text, which is projected
+ * separately. `for…in` leaves out symbol keys, the provider's own stream bookkeeping.
+ */
+function syncThinking(target: ThinkingContent, source: ThinkingContent | undefined): void {
+	const { thinking } = target;
+	for (const key in source) Reflect.set(target, key, source[key as keyof ThinkingContent]);
+	target.thinking = thinking;
 }
 
 /**
@@ -261,7 +265,7 @@ class LeakedThinkingProjector {
 		this.#apply(this.#scanner.feed(delta), this.#lastTextSignature, srcIndex);
 	}
 
-	/** Forward a native thinking delta, preserving its source block identity, signature and summary state. */
+	/** Forward a native thinking delta with its source identity and metadata. */
 	thinking(srcIndex: number, delta: string, source: ThinkingContent | undefined): void {
 		let index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
@@ -272,14 +276,14 @@ class LeakedThinkingProjector {
 		}
 		const block = this.#partial.content[index] as ThinkingContent;
 		block.thinking += delta;
-		adoptThinkingState(block, source);
+		syncThinking(block, source);
 		this.#out.push({ type: "thinking_delta", contentIndex: index, delta, partial: this.#partial });
 	}
 
 	/**
 	 * Finalize a native thinking block by source identity. Its projected end is
-	 * deferred until this event so stream consumers observe the completed
-	 * signature before the block closes, even when later blocks started first.
+	 * deferred until this event so consumers see the completed signature and
+	 * narration flag before the block closes, even when later blocks started first.
 	 *
 	 * A block that never streamed a delta but closes with a signature is
 	 * projected here instead of dropped: Gemini thought signatures arrive via
@@ -295,7 +299,7 @@ class LeakedThinkingProjector {
 			return;
 		}
 		this.#appendThinkingTail(index, source);
-		adoptThinkingState(this.#partial.content[index] as ThinkingContent, source);
+		syncThinking(this.#partial.content[index] as ThinkingContent, source);
 		if (!this.#pendingThinkingEnds.delete(index)) return;
 		if (this.#thinking?.index === index) this.#thinking = undefined;
 		this.#emitThinkingEnd(index);
@@ -310,7 +314,7 @@ class LeakedThinkingProjector {
 	#projectSignedThinking(srcIndex: number, source: ThinkingContent): void {
 		this.#closeTextSource();
 		const block: ThinkingContent = { type: "thinking", thinking: "" };
-		adoptThinkingState(block, source);
+		syncThinking(block, source);
 		this.#partial.content.push(block);
 		const index = this.#partial.content.length - 1;
 		this.#anchor(index, srcIndex);
