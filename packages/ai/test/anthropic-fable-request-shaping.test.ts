@@ -367,6 +367,22 @@ describe("Anthropic preserved-thinking request shaping", () => {
 				[["read", READ_TOOL.description, false]],
 			],
 			["without any declared tools", [defined("lookup", "Look up.")], undefined, [["lookup", "Look up.", false]]],
+			[
+				"one with a parameter name Claude refuses is left out",
+				[
+					{
+						type: "tool_addition",
+						name: "odata",
+						definition: {
+							...READ_TOOL,
+							name: "odata",
+							parameters: { type: "object", properties: { $filter: { type: "string" } } },
+						},
+					},
+				],
+				[READ_TOOL],
+				[["read", READ_TOOL.description, false]],
+			],
 		])("fold into the plain list of a custom endpoint: %s", async (_, changes, tools, expected) => {
 			const payload = await send(changes, tools);
 
