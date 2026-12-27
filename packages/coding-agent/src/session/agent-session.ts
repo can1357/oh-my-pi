@@ -16213,15 +16213,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Branch a copy of assistant message `entryId` cut after its content part `keepPart` off the message's
-	 * parent, followed by the recorded results of the tool calls it keeps; returns the new leaf.
+	 * parent, followed by the recorded results of the tool calls it keeps, each `ask` answer behind the consent
+	 * recorded for it; returns the new leaf.
 	 */
 	#appendCutCopy(entryId: string, message: AssistantMessage, keepPart: number): string {
-		// The recorded results of the message's calls, in session order.
+		// The recorded results of the message's calls, in session order, and the consent that counts for each: the
+		// latest one ahead of the result, which is an empty record where the timeout submitted a later answer.
 		const path = this.sessionManager.getBranch(this.#resolveCutLeaf(entryId));
 		const results = new Map<string, ToolResultMessage>();
+		const consents = new Map<string, AskConsent>();
 		for (const entry of path.slice(path.findIndex(item => item.id === entryId) + 1)) {
-			if (entry.type === "message" && entry.message.role === "toolResult")
+			if (entry.type === "message" && entry.message.role === "toolResult") {
 				results.set(entry.message.toolCallId, entry.message);
+			} else if (
+				entry.type === "custom" &&
+				entry.customType === ASK_CONSENT_ENTRY &&
+				isAskConsent(entry.data) &&
+				!results.has(entry.data.toolCallId)
+			) {
+				consents.set(entry.data.toolCallId, entry.data);
+			}
 		}
 		// A kept call never goes without its result: one that has none is left out.
 		const content = message.content
@@ -16235,6 +16246,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		for (const part of content) {
 			if (part.type !== "toolCall") continue;
+			const consent = consents.get(part.id);
+			if (consent) leafId = this.sessionManager.appendCustomEntryToBranch(ASK_CONSENT_ENTRY, consent, leafId);
 			leafId = this.sessionManager.appendMessageToBranch(results.get(part.id)!, leafId, {
 				preserveActiveLeaf: false,
 			});
