@@ -178,7 +178,7 @@ export function todoTaskTargets(
  * collapsed views (transient tool result + sticky HUD) run this same policy so
  * they can never disagree about what the agent is doing (#5873).
  */
-function isActiveTodo<T extends { status: TodoStatus }>(task: T, isMatched: (task: T) => boolean): boolean {
+export function isActiveTodo<T extends { status: TodoStatus }>(task: T, isMatched: (task: T) => boolean): boolean {
 	return task.status === "in_progress" || (task.status === "pending" && isMatched(task));
 }
 

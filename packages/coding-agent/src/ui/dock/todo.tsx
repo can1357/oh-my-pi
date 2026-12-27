@@ -23,6 +23,7 @@ import { type Accessor, computed, type JSXNode, signal } from "@oh-my-pi/pi-tui"
 import type { TspChecklistItem, TspChecklistPhase, TspSpan, TspTreeNode } from "@oh-my-pi/pi-wire";
 import {
 	formatPhaseDisplayName,
+	isActiveTodo,
 	isClosedTodo,
 	selectCollapsedTodos,
 	type TodoItem,
@@ -124,7 +125,7 @@ function selectTodoFocus(
 	phases.forEach((phase, phaseIndex) => {
 		for (const task of phase.tasks) {
 			const entry = { task, phase, phaseIndex, activeCount: 0 };
-			const active = task.status === "in_progress" || (task.status === "pending" && matched(task));
+			const active = isActiveTodo(task, matched);
 			if (active) {
 				activeCount++;
 				firstActive ??= entry;
