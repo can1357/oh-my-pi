@@ -445,6 +445,12 @@ describe("bash.patterns", () => {
 		expect(bashApproval("git push && git push", overrides)).toMatchObject({ policy: "deny" });
 	});
 
+	it("keeps `?` literal in bash patterns", () => {
+		const overrides = patterns(["echo a?c", "deny"]);
+		expect(bashApproval("echo abc", overrides)).toBe("exec");
+		expect(bashApproval("echo a?c", overrides)).toMatchObject({ policy: "deny" });
+	});
+
 	it("keeps critical patterns prompt-gated under allow rules unless a specific deny matches", () => {
 		const allowAll = patterns(["*", "allow"]);
 		expect(bashApproval("rm -rf /", allowAll)).toEqual(CRITICAL);

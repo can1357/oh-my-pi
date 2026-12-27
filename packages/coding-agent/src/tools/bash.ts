@@ -75,6 +75,7 @@ import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
 import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { quotePosixArgument } from "../utils/shell-quote";
+import { anchoredGlobMatches } from "../utils/glob-match";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
@@ -200,31 +201,6 @@ function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
 }
 
-/**
- * Matches `text` against an anchored, case-sensitive `bash.patterns` glob whose only wildcard is `*`
- * (any run of characters). Linear in `text` per literal: the first and last literals are checked as
- * prefix and suffix, and each middle literal takes its leftmost occurrence after the previous one,
- * which is enough to decide a `*`-only glob. A `.*` regex backtracks polynomially on non-matching
- * input and blocks the event loop for minutes on multi-KB commands (#20591).
- */
-function bashApprovalPatternMatches(pattern: string, text: string): boolean {
-	const parts = pattern.split("*");
-	const head = parts[0];
-	if (parts.length === 1) return text === head;
-	const tail = parts[parts.length - 1];
-	const end = text.length - tail.length;
-	if (end < head.length || !text.startsWith(head) || !text.endsWith(tail)) return false;
-	let pos = head.length;
-	for (let i = 1; i < parts.length - 1; i++) {
-		const part = parts[i];
-		if (part.length === 0) continue;
-		const index = text.indexOf(part, pos);
-		if (index === -1 || index + part.length > end) return false;
-		pos = index + part.length;
-	}
-	return true;
-}
-
 function normalizeBashPatternApproval(value: unknown): BashPatternApproval | undefined {
 	if (typeof value !== "string") return undefined;
 	const normalized = value.trim().toLowerCase();
@@ -258,7 +234,7 @@ function getBashApprovalPatternRules(value: unknown): BashApprovalPatternRule[] 
 function commandMatchesBashApprovalPattern(command: string, pattern: string): boolean {
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	return bashApprovalPatternMatches(pattern, normalizedCommand);
+	return anchoredGlobMatches(pattern, normalizedCommand);
 }
 
 // Names match exactly: a wildcard such as `CARGO_*` would also admit
@@ -296,8 +272,8 @@ function commandSegmentMatchesBashApprovalPattern(
 ): boolean {
 	const normalizedCommand = normalizeBashApprovalPattern(command);
 	if (normalizedCommand.length === 0) return false;
-	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
-	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
+	if (anchoredGlobMatches(pattern, normalizedCommand)) return true;
+	return restrictionSegments.some(segment => anchoredGlobMatches(pattern, segment));
 }
 
 function isSimpleAllowEligible(

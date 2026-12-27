@@ -52,14 +52,17 @@ describe("task wire schema", () => {
 		expect(taskSchema({ ...payload, ...stale, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
 	});
 
-	it("rejects model arrays for the per-call model field", () => {
+	it("accepts model candidate lists while per-call model is enabled", () => {
 		const schema = getTaskSchema({
 			isolationEnabled: false,
 			batchEnabled: false,
 			effortEnabled: true,
 			perCallModel: true,
 		});
-		expect(schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] }) instanceof type.errors).toBe(true);
+		expect(schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] })).toMatchObject({
+			model: ["openai/gpt-5.4"],
+		});
+		expect(schema({ task: "x", solutionSpace: "c", model: [42] }) instanceof type.errors).toBe(true);
 	});
 
 	it.each([
@@ -155,6 +158,18 @@ describe("task approval details surface the dispatch", () => {
 		});
 		expect(lines).toContain("Task 1 model: mock/target:high");
 		expect(lines).toContain("Task 3 model: mock/other");
+	});
+
+	it("shows per-call model candidate lists in flat and batch spawns", async () => {
+		const tool = await makeTool();
+		expect(tool.formatApprovalDetails({ task: "review auth", model: ["mock/target"] })).toContain(
+			'Model: ["mock/target"]',
+		);
+		const lines = tool.formatApprovalDetails({
+			context: "review the patch",
+			tasks: [{ task: "review auth", model: ["mock/target:high", "@review"] }, { task: "map the files" }],
+		});
+		expect(lines).toContain('Task 1 model: ["mock/target:high","@review"]');
 	});
 
 	it("summarizes a homogeneous batch whose agents use the session default", async () => {

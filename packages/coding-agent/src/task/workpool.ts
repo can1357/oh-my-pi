@@ -89,8 +89,8 @@ export interface WorkPoolPeekResult {
 /** Resolved policy and optional shared context used to create a pool. */
 export interface WorkPoolCreateOptions {
 	name: string;
-	/** Raw selector applied to each worker at creation, never to follow-up turns. */
-	model?: string;
+	/** Raw selector (or ordered list) applied to each worker at creation, never to follow-up turns. */
+	model?: string | string[];
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
@@ -115,7 +115,7 @@ export class WorkPool {
 	readonly ownerId: string;
 	readonly session: ToolSession;
 	readonly policy: EffectiveSubagentPolicy;
-	readonly #model?: string;
+	readonly #model?: string | string[];
 	readonly context?: string;
 	readonly customTools: CustomTool[];
 	readonly freshAgents: boolean;
@@ -425,7 +425,8 @@ export class WorkPool {
 					}
 				} catch (error) {
 					const output = error instanceof Error ? error.message : String(error);
-					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
+					// A cancel can reject before the executor has a result to report it with.
+					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output, aborted: signal.aborted });
 				}
 				return this.#settleTurn(agent, batch, result);
 			},

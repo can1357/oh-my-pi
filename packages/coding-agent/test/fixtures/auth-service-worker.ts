@@ -3,6 +3,7 @@ import { AuthStorage, type CredentialBlockStatus, type SessionRestrictionLease }
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
+import { holdAuthStorage } from "../../src/session/auth-storage-hold";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
@@ -15,6 +16,9 @@ export interface AuthProbe {
 	accountId(provider: string, sessionId: string): Promise<string | undefined>;
 	restrict(provider: string, sessionId: string, identityKeys: string[]): Promise<number>;
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
+	/** Hold main's storage open as an agent in this worker does; false when it is not shared. */
+	hold(): Promise<boolean>;
+	releaseHold(): Promise<void>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
 	watchGenerations(): Promise<void>;
 	generations(): Promise<number[]>;
@@ -52,6 +56,7 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 	const seen: number[] = [];
 	let unwatch: (() => void) | undefined;
 	let firstRegistry: ModelRegistry | undefined;
+	let releaseHold: (() => void) | undefined;
 	return {
 		key: (provider, sessionId) => storage.keys.get(provider, sessionId),
 		keyError: async (provider, sessionId) => {
@@ -73,6 +78,11 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			if (lease === undefined) throw new Error(`no lease ${handle}`);
 			storage.sessions.unrestrict(provider, sessionId, lease);
 		},
+		hold: async () => {
+			releaseHold = holdAuthStorage(storage);
+			return releaseHold !== undefined;
+		},
+		releaseHold: async () => releaseHold?.(),
 		sameStorage: async other => other === storage,
 		watchGenerations: async () => {
 			unwatch = storage.credentials.onGeneration(generation => {
