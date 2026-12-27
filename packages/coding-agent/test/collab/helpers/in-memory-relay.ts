@@ -86,18 +86,11 @@ export class FakeWebSocket {
 		this.close();
 	}
 
-	close(_code?: number): void {
+	close(code = 1000, reason = "closed"): void {
 		if (this.readyState === FakeWebSocket.CLOSED) return;
 		this.readyState = FakeWebSocket.CLOSED;
 		this.#relay.disconnect(this);
-		queueMicrotask(() => this.onclose?.({ code: 1000, reason: "closed" }));
-	}
-
-	/** Relay-initiated close with a fatal code, as when the room disappears. */
-	closeFatal(): void {
-		if (this.readyState === FakeWebSocket.CLOSED) return;
-		this.readyState = FakeWebSocket.CLOSED;
-		queueMicrotask(() => this.onclose?.({ code: 4001, reason: "room closed" }));
+		queueMicrotask(() => this.onclose?.({ code, reason }));
 	}
 
 	/** Relay → this socket: a binary frame, delivered as ArrayBuffer (binaryType "arraybuffer"). */
@@ -125,9 +118,13 @@ export class InMemoryRelay {
 			this.#host = ws;
 			return;
 		}
+		if (!this.#host) {
+			ws.close(4004, "no such room");
+			return;
+		}
 		ws.peerId = this.#nextPeerId++;
 		this.#guests.set(ws.peerId, ws);
-		this.#host?.deliverControl(JSON.stringify({ t: "peer-joined", peer: ws.peerId }));
+		this.#host.deliverControl(JSON.stringify({ t: "peer-joined", peer: ws.peerId }));
 	}
 
 	forward(from: FakeWebSocket, bytes: Uint8Array): void {
@@ -152,8 +149,7 @@ export class InMemoryRelay {
 			// Mirrors local-relay.ts: losing the host destroys the room. Every guest
 			// is closed with the fatal 4001, and a reconnecting host gets a fresh
 			// room that issues peer ids from 1 again.
-			for (const guest of this.#guests.values()) guest.closeFatal();
-			this.#guests.clear();
+			for (const guest of this.#guests.values()) guest.close(4001, "room closed");
 			this.#nextPeerId = 1;
 			return;
 		}

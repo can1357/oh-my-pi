@@ -1,5 +1,4 @@
-import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
-import * as fsp from "node:fs/promises";
+import { afterEach, beforeEach, expect, it } from "bun:test";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -14,13 +13,10 @@ import { installInMemoryRelay } from "./helpers/in-memory-relay";
 beforeEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	installInMemoryRelay();
-	spyOn(Bun, "write").mockResolvedValue(0);
-	spyOn(fsp, "rename").mockResolvedValue(undefined);
 });
 
 afterEach(async () => {
 	await cleanupCollab();
-	mock.restore();
 	AgentRegistry.resetGlobalForTests();
 });
 

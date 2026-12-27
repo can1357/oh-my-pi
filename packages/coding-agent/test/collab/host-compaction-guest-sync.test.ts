@@ -6,6 +6,8 @@
  * CollabGuestLink backed by a real AgentSession applies it.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -21,6 +23,7 @@ import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
+import { instrumentRelay, type RelayProbe } from "./helpers/throttled-host";
 
 // The guest writes its replica under getConfigRootDir(): keep it out of the real ~/.omp.
 const homeDir = TempDir.createSync("pi-collab-guest-home-");
@@ -28,11 +31,12 @@ const authStorage = createInMemoryAuthStorage();
 let modelRegistry: ModelRegistry;
 let model: Model;
 let homedirSpy: Mock<typeof os.homedir>;
+let relay: RelayProbe;
 
 beforeAll(() => {
 	homedirSpy = spyOn(os, "homedir").mockReturnValue(homeDir.path());
 	refreshDirsFromEnv();
-	installInMemoryRelay();
+	relay = instrumentRelay(installInMemoryRelay(), { throttle: false });
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	modelRegistry = new ModelRegistry(authStorage);
 	model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -49,13 +53,22 @@ afterAll(async () => {
 });
 
 /** Host `hostManager` and join it from a real guest session; returns that session. */
-async function joinedGuest(hostManager: SessionManager): Promise<AgentSession> {
+async function joinedGuest(hostManager: SessionManager, showError?: (message: string) => void): Promise<AgentSession> {
 	const host = await startHost(hostContext({ sessionManager: hostManager }));
 	const dir = TempDir.createSync("pi-collab-guest-sync-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 	const session = new AgentSession({ agent, sessionManager: manager, settings: Settings.isolated(), modelRegistry });
-	const guest = new CollabGuestLink(guestContext({ sessionManager: manager, session }));
+	await manager.ensureOnDisk();
+	const ctx = guestContext({
+		sessionManager: manager,
+		session,
+		handleResumeSession: async (file: string) => {
+			await session.switchSession(file, { keepModel: true });
+		},
+	});
+	if (showError) ctx.showError = showError;
+	const guest = new CollabGuestLink(ctx);
 	defer(async () => {
 		await guest.leave("test cleanup").catch(() => {});
 		await session.dispose().catch(() => {});
@@ -118,6 +131,66 @@ function appendToolTurn(manager: SessionManager): string {
 }
 
 const TOOL_TURN_ROLES = ["user", "user", "assistant", "toolResult", "assistant", "user"];
+
+describe("collab guest replica after a relay reconnect (#24661)", () => {
+	it.each([
+		{ locked: false, outcome: "rejoins when Windows denies overwriting the replica" },
+		{ locked: true, outcome: "reports why it left when the replica cannot even be moved aside" },
+	])(
+		"$outcome",
+		async ({ locked }) => {
+			const { manager } = seeded("seed");
+			const errors: string[] = [];
+			const session = await joinedGuest(manager, message => errors.push(message));
+			const replicaPath = session.sessionManager.getSessionFile()!;
+			const beforeId = manager.appendMessage({ role: "user", content: "before drop", timestamp: 0 });
+			await expectHostContext(session, manager, beforeId);
+			await session.sessionManager.flush();
+
+			const denyRename = (source: string, target: string) => {
+				if ((target === replicaPath && fs.existsSync(target)) || (locked && source === replicaPath)) {
+					throw Object.assign(new Error("EPERM: operation not permitted, rename replica"), { code: "EPERM" });
+				}
+			};
+			const asyncRename = fsp.rename;
+			const syncRename = fs.renameSync;
+			const asyncSpy = spyOn(fsp, "rename").mockImplementation(async (source, target) => {
+				if (typeof source === "string" && typeof target === "string") denyRename(source, target);
+				await asyncRename(source, target);
+			});
+			const syncSpy = spyOn(fs, "renameSync").mockImplementation((source, target) => {
+				if (typeof source === "string" && typeof target === "string") denyRename(source, target);
+				syncRename(source, target);
+			});
+			try {
+				relay.hostSocket().terminate();
+				const missedId = manager.appendMessage({ role: "user", content: "during drop", timestamp: 0 });
+				await until(
+					() =>
+						session.sessionManager.getSessionFile() !== replicaPath ||
+						!!session.sessionManager.getEntry(missedId),
+					"guest neither applied the reconnect snapshot nor restored its local session",
+				);
+				if (locked) {
+					expect(session.sessionManager.getSessionFile()).not.toBe(replicaPath);
+					await until(() => errors.length > 0, "guest did not report why resync failed");
+					expect(errors).toEqual([expect.stringContaining("EPERM")]);
+					expect(await Bun.file(replicaPath).text()).toContain(beforeId);
+				} else {
+					expect(session.sessionManager.getSessionFile()).toBe(replicaPath);
+					const liveId = manager.appendMessage({ role: "user", content: "after reconnect", timestamp: 0 });
+					expect(await expectHostContext(session, manager, liveId)).toEqual(["user", "user", "user", "user"]);
+					await session.sessionManager.flush();
+					expect(await Bun.file(replicaPath).text()).toContain(liveId);
+				}
+			} finally {
+				asyncSpy.mockRestore();
+				syncSpy.mockRestore();
+			}
+		},
+		8_000,
+	);
+});
 
 describe("collab host compaction → guest sync (#9781)", () => {
 	it("collapses the guest's context behind the summary, keeping its own replica id and lease across the resync", async () => {

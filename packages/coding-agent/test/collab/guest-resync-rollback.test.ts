@@ -5,7 +5,6 @@
  * sealed in place (animation stopped, row kept), and the trackers emptied.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import * as fsp from "node:fs/promises";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -22,8 +21,6 @@ beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 	installInMemoryRelay();
-	spyOn(Bun, "write").mockResolvedValue(0);
-	spyOn(fsp, "rename").mockResolvedValue(undefined);
 });
 
 afterEach(async () => {
