@@ -69,6 +69,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added native web search for MiniMax Token Plan models (`minimax-code`, `minimax-code-cn`) through the plan's search API, on the selected model's plan key ([#22107](https://github.com/can1357/oh-my-pi/pull/22107) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
