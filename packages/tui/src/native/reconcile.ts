@@ -164,7 +164,7 @@ interface Rec {
 	rawProps: unknown;
 	rawChildren: readonly UiNode[] | null;
 	revealN: number | undefined;
-	scrollN: number | undefined;
+	scrollN: number;
 	dirty: boolean;
 	childDirty: boolean;
 	/** The children marked dirty since the last visit, when they alone are to be visited (else all are scanned). */
@@ -435,7 +435,7 @@ export class Reconciler {
 			// The focused node may have been described (or re-created) this frame: resolve it every time.
 			this.#focusDirty = false;
 			const focused = this.#surface.focused();
-			const field = focused ? firstField(focused, 0) : undefined;
+			const field = focused ? (focused.ownsKeys ? undefined : firstField(focused, 0)) : undefined;
 			const id = field ? (this.idOf(field) ?? null) : null;
 			if (id !== this.#sentFocus) {
 				this.#sentFocus = id;
@@ -450,8 +450,8 @@ export class Reconciler {
 			this.#release(rec);
 		}
 		// Deleting even a nested child clears Tern's settle hint on the whole block, so settles go last;
-		// a block deleted this frame takes none.
-		for (const rec of this.#settles) if (!rec.released) ops.push(["settle", rec.id]);
+		// a block deleted this frame takes none, nor does a moved one that is live again.
+		for (const rec of this.#settles) if (rec.settled && !rec.released) ops.push(["settle", rec.id]);
 		// Deleted ids are free again once their `del` is out.
 		for (const rec of this.#removed) if (rec.released) this.#ids.delete(rec.id);
 		return { ops, blobs: this.#blobs };
@@ -534,6 +534,13 @@ export class Reconciler {
 			retained.push(kid);
 		}
 		this.#main.kids = retained;
+		this.#markDirty(this.#main);
+	}
+
+	/** Describe again the evicted nodes `main` still places. */
+	restoreEvicted(): void {
+		if (!this.#evicted) return;
+		this.#evicted = undefined;
 		this.#markDirty(this.#main);
 	}
 
@@ -639,7 +646,7 @@ export class Reconciler {
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
-			scrollN: undefined,
+			scrollN: 0,
 			dirty: true,
 			childDirty: false,
 			marked: undefined,
@@ -815,10 +822,7 @@ export class Reconciler {
 			this.#late.push(["reveal", rec.id, reveal.at]);
 		}
 		const scroll = node.scroll();
-		if (rec.scrollN === undefined) {
-			// A node that replaced a retired one starts from its request, as a new node does.
-			rec.scrollN = scroll?.n ?? 0;
-		} else if (scroll && scroll.n !== rec.scrollN) {
+		if (scroll && scroll.n !== rec.scrollN) {
 			const steps = Math.min(MAX_SCROLL_STEPS, scroll.n - rec.scrollN);
 			rec.scrollN = scroll.n;
 			if (steps > 0 && this.#env.hasFeature("scroll"))
@@ -829,7 +833,8 @@ export class Reconciler {
 	/**
 	 * The op taking a node's primary text from `before` to `after`: an append when it only grew,
 	 * else a splice of the changed range for an edited field or a streaming answer (whose
-	 * speculatively closed tail is rewritten as it arrives), else a replace.
+	 * speculatively closed tail is rewritten as it arrives), else a replace. A splice takes in whole
+	 * surrogate pairs: Tern refuses one that splits a pair, leaving its text behind for good.
 	 */
 	#textOp(id: string, kind: TspKind, before: string, after: string): void {
 		if (after.length > before.length && after.startsWith(before)) {
@@ -840,6 +845,9 @@ export class Reconciler {
 			const limit = Math.min(before.length, after.length);
 			let prefix = 0;
 			while (prefix < limit && before.charCodeAt(prefix) === after.charCodeAt(prefix)) prefix++;
+			// Neighbouring emoji often share a half, so the common prefix or suffix can end inside a pair:
+			// the code point starting on its last unit then takes two.
+			if (before.codePointAt(prefix - 1)! > 0xffff) prefix--;
 			// A Markdown source rewritten from its start re-renders whole either way.
 			if (kind !== "md" || prefix > 0) {
 				let suffix = 0;
@@ -848,6 +856,7 @@ export class Reconciler {
 					before.charCodeAt(before.length - 1 - suffix) === after.charCodeAt(after.length - 1 - suffix)
 				)
 					suffix++;
+				if (before.codePointAt(before.length - suffix - 1)! > 0xffff) suffix--;
 				this.#ops.push([
 					"splice",
 					id,
@@ -1099,6 +1108,8 @@ export class Reconciler {
 			else if (!stable.has(i)) {
 				kid.parent = rec;
 				this.#ops.push(["move", kid.id, rec.id, before]);
+				// A move clears the terminal's settle hint, and an unsettled block stops eviction at its place.
+				if (kid.settled && this.#env.hasFeature("settle")) this.#settles.push(kid);
 			}
 			before = kid.id;
 		}
@@ -1200,7 +1211,7 @@ export class Reconciler {
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
-			scrollN: undefined,
+			scrollN: 0,
 			dirty: false,
 			childDirty: false,
 			marked: undefined,
@@ -1227,9 +1238,8 @@ export class Reconciler {
 		rec.node = node;
 		rec.rawProps = undefined;
 		rec.rawChildren = null;
-		// The replacement reveals when its request differs from the one this record last had: a
-		// node rebuilt with the same request (every re-render of it) leaves the scroll alone.
-		rec.scrollN = undefined;
+		// The replacement reveals or scrolls when its request differs from the one this record last had:
+		// a node rebuilt with the same request (every re-render of it) leaves the scroll alone.
 		this.#byNode.set(node, rec);
 		// A settled block is republished by this pass's visit, which describes and watches it afresh.
 		rec.stop = null;

@@ -9,7 +9,7 @@ import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oaut
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
+import { OAuthRefreshUnavailableError, SealedCredentialError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import type {
@@ -97,7 +97,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
-import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
+import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
@@ -723,6 +723,8 @@ export class ModelRegistry {
 	/** Account keys a coverage pass fetched that discovery still does not tag (denied, or listing nothing), by provider. */
 	readonly #undiscoverableAccounts = new Map<string, Set<string>>();
 	#accountCoverageCheckQueued = false;
+	#disposed = false;
+	#unsubscribeCredentials: (() => void) | undefined;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -1037,7 +1039,9 @@ export class ModelRegistry {
 			this.authStorage.keys.setResolver(resolveConfigValue);
 			// Logins join the pool after discovery ran: a new `/login`, or the logins an
 			// extension's credential source lends, which list seconds after startup discovery.
-			this.authStorage.credentials.onGeneration(() => this.#queueAccountCoverageCheck());
+			this.#unsubscribeCredentials = this.authStorage.credentials.onGeneration(() =>
+				this.#queueAccountCoverageCheck(),
+			);
 		}
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
@@ -1061,6 +1065,18 @@ export class ModelRegistry {
 	 */
 	mirrorInputs(): ModelRegistryMirrorInputs {
 		return this.#mirrorInputs;
+	}
+
+	/** The extension source of each runtime provider, including one whose registration threw partway. */
+	get runtimeProviderSources(): ReadonlyMap<string, string> {
+		return this.#runtimeProviderSourceByName;
+	}
+
+	/** Stop reacting to credential changes. For a registry that is replaced while its {@link authStorage} lives on. */
+	dispose(): void {
+		this.#disposed = true;
+		this.#unsubscribeCredentials?.();
+		this.#unsubscribeCredentials = undefined;
 	}
 
 	/** Database shared by model discovery and request-time thinking capability probes. */
@@ -3373,11 +3389,17 @@ export class ModelRegistry {
 	}
 
 	#queueAccountCoverageCheck(): void {
-		if (this.#accountCoverageCheckQueued) return;
+		if (this.#accountCoverageCheckQueued || this.#disposed) return;
 		this.#accountCoverageCheckQueued = true;
 		queueMicrotask(() => {
 			this.#accountCoverageCheckQueued = false;
-			this.#checkDiscoveryAccountCoverage();
+			if (this.#disposed) return;
+			try {
+				this.#checkDiscoveryAccountCoverage();
+			} catch (error) {
+				// It composes the catalog, which an extension's `modifyModels` can break; nothing awaits this task.
+				logger.warn("Discovery account coverage check failed", { error: String(error) });
+			}
 		});
 	}
 
@@ -3408,26 +3430,28 @@ export class ModelRegistry {
 			const undiscoverable = this.#undiscoverableAccounts.get(provider);
 			const missing = this.#untaggedAccounts(provider, accounts).filter(key => !undiscoverable?.has(key));
 			if (missing.length === 0) continue;
+			const warn = (error: unknown) =>
+				logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
 			const pass = (async () => {
 				// A refresh still fetching without these accounts would land after this pass and untag them again.
 				await this.awaitBackgroundRefresh();
+				if (this.#disposed) return;
 				if (this.#untaggedAccounts(provider, missing).length === 0) return;
 				await this.refreshDiscoverableProviders([provider], "online");
 			})()
-				.catch(error => {
-					logger.warn("Discovery for newly pooled accounts failed", { provider, error: String(error) });
-				})
-				.finally(() => {
+				.catch(warn)
+				.then(() => {
+					this.#accountCoveragePasses.delete(provider);
 					const untagged = this.#untaggedAccounts(provider, missing);
 					if (untagged.length > 0) {
 						const skipped = this.#undiscoverableAccounts.get(provider) ?? new Set<string>();
 						for (const key of untagged) skipped.add(key);
 						this.#undiscoverableAccounts.set(provider, skipped);
 					}
-					this.#accountCoveragePasses.delete(provider);
 					// Accounts pooled while this pass ran were skipped above.
 					this.#queueAccountCoverageCheck();
-				});
+				})
+				.catch(warn);
 			this.#accountCoveragePasses.set(provider, pass);
 		}
 	}
@@ -5747,10 +5771,10 @@ export class ModelRegistry {
 	 * provider-qualified selectors uses this: `getAll()` composes ~5k models
 	 * through the compat classifier, which costs ~80ms on the first paint path.
 	 */
-	getProviderModels(provider: string): Model<Api>[] {
+	getProviderModels(provider: string, kind: ModelKind | "all" = "all"): Model<Api>[] {
 		const normalizedProvider = provider.trim().toLowerCase();
 		return this.#modelsForProviderLookup(provider).filter(
-			model => model.provider.toLowerCase() === normalizedProvider,
+			model => model.provider.toLowerCase() === normalizedProvider && (kind === "all" || modelKind(model) === kind),
 		);
 	}
 
@@ -5843,9 +5867,9 @@ export class ModelRegistry {
 
 	/**
 	 * Resolve a provider's credential or the no-auth sentinel, for availability
-	 * checks. A transient OAuth refresh failure resolves `undefined` (like
-	 * `authStorage.keys.get`); request paths use
-	 * {@link getApiKeyWithCredentialForProvider}, which surfaces it.
+	 * checks. A transient OAuth refresh failure or a login that cannot be
+	 * decrypted resolves `undefined` (like `authStorage.keys.get`); request paths
+	 * use {@link getApiKeyWithCredentialForProvider}, which surfaces it.
 	 *
 	 * `options.forceRefresh` re-mints the session-sticky OAuth token even when
 	 * the cached copy still looks valid. `options.signal` is threaded into any
@@ -5859,7 +5883,7 @@ export class ModelRegistry {
 		try {
 			return (await this.getApiKeyWithCredentialForProvider(provider, sessionId, options))?.apiKey;
 		} catch (error) {
-			if (error instanceof OAuthRefreshUnavailableError) return undefined;
+			if (error instanceof OAuthRefreshUnavailableError || error instanceof SealedCredentialError) return undefined;
 			throw error;
 		}
 	}
@@ -5869,7 +5893,8 @@ export class ModelRegistry {
 	 *
 	 * `options.forceRefresh` powers step (b) of the auth-retry policy. Rejects
 	 * with `OAuthRefreshUnavailableError` (transient, retryable) when OAuth
-	 * refresh failed with a retryable error and nothing else can serve.
+	 * refresh failed with a retryable error and nothing else can serve, and with
+	 * `SealedCredentialError` when the only stored login cannot be decrypted.
 	 */
 	async getApiKeyWithCredentialForProvider(
 		provider: string,
@@ -6789,7 +6814,7 @@ export interface ProviderConfigInput {
 		/** Reviewed capability; omitted when request-time discovery should determine support. */
 		reasoning?: boolean;
 		thinking?: ThinkingConfig;
-		input: ("text" | "image" | "audio")[];
+		input: InputModality[];
 		supportsTools?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];
