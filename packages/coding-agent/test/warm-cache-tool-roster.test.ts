@@ -63,7 +63,8 @@ interface TestSession {
 }
 
 interface SessionOptions {
-	beforeAgentStartSystemPrompt?: string[];
+	/** The prompt a `before_agent_start` hook returns; a function gets the base prompt the hook received. */
+	beforeAgentStartSystemPrompt?: string[] | ((base: string[]) => string[]);
 	sessionManager?: SessionManager;
 	/** Runs after a request captured its prompt, before its reply starts. */
 	beforeRequest?: () => Promise<void>;
@@ -166,7 +167,10 @@ function newSession(options: SessionOptions = {}): TestSession {
 		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
 		extensionRunner: options.beforeAgentStartSystemPrompt
 			? ({
-					emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+					emitBeforeAgentStart: async (_prompt: string, _images: unknown, base: string[]) => {
+						const override = options.beforeAgentStartSystemPrompt;
+						return { systemPrompt: typeof override === "function" ? override(base) : override };
+					},
 					emit: async () => undefined,
 				} as unknown as ExtensionRunner)
 			: undefined,
@@ -379,6 +383,23 @@ describe("tool roster changes against a warm prompt cache", () => {
 			await resumed.session.prompt("second");
 
 			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		it.each([
+			["security.enabled", true],
+			["secrets.enabled", "off"],
+		])("gives a hook that extends the prompt the guidance for a changed %s", async (setting, value) => {
+			const transcript = await liveTranscript(READ);
+			const resumed = fixture({
+				sessionManager: transcript.sessionManager,
+				settings: { [setting]: value },
+				beforeAgentStartSystemPrompt: base => [...base, "extra"],
+			});
+			resumed.changePromptInputs();
+			// No tool change before the prompt: applying one would already fold the head.
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed", "extra"]);
 		});
 
 		it.each([

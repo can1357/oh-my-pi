@@ -12441,6 +12441,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			await this.#memory.transition;
 			laps.lap("memoryMs");
+			// Fold an allowed held head (a resume under other security settings, an expired cache) before the
+			// hook extends the base: the turn's override would keep the replaced prompt over a later fold.
+			// The reconcile before the model call runs a failed render again and reports it.
+			await untilAborted(signal, this.#tools.reconcileHead()).catch(error => {
+				logger.debug("Head reconcile before agent start failed", { error: String(error) });
+			});
+			laps.lap("headMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
