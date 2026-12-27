@@ -258,11 +258,11 @@ export class EnhancedPasteController {
 		this.#startIncoming(listing);
 	}
 
-	/** A read that ends without its reply keeps the set-aside listings that carry a password; a passwordless one may have been the reply. */
+	/** A read that ends without its reply keeps the set-aside listings with a password or a `.` type, which no reply has; any other may have been the reply. */
 	#keepConfirmed(state: PasteReadState): void {
 		const aside = state.aside;
 		state.aside = undefined;
-		for (const listing of aside ?? []) if (listing.pw) this.#enqueue(listing);
+		for (const listing of aside ?? []) if (listing.pw || listing.kittyDotPayload) this.#enqueue(listing);
 	}
 
 	#flushAside(state: PasteReadState): void {

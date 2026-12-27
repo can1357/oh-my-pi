@@ -284,6 +284,16 @@ describe("EnhancedPasteController", () => {
 			expect(writes).toEqual([readFor("omp-1", "pw1"), readFor("omp-2", "pw3")]);
 		});
 
+		it("still reads a passwordless dot listing after the read ahead of it timed out", () => {
+			vi.useFakeTimers();
+			const { writes, exchange } = harness({ readTimeoutMs: 40 });
+			listText(exchange, "pw1");
+			exchange("", [[DOT, b64("text/plain\n")]]);
+			vi.advanceTimersByTime(40);
+			vi.advanceTimersByTime(40);
+			expect(writes).toEqual([readFor("omp-1", "pw1"), `${OSC}type=read:id=omp-2;${textMime}${BEL}`]);
+		});
+
 		it("still reads a later paste event with a password after an empty reply that ended the read ahead of it", () => {
 			const { controller, writes, pasted, exchange } = harness();
 			listText(exchange, "pw1");
