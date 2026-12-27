@@ -8,6 +8,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -30,6 +31,7 @@ import { getProjectDir, postmortem, setProjectDir } from "@oh-my-pi/pi-utils";
 import { legacyTextToRichText } from "../../src/atoms";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
+import { withEnv } from "../helpers/Ucodingagen4";
 import { startFakeDaemon } from "../tools/tern-fake-daemon";
 
 /** `steeringTarget: aside` in a real interactive session: main's turn and every side turn stay open until told. */
@@ -430,18 +432,14 @@ describe("undecided asides return to the prompt once", () => {
 			else expect(save.mock.calls).toEqual([[joined("do this too", draft)]]);
 		});
 
-		it.each(["/new", "quit", "stop"])("on %s, for one still waiting for a second Enter", async how => {
+		it("on a stop, for one still waiting for a second Enter", async () => {
 			await working();
 			await ask("", ["first aside"]);
 			const held = h.mode.composer.onSubmit?.("second aside", ["second aside"]);
 			await h.term.waitFor(() => /second aside[^]*Enter again to steer/.test(h.term.screen().join("\n")));
 			h.mode.composer.setText(draft);
-			const save = vi.spyOn(h.session.sessionManager, "saveDraft");
-			if (how === "/new") await h.mode.handleNewCommand();
-			else if (how === "quit") await teardown!(postmortem.Reason.SIGTERM);
-			else await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await h.session.abort({ reason: USER_INTERRUPT_LABEL });
 			await held;
-			if (how === "quit") return expect(save.mock.calls).toEqual([[returned]]);
 			await h.term.settle();
 			expect(h.mode.composer.text()).toBe(returned);
 		});
@@ -1263,20 +1261,6 @@ describe("undecided asides return to the prompt once", () => {
 		expect(JSON.stringify(h.session.messages)).not.toContain("held note");
 	});
 
-	it.each(["/new", "resume", "quit"])("on %s, for one steered because its side turn cannot start", async how => {
-		const manager = h.session.sessionManager;
-		await manager.ensureOnDisk();
-		const first = manager.getSessionFile()!;
-		if (how === "resume") await h.mode.handleNewCommand();
-		await working();
-		vi.spyOn(BtwHistoryStore, "open").mockRejectedValue(new Error("unreadable"));
-		const { sent } = await hold();
-		h.mode.composer.setText("my draft");
-		await sent;
-		await h.term.waitFor(queuedNote);
-		expect(await leave(how, first)).toBe(joined("held note", "my draft"));
-	});
-
 	it.each(["/new", "quit"])(
 		"on %s, for one held for a second Enter when the run began to wait for a job",
 		async how => {
@@ -1351,17 +1335,6 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe("my draft");
 		},
 	);
-
-	it.each(["/new", "quit"])("on %s, for one a second Enter steered", async how => {
-		await working();
-		const { sent } = await hold();
-		await h.mode.composer.onSubmit?.("", []);
-		await sent;
-		await h.term.waitFor(queuedNote);
-		h.mode.composer.setText("my draft");
-		expect(sideCalls).toBe(0);
-		expect(await leave(how)).toBe(joined("held note", "my draft"));
-	});
 
 	/** Holds main's second model call, with what the run took for it, until `release` or an abort. */
 	function heldSecondCall(first?: () => Promise<void>) {
@@ -1803,6 +1776,7 @@ describe("undecided asides return to the prompt once", () => {
 				await h.mode.handleNewCommand();
 				await manager.ensureOnDisk();
 				const { release } = await reach();
+				h.mode.composer.setText("my draft");
 				const left = manager.getSessionFile()!;
 				const task = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user")!;
 				const save = vi.spyOn(manager, "saveDraft");
@@ -1860,7 +1834,9 @@ describe("undecided asides return to the prompt once", () => {
 					kept += draft.split("held note").length - 1;
 					expect(kept).toBe(1);
 					// What the agent recorded is not typed again; what a left session did not record is.
-					if (state === "recorded") {
+					if (["/new", "resume", "/fork", "quit"].includes(how)) {
+						expect(draft).toBe(joined(state === "recorded" ? "" : "held note", "my draft"));
+					} else if (state === "recorded") {
 						if (how !== "/tree") expect(draft).not.toContain("held note");
 					} else if (how !== "/move") expect(draft).toContain("held note");
 				} finally {
@@ -2217,6 +2193,149 @@ describe("undecided asides return to the prompt once", () => {
 		expect(sent).toHaveBeenCalledTimes(1);
 	});
 
+	describe("behind a plan review that stopped the agent", () => {
+		beforeEach(async () => {
+			const plan = resolveLocalUrlToPath("local://ship-plan.md", {
+				getArtifactsDir: () => h.session.sessionManager.getArtifactsDir(),
+				getSessionId: () => h.session.sessionManager.getSessionId(),
+			});
+			await Bun.write(plan, "# Ship\n\nShip it.");
+			h.mode.planModeEnabled = true;
+			h.mode.planModePlanFilePath = "local://ship-plan.md";
+		});
+
+		it("opened with /plan-review", async () => {
+			const review = Promise.withResolvers<string | undefined>();
+			const shown = vi.spyOn(h.mode, "showPlanReview").mockImplementation(() => review.promise);
+			await working();
+			await ask("", ["first aside"]);
+			await h.mode.composer.onSubmit?.("/plan-review", ["/plan-review"]);
+			expect(shown).toHaveBeenCalledTimes(1);
+			await idle();
+			expect(h.mode.composer.text()).toBe("first aside");
+			review.resolve(undefined);
+		});
+
+		it("when Refine sends its feedback", async () => {
+			const sent: string[] = [];
+			vi.spyOn(h.mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialog) => {
+				await idle();
+				h.mode.onInputCallback = input => void sent.push(input.text);
+				dialog?.onFeedbackChange?.("Add a rollback");
+				return "refine";
+			});
+			await working();
+			await ask("my draft", ["first aside"]);
+			await h.mode.handlePlanApproval({ planFilePath: "local://ship-plan.md", planExists: true, title: "Ship" });
+			expect(sent).toEqual(["Add a rollback"]);
+			expect(h.mode.composer.text()).toBe(joined("first aside", "my draft"));
+			expect(h.mode.cancelPendingSubmission()).toBe(true);
+			expect(h.mode.composer.text()).toBe(`Add a rollback\n${joined("first aside", "my draft")}`);
+		});
+	});
+
+	it.each([
+		["my draft", "edited"],
+		["", "written"],
+	])("in front of what the external editor makes of %p", async (draft, text) => {
+		const script = path.join(h.dir, "editor.ts");
+		await Bun.write(script, `await Bun.write(process.argv[2]!, ${JSON.stringify(text)});`);
+		vi.spyOn(h.mode, "suspend").mockImplementation(async run => {
+			await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await idle();
+			return await run();
+		});
+		await working();
+		await ask(draft, ["first aside"]);
+		await withEnv({ VISUAL: `"${process.execPath}" "${script}"` }, () =>
+			new InputController(h.mode).openExternalEditor(),
+		);
+		expect(h.mode.composer.text()).toBe(joined("first aside", text));
+	});
+
+	it("in front of the prompt picked from the history, when the agent stops meanwhile", async () => {
+		vi.spyOn(h.mode.historyStorage!, "getRecent").mockReturnValue([
+			{ id: 1, prompt: "older prompt", created_at: 0, useCount: 1 },
+		]);
+		await working();
+		await ask("my draft", ["first aside"]);
+		new SelectorController(h.mode).showHistorySearch();
+		await h.term.waitFor(screen => screen.some(line => line.includes("older prompt")));
+		await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+		await idle();
+		h.term.press("enter");
+		await h.term.waitFor(() => h.mode.composer.text().includes("older prompt"));
+		expect(h.mode.composer.text()).toBe(joined("first aside", "older prompt"));
+	});
+
+	it("when the turn /retry runs is stopped", async () => {
+		vi.spyOn(h.session, "retry").mockImplementation(async () => {
+			await working();
+			await ask("", ["first aside"]);
+			await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await idle();
+			return true;
+		});
+		await h.mode.composer.onSubmit?.("/retry", ["/retry"]);
+		expect(h.mode.composer.text()).toBe("first aside");
+	});
+
+	describe("when an input hook stops the agent before it lets the submission through", () => {
+		/** Submits `text` with Enter; `stopped` runs once the hook has stopped the agent. */
+		async function submitStopping(text: string, stopped?: () => void): Promise<void> {
+			extensions.push(
+				await loadExtensionFromFactory(
+					pi => {
+						pi.registerCommand("noop", { description: "Does nothing", handler: async () => {} });
+						pi.on("input", async () => {
+							await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+							await idle();
+							stopped?.();
+						});
+					},
+					h.dir,
+					h.eventBus,
+					new ExtensionRuntime(),
+				),
+			);
+			await working();
+			await ask("", ["first aside"]);
+			await h.mode.composer.onSubmit?.(text, [text]);
+		}
+
+		it.each(["/stats --bogus", "/noop"])("and %s runs", async text => {
+			await submitStopping(text);
+			expect(h.mode.composer.text()).toBe("first aside");
+		});
+
+		it.each(["/queue later", "=> later"])("and %s sends its message alone", async text => {
+			const sent: string[] = [];
+			await submitStopping(text, () => {
+				h.mode.onInputCallback = input => void sent.push(input.text);
+			});
+			expect(sent).toEqual(["later"]);
+			expect(h.mode.composer.text()).toBe("first aside");
+		});
+
+		it("and a compaction queues the message", async () => {
+			await submitStopping("later", () => {
+				vi.spyOn(h.session, "isCompacting", "get").mockReturnValue(true);
+			});
+			expect(h.mode.compactionQueuedMessages.map(({ text }) => text)).toEqual(["later"]);
+			expect(h.mode.composer.text()).toBe("first aside");
+		});
+
+		it.each([
+			["!ls", "isBashRunning"],
+			["$ 1 + 1", "isEvalRunning"],
+		] as const)("and %s is refused, back in front of them", async (text, running) => {
+			await submitStopping(text, () => {
+				vi.spyOn(h.session, running, "get").mockReturnValue(true);
+			});
+			expect(h.mode.composer.text()).toBe(joined(text, "first aside"));
+		});
+	});
+
 	it.each(["edit", "retry"] as const)("behind the prompt on %s", async turn => {
 		await working();
 		await ask(turn === "edit" ? "my draft" : "");
@@ -2228,6 +2347,50 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined(turn === "edit" ? "Long task" : "", "first aside", "second aside"));
 		expect(sent.mock.calls.map(([text]) => text)).toEqual(turn === "edit" ? [] : ["Long task"]);
 	});
+
+	it("behind the prompt on edit, with the draft, once a stop had returned them", async () => {
+		await working();
+		await ask("my draft", ["first aside"]);
+		await promptEntryId();
+		const user = h.session.messages.find(message => message.role === "user")!;
+		new InputController(h.mode).restoreQueuedMessagesToEditor({ abort: true });
+		await idle();
+		expect(h.mode.composer.text()).toBe(joined("first aside", "my draft"));
+		await new SelectorController(h.mode).runTurnAction("edit", { role: "user", at: user.timestamp });
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "my draft"));
+	});
+
+	it("behind the prompt on edit, in the order they were sent, with an earlier one already back", async () => {
+		await working();
+		await ask("my draft", ["first aside"]);
+		await promptEntryId();
+		h.mode.returnAsides();
+		const calls = sideCalls;
+		await h.mode.askBtwWhileWorking({ question: "second aside", draft: { text: "second aside" } });
+		await h.term.waitFor(() => sideCalls > calls);
+		const user = h.session.messages.find(message => message.role === "user")!;
+		await new SelectorController(h.mode).runTurnAction("edit", { role: "user", at: user.timestamp });
+		expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside", "my draft"));
+	});
+
+	it.each(["edit", "Esc"])(
+		"behind the prompt of a second edit, which replaces the one restored by %s before",
+		async how => {
+			mainReply = Promise.resolve({ content: ["Done."] });
+			await h.session.prompt("First task");
+			await idle();
+			await working();
+			await ask("", ["first aside"]);
+			await h.term.waitFor(() => JSON.stringify(h.session.messages).includes("Long task"));
+			const [first, second] = h.session.messages.filter(message => message.role === "user");
+			const selector = new SelectorController(h.mode);
+			if (how === "edit") await selector.runTurnAction("edit", { role: "user", at: second!.timestamp });
+			else await selector.restoreUnstartedTurn();
+			expect(h.mode.composer.text()).toBe(`Long task${how === "Esc" ? "\n" : "\n\n"}first aside`);
+			await selector.runTurnAction("edit", { role: "user", at: first!.timestamp });
+			expect(h.mode.composer.text()).toBe(joined("First task", "first aside"));
+		},
+	);
 
 	it.each(["/tree", "/rewind"])(
 		"behind the prompt when %s is picked again after its summary is cancelled",

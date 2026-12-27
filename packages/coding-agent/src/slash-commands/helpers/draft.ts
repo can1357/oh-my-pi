@@ -4,9 +4,10 @@ import { shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
-/** Clear only text still owned by this submission, never a newer detached draft. */
+/** Clear only text still owned by this submission, never a newer detached draft or asides a stop returned since. */
 export function clearSubmittedText(runtime: TuiSlashCommandRuntime): void {
-	if (!runtime.inline && !runtime.draftDetached) runtime.ctx.composer.clearDraft({ recall: false });
+	const { composer } = runtime.ctx;
+	if (!runtime.inline && !runtime.draftDetached && !composer.holdsReturned) composer.clearDraft({ recall: false });
 }
 
 /** A piece of a composer draft, with the images and recordings its text refers to. */
@@ -77,6 +78,20 @@ export function restoreDetachedDraft(
 		[...composer.pendingAudios, ...audios],
 		[...composer.pendingAudioLinks, ...audios.map((_, i) => audioLinks?.[i])],
 	);
+}
+
+/**
+ * Remembers the draft now, for a view that hides the composer; the result puts `text` in its place. Asides a stop
+ * returned in the meantime stay in front.
+ */
+export function draftReplacer(composer: Composer): (text: string) => void {
+	const before = composer.text();
+	return text => {
+		const now = composer.text();
+		if (now === before || !composer.holdsReturned) composer.setText(text);
+		else if (before && now.endsWith(before)) composer.replaceRange(now.length - before.length, now.length, text);
+		else if (text) composer.replaceRange(now.length, now.length, `\n\n${text}`);
+	};
 }
 
 /** A text-only command gives a draft with images back instead of running without them; returns whether it refused. */

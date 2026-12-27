@@ -48,7 +48,7 @@ import {
 	executeInlineBuiltinSlashCommand,
 	lookupBuiltinSlashCommand,
 } from "../../slash-commands/builtin-registry";
-import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { draftReplacer, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { isTinyLocalModelKey } from "../../tiny/models";
@@ -634,12 +634,21 @@ export class InputController {
 		return parts;
 	}
 
-	/** Clear the composer draft and its attachments, recording `historyText` (the submission) for Up. */
+	/**
+	 * Clear what a submission left in the composer, recording `historyText` (the submission) for Up. Asides a stop
+	 * returned since the submission left the composer stay.
+	 */
 	#clearDraft(historyText?: string, richText?: readonly RichTextPart[]): void {
-		if (historyText !== undefined && !shouldSkipHistory(historyText)) {
-			this.ctx.composer.addToHistory(historyText, richText);
-		}
-		this.ctx.composer.setRichText([], []);
+		const { composer } = this.ctx;
+		if (historyText !== undefined && !shouldSkipHistory(historyText)) composer.addToHistory(historyText, richText);
+		if (!composer.holdsReturned) composer.setRichText([], []);
+	}
+
+	/** Put a refused submission back in the composer, in front of asides a stop returned since Enter took it. */
+	#putBack(text: string): void {
+		const { composer } = this.ctx;
+		if (composer.holdsReturned) restoreDetachedDraft(composer, text);
+		else composer.setText(text);
 	}
 
 	/**
@@ -1878,7 +1887,7 @@ export class InputController {
 			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
 			if (bareSlashCommand?.confirm) {
 				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
-				this.ctx.composer.setText(text);
+				this.#putBack(text);
 				this.ctx.showStatus(
 					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
 					feedback.hint,
@@ -1992,7 +2001,7 @@ export class InputController {
 						this.ctx.showWarning(
 							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
-						this.ctx.composer.setText(text);
+						this.#putBack(text);
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
@@ -2013,7 +2022,7 @@ export class InputController {
 						this.ctx.showWarning(
 							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
-						this.ctx.composer.setText(text);
+						this.#putBack(text);
 						return;
 					}
 					this.ctx.composer.addToHistory(text);
@@ -2932,15 +2941,20 @@ export class InputController {
 		const audios = captured.audios;
 		if (!text && !images && !audios && !richText?.length) return;
 
+		// Detach before the first await: another Ctrl+Enter cannot submit the
+		// same draft, and later typing belongs to the next submission.
+		composer.setRichText([], []);
+
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			try {
+				await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			} catch (error) {
+				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			}
 			return;
 		}
 
-		// Detach before the first await: another Ctrl+Enter cannot submit the
-		// same draft, and later typing belongs to the next submission.
-		this.#clearDraft();
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
 		// Until this submission reaches the session (`prompt()` admits it synchronously) or finishes
@@ -4421,9 +4435,10 @@ export class InputController {
 		}
 
 		const currentText = this.ctx.composer.expandedText();
+		const replaceDraft = draftReplacer(this.ctx.composer);
 		try {
 			const result = await this.ctx.suspend(() => openInEditor(editorCmd, currentText, { extension: ".omp.md" }));
-			if (result !== null) this.ctx.composer.setText(result);
+			if (result !== null) replaceDraft(result);
 		} catch (error) {
 			this.ctx.showWarning(
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,

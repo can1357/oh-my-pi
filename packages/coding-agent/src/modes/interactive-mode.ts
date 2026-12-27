@@ -3723,7 +3723,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			this.clearOptimisticUserMessage();
 		}
-		if (!options?.preserveDraft && options?.clearEditor !== false) this.composer.setDraft("");
+		// Asides a stop returned are no part of what is sent.
+		if (!options?.preserveDraft && options?.clearEditor !== false && !this.composer.holdsReturned)
+			this.composer.setDraft("");
 		this.ensureWorkingRow();
 		return submission;
 	}
@@ -6670,7 +6672,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
 			try {
 				if (this.onInputCallback) {
-					const input = this.startPendingSubmission({ text: refinement });
+					// The feedback was written in the review: what the composer holds is no part of it.
+					const input = this.startPendingSubmission({ text: refinement }, { clearEditor: false });
 					this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
 					this.onInputCallback(input);
 				} else {

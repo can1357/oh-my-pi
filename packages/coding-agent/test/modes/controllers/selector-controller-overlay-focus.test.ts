@@ -42,7 +42,7 @@ describe("SelectorController.showHistorySearch", () => {
 		});
 		const promptNode = {};
 		const prompt = { node: promptNode, attachImage: vi.fn(), setText: vi.fn() };
-		const composer = { setText: vi.fn() };
+		const composer = { text: () => "", holdsReturned: false, setText: vi.fn() };
 		let dialog: { close: Mock<() => void> } | undefined;
 		const ctx = {
 			historyStorage: storage,

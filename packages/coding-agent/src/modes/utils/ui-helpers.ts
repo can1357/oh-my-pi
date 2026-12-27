@@ -1624,7 +1624,8 @@ export class UiHelpers {
 			...(richText === undefined ? {} : { richText }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
-		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
+		const { composer } = this.ctx;
+		if (!options?.preserveDraft && !composer.holdsReturned) composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
 			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",

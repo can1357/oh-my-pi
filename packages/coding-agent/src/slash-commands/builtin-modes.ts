@@ -46,7 +46,7 @@ import { dosePresets, formatDoses, parseDoses } from "./helpers/dose";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
-import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
+import { clearThen, inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
 import type {
 	GoalCommandResult,
@@ -413,7 +413,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Re-open the plan review for the latest plan (plan mode only)",
 		getTuiAutocompleteDescription: runtime =>
 			runtime.ctx.planModeEnabled ? "Plan review: available" : "Plan review: plan mode inactive",
-		handleTui: thenClear(ctx => ctx.openPlanReview()),
+		handleTui: clearThen(ctx => ctx.openPlanReview()),
 	},
 	{
 		name: "vibe",
@@ -546,10 +546,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "<message>",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
-			await runtime.ctx.handleQueueCommand(
-				command.args,
-				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
-			);
+			const { ctx } = runtime;
+			// Asides a stop returned since Enter are not the message to queue.
+			const detached = runtime.draftDetached || ctx.composer.holdsReturned;
+			await ctx.handleQueueCommand(command.args, detached ? { ...runtime.input, text: command.text } : undefined);
 		},
 	},
 	{

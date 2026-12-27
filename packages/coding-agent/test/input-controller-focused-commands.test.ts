@@ -114,6 +114,29 @@ describe("focused subagent view slash commands", () => {
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 	});
 
+	it.each(["/retry", "carry on"])("takes %s out of a draft that held returned asides on Ctrl+Enter", async text => {
+		const t = createFocused({ retry: vi.fn(async () => true) });
+		t.editor.setText("first aside");
+		t.editor.markReturned();
+		t.editor.setText(text);
+		await t.controller.handleFollowUp();
+		expect(t.view.retry).toHaveBeenCalledTimes(text === "/retry" ? 1 : 0);
+		expect(t.view.prompt).toHaveBeenCalledTimes(text === "/retry" ? 0 : 1);
+		expect(t.editor.text()).toBe("");
+	});
+
+	it("gives a focused Ctrl+Enter command back when it fails", async () => {
+		const t = createFocused({
+			retry: vi.fn(async () => {
+				throw new Error("retry failed");
+			}),
+		});
+		t.editor.setText("/retry");
+		await t.controller.handleFollowUp();
+		expect(t.ctx.showError).toHaveBeenCalledWith("retry failed");
+		expect(t.editor.text()).toBe("/retry");
+	});
+
 	it("copies the focused agent's last code block with /copy code", async () => {
 		const copy = spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
 		const codeMessage = (code: string) =>

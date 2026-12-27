@@ -10,6 +10,7 @@ import { legacyTextToRichText, shiftAudioAtoms, shiftImageAtoms } from "../../at
 import {
 	type ComposerDraft,
 	composerDraft,
+	draftReplacer,
 	type HeldDraft,
 	holdsDraft,
 	restoreDetachedDraft,
@@ -355,6 +356,8 @@ export class SelectorController {
 	#agentHub: AgentHubHandle | undefined;
 	/** A history picker waiting for its loading notice's frame. */
 	#historyPickerOpening: Promise<void> | undefined;
+	/** The asides the last rewind left behind the prompt it restored: the next one replaces that prompt alone. */
+	#behindPrompt: ReturnedAsides | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -803,14 +806,14 @@ export class SelectorController {
 		// A dock form note can hold focus; the pick belongs to it, not the composer.
 		const prompt = this.ctx.promptPasteTarget;
 		const focused = this.ctx.shell.focused();
-		const target =
-			prompt && focused && (focused === prompt.node || within(focused, prompt.node)) ? prompt : this.ctx.composer;
+		const inPrompt = prompt && focused && (focused === prompt.node || within(focused, prompt.node));
+		const replaceDraft = inPrompt ? (text: string) => prompt.setText(text) : draftReplacer(this.ctx.composer);
 		this.#showInEditorArea(done =>
 			HistorySearch({
 				source: historyStorage,
 				onSelect: text => {
 					done();
-					target.setText(text);
+					replaceDraft(text);
 				},
 				onCancel: done,
 				schedule: (run, ms) => {
@@ -1808,19 +1811,27 @@ export class SelectorController {
 			if (holdsDraft(composer, returned.held)) return returned.asides;
 			return composer.text().trim() ? [composerDraft(composer)] : [];
 		};
-		const earlier = left(options.returned);
+		// Sent and recalled, the same text holds no asides any more.
+		const behindPrompt = composer.holdsReturned ? this.#behindPrompt : undefined;
+		const returned = behindPrompt && holdsDraft(composer, behindPrompt.held) ? behindPrompt : options.returned;
+		const earlier = left(returned);
+		// An earlier stop returned some: keep all the composer holds, as an extension's branch does.
+		const keepsDraft = !returned && composer.holdsReturned;
 		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot;
 		// A run that only waits for background work goes on, yet its asides must not reach the branch moved to. The stop
 		// below would return them too, but into a draft that is then replaced, and drops those main has queued.
 		const stopped = stops || this.ctx.session.isRunActive ? this.ctx.returnAsides({ unrecorded: true }) : [];
-		let asides: readonly ComposerDraft[] = [
-			...earlier,
-			...stopped.map(({ draft, images }) => ({
-				richText: draft.richText ?? draft.text,
-				images,
-				links: draft.imageLinks,
-			})),
-		];
+		// Read after the stop, which puts what it returns in send order among those already back.
+		let asides: readonly ComposerDraft[] = keepsDraft
+			? [composerDraft(composer)]
+			: [
+					...earlier,
+					...stopped.map(({ draft, images }) => ({
+						richText: draft.richText ?? draft.text,
+						images,
+						links: draft.imageLinks,
+					})),
+				];
 		/** What the composer held once the stop had put a prompt that was never dispatched back in it. */
 		let dropped: HeldDraft | undefined;
 		let reopened = asides.length > 0 ? { asides, held: composerDraft(composer) } : undefined;
@@ -1841,6 +1852,7 @@ export class SelectorController {
 				restoreDetachedDraft(composer, aside.richText, aside.images, aside.links, aside.audios, aside.audioLinks);
 			if (turn !== "retry") restoreDetachedDraft(composer, rich, images, links);
 			composer.markReturned();
+			this.#behindPrompt = { asides: behind, held: composerDraft(composer) };
 		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
@@ -2012,6 +2024,7 @@ export class SelectorController {
 						later.audios,
 						later.audioLinks,
 					);
+					if (composer.holdsReturned) this.#behindPrompt = { asides: [later], held: composerDraft(composer) };
 				} else restorePrompt(restoredRich ?? [], restoredImages, undefined, left(reopened));
 			}
 			done();
