@@ -912,6 +912,14 @@ describe("property names shadowing Object.prototype", () => {
 	});
 });
 
+it("does not change the arguments it is given when it rebuilds a flattened path", () => {
+	const args = { list: [{ a: "1" }], "list[0]": { a: "2" }, "list[0].b": "3" };
+	const sent = structuredClone(args);
+	const item = open({ a: str, b: str }, []);
+	expect(run(open({ list: { type: "array", items: item } }), args)).toEqual({ list: [{ a: "2", b: "3" }] });
+	expect(args).toEqual(sent);
+});
+
 describe("spilledArgs", () => {
 	const unclosed = "</arg_key>\n<arg_key>dryRun</arg_key>\n<arg_value>true";
 	const spill = `${unclosed}</arg_value>`;

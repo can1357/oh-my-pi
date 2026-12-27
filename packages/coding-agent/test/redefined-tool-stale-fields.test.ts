@@ -263,6 +263,17 @@ describe("calls to a tool redefined during the session", () => {
 	});
 
 	// Strict providers make the model send every key the request declared, with null for "no value".
+	it("refuses a removed field in an item that a flattened key replaces", async () => {
+		const closed = { additionalProperties: false };
+		const list = (fields: Json) => object({ at: { type: "array", items: object(fields, [], closed) } }, [], closed);
+		const { call, runs } = await redefined(list({ x: text, y: text }), list({ x: text }));
+
+		const [result] = await call({ at: [{ x: "1", y: "2" }], "at[0]": { x: "3" } });
+
+		expect(result!.text).toContain('no longer has "at.y"');
+		expect(runs).toEqual([]);
+	});
+
 	it("refuses a call that sends a removed field as whitespace", async () => {
 		const closed = { additionalProperties: false };
 		const { call, runs } = await redefined(

@@ -338,6 +338,18 @@ describe("fields an MCP tool no longer has", () => {
 		}
 	});
 
+	it.each(["path", "file", "url", "title", "label"])(
+		"finds a removed field beside the object field %j sent as a line end",
+		async name => {
+			const fields = (rest: Json) => {
+				const inside = object({ force: text, ...rest }, [], closed);
+				return object({ [name]: inside, options: inside }, [], closed);
+			};
+			const args = { [name]: "\n", options: JSON.stringify({ gone: "1", force: "1" }) };
+			expect(await refusal(fields({ gone: text }), fields({}), args)).toEqual(naming("options.gone"));
+		},
+	);
+
 	it("refuses a field removed under a flattened key when all arguments are sent as text", async () => {
 		const args = JSON.stringify({ "at[0].y": "2" }) as unknown as Json;
 		expect(await refusal(tagged(point), tagged(pointX), args)).toEqual(naming("at.y"));

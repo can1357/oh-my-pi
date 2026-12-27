@@ -520,6 +520,12 @@ function tryParseJsonForTypes(
 	return { value, changed: false };
 }
 
+/** The array or object that argument repair reads from `text` where one of `types` is declared; undefined for none. */
+export function parseContainerText(text: string, types: ("array" | "object")[]): object | undefined {
+	const { value, changed } = tryParseJsonForTypes(text, types, undefined);
+	return changed && typeof value === "object" && value !== null ? value : undefined;
+}
+
 // ============================================================================
 // JSON Pointer Utilities (RFC 6901)
 // ============================================================================
@@ -1511,7 +1517,12 @@ function parseFlattenedPath(key: string): ParsedFlattenedPath | null {
  * partial state — the caller aborts the whole normalization on that) when an
  * existing node has a shape that contradicts the path.
  */
-function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathStep[], value: unknown): boolean {
+function buildFlattenedPath(
+	root: Record<string, unknown>,
+	steps: FlattenedPathStep[],
+	value: unknown,
+	cut: CutPairs,
+): boolean {
 	let node: unknown = root;
 	for (let i = 0; i < steps.length - 1; i++) {
 		const step = steps[i];
@@ -1559,6 +1570,7 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
 	if (last.kind === "prop") {
 		const obj = node as Record<string, unknown>;
 		if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return false;
+		if (cut && Object.hasOwn(obj, last.name!)) noteDiscardedArgs(obj[last.name!], cut);
 		Object.defineProperty(obj, last.name!, {
 			value,
 			writable: true,
@@ -1569,6 +1581,7 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
 		const arr = node;
 		if (!Array.isArray(arr)) return false;
 		while (arr.length <= last.index) arr.push(undefined);
+		noteDiscardedArgs(arr[last.index], cut);
 		arr[last.index] = value;
 	}
 	return true;
@@ -1578,23 +1591,30 @@ function buildFlattenedPath(root: Record<string, unknown>, steps: FlattenedPathS
  * Rebuild nested arrays/objects from LLM-emitted flattened property paths.
  * See https://github.com/can1357/oh-my-pi/issues/8886.
  */
-function normalizeFlattenedArrayProperties(value: unknown): { value: unknown; changed: boolean } {
+function normalizeFlattenedArrayProperties(value: unknown, cut: CutPairs): { value: unknown; changed: boolean } {
 	if (!isRecord(value)) return { value, changed: false };
 	const source = value as Record<string, unknown>;
 	const out: Record<string, unknown> = {};
 	let changed = false;
+	const cutBefore = cut?.length ?? 0;
 	for (const [key, entry] of Object.entries(source)) {
 		const parsed = parseFlattenedPath(key);
 		if (!parsed) {
 			// Preserve non-flattened sibling keys. A plain key colliding with an
 			// already-built path is ambiguous — bail to the safer failure path so
 			// genuine schema mistakes still surface.
-			if (Object.hasOwn(out, key)) return { value, changed: false };
+			if (Object.hasOwn(out, key)) {
+				if (cut) cut.length = cutBefore;
+				return { value, changed: false };
+			}
 			Object.defineProperty(out, key, { value: entry, writable: true, enumerable: true, configurable: true });
 			continue;
 		}
 		if (entry === undefined) continue;
-		if (!buildFlattenedPath(out, parsed.steps, entry)) return { value, changed: false };
+		if (!buildFlattenedPath(out, parsed.steps, entry, cut)) {
+			if (cut) cut.length = cutBefore;
+			return { value, changed: false };
+		}
 		changed = true;
 	}
 	if (!changed) return { value, changed: false };
@@ -2104,11 +2124,6 @@ export interface ValidateToolArgumentsOptions {
 	 * text that it drops, every `<arg_key>` counts, however malformed the rest is.
 	 */
 	spilledArgs?: SpilledArg[];
-	/**
-	 * Keep the line ends that repair trims from paths, URLs and titles, to compare what was sent rather than run it: a
-	 * value of only line ends would look empty.
-	 */
-	keepLineEnds?: boolean;
 }
 
 /**
@@ -2122,7 +2137,11 @@ export function validateToolArguments(
 	toolCall: ToolCall,
 	options: ValidateToolArgumentsOptions = {},
 ): ToolCall["arguments"] {
-	const originalArgs = toolCall.arguments;
+	let originalArgs = toolCall.arguments;
+	// Rebuilding a flattened path writes into the arrays and objects beside it, which are the caller's.
+	if (isRecord(originalArgs) && Object.keys(originalArgs).some(key => key.includes("["))) {
+		originalArgs = structuredCloneJSON(originalArgs);
+	}
 	if (originalArgs && typeof originalArgs === "object" && "__parseError" in originalArgs) {
 		const parseError = originalArgs.__parseError;
 		const truncatedRawJson = boundRawToolArguments(String(originalArgs.__rawJson ?? ""));
@@ -2168,24 +2187,14 @@ export function validateToolArguments(
 	// providers emit instead of real arrays (`questions[0].id`, ...). Runs
 	// after key unwrapping but before any schema pass so the validator sees the
 	// structurally correct payload.
-	const flattenedArgs = normalizeFlattenedArrayProperties(normalizedArgs);
+	const flattenedArgs = normalizeFlattenedArrayProperties(normalizedArgs, options.spilledArgs);
 	if (flattenedArgs.changed) {
 		normalizedArgs = flattenedArgs.value;
 		changed = true;
 	}
 
 	const cut: CutPairs = options.spilledArgs;
-	// Text inside content keeps its line ends, so all of it is handled as content.
-	const insideContent = options.keepLineEnds === true;
-	const initialNormalization = normalizeOptionalNullsForSchema(
-		json,
-		normalizedArgs,
-		true,
-		json,
-		insideContent,
-		false,
-		cut,
-	);
+	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs, true, json, false, false, cut);
 	if (initialNormalization.changed) {
 		normalizedArgs = initialNormalization.value;
 		changed = true;
@@ -2202,7 +2211,7 @@ export function validateToolArguments(
 	// a newline onto a short-identifier arg from stream artifacts; downstream
 	// tools then either fail to stat the target or annotate a "corrected
 	// from" hint the model misreads as tool corruption.
-	const identifierStringNormalization = normalizeIdentifierStringWhitespace(normalizedArgs, insideContent);
+	const identifierStringNormalization = normalizeIdentifierStringWhitespace(normalizedArgs);
 	if (identifierStringNormalization.changed) {
 		normalizedArgs = identifierStringNormalization.value;
 		changed = true;
@@ -2216,7 +2225,7 @@ export function validateToolArguments(
 		changed = true;
 	}
 
-	const identifierStringNormalizationAfterArray = normalizeIdentifierStringWhitespace(normalizedArgs, insideContent);
+	const identifierStringNormalizationAfterArray = normalizeIdentifierStringWhitespace(normalizedArgs);
 	if (identifierStringNormalizationAfterArray.changed) {
 		normalizedArgs = identifierStringNormalizationAfterArray.value;
 		changed = true;
@@ -2236,7 +2245,7 @@ export function validateToolArguments(
 	if (result.success) return result.value as ToolCall["arguments"];
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
-	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, insideContent, droppedRootKeys, cut);
+	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 	normalizedArgs = coercionOutcome.args;
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
@@ -2252,15 +2261,7 @@ export function validateToolArguments(
 		changed = true;
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
-			const healedOutcome = runCoercionPasses(
-				ctx,
-				normalizedArgs,
-				result,
-				true,
-				insideContent,
-				droppedRootKeys,
-				cut,
-			);
+			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 			normalizedArgs = healedOutcome.args;
 			result = healedOutcome.result;
 		}

@@ -5,7 +5,7 @@
  */
 import { type AgentTool, extractIntent } from "@oh-my-pi/pi-agent-core";
 import { type Tool, validateToolArguments } from "@oh-my-pi/pi-ai";
-import type { SpilledArg } from "@oh-my-pi/pi-ai/utils/validation";
+import { parseContainerText, type SpilledArg } from "@oh-my-pi/pi-ai/utils/validation";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -62,17 +62,6 @@ function isPlaceholder(value: unknown): boolean {
  */
 type Removed = Map<string, Removed | undefined> | [items: Removed];
 
-/** `now` with only the way to what it lost, so repair by it neither drops nor renames a field. */
-function containersOf(now: Schema, removed: Removed): Schema {
-	const { type = "object" } = now;
-	if (Array.isArray(removed)) return { type, items: containersOf(now.items as Schema, removed[0]) };
-	const fields: [string, Schema][] = [];
-	for (const [name, inside] of removed) {
-		if (inside) fields.push([name, containersOf((now.properties as Schema)[name] as Schema, inside)]);
-	}
-	return { type, properties: Object.fromEntries(fields) };
-}
-
 const callOf = (tool: Tool, args: unknown) => ({
 	type: "toolCall" as const,
 	id: "",
@@ -110,20 +99,6 @@ function sentBy(tool: AgentTool, args: unknown): Sent {
 }
 
 /**
- * `args` in the shape argument repair gives them, with every field and its line ends kept; `containers` is from
- * {@link containersOf}.
- */
-function repaired(containers: Schema, args: unknown): unknown {
-	const tool = { name: "", description: "", parameters: containers };
-	try {
-		return validateToolArguments(tool, callOf(tool, args), { keepLineEnds: true });
-	} catch {
-		// A container of the wrong type: the call fails its own validation too.
-		return args;
-	}
-}
-
-/**
  * Adds to `removed` the fields that `shown` declares and `now` neither declares nor requires; undefined when there are
  * none. Comparing the definitions once keeps the check of a value independent of their size and number.
  */
@@ -150,130 +125,93 @@ function addRemoved(removed: Removed | undefined, shown: unknown, now: unknown, 
 	return fields.size > 0 ? fields : undefined;
 }
 
-/** Adds to `found` the path of each field in `removed` that is sent in `value`, which was repaired by `schema`. */
-function findRemoved(value: unknown, removed: Removed, schema: Schema, found: Set<string>, path = ""): void {
-	if (Array.isArray(removed)) {
-		if (!Array.isArray(value)) return;
-		for (const item of value) findRemoved(item, removed[0], schema.items as Schema, found, path);
-		return;
-	}
-	if (!isRecord(value)) return;
-	for (const name in value) {
-		if (isPlaceholder(value[name])) continue;
-		if (removed.has(name)) {
-			const inside = removed.get(name);
-			const field = (schema.properties as Record<string, Schema>)[name]!;
-			if (inside) findRemoved(value[name], inside, field, found, `${path}${name}.`);
-			else found.add(path + name);
-		} else if (name.startsWith('"')) {
-			// Repair leaves a name quoted when the field it leads to is also sent.
-			const lost = lostAt(name, removed, schema);
-			if (lost) findLost(value[name], lost, found, path);
-		}
-	}
-}
-
-/** Adds to `found` the path of each lost field that `value` sends, where its name leads to `lost` but repair did not. */
-function findLost(value: unknown, { path, inside, schema }: Lost, found: Set<string>, parent = ""): void {
-	if (!inside) {
-		found.add(parent + path);
-		return;
-	}
-	const form = repaired({ type: "object", properties: { value: schema } }, { value }) as Schema;
-	findRemoved(form.value, inside, schema, found, `${parent}${path}.`);
-}
-
-/** Adds to `found` the path of every field in `removed`. */
-function addPaths(removed: Removed, found: Set<string>, path: string): void {
-	if (Array.isArray(removed)) return addPaths(removed[0], found, path);
-	for (const [name, inside] of removed) {
-		if (inside) addPaths(inside, found, `${path}${name}.`);
-		else found.add(path + name);
-	}
-}
-
 /** A name that argument repair reads as a path if it has an index, such as `edits[0].old`. */
 const NAME_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*$/;
 
-/** `name` without the JSON quotes that models put around a key, once or more. */
-function unquoted(name: string): string {
+/** The steps to the field that a sent key names, `[` for an index: models also send a key quoted or as a path. */
+function stepsOf(name: string, declared: object): string[] {
 	let key = name;
 	try {
 		while (key.startsWith('"')) key = String(JSON.parse(key));
 	} catch {
 		// What is left is not quoted.
 	}
-	return key;
-}
-
-/** A lost field, or one that lost something `inside`, with the schema to repair it by. */
-interface Lost {
-	path: string;
-	inside?: Removed;
-	schema: Schema;
-}
-
-/**
- * The field in `removed` that a quoted or indexed name leads to; undefined when it leads to none. The name is read as
- * argument repair reads it, but without building the arrays it goes through, which can be as long as its indexes say.
- */
-function lostAt(name: string, removed: Removed, containers: Schema): Lost | undefined {
-	const key = unquoted(name);
-	const steps = key.includes("[") && NAME_PATH.test(key) ? key.match(/\[|[A-Za-z_$][\w$]*/g)! : [key];
-	const path: string[] = [];
-	let inside: Removed | undefined = removed;
-	let schema = containers;
-	for (const step of steps) {
-		if (step === "[" && !Array.isArray(inside)) return undefined;
-		// A name in place of an index is that of a lone item.
-		if (Array.isArray(inside)) {
-			inside = inside[0];
-			schema = schema.items as Schema;
-			if (step === "[") continue;
-		}
-		if (!(inside instanceof Map) || !inside.has(step)) return undefined;
-		path.push(step);
-		inside = inside.get(step);
-		if (!inside) break;
-		schema = (schema.properties as Record<string, Schema>)[step]!;
-	}
-	return { path: path.join("."), inside, schema };
+	const isPath = key.includes("[") && !Object.hasOwn(declared, key) && NAME_PATH.test(key);
+	return isPath ? key.match(/\[|[A-Za-z_$][\w$]*/g)! : [key];
 }
 
 /**
  * How much text of spilled arguments is read for what a field lost inside, and what each counts beyond its own length.
- * Repair of broken JSON is slow, and text with more than this is hostile or broken.
+ * Reading broken JSON is slow, and text with more than this is hostile or broken.
  */
 const MAX_SPILLED_TEXT = 200_000;
 const SPILLED_READ_COST = 400;
 
-/** The path of each field in `removed`, which `now` lost, that a call sends. */
-function removedFrom({ args, spilled }: Sent, now: Schema, removed: Removed): Set<string> {
-	const found = new Set<string>();
-	const containers = containersOf(now, removed);
-	const form = repaired(containers, args);
-	findRemoved(form, removed, containers, found);
-	// Repair leaves indexed names alone, or replaces what one holds, when another argument leads to the same place.
-	const declared = declaredBy(now) as Schema;
-	const root = isRecord(args) ? args : isRecord(form) ? form : {};
-	for (const name in root) {
-		if (!name.includes("[") || Object.hasOwn(declared, unquoted(name))) continue;
-		const value = root[name];
-		const lost = isPlaceholder(value) ? undefined : lostAt(name, removed, containers);
-		if (lost) findLost(value, lost, found);
-	}
-	// Each spilled argument is checked on its own, as a name can occur twice, once empty.
-	let budget = MAX_SPILLED_TEXT;
-	for (const [name, value] of spilled) {
-		const lost = lostAt(name, removed, containers);
-		if (!lost) continue;
-		if (lost.inside) budget -= value.length + SPILLED_READ_COST;
-		// What is not read may hold any of them.
-		if (lost.inside && budget < 0) addPaths(lost.inside, found, `${lost.path}.`);
-		else findLost(value, lost, found);
-	}
+/**
+ * The copies of each field in `removed`, which `now` lost, that a call sends: by path, whether each has a value.
+ *
+ * The arguments are read as they were sent, each key and text in every way that argument repair can read it. They are
+ * not repaired first: repair drops, renames, trims, merges and rejects, and any of these can hide a field.
+ */
+function removedIn({ args, spilled, validated }: Sent, now: Schema, removed: Removed): Map<string, boolean[]> {
+	const found = new Map<string, boolean[]>();
+	// A call that is not valid does not run, so its own text needs no full reading either.
+	let budget = validated === undefined ? MAX_SPILLED_TEXT : Number.POSITIVE_INFINITY;
+	const add = (path: string, hasValue: boolean) => {
+		const copies = found.get(path);
+		if (copies) copies.push(hasValue);
+		else found.set(path, [hasValue]);
+	};
+	/** Reads `value`, sent for a field that lost `lost` inside, or was lost itself. */
+	const read = (value: unknown, lost: Removed | undefined, schema: unknown, path: string): void => {
+		if (!lost) return add(path, !isPlaceholder(value));
+		const isList = Array.isArray(lost);
+		let sent = value;
+		if (typeof value === "string") {
+			budget -= value.length + SPILLED_READ_COST;
+			// What is not read may hold any of them.
+			if (budget < 0) return addAll(lost, path);
+			sent = parseContainerText(value, isList ? ["array", "object"] : ["object"]);
+		}
+		if (isList) {
+			// A lone item can stand for the list.
+			for (const item of Array.isArray(sent) ? sent : [sent]) read(item, lost[0], (schema as Schema).items, path);
+		} else if (isRecord(sent)) {
+			for (const name in sent) readField(name, sent[name], lost, schema as Schema, path);
+		}
+	};
+	const readField = (name: string, value: unknown, within: Removed, schema: Schema, parent: string): void => {
+		let lost: Removed | undefined = within;
+		let field: unknown = schema;
+		let path = parent;
+		for (const step of stepsOf(name, (schema.properties as Schema | undefined) ?? {})) {
+			if (Array.isArray(lost)) {
+				lost = lost[0];
+				field = (field as Schema).items;
+				if (step === "[") continue;
+			}
+			if (!(lost instanceof Map) || !lost.has(step)) return;
+			path = path ? `${path}.${step}` : step;
+			lost = lost.get(step);
+			if (!lost) break;
+			field = ((field as Schema).properties as Schema)[step];
+		}
+		read(value, lost, field, path);
+	};
+	const addAll = (lost: Removed | undefined, path: string): void => {
+		if (!lost) add(path, true);
+		else if (Array.isArray(lost)) addAll(lost[0], path);
+		else for (const [name, inside] of lost) addAll(inside, path ? `${path}.${name}` : name);
+	};
+	read(args, removed, now, "");
+	budget = MAX_SPILLED_TEXT;
+	for (const [name, value] of spilled) readField(name, value, removed, now, "");
 	return found;
 }
+
+/** The paths of the fields of which any copy has a value. */
+const sentPaths = (found: Map<string, boolean[]>): string[] =>
+	[...found.keys()].filter(path => found.get(path)!.includes(true));
 
 const withFields = (names: string[]): Schema => ({ properties: Object.fromEntries(names.map(name => [name, {}])) });
 
@@ -346,13 +284,13 @@ export function staleCallRefusal(
 	if (!removedNow && !removedBefore) return undefined;
 	// The harness's own intent is no argument, so what its text quotes was not sent.
 	let sent = sentBy(validatedBy, isRecord(args) ? extractIntent(args, validatedBy).strippedArgs : args);
-	if (sent.validated === undefined) {
+	if (sent.validated === undefined && isRecord(args) && Object.hasOwn(args, INTENT_FIELD)) {
 		// Cursor calls are validated with the intent, and may be valid only by arguments that ran into it.
 		const withIntent = sentBy(validatedBy, args);
 		if (withIntent.validated !== undefined) sent = withIntent;
 	}
-	const stale = now && removedNow && removedFrom(sent, now, removedNow);
-	if (now && stale?.size) {
+	const stale = now && removedNow ? sentPaths(removedIn(sent, now, removedNow)) : [];
+	if (now && stale.length > 0) {
 		const required = [now.required ?? []].flat();
 		const listed = [...new Set([...Object.keys(declaredBy(now) as Schema), ...required])]
 			.map(name => (required.includes(name) ? `${name} (required)` : name))
@@ -360,16 +298,10 @@ export function staleCallRefusal(
 		return `${refusalOf(tool.name)} during this session, and it no longer has ${quoted(stale)}.${listed ? EXPECTED + listed : " It takes no parameters."}`;
 	}
 	if (!replaced || !removedBefore || replaced === now) return undefined;
-	// An open definition keeps the fields it does not declare, so they still reach the server. One of only line ends
-	// arrives trimmed, as it does when it is declared.
-	let running = sent.validated;
-	try {
-		running = validateToolArguments(validatedBy, callOf(validatedBy, sent.args), { keepLineEnds: true });
-	} catch {
-		// Valid only once trimmed, or not at all.
-	}
-	const kept = removedFrom({ args: running, spilled: [] }, replaced, removedBefore);
-	const lost = [...removedFrom(sent, replaced, removedBefore)].filter(path => !kept.has(path));
+	// An open definition keeps the fields it does not declare, so they still reach the server.
+	const kept = removedIn({ args: sent.validated, spilled: [], validated: sent.validated }, replaced, removedBefore);
+	const copies = removedIn(sent, replaced, removedBefore);
+	const lost = sentPaths(copies).filter(path => copies.get(path)!.length > (kept.get(path)?.length ?? 0));
 	if (lost.length === 0) return undefined;
 	return `${refusalOf(tool.name)} while it was being called, and it would have run without ${quoted(lost)}. Call it again.`;
 }
