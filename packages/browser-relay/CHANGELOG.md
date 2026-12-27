@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The side panel's working row and Stop button no longer disappear while a joined omp session waits for background work ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
