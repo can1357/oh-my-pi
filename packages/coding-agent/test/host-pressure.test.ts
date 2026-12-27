@@ -104,6 +104,7 @@ describe("host pressure", () => {
 			{ diskTotalBytes: 8 * GIB, diskFreeBytes: 0.5 * GIB },
 			["a nearly full disk"],
 		],
+		["a small disk that is almost empty", { diskTotalBytes: 0.5 * GIB, diskFreeBytes: 0.49 * GIB }, []],
 	])("names strain only when the host is short of the resource: %s", (_state, change, strain) => {
 		expect(hostStrain({ ...healthy, ...change })).toEqual(strain);
 	});

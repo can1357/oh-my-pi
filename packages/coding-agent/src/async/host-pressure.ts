@@ -61,8 +61,10 @@ const SWAP_MEMORY_SOME_STRAIN = 5;
 const DISK_FREE_STRAIN = 0.05;
 /** Free disk bytes at or above which the disk is not nearly full, however small the share. */
 const DISK_FREE_ENOUGH_BYTES = 10 * GIB;
-/** Free disk bytes below which the disk is nearly full, whatever its size. */
+/** Free disk bytes below which a larger share, {@link DISK_FREE_SMALL_STRAIN}, already counts as nearly full. */
 const DISK_FREE_MIN_BYTES = GIB;
+/** Share of disk free below which a disk with under {@link DISK_FREE_MIN_BYTES} free is nearly full; a small empty one is not. */
+const DISK_FREE_SMALL_STRAIN = 0.2;
 /** `cpu.some` avg10 (%) at or above which the CPU is saturated. */
 const CPU_SOME_STRAIN = 80;
 /** `io.full` avg10 (%) at or above which tasks are stalled on I/O. */
@@ -187,7 +189,8 @@ export function hostStrain(pressure: HostPressure): string[] {
 	}
 	if (
 		pressure.diskTotalBytes > 0 &&
-		(pressure.diskFreeBytes < DISK_FREE_MIN_BYTES ||
+		((pressure.diskFreeBytes < DISK_FREE_MIN_BYTES &&
+			pressure.diskFreeBytes < pressure.diskTotalBytes * DISK_FREE_SMALL_STRAIN) ||
 			(pressure.diskFreeBytes < DISK_FREE_ENOUGH_BYTES &&
 				pressure.diskFreeBytes < pressure.diskTotalBytes * DISK_FREE_STRAIN))
 	) {

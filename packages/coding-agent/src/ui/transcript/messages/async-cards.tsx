@@ -392,7 +392,8 @@ export function processWatchRows(details: ProcessWatchNotice | undefined): Statu
 	for (const job of details?.jobs ?? []) {
 		const { label, tone, symbol } = PROCESS_WATCH_VERDICTS[job.verdict];
 		const age = `running ${formatDuration(job.ageMs)}`;
-		const quiet = job.quietMs === undefined ? undefined : `quiet ${formatDuration(job.quietMs)}`;
+		const unseen = job.silent ? "no output seen" : undefined;
+		const quiet = job.quietMs === undefined ? unseen : `quiet ${formatDuration(job.quietMs)}`;
 		rows.push({
 			parts: [
 				{ text: `${symbols.symbol(symbol)} ${label}`, color: tone === "info" ? "accent" : tone },

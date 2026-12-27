@@ -106,7 +106,7 @@ describe("ProcessWatch", () => {
 	let watch: ProcessWatch;
 	let settings: Settings;
 
-	function start(overrides: Record<string, unknown> = {}, host?: HostPressure): void {
+	function start(overrides: Record<string, unknown> = {}, host?: HostPressure | Promise<HostPressure>): void {
 		settings = Settings.isolated({ "async.processWatch.enabled": true, ...overrides });
 		queue = new YieldQueue({
 			isStreaming: () => true,
@@ -388,6 +388,29 @@ describe("ProcessWatch", () => {
 		expect(drain(queue)).toHaveLength(0);
 	});
 
+	it("asks the judge without the reads that hang, such as a disk check on a dead network mount", async () => {
+		const never = Promise.withResolvers<never>().promise;
+		const hung: PipeStreams = {
+			list: () => [],
+			scan: () => never,
+			read: () => null,
+			readLines: () => never,
+		};
+		jobs = [
+			job("bg1", "sleep 1000"),
+			{ ...job("bg2", "make > /mnt/dead/log &"), outputs: runJobOutputs(undefined, hung) },
+		];
+		judge.answer = () => ({ stalled: 1 });
+		start({}, never);
+
+		await advance(30);
+		expect(judge.requests).toHaveLength(0);
+		await advance(5);
+		expect(judge.requests).toHaveLength(1);
+		expect(judge.requests[0]!.state).not.toHaveProperty("host");
+		expect(drain(queue)[0]!.details?.jobs).toHaveLength(2);
+	});
+
 	it("bounds a look whose judge never answers and keeps looking on schedule", async () => {
 		jobs = [job("bg1", "sleep 1000")];
 		judge.hang = true;
@@ -452,15 +475,24 @@ describe("ProcessWatch", () => {
 		expect(drain(queue)[0]!.content).toContain("port in use");
 	});
 
-	it("counts a job whose output streams hold nothing as quiet since it started", async () => {
-		jobs = [{ ...job("bg1", "./wait-for-lock.sh &"), outputs: runJobOutputs(new LineJournal(), undefined) }];
+	it("says only that no output was seen for a job that may write where omp cannot see", async () => {
+		// omp taps no `local://` redirect, so the job's own empty output is all it sees.
+		jobs = [{ ...job("bg1", "make > local://build.log &"), outputs: runJobOutputs(new LineJournal(), undefined) }];
 		judge.answer = () => ({ stalled: 1 });
 		start();
 
 		await advance(30);
-		expect(judge.requests[0]!.questions.p0!.instructions).toContain("nothing new written for 30.0s");
-		expect(judge.requests[0]!.state).toMatchObject({ processes: [{ running_for: "30.0s", quiet_for: "30.0s" }] });
-		expect(drain(queue)[0]!.details?.jobs[0]?.quietMs).toBe(30_000);
+		const [request] = judge.requests;
+		expect(request!.questions.p0!.instructions).toContain("no output seen in the streams omp captures");
+		expect(request!.state).toMatchObject({ processes: [{ output: "none seen in the streams omp captures" }] });
+		const { content, details } = drain(queue)[0]!;
+		expect(details?.jobs[0]).toMatchObject({ silent: true });
+		expect(content).toContain("no output seen in the streams omp captures");
+		for (const text of [JSON.stringify(request), content]) {
+			expect(text).not.toContain("quiet_for");
+			expect(text).not.toContain("nothing new written");
+		}
+		expect(content).not.toContain("written nothing");
 	});
 
 	it("claims no quiet time for a job whose output it cannot see", async () => {

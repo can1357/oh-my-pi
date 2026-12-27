@@ -38,6 +38,7 @@ import {
 	sanitizeText,
 	truncate,
 	untilAborted,
+	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import questionFile from "../prompts/judge/process-watch.json" with { type: "json" };
@@ -77,6 +78,8 @@ const DUE_SLACK = 0.1;
  * settles. A look that runs out is aborted and the next comes on schedule.
  */
 const LOOK_TIMEOUT_MS = 30_000;
+/** Deadline for the reads of one look, so one that hangs (a dead network mount) leaves the judge its time. */
+const READ_TIMEOUT_MS = 5_000;
 /** Aborts the look in flight when the setting is turned off. */
 const TURNED_OFF = new Error("the process watch was turned off");
 
@@ -142,6 +145,8 @@ interface ShownJob {
 	intent?: string;
 	ageMs: number;
 	quietMs?: number;
+	/** The streams omp captures hold nothing; the job may still write where omp cannot see. */
+	silent?: boolean;
 	lastOutput?: string;
 }
 
@@ -275,10 +280,12 @@ export class ProcessWatch {
 	}
 
 	async #check(jobs: readonly AsyncJob[], signal: AbortSignal): Promise<void> {
-		// Read inside the look's deadline; a failed read only leaves that part out.
+		// A read that fails or hangs only leaves its part out.
+		const read = <T>(part: Promise<T>): Promise<T | undefined> =>
+			withTimeout(part, READ_TIMEOUT_MS, "process-watch read timed out", signal).catch(() => undefined);
 		const [pressure, outputs] = await Promise.all([
-			this.#host.hostPressure ? untilAborted(signal, this.#host.hostPressure()).catch(() => undefined) : undefined,
-			Promise.all(jobs.map(job => untilAborted(signal, readStreams(job)).catch(() => undefined))),
+			this.#host.hostPressure ? read(this.#host.hostPressure()) : undefined,
+			Promise.all(jobs.map(job => read(readStreams(job)))),
 		]);
 		if (signal.aborted) return;
 		const now = Date.now();
@@ -291,6 +298,7 @@ export class ProcessWatch {
 				id: entry.id,
 				age: formatDuration(entry.ageMs),
 				quiet: entry.quietMs === undefined ? undefined : formatDuration(entry.quietMs),
+				silent: entry.silent,
 			});
 		}
 		const state = {
@@ -302,6 +310,7 @@ export class ProcessWatch {
 				...(entry.intent ? { intent: entry.intent } : {}),
 				running_for: formatDuration(entry.ageMs),
 				...(entry.quietMs === undefined ? {} : { quiet_for: formatDuration(entry.quietMs) }),
+				...(entry.silent ? { output: "none seen in the streams omp captures" } : {}),
 				...(entry.lastOutput ? { last_output: entry.lastOutput } : {}),
 			})),
 		};
@@ -338,6 +347,7 @@ export class ProcessWatch {
 						command: entry.command,
 						ageMs: entry.ageMs,
 						...(entry.quietMs === undefined ? {} : { quietMs: entry.quietMs }),
+						...(entry.silent ? { silent: true } : {}),
 						...(entry.lastOutput ? { lastOutput: entry.lastOutput } : {}),
 						verdict: worst(answer),
 					},
@@ -399,16 +409,18 @@ function describe(
 	const lastOutput = output && lastLines(output, mask);
 	// A job can write to a file or pipe long after its last progress, and the other way round.
 	const lastOutputAt =
-		streams?.modified === undefined
-			? (job.lastProgressAt ?? (streams?.empty ? startedAt(job) : undefined))
-			: Math.max(streams.modified, job.lastProgressAt ?? 0);
+		streams?.modified === undefined ? job.lastProgressAt : Math.max(streams.modified, job.lastProgressAt ?? 0);
 	return {
 		job,
 		id: mask(job.id),
 		command,
 		...(job.intent ? { intent: mask(job.intent) } : {}),
 		ageMs: Math.max(0, now - startedAt(job)),
-		...(lastOutputAt === undefined ? {} : { quietMs: Math.max(0, now - lastOutputAt) }),
+		...(lastOutputAt === undefined
+			? streams?.empty
+				? { silent: true }
+				: {}
+			: { quietMs: Math.max(0, now - lastOutputAt) }),
 		...(lastOutput ? { lastOutput } : {}),
 	};
 }
@@ -518,6 +530,7 @@ function buildMessage(
 			command: escapeHarnessTags(job.command),
 			age: formatDuration(job.ageMs),
 			quiet: job.quietMs === undefined ? undefined : formatDuration(job.quietMs),
+			silent: job.silent,
 			lastOutput: job.lastOutput === undefined ? undefined : escapeHarnessTags(job.lastOutput),
 			[job.verdict]: true,
 		})),

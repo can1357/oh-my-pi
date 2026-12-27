@@ -472,6 +472,8 @@ export interface ProcessWatchFlag {
 	ageMs: number;
 	/** Time since the job last reported something new. */
 	quietMs?: number;
+	/** No output seen in the streams omp captures; it may still write where omp cannot see. */
+	silent?: boolean;
 	/** Its last output lines, newline-joined. */
 	lastOutput?: string;
 	verdict: "stalled" | "failing" | "ready";

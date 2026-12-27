@@ -94,7 +94,8 @@ packages/coding-agent/src/prompts/system/process-watch-notice.md
 The background-job process watch, its judge question and its notice are ported
 from src/intern/process_watch.py of Intern (https://github.com/nace-ai/intern,
 commit e1bbd096f97d434b22851d525ea0cf9e029107d1), used under the Apache License
-2.0.
+2.0. That repository is not public at the moment; the same commit can be read at
+https://github.com/yuktaablitz/intern.
 
 Copyright Nace AI. That commit names Nace AI as its author (pyproject.toml,
 CITATION.cff) and has no other copyright line and no NOTICE file.
