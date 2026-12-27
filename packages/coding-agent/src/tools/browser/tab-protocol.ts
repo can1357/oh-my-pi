@@ -174,7 +174,18 @@ export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunEr
 
 export type WorkerInbound =
 	| { type: "init"; payload: WorkerInitPayload }
-	| { type: "run"; id: string; name: string; code: string; timeoutMs: number; session: SessionSnapshot }
+	| {
+			type: "run";
+			id: string;
+			name: string;
+			code: string;
+			timeoutMs: number;
+			/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
+			replyBy?: number;
+			session: SessionSnapshot;
+			/** Let the actions before the run land first, as `tab.observe()` does. */
+			settle?: boolean;
+	  }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */
