@@ -10,6 +10,7 @@
 
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- Added `ImageGenerationRequest.reasoning`, a thinking effort for image models with a reasoning ladder: Gemini image models send it as `generationConfig.thinkingConfig.thinkingLevel`, and an effort outside the model's ladder is omitted ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -32,6 +33,7 @@
 - Fixed DeepSeek models on Stencil rejecting every request with HTTP 400 when an extension or MCP tool's parameters are a root `anyOf`/`oneOf` of objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278))
 - Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `omp usage clients` counting a continuously active client's older requests in a recent window ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Gemini image generation leaving thinking tokens out of its usage: Google bills them as output, so they now count toward output and total tokens and are reported as reasoning tokens, as for chat ([#20881](https://github.com/can1357/oh-my-pi/pull/20881) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
 
