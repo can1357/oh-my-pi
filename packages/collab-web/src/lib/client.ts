@@ -741,9 +741,15 @@ export class GuestClient {
 			activeTools: this.#activeTools,
 			working: this.#working,
 			loopActive: this.#loopActive,
-			// Between two loops, and while a retry backs off, the host still reports itself streaming or retrying.
+			// Between two loops, and while a retry backs off or the context is compacted, the host still reports itself
+			// streaming, retrying or compacting.
 			awaitingWork:
-				this.#working && !this.#loopActive && state !== null && !state.isStreaming && state.isRetrying !== true,
+				this.#working &&
+				!this.#loopActive &&
+				state !== null &&
+				!state.isStreaming &&
+				state.isRetrying !== true &&
+				state.isCompacting !== true,
 			readOnly: this.#readOnly,
 			uiRequest: this.#uiRequest,
 			notices: this.#notices,

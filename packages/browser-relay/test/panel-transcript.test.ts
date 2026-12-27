@@ -221,8 +221,10 @@ it("names the wait for background work only while no turn runs or is about to", 
 		client.applyFrameForTest({ t: "event", event: { type: "agent_start" } });
 		expect(labels()).toEqual(["Thinking", "Thinking"]);
 		client.applyFrameForTest({ t: "event", event: { type: "agent_end", isTerminal: false } });
-		client.applyFrameForTest({ t: "state", state: { ...waiting, isRetrying: true } });
-		expect(labels()).toEqual(["Thinking", "Thinking"]);
+		for (const busy of [{ isRetrying: true }, { isCompacting: true }]) {
+			client.applyFrameForTest({ t: "state", state: { ...waiting, ...busy } });
+			expect(labels()).toEqual(["Thinking", "Thinking"]);
+		}
 	} finally {
 		client.close();
 	}
