@@ -5,6 +5,7 @@
  */
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { validateToolArguments } from "@oh-my-pi/pi-ai";
+import type { SpilledArg } from "@oh-my-pi/pi-ai/utils/validation";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -72,18 +73,21 @@ const callOf = (tool: AgentTool, args: unknown) => ({
 });
 
 /**
- * `args`, and also what validation by `tool` recovers from one of them that swallowed the ones after it. Only that
- * validation tells such an argument from one whose text just looks like it. `validated` is what `tool` runs with.
+ * `args`, and also each argument that validation by `tool` finds in the text of another one, on its own because a name
+ * can occur twice, once empty. Only that validation tells such an argument from text that just looks like it.
+ * `validated` is what `tool` runs with.
  */
 function sentForms(tool: AgentTool, args: unknown): { forms: unknown[]; validated?: unknown } {
-	const forms = [args];
+	const spilledArgs: SpilledArg[] = [];
+	let validated: unknown;
 	try {
-		const validated = validateToolArguments(tool, callOf(tool, args), { onArgSpillHealed: form => forms.push(form) });
-		return { forms, validated };
+		validated = validateToolArguments(tool, callOf(tool, args), { spilledArgs });
 	} catch {
 		// The call's own validation reports this.
-		return { forms };
 	}
+	// An argument whose value cannot be read was still sent: any value that is not a placeholder says so.
+	const forms = [args, ...spilledArgs.map(([name, value = "?"]) => ({ [name]: value }))];
+	return { forms, validated };
 }
 
 /** `args` in the shape argument repair gives them, with every field kept. */

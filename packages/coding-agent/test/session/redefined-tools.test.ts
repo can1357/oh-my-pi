@@ -100,6 +100,10 @@ describe("fields an MCP tool no longer has", () => {
 	const spill = (name: string, value: string) => ({
 		a: `1</arg_key>\n<arg_key>${name}</arg_key>\n<arg_value>${value}</arg_value>\n<arg_key>n</arg_key>\n<arg_value>3</arg_value>`,
 	});
+	const pair = (name: string, value: string) => `\n<arg_key>${name}</arg_key>\n<arg_value>${value}</arg_value>`;
+	const opts = object({ list: list(text) });
+	/** `opts` as JSON text whose list swallowed `b`. */
+	const optsWithB = JSON.stringify({ list: '["1"]</arg_key>\n<arg_key>b</arg_key>\n<arg_value>true' });
 	it.each<[string, Json, Json, Json, string]>([
 		["an object sent as text", at(point), at(pointX), { at: JSON.stringify(sent.at) }, "at.y"],
 		["an array sent as text", at(list(point)), at(list(pointX)), { at: JSON.stringify([sent.at]) }, "at.y"],
@@ -131,6 +135,64 @@ describe("fields an MCP tool no longer has", () => {
 			"at.y",
 		],
 		[
+			"a list in an object spilled into another argument",
+			spillable({ opts, b: text }),
+			spillable({ opts }),
+			spill("opts", optsWithB),
+			"b",
+		],
+		[
+			"a list in an object cut off after another list",
+			object({ at: list(text), opts, b: text }),
+			object({ at: list(text), opts }),
+			{ at: `["1"]${pair("opts", optsWithB)}` },
+			"b",
+		],
+		...(
+			[
+				["next to a bracketed name", `${pair("b", "1")}${pair("page[size]", "10")}`],
+				["before other text", `${pair("b", "1")}</tool_call></tool_call> }`],
+				["after other text", ` and more, ${pair("b", "1")}`],
+				["without a closing tag", "<arg_key>b\n<arg_value>1"],
+				["without a readable value", "<arg_key>b</arg_key>\n<arg_val"],
+				["in an object of any shape", pair("any", optsWithB)],
+			] as const
+		).map(([name, cutOff]): [string, Json, Json, Json, string] => [
+			`a list, ${name}`,
+			object({ at: list(text), any: { anyOf: [opts, text] }, "page[size]": text, b: text }),
+			object({ at: list(text), any: { anyOf: [opts, text] }, "page[size]": text }),
+			{ at: `["1"]${cutOff}` },
+			"b",
+		]),
+		[
+			"an undeclared field",
+			object({ a: text, b: text }, [], closed),
+			object({ a: text }, [], closed),
+			{ a: "1", other: `x${pair("b", "1")}` },
+			"b",
+		],
+		[
+			"a list, when an empty copy follows",
+			object({ at: list(text), b: text }),
+			object({ at: list(text) }),
+			{ at: `["1"]${pair("b", "true")}${pair("b", "")}` },
+			"b",
+		],
+		[
+			"a list, when it is also sent empty on its own",
+			object({ at: list(text), b: text }),
+			object({ at: list(text) }),
+			{ at: `["1"]${pair("b", "true")}`, b: "" },
+			"b",
+		],
+		[
+			"pairs spilled into another argument, when an empty copy comes first",
+			spillable({ b: text }),
+			spillable({}),
+			{ a: `1${pair("b", "")}${pair("b", "true")}${pair("n", "3")}` },
+			"b",
+		],
+		[
 			"an object sent as text beside an invalid value",
 			object({ at: point, n: list(text) }),
 			object({ at: pointX, n: list(text), m: { type: "integer" } }),
@@ -157,6 +219,18 @@ describe("fields an MCP tool no longer has", () => {
 		["a nested object with empty properties", at(point), at(object({}, [], closed)), sent],
 		["a field that is only required", ab, { ...a, required: ["b"] }, sentAb],
 		["a field no definition had", ab, a, { a: "1", c: "2" }],
+		[
+			"text cut off after a list that names no removed field",
+			object({ at: list(text), b: text }),
+			object({ at: list(text) }),
+			{ at: `["1"] b: 1 ${pair("x y", "b")}${pair("b", "")}<arg_key>bb</arg_key>` },
+		],
+		[
+			"tags that are the list's own text",
+			object({ at: list(text), b: text }),
+			object({ at: list(text) }),
+			{ at: `${JSON.stringify([pair("b", "1")])} x` },
+		],
 		[
 			"tag-like text in a value that is valid as sent",
 			spillable({ b: text }),

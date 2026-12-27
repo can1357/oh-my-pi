@@ -397,8 +397,8 @@ function tryHealMalformedJson(value: string): unknown | undefined {
 
 const MAX_NESTED_JSON_STRING_PARSE_DEPTH = 3;
 
-/** Collects the arguments that repair cuts off the value they ran into; undefined when no one asked for them. */
-type CutPairs = [string, string][] | undefined;
+/** Collects the arguments that ran into another one (see `spilledArgs`); undefined when no one asked for them. */
+type CutPairs = SpilledArg[] | undefined;
 
 function acceptParsedJsonForTypes(
 	parsed: unknown,
@@ -503,8 +503,7 @@ function tryParseJsonForTypes(
 			if (leading !== undefined) {
 				const accepted = acceptParsedJsonForTypes(leading, trimmed, expectedTypes, cut, depth);
 				if (accepted.changed) {
-					// The only place where repair discards text: note the arguments that were in it.
-					if (cut) cut.push(...(splitSpilledValue(trimmed, end)?.pairs ?? []));
+					noteDiscardedArgs(trimmed.slice(end), cut);
 					return accepted;
 				}
 			}
@@ -1656,6 +1655,7 @@ function coerceArgsFromIssues(
 				const dropped = segments.length === 1 ? getValueAtPointer(nextArgs, issue.instancePath) : undefined;
 				if (dropped !== undefined) droppedRootKeys.set(segments[0]!, dropped);
 			}
+			if (cut) noteDiscardedArgs(getValueAtPointer(nextArgs, issue.instancePath), cut);
 			const previous = nextArgs;
 			nextArgs = deleteValueAtPointer(nextArgs, issue.instancePath);
 			if (nextArgs !== previous) changed = true;
@@ -1938,12 +1938,12 @@ function parseSpilledPairs(text: string, bare = false): [string, string][] | nul
 /**
  * Splits a contaminated string value at the earliest spill boundary: a
  * mistyped `</arg_key>` closer, an inlined next pair, or a next pair missing
- * its `<arg_key>` opener. Tags before `from` are content. Returns null when no
- * boundary yields a cleanly parseable tail.
+ * its `<arg_key>` opener. Returns null when no boundary yields a cleanly
+ * parseable tail.
  */
-function splitSpilledValue(text: string, from = 0): SpillSplit | null {
-	let wrong = text.indexOf(SPILL_KEY_CLOSE, from);
-	let open = text.indexOf(SPILL_KEY_OPEN, from);
+function splitSpilledValue(text: string): SpillSplit | null {
+	let wrong = text.indexOf(SPILL_KEY_CLOSE);
+	let open = text.indexOf(SPILL_KEY_OPEN);
 	while (wrong !== -1 || open !== -1) {
 		if (wrong !== -1 && (open === -1 || wrong < open)) {
 			const pairs = parseSpilledPairs(text.slice(wrong + SPILL_KEY_CLOSE.length));
@@ -1966,6 +1966,51 @@ function splitSpilledValue(text: string, from = 0): SpillSplit | null {
 }
 
 /**
+ * An argument name in discarded text: any after `<arg_key>`, up to the next tag or line end, or one alone on its line
+ * whose opener is missing. Line ends count as `\n` too, as inside JSON text. Group 3 is there if a value follows.
+ */
+const DISCARDED_NAME =
+	/(?:<arg_key>(?:\s|\\+[nrt])*([^\n]*?)(?=\\n|\n|<\/|<arg_|<\w*$|$)|(?<=^|\n|\\n|<\/arg_value>)((?:(?!\\n)[^\n<])+)(?=<\/arg_key>(?:\s|\\+[nrt])*<arg_value>))(?:<\/\w*>)?(?:(?:\s|\\+[nrt])*(<arg_value>))?/g;
+const SPILL_TAG = /<\/?(?:arg_key|arg_value|tool_call)>/g;
+
+/**
+ * Notes in `cut` every argument named in `discarded`, a value that repair does not keep. Unlike
+ * {@link splitSpilledValue}, which decides whether text that may be content is a spill, this skips what it cannot read:
+ * the text is lost either way, so nothing in it may hide an argument.
+ */
+function noteDiscardedArgs(discarded: unknown, cut: CutPairs): void {
+	if (!cut) return;
+	if (typeof discarded === "object" && discarded !== null) {
+		for (const item of Object.values(discarded)) noteDiscardedArgs(item, cut);
+	}
+	if (typeof discarded !== "string" || !discarded.includes("arg_key>")) return;
+	// Arrays and objects can overlap when some are not closed: a limit on what is read of them keeps this linear.
+	let budget = 4 * discarded.length;
+	for (const match of discarded.matchAll(DISCARDED_NAME)) {
+		let name = match[1] ?? match[2]!;
+		// A line end in text that was encoded more than once has more than one backslash.
+		while (name.endsWith("\\")) name = name.slice(0, -1);
+		name = name.trim();
+		if (name === "") continue;
+		let value: string | undefined;
+		if (match[3]) {
+			const from = match.index + match[0].length;
+			const start = skipSpillWhitespace(discarded, from);
+			const isContainer = discarded[start] === "{" || discarded[start] === "[";
+			// Tags inside an array or object do not end it.
+			const length = isContainer ? leadingJsonContainerEnd(discarded.slice(start, start + budget)) : -1;
+			if (isContainer) budget -= length === -1 ? Math.min(budget, discarded.length - start) : length;
+			SPILL_TAG.lastIndex = length === -1 ? from : start + length;
+			const tag = SPILL_TAG.exec(discarded);
+			value = discarded.slice(from, tag?.index);
+			// Nothing before the end or the next opener is a value cut short, not an empty one.
+			if (value === "" && !tag?.[0].startsWith("</arg_")) value = undefined;
+		}
+		cut.push([name, value]);
+	}
+}
+
+/**
  * Repairs native tool-call arguments contaminated by in-band
  * `<arg_key>`/`<arg_value>` syntax. Some providers parse owned tool-call
  * formats server-side; when the model mistypes or omits an `</arg_value>`
@@ -1978,8 +2023,9 @@ function splitSpilledValue(text: string, from = 0): SpillSplit | null {
  *
  * Only invoked after validation and every coercion pass fail, so valid calls
  * whose string content legitimately contains tag-like text are never touched.
+ * `cut` receives every swallowed pair, also one that is not restored.
  */
-function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean } {
+function healInbandArgSpill(value: unknown, cut: CutPairs): { value: unknown; changed: boolean } {
 	if (!isRecord(value)) return { value, changed: false };
 	let changed = false;
 	const out: Record<string, unknown> = { ...value };
@@ -1995,8 +2041,10 @@ function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean 
 		changed = true;
 	}
 	if (!changed) return { value, changed: false };
+	cut?.push(...recovered);
 	for (const [key, entry] of recovered) {
 		if (!(key in out)) out[key] = entry;
+		else noteDiscardedArgs(entry, cut);
 	}
 	return { value: out, changed: true };
 }
@@ -2035,6 +2083,9 @@ function truncateArgsForError(value: unknown): unknown {
 	return value;
 }
 
+/** An argument found in the text of another one; no `value` when it was named but its value cannot be read. */
+export type SpilledArg = [name: string, value: string | undefined];
+
 /** Options for {@link validateToolArguments}. */
 export interface ValidateToolArgumentsOptions {
 	/**
@@ -2045,11 +2096,12 @@ export interface ValidateToolArgumentsOptions {
 	 */
 	keepUnknownRootKeys?: boolean;
 	/**
-	 * Called when arguments that fail validation have pairs swallowed into one string as in-band `<arg_key>` text, with
-	 * those pairs restored as arguments. Repair still drops the ones the schema does not declare, and all that follow
-	 * an array or object sent as JSON text. May be called once for each of these two cases.
+	 * Receives the name and text of each argument that repair found in another one as in-band `<arg_key>` text, in the
+	 * order found, also when validation then fails. A name can occur more than once. The validated arguments may lack
+	 * them: repair drops what follows an array or object sent as JSON text, a repeated name and undeclared fields. In
+	 * text that it drops, every `<arg_key>` counts, however malformed the rest is.
 	 */
-	onArgSpillHealed?: (args: unknown) => void;
+	spilledArgs?: SpilledArg[];
 }
 
 /**
@@ -2115,7 +2167,7 @@ export function validateToolArguments(
 		changed = true;
 	}
 
-	const cut: CutPairs = options.onArgSpillHealed && [];
+	const cut: CutPairs = options.spilledArgs;
 	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs, true, json, false, false, cut);
 	if (initialNormalization.changed) {
 		normalizedArgs = initialNormalization.value;
@@ -2163,20 +2215,12 @@ export function validateToolArguments(
 		changed = true;
 	}
 
-	const reportCut = () => {
-		if (!cut?.length || !isRecord(normalizedArgs)) return;
-		options.onArgSpillHealed?.({ ...Object.fromEntries(cut), ...normalizedArgs });
-	};
 	let result = validateContext(ctx, normalizedArgs);
-	if (result.success) {
-		reportCut();
-		return result.value as ToolCall["arguments"];
-	}
+	if (result.success) return result.value as ToolCall["arguments"];
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
 	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 	normalizedArgs = coercionOutcome.args;
-	reportCut();
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
 	if (result.success) return restoreDroppedRootKeys(result.value, droppedRootKeys) as ToolCall["arguments"];
@@ -2185,14 +2229,13 @@ export function validateToolArguments(
 	// and a mistyped/missing `</arg_value>` closer inlines the remaining pairs
 	// into one string argument. Gated on validation failure so valid calls
 	// with tag-like string content are never rewritten.
-	const spillHeal = healInbandArgSpill(normalizedArgs);
+	const spillHeal = healInbandArgSpill(normalizedArgs, cut);
 	if (spillHeal.changed) {
 		normalizedArgs = spillHeal.value;
 		changed = true;
-		options.onArgSpillHealed?.(normalizedArgs);
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
-			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 			normalizedArgs = healedOutcome.args;
 			result = healedOutcome.result;
 		}
