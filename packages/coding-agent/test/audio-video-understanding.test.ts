@@ -16,6 +16,7 @@ import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
 import { formatAtomChip } from "@oh-my-pi/pi-coding-agent/atoms";
 import { buildAtomHovercard } from "@oh-my-pi/pi-coding-agent/ui/transcript/atom-hovercard";
 import { AUDIO_WAVEFORM_BINS, AudioError, prepareAudioContent } from "@oh-my-pi/pi-coding-agent/utils/audio";
+import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
@@ -236,12 +237,22 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		expect(native.waveform).toHaveLength(AUDIO_WAVEFORM_BINS);
 		expect(Math.max(...(native.waveform ?? []))).toBe(1);
 
+		const nativeNoWave = await prepareAudioContent(wavAudioPath, { sourcePath: wavAudioPath });
+		expect(nativeNoWave.transcoded).toBe(false);
+		expect(nativeNoWave.audio).toEqual(native.audio);
+		expect(nativeNoWave.waveform).toBeUndefined();
+
 		const transcoded = await prepareAudioContent(flacAudioPath, { sourcePath: flacAudioPath, waveform: true });
 		expect(transcoded.transcoded).toBe(true);
 		expect(transcoded.audio.mimeType).toBe("audio/mpeg");
 		expect(transcoded.audio.data.length).toBeGreaterThan(0);
 		expect(transcoded.waveform).toHaveLength(AUDIO_WAVEFORM_BINS);
 		expect(Math.max(...(transcoded.waveform ?? []))).toBe(1);
+
+		const transcodedNoWave = await prepareAudioContent(flacAudioPath, { sourcePath: flacAudioPath });
+		expect(transcodedNoWave.transcoded).toBe(true);
+		expect(transcodedNoWave.audio).toEqual(transcoded.audio);
+		expect(transcodedNoWave.waveform).toBeUndefined();
 
 		const hovercard = buildAtomHovercard({
 			type: "audio",
@@ -268,6 +279,52 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const emptyPath = path.join(tmpDir, "empty.wav");
 		await Bun.write(emptyPath, new Uint8Array(0));
 		await expect(prepareAudioContent(emptyPath)).rejects.toBeInstanceOf(AudioError);
+	});
+
+	test("rejects an over-duration WAV in ReadTool and @-mentions without leaving a session copy", async () => {
+		const caseDir = await fsp.mkdtemp(path.join(tmpDir, "overlong-"));
+		const freshArtifactsDir = path.join(caseDir, "artifacts");
+		await fsp.mkdir(freshArtifactsDir, { recursive: true });
+		const overlongPath = path.join(caseDir, "long.wav");
+		const mediaSession = { getArtifactsDir: () => freshArtifactsDir, getSessionId: () => "sess-overlong" };
+		const keepMediaFile = (p: string, kind: "video" | "audio") => persistSessionMediaFile(p, kind, mediaSession);
+		try {
+			await runFfmpeg([
+				"-y",
+				"-f",
+				"lavfi",
+				"-i",
+				"anullsrc=r=8000:cl=mono",
+				"-t",
+				"1201",
+				"-c:a",
+				"pcm_s16le",
+				overlongPath,
+			]);
+
+			const tool = new ReadTool({
+				cwd: caseDir,
+				hasUI: false,
+				settings: Settings.isolated(),
+				getActiveModel: () => astraModel,
+				keepMediaFile,
+			} as unknown as ToolSession);
+			await expect(tool.execute("overlong", { path: overlongPath })).rejects.toThrow(/exceeding the 20m/);
+
+			const skipped: string[] = [];
+			const mentions = await generateFileMentionMessages([path.basename(overlongPath)], caseDir, {
+				keepMediaFile,
+				onMediaSkipped: message => skipped.push(message),
+			});
+			expect(skipped).toEqual([expect.stringMatching(/exceeding the 20m/)]);
+			expect(mentions[0]?.files[0]?.audio).toBeUndefined();
+			expect(mentions[0]?.files[0]?.content).toContain("skipped auto-read");
+
+			const entries = await fsp.readdir(freshArtifactsDir, { recursive: true });
+			expect(entries.filter(entry => path.basename(entry).startsWith("attached-audio-"))).toEqual([]);
+		} finally {
+			await fsp.rm(caseDir, { recursive: true, force: true });
+		}
 	});
 
 	for (const [kind, name, before, after, codec] of [
