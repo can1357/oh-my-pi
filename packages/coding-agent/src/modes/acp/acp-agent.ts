@@ -60,7 +60,6 @@ import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionFormDialogResult,
 	type ExtensionFormDismissal,
@@ -96,7 +95,6 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
-import { refreshAgentDiscovery } from "../../task";
 import { AUTO_THINKING, canTurnThinkingOff, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
 	cardContext,
@@ -1519,7 +1517,11 @@ export class AcpAgent implements Agent {
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
-			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
+			reloadPlugins: restartExtensions =>
+				record.session.reloadSources(restartExtensions && record.extensionsConfigured, {
+					refreshCommands: () =>
+						this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
+				}),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -3212,22 +3214,6 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	/**
-	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload keep` flow: invalidates the plugin-roots cache,
-	 * refreshes task agents, resets the capability cache, refreshes the
-	 * session's slash-command state, then re-advertises commands so the client
-	 * sees newly installed/disabled plugins.
-	 */
-	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
-		await record.session.refreshSkillsAndCommands();
-		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
-	}
-
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		const sessionId = record.protocolSessionId;
 
@@ -3677,7 +3663,10 @@ export class AcpAgent implements Agent {
 
 	async #configureMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
 		if (record.mcpManager) {
-			await record.mcpManager.disconnectAll();
+			const previous = record.mcpManager;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
+			await previous.disconnectAll();
 		}
 		// Drain any in-flight refresh queued by a previous configuration: a refresh
 		// that already passed its manager guard could otherwise finish applying a
@@ -3715,6 +3704,7 @@ export class AcpAgent implements Agent {
 		}
 		if (Object.keys(configs).length === 0) {
 			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
 			await record.session.refreshMCPTools([]);
 			return;
 		}
@@ -3765,6 +3755,7 @@ export class AcpAgent implements Agent {
 		// reconnect hook retries with the fresh credential. The client is told
 		// through a chunk instead of the session refusing to load.
 		record.mcpManager = manager;
+		record.session.setHostMcpManager(manager);
 		await enqueueMcpToolsRefresh();
 		// The failure chunk is queued, not sent: `#configureMcpServers` runs
 		// inside `#registerPreparedSession`, before the newSession/loadSession
@@ -3839,12 +3830,14 @@ export class AcpAgent implements Agent {
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
 		if (record.mcpManager) {
+			const previous = record.mcpManager;
+			record.mcpManager = undefined;
+			record.session.setHostMcpManager(undefined);
 			try {
-				await record.mcpManager.disconnectAll();
+				await previous.disconnectAll();
 			} catch (error) {
 				logger.warn("Failed to disconnect ACP MCP servers", { error });
 			}
-			record.mcpManager = undefined;
 		}
 		try {
 			await record.session.dispose({ reason });

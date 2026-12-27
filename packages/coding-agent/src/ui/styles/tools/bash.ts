@@ -14,6 +14,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
+import { offsetBlock, stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
@@ -33,7 +34,7 @@ import {
 } from "./frame";
 import { defineToolLook, isExpanded, toolProps } from "./look";
 import { shellVizRows } from "./shell-viz";
-import { toolCommandRows } from "./tool-command";
+import { toolCommandBlock } from "./tool-command";
 
 /** A child of `node` by key, searched depth-first. */
 export function findChild(node: UiNode, key: string): UiNode | undefined {
@@ -136,11 +137,13 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 
 	const run = node.children()[0];
 	// The output section: tool commands the run invoked lead what it printed.
-	const shown: string[] = [];
+	const commands: Block[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;
-		shown.push(...toolCommandRows(child, cx, frameInner(width), expanded));
+		commands.push(toolCommandBlock(child, cx, frameInner(width), expanded));
 	}
+	const nested = stack(commands, 0);
+	const shown = [...nested.rows];
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const printed = nodeText(findChild(node, "output"));
 	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
@@ -157,7 +160,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 	const border =
 		outcome === "error" ? "error" : outcome === "warning" ? "warning" : outcome === "running" ? "accent" : "dim";
-	return named(
+	const block = named(
 		frameRows(
 			theme,
 			width,
@@ -167,7 +170,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 					command,
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
-						: [{ label: theme.fg("toolTitle", term.source ?? "Output"), lines: shown }]),
+						: [{ label: theme.fg("toolTitle", term.source ?? "Output"), lines: shown, tags: ["nested"] }]),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,
@@ -175,6 +178,9 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 			tags,
 		),
 	);
+	if (!nested.hits) return block;
+	// The nested cards' rows, painted at the inner width, take one framed row each, after the `│ ` rule.
+	return { ...block, ...offsetBlock(nested, tags.indexOf("nested"), 2) };
 }
 
 defineToolLook("bash", { paint: paintBash, margin: true });

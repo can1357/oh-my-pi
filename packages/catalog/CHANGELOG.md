@@ -4,7 +4,59 @@
 
 ### Added
 
+- Added `tool-redefinition`, which tools a model lets a mid-conversation change define again (`any`, or only ones `added` that way)
+- GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
+- Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Added `Model.planRate` and `planRateAt()` for subscription rate multipliers with optional dated changes ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
+
+### Changed
+
+- Devin SWE-2 Flash's fallback price no longer carries the schedule of the enterprise promo that ended November 18, 2026, so `omp models --json` drops its `timeBased` field. Its list price is unchanged ([#24434](https://github.com/can1357/oh-my-pi/pull/24434) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fireworks, Fireworks Nexus, and Fire Pass now send `prompt_cache_key` for KV-cache session affinity, replay `reasoning_content` across multi-turn tool calls for MiniMax, Qwen, GLM, and router models, and replay Kimi K3.1 Pro reasoning natively on its `-ultrafast`, `-fast` and `-us` lanes ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
+- Kimi models no longer stop thinking after a tool call that carried no reasoning: omp sends its `.` filler only to Moonshot and Kimi Code, whose APIs require one, and other hosts get Kimi's real reasoning or nothing ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
+- Custom chat models such as `deepseek` no longer lose native tool calls or inherit metadata from a bundled search engine with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).
+- Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Fixed Kilo models that omp has no limits for showing no context window, output limit or image input, and new NanoGPT models not accepting images, when the gateway lists them ([#24424](https://github.com/can1357/oh-my-pi/pull/24424) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.8.14] - 2026-12-24
+
+### Changed
+
+- Changed the default OpenAI API model from GPT-5.5 to GPT-6.1 Sol. With both an OpenAI API key and a ChatGPT sign-in, omp now starts on the ChatGPT subscription instead of the paid API.
+
+### Fixed
+
+- Fixed new Baseten, Novita, and ChatGPT (Codex) sign-ins starting on an arbitrary model because their default was retired; they now start on Kimi K3, Kimi K3.1 Pro, and GPT-6.1 Sol.
+- Fixed Novita login checking API keys against a model Novita no longer serves.
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Added `supportsDoses` to identify models whose host accepts neuron doses, and a `dose-presets` rule for defining named doses per model.
+
+### Changed
+
+- `/login neuralwatt` now opens the Neuralwatt API key page before prompting for a key ([#23930](https://github.com/can1357/oh-my-pi/pull/23930) by [@thmtz](https://github.com/thmtz)).
+
+### Fixed
+
+- Fixed HTTP 400 errors in auxiliary requests to the bundled `mistral-5-nano` and `mistral-5-flash` models when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+
+## [19.8.12] - 2026-12-23
+
+### Added
+
+- Usage reports can distinguish server-measured context occupancy from local estimates ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+
+### Fixed
+
+- Fixed dated DeepSeek V4.1 Flash snapshots on Fireworks Nexus (`deepseek-v4.1-flash-1214`, `-1017` and their `-flex`, `-ultrafast` and `-us` lanes) offering no thinking effort selector ([#23955](https://github.com/can1357/oh-my-pi/issues/23955)).
+- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.11] - 2026-12-23
 

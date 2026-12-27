@@ -9,8 +9,9 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual, planRateAt } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
+import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
@@ -982,12 +983,14 @@ function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed
 	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
 }
 
-/**
- * `text` struck through when the plan includes the model and its rate card is the list price (the omp
- * pass): U+0336 overlays each character, so the strike survives every renderer as plain text.
- */
-function listPrice(model: Model, text: string): string {
-	return pricingDeclaration(model) === "included" ? text.replace(/./gu, "$&\u0336") : text;
+/** `text` struck through when the plan includes the model and its rate card is the list price (the omp pass). */
+function listPrice(model: Model, text: string): TspText {
+	return pricingDeclaration(model) === "included" ? [{ s: "strike", t: text }] : text;
+}
+
+/** What follows a price's rates: their unit, and that the plan covers them. */
+function priceUnit(model: Model): string {
+	return pricingDeclaration(model) === "included" ? " per M (included)" : " per M";
 }
 
 /** No token price and no plan draw now. */
@@ -1024,13 +1027,13 @@ export function nextPlanRateNote(model: Model): string | undefined {
  * The token price fact `tokens` with the plan rate in force now after it (`$3/15 2×`, `included 2×`); the
  * rate alone when the tokens are free (`2×`), and `tokens` as is when the plan draws nothing either.
  */
-function withPlanRate(model: Model, tokens: string): string {
+function withPlanRate(model: Model, tokens: TspText): TspText {
 	const rate = planRateAt(model)?.rate;
 	if (rate === undefined) return tokens;
 	const free = hasFreeTokens(model);
 	if (free && rate === 0) return tokens;
 	const badge = `${formatCostLeg(rate)}×`;
-	return free ? badge : `${tokens} ${badge}`;
+	return free ? badge : joinText([tokens, badge], " ");
 }
 
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
@@ -1041,7 +1044,7 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 };
 
 /** The token price in `sep`-joined legs (`$3/15`, `$3·15`); `free`; a declared pricing state. */
-function priceWith(model: Model, sep: string): string {
+function priceWith(model: Model, sep: string): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	if (hasFreeRates(model)) return "free";
@@ -1050,18 +1053,18 @@ function priceWith(model: Model, sep: string): string {
 }
 
 /** `$3/15` per-million price column, with the plan rate in force (`$3/15 2×`). */
-export function formatCostPair(model: Model): string {
+export function formatCostPair(model: Model): TspText {
 	return withPlanRate(model, priceWith(model, "/"));
 }
 
 /** `$3/15 per M`, or the declared pricing state in words; the plan rate in force after it (`$3/15 per M 2×`). */
-export function formatCostDetail(model: Model): string {
+export function formatCostDetail(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	return withPlanRate(
 		model,
 		declared !== undefined
 			? PRICING_LABELS[declared].detail
-			: `${priceWith(model, "/")} per M${pricingDeclaration(model) === "included" ? " (included)" : ""}`,
+			: joinText([priceWith(model, "/"), priceUnit(model)], ""),
 	);
 }
 
@@ -1080,7 +1083,7 @@ export function nextPriceChange(model: Model): number {
 }
 
 /** `$3·15` price fact of a picker row, with the plan rate in force (`$3·15 2×`). */
-export function pickerPrice(model: Model): string {
+export function pickerPrice(model: Model): TspText {
 	return withPlanRate(model, priceWith(model, "·"));
 }
 
@@ -1088,24 +1091,22 @@ export function pickerPrice(model: Model): string {
  * Per-million token rates, or a non-rate pricing label without units; then the plan rate in force and its
  * next dated change (`$3 in · $15 out per M 2× (1× from 2027-01-15)`, `free (2× from 2027-01-15)`).
  */
-export function previewPrice(model: Model): string {
+export function previewPrice(model: Model): TspText {
 	const price = withPlanRate(model, previewTokenPrice(model));
 	const note = nextPlanRateNote(model);
-	return note ? `${price} (${note})` : price;
+	return note ? joinText([price, ` (${note})`], "") : price;
 }
 
-function previewTokenPrice(model: Model): string {
+function previewTokenPrice(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
-	const parts = [
-		`${listPrice(model, `$${formatCostLeg(cost.input)}`)} in`,
-		`${listPrice(model, `$${formatCostLeg(cost.output)}`)} out`,
-	];
-	if (cost.cacheRead > 0) parts.push(`${listPrice(model, `$${formatCostLeg(cost.cacheRead)}`)} cache`);
-	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
-	return `${parts.join(" · ")} per M${included}`;
+	const rate = (perMillion: number): TspText => listPrice(model, `$${formatCostLeg(perMillion)}`);
+	const parts = [rate(cost.input), " in · ", rate(cost.output), " out"];
+	if (cost.cacheRead > 0) parts.push(" · ", rate(cost.cacheRead), " cache");
+	parts.push(priceUnit(model));
+	return joinText(parts, "");
 }
 
 /** Fact columns of a model picker; the lowest priority hides first. */

@@ -24,6 +24,7 @@ import {
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { ModelBrowser, modelPreview } from "../src/ui/overlays/pickers/model-browser";
@@ -83,6 +84,18 @@ function firstRow(browser: ModelBrowserState, width: number): string {
 /** The detail line (last painted row) of the browser showing only `models`. */
 function detailLine(models: Model[], width = 160): string {
 	return renderLines(makeBrowser(models), width).at(-1) as string;
+}
+
+/** The struck-through characters of each painted row that has any. */
+function struck(rows: readonly string[]): string[] {
+	return cellGrid(rows)
+		.map(row =>
+			row
+				.filter(cell => cell.strike)
+				.map(cell => cell.ch)
+				.join(""),
+		)
+		.filter(text => text !== "");
 }
 
 /** Model rows the browser shows (separators excluded). */
@@ -412,6 +425,39 @@ describe("ModelBrowser native model metadata", () => {
 		expect(detailLine([makeModel("openai/gpt-5")])).toContain("gpt-5 · 128k ctx · 1k out · free per M");
 	});
 
+	test("strikes through exactly the rates a plan covers, in every list and preview", () => {
+		const pass = makeModel("pass/included", { cost: LIST_PRICE, pricingStatus: "included" });
+		const metered = makeModel("openai/metered", { cost: LIST_PRICE });
+		const painted = (model: Model, contextTokens: number): string[] => {
+			const browser = new ModelBrowserState(createModelBrowserSource(Settings.isolated()), {
+				currentContextTokens: contextTokens,
+				markOverContext: true,
+			});
+			browser.setItems(buildBrowserItems([model]));
+			const term = mountLayer(() => ModelBrowser({ browser }), { columns: 160, rows: 24 });
+			try {
+				return struck(term.render());
+			} finally {
+				term.dispose();
+			}
+		};
+		// The list row and the detail line; a row past the context limit is dimmed whole and keeps the strike.
+		expect(painted(pass, 0)).toEqual(["$1.25/10", "$1.25/10"]);
+		expect(painted(pass, 200_000)).toEqual(["$1.25/10", "$1.25/10"]);
+		expect(painted(metered, 0)).toEqual([]);
+
+		const browser = makeBrowser([pass]);
+		const item = browser.selected()!;
+		// Units and separators between the rates stay unstruck.
+		expect(previewText(browser, "full")).toContain("$1.25 in · $10 out per M (included)");
+		expect(struck(printRows(() => modelPreview(browser, item, "full", undefined), 160))).toEqual(["$1.25$10"]);
+		expect(struck(printRows(() => modelPreview(browser, item, "compact", undefined), 160))).toEqual(["$1.25/10"]);
+
+		const [covered, paid] = browser.pickerItems(buildBrowserItems([pass, metered])).items;
+		expect(covered?.facts?.price).toEqual([{ s: "strike", t: "$1.25·10" }]);
+		expect(paid?.facts?.price).toBe("$1.25·10");
+	});
+
 	test("labels declared pricing states instead of calling the zero rate card free", () => {
 		// Published rates win over any declared state.
 		const metered = makeModel("openai/metered", {
@@ -420,9 +466,8 @@ describe("ModelBrowser native model metadata", () => {
 		});
 		expect(detailLine([metered])).toContain("$1.25/10 per M");
 		expect(detailLine([makeModel("subscription/included", { pricingStatus: "included" })])).toContain(" · included");
-		// A plan's list price is shown struck through, never as the price paid.
 		const pass = makeModel("pass/included", { cost: LIST_PRICE, pricingStatus: "included" });
-		expect(detailLine([pass])).toContain("$̶1̶.̶2̶5̶/̶1̶0̶ per M (included)");
+		expect(detailLine([pass])).toContain("$1.25/10 per M (included)");
 		expect(detailLine([makeModel("fixture/unpriced", { pricingStatus: "unknown" })])).toContain(" · pricing unknown");
 
 		const browser = makeBrowser([makeModel("cursor/default", { pricingStatus: "variable" })]);

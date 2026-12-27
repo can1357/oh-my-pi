@@ -1125,7 +1125,7 @@ it("eval applies a custom-wire patch exactly once through the canonical tool's A
 	expect(new EvalTool(toolSession).description).toContain("edit, apply_patch");
 	// Resolving the wire alias keeps raw patch validation.
 	expect(await callSessionTool("apply_patch", { input: "not a patch" }, { session: toolSession })).toMatchObject({
-		hasError: true,
+		isError: true,
 	});
 });
 
