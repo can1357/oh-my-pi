@@ -286,7 +286,11 @@ function customFace(
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
 		if (details?.kind !== "agent") return undefined;
-		return { face: fold => <FleetReceipt details={details} {...(fold ?? { expanded: env.expanded })} /> };
+		return {
+			face: fold => (
+				<FleetReceipt details={details} {...(fold ?? { expanded: env.expanded })} obfuscator={env.obfuscator} />
+			),
+		};
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<FleetSentDetails>).details;

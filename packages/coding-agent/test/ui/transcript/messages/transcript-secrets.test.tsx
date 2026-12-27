@@ -118,6 +118,13 @@ const SURFACES: Readonly<Record<string, (obfuscator?: SecretObfuscator, text?: s
 		face({ role: "user", content: text, parentIrc: { from: "Main", body: text } }, secret),
 	"a tangent's report": (secret, text = TEXT) =>
 		face(custom(TAN_RESULT_MESSAGE_TYPE, { details: { agentId: "Tan", report: text } }), secret),
+	"a subagent's result": (secret, text = TEXT) =>
+		face(
+			custom("fleet-receipt", {
+				details: { ref: "Scout", kind: "agent", name: "Scout", status: "done", summary: "", report: text },
+			}),
+			secret,
+		),
 };
 
 /** Drawn as the message's source lines in a terminal, or not at all: only Tern renders its Markdown. */

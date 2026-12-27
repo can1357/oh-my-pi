@@ -13,10 +13,12 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { computed, type JSXNode, type Reactive } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { structuredReport, structuredSummary } from "../../../task/report-summary";
 import { oneLineLabel } from "../../../task/task-details";
 import { reportLine, shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { cardExpansion } from "../expansion";
+import { providerDisplayText, providerMarkdown } from "../provider-text";
 
 /** Plain text as Markdown that reads it literally: emphasis, code and markup characters escaped. */
 function literalMarkdown(text: string): string {
@@ -27,24 +29,30 @@ function literalMarkdown(text: string): string {
  * A report as the card draws it: one summary line (`lead` when given, else a structured report's
  * fields or a text report's lead), then the whole report (JSON pretty-printed, text as Markdown)
  * behind the fold, home paths shown as `~` and terminal controls the JSON decoding revived stripped
- * (the report itself stays as it was saved).
+ * (the report itself stays as it was saved). The summary line names its secrets by label, since
+ * escaping would break their placeholders; the report keeps them for `providerMarkdown`.
  */
-export function reportView(text: string, lead?: string): { readonly markdown: string; readonly previewLines: number } {
+export function reportView(
+	text: string,
+	lead?: string,
+	obfuscator?: SecretObfuscator,
+): { readonly markdown: string; readonly previewLines: number } {
+	const summaryLine = (line: string): string => literalMarkdown(providerDisplayText(line, obfuscator));
 	const structured = structuredReport(text);
 	if (structured) {
-		const summary = literalMarkdown(lead ? shortenEmbeddedPaths(lead) : structuredSummary(structured));
+		const summary = summaryLine(lead ? shortenEmbeddedPaths(lead) : structuredSummary(structured));
 		const json = sanitizeText(shortenEmbeddedPaths(JSON.stringify(structured, null, 2)));
 		return { markdown: `${summary}\n\n\`\`\`json\n${json}\n\`\`\``, previewLines: 1 };
 	}
 	const trimmed = shortenEmbeddedPaths(text.trim());
 	if (lead) {
 		const shown = shortenEmbeddedPaths(lead);
-		const head = literalMarkdown(shown);
+		const head = summaryLine(shown);
 		return { markdown: trimmed && trimmed !== shown ? `${head}\n\n${trimmed}` : head, previewLines: 1 };
 	}
 	const lines = trimmed.split("\n");
 	if (lines.length === 1) return { markdown: trimmed || "_No report._", previewLines: 1 };
-	return { markdown: `${literalMarkdown(reportLine(lines))}\n\n${trimmed}`, previewLines: 1 };
+	return { markdown: `${summaryLine(reportLine(lines))}\n\n${trimmed}`, previewLines: 1 };
 }
 
 /** How a result ended. */
@@ -76,6 +84,7 @@ export interface ResultCardProps {
 	readonly summary?: string;
 	readonly expanded: Reactive<boolean>;
 	readonly onToggle?: (expanded: boolean) => void;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
 /** A finished result as a card (see the module docs). */
@@ -83,7 +92,8 @@ export function ResultCard(props: ResultCardProps): JSXNode {
 	const look = STATUS_LOOKS[props.status];
 	const name = oneLineLabel(props.name);
 	const { facts } = props;
-	const { markdown, previewLines } = reportView(props.report, props.summary);
+	const obfuscator = props.obfuscator?.();
+	const { markdown, previewLines } = reportView(props.report, props.summary, obfuscator);
 	const foldable = markdown.split("\n").length > previewLines;
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	const collapsed = computed(() => (foldable ? !expanded() : undefined));
@@ -111,7 +121,7 @@ export function ResultCard(props: ResultCardProps): JSXNode {
 			})}
 			onToggle={toggle}
 		>
-			<md text={markdown} />
+			<md {...providerMarkdown(markdown, obfuscator)} />
 		</card>
 	);
 }

@@ -13,6 +13,7 @@
 import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
 import { formatElapsed, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { TRAY_GLYPHS } from "../dock/tray";
 import { ResultCard } from "../transcript/messages/result-card";
 import type { AgentThread, FleetSentDetails, Receipt } from "./types";
@@ -139,6 +140,7 @@ export function FleetReceipt(props: {
 	/** The transcript-wide expansion an agent's result card follows (default folded). */
 	readonly expanded?: Reactive<boolean>;
 	readonly onToggle?: (expanded: boolean) => void;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const details = props.details;
 	const meta = receiptMeta(details);
@@ -181,6 +183,7 @@ export function FleetReceipt(props: {
 					report={details.report ?? ""}
 					expanded={props.expanded ?? false}
 					{...(props.onToggle ? { onToggle: props.onToggle } : {})}
+					obfuscator={props.obfuscator}
 				/>
 			)}
 			<FleetButtons buttons={buttons} role="omp.fleet.receipt.acts" />
