@@ -392,7 +392,7 @@ impl Backend for MacosBackend {
 		let mac = ax::mac_handle(element)?;
 		let (entry_front, (target, event, _aimed)) = EntryFront::before(skylight::front_pid, || {
 			ax::require_element_read_as(mac)?;
-			// A clipped element is scrolled into view once; the ref is then
+			// A clipped element is scrolled into view first; the ref is then
 			// checked again, and the point, owner, row and menu checks below are
 			// all made at its new place.
 			if ax::scroll_clipped_for_click(mac, click.mode, click.checks_menu_press())? {
