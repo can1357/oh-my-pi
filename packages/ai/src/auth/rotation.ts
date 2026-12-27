@@ -21,7 +21,7 @@ import {
 } from "./blocks";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
-import type { SessionAffinity } from "./affinity";
+import type { AccountSwitchReason, SessionAffinity } from "./affinity";
 import type { CredentialPool } from "./pool";
 import type { AuthCredentialStore } from "./store";
 import {
@@ -152,10 +152,11 @@ export class RateLimits implements LimitsApi {
 		provider: string,
 		sessionId: string | undefined,
 		failed: { type: AuthCredential["type"]; index: number; explicit: boolean },
+		reason: AccountSwitchReason,
 	): void {
 		const sticky = this.#deps.affinity.get(provider, sessionId);
 		if (!failed.explicit || (sticky?.type === failed.type && sticky.index === failed.index)) {
-			this.#deps.affinity.clear(provider, sessionId);
+			this.#deps.affinity.clear(provider, sessionId, reason);
 		}
 	}
 
@@ -546,7 +547,7 @@ export class RateLimits implements LimitsApi {
 			return false;
 		}
 
-		this.#deps.affinity.clear(provider, sessionId);
+		this.#deps.affinity.clear(provider, sessionId, "auth-error");
 		this.#deps.blocks.mark(
 			provider,
 			providerTypeKey(provider, matched.type),
@@ -644,7 +645,12 @@ export class RateLimits implements LimitsApi {
 				AIError.isAnthropicOAuthOrganizationDenial(provider, error);
 			routing.blockScope =
 				modelPolicyScope ?? (orgPolicy ? OAUTH_ORG_POLICY_BLOCK_SCOPE : ACCOUNT_POLICY_BLOCK_SCOPE);
-			this.#releaseAffinity(provider, sessionId, sessionCredential);
+			this.#releaseAffinity(
+				provider,
+				sessionId,
+				sessionCredential,
+				modelPolicy ? "model-unavailable" : "account-policy",
+			);
 			const mark = await this.#blockCredentialForRotation(
 				provider,
 				sessionId,
@@ -674,7 +680,7 @@ export class RateLimits implements LimitsApi {
 					this.#deps.affinity.allows(provider, sessionId, credential),
 			);
 		const target = this.#deps.pool.entries(provider)[sessionCredential.index];
-		this.#releaseAffinity(provider, sessionId, sessionCredential);
+		this.#releaseAffinity(provider, sessionId, sessionCredential, "auth-error");
 		this.#deps.blocks.mark(
 			provider,
 			providerKey,
