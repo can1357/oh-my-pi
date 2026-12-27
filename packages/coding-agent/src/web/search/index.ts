@@ -51,6 +51,7 @@ import {
 	cfgProvidersWebKeyless,
 	cfgProvidersWebSearchProviderChoice,
 	cfgProvidersWebSearchTimeoutSeconds,
+	configuredCacheRetention,
 } from "../../session/settings";
 
 /** Web search tool parameters schema */
@@ -459,6 +460,7 @@ async function executeSearch(
 
 			const sentAt = Date.now();
 			const searchParams: SearchParams = {
+				cacheRetention: configuredCacheRetention(activeSettings),
 				query: params.query,
 				parsedQuery,
 				limit: params.limit,
@@ -771,6 +773,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 		return executeSearch(toolCallId, params, {
 			authStorage,
 			modelRegistry: ctx.modelRegistry,
+			settings: ctx.settings,
 			sessionId,
 			sessionModel: ctx.model,
 			signal,

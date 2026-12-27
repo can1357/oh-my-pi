@@ -1,4 +1,4 @@
-import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, CacheRetention, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
 import type { StructuredQuery } from "../query";
@@ -16,6 +16,7 @@ import type { SearchProviderId, SearchResponse } from "../types";
  */
 export interface SearchParams {
 	query: string;
+	cacheRetention?: CacheRetention;
 	/**
 	 * Structured view of `query`, parsed once by the search pipeline:
 	 * Google-style directives (`site:`, `before:`/`after:`, `inurl:`,
