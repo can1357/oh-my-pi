@@ -2111,20 +2111,7 @@ export class InputController {
 			this.ctx.composer.addToHistory(text, richText);
 		};
 		// A queued `/compact` waits for earlier composer input to finish dispatching.
-		this.ctx.composer.onSubmit = async (text, richText, target) => {
-			const done = Promise.withResolvers<void>();
-			this.#submissionDispatches.add(done.promise);
-			try {
-				await submit(text, richText, target);
-			} catch (error) {
-				logger.error("Interactive submission failed", { err: error });
-				this.#restoreResetSubmission(richText);
-				this.ctx.showError(error instanceof Error ? error.message : String(error));
-			} finally {
-				this.#submissionDispatches.delete(done.promise);
-				done.resolve();
-			}
-		};
+		this.ctx.composer.onSubmit = (text, richText, target) => this.#trackSubmission(text, richText, submit, target);
 	}
 
 	/**
@@ -3139,6 +3126,28 @@ export class InputController {
 	 */
 	async waitForSubmissionDispatches(): Promise<void> {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
+	}
+
+	/** Track a composer submission from the moment it is taken until its dispatch ends. */
+	async #trackSubmission(
+		text: string,
+		richText: readonly RichTextPart[],
+		dispatch: (text: string, richText: readonly RichTextPart[], target?: "steer") => Promise<void>,
+		target?: "steer",
+	): Promise<void> {
+		const done = Promise.withResolvers<void>();
+		this.#submissionDispatches.add(done.promise);
+		try {
+			await dispatch(text, richText, target);
+		} catch (error) {
+			// Keep newer typing when restoring a draft the composer already cleared.
+			logger.error("Interactive submission failed", { err: error });
+			this.#restoreResetSubmission(richText ?? text);
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#submissionDispatches.delete(done.promise);
+			done.resolve();
+		}
 	}
 
 	/**
