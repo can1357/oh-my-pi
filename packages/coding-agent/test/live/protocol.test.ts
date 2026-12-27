@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
 	buildControlResult,
 	buildDelegationContextAppend,
+	buildLiveInitialItems,
 	buildLiveSessionPayload,
+	buildLiveSessionUpdate,
 	buildResponseSpeak,
 	buildSessionClose,
 	buildSessionContextAppend,
@@ -115,6 +117,20 @@ describe("Frameless Bidi client payloads", () => {
 		expect(JSON.stringify(payload)).toBe(
 			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"glimmer"}},"delegation":{"type":"client"},"initial_items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be concise."}]}]}',
 		);
+	});
+
+	test("a custom endpoint gets only the earlier conversation as initial items, and none without one", () => {
+		const initialItems = buildLiveInitialItems([{ role: "user", text: "Rename the kvd flag" }]);
+		const session = { type: "realtime", instructions: "Be concise.", delegation: { type: "client" } } as const;
+
+		expect(buildLiveSessionUpdate("Be concise.", { initialItems })).toEqual({
+			type: "session.update",
+			session: { ...session, initial_items: initialItems },
+		});
+		expect(JSON.parse(JSON.stringify(buildLiveSessionUpdate("Be concise.", { initialItems: [] })))).toStrictEqual({
+			type: "session.update",
+			session,
+		});
 	});
 
 	test("builds the exact delegation context JSON", () => {
