@@ -13,6 +13,7 @@
 
 ### Added
 
+- Mid-session reasoning-effort changes on chat-completions models with `compat.midTurnEffortFormat: "deepseek-system"` keep top-level `reasoning_effort` pinned and send mid-conversation `role: "system"` effort directives to preserve the cached prefix ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
 - The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
 - Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
 - Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
@@ -170,9 +171,6 @@
 - Fixed Google AI Ultra showing an upgrade-your-subscription error when Google requires account verification; the error now keeps Google's verification link ([#23483](https://github.com/can1357/oh-my-pi/issues/23483)).
 - Fixed relay errors reading `upstream_http2_stream_error: Upstream HTTP/2 stream failed` ending the turn; they now auto-retry. Codex turns cut by a gateway's `upstream_stream_truncated` error event now retry instead of failing outright ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
 - Fixed in-band tool calls stopping after one is refused as incomplete. The refused call and its parse error are now shown to the model as written, without a zero-width space after `<` that the model previously copied into later calls ([#23472](https://github.com/can1357/oh-my-pi/issues/23472)).
-### Added
-
-- Mid-session reasoning-effort changes on chat-completions models with `compat.midTurnEffortFormat: "deepseek-system"` keep top-level `reasoning_effort` pinned and send mid-conversation `role: "system"` effort directives to preserve the cached prefix ([#23358](https://github.com/can1357/oh-my-pi/pull/23358) by [@STRML](https://github.com/STRML)).
 
 ## [19.8.3] - 2026-12-19
 
