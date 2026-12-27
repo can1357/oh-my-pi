@@ -996,4 +996,188 @@ describe("extension transcript presenters", () => {
 		expect(Bun.stripANSI(rows)).toContain("echo hi there");
 		expect(Bun.stripANSI(rows)).not.toContain("OUT");
 	});
+
+	/** A settled reply whose first content item is a thought, then `The answer.` */
+	function appendThought(timestamp: number): void {
+		session.sessionManager.appendMessage(
+			assistant(
+				[
+					{ type: "thinking", thinking: "Checking the private plan", duration: 1200 },
+					{ type: "text", text: "The answer." },
+				],
+				"stop",
+				timestamp,
+			),
+		);
+	}
+
+	it("leaves a thought drawn until a presenter answers, then hides or replaces that section", async () => {
+		const folded = new Set<string>();
+		let compact = false;
+		let seen: TranscriptBlock | undefined;
+		const { runner } = await installExtensions(
+			presenter(block => {
+				if (block.type !== "thinking") return undefined;
+				seen = block;
+				if (!folded.has(block.id)) return undefined;
+				return compact ? { compact: { label: [{ t: "THOUGHT-ROW", s: "accent" }] } } : "hidden";
+			}),
+		);
+		appendThought(10);
+		await startRendered();
+		// On-screen rows live in the transcript tree. `buffer()` is scrollback, and this reply has not left the viewport.
+		expect(chat()).toContain("Checking the private plan");
+		expect(chat()).toContain("The answer.");
+		expect(seen).toMatchObject({ type: "thinking", id: "10:0", streaming: false, took: 1200 });
+
+		folded.add("10:0");
+		compact = true;
+		runner.getUIContext().refreshTranscript(["10:0"]);
+		await term.waitFor(() => chat().includes("THOUGHT-ROW") && !chat().includes("Checking the private plan"));
+		expect(chat()).toContain("The answer.");
+		const styled = createTestTerminal(() => ({ main: mode.shell.transcript.nodes }), {
+			columns: 120,
+			rows: 40,
+			theme: currentTheme(),
+		});
+		expect(styled.rows().join("\n")).toContain(currentTheme().style("accent", "THOUGHT-ROW"));
+		styled.dispose();
+
+		compact = false;
+		runner.getUIContext().refreshTranscript(["10:0"]);
+		await term.waitFor(() => !chat().includes("THOUGHT-ROW") && !chat().includes("Checking the private plan"));
+		expect(chat()).toContain("The answer.");
+	});
+
+	it("replays scrollback when a settled reply's thinking answer changes", async () => {
+		const hidden = new Set<string>();
+		const { runner } = await installExtensions(
+			presenter(block => (block.type === "thinking" && hidden.has(block.id) ? "hidden" : undefined)),
+		);
+		pushIntoScrollback(() => appendThought(10));
+		await startRendered();
+		const shown = () =>
+			mode.shell.transcript.blocks().find(block => {
+				const entry = mode.transcriptEntry(block);
+				return entry?.kind === "assistant" && entry.view.message.peek()?.timestamp === 10;
+			});
+		await term.waitFor(() => {
+			const block = shown();
+			return (
+				block !== undefined &&
+				mode.shell.transcript.retired(block) &&
+				Bun.stripANSI(buffer()).includes("Checking the private plan")
+			);
+		});
+		hidden.add("10:0");
+		const resets = replays();
+		runner.getUIContext().refreshTranscript(["10:0"]);
+		await term.waitFor(() => !Bun.stripANSI(buffer()).includes("Checking the private plan"));
+		expect(resets).toHaveBeenCalled();
+		expect(Bun.stripANSI(buffer())).toContain("The answer.");
+	});
+
+	it("keeps a streaming thought folded when a presenter asks for compact", async () => {
+		let streaming = false;
+		await installExtensions(
+			presenter(block => {
+				if (block.type !== "thinking") return undefined;
+				streaming = block.streaming;
+				return { compact: { label: [{ t: "LIVE-ROW", s: "accent" }] } };
+			}),
+		);
+		session.sessionManager.appendMessage(
+			assistant([{ type: "thinking", thinking: "Checking the private plan" }], "stop", 10),
+		);
+		await startRendered();
+		const view = mode.shell.transcript.blocks().flatMap(block => {
+			const entry = mode.transcriptEntry(block);
+			return entry?.kind === "assistant" ? [entry.view] : [];
+		})[0];
+		if (!view) throw new Error("Expected the reply");
+		view.finalized.set(false);
+		view.transient.set(true);
+		view.message.set(assistant([{ type: "thinking", thinking: "Checking the private plan still" }], "stop", 10));
+		await term.waitFor(() => {
+			const plain = Bun.stripANSI(buffer());
+			return streaming && plain.includes("LIVE-ROW") && !plain.includes("Checking the private plan");
+		});
+		expect(streaming).toBe(true);
+	});
+
+	it("asks a refreshed thinking section again and not its sibling", async () => {
+		const asked: string[] = [];
+		const { runner } = await installExtensions(
+			presenter(block => {
+				if (block.type !== "thinking") return undefined;
+				asked.push(block.id);
+				return { compact: { label: block.id } };
+			}),
+		);
+		session.sessionManager.appendMessage(
+			assistant(
+				[
+					{ type: "thinking", thinking: "First plan" },
+					{ type: "text", text: "Between." },
+					{ type: "thinking", thinking: "Second plan" },
+				],
+				"stop",
+				10,
+			),
+		);
+		await startRendered();
+		await term.waitFor(() => chat().includes("10:0") && chat().includes("10:2"));
+		asked.length = 0;
+		runner.getUIContext().refreshTranscript(["10:0"]);
+		await term.settle();
+		expect(asked).toEqual(["10:0"]);
+		expect(chat()).toContain("Between.");
+		expect(chat()).not.toContain("First plan");
+	});
+
+	it("folds both replies when they were recorded in the same millisecond", async () => {
+		await installExtensions(
+			presenter(block => (block.type === "thinking" ? { compact: { label: "FOLD" } } : undefined)),
+		);
+		appendThought(10);
+		session.sessionManager.appendMessage(
+			assistant(
+				[
+					{ type: "thinking", thinking: "The other plan" },
+					{ type: "text", text: "Second answer." },
+				],
+				"stop",
+				10,
+			),
+		);
+		await startRendered();
+		await term.waitFor(() => chat().includes("The answer.") && chat().includes("Second answer."));
+		expect(chat()).toContain("FOLD");
+		expect(chat()).not.toContain("Checking the private plan");
+		expect(chat()).not.toContain("The other plan");
+	});
+
+	it("does not replay scrollback when a refresh leaves thinking unchanged", async () => {
+		await installExtensions(presenter(() => undefined));
+		pushIntoScrollback(() => appendThought(10));
+		await startRendered();
+		await term.waitFor(() => Bun.stripANSI(buffer()).includes("Checking the private plan"));
+		const resets = replays();
+		mode.refreshTranscriptPresentation();
+		await term.settle();
+		expect(resets).not.toHaveBeenCalled();
+		expect(Bun.stripANSI(buffer())).toContain("Checking the private plan");
+	});
+
+	it("strips escapes from a compact thinking label", async () => {
+		await installExtensions(
+			presenter(block => (block.type === "thinking" ? { compact: { label: "\x1b[31mRED\x07" } } : undefined)),
+		);
+		appendThought(10);
+		await startRendered();
+		await term.waitFor(() => chat().includes("RED"));
+		expect(chat()).not.toContain("\x1b");
+		expect(chat()).not.toContain("\x07");
+		expect(chat()).not.toContain("Checking the private plan");
+	});
 });

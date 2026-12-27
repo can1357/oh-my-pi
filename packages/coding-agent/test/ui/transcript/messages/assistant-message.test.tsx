@@ -319,6 +319,41 @@ test("Tern appends consecutive reasoning summaries to one live timeline and sett
 	expect(ui.get(body.id).p.stream).toBeFalsy();
 });
 
+test("Tern folds adjacent thoughts into one presenter row and restores the stock fold", async () => {
+	await using ui = await nativeShell();
+	const first: Content = { type: "thinking", thinking: "Designing the server", duration: 1200 };
+	const second: Content = { type: "thinking", thinking: "Choosing storage", duration: 800 };
+	const message = signal(assistant([first, second], 10));
+	const answer = signal<"compact" | "full">("compact");
+	const finalized = signal(false);
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock
+			model={{
+				message,
+				transient: true,
+				finalized,
+				thinkingPresentation: () =>
+					answer() === "full" ? "full" : { compact: { label: [{ t: "MERGED", s: "accent" }] } },
+			}}
+		/>
+	));
+	const section = ui.node("section");
+	// Compact wins while the thought is still the tail, so the head is the label, not the live line.
+	expect(ui.node("text", "head").p.spans).toEqual([{ t: "MERGED", s: "accent" }]);
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	expect(ui.children(ui.get(section.parent!)).filter(child => child.k === "section")).toHaveLength(1);
+
+	finalized.set(true);
+	expect(ui.node("text", "head").p.spans).toEqual([{ t: "MERGED", s: "accent" }]);
+
+	answer.set("full");
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	expect(ui.node("text", "head").p.spans).toEqual([{ t: "Thought for 2s", s: "muted" }]);
+	ui.send({ ev: "toggle", sf: ui.sf, id: section.id, collapsed: false });
+	expect(ui.node("md", "body").p.text).toContain("Designing the server");
+	expect(ui.node("md", "body").p.text).toContain("Choosing storage");
+});
+
 test("replayed thinking joins across item boundaries but stops at answers, tools and images", async () => {
 	await using ui = await nativeShell();
 	const thought = (thinking: string): Content => ({ type: "thinking", thinking, duration: 500 });

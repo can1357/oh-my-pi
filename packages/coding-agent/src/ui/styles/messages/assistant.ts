@@ -6,9 +6,9 @@
  *   and prose in `assistantMessageText` when the theme sets it. Spoken replies use
  *   plain text with accent and italic styling.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
- *   by a blank row. Hidden thinking draws nothing; while it streams, a
- *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
- *   the reply.
+ *   by a blank row. Hidden thinking draws nothing; a presenter row replaces
+ *   the body with that one line, including while it streams. While it streams, a pulsing
+ *   `✻ Thinking` line (with tokens and speed when known) follows the reply.
  * - Images: drawn one cell in where the terminal draws images, else
  *   `[Image: mime]` in `toolOutput`; after a blank row (tool-result images
  *   share one).
@@ -37,10 +37,10 @@ import {
 	renderMarkdownFrame,
 	takeExtensionLinks,
 } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
@@ -70,6 +70,8 @@ interface ProseTerm {
 
 interface SectionTerm {
 	spaceAfter?: boolean;
+	/** A presenter's folded thinking row, styles kept. Set, the body is not drawn. */
+	row?: TspText;
 }
 
 interface ErrorTerm {
@@ -286,11 +288,18 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			rendered ||= frame.rows.length > 0;
 		} else if (child.kind === "section" && role.startsWith("omp.thinking")) {
 			const term = termOf<SectionTerm>(child);
-			const body = child.children().find(c => c.kind === "md");
-			if (body) {
-				const frame = markdownRows(body, cx, true);
-				streamed(frame, propsOf<{ stream: boolean }>(body).stream === true);
-				rendered ||= frame.rows.length > 0;
+			// `collapsed` is a native fold. The terminal draws the body unless a presenter asked for a row.
+			const line = term.row === undefined ? "" : styledText(theme, term.row).replace(/\s+/g, " ").trim();
+			if (line) {
+				rows.push(truncate(`${" ".repeat(terminalPaddingX())}${line}`, cx.width));
+				rendered = true;
+			} else {
+				const body = child.children().find(c => c.kind === "md");
+				if (body) {
+					const frame = markdownRows(body, cx, true);
+					streamed(frame, propsOf<{ stream: boolean }>(body).stream === true);
+					rendered ||= frame.rows.length > 0;
+				}
 			}
 			if (term.spaceAfter) rows.push("");
 		} else if (role === "omp.thinking.extension") {

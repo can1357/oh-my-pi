@@ -467,6 +467,11 @@ export class TranscriptPresenter {
 		};
 		const thinkingRate = signal(0);
 		const sessionManager = this.#host.viewSession.sessionManager;
+		// A refresh re-runs the reply's sections. Ask the presenter again only when this section's
+		// own revision, the global revision, or the block itself changed. A sibling keeps its answer.
+		const thinkingCache = new Map<string, { key: string; answer: TranscriptPresentation | undefined }>();
+		// The shell block does not exist until mount returns. The watch reads this.
+		const thinkingOwner = signal<TranscriptBlock | undefined>(undefined);
 		const model: AssistantMessageModel = {
 			message: signals.message,
 			obfuscator: this.#obfuscator,
@@ -508,6 +513,18 @@ export class TranscriptPresenter {
 				this.#rendererRevision();
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
+			thinkingPresentation: block => {
+				const revision = this.#revisionOf(block.id);
+				const global = this.#presentationRevision();
+				const key = `${revision}\0${global}\0${block.streaming ? 1 : 0}\0${block.took ?? ""}\0${block.text}`;
+				const hit = thinkingCache.get(block.id);
+				if (hit?.key === key) return hit.answer;
+				const answer = this.presentationOf(block);
+				thinkingCache.set(block.id, { key, answer });
+				return answer;
+			},
+			// Each reply watches its own answers, so two replies that share an id both replay when retired.
+			watchThinking: answers => this.#watchPresentation(() => thinkingOwner(), answers),
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reaction
@@ -530,6 +547,7 @@ export class TranscriptPresenter {
 		let sawFinal = message !== undefined;
 		let finalRecovery = message?.retryRecovery;
 		const factory = () => {
+			onCleanup(() => thinkingCache.clear());
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
 				if (!signals.finalized()) return;
@@ -564,6 +582,7 @@ export class TranscriptPresenter {
 			return <AssistantMessageBlock model={model} />;
 		};
 		const block = this.#mount(factory, { before: options?.before });
+		thinkingOwner.set(block);
 		const view: AssistantView = {
 			block,
 			model,
