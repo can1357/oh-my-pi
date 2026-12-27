@@ -1,0 +1,9 @@
+auth "serpapi" {
+	name "SerpApi"
+	env "SERPAPI_API_KEY"
+	login "api-key" {
+		auth-url "https://serpapi.com/manage-api-key"
+		instructions "Copy your API key from the SerpApi dashboard (Api Key page)."
+		prompt "Paste your SerpApi API key"
+	}
+}
