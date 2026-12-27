@@ -2887,7 +2887,8 @@ describe("Responses Lite remote compaction", () => {
 		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, options);
 
 		expect(requests.map(({ headers }) => headers.get("session-id"))).toEqual(["parent-session", "parent-session"]);
-		expect(requests[1].body.client_metadata).toMatchObject({ session_id: sessionId });
+		expect(requests.map(({ headers }) => headers.get("thread-id"))).toEqual([sessionId, sessionId]);
+		expect(requests[1].body.client_metadata).toMatchObject({ session_id: sessionId, thread_id: sessionId });
 	});
 
 	test.each([false, true])(

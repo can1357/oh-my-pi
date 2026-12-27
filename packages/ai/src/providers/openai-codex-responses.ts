@@ -566,7 +566,8 @@ const CODEX_RESERVED_METADATA_KEYS: Record<string, true> = {
 function createCodexMetadataSessionState(sessionId: string): CodexMetadataSessionState {
 	return {
 		sessionId,
-		threadId: crypto.randomUUID(),
+		// Keep the logical thread stable across resumes, independent of the cache-affinity route.
+		threadId: sessionId,
 		windowId: crypto.randomUUID(),
 		turnStates: new Map(),
 	};
