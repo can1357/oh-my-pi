@@ -10,6 +10,11 @@ import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-age
 import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { UiNode } from "@oh-my-pi/pi-tui";
+import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
 	isPerCallContextMessage,
 	kCursorExecResolved,
@@ -315,6 +320,7 @@ describe("ExtensionRunner", () => {
 			fileDeleteFallbackHandlers: [],
 			messageRenderers: new Map(),
 			composerShapes: new Map(),
+			rolePainters: [],
 			commands: new Map(),
 			flags: new Map(),
 			shortcuts: new Map(),
@@ -428,6 +434,38 @@ describe("ExtensionRunner", () => {
 			expect(runner.getMessageRenderer("type-b")).toBeDefined();
 			expect(runner.getMessageRenderer("not-exists")).toBeUndefined();
 			expect(runner.getAssistantThinkingRenderers()).toHaveLength(2);
+		});
+
+		it("exposes registerRolePainter registrations without touching the paint registry", async () => {
+			const { runner, loaded } = await setup({
+				"welcome.ts": ext(
+					'pi.registerRolePainter("card", "test.role-painter.welcome", () => ({ rows: ["cubbit"] }));',
+				),
+			});
+			expect(loaded.errors).toEqual([]);
+			const node = new UiNode("card", { role: "test.role-painter.welcome" });
+			// The built-in style module loads lazily, after the extension factory, and registers the same key.
+			defineRolePainter("card", "test.role-painter.welcome", () => ({ rows: ["omp"] }));
+			const theme = loadThemeSync("dark");
+			// The runner only lists registrations; installing is the interactive UI's job, like composer shapes.
+			expect(runner.getRolePainters().map(({ kind, role }) => `${kind}|${role}`)).toEqual([
+				"card|test.role-painter.welcome",
+			]);
+			expect(renderBlock(node, 20, { theme }).rows.map(stripEscapes)).toEqual(["omp"]);
+			// A second (subagent) runner over the same extensions never installs overrides either, so it
+			// cannot shadow the main session's look.
+			makeRunner(loaded);
+			expect(renderBlock(node, 20, { theme }).rows.map(stripEscapes)).toEqual(["omp"]);
+		});
+
+		it("rejects a role painter registration with an unknown kind or empty role", async () => {
+			const { loaded } = await setup({
+				"bad-kind.ts": ext('pi.registerRolePainter("not-a-kind", "a", () => ({ rows: [] }));'),
+				"bad-role.ts": ext('pi.registerRolePainter("card", "  ", () => ({ rows: [] }));'),
+			});
+			const failures = loaded.errors.map(error => error.error);
+			expect(failures.some(message => message.includes("not a pi-tui node kind"))).toBe(true);
+			expect(failures.some(message => message.includes("non-empty trimmed string"))).toBe(true);
 		});
 
 		it("prefers later-loaded explicit extensions for conflicting commands", async () => {

@@ -131,6 +131,7 @@ function planReviewExtension(
 		fileDeleteFallbackHandlers: [],
 		messageRenderers: new Map(),
 		composerShapes: new Map(),
+		rolePainters: [],
 		commands: new Map(),
 		flags: new Map(),
 		shortcuts: new Map(),

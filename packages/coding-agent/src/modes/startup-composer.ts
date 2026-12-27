@@ -11,10 +11,16 @@ import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import { exitProcess } from "@oh-my-pi/pi-utils/postmortem";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { configOverlayPaths, readConfigOverlay } from "../config/config-overlays";
+import { readPluginRolePainterDeclarations } from "../extensibility/extensions/role-painter-manifest";
 import { initTheme } from "../ui/theme/service";
 import { composerBorderColor } from "./interactive/border-color";
 import { AppFrame } from "./interactive/frame";
-import { type StartupCache, type StartupPreferences, sharedStartupCache } from "./interactive/startup-cache";
+import {
+	type StartupCache,
+	type StartupPreferences,
+	type StartupRolePainter,
+	sharedStartupCache,
+} from "./interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "./interactive/status-prediction";
 import { ownStartupFrame } from "./startup-frame";
 import type { ComposerThemePreferences } from "./view-model/prompt/composer-cache";
@@ -86,6 +92,28 @@ function configuresAny(layer: Record<string, unknown>, ids: readonly string[], p
 	return false;
 }
 
+/** Whether any declared role painter covers `kind` + `role` (exact or nearest dotted prefix). */
+function declarationsCoverRole(
+	painters: readonly StartupRolePainter[] | undefined,
+	kind: string,
+	role: string,
+): boolean {
+	if (!painters) return false;
+	return painters.some(
+		painter =>
+			painter.kind === kind && (painter.role === role || (painter.prefix && role.startsWith(`${painter.role}.`))),
+	);
+}
+
+/** Whether an installed plugin's manifest declares a painter for `kind` + `role`, even on the first launch. */
+function manifestDeclaresRole(cwd: string, kind: string, role: string): boolean {
+	try {
+		return declarationsCoverRole(readPluginRolePainterDeclarations({ cwd }), kind, role);
+	} catch {
+		return false;
+	}
+}
+
 function startFrame(options: PrepaintComposerOptions) {
 	// The project dir the session will report (macOS `/private/tmp` → `/tmp`): the cache key the
 	// live bar writes under, and the path the predicted bar shows.
@@ -105,6 +133,13 @@ function startFrame(options: PrepaintComposerOptions) {
 		version: options.version ?? "",
 		shape: preferences.composerShape,
 		quiet: preferences.quiet,
+		// The prepaint frame starts before any extension exists: when the last launch recorded an
+		// extension role painter for the welcome card (or an installed plugin's manifest declares
+		// one on the first launch), leave the card to the live session, which paints it once the
+		// extension override is installed instead of flashing the built-in look.
+		deferWelcome:
+			declarationsCoverRole(cached.rolePainters, "card", "omp.welcome") ||
+			manifestDeclaresRole(cwd, "card", "omp.welcome"),
 		intro: true,
 		vim: preferences.vim,
 		autocompleteMaxVisible: preferences.autocompleteMaxVisible,

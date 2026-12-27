@@ -181,6 +181,19 @@ export const EMPTY_BLOCK: Block = Object.freeze({ rows: Object.freeze([]) as rea
 
 const kindPainters = new Map<UiKind, Painter>();
 const rolePainters = new Map<string, Painter>();
+/**
+ * Role painters installed through {@link setRolePainterOverride}, one stack per
+ * `kind|role` key: the newest entry wins over {@link defineRolePainter} and over
+ * older overrides, so load order between built-in styles, plugins and sessions
+ * cannot change who paints the role.
+ */
+const roleOverrides = new Map<string, Painter[]>();
+/**
+ * Bumped whenever the effective override for a key (the top of its stack) changes, so cached
+ * blocks painted through one repaint. Adding or removing a shadowed painter leaves every look
+ * unchanged and does not bump it.
+ */
+const roleOverrideVersion = signal(0);
 /** How often each `kind|role` key was registered: a second registration silently wins by load order. */
 const roleRegistrations = new Map<string, number>();
 
@@ -199,14 +212,52 @@ export function defineRolePainter(kind: UiKind, role: string, painter: Painter, 
 	roleRegistrations.set(key, (roleRegistrations.get(key) ?? 0) + 1);
 }
 
+/**
+ * Install a role painter that beats {@link defineRolePainter}: nodes it covers
+ * keep this look even when a built-in style registers the same key later (for
+ * example when the terminal renderer lazily loads its styles). Returns its
+ * removal; installs and removals repaint cached blocks.
+ */
+export function setRolePainterOverride(
+	kind: UiKind,
+	role: string,
+	painter: Painter,
+	options?: { prefix?: boolean },
+): () => void {
+	const key = `${kind}|${role}${options?.prefix ? ".*" : ""}`;
+	let stack = roleOverrides.get(key);
+	if (!stack) {
+		stack = [];
+		roleOverrides.set(key, stack);
+	}
+	const previous = stack.at(-1);
+	stack.push(painter);
+	if (previous !== painter) roleOverrideVersion.set(roleOverrideVersion.peek() + 1);
+	return () => {
+		const current = roleOverrides.get(key);
+		const index = current?.lastIndexOf(painter) ?? -1;
+		if (!current || index < 0) return;
+		const wasEffective = index === current.length - 1;
+		current.splice(index, 1);
+		if (current.length === 0) roleOverrides.delete(key);
+		if (wasEffective) roleOverrideVersion.set(roleOverrideVersion.peek() + 1);
+	};
+}
+
 /** Every role painter key (`kind|role`, `.*` for prefixes) with how many times it was registered. */
 export function rolePainterRegistrations(): ReadonlyMap<string, number> {
 	return roleRegistrations;
 }
 
-/** The painter for `node`: its role's (exact, then nearest dotted prefix), else its kind's. */
+/** The newest override covering `node`: exact key first, then the nearest dotted prefix. */
+function roleOverrideFor(node: UiNode): Painter | undefined {
+	if (roleOverrides.size === 0) return undefined;
+	return byRole(roleOverrides, node)?.at(-1);
+}
+
+/** The painter for `node`: its override, else its role's (exact, then nearest dotted prefix), else its kind's. */
 export function painterFor(node: UiNode): Painter | undefined {
-	return byRole(rolePainters, node) ?? kindPainters.get(node.kind);
+	return roleOverrideFor(node) ?? byRole(rolePainters, node) ?? kindPainters.get(node.kind);
 }
 
 /**
@@ -308,6 +359,8 @@ export function paintNode(env: PaintEnvironment, node: UiNode, width: number, he
 		entry = createRoot(dispose => ({
 			block: computed(
 				() => {
+					// An override change (setRolePainterOverride or its disposal) repaints every block it may cover.
+					roleOverrideVersion();
 					if (node.props().hidden === true) return EMPTY_BLOCK;
 					const painter = painterFor(node);
 					if (!painter) throw new Error(`pi-tui: no terminal painter for <${node.kind}>`);

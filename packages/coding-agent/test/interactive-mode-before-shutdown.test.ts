@@ -64,6 +64,7 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		fileDeleteFallbackHandlers: [],
 		messageRenderers: new Map(),
 		composerShapes: new Map(),
+		rolePainters: [],
 		commands: new Map(),
 		flags: new Map(),
 		shortcuts: new Map(),
@@ -285,6 +286,7 @@ async function createShutdownHost() {
 			actions = contextActions;
 		},
 		getComposerShapes: () => [],
+		getRolePainters: () => [],
 		onError() {},
 		async emit() {},
 	};

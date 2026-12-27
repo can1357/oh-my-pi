@@ -4,6 +4,10 @@ import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
@@ -1113,5 +1117,36 @@ describe("ExtensionUiController search selector", () => {
 		expect(h.screen()).toContain("hit x");
 		h.press("enter");
 		expect(await picked).toBe("x");
+	});
+});
+
+describe("ExtensionUiController role painters", () => {
+	it("installs the active runner's painters, and removes them on dispose", async () => {
+		const h = makeHarness();
+		let painters = [
+			{ kind: "card" as const, role: "test.ui.role-painter", prefix: false, painter: () => ({ rows: ["ext"] }) },
+		];
+		Object.defineProperty(h.ctx.session, "extensionRunner", {
+			value: {
+				initialize() {},
+				onError() {},
+				emit: async () => undefined,
+				hasHandlers: () => false,
+				getComposerShapes: () => [],
+				getRolePainters: () => painters,
+			},
+			configurable: true,
+		});
+		defineRolePainter("card", "test.ui.role-painter", () => ({ rows: ["built-in"] }));
+		const node = new UiNode("card", { role: "test.ui.role-painter" });
+		const theme = loadThemeSync("dark");
+		const rows = () => renderBlock(node, 20, { theme }).rows.map(stripEscapes);
+
+		await h.controller.initHooksAndCustomTools();
+		expect(rows()).toEqual(["ext"]);
+		painters = [];
+		h.controller.syncExtensionRolePainters();
+		expect(rows()).toEqual(["built-in"]);
+		h.controller.disposeRolePainters();
 	});
 });
