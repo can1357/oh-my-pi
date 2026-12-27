@@ -19,6 +19,7 @@
 - Fixed browser clicks and `tab.check()` on Chromium tabs timing out on a checkbox or radio the page hides behind its label (moved off-screen, zero-size or `pointer-events:none`) without saying what to click; the timeout now names a selector for that label when one matches it alone ([#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed the Codex cache marker, hover and `/session` showing a hit after a miss. They now report the last reply's cache usage instead of promising the next hit ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
 - A text-only retry fallback is no longer skipped as too small when its window holds a snapcompact archive's text but not the image frames the failed model was billed for ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
+- Session ownership checks report sessions as unknown instead of free when the daemon stalls while enrolling an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.15] - 2026-12-27
 
