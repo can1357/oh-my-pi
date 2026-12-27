@@ -2372,6 +2372,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Independent discoveries that depend only on cwd/agentDir — kicked off in parallel and awaited
 	// at their respective consumer sites. Their work can overlap with model resolution, secret loading,
 	// session-context build, tool creation, MCP discovery, and extension discovery.
+	// Clear the process-wide scan cache so an in-process session start does not reuse an earlier session's scan.
+	resetCapabilities();
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
@@ -2458,19 +2460,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	customCommandsPromise.catch(() => {});
 	const skillsSettings = cfgSkills.get(settings);
 	const disabledExtensionIds = cfgDisabledExtensions.get(settings);
-	// A resume re-discovers skills from disk: the process-wide scan cache would
-	// otherwise serve the previous session's listing, hiding edits made between
-	// sessions, so the warm head's persisted promptSkills baseline (not live
-	// skills) is the only notice baseline until the next fold.
 	const discoveredSkillsPromise =
 		options.skills === undefined
-			? (() => {
-					resetCapabilities();
-					return logger.time("discoverSkills", discoverSkills, cwd, agentDir, {
-						...skillsSettings,
-						disabledExtensions: disabledExtensionIds,
-					});
-				})()
+			? logger.time("discoverSkills", discoverSkills, cwd, agentDir, {
+					...skillsSettings,
+					disabledExtensions: disabledExtensionIds,
+				})
 			: undefined;
 	discoveredSkillsPromise?.catch(() => {});
 
@@ -5096,6 +5091,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					listedSkills: [],
 				};
 			}
 
@@ -5304,12 +5300,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
 			const catalog = defaultPrompt.toolCatalog;
 			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
+			const baseBlock = defaultPrompt.systemPrompt[0];
+			const listedSkills =
+				baseBlock !== undefined && promptBlocks.some(block => block.includes(baseBlock))
+					? defaultPrompt.listedSkills
+					: [];
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
+				listedSkills,
 			};
 		};
 
@@ -5487,7 +5489,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			listedSkills: initialListedPromptSkills,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6469,6 +6475,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			rebuildSystemPrompt,
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
+			listedPromptSkills: initialListedPromptSkills,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,

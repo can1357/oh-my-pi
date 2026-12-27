@@ -69,6 +69,12 @@ export interface Skill {
 	_source?: SourceMeta;
 }
 
+/** Name and description of a skill as listed to the model. */
+export interface ListedSkill {
+	readonly name: string;
+	readonly description: string;
+}
+
 /**
  * Whether the `<skills>` listing and the skill notices show `skill`: not hidden by its frontmatter or
  * `skills.manualSkills` (`hide`), nor by name in `hidden` (the session's extension-hidden set).

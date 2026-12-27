@@ -715,6 +715,7 @@ import {
 	persistedHeadOf,
 	SessionTools,
 	type SessionToolsHost,
+	SKILLFUL_NOTICE_MESSAGE_TYPE,
 	type SkillVisibilitySnapshot,
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
@@ -3551,6 +3552,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			listedPromptSkills: config.listedPromptSkills,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
 			publishesSkills: config.publishesSkills,
@@ -16683,21 +16685,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Enabled covers top-level tools and tool commands: every path through
 			// which the model can still reach a reader.
 			const hasSkillReader = this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)));
-			const renderedSkills = renderSkillDescriptions(
-				hasSkillReader ? this.skills.filter(skill => isSkillListed(skill, this.hiddenSkillNames)) : [],
-			);
+			const listedSkills = hasSkillReader
+				? this.skills.filter(skill => isSkillListed(skill, this.hiddenSkillNames))
+				: [];
+			const renderedSkills = renderSkillDescriptions(listedSkills);
 			// Hidden-only sessions have no catalog rows, but the notice template
 			// still carries the `skill://<name>` syntax the model needs: hidden
 			// skills stay reachable by URI even though they are never listed.
 			const hasReadableSkills = hasSkillReader && this.skills.length > 0;
 			const alreadyAnnounced = this.agent.state.messages.some(
-				message => message.role === "custom" && message.customType === "skillful-notice",
+				message => message.role === "custom" && message.customType === SKILLFUL_NOTICE_MESSAGE_TYPE,
 			);
 			if (hasReadableSkills && !alreadyAnnounced) {
 				await this.sendCustomMessage(
 					{
-						customType: "skillful-notice",
+						customType: SKILLFUL_NOTICE_MESSAGE_TYPE,
 						content: prompt.render(skillfulNoticePrompt, { skills: renderedSkills }),
+						details: { announced: listedSkills.map(({ name, description }) => ({ name, description })) },
 						display: false,
 					},
 					{ deliverAs: "nextTurn" },

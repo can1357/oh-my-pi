@@ -8,6 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SkillVisibilitySnapshot } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -113,15 +114,21 @@ describe("auto-learn skill notice", () => {
 		sessionManager = SessionManager.inMemory(cwd),
 		toolNames?: string[],
 		model = getBundledModel("venice", "deepseek-v4-1-flash"),
+		extra?: { initialSkillVisibility?: SkillVisibilitySnapshot; settings?: Record<string, unknown> },
 	) =>
 		kit.start({
 			cwd,
 			agentDir: getAgentDir(),
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true }),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"autolearn.enabled": true,
+				...extra?.settings,
+			}),
 			model,
 			skills: undefined,
 			...(toolNames ? { toolNames } : {}),
+			...(extra?.initialSkillVisibility ? { initialSkillVisibility: extra.initialSkillVisibility } : {}),
 		});
 
 	async function writeSkill(session: AgentSession, action = "create", description = "Poll Apple store pickup") {
@@ -400,5 +407,63 @@ describe("auto-learn skill notice", () => {
 		const { first, resumed } = await saveAfterToolChangeAndResume(false);
 		expect(JSON.stringify(JSON.parse(first).system)).toContain(SKILL);
 		expect(noticeCount(resumed)).toBe(0);
+	});
+
+	it("preserves parked hidden skills across a warm revive into a cold fold (#22610)", async () => {
+		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+		const sessionFile = sessionManager.getSessionFile()!;
+		await writeSkillFile();
+		const firstSession = await startSession(sessionManager, undefined, undefined, {
+			initialSkillVisibility: { hiddenNames: new Set([SKILL]), promptHiddenNames: new Set([SKILL]) },
+		});
+		await firstSession.sendUserMessage("first");
+		const snap1 = firstSession.snapshotSkillVisibility();
+		expect(snap1?.promptHiddenNames.has(SKILL)).toBe(true);
+		await firstSession.dispose();
+
+		const warmSession = await startSession(await SessionManager.open(sessionFile), undefined, undefined, {
+			initialSkillVisibility: snap1,
+		});
+		await warmSession.sendUserMessage("second");
+		const snap2 = warmSession.snapshotSkillVisibility();
+		expect(snap2?.promptHiddenNames.has(SKILL)).toBe(true);
+		await warmSession.dispose();
+
+		const coldSession = await startSession(await SessionManager.open(sessionFile), undefined, undefined, {
+			initialSkillVisibility: snap2,
+		});
+		await coldSession.forceHeadFold();
+		await coldSession.sendUserMessage("third");
+		await coldSession.dispose();
+
+		const [first, second, third] = turns() as [string, string, string];
+		expect(systemPrompt(first)).not.toContain(SKILL);
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(noticeCount(second)).toBe(0);
+		expect(systemPrompt(third)).not.toContain(SKILL);
+		expect(noticeCount(third)).toBe(0);
+	});
+
+	it("does not duplicate the skill listing after resuming with skillful off and enabling it", async () => {
+		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+		const sessionFile = sessionManager.getSessionFile()!;
+		await writeSkillFile();
+		const firstSession = await startSession(sessionManager, undefined, undefined, {
+			settings: { skillful: false },
+		});
+		await firstSession.sendUserMessage("first");
+		await firstSession.dispose();
+
+		const resumed = await startSession(await SessionManager.open(sessionFile), undefined, undefined, {
+			settings: { skillful: false },
+		});
+		await resumed.setSkillful(true);
+		await resumed.sendUserMessage("second");
+		await resumed.dispose();
+
+		const [first, second] = turns() as [string, string];
+		expect(systemPrompt(first)).not.toContain(SKILL);
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(noticeCount(second)).toBe(1);
 	});
 });

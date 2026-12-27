@@ -30,7 +30,7 @@ import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile
 import { expandAtImports } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
 import { renderSkillDescriptions } from "./extensibility/skill-descriptions";
-import { isSkillListed, loadSkills, type Skill } from "./extensibility/skills";
+import { isSkillListed, type ListedSkill, loadSkills, type Skill } from "./extensibility/skills";
 import { InternalUrlRouter } from "./internal-urls/router";
 import type { SchemeHost } from "./internal-urls/types";
 import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" with { type: "text" };
@@ -666,6 +666,8 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
+	/** Skills rendered in this prompt's `<skills>` section (empty when omitted). */
+	listedSkills?: readonly ListedSkill[];
 	/** Tool catalog block 0 renders; undefined when omitted. */
 	toolCatalog?: RenderedToolCatalog;
 }
@@ -1091,9 +1093,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		agentMessaging,
 		mcpUriAccess,
 	};
-	const filteredSkills = renderSkillDescriptions(
-		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
-	);
+	const listed = hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [];
+	const filteredSkills = renderSkillDescriptions(listed);
 
 	const effectiveSystemPromptCustomization = dedupePromptSource(systemPromptCustomization, [
 		resolvedCustomPrompt,
@@ -1247,9 +1248,18 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		catalogTools && !resolvedCustomPrompt && toolInventory.length > 0 && rendered.text.includes(toolInventory)
 			? { text: toolInventory, tools: catalogTools }
 			: undefined;
+	const skillOffset = promptContextFiles.length;
+	const listedSkills = listed
+		.filter(
+			(_skill, index) =>
+				(rendered.ranges[skillOffset + index]?.length ?? 0) > 0 ||
+				(projectPrompt.ranges[skillOffset + index]?.length ?? 0) > 0,
+		)
+		.map(({ name, description }) => ({ name, description }));
 	return {
 		systemPrompt,
 		toolCommandCatalogNames,
+		listedSkills,
 		toolCatalog,
 		sources: { blocks: systemPrompt.slice(), sources },
 	};

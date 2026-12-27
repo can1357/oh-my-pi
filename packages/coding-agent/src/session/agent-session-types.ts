@@ -45,7 +45,7 @@ import type { CacheWarmer } from "./cache-warmer";
 import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
-import type { Skill, SkillWarning } from "../extensibility/skills";
+import type { ListedSkill, Skill, SkillWarning } from "../extensibility/skills";
 import type { InheritedContext } from "./agent-session-handle";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -461,6 +461,8 @@ export interface AgentSessionConfig {
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
+	/** Skills listed in the initial base prompt, as returned by `buildSystemPrompt`. */
+	listedPromptSkills?: readonly ListedSkill[];
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
