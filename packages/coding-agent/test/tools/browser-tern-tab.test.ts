@@ -122,9 +122,13 @@ function opsOf(fake: FakeDaemon): string[] {
 	return fake.requests.map(request => String(request.op.op));
 }
 
-async function openTab(fake: FakeDaemon, extra: Partial<TernOpenOptions> = {}): Promise<TernTab> {
+/** Opens a tab and, with `url`, makes its first navigation within the same budget. */
+async function openTab(
+	fake: FakeDaemon,
+	{ url, ...extra }: Partial<TernOpenOptions> & { url?: string } = {},
+): Promise<TernTab> {
 	client = new TernSocketClient({ socketPath: fake.socketPath });
-	return await TernTab.open(client, {
+	const tab = await TernTab.open(client, {
 		name: "main",
 		pane: 3,
 		viewport: VIEWPORT,
@@ -132,6 +136,8 @@ async function openTab(fake: FakeDaemon, extra: Partial<TernOpenOptions> = {}): 
 		allowedDomains: ["example.test"],
 		...extra,
 	});
+	if (url) await tab.goto(url, { timeoutMs: extra.timeoutMs ?? 5_000 });
+	return tab;
 }
 
 function beginRun(tab: TernTab, timeoutMs = 5_000, cwd = os.tmpdir()) {
@@ -204,8 +210,6 @@ describe("TernTab", () => {
 			const failure = await openTab(fake, { url: URL, timeoutMs: 1_500 }).catch((error: unknown) => error);
 			expect(String(failure)).toContain('tab.goto("https://example.test/") timed out');
 			expect(String(failure)).toContain("about:blank load since the goto");
-			// The PiP of the failed open is closed again.
-			expect(opsOf(fake)).toContain("close");
 		},
 	);
 
@@ -236,12 +240,6 @@ describe("TernTab", () => {
 		const tab = await openTab(fake, { url: URL });
 		const failure = await tab.goto(`${URL}#part`, { timeoutMs: 300 }).catch((error: unknown) => error);
 		expect(String(failure)).toContain(`address is now ${URL}#part`);
-	});
-
-	it("opens at about:blank without a goto, which a Tern web view would never load", async () => {
-		const fake = await startPage();
-		await openTab(fake, { url: "about:blank" });
-		expect(opsOf(fake)).not.toContain("goto");
 	});
 
 	it("reloads for a goto to the address the page shows, which an older Tern never navigates", async () => {
