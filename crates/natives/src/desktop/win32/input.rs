@@ -921,7 +921,8 @@ mod background {
 	/// `Thread.Join`) answers with the text still queued. A window found gone is
 	/// not reported.
 	fn maybe_unread(id: &str, hwnd: HWND) -> Option<String> {
-		let wait_ms = value_write::operation_wait_ms();
+		// A cancelled run does not wait for the answer either.
+		let wait_ms = control::check().map_or(0, |()| value_write::operation_wait_ms());
 		let reason = if wait_ms == 0 {
 			format!("the run was about to end, so omp did not check that window {id} read it")
 		} else if matches!(
