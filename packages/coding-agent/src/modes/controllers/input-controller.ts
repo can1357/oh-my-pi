@@ -41,6 +41,7 @@ import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/ski
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -1196,18 +1197,44 @@ export class InputController {
 
 	/**
 	 * The Stop control (the composer's, the working row's). Viewing a subagent, it stops that agent's
-	 * turn and nothing else: the draft and the main session stay as they are. On the main session it is
-	 * the interrupt; an explicit stop skips `input.confirmInterrupt`.
+	 * turn and nothing else. On the main session it is the interrupt; an explicit stop skips
+	 * `input.confirmInterrupt`.
 	 */
 	handleStop(): void {
-		if (!this.ctx.focusedAgentId) {
-			this.handleInterrupt({ confirmed: true });
-			return;
+		const id = this.ctx.focusedAgentId;
+		if (id) void this.stopAgent(id, this.ctx.viewSession);
+		else this.handleInterrupt({ confirmed: true });
+	}
+
+	/** Stop subagent `id`'s turn. Messages still queued for it come back unsent, ahead of the draft. */
+	async stopAgent(id: string, session: AgentViewSession): Promise<void> {
+		try {
+			await Promise.all([
+				session.withdrawQueuedInput().then(unsent => this.#returnUnsent(id, session, unsent)),
+				session.abort({ reason: USER_INTERRUPT_LABEL }),
+			]);
+			if (this.ctx.viewSession === session) this.ctx.clearIdleAgentRow();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
-		this.ctx.viewSession
-			.abort({ reason: USER_INTERRUPT_LABEL })
-			.then(() => this.ctx.clearIdleAgentRow())
-			.catch((error: unknown) => this.ctx.showError(error instanceof Error ? error.message : String(error)));
+	}
+
+	#returnUnsent(id: string, session: AgentViewSession, unsent: RestoredQueuedMessage[]): void {
+		for (const { text, images } of unsent) {
+			this.ctx.locallySubmittedUserSignatures.delete(`${text}\u0000${images?.length ?? 0}`);
+		}
+		if (this.ctx.viewSession === session) {
+			this.#restoreEntriesToEditor(unsent);
+		} else if (unsent.length > 0) {
+			// Not every one was typed in this composer: a collab guest's was not.
+			for (const { text, richText } of unsent) this.ctx.composer.addToHistory(text, richText);
+			this.#warnUnsent(id);
+		}
+	}
+
+	/** For a message to agent `id` that comes back while another view is open: that view's editor would send it elsewhere. */
+	#warnUnsent(id: string): void {
+		this.ctx.showWarning(`A message to ${id} was not sent. Press Up in an empty editor to recall it.`);
 	}
 
 	/** The interrupt (Esc in the composer, Stop on the main session): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
@@ -1775,7 +1802,7 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				await this.#submitToFocusedSession(text, "steer", richText, inputImages, inputImageLinks);
+				await this.#submitToAgent(this.ctx.focusedAgentId, text, "steer", richText, inputImages, inputImageLinks);
 				return;
 			}
 
@@ -2335,8 +2362,9 @@ export class InputController {
 		}
 	}
 
-	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
-	async #submitToFocusedSession(
+	/** Submit editor text to the focused subagent `id` (chat and continue shortcuts only). */
+	async #submitToAgent(
+		id: string,
 		text: string,
 		streamingBehavior: "steer" | "followUp",
 		richText?: readonly RichTextPart[],
@@ -2407,13 +2435,14 @@ export class InputController {
 				);
 			}
 		} catch (error) {
-			if (error instanceof PromptDroppedError) {
-				// Stopped before its run started: the unsent message comes back, as main's does. That is no failure
-				// to report, and a cost-cap refusal has already shown its own notice.
-				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			const inView = this.ctx.viewSession === target;
+			if (inView) restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			else this.#warnUnsent(id);
+			// Stopped before its run started is no failure to report, and a cost-cap refusal has shown its own notice.
+			if (!(error instanceof PromptDroppedError)) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			} else if (inView) {
 				this.ctx.clearIdleAgentRow();
-			} else {
-				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 			}
 		}
 		this.ctx.updatePendingMessagesDisplay();
@@ -2951,7 +2980,7 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			await this.#submitToAgent(this.ctx.focusedAgentId, text, "followUp", richText, images, imageLinks);
 			return;
 		}
 

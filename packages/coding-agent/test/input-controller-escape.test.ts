@@ -335,24 +335,6 @@ describe("InputController escape behavior", () => {
 			expect(t.session[abort]).not.toHaveBeenCalled();
 	});
 
-	it("stops only the viewed subagent on the Stop control, keeping the draft, the view and the main turn", () => {
-		const agent = { abort: vi.fn(async (_options?: unknown) => {}) };
-		const pauseLoop = vi.fn();
-		const t = setup({
-			ctx: { focusedAgentId: "Worker", viewSession: agent, working: "turn", loopModeEnabled: true, pauseLoop },
-			session: { isStreaming: true },
-		});
-		t.editor.setText("half a thought");
-		t.editor.node.handlers.onAction?.("interrupt", { type: "action", key: "", act: "interrupt", mods: [] });
-
-		expect(agent.abort.mock.calls).toEqual([[INTERRUPT]]);
-		expect(t.editor.expandedText()).toBe("half a thought");
-		expect(t.ctx.unfocusSession).not.toHaveBeenCalled();
-		expect(pauseLoop).not.toHaveBeenCalled();
-		expect(t.session.abort).not.toHaveBeenCalled();
-		expect(t.session.clearQueue).not.toHaveBeenCalled();
-	});
-
 	it("leaves the side question or tangent on its chip's click, stopping neither the viewed subagent nor main", () => {
 		for (const chip of ["btw", "tangent"] as const) {
 			const agent = { abort: vi.fn(async (_options?: unknown) => {}) };

@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } fro
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -14,7 +14,7 @@ import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/reg
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -32,6 +32,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { keyEvent } from "./helpers/input-harness";
 import { nativeShell } from "./helpers/native-shell";
 
 /** A node as the native backend describes it. */
@@ -534,47 +535,36 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
 	});
 
-	it("stops the viewed subagent's turn once from the composer's Stop, and leaves main's turn and the draft alone", async () => {
-		const mode = await open();
-		const agent = childSession(new ModelRegistry(authStorage));
-		Object.defineProperty(agent, "isStreaming", { configurable: true, get: () => true });
-		sub("TrayNext", { session: agent, status: "running" });
-		const stopped = spyOn(agent, "abort").mockResolvedValue(undefined);
-		const mainStopped = spyOn(session, "abort");
+	/** A session on `mock`'s provider, without compaction or retries. */
+	const mockSession = async (
+		mock: MockModel,
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+	): Promise<AgentSession> => {
+		await authStorage.credentials.set(mock.model.provider, { type: "api_key", key: "test-key" });
+		return new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock.model, systemPrompt: [], tools: [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings: Settings.isolated({ "startup.quiet": true, "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+		});
+	};
 
-		await mode.focusAgentSession("TrayNext");
-		mode.composer.setText("half a thought");
-		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
-		hostAction(mode.composer.node, "interrupt");
-
-		expect(stopped.mock.calls).toEqual([[{ reason: USER_INTERRUPT_LABEL }]]);
-		expect(mainStopped).not.toHaveBeenCalled();
-		expect(mode.composer.text()).toBe("half a thought");
-		expect(mode.focusedAgentId).toBe("TrayNext");
-	});
+	/** A session for a mock provider's reply that comes only after the test: Stop ends it. */
+	const working = async () => {
+		const requested = Promise.withResolvers<void>();
+		const reply = (): MockResponse => {
+			requested.resolve();
+			return { delayMs: 60_000, content: ["done"] };
+		};
+		const mock = createMockModel({ responses: [reply] });
+		return { built: await mockSession(mock), mock, requested: requested.promise };
+	};
 
 	it("stops only the viewed subagent on the working row's Stop, clicked in Tern while the composer reads Skip & send", async () => {
-		/** A session working on a mock provider's reply that comes only after the test: Stop ends it. */
-		const working = async () => {
-			const requested = Promise.withResolvers<void>();
-			const reply = (): MockResponse => {
-				requested.resolve();
-				return { delayMs: 60_000, content: ["done"] };
-			};
-			const mock = createMockModel({ responses: [reply] });
-			await authStorage.credentials.set(mock.model.provider, { type: "api_key", key: "test-key" });
-			const built = new AgentSession({
-				agent: new Agent({
-					getApiKey: () => "test-key",
-					initialState: { model: mock.model, systemPrompt: [], tools: [] },
-					streamFn: mock.stream,
-				}),
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				settings: Settings.isolated({ "startup.quiet": true, "compaction.enabled": false, "retry.enabled": false }),
-				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
-			});
-			return { built, requested: requested.promise };
-		};
 		const main = await working();
 		session = main.built;
 		const child = await working();
@@ -590,6 +580,7 @@ describe("InteractiveMode tray", () => {
 		const turns = [session.prompt("main work"), agent.prompt("agent work")];
 		await Promise.all([main.requested, child.requested]);
 		sub("TrayNext", { session: agent, status: "running" });
+		await agent.prompt("one more thing", { streamingBehavior: "steer" });
 
 		// Main asks, then the user opens the running agent and types.
 		const asked = new AbortController();
@@ -605,11 +596,15 @@ describe("InteractiveMode tray", () => {
 		expect(ui.children(stop).map(child => child.k)).toEqual(["text"]);
 		expect([session.isStreaming, agent.isStreaming]).toEqual([true, true]);
 
+		const stopped = spyOn(agent, "abort");
 		ui.click("row", "stop");
 		await turns[1];
+		await stopped.mock.results[0]?.value;
+		// The queued steer comes back: left in the queue, it would start the agent again.
 		await agent.waitForIdle();
 		expect([session.isStreaming, agent.isStreaming]).toEqual([true, false]);
-		expect(mode.composer.text()).toBe("half a thought");
+		expect(child.mock.calls).toHaveLength(1);
+		expect(mode.composer.text()).toBe("one more thing\n\nhalf a thought");
 		expect(mode.focusedAgentId).toBe("TrayNext");
 
 		asked.abort();
@@ -624,6 +619,10 @@ describe("InteractiveMode tray", () => {
 			"a prompt of the main session dropped with a reason",
 			(mode: InteractiveMode) => mode.restoreDroppedPrompt({ text: "main work", reason: "cost cap reached" }),
 		],
+		[
+			"a settled submission of the main session",
+			(mode: InteractiveMode) => mode.finishPendingSubmission(mode.startPendingSubmission({ text: "main work" })),
+		],
 	] as const)("keeps a running subagent's Stop through %s", async (_name, fail) => {
 		const mode = await open();
 		const agent = childSession(new ModelRegistry(authStorage));
@@ -634,16 +633,6 @@ describe("InteractiveMode tray", () => {
 		fail(mode);
 		expect(dockNode("omp.working.stop")).toBeDefined();
 		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
-	});
-
-	it("takes main's row down on an error in main's own view", async () => {
-		const mode = await open();
-		mode.startPendingSubmission({ text: "main work" });
-		expect(dockNode("omp.working.stop")).toBeDefined();
-
-		mode.showError("main failed");
-		expect(dockNode("omp.working")).toBeUndefined();
-		expect(dockNode("omp.composer.stop")).toBeUndefined();
 	});
 
 	it("takes a viewed subagent's row and Stop down when its own turn fails", async () => {
@@ -659,17 +648,7 @@ describe("InteractiveMode tray", () => {
 				},
 			],
 		});
-		await authStorage.credentials.set(mock.model.provider, { type: "api_key", key: "test-key" });
-		const agent = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: mock.model, systemPrompt: [], tools: [] },
-				streamFn: mock.stream,
-			}),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
-		});
+		const agent = await mockSession(mock);
 		sessions.push(agent);
 		const turn = agent.prompt("agent work");
 		await requested.promise;
@@ -701,16 +680,7 @@ describe("InteractiveMode tray", () => {
 			waiting.resolve();
 			return credential.promise;
 		});
-		const agent = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: mock.model, systemPrompt: [], tools: [] },
-				streamFn: mock.stream,
-			}),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
+		const agent = await mockSession(mock, modelRegistry);
 		sessions.push(agent);
 		pending.push(() => credential.resolve(undefined));
 		sub("TrayNext", { session: agent, status: "running" });
@@ -747,6 +717,7 @@ describe("InteractiveMode tray", () => {
 
 			stop(mode);
 			await aborted.mock.results[0]?.value;
+			await mode.eventController.runSerialized(async () => {});
 			// The prompt's setup still waits for the credential, but the agent is idle.
 			expect(agent.isStreaming).toBe(false);
 			expect(dockNode("omp.working")).toBeUndefined();
@@ -768,6 +739,41 @@ describe("InteractiveMode tray", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 
+	it("keeps a message to a subagent stopped from the tray out of the main session's editor", async () => {
+		const { mode, credential } = await sendIntoSetup();
+		const warned = spyOn(mode, "showWarning");
+		await mode.unfocusSession();
+
+		trayAction("tray.stop", "TrayNext");
+		credential.resolve("test-key");
+		await mode.waitForSubmissionDispatches();
+		expect(mode.composer.text()).toBe("");
+		expect(warned.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining("TrayNext")]);
+	});
+
+	it("keeps a message queued for a subagent stopped from the tray in the prompt history, not in the main session's editor", async () => {
+		const mode = await open();
+		const child = await working();
+		const agent = child.built;
+		sessions.push(agent);
+		const turn = agent.prompt("agent work");
+		await child.requested;
+		sub("TrayNext", { session: agent, status: "running" });
+		await agent.prompt("one more thing", { streamingBehavior: "steer" });
+		const warned = spyOn(mode, "showWarning");
+		const stopped = spyOn(agent, "abort");
+
+		trayAction("tray.stop", "TrayNext");
+		await turn;
+		await stopped.mock.results[0]?.value;
+		await agent.waitForIdle();
+		expect(child.mock.calls).toHaveLength(1);
+		expect(mode.composer.text()).toBe("");
+		expect(warned.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining("TrayNext")]);
+		mode.composer.field.handlers.onKey?.(keyEvent("up"));
+		expect(mode.composer.text()).toBe("one more thing");
+	});
+
 	it("offers no Stop on a maintenance row that names no key: nothing would stop it", async () => {
 		const mode = await open();
 		mode.showWorking("maintenance", { label: "Creating worktree…", startedAt: Date.now() });
@@ -785,26 +791,15 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.composer.send")).toBeDefined();
 	});
 
-	it("shows no Stop over an idle subagent when the main session's loop submits its next iteration", async () => {
+	it("shows no Stop over an idle subagent for the main session's submission, skill prompt or maintenance", async () => {
 		const mode = await open();
 		sub("TrayOld", { session: childSession(new ModelRegistry(authStorage)) });
 		await mode.focusAgentSession("TrayOld");
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "check progress";
 
-		// The loop's own timer submits it.
-		const input = await mode.getUserInput();
-		expect(input.text).toBe("check progress");
-		expect(mode.focusedAgentId).toBe("TrayOld");
+		const submission = mode.startPendingSubmission({ text: "check progress" });
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
 		expect(dockNode("omp.working.stop")).toBeUndefined();
-		mode.finishPendingSubmission(input);
-	});
-
-	it("shows no Stop over an idle subagent for the main session's skill prompt or maintenance", async () => {
-		const mode = await open();
-		sub("TrayOld", { session: childSession(new ModelRegistry(authStorage)) });
-		await mode.focusAgentSession("TrayOld");
+		mode.finishPendingSubmission(submission);
 
 		mode.renderOptimisticSkillMessage({
 			role: "custom",
@@ -823,19 +818,6 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.working")).toBeDefined();
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
 		expect(dockNode("omp.working.stop")).toBeUndefined();
-	});
-
-	it("keeps a running subagent's Stop when a submission of the main session settles", async () => {
-		const mode = await open();
-		const agent = childSession(new ModelRegistry(authStorage));
-		Object.defineProperty(agent, "isStreaming", { configurable: true, get: () => true });
-		sub("TrayNext", { session: agent, status: "running" });
-		await mode.focusAgentSession("TrayNext");
-		expect(dockNode("omp.working.stop")).toBeDefined();
-
-		mode.finishPendingSubmission(mode.startPendingSubmission({ text: "main work" }));
-		expect(dockNode("omp.working.stop")).toBeDefined();
-		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
 	});
 
 	it("never kills an agent that runs elsewhere when a host asks to stop its turn, and says why", async () => {

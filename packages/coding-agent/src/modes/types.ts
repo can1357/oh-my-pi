@@ -912,7 +912,7 @@ export interface InteractiveModeContext {
 	 */
 	clearIdleAgentRow(): void;
 	/** Interrupt key id a working row's stop control names; undefined while Esc would not cancel the run. */
-	maintenanceInterruptKey(): KeyId | undefined;
+	viewInterruptKey(): KeyId | undefined;
 	/** A click on a working row's stop control: stops the viewed session's run. */
 	interruptFromPointer(): void;
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */

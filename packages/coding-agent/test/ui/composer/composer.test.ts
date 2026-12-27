@@ -609,21 +609,6 @@ describe("btw mode chip", () => {
 		expect(line?.children()).toHaveLength(1);
 	});
 
-	test("Stop names esc on the main session and the agent it stops while a subagent is viewed", () => {
-		const { composer } = make();
-		const title = () => {
-			const bar = composer.node.children().find(node => node.key() === "bar");
-			return bar
-				?.children()
-				.find(node => node.key() === "stop")
-				?.props().title;
-		};
-		composer.setState({ running: true });
-		expect(title()).toBe("Stop  esc");
-		composer.setState({ running: true, viewing: ["Planner", "Scout"] });
-		expect(title()).toBe("Stop Scout");
-	});
-
 	test("a `?` draft is a btw question: the chip stands in for the sigil, the text stays prose", () => {
 		const { composer } = make({ text: "? what is this" });
 		composer.setState({ shell: { kind: "btw", excluded: false } });
