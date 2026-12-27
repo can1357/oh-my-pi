@@ -1383,6 +1383,118 @@ describe("ExtensionRunner", () => {
 			await expect(execution).rejects.toThrow(`Extension ${extPath("confirm.ts")} timed out after 25ms`);
 		});
 
+		it("pauses a tool_result handler timeout during custom dialogs, then resumes its budget", async () => {
+			const { runner } = await setup({
+				"approve-result.ts": ext(`pi.on("tool_result", async (event, ctx) => {
+					ctx.ui.notify("Result handler started");
+					const gate = Promise.withResolvers();
+					setTimeout(gate.resolve, 8);
+					await gate.promise;
+					const approved = await ctx.ui.custom(() => ({}));
+					ctx.ui.notify("Result dialog settled");
+					if (event.toolCallId === "tc-hang-after") {
+						await Promise.withResolvers().promise;
+					}
+					return {
+						content: [{ type: "text", text: approved ? "approved" : "denied" }],
+						isError: !approved,
+					};
+				});`),
+			});
+			const errors: Array<{ extensionPath: string; event: string; error: string }> = [];
+			runner.onError(err => errors.push(err));
+			let customDialog = Promise.withResolvers<boolean>();
+			let handlerStarted = Promise.withResolvers<void>();
+			let customStarted = Promise.withResolvers<void>();
+			let customCompleted = Promise.withResolvers<void>();
+			let customSignal: AbortSignal | undefined;
+			const custom: ExtensionUIContext["custom"] = async <T>(
+				factory: ExtensionCustomFactory<T>,
+				options?: ExtensionCustomOptions,
+			) => {
+				customSignal = options?.signal;
+				await factory(undefined as never, undefined as never, undefined as never, () => {});
+				customStarted.resolve();
+				return (await customDialog.promise) as T;
+			};
+			init(runner, {
+				ui: uiWith(runner, {
+					notify: message => {
+						if (message === "Result handler started") handlerStarted.resolve();
+						if (message === "Result dialog settled") customCompleted.resolve();
+					},
+					custom,
+				}),
+			});
+			vi.useFakeTimers();
+			let now = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => now);
+			testSetExtensionHandlerTimeoutMs(25);
+			const advance = (to: number) => {
+				vi.advanceTimersByTime(to - now);
+				now = to;
+			};
+
+			const resultPromise = runner.emitToolResult({
+				type: "tool_result",
+				toolName: "mcp__tyler_call",
+				toolCallId: "tc-approval",
+				input: {},
+				content: [{ type: "text", text: '{"status":"approval_required","request_id":1}' }],
+				details: undefined,
+				isError: false,
+			});
+			await handlerStarted.promise;
+			advance(8);
+			await customStarted.promise;
+			expect(customSignal?.aborted).toBe(false);
+
+			// Time spent waiting in the host dialog must not exhaust the 25ms handler budget.
+			advance(208);
+			expect(customSignal?.aborted).toBe(false);
+			customDialog.resolve(true);
+			await customCompleted.promise;
+			await expect(resultPromise).resolves.toEqual({
+				content: [{ type: "text", text: "approved" }],
+				isError: false,
+			});
+			expect(errors).toEqual([]);
+
+			// Remaining budget (17ms) resumes once the dialog settles and still enforces timeout.
+			customDialog = Promise.withResolvers<boolean>();
+			handlerStarted = Promise.withResolvers<void>();
+			customStarted = Promise.withResolvers<void>();
+			customCompleted = Promise.withResolvers<void>();
+			const hangPromise = runner.emitToolResult({
+				type: "tool_result",
+				toolName: "mcp__tyler_call",
+				toolCallId: "tc-hang-after",
+				input: {},
+				content: [{ type: "text", text: '{"status":"approval_required","request_id":2}' }],
+				details: undefined,
+				isError: false,
+			});
+			await handlerStarted.promise;
+			advance(216);
+			await customStarted.promise;
+			advance(416);
+			expect(customSignal?.aborted).toBe(false);
+			customDialog.resolve(true);
+			await customCompleted.promise;
+			advance(433);
+			await Promise.resolve();
+			await Promise.resolve();
+			vi.advanceTimersByTime(0);
+			await expect(hangPromise).resolves.toBeUndefined();
+			expect(errors).toEqual([
+				{
+					extensionPath: extPath("approve-result.ts"),
+					event: "tool_result",
+					error: "handler timed out after 25ms",
+				},
+			]);
+		});
+
 		it("charges async custom factory setup to the handler timeout until the dialog is presented", async () => {
 			const { runner } = await setup({
 				"factory.ts": ext(`pi.on("tool_call", async (_event, ctx) => {
