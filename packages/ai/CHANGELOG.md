@@ -10,6 +10,8 @@
 
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- Added `openrouter-transcriptions` (Kilo Gateway) and `openai-chat-transcribe` (audio-capable chat models) transcription runners ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+- HTTP 400/413 request dumps replace recorded `input_audio` data with a length marker ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

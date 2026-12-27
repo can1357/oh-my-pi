@@ -8,6 +8,7 @@
 - GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added Kilo Gateway speech-to-text rows (Parakeet TDT 0.6B v3, Whisper Large V3 Turbo, GPT-4o Mini Transcribe, Chirp 3) and a free `nemotron-omni-transcribe` row that transcribes through the free Nemotron 3 Nano Omni chat model ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
