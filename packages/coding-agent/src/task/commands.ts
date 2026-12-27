@@ -8,9 +8,15 @@ import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import { loadCapability } from "../discovery";
 // Embed command markdown files at build time
+import harnessAuditMd from "../prompts/agents/harness-audit.md" with { type: "text" };
 import initMd from "../prompts/agents/init.md" with { type: "text" };
+import promptAuditMd from "../prompts/agents/prompt-audit.md" with { type: "text" };
 
-const EMBEDDED_COMMANDS: { name: string; content: string }[] = [{ name: "init.md", content: prompt.render(initMd) }];
+const EMBEDDED_COMMANDS: { name: string; content: string }[] = [
+	{ name: "init.md", content: prompt.render(initMd) },
+	{ name: "prompt-audit.md", content: prompt.render(promptAuditMd) },
+	{ name: "harness-audit.md", content: prompt.render(harnessAuditMd) },
+];
 
 export const EMBEDDED_COMMAND_TEMPLATES: ReadonlyArray<{ name: string; content: string }> = EMBEDDED_COMMANDS;
 

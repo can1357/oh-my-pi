@@ -165,6 +165,8 @@ See [Subagents](/docs/subagents).
 | `/green` | Send a prompt that has omp iterate on CI failures until the branch is green. |
 | `/cleanse [request] [--all]` | Find project diagnostics, such as type errors, and fix them with parallel subagents. |
 | `/init` | Have omp explore the repository and write an `AGENTS.md` for it. |
+| `/prompt-audit [paths or focus]` | Check `AGENTS.md`, rules, skills, and prompts for stale, conflicting, or outdated instructions, and propose a diff. |
+| `/harness-audit [paths or focus]` | Check the code that runs an LLM agent for outdated workarounds, silent failures, and prompt-cache breaks, and propose a diff. |
 | `/security <subcommand>` | Plan, run, and inspect security scans. |
 | `/omfg <complaint>` | Turn a complaint about recurring behavior into a stream rule that stops it. |
 
@@ -265,7 +267,7 @@ The command menu also lists commands that do not ship with omp:
 | MCP prompts | `/<server>:<prompt>` | Prompts published by connected MCP servers. See [MCP servers](/docs/mcp). |
 | Extension commands | `/<name>` | Extensions and plugins. See [Ways to extend omp](/docs/extend). |
 
-Built-in names are reserved. `/review`, `/green`, `/annotate`, and `/init` ship with omp but are ordinary commands, so a command of your own with the same name replaces them.
+Built-in names are reserved. `/review`, `/green`, `/annotate`, `/init`, `/prompt-audit`, and `/harness-audit` ship with omp but are ordinary commands, so a command of your own with the same name replaces them.
 
 ## Shortcuts for typing commands
 
