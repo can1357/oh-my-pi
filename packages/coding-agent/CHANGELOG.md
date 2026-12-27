@@ -62,6 +62,8 @@
 - On Chromium, a browser call that has finished no longer waits for a busy page before answering, which could end with its result lost and the tab closed ([#24516](https://github.com/can1357/oh-my-pi/pull/24516) by [@will-bogusz](https://github.com/will-bogusz))
 - `tab.expect()` right after a click or `tab.act()` no longer judges a Chromium page from before that step had landed, which returned `false` for steps that worked ([#24517](https://github.com/can1357/oh-my-pi/pull/24517) by [@will-bogusz](https://github.com/will-bogusz))
 - Taking a queued message back into the editor no longer drops another one that is already on its way to the model from the queue display, and interrupting gives that one back too ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
+- Messages from other agents and extensions no longer vanish when a run is interrupted, or fails, while it prepares your queued follow-up ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
+- Interrupting to send queued input now also delivers follow-ups that another agent or an extension queued, not only yours ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it

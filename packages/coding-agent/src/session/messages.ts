@@ -1670,6 +1670,20 @@ function convertOneCached(
 	return fragment;
 }
 
+/**
+ * A prompt a client sent for another agent (RPC `prompt` with an agent `source`): an `irc:incoming`
+ * record without the bus message id every record delivered over the IRC bus carries. It starts turns
+ * as a user's prompt does, but is never user-authored.
+ */
+export function isAgentSourcedPrompt(message: AgentMessage): boolean {
+	return (
+		message.role === "custom" &&
+		message.customType === "irc:incoming" &&
+		isRecord(message.details) &&
+		message.details.id === undefined
+	);
+}
+
 /** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
 export function isUserAuthoredMessage(message: AgentMessage): boolean {
 	return message.role === "user" || (message.role === "custom" && isUserTurnInitiator(message));

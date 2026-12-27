@@ -566,6 +566,7 @@ import {
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
+	isAgentSourcedPrompt,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
@@ -2235,7 +2236,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (agent.hasQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn so
 	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
-	 *  resume turn whose aside poll already consumes these (no double-wake). */
+	 *  resume turn whose aside poll already consumes these (no double-wake); a blocked queue drain
+	 *  starts none. */
 	#resumeStrandedIrcAsides(): void {
 		if (this.#queueDrainPauseDepth > 0 || this.#isDisposed || this.isStreaming || !this.#irc.hasPending()) {
 			return;
@@ -2253,7 +2255,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// non-streaming session, so without this guard it would wake/refresh into the still-old context
 		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 		if (this.#unsubscribeAgent === undefined) return;
-		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
+		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages() && !this.#queuedMessageDrainBlocked) {
+			return;
+		}
 		// Parked and windowed wake records resume alongside ordinary stranded asides;
 		// they were already decided wake-intended when queued.
 		const records = [...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
@@ -3475,8 +3479,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
-			const records = this.#irc.drainPending({ keepPeerMessages });
-			for (const record of records) this.#unreadMessages.delete(record);
+			const records = this.#irc.takeForRun({ keepPeerMessages }, record => this.#unreadMessages.delete(record));
 			const queued: AsideMessage[] = records.map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
@@ -11489,7 +11492,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * answered yet (an interrupt before any output) runs again as is: a continue
 	 * directive would add nothing. Otherwise the hidden manual-continue directive
 	 * asks the model to pick its work back up. A conversation with neither a user
-	 * turn nor a compaction/branch summary of earlier ones cannot be continued.
+	 * turn, a client's agent-sourced prompt, nor a compaction/branch summary of
+	 * earlier ones cannot be continued.
 	 * `onAdmitted` fires once a continue directive claims the session; a resume that
 	 * schedules the continuation or hands the run to queued input returns without
 	 * calling it, once that is under way.
@@ -11539,6 +11543,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const resumable = this.agent.state.messages.some(
 				message =>
 					isUserAuthoredMessage(message) ||
+					isAgentSourcedPrompt(message) ||
 					message.role === "compactionSummary" ||
 					message.role === "branchSummary",
 			);

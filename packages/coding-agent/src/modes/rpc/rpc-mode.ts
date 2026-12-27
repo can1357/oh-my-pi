@@ -473,6 +473,7 @@ function rpcAgentPromptMessage(
 		customType: "irc:incoming",
 		content: images?.length ? [{ type: "text", text: envelope }, ...images] : envelope,
 		display: true,
+		// No `id`: only bus messages have one, which is how `isAgentSourcedPrompt` tells them apart.
 		details: { from: source.from, message: text },
 		attribution: "agent",
 	};

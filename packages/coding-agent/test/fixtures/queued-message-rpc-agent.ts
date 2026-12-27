@@ -25,6 +25,11 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 const followUpQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 	while (agent.peekFollowUpQueue().length === 0) await delay(10, undefined, { signal });
 };
+const followUpAndAsideQueued: MockHandler = async (_context, options) => {
+	await followUpQueued(options?.signal);
+	await asideQueued(options?.signal);
+	return started;
+};
 // QUEUED_RPC_SCRIPT varies the first model call, which otherwise answers at once:
 // - "hold": streams until aborted.
 // - "slow-revoke": streams until aborted; a computer-use controller acknowledges each abort only after
@@ -43,6 +48,9 @@ const followUpQueued = async (signal: AbortSignal | undefined): Promise<void> =>
 //   answers once a submission is admitted while it streams.
 // - "hold-delivery": streams until a follow-up is queued, then answers; the request carrying that follow-up is
 //   held at its API key lookup, announced by a notice, until a steer is queued or the follow-up is taken back.
+// - "hold-prepare": streams until a follow-up and an aside are queued, then answers; the preparation of that
+//   follow-up at the run's stop boundary, announced by a notice, is held until aborted.
+// - "fail-prepare", "fail-prepare-twice": as "hold-prepare", but that preparation fails, once or twice.
 // The "setup-" scripts hold the first prompt in turn setup, before its run starts:
 // - "setup-hold": until aborted.
 // - "setup-no-key": until an aside is queued; that prompt then fails for want of an API key, later ones run.
@@ -50,6 +58,9 @@ const followUpQueued = async (signal: AbortSignal | undefined): Promise<void> =>
 // - "no-key-after-aside": holds the first prompt's API key lookup, after its setup took pending asides along,
 //   until an aside is queued; that prompt then fails for want of a key.
 const firstCall: Record<string, MockHandler> = {
+	"hold-prepare": followUpAndAsideQueued,
+	"fail-prepare": followUpAndAsideQueued,
+	"fail-prepare-twice": followUpAndAsideQueued,
 	hold: held,
 	"slow-revoke": held,
 	"hold-then-fail": held,
@@ -165,6 +176,19 @@ const session = new AgentSession({
 	],
 	skillsSettings: { enableSkillCommands: true },
 });
+const failedPreparations: Record<string, number> = { "fail-prepare": 1, "fail-prepare-twice": 2 };
+if (script === "hold-prepare" || script in failedPreparations) {
+	const prepare = agent.prepareQueuedMessages;
+	let failures = failedPreparations[script] ?? 0;
+	agent.prepareQueuedMessages = async (messages, signal, queue) => {
+		if (script === "hold-prepare") {
+			session.emitNotice("info", "preparation held");
+			await delay(600_000, undefined, { signal });
+		}
+		if (failures-- > 0) throw new Error("preparation failed");
+		return prepare?.(messages, signal, queue);
+	};
+}
 jobs?.register("bash", "wake the run", ({ signal }) => delay(600_000, "job finished", { signal }), { ownerId: "Main" });
 if (script === "slow-revoke") {
 	registerComputerController(session.getEvalKernelOwnerId(), {

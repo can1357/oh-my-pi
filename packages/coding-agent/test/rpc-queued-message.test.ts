@@ -28,6 +28,9 @@ describe("RPC queued-message editing", () => {
 		| "slow-revoke"
 		| "hold-then-fail"
 		| "hold-delivery"
+		| "hold-prepare"
+		| "fail-prepare"
+		| "fail-prepare-twice"
 		| "until-steer"
 		| "internal-steer"
 		| "live-steer"
@@ -626,6 +629,48 @@ describe("RPC queued-message editing", () => {
 			30_000,
 		);
 
+		test("a host abort records an aside its run took while a user follow-up behind it was being prepared", async () => {
+			await startStreamingTurn("hold-prepare");
+			const held = Promise.withResolvers<void>();
+			client.onSessionEvent(event => {
+				if (event.type === "notice" && event.message === "preparation held") held.resolve();
+			});
+			await client.prompt("then run the tests", undefined, "followUp");
+			const result = await promptResultOf(async () => {
+				const id = await client.prompt("check the build", undefined, "aside", supervisor);
+				await withTimeout(held.promise, 10_000, "The follow-up was never prepared");
+				await client.abort();
+				return id;
+			});
+			expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+			const state = await client.getState();
+			expect(state).toMatchObject({ isStreaming: false, queuedMessageCount: 1 });
+			const messages = await client.getMessages();
+			expect(messages.at(-1)).toMatchObject(fromSupervisor("check the build"));
+			expect(userTexts(messages)).toEqual(turns("start a long turn"));
+		}, 30_000);
+
+		test.each([
+			["once, so the follow-up's next run reads it", "fail-prepare", ["then run the tests", "check the build"]],
+			["again, so it starts its own turn", "fail-prepare-twice", ["check the build", "then run the tests"]],
+		] as const)(
+			"an aside its run took reports the run that reads it when preparing the follow-up behind it fails %s",
+			async (_label, script, order) => {
+				await startStreamingTurn(script);
+				await client.prompt("then run the tests", undefined, "followUp");
+				const result = await promptResultOf(() => client.prompt("check the build", undefined, "aside", supervisor));
+				expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+				await client.waitForSettled(10_000);
+				const messages = await client.getMessages();
+				const delivered = messages.flatMap(message => {
+					const text = JSON.stringify("content" in message ? message.content : "");
+					return order.filter(prompt => text.includes(prompt));
+				});
+				expect(delivered).toEqual([...order]);
+			},
+			30_000,
+		);
+
 		test("a follow-up an abort holds reports aborted when abort_and_restore_queue records it", async () => {
 			await startStreamingTurn();
 			const result = await promptResultOf(async () => {
@@ -702,6 +747,36 @@ describe("RPC queued-message editing", () => {
 			},
 			30_000,
 		);
+
+		test("resume runs an interrupted prompt again as is, then continues the answered conversation", async () => {
+			client = createClient("hold");
+			await client.start();
+			const turnStarted = Promise.withResolvers<void>();
+			client.onEvent(event => {
+				if (event.type === "turn_start") turnStarted.resolve();
+			});
+			const roles = async () => (await client.getMessages()).map(message => message.role);
+			await client.prompt("check the build", undefined, undefined, supervisor);
+			await withTimeout(turnStarted.promise, 10_000, "The agent-source turn never started streaming");
+			await client.resume();
+			await client.waitForSettled(10_000);
+			expect(await roles()).toEqual(["custom", "assistant"]);
+
+			await client.resume();
+			await client.waitForSettled(10_000);
+			expect(await roles()).toEqual(["custom", "assistant", "developer", "assistant"]);
+		}, 30_000);
+
+		test("resume runs a prompt recorded without a turn", async () => {
+			client = createClient("setup-no-key");
+			await client.start();
+			await client.prompt("start a turn");
+			const result = await promptResultOf(() => client.prompt("check the build", undefined, "aside", supervisor));
+			expect(result).toMatchObject({ agentInvoked: true, status: "aborted" });
+			await client.resume();
+			await client.waitForSettled(10_000);
+			expect((await client.getMessages()).map(message => message.role)).toEqual(["custom", "assistant"]);
+		}, 30_000);
 
 		test("reads a null streamingBehavior or source as omitted", async () => {
 			await client.start();
