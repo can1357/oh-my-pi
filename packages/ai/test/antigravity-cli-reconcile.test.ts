@@ -380,6 +380,56 @@ describe("antigravity-cli planTurn", () => {
 		const edited = [user("a completely rewritten first prompt"), ...messages.slice(1)];
 		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
 	});
+
+	it("probes only the winning checkpoint's store, newest usable first", () => {
+		const messages: Message[] = [user("q1")];
+		recordCheckpoint(messages, "deleted-side-1");
+		messages.push(user("q2"));
+		recordCheckpoint(messages, "deleted-side-2");
+		messages.push(user("q3"));
+		const newest = recordCheckpoint(messages, "main");
+		messages.push(user("follow-up"));
+
+		const probed: string[] = [];
+		const onDisk = (id: string) => {
+			probed.push(id);
+			return id === "main";
+		};
+
+		expect(planTurn(messages, undefined, undefined, onDisk)).toEqual({
+			kind: "restore",
+			conversationId: newest.conversationId,
+			digest: newest.digest,
+			checkpoint: newest.checkpoint,
+			replay: [user("follow-up")],
+		});
+		expect(probed).toEqual(["main"]);
+	});
+
+	it("falls back to the newest store still on disk and probes no older one", () => {
+		const messages: Message[] = [user("q1")];
+		recordCheckpoint(messages, "kept-older");
+		messages.push(user("q2"));
+		const survivor = recordCheckpoint(messages, "kept-newer");
+		messages.push(user("q3"));
+		recordCheckpoint(messages, "deleted-side");
+		messages.push(user("follow-up"));
+
+		const probed: string[] = [];
+		const onDisk = (id: string) => {
+			probed.push(id);
+			return id !== "deleted-side";
+		};
+
+		expect(planTurn(messages, undefined, undefined, onDisk)).toEqual({
+			kind: "restore",
+			conversationId: survivor.conversationId,
+			digest: survivor.digest,
+			checkpoint: survivor.checkpoint,
+			replay: messages.slice(4),
+		});
+		expect(probed).toEqual(["deleted-side", "kept-newer"]);
+	});
 });
 
 describe("antigravity-cli toolResultDelivery", () => {
