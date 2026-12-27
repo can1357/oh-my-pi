@@ -2458,12 +2458,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	customCommandsPromise.catch(() => {});
 	const skillsSettings = cfgSkills.get(settings);
 	const disabledExtensionIds = cfgDisabledExtensions.get(settings);
+	// A resume re-discovers skills from disk: the process-wide scan cache would
+	// otherwise serve the previous session's listing, hiding edits made between
+	// sessions, so the warm head's persisted promptSkills baseline (not live
+	// skills) is the only notice baseline until the next fold.
 	const discoveredSkillsPromise =
 		options.skills === undefined
-			? logger.time("discoverSkills", discoverSkills, cwd, agentDir, {
-					...skillsSettings,
-					disabledExtensions: disabledExtensionIds,
-				})
+			? (() => {
+					resetCapabilities();
+					return logger.time("discoverSkills", discoverSkills, cwd, agentDir, {
+						...skillsSettings,
+						disabledExtensions: disabledExtensionIds,
+					});
+				})()
 			: undefined;
 	discoveredSkillsPromise?.catch(() => {});
 

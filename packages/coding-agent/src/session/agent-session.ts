@@ -8265,6 +8265,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			promptSkills: fold.promptSkills,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -18553,6 +18554,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.warn("Failed to reconcile session mode after switch", {
 					targetSessionFile: sessionPath,
 					error: String(error),
+				});
+			}
+			// Rescan reloadable skills before restoring the head so notices diff the target
+			// prompt against what is currently on disk, not the outgoing session's stale list.
+			try {
+				await this.#tools.rediscoverSkills();
+			} catch (skillErr) {
+				logger.warn("Failed to rediscover skills after session switch", {
+					targetSessionFile: sessionPath,
+					error: String(skillErr),
 				});
 			}
 			// Refresh the workspace-roots block to match the resumed session's directory set.
