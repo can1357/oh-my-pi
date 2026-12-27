@@ -542,8 +542,9 @@ export const cfgToolsRestrictedFolders = register({
 	},
 });
 
-// Tool guard: the judge role screens calls that approval allowed. Whether it runs, its thresholds and the
-// user's allowances are read from the operator layers (Settings.grantAuthority()), never from a project.
+// Tool guard: the judge role screens calls that approval allowed. Whether it runs, its thresholds, the user's
+// allowances and the judge role itself are read from the operator layers (Settings.grantAuthority()), never
+// from a project.
 export const cfgToolGuardEnabled = register({
 	id: "tools.guard.enabled",
 	type: "boolean",

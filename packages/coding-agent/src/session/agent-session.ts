@@ -773,6 +773,7 @@ import {
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
+	cfgSessionMaxCost,
 	cfgSkillful,
 	cfgTextVerbosity,
 	cfgTierAdvisor,
@@ -5004,8 +5005,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			cwd: () => this.sessionManager.getCwd(),
 			judge: () => {
+				// The agent can write the project config, so the project neither chooses who judges the agent nor
+				// stops the judge with a cost cap of its own.
+				const authority = this.settings.grantAuthority();
+				const costGate = this.#costGate;
 				const judge = resolveJudge({
 					settings: this.settings,
+					roleSettings: authority,
 					registry: this.#modelRegistry,
 					sessionModel: this.model,
 					sessionId: this.sessionId,
@@ -5014,7 +5020,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
 					cache: sharedJudgmentCache(),
-					costGate: this.#costGate,
+					costGate: {
+						// Refuses only once the session's own requests stop too, and at the operator's cap.
+						admit: () => {
+							const cap = cfgSessionMaxCost.get(authority);
+							if (cap !== undefined && costGate.spent >= cap) costGate.admit();
+						},
+						record: cost => costGate.record(cost),
+					},
 				});
 				// The judgment carries the user's requests, so it follows the session's credential redaction and
 				// masks configured secrets in what the guard does not mask itself (the directories).

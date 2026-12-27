@@ -175,6 +175,8 @@ tools:
 
 Whether the guard runs, its allowances and its thresholds are read only from your global config, `--config` overlays, and runtime overrides (`Settings.grantAuthority()`), never from project config or `AGENTS.md`: a repository the agent can write must not tell the guard what you allow. A project layer can neither turn the guard on (that would send session context to the judge role without your consent) nor off.
 
+The guard's judge comes from the same layers: `modelRoles.judge`, `retry.fallbackChains.judge`, `modelProviderOrder` and `judgment.attemptTimeoutMs` in a project's config do not apply to it, though they still apply to other judge features. A judge role you saved to the project (`modelRoleStorage: project`) does not count either; set it in your global config. Nor does a cap only the project sets in `session.maxCost` stop the guard's judge; your own does, once it stops the session's requests. A project can still narrow where session context goes, not widen it: `models.noJudge` and `models.offline` keep the guard on the session model's provider when you or the project set them, and `disabledProviders` skips a judge on a disabled provider. The session's model judges when no native judge resolves. A project that disables the session model's provider along with every judge's leaves no judge, so calls go through unjudged; the session's own model requests fail then too.
+
 The design, question wording, and thresholds are ported from [nace-ai/intern](https://github.com/nace-ai/intern)'s System 1 guard (Apache-2.0).
 
 ## Per-tool prompt details

@@ -100,6 +100,12 @@ export interface JudgmentUsage {
 
 export interface JudgeDeps {
 	settings: Settings;
+	/**
+	 * Settings that choose the judges and pace them: the `judge` role, its fallback chain, provider order and
+	 * per-attempt timeout. Defaults to `settings`. `models.noJudge` and `models.offline` apply when either sets them.
+	 * The tool guard passes {@link Settings.grantAuthority}, so a project cannot pick its own judge.
+	 */
+	roleSettings?: Settings;
 	registry: ModelRegistry;
 	/** The session's active model, appended when the judge role does not already route to it. */
 	sessionModel?: Model;
@@ -118,7 +124,7 @@ export interface JudgeDeps {
 	/** Answer cache for native judgments; omitted runs every question against the provider. */
 	cache?: JudgmentCache;
 	/** The session tree's cost gate: refuses each candidate attempt at the cap and adds billed attempts' cost. */
-	costGate?: CostGateApi;
+	costGate?: Pick<CostGateApi, "admit" | "record">;
 	/**
 	 * Model selector tried first, as an explicit candidate, before the `judge` role chain
 	 * (which follows without duplicates). Resolved against the judge role's candidate pool
@@ -188,20 +194,20 @@ const CANDIDATE_TTL_MS = 1_000;
 const kRejections = Symbol("judgment.rejections");
 const kRejectionListeners = Symbol("judgment.rejectionListeners");
 const kTimeouts = Symbol("judgment.timeouts");
-/** Last resolved judge role chain, carried by the registry it was drawn from. */
-const kRoleChain = Symbol("judgment.roleChain");
+/** Last resolved judge role chain of each settings view, carried by the registry it was drawn from. */
+const kRoleChains = Symbol("judgment.roleChains");
+interface CachedRoleChain {
+	revision: number;
+	pool: Model[];
+	roleChain: RoleChainCandidate[];
+	list: RoleChainCandidate[];
+	expiresAt: number;
+}
 interface RegistryWithRejections extends ModelRegistry {
 	[kRejections]?: Map<string, CandidateRejection>;
 	[kRejectionListeners]?: Set<() => void>;
 	[kTimeouts]?: Map<string, number>;
-	[kRoleChain]?: {
-		settings: Settings;
-		revision: number;
-		pool: Model[];
-		roleChain: RoleChainCandidate[];
-		list: RoleChainCandidate[];
-		expiresAt: number;
-	};
+	[kRoleChains]?: WeakMap<Settings, CachedRoleChain>;
 }
 
 /**
@@ -210,27 +216,22 @@ interface RegistryWithRejections extends ModelRegistry {
  * afresh; registry or credential changes still wait out the TTL, so the live gate {@link hasNativeJudge} can
  * briefly see a different chain after a login or discovery change.
  */
-function cachedJudgeRoleChain(
-	settings: Settings,
-	registry: RegistryWithRejections,
-): { pool: Model[]; roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
+function cachedJudgeRoleChain(settings: Settings, registry: RegistryWithRejections): CachedRoleChain {
 	const now = Date.now();
 	const revision = settings.revision;
-	const cached = registry[kRoleChain];
-	if (cached && cached.settings === settings && cached.revision === revision && now < cached.expiresAt) {
-		return cached;
-	}
+	const chains = (registry[kRoleChains] ??= new WeakMap());
+	const cached = chains.get(settings);
+	if (cached && cached.revision === revision && now < cached.expiresAt) return cached;
 	const pool = roleCandidatePool("judge", settings, registry);
 	const roleChain = resolveRoleChain("judge", settings, pool);
-	const entry = {
-		settings,
+	const entry: CachedRoleChain = {
 		revision,
 		pool,
 		roleChain,
 		list: textJudgeRoleChain(roleChain),
 		expiresAt: now + CANDIDATE_TTL_MS,
 	};
-	registry[kRoleChain] = entry;
+	chains.set(settings, entry);
 	return entry;
 }
 
@@ -536,13 +537,25 @@ export function onJudgeRejection(registry: ModelRegistry, listener: () => void):
 	};
 }
 
+/** Whether `settings` keep judgments on the active session's provider. */
+function judgesRestricted(settings: Settings): boolean {
+	return cfgNoJudge.get(settings) || cfgOffline.get(settings);
+}
+
 /** Restrict auxiliary judgments to the active provider when requested; an unknown provider fails closed. */
 function allowedJudgeCandidates(
 	candidates: RoleChainCandidate[],
 	settings: Settings,
 	sessionModel?: Model,
 ): RoleChainCandidate[] {
-	if (!cfgNoJudge.get(settings) && !cfgOffline.get(settings)) return candidates;
+	return judgesRestricted(settings) ? sessionProviderCandidates(candidates, sessionModel) : candidates;
+}
+
+/** The candidates on the active session's provider; none when it is unknown. */
+function sessionProviderCandidates(
+	candidates: RoleChainCandidate[],
+	sessionModel: Model | undefined,
+): RoleChainCandidate[] {
 	const provider = sessionModel?.provider;
 	return provider ? candidates.filter(candidate => candidate.model.provider === provider) : [];
 }
@@ -602,6 +615,8 @@ export async function judgeNatively<Q extends Questions>(
 export class ChainJudge implements Judge {
 	readonly label = "judge role chain";
 	readonly #deps: JudgeDeps;
+	/** {@link JudgeDeps.roleSettings}, or the caller's settings. */
+	readonly #roleSettings: Settings;
 	readonly #telemetry: AgentTelemetry | undefined;
 	/** Text-judgment candidates memoized per resolved chain; image candidates depend on each request's images. */
 	#candidates: { chain: RoleChainCandidate[]; list: RoleChainCandidate[] } | undefined;
@@ -618,6 +633,7 @@ export class ChainJudge implements Judge {
 
 	constructor(deps: JudgeDeps) {
 		this.#deps = deps;
+		this.#roleSettings = deps.roleSettings ?? deps.settings;
 		this.#telemetry = resolveTelemetry(deps.telemetry, deps.sessionId);
 	}
 
@@ -684,7 +700,7 @@ export class ChainJudge implements Judge {
 	): Promise<T> {
 		const requiresImages = (request?.images?.length ?? 0) > 0;
 		const signal = options.signal;
-		const timeoutMs = cfgJudgmentAttemptTimeoutMs.get(this.#deps.settings);
+		const timeoutMs = cfgJudgmentAttemptTimeoutMs.get(this.#roleSettings);
 		let lastFailure: string | undefined;
 		let lastUnavailable: string | undefined;
 		let compatibleCandidate = false;
@@ -836,7 +852,8 @@ export class ChainJudge implements Judge {
 	}
 
 	#roleChains(): { roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
-		const { settings, registry, leadModel, purpose } = this.#deps;
+		const { registry, leadModel, purpose } = this.#deps;
+		const settings = this.#roleSettings;
 		const cached = cachedJudgeRoleChain(settings, registry);
 		const selector = leadModel?.trim();
 		if (!selector) return cached;
@@ -859,11 +876,9 @@ export class ChainJudge implements Judge {
 	#resolveCandidates(request?: JudgmentRequest): RoleChainCandidate[] {
 		const { sessionModel } = this.#deps;
 		const resolved = this.#roleChains();
-		const restricted = cfgNoJudge.get(this.#deps.settings) || cfgOffline.get(this.#deps.settings);
+		const restricted = judgesRestricted(this.#deps.settings) || judgesRestricted(this.#roleSettings);
 		if (restricted && !sessionModel?.provider) return [];
-		const roleChain = restricted
-			? allowedJudgeCandidates(resolved.roleChain, this.#deps.settings, sessionModel)
-			: resolved.roleChain;
+		const roleChain = restricted ? sessionProviderCandidates(resolved.roleChain, sessionModel) : resolved.roleChain;
 		const chain = restricted ? textJudgeRoleChain(roleChain) : resolved.list;
 		const images = request?.images ?? [];
 		// A prompted model cannot locate anything, so no session fallback either.

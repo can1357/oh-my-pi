@@ -14,7 +14,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { JudgmentRequest, Message, Questions, UserMessage } from "@oh-my-pi/pi-ai";
 import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ExtensionRuntime,
@@ -55,6 +55,7 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { toolSession } from "../helpers/ucodingagen7";
 
@@ -1429,6 +1430,93 @@ describe("tool guard", () => {
 
 		expect(await guard.check(bash, { command: "rm -rf /srv/db" }, "exec")).toBeUndefined();
 		expect(judge.requests).toHaveLength(0);
+	});
+
+	it.each([
+		{
+			name: "asks the operator's judge, not the one a project names",
+			project: { modelRoles: { judge: "project-judge/decider" }, retry: { fallbackChains: { judge: [] } } },
+			asks: true,
+		},
+		{
+			name: "asks the operator's judge past a cost cap only the project sets",
+			project: { session: { maxCost: 0.01 } },
+			asks: true,
+		},
+		{
+			name: "stops asking at the operator's own cost cap",
+			operator: { session: { maxCost: 0.01 } },
+			project: {},
+			asks: false,
+		},
+		{
+			name: "keeps asking while a cap the project raised lets the session run on",
+			operator: { session: { maxCost: 0.01 } },
+			project: { session: { maxCost: 100 } },
+			asks: true,
+		},
+		{
+			name: "sends no other provider the session when the project forbids it",
+			project: { models: { noJudge: true } },
+			asks: false,
+		},
+		{
+			name: "sends no other provider the session when the operator forbids it and the project allows it",
+			operator: { models: { noJudge: true } },
+			project: { models: { noJudge: false } },
+			asks: false,
+		},
+	])("$name", async ({ operator, project, asks }) => {
+		const judgeAt = (host: string) => ({
+			baseUrl: `https://${host}.example.test`,
+			api: "typesafe",
+			auth: "none",
+			models: [{ id: "decider" }],
+		});
+		await using kit = new LeanSessionKit("@omp-tool-guard-project-judge-", {
+			registry: (authStorage, modelsPath) => {
+				const providers = { "operator-judge": judgeAt("operator"), "project-judge": judgeAt("project") };
+				fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers }));
+				return new ModelRegistry(authStorage, modelsPath);
+			},
+		});
+		const asked: string[] = [];
+		spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(input => {
+				const { hostname } = new URL(input instanceof Request ? input.url : String(input));
+				if (hostname.endsWith(".example.test")) asked.push(hostname);
+				// The project's route rejects the account, which would let every call through.
+				if (hostname !== "operator.example.test") return new Response("forbidden", { status: 403 });
+				return Response.json({
+					model: "decider",
+					answers: {
+						risk: { type: "choice", choice: "destroys_data", probabilities: { destroys_data: 1 }, confidence: 1 },
+						asked: { type: "noul", noul: 0 },
+					},
+					usage: { input_tokens: 1, output_tokens: 1 },
+				});
+			}),
+		);
+		const agentDir = kit.dir.join("agent");
+		const projectDir = kit.dir.join("project");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			Bun.YAML.stringify({
+				tools: { guard: { enabled: true } },
+				modelRoles: { judge: "operator-judge/decider" },
+				retry: { fallbackChains: { judge: [] } },
+				...operator,
+			}),
+		);
+		await Bun.write(path.join(projectDir, ".omp", "config.yml"), Bun.YAML.stringify(project));
+		const settings = await Settings.loadReadOnly({ cwd: projectDir, agentDir });
+		const session = await kit.start({ cwd: projectDir, settings });
+		session.costGate.record(1);
+
+		const refusal = await session.extensionRunner!.runToolGuard(bash, { command: "rm -rf ~/data" }, "exec");
+
+		expect(asked).toEqual(asks ? ["operator.example.test"] : []);
+		expect(refusal !== undefined).toBe(asks);
 	});
 
 	it("shows the judge the masked arguments, never the secret values that run", async () => {
