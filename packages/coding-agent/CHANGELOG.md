@@ -23,6 +23,8 @@
 - Cancel job in a job line's menu could cancel a later job that had taken the same id ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 - `/guided-goal` and `/ratchet` sent right after Esc, while the run was still stopping, waited for your next prompt instead of starting ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
 - A collab guest's working row disappeared while the host's run waited for background work ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
+- On macOS, desktop control let the display sleep for a question that was only queued, and stopped keeping it awake after a question left the screen unanswered ([#24651](https://github.com/can1357/oh-my-pi/pull/24651) by [@Xytronix](https://github.com/Xytronix))
+
 ### Removed
 
 - Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
