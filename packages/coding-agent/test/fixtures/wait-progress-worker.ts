@@ -1,10 +1,11 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { ProcessWatch } from "../../src/async/process-watch";
 import { Settings } from "../../src/config/settings";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { type RpcFrame, RpcLink, RpcTimeoutError } from "../../src/thread/rpc";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
@@ -26,6 +27,10 @@ const port = parentPort;
 if (!port) throw new Error("fixture must run in a worker");
 
 const firstUpdate = Promise.withResolvers<void>();
+
+/** Settles at the first look the process watch asks its judge about; `lateReads` counts its job reads main answered too late. */
+const firstLook = Promise.withResolvers<void>();
+let lateReads = 0;
 
 /** Text of a wait's result. */
 function resultText(result: AgentToolResult<CoordinationDetails>): string {
@@ -55,6 +60,41 @@ const probe: WaitProbe = async (op, ...args) => {
 			} as unknown as ToolSession;
 			return resultText(await new WaitTool(session).execute("reply-wait", {}));
 		}
+		case "watch": {
+			// A process watch over main's jobs, first due when a job is one second old.
+			const manager = args[0];
+			if (!(manager instanceof RemoteAsyncJobManager)) throw new Error("expected a remote job manager");
+			const watch = new ProcessWatch({
+				settings: Settings.isolated({
+					"async.processWatch.enabled": true,
+					"async.processWatch.schedule": [1],
+				}),
+				runningJobs: () => {
+					try {
+						return manager.getRunningJobs({ ownerId: "Worker" });
+					} catch (error) {
+						if (error instanceof RpcTimeoutError) lateReads++;
+						throw error;
+					}
+				},
+				onJobStarted: listener => manager.onJobStarted("Worker", listener),
+				judge: () => ({
+					label: "fake/judge",
+					judge: async () => {
+						firstLook.resolve();
+						throw new Error("no verdict");
+					},
+				}),
+				recent: () => [],
+				mask: text => text,
+				notify: () => {},
+			});
+			watch.poke();
+			return true;
+		}
+		case "awaitFirstLook":
+			await firstLook.promise;
+			return lateReads;
 		case "awaitFirstUpdate":
 			await firstUpdate.promise;
 			return true;

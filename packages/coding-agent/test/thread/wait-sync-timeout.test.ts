@@ -173,3 +173,25 @@ describe("wait on a worker", () => {
 		MAIN_STALL_MS + 10_000,
 	);
 });
+
+describe("process watch on a worker", () => {
+	it(
+		"keeps the worker and looks again when main answers the job read of a due look late",
+		async () => {
+			const manager = new AsyncJobManager({});
+			managers.push(manager);
+			const { probe, crashed } = await startWorker();
+			const finish = Promise.withResolvers<string>();
+			manager.register("bash", "build", () => finish.promise, { ownerId: "Worker" });
+
+			await Promise.race([probe("watch", manager), crashed]);
+			// The first look comes due during the stall, so its read of main's jobs times out.
+			Bun.sleepSync(MAIN_STALL_MS);
+
+			const lateReads = await Promise.race([probe("awaitFirstLook"), crashed]);
+			finish.resolve("build done");
+			expect(lateReads).toBeGreaterThan(0);
+		},
+		MAIN_STALL_MS + 15_000,
+	);
+});

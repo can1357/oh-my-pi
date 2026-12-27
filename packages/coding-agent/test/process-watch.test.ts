@@ -18,6 +18,7 @@ import {
 	type ProcessWatchNotice,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { cfgAsyncProcessWatchEnabled, cfgAsyncProcessWatchSchedule } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { RpcTimeoutError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { createInMemoryAuthStorage, sonnet } from "./helpers/agent-session-setup";
 
 type Probabilities = Record<string, number>;
@@ -105,6 +106,10 @@ describe("ProcessWatch", () => {
 	let queue: YieldQueue;
 	let watch: ProcessWatch;
 	let settings: Settings;
+	/** Reads of the job list so far, how many of the next ones main answers too late, and what every read throws. */
+	let reads: number;
+	let lateReads: number;
+	let readError: Error | undefined;
 
 	function start(overrides: Record<string, unknown> = {}, host?: HostPressure | Promise<HostPressure>): void {
 		settings = Settings.isolated({ "async.processWatch.enabled": true, ...overrides });
@@ -115,7 +120,15 @@ describe("ProcessWatch", () => {
 		});
 		watch = new ProcessWatch({
 			settings,
-			runningJobs: () => jobs,
+			runningJobs: () => {
+				reads++;
+				if (readError) throw readError;
+				if (lateReads > 0) {
+					lateReads--;
+					throw new RpcTimeoutError("Sync RPC obj on w1 got no reply within 1000ms");
+				}
+				return jobs;
+			},
 			onJobStarted: () => () => {},
 			mask: text => text,
 			judge: () => judge,
@@ -131,6 +144,9 @@ describe("ProcessWatch", () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		jobs = [];
+		reads = 0;
+		lateReads = 0;
+		readError = undefined;
 		judge = new FakeJudge(() => jobs);
 	});
 
@@ -458,6 +474,51 @@ describe("ProcessWatch", () => {
 		await advance(30);
 		expect(judge.requests).toHaveLength(2);
 		expect(drain(queue)).toHaveLength(0);
+	});
+
+	it("sets the next look when the read that would schedule it gets no answer in time", async () => {
+		jobs = [job("bg1", "sleep 100")];
+		lateReads = 1;
+		start();
+
+		await advance(29);
+		expect(judge.requests).toHaveLength(0);
+		await advance(1);
+		expect(judge.requests).toHaveLength(1);
+	});
+
+	it("counts a look whose closing read gets no answer in time, and still makes the next one", async () => {
+		jobs = [job("bg1", "sleep 100")];
+		judge.answer = () => {
+			if (judge.requests.length === 1) lateReads = 1;
+			return { progressing: 1 };
+		};
+		start();
+
+		await advance(30);
+		await advance(29);
+		expect(judge.requests).toHaveLength(1);
+		await advance(1);
+		expect(judge.requests).toHaveLength(2);
+	});
+
+	it.each<[string, () => void]>([
+		["disposed", () => watch.dispose()],
+		["turned off", () => cfgAsyncProcessWatchEnabled.override(settings, false)],
+	])("reads nothing more after a late read once it is %s", async (_state, stop) => {
+		jobs = [job("bg1", "sleep 100")];
+		lateReads = 1;
+		start();
+		stop();
+
+		await advance(120);
+		expect(reads).toBe(1);
+	});
+
+	it("lets any other error of a job read surface", () => {
+		start();
+		readError = new Error("broken job list");
+		expect(() => watch.poke()).toThrow("broken job list");
 	});
 
 	it("reads the last output and quiet time of a job that reports no progress from its output streams", async () => {

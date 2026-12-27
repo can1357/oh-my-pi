@@ -46,6 +46,7 @@ import noticeTemplate from "../prompts/system/process-watch-notice.md" with { ty
 import { escapeHarnessTags } from "../session/harness-tags";
 import type { CustomMessage } from "../session/messages";
 import type { YieldQueue } from "../session/yield-queue";
+import { skipLateRead } from "../thread/rpc";
 import {
 	cfgAsyncProcessWatchEnabled,
 	cfgAsyncProcessWatchEverySeconds,
@@ -80,6 +81,8 @@ const DUE_SLACK = 0.1;
 const LOOK_TIMEOUT_MS = 30_000;
 /** Deadline for the reads of one look, so one that hangs (a dead network mount) leaves the judge its time. */
 const READ_TIMEOUT_MS = 5_000;
+/** Wait before the next try once main did not answer a read of the job list in time. */
+const LATE_READ_RETRY_MS = 5_000;
 /** Aborts the look in flight when the setting is turned off. */
 const TURNED_OFF = new Error("the process watch was turned off");
 
@@ -194,16 +197,30 @@ export class ProcessWatch {
 		if (this.#disposed) return;
 		if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
 		const jobs = this.#running();
-		if (jobs.length === 0) return;
+		if (!jobs?.length) return;
 		// A delay past the timer limit would run at once: cut it short, and #look re-arms when nothing is due yet.
-		const delay = Math.min(Math.max(0, this.#untilDue(jobs)), MAX_TIMER_DELAY_MS);
+		this.#lookIn(Math.min(Math.max(0, this.#untilDue(jobs)), MAX_TIMER_DELAY_MS));
+	}
+
+	#lookIn(delay: number): void {
 		this.#timer = setTimeout(() => void this.#look(), delay);
 		this.#timer.unref?.();
 	}
 
-	/** Jobs that have started, forgetting the looks of jobs that are gone. */
-	#running(): AsyncJob[] {
-		const jobs = this.#host.runningJobs().filter(job => job.status === "running" && !job.queued);
+	/**
+	 * Jobs that have started, forgetting the looks of jobs that are gone. On a worker the read is a sync call
+	 * to main: when main answers too late this is undefined and the next look is set, which takes no read.
+	 * Call it only with no timer set.
+	 */
+	#running(): AsyncJob[] | undefined {
+		let jobs: AsyncJob[];
+		try {
+			jobs = this.#host.runningJobs().filter(job => job.status === "running" && !job.queued);
+		} catch (error) {
+			skipLateRead(error, "Process watch look");
+			this.#lookIn(LATE_READ_RETRY_MS);
+			return undefined;
+		}
 		const live = new Set(jobs.map(job => job.generation));
 		for (const generation of this.#lookedAt.keys()) if (!live.has(generation)) this.#lookedAt.delete(generation);
 		return jobs;
@@ -243,7 +260,7 @@ export class ProcessWatch {
 		this.#timer = undefined;
 		if (this.#disposed || !cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
 		const jobs = this.#running();
-		if (jobs.length === 0) return;
+		if (!jobs?.length) return;
 		if (this.#untilDue(jobs) > 0) {
 			this.#arm();
 			return;
@@ -269,11 +286,9 @@ export class ProcessWatch {
 			if (this.#inFlight === controller) this.#inFlight = undefined;
 			if (!this.#disposed) {
 				// Count the look only for the jobs it judged: a job that started while it was in flight keeps its
-				// own schedule. A look the setting cut short judged none, so its jobs are still due.
-				if (controller.signal.reason !== TURNED_OFF) {
-					const running = new Set(this.#running().map(job => job.generation));
-					this.#recordLook(jobs.filter(job => running.has(job.generation)));
-				}
+				// own schedule. A look the setting cut short judged none, so its jobs are still due. Recorded without
+				// a read, so a late one cannot repeat the look; arming forgets the jobs that are gone.
+				if (controller.signal.reason !== TURNED_OFF) this.#recordLook(jobs);
 				this.#arm();
 			}
 		}
