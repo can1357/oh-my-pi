@@ -34,9 +34,9 @@ export interface ComposerPredictionCapSession {
 	ephemeralMaxTokensPreservesRequest(): boolean;
 }
 
-/** Render the static composer-prediction side-turn prompt. */
-export function renderComposerPredictionPrompt(alternatives = false): string {
-	return prompt.render(composerPredictionPrompt, {
+/** Render the composer-prediction side-turn prompt from a user override template, else the bundled one. */
+export function renderComposerPredictionPrompt(alternatives = false, template?: string): string {
+	return prompt.render(template?.trim() ? template : composerPredictionPrompt, {
 		skip: COMPOSER_PREDICTION_SKIP_REPLY,
 		choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
 	});

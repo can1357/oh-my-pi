@@ -25,6 +25,9 @@ import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 
+// Keeps the developer's own COMPOSER_PREDICTION.md out of the suite.
+const agentDir = useTempAgentDir("omp-composer-prediction-prompt-");
+
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
 		expect(parseComposerPrediction("  run the\n  tests\t now ")).toBe("run the tests now");
@@ -208,6 +211,25 @@ async function offer(options: HarnessOptions = {}, text = "now run the tests", t
 }
 
 describe("ComposerPredictionController", () => {
+	it("renders only the user-level COMPOSER_PREDICTION.md, falling back to the bundled prompt", async () => {
+		await Bun.write(`${agentDir.cwd}/.omp/COMPOSER_PREDICTION.md`, "project prompt");
+		for (const [file, expected] of [
+			[undefined, "<composer-prediction>"],
+			["Guess. {% if choices %}{{ choices }}{% endif %} Else {{skip}}", "Guess. 4 Else NO_PREDICTION"],
+			["\n", "<composer-prediction>"],
+			["{% if choices %}unclosed", "<composer-prediction>"],
+		]) {
+			if (file !== undefined) await Bun.write(`${agentDir.dir}/COMPOSER_PREDICTION.md`, file);
+			const sessionManager = SessionManager.inMemory(agentDir.cwd);
+			sessionManager.appendMessage(userMessage("fix the bug", 1));
+			const { controller, turns } = harness({ sessionManager, alternatives: true });
+			controller.request();
+			while (turns.length === 0) await Bun.sleep(1);
+
+			expect(turns[0]!.options.promptText).toContain(expected!);
+		}
+	});
+
 	it("offers the reply for the conversation it was predicted from", async () => {
 		const { controller, reply, renders } = harness();
 		controller.request();

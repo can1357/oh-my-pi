@@ -13,6 +13,7 @@ import {
 	parseComposerPredictionReply,
 	renderComposerPredictionPrompt,
 } from "../../session/composer-prediction";
+import { discoverComposerPredictionPromptFile } from "../../system-prompt";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
@@ -271,8 +272,22 @@ export class ComposerPredictionController {
 		// offered. Attempts that did not finish are journaled as they arrive.
 		let pendingUsage: AssistantMessage | undefined;
 		try {
+			// Read per request so edits apply without `/reload`.
+			const file = discoverComposerPredictionPromptFile();
+			let promptText: string | undefined;
+			if (file) {
+				try {
+					promptText = renderComposerPredictionPrompt(alternatives, await Bun.file(file).text());
+				} catch (error) {
+					logger.warn("Composer prediction prompt override failed; using the bundled prompt", {
+						path: file,
+						error: String(error),
+					});
+				}
+			}
+			promptText ??= renderComposerPredictionPrompt(alternatives);
 			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
-				promptText: renderComposerPredictionPrompt(alternatives),
+				promptText,
 				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
