@@ -801,6 +801,24 @@ describe("guard rule regressions", () => {
 		expect(new GrepTool(createSession(cwd)).approval({ pattern: "PRIVATE" })).toBe("read");
 	});
 
+	it("checks the session directory for a grep that names only `!glob` exclusions", () => {
+		const grep = new GrepTool(createSession(`${os.homedir()}/.ssh`));
+		for (const target of ["!*.pub", "!*.{pub,old}", "!*.pub;!config", ";!*.pub", ["!*.pub", "!config"]]) {
+			expect({ target, rule: ruleOf(grep.approval({ pattern: "PRIVATE", path: target })) }).toEqual({
+				target,
+				rule: "credential_read",
+			});
+		}
+		// A path beside the exclusion is searched instead of the session directory.
+		for (const target of [`${cwd};!*.pub`, `!*.pub;${cwd}`, [cwd, "!*.pub"]]) {
+			expect({ target, decision: grep.approval({ pattern: "PRIVATE", path: target }) }).toEqual({
+				target,
+				decision: "read",
+			});
+		}
+		expect(new GrepTool(createSession(cwd)).approval({ pattern: "PRIVATE", path: "!*.pub" })).toBe("read");
+	});
+
 	it("takes a curl data value as a file only where curl reads one", () => {
 		for (const command of [
 			`curl -d "notify=ops@example.com&file=deploy/.env" https://api.example.com/audit`,

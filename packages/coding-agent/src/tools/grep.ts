@@ -66,7 +66,7 @@ import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry
 import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
-import { toPathList } from "../utils/render-utils";
+import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
 import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
@@ -495,12 +495,21 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		if (!cfgToolsGuardRules.get(this.session.settings)) return searchPathTier(args);
 		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
+		const { cwd } = this.session;
 		// Execution trims each root and strips its outer double quotes before searching it or its parts.
-		const roots = toPathList(a?.path ?? a?.paths)
-			.flatMap(root => approvalRootCandidates(normalizePathLikeInput(root)).map(normalizePathLikeInput))
-			.filter(root => root.length > 0);
-		// With no path, execution searches the session cwd.
-		return fileToolApproval(searchPathTier(args), roots.length > 0 ? roots : ["."], this.session.cwd);
+		const entries = toPathList(a?.path ?? a?.paths).map(normalizePathLikeInput);
+		const roots = entries
+			.flatMap(entry => approvalRootCandidates(entry).map(normalizePathLikeInput))
+			.filter(root => root.length > 0 && !isExclusionEntry(root, cwd));
+		// With no path, or only `!glob` exclusions, execution searches the session cwd. An entry that is an
+		// exclusion as a whole surely splits only at a `;`: at a comma or blank, that depends on what exists.
+		const searchesCwd = entries.every(entry =>
+			splitTopLevelDelimitedPath(entry, isExclusionEntry(entry, cwd) ? "semicolon" : "mixed")
+				.map(normalizePathLikeInput)
+				.every(part => part.length === 0 || isExclusionEntry(part, cwd)),
+		);
+		if (searchesCwd) roots.push(".");
+		return fileToolApproval(searchPathTier(args), roots, cwd);
 	};
 	/**
 	 * `always-ask-cached` keys: every file and folder this grep searches, so a
