@@ -271,7 +271,6 @@ describe("a dialog opened while a run is open", () => {
 	// A shortcut's context is a command context too.
 	it.each(["annotations", "select"] as const)("does not count for a command's ctx.%s", async kind => {
 		const { session, counted } = await start();
-		const hold = vi.spyOn(AgentRegistry.global().awaits, "hold");
 		session.agent.streamFn = createMockModel({
 			responses: [
 				async () => {
@@ -284,9 +283,26 @@ describe("a dialog opened while a run is open", () => {
 		}).stream;
 		await session.prompt("go");
 		expect(await counted).toBe(false);
-		// The run went on beside it, so the agent can still answer others.
-		expect(hold).not.toHaveBeenCalled();
-		hold.mockRestore();
+	});
+
+	it("tells other agents it is blocked on the user while an idle agent's command asks", async () => {
+		const blocked = () => AgentRegistry.global().awaits.blocksOn("Main", USER_AWAIT_ID, Date.now());
+		const seen: boolean[] = [];
+		const { session } = await start({
+			extension: pi =>
+				pi.registerCommand("pick", {
+					description: "Pick",
+					handler: async (_args, ctx) => {
+						const answer = ctx.ui.select("Pick", ["a"]);
+						// A message to the agent gets its turn only once the command is done.
+						seen.push(blocked());
+						await answer;
+						seen.push(blocked());
+					},
+				}),
+		});
+		await session.prompt("/pick");
+		expect(seen).toEqual([true, false]);
 	});
 
 	it("counts for a question of the run a command started", async () => {

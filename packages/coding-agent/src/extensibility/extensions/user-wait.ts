@@ -55,15 +55,11 @@ type Method = (...args: unknown[]) => unknown;
 /** What each tracked UI wraps, for {@link userOpenedUI}. */
 const tracked = new WeakMap<ExtensionUIContext, { ui: ExtensionUIContext; track: UserWaitTracker }>();
 
-/**
- * The tracked `ui` for something the user opened himself: its dialogs are not questions to him. Only a terminal is
- * part of a call the agent waits for.
- */
+/** The tracked `ui` for something the user opened himself: its dialogs are not questions to him. */
 export function userOpenedUI(ui: ExtensionUIContext, userOpened: UserOpened): ExtensionUIContext {
 	const source = tracked.get(ui);
-	const agentGoesOn = userOpened !== "terminal";
 	return source
-		? trackUserWaits(source.ui, (dialog, options) => source.track(dialog, { ...options, userOpened, agentGoesOn }))
+		? trackUserWaits(source.ui, (dialog, options) => source.track(dialog, { ...options, userOpened }))
 		: ui;
 }
 
