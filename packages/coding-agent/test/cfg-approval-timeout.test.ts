@@ -149,19 +149,23 @@ describe("cfg:// approval prompt wiring", () => {
 		60_000,
 	);
 
-	it("runs the cfg:// and auto-QA prompts as waits for the user", async () => {
+	it("runs the cfg:// prompt as a wait of its session and the auto-QA prompt as one of the reporting session", async () => {
 		await startMode(undefined);
 		const waits = spyOn(testSession!.session, "waitForUser");
 
 		await driveWrite();
 		expect(waits).toHaveBeenCalledTimes(1);
-		await resolveAutoQaConsent(undefined, {
-			tool: "read",
-			report: "selector dropped a line",
-			source: "builtin",
-			model: "unknown",
-			version: "0.0.0",
-		});
+		await resolveAutoQaConsent(
+			undefined,
+			{
+				tool: "read",
+				report: "selector dropped a line",
+				source: "builtin",
+				model: "unknown",
+				version: "0.0.0",
+			},
+			(dialog, options) => testSession!.session.waitForUser(dialog, options),
+		);
 		expect(waits).toHaveBeenCalledTimes(2);
 		setAutoQaConsentHandler(null);
 	}, 60_000);
