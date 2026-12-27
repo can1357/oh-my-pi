@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Snapcompact handoff benchmarks omit the unused additional-focus block instead of sending raw template tags to the model ([#24353](https://github.com/can1357/oh-my-pi/issues/24353)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed

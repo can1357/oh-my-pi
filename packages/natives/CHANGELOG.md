@@ -2,10 +2,31 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The `computer` tool's `find()` takes about a third less time in macOS windows with long lists, and `ax()` no longer reports elements in Contacts' rows as unreadable ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
+- Fixed the `computer` tool's takeover clicks and mouse holds on macOS doing nothing in Blender and other apps that act where they last saw the pointer move ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed slow accessibility reads on Windows: in six stock apps, `ax()` and `find()` now take less than half the time ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed background `type` and `press` on Windows failing with `PostMessageW failed with Win32 error 1400` when their Return had worked and closed its dialog ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows takeover input that opens another window or dialog of the app (Ctrl+N in File Explorer), or closes the window you are in (Alt+F4), being reported as failed after it had worked ([#24489](https://github.com/can1357/oh-my-pi/pull/24489) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed `Shell` builtins losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- npm and Bun installs on macOS now get the Developer ID-signed and notarized native addon, as the standalone binary already did.
+- Fixed the `computer` tool's background clicks on macOS 27 stretching a resizable window to the screen's top-left corner, and background drags pressing the control a second time ([#24508](https://github.com/can1357/oh-my-pi/pull/24508) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS computer use reporting a press as failed after the app had carried it out, as on a Contacts card's Company box: `press()`, `perform()` and `raise()` now throw `AxUnconfirmed` ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed slow macOS `computer` screenshots, zooms and window lookups, which repeated a Screen Recording permission check that takes longer than listing every window ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `computer` shortcuts on Windows under other keyboard layouts: `ctrl+c` no longer fails on Russian, Greek, Hebrew or Arabic, and `ctrl+/` on Hebrew no longer arrives as Ctrl+Q ([#24475](https://github.com/can1357/oh-my-pi/pull/24475) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed background typing into a Windows app that no longer answers messages looking delivered while the text could still be waiting in its queue, so typing it again doubled it; the output now says so ([#24518](https://github.com/can1357/oh-my-pi/pull/24518) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `computer` shortcuts on X11 with several keyboard layouts: `ctrl+a` arrived as Ctrl+Q with French active beside US, and `ctrl+c` was refused with Russian first. `press("a")` also no longer types `A` while Caps Lock is on ([#24477](https://github.com/can1357/oh-my-pi/pull/24477) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `computer.apps.open()` on macOS refusing an app's name or ID as ambiguous when two copies of it are installed and only one is running: it now opens the running copy ([#24395](https://github.com/can1357/oh-my-pi/pull/24395) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `setValue` into an app's password field, such as Screen Sharing's sign-in, throwing `AxFailed` although the password was written ([#24381](https://github.com/can1357/oh-my-pi/pull/24381) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed cancelled or timed-out macOS computer calls still pressing, raising or writing once a slow app answered ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `el.press()` in Electron 35 to 44 apps reporting success while the page received nothing: it now sends the element's click ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `el.click()` on a control scrolled out of view in a Chromium page reporting success after clicking nothing, or whatever was drawn at the view's edge: it is scrolled into view first ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
