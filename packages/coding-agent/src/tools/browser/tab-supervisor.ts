@@ -1022,6 +1022,7 @@ async function navigateOpenedTab(
 				callChain: [{ method: "goto", args: [url, { waitUntil: opts.waitUntil ?? "load" }] }],
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
+				replyBy: Date.now() + opts.timeoutMs - (performance.now() - startedAt),
 				signal: opts.signal,
 			},
 			{ cwd: getProjectDir() },
@@ -1454,6 +1455,8 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 
 type RunTabOptions = {
 	timeoutMs: number;
+	/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
+	replyBy?: number;
 	signal?: AbortSignal;
 	session?: ToolSession;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
@@ -1696,6 +1699,7 @@ async function dispatchRun(
 				name,
 				code,
 				timeoutMs: opts.timeoutMs,
+				replyBy: opts.replyBy,
 				session: snapshot,
 			});
 		} catch (error) {
