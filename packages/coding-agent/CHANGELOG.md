@@ -30,6 +30,7 @@
 - Hindsight mental models whose last refresh failed no longer go stale unnoticed: after the models load (at startup, in a new session or on `/memory mm reload`), a warning names them and how to refresh them, and `/memory mm list` marks them ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
+- Explicit user effort changes on a subagent, such as `/effort`, cycling, or the effort picker, can now raise it above `task.capEffortAtParent` and `task.maxEffort` and survive a revive; only automatic and agent-originated effort stays capped.
 - `act` in the browser and computer tools now presses buttons named only by a symbol, such as `+` and `−` in a quantity picker, instead of refusing them as look-alikes ([#24134](https://github.com/can1357/oh-my-pi/pull/24134) by [@camjac251](https://github.com/camjac251)).
 
 ## [19.8.15] - 2026-12-27
