@@ -122,14 +122,11 @@ export async function listPageDialogs(page: Page): Promise<PageDialog[]> {
 	return (await evaluateWithoutGesture(page, PAGE_DIALOGS_EXPRESSION)) as PageDialog[];
 }
 
-/** The notice for a dialog the page showed: what it says, where it is, and what it offers. */
-export function pageDialogNotice(dialog: PageDialog): string {
-	const text = dialog.text.length > 200 ? `${dialog.text.slice(0, 199)}…` : dialog.text;
+/** Summarizes an in-page dialog for the automatic notice without disclosing its body. */
+export function pageDialogNotice(dialog: Pick<PageDialog, "selector" | "frame" | "buttons">): string {
 	const where = dialog.frame ? `${dialog.selector} in frame ${dialog.frame}` : dialog.selector;
 	const buttons = dialog.buttons.length > 0 ? `; buttons: ${dialog.buttons.join(", ")}` : "";
-	return text
-		? `the page opened a dialog: "${text}" (${where}${buttons})`
-		: `the page opened a dialog with no text (${where}${buttons})`;
+	return `the page opened a dialog (${where}${buttons}); use tab.pageDialogs() to read its text`;
 }
 
 /** A dialog shown again this soon after it was reported is the same appearance flickering, not a new one. */

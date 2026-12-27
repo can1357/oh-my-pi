@@ -613,8 +613,9 @@ return { seen, listed: await tab.pageDialogs() };`;
 				seen: ["Session expires soon Stay"],
 				listed: [{ selector: "#timeout", text: "Session expires soon Stay", buttons: ["Stay"] }],
 			});
-			const notice = notices.find(entry => entry.text.includes("the page opened a dialog"));
-			expect(notice?.text).toBe('the page opened a dialog: "Session expires soon Stay" (#timeout; buttons: Stay)\n');
+			const notice = notices.find(entry => entry.text.includes("#timeout; buttons: Stay"));
+			expect(notice?.text).toContain("tab.pageDialogs()");
+			expect(notice?.text).not.toContain("Session expires soon");
 			// It printed while the run still waited, not with its result.
 			expect(finishedAt - (notice?.at ?? finishedAt)).toBeGreaterThanOrEqual(900);
 			// Still shown on the next call: reported once per appearance, not again.

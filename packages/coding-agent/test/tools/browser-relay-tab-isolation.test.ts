@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import type { BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
 	closeLaunchedBrowser,
@@ -28,6 +30,7 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page, type Protocol } from "puppeteer-core";
@@ -93,10 +96,15 @@ interface RelayFixture extends RelayBrowser {
 	close(): Promise<void>;
 }
 
+const DIALOG_SECRET = "FAKE-SECRET-0123456789";
+
 const PAGES: Record<string, (url: URL) => string> = {
 	"/first": () =>
 		`<title>First</title><button onclick="this.textContent='clicked'">First</button><p id="hover" onmouseover="this.textContent='hovered'">Hover</p>`,
 	"/second": () => "<title>Second</title><button>Second</button>",
+	"/credential": () =>
+		`<!doctype html><button onclick="d.showModal()">Create</button>
+<dialog id="d">Credential created. Client secret ${DIALOG_SECRET} <button>Close</button></dialog>`,
 	"/login": url =>
 		`<title>Login ${url.searchParams.get("who")}</title><form onsubmit="event.preventDefault(); document.title = 'Signed in'"><input id="pw" type="password"><button id="go">Log in</button></form>`,
 	"/download": () =>
@@ -503,6 +511,50 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			await releaseTab(borrowed.name);
 			expect(human.isClosed()).toBeFalse();
 			expect(await human.title()).toBe("Human sentinel");
+		});
+	}, 60_000);
+
+	it("keeps credential dialog bodies out of JavaScript eval results unless read explicitly", async () => {
+		await withRelay(async ({ fixture }) => {
+			const owner = `dialog-${crypto.randomUUID()}`;
+			const toolSession: ToolSession = {
+				...session,
+				getEvalKernelOwnerId: () => owner,
+				getEvalSessionId: () => owner,
+				getEvalPreludes: () => [prelude],
+				settings: Settings.isolated({
+					"browser.enabled": true,
+					"browser.headless": true,
+					"browser.relayUrl": fixture.cdpUrl,
+				}),
+			};
+			const prelude = createBrowserPrelude(toolSession);
+			const tool = new EvalTool(toolSession);
+			const evalJs = (code: string) => tool.execute(crypto.randomUUID(), { language: "js", code, timeout: 20 });
+			const url = JSON.stringify(`${fixture.origin}/credential`);
+			for (const app of ["relay", "chromium"]) {
+				const name = `${owner}-${app}`;
+				try {
+					await evalJs(`globalThis.tab = await browser.open({ name: "${name}", app: "${app}", url: ${url} });`);
+					for (const click of [
+						'await tab.click("button");',
+						'await tab.id((await tab.observe()).elements.find(element => element.name === "Create").id).click();',
+						`await tab.run('await tab.click("button");');`,
+					]) {
+						const result = await evalJs(`await tab.goto(${url});\n${click}`);
+						const output = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+						expect(JSON.stringify(result), `${app}: ${click}`).not.toContain(DIALOG_SECRET);
+						expect(output, `${app}: ${click}`).toContain("#d; buttons: Close");
+					}
+					const explicit = await evalJs("print((await tab.pageDialogs())[0].text);");
+					expect(explicit.content).toContainEqual(
+						expect.objectContaining({ type: "text", text: expect.stringContaining(DIALOG_SECRET) }),
+					);
+				} finally {
+					await releaseTab(name).catch(() => undefined);
+					await disposeVmContextsByOwner(owner);
+				}
+			}
 		});
 	}, 60_000);
 
