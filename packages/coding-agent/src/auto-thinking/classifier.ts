@@ -38,6 +38,7 @@ import type {
 	AutoThinkingInput,
 	AutoThinkingInputKind,
 	AutoThinkingLevel,
+	AutoThinkingModelCost,
 	AutoThinkingModelView,
 	AutoThinkingResolver,
 	ReadonlyAutoThinkingChoiceQuestion,
@@ -175,6 +176,24 @@ function createModelView(model: Model): AutoThinkingModelView {
 	const modelClass = model.identity?.class ?? "unknown";
 	const family = model.identity?.family;
 	const revision = model.identity?.revision;
+	const inputCost = model.cost.input;
+	const outputCost = model.cost.output;
+	const cacheReadCost = model.cost.cacheRead;
+	const cacheWriteCost = model.cost.cacheWrite;
+	const cost: AutoThinkingModelCost = Object.freeze({
+		get input() {
+			return inputCost;
+		},
+		get output() {
+			return outputCost;
+		},
+		get cacheRead() {
+			return cacheReadCost;
+		},
+		get cacheWrite() {
+			return cacheWriteCost;
+		},
+	});
 	return Object.freeze({
 		get id() {
 			return id;
@@ -193,6 +212,9 @@ function createModelView(model: Model): AutoThinkingModelView {
 		},
 		get revision() {
 			return revision;
+		},
+		get cost() {
+			return cost;
 		},
 	});
 }

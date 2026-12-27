@@ -505,31 +505,38 @@ describe("auto thinking classifier helpers", () => {
 		).rejects.toThrow("auto-thinking: resolver produced no supported buckets");
 	});
 
-	it("exposes a flat frozen getter-only model view without leaking the underlying Model or mutating judge state", async () => {
+	it("exposes a frozen getter-only model view without leaking the underlying Model or mutating judge state", async () => {
 		const base = ladder(XHIGH_LADDER);
 		const sharedModel: Model = {
 			...base,
 			requestModelId: "original",
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 			headers: { "x-origin": "1" },
 			resolveHeaders: async () => ({ Authorization: "Bearer secret" }),
 		};
 		const mutationAttempts: boolean[] = [];
 		const resolver: AutoThinkingResolver = ctx => {
 			expect(ctx.model).not.toBe(sharedModel);
-			expect(Object.keys(ctx.model)).toEqual(["id", "provider", "api", "class", "family", "revision"]);
+			expect(Object.keys(ctx.model)).toEqual(["id", "provider", "api", "class", "family", "revision", "cost"]);
 			expect(ctx.model.id).toBe(sharedModel.id);
 			expect(ctx.model.provider).toBe(sharedModel.provider);
 			expect(ctx.model.api).toBe(sharedModel.api);
 			expect(ctx.model.class).toBe(sharedModel.identity.class);
 			expect(ctx.model.family).toBe(sharedModel.identity.family);
 			expect(ctx.model.revision).toBe(sharedModel.identity.revision);
+			expect(ctx.model.cost).not.toBe(sharedModel.cost);
+			expect({ ...ctx.model.cost }).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
 			expect("requestModelId" in ctx.model).toBe(false);
 			expect("headers" in ctx.model).toBe(false);
 			expect("resolveHeaders" in ctx.model).toBe(false);
 			expect("compat" in ctx.model).toBe(false);
-			expect("cost" in ctx.model).toBe(false);
 			for (const key of Object.keys(ctx.model)) {
 				const desc = Object.getOwnPropertyDescriptor(ctx.model, key);
+				expect(typeof desc?.get).toBe("function");
+				expect(desc?.set).toBeUndefined();
+			}
+			for (const key of Object.keys(ctx.model.cost)) {
+				const desc = Object.getOwnPropertyDescriptor(ctx.model.cost, key);
 				expect(typeof desc?.get).toBe("function");
 				expect(desc?.set).toBeUndefined();
 			}
@@ -559,6 +566,10 @@ describe("auto thinking classifier helpers", () => {
 					ctx.model.family = "tampered-family";
 				},
 				() => {
+					// @ts-expect-error ctx.model.cost is read-only
+					ctx.model.cost.input = 999;
+				},
+				() => {
 					(ctx.model as unknown as Record<string, unknown>).extra = "added";
 				},
 			]) {
@@ -577,8 +588,9 @@ describe("auto thinking classifier helpers", () => {
 		expect(await classifyDifficulty({ request: "original prompt" }, { ...fixture.deps, resolvers: [resolver] })).toBe(
 			Effort.High,
 		);
-		expect(mutationAttempts).toEqual([true, true, true, true, true, true, true, true]);
+		expect(mutationAttempts).toEqual([true, true, true, true, true, true, true, true, true]);
 		expect(sharedModel.requestModelId).toBe("original");
+		expect(sharedModel.cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
 		expect(sharedModel.headers).toEqual({ "x-origin": "1" });
 		expect(typeof sharedModel.resolveHeaders).toBe("function");
 		const sentPrompt = JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1]);

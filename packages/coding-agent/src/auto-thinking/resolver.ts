@@ -27,13 +27,22 @@ export interface ReadonlyAutoThinkingChoiceQuestion {
 	readonly criteria: Readonly<Record<string, string | null>>;
 }
 
+/** Read-only per-million-token base pricing view (`$/1M tokens`). */
+export interface AutoThinkingModelCost {
+	readonly input: number;
+	readonly output: number;
+	readonly cacheRead: number;
+	readonly cacheWrite: number;
+}
+
 /**
- * Flat, read-only, getter-backed view of the target model's identification
- * fields passed to an {@link AutoThinkingResolver}.
+ * Read-only, getter-backed view of the target model's identification and base
+ * pricing fields passed to an {@link AutoThinkingResolver}.
  *
  * The underlying `Model` instance is kept internal and never exposed; every
- * property is a read-only getter returning a primitive value, so resolvers
- * cannot mutate shared session or catalog model state.
+ * property is a read-only getter over primitive values (and the frozen
+ * getter-only `cost` view), so resolvers cannot mutate shared session or
+ * catalog model state.
  */
 export interface AutoThinkingModelView {
 	/** Provider-relative model identifier. */
@@ -48,6 +57,8 @@ export interface AutoThinkingModelView {
 	readonly family?: string;
 	/** Canonical `major.minor.patch` revision, when extracted. */
 	readonly revision?: string;
+	/** Per-million-token base pricing (`$/1M tokens`). */
+	readonly cost: AutoThinkingModelCost;
 }
 
 /**
