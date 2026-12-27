@@ -3281,6 +3281,16 @@ export class WorkerCore {
 				awaitNavigation: true,
 				dialog: "blocks",
 			});
+		/** A `read` of `selector`'s content; for the page's `<body>`, it waits while the document may still get one. */
+		const readContent = (
+			label: string,
+			selector: string,
+			query: (selector: string, sig: AbortSignal) => Promise<string | null>,
+		): Promise<string | null> =>
+			read(label, quickOpMs, sig => {
+				const look = () => query(normalizeSelector(selector), sig);
+				return selector === "body" ? readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, look) : look();
+			});
 		// An action marks the next look for settling; `input` runs at once, as `op` does (raw input, navigations,
 		// handle and frame actions, dialogs), and `act` keeps the navigation barrier for selector actions.
 		const input = <T>(
@@ -3895,22 +3905,10 @@ export class WorkerCore {
 					throwIfAborted(sig);
 					return this.#requireDownloads().list();
 				}),
-			text: (selector = "body") => {
-				const label = `tab.text(${JSON.stringify(selector)})`;
-				return read(label, quickOpMs, sig => {
-					const readText = () => queryText(page, normalizeSelector(selector), sig);
-					if (selector !== "body") return readText();
-					return readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, readText);
-				});
-			},
-			html: (selector = "body") => {
-				const label = `tab.html(${JSON.stringify(selector)})`;
-				return read(label, quickOpMs, sig => {
-					const readHtml = () => queryHtml(page, normalizeSelector(selector), sig);
-					if (selector !== "body") return readHtml();
-					return readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, readHtml);
-				});
-			},
+			text: (selector = "body") =>
+				readContent(`tab.text(${JSON.stringify(selector)})`, selector, (query, sig) => queryText(page, query, sig)),
+			html: (selector = "body") =>
+				readContent(`tab.html(${JSON.stringify(selector)})`, selector, (query, sig) => queryHtml(page, query, sig)),
 			value: selector =>
 				read(`tab.value(${JSON.stringify(selector)})`, quickOpMs, sig =>
 					queryValue(page, normalizeSelector(selector), sig),
