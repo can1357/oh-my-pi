@@ -171,6 +171,11 @@ describe("process watch secrets", () => {
 		["in a command", { options: { process: process(`login --password ${TOKEN}`) } }, "login --password"],
 		["on two lines of a command", { options: { process: process(`cat <<X\n${KEY}\nX`) } }, "cat <<X"],
 		["at the cut of a command", { options: { process: process(`${"a".repeat(388)} ${TOKEN} b`) } }, "aaaa"],
+		[
+			"split by a terminal escape in a command",
+			{ options: { process: process(`login --password ${TOKEN.replace("-", "\x1b[0m-")}`) } },
+			"login --password",
+		],
 		["in the intent", { options: { intent: `Logging in with ${TOKEN}` } }, "Logging in"],
 		["in the label", { label: `eval ${TOKEN}` }, "eval"],
 		[

@@ -30,7 +30,15 @@ import {
 	type ProcessWatchFlag,
 	type ProcessWatchNotice,
 } from "../session/transcript/messages";
-import { formatDuration, logger, MAX_TIMER_DELAY_MS, prompt, truncate, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	formatDuration,
+	logger,
+	MAX_TIMER_DELAY_MS,
+	prompt,
+	sanitizeText,
+	truncate,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import questionFile from "../prompts/judge/process-watch.json" with { type: "json" };
 import noticeTemplate from "../prompts/system/process-watch-notice.md" with { type: "text" };
@@ -371,8 +379,9 @@ function describe(
 ): ShownJob {
 	// A `/tan` label is a cut preview of its request, so the request is what shows the work whole.
 	const source = job.process?.command ?? (job.request === undefined ? job.label : `/tan ${job.request}`);
+	// Masked as written, and once more without the terminal escapes that can hide a secret they split.
 	const command = truncate(
-		mask(source)
+		mask(sanitizeText(mask(source)))
 			.trim()
 			.replace(/\s*\r?\n\s*/g, " "),
 		COMMAND_CHARS,

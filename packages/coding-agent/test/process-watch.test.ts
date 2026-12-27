@@ -322,6 +322,19 @@ describe("ProcessWatch", () => {
 		expect(JSON.stringify(request.state)).toContain("secret-token");
 	});
 
+	it("removes terminal escapes from a command before the judge, the notice and the card get it", async () => {
+		jobs = [job("bg1", "printf '\x1b[2J\x1b[5;1Hx\x07'\r\nsleep 600")];
+		judge.answer = () => ({ stalled: 1 });
+		start();
+
+		await advance(30);
+		const command = "printf 'x' sleep 600";
+		expect(judge.requests[0]!.state).toMatchObject({ processes: [{ command }] });
+		const { content, details } = drain(queue)[0]!;
+		expect(details?.jobs[0]?.command).toBe(command);
+		expect(content).toContain(command);
+	});
+
 	it("skips a choice answer with no probabilities and still judges the other jobs", async () => {
 		jobs = [job("bg1", "npm install"), job("bg2", "bun test")];
 		judge.raw = id => (id === "bg1" ? { type: "choice", choice: "stalled", confidence: 1 } : undefined);
