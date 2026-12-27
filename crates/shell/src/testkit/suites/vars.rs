@@ -16,6 +16,27 @@ fn run(src: &str) -> (String, String) {
 }
 
 #[test]
+fn bash_last_arg_is_bound_after_the_command_finishes() {
+	let (out, err) = run(
+		r#"f() { printf 'inside: <%s>\n' "$_"; true inner; }
+true before
+f "two words"; printf 'after: <%s>\n' "$_"
+set -u; true ""; printf 'empty word: <%s>\n' "$_"
+true before; saved=$_
+printf 'assignment: <%s> <%s>\n' "$saved" "$_"
+true before; > /dev/null; printf 'redirection: <%s>\n' "$_"
+false failed || printf 'failure: <%s>\n' "$_"
+set -a; export _; declare -p _"#,
+	);
+	assert_eq!(
+		out,
+		"inside: <before>\nafter: <two words>\nempty word: <>\nassignment: <before> \
+		 <>\nredirection: <>\nfailure: <failed>\ndeclare -- _=\"_\"\n",
+	);
+	assert_eq!(err, "");
+}
+
+#[test]
 fn background_children_keep_each_loop_value() {
 	let (out, err) = run("for h in alpha beta; do ( echo \"bg:$h\" ) & done; wait");
 	let mut lines: Vec<_> = out.lines().collect();

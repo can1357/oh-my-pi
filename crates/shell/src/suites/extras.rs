@@ -97,6 +97,27 @@ async fn out(s: &mut Session, command: &str) -> String {
 	ran.stdout
 }
 
+#[tokio::test]
+async fn bash_last_arg_keeps_cd_in_the_new_directory() {
+	let temp = tempfile::tempdir().unwrap();
+	let dir = temp.path().canonicalize().unwrap();
+	let mut s = session_in(&dir, &[("HOME", dir.to_str().unwrap()), ("_", "1")]);
+	let ran = run(
+		&mut s,
+		r#"set -u
+true alpha beta; printf '%s\n' "$_"
+mkdir -p ./x; printf '%s\n' "$_"
+/usr/bin/true gamma; printf '%s\n' "$_"
+set +u
+mkdir -p ./y && cd $_
+pwd"#,
+	)
+	.await;
+	assert_eq!(ran.stderr, "");
+	assert_eq!(ran.status, 0);
+	assert_eq!(ran.stdout, format!("beta\n./x\ngamma\n{}\n", dir.join("y").display()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sort_is_pis_extra() {
 	let mut s = session();

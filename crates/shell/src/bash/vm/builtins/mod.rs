@@ -75,6 +75,7 @@ pub mod zsh_zcompile;
 
 use bstr::{BStr, BString};
 
+pub(super) use self::vars::bind_last_arg;
 pub use self::{
 	io::select_next,
 	names::{Aliases, alias_table, flush_hash, legal_alias_name, resets_hash},

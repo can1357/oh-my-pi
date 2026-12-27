@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The bash tool now updates `$_` with the previous command’s last argument, so `mkdir -p dir && cd $_` enters `dir` instead of `HOME` ([#24634](https://github.com/can1357/oh-my-pi/issues/24634)).
 - Fixed the `computer` tool's takeover clicks and mouse holds on macOS doing nothing in Blender and other apps that act where they last saw the pointer move ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed slow accessibility reads on Windows: in six stock apps, `ax()` and `find()` now take less than half the time ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed background `type` and `press` on Windows failing with `PostMessageW failed with Win32 error 1400` when their Return had worked and closed its dialog ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz))

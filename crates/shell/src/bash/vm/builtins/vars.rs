@@ -283,6 +283,39 @@ pub fn set_value(
 	value: AssignValue,
 	level: Level,
 ) -> Result<(), Diag> {
+	bind_value(k, cx, vp, lhs, value, level, Binding::Explicit)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binding {
+	Explicit,
+	LastArg,
+}
+
+/// Bind bash's `$_` without exporting it or tracing an explicit assignment.
+pub(in crate::bash::vm) fn bind_last_arg(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	last: BString,
+) {
+	let lhs = Lhs { name: b"_", index: None, append: false };
+	let value = AssignValue::Scalar(last);
+	if let Err(diag) = bind_value(k, cx, vp, lhs, value, Level::Dynamic, Binding::LastArg) {
+		let line = exec::current_line(vp);
+		k.diag(cx, vp, line, diag);
+	}
+}
+
+fn bind_value(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	lhs: Lhs<'_>,
+	value: AssignValue,
+	level: Level,
+	binding: Binding,
+) -> Result<(), Diag> {
 	let name = lhs.name;
 	// bash's `FUNCNAME` and `GROUPS` are `noassign`: assignments are silently
 	// ignored.
@@ -371,7 +404,7 @@ pub fn set_value(
 			}
 			let index = index.as_ref().map(|i| i.as_slice()).or(lhs.index);
 			let lhs = Lhs { name: &target, index, append: lhs.append };
-			return set_value(k, cx, vp, lhs, value, Level::Dynamic);
+			return bind_value(k, cx, vp, lhs, value, Level::Dynamic, binding);
 		},
 		state::Deref::Circular => {
 			let line = exec::current_line(vp);
@@ -395,7 +428,7 @@ pub fn set_value(
 				k.diag(cx, vp, line, Diag::Warning { msg: msg.into() });
 				drop_nameref(k, cx, vp, name, VarValue::Str(BString::default()))?;
 				let lhs = Lhs { name, index: Some(idx.as_slice()), append: lhs.append };
-				return set_value_plain(k, cx, vp, lhs, value, Level::Dynamic);
+				return set_value_plain(k, cx, vp, lhs, value, Level::Dynamic, binding);
 			}
 			let in_func_scope = match func_binds(k, cx, vp, name) {
 				Ok(b) => b,
@@ -406,7 +439,7 @@ pub fn set_value(
 			};
 			if self_ref && in_func_scope {
 				k.diag(cx, vp, line, Diag::NamerefDepth { name: name.into() });
-				return set_value_plain(k, cx, vp, lhs, value, Level::Global);
+				return set_value_plain(k, cx, vp, lhs, value, Level::Global, binding);
 			}
 			k.diag(cx, vp, line, Diag::CircularNameref { name: name.into() });
 			// A reference to an element of its own name (`local -n a=a[0]`)
@@ -421,7 +454,7 @@ pub fn set_value(
 			return Ok(());
 		},
 	}
-	set_value_plain(k, cx, vp, lhs, value, level)
+	set_value_plain(k, cx, vp, lhs, value, level, binding)
 }
 
 /// bash's "removing nameref attribute": the reference `name` becomes a
@@ -529,6 +562,7 @@ fn set_value_plain(
 	lhs: Lhs<'_>,
 	value: AssignValue,
 	level: Level,
+	binding: Binding,
 ) -> Result<(), Diag> {
 	let name = lhs.name;
 	// `BASH_CMDS[name]=path` adds to the command hash table.
@@ -565,7 +599,7 @@ fn set_value_plain(
 		k.seed_random(cx.store, seed);
 		return Ok(());
 	}
-	let Some(value) = assign_in_place(k, cx, vp, lhs, value, level)? else {
+	let Some(value) = assign_in_place(k, cx, vp, lhs, value, level, binding)? else {
 		return Ok(());
 	};
 	let cur = current(k, cx, vp, name, level)?;
@@ -766,14 +800,18 @@ fn set_value_plain(
 		},
 	}
 	var.attrs = var.attrs.without(Attrs::INVISIBLE);
-	// `set -a`: every assignment exports.
-	match state::option(&mut k.root, cx.store, vp, OptId::Allexport) {
-		Ok(true) => var.attrs = var.attrs.with(Attrs::EXPORT),
-		Ok(false) => {},
-		Err(e) => {
-			k.fail(e);
-			return Err(Diag::StoreFailed);
-		},
+	if binding == Binding::LastArg {
+		var.attrs = var.attrs.without(Attrs::EXPORT);
+	} else {
+		// `set -a`: every explicit assignment exports.
+		match state::option(&mut k.root, cx.store, vp, OptId::Allexport) {
+			Ok(true) => var.attrs = var.attrs.with(Attrs::EXPORT),
+			Ok(false) => {},
+			Err(e) => {
+				k.fail(e);
+				return Err(Diag::StoreFailed);
+			},
+		}
 	}
 	// bash's `BASH_ARGV0` sets `$0` when assigned (a function-local or
 	// temporary one does not).
@@ -807,7 +845,9 @@ fn set_value_plain(
 		k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
 	}
 	state::store_var(&mut k.root, cx.store, vp, name, Some(var), level);
-	emit_assignment(k, cx, vp, name, level);
+	if binding == Binding::Explicit {
+		emit_assignment(k, cx, vp, name, level);
+	}
 	if super::names::resets_hash(k.engine.config().platform, name)
 		&& let Err(e) = super::names::flush_hash(&mut k.root, cx.store, vp)
 	{
@@ -910,6 +950,7 @@ fn assign_in_place(
 	lhs: Lhs<'_>,
 	value: AssignValue,
 	level: Level,
+	binding: Binding,
 ) -> Result<Option<AssignValue>, Diag> {
 	const SPECIAL: Attrs = Attrs::READONLY
 		.with(Attrs::INTEGER)
@@ -928,18 +969,23 @@ fn assign_in_place(
 	{
 		return Ok(Some(value));
 	}
-	match state::option(&mut k.root, cx.store, vp, OptId::Allexport) {
-		Ok(false) => {},
-		Ok(true) => return Ok(Some(value)),
-		Err(e) => {
-			k.fail(e);
-			return Err(Diag::StoreFailed);
-		},
-	}
+	let special = if binding == Binding::LastArg {
+		SPECIAL.with(Attrs::EXPORT)
+	} else {
+		match state::option(&mut k.root, cx.store, vp, OptId::Allexport) {
+			Ok(false) => {},
+			Ok(true) => return Ok(Some(value)),
+			Err(e) => {
+				k.fail(e);
+				return Err(Diag::StoreFailed);
+			},
+		}
+		SPECIAL
+	};
 	// What the general path would decide on, read without copying.
 	let (next, indexed, assoc, seen) = match state::binding(&k.root, cx.store, vp, name, level) {
 		// Any one of the special attributes sends it to the general path.
-		Ok(Some(v)) if v.attrs.bits() & SPECIAL.bits() == 0 => match &v.value {
+		Ok(Some(v)) if v.attrs.bits() & special.bits() == 0 => match &v.value {
 			VarValue::Str(_) if v.attrs.contains(Attrs::ASSOC) => return Ok(Some(value)),
 			VarValue::Str(_) => (1, false, false, state::Seen::of(v)),
 			VarValue::Indexed(_) => (v.next_index(), true, false, state::Seen::of(v)),
@@ -993,7 +1039,7 @@ fn assign_in_place(
 	};
 	match edited {
 		Ok(rest) => {
-			if rest.is_none() {
+			if rest.is_none() && binding == Binding::Explicit {
 				emit_assignment(k, cx, vp, name, level);
 			}
 			Ok(rest)

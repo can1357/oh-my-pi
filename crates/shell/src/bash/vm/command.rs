@@ -36,7 +36,7 @@ use crate::bash::{
 		ChildRedirs, EnvView, ExitStatus, Invocation, ProcEvent, ResolveCtx, Resolved, SpawnSpec,
 		StdioSpec, Via,
 	},
-	ids::{CallId, CmdTag, IntrinsicId, RunId},
+	ids::{CallId, CmdTag, Dialect, IntrinsicId, RunId},
 	ir::{self, AssignVal, Op, Part, Unit},
 	signal::SigSet,
 	snapshot::Lost,
@@ -410,7 +410,7 @@ pub fn exec(
 			},
 			Stage::Finish => {
 				k.forget_deferral(vp.vpid);
-				return finish(k, vp, cx, op);
+				return finish(k, vp, cx, op, unit.mode.dialect());
 			},
 		}
 	}
@@ -488,6 +488,7 @@ fn assignment_statement(
 			return Some(Flow::Discard(1));
 		}
 	}
+	builtins::bind_last_arg(k, cx, vp, BString::default());
 	vp.status = 0;
 	vp.pipestatus.clear();
 	vp.pipestatus.push(0);
@@ -625,6 +626,7 @@ fn plain_statement(
 	};
 	if let (Ok(outcome), Ok(())) = (&res, written) {
 		state::drop_scope(&mut k.root, cx.store, vp);
+		builtins::bind_last_arg(k, cx, vp, argv.pop().unwrap_or_default());
 		vp.status = outcome.status;
 		vp.pipestatus.clear();
 		vp.pipestatus.push(outcome.status);
@@ -4809,7 +4811,7 @@ fn sigpipe_ignored(store: &mut dyn StateStore, vp: &Vproc) -> bool {
 }
 
 /// Report the command and leave the op (or transfer control).
-fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
+fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, dialect: Dialect) -> Flow {
 	let e = st(vp);
 	let (status, t0, control) = (e.status, e.t0, e.control);
 	let in_shell = matches!(e.target, Some(Target::Function(_) | Target::Intrinsic(_)));
@@ -4824,12 +4826,20 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 		let data = EventData::CmdEnd { status, dur_ns, pipestatus: &[] };
 		k.emit_op_at(cx, vp, op.node, data, end);
 	}
+	// Functions, assignment values and redirects see the old `$_`. Bash
+	// binds the last expanded word after execution and temporary scope cleanup.
+	let last_arg = (dialect == Dialect::Bash
+		&& matches!(control, None | Some(Transfer::Break { .. })))
+	.then(|| st(vp).argv.pop().unwrap_or_default());
 	let sc = vp
 		.frames
 		.last_mut()
 		.and_then(|f| f.scratch.take())
 		.expect("exec scratch");
 	exec::drop_scratch(&mut k.root, cx.store, vp, sc);
+	if let Some(last) = last_arg {
+		builtins::bind_last_arg(k, cx, vp, last);
+	}
 	if k.mask.bits() != 0 {
 		vp.fds.set_command_tag(None);
 	}
