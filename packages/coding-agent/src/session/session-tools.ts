@@ -736,7 +736,7 @@ export class SessionTools {
 	#announcedMounts = new Set<string>();
 	#announcedMountsSeeded = false;
 	#mountRevision = 0;
-	readonly #mountRevisions = new Map<string, number>();
+	readonly #mountRevisions = new Map<string, { revision: number; holds: number }>();
 	/** Presented mounted command names → member tool names of the last applied slate; resolves presented names of tools the registry already dropped. */
 	#presentedMounts: ReadonlyMap<string, readonly string[]> = new Map();
 	#mcpNamespaceThreshold: SessionToolsOptions["mcpNamespaceThreshold"];
@@ -2933,8 +2933,8 @@ export class SessionTools {
 		const revision = ++this.#mountRevision;
 		const pending = this.#pendingToolCommandMountDelta;
 		if (pending) {
-			for (const name of pending.added) this.#mountRevisions.set(name, revision);
-			for (const name of pending.removed) this.#mountRevisions.set(name, revision);
+			for (const name of pending.added) this.#markMountConsumed(name, revision);
+			for (const name of pending.removed) this.#markMountConsumed(name, revision);
 		}
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
@@ -2945,8 +2945,8 @@ export class SessionTools {
 		const pending = this.#pendingToolCommandMountDelta;
 		const mountRevisions = pending ? new Map<string, number>() : undefined;
 		if (pending && mountRevisions) {
-			for (const name of pending.added) mountRevisions.set(name, this.#mountRevisions.get(name) ?? 0);
-			for (const name of pending.removed) mountRevisions.set(name, this.#mountRevisions.get(name) ?? 0);
+			for (const name of pending.added) mountRevisions.set(name, this.#mountRevisions.get(name)?.revision ?? 0);
+			for (const name of pending.removed) mountRevisions.set(name, this.#mountRevisions.get(name)?.revision ?? 0);
 		}
 		return {
 			rosterAdvertised: this.#rosterAdvertised,
@@ -2955,6 +2955,28 @@ export class SessionTools {
 			mountRevision: this.#mountRevision,
 			mountRevisions,
 		};
+	}
+
+	/** Only names an unsent prompt may return need delivery tombstones. */
+	retainNoticeMarks(marks: NoticeMarks): void {
+		for (const name of marks.mountRevisions?.keys() ?? []) {
+			const held = this.#mountRevisions.get(name);
+			if (held) held.holds++;
+			else this.#mountRevisions.set(name, { revision: 0, holds: 1 });
+		}
+	}
+
+	/** A claimed run or settled reset can no longer return this prompt's names. */
+	releaseNoticeMarks(marks: NoticeMarks): void {
+		for (const name of marks.mountRevisions?.keys() ?? []) {
+			const held = this.#mountRevisions.get(name);
+			if (held && --held.holds === 0) this.#mountRevisions.delete(name);
+		}
+	}
+
+	#markMountConsumed(name: string, revision: number): void {
+		const held = this.#mountRevisions.get(name);
+		if (held) held.revision = revision;
 	}
 
 	/**
@@ -2977,12 +2999,11 @@ export class SessionTools {
 		] as const) {
 			for (const name of names) {
 				if (remaining?.has(name)) continue;
-				if ((this.#mountRevisions.get(name) ?? 0) > after.mountRevision) continue;
+				if ((this.#mountRevisions.get(name)?.revision ?? 0) > after.mountRevision) continue;
 				if (before.announcedMounts.has(name)) this.#announcedMounts.add(name);
 				else this.#announcedMounts.delete(name);
-				const revision = before.mountRevisions?.get(name) ?? 0;
-				if (revision === 0) this.#mountRevisions.delete(name);
-				else this.#mountRevisions.set(name, revision);
+				const held = this.#mountRevisions.get(name);
+				if (held) held.revision = before.mountRevisions?.get(name) ?? 0;
 				restored.add(name);
 			}
 		}
@@ -3011,7 +3032,7 @@ export class SessionTools {
 			if (!this.#basePromptToolCommandNames.has(name)) continue;
 			(added ??= new Set(pending.added)).delete(name);
 			(announced ??= new Set(this.#announcedMounts)).add(name);
-			this.#mountRevisions.set(name, ++this.#mountRevision);
+			this.#markMountConsumed(name, ++this.#mountRevision);
 		}
 		if (!added || !announced) return;
 		this.#announcedMounts = announced;
