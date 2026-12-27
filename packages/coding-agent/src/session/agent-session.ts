@@ -334,7 +334,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { resolveApproval, resolveToolTier } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -365,6 +365,8 @@ import {
 } from "../tools/resolve";
 import { toolCommandDispatches } from "../tools/tool-commands";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
+import { resolveTernPane } from "../tools/browser/tern/kind";
+import { sideTernUsages } from "../tools/side-tern";
 import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
@@ -1138,6 +1140,22 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
+type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+> & {
+	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
+	keywordSource?: string;
+	queueChipText?: string;
+	queueOnly?: boolean;
+	/** A client sent this prompt, so its turn is client work, as prompt()'s is: a later prompt with no
+	 *  `streamingBehavior` fails busy while it runs. With none of its own, it waits out a run the agent
+	 *  started on its own (an IRC wake, a background delivery, a continuation) and takes the next turn. */
+	clientPrompt?: boolean;
+	/** The text is another agent's, not the user's: `@path` mentions in it are not read into context. */
+	skipFileMentions?: boolean;
+};
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1813,6 +1831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sideStreamFn: StreamFn;
 	/** Fresh tool slates for side turns that may read (`EphemeralTurnOptions.readTools`); shared with advisors. */
 	readonly #sideTools: AdvisorToolFactory | undefined;
+	readonly #sideTernTool: AgentSessionConfig["sideTernTool"];
 	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#inheritance: AgentSessionConfig["inheritance"];
@@ -3275,6 +3294,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
 		this.#sideTools = config.sideTools;
+		this.#sideTernTool = config.sideTernTool;
 		this.#sideToolContext = config.sideGetToolContext;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
@@ -11401,10 +11421,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return cfgMagicKeywordsEnabled.get(this.settings) && cfgMagicKeyword[keyword].get(this.settings);
 	}
 
-	#createMagicKeywordNotices(text: string): CustomMessage[] {
-		const timestamp = Date.now();
+	#beginTurnBudget(text: string): void {
 		const turnBudget = parseTurnBudget(text);
 		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
+	}
+
+	#createMagicKeywordNotices(text: string): CustomMessage[] {
+		const timestamp = Date.now();
 		const keywordNotices: CustomMessage[] = [];
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
@@ -11836,6 +11859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
+		if (!options?.synthetic) this.#beginTurnBudget(expandedText);
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
@@ -12067,36 +12091,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-			/** A client sent this prompt, so its turn is client work, as prompt()'s is: a later prompt with no
-			 *  `streamingBehavior` fails busy while it runs. With none of its own, it waits out a run the agent
-			 *  started on its own (an IRC wake, a background delivery, a continuation) and takes the next turn. */
-			clientPrompt?: boolean;
-			/** The text is another agent's, not the user's: `@path` mentions in it are not read into context. */
-			skipFileMentions?: boolean;
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<
-			PromptOptions,
-			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-		> & {
-			queueChipText?: string;
-			queueOnly?: boolean;
-			onPromptQueued?: PromptOptions["onPromptQueued"];
-			clientPrompt?: boolean;
-			skipFileMentions?: boolean;
-		},
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		const releaseClientPrompt = options?.clientPrompt ? this.#claimClientPrompt() : undefined;
 		const followUps = this.#createPromptFollowUps(options?.followUps);
@@ -12149,18 +12151,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #dispatchCustomPrompt<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options:
-			| (Pick<
-					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
-			  > & {
-					queueChipText?: string;
-					queueOnly?: boolean;
-					onPromptQueued?: PromptOptions["onPromptQueued"];
-					clientPrompt?: boolean;
-					skipFileMentions?: boolean;
-			  })
-			| undefined,
+		options: CustomPromptOptions | undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
@@ -12199,12 +12190,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
 		if (skillDetails) {
-			keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
+			const args = skillDetails.args ?? "";
+			this.#beginTurnBudget(args);
+			keywordNotices = this.#createMagicKeywordNotices(args);
 			const sessionAgentNotice =
 				options?.queueOnly || this.isStreaming
 					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		} else if (options?.keywordSource !== undefined) {
+			keywordNotices = queuedNotices = this.#createMagicKeywordNotices(options.keywordSource);
 		}
 
 		// An abort() while a queued message's images are prepared drops a client's prompt or an aside;
@@ -12378,7 +12373,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				// A rewritten request may have lost the word that its notice still carries.
+				const noticed = messages.some(m => m.role === "custom" && m.customType === "chillax-notice");
+				this.#models.applyChillax(noticed ? "chillax" : promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -12582,6 +12579,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
 		> & {
 			prependMessages?: AgentMessage[];
+			/** See {@link CustomPromptOptions}. */
+			keywordSource?: string;
 			skipPostPromptRecoveryWait?: boolean;
 			/** `expandedText` is not the user's: its `@path` mentions are not auto-read. */
 			skipFileMentions?: boolean;
@@ -12773,10 +12772,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-auto sessions are skipped. Never blocks the turn — failures fall
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
+			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
+			const effortText = isUserTurn ? expandedText : options?.keywordSource;
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
+			if (
+				this.isAutoThinking &&
+				effortText !== undefined &&
+				!relaxed &&
+				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
+			) {
+				await this.#models.applyAutoThinkingLevel(effortText, generation, options?.solutionSpace);
 				if (this.#promptGeneration !== generation) {
 					return false;
 				}
@@ -17960,17 +17966,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
 		if (args.readTools && args.tools === false)
 			throw new Error("readTools needs the tool catalog; omit tools: false.");
-		// Only names the factory can build: the reminder never offers a tool that would not run.
+		// Only names the factory can build and main declares: the reminder never offers a tool that would not
+		// run, or whose schema the request does not carry.
 		// Only side turns that may read pay for the factory's name probe.
 		const buildable = new Set(args.readTools ? this.#sideTools?.names() : undefined);
-		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name));
-		const toolRounds =
-			this.#sideTools && toolNames.length > 0 ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
+		const declared = new Set(this.agent.state.tools.map(tool => tool.name));
+		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name) && declared.has(name));
+		const ternActions = args.readTools?.tern === "actions";
+		const ternTool = args.readTools?.tern && declared.has("bash") ? this.#sideTernTool?.(ternActions) : undefined;
+		const toolRounds = toolNames.length > 0 || ternTool ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
 		const reminder =
 			toolRounds > 0
 				? prompt.render(sideChannelReadToolsReminder, {
 						tools: toolNames.join(", "),
 						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
+						tern: ternTool ? sideTernUsages(ternActions) : undefined,
+						actions: ternActions,
+						pane: resolveTernPane()?.pane,
 					})
 				: sideChannelNoToolsReminder;
 		const snapshot = this.#buildEphemeralSnapshot(
@@ -18048,8 +18060,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		assertEphemeralTurnReady();
 		// A fresh slate per turn: its tool session, not main's, keeps what the calls record.
-		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
+		const slate = toolRounds > 0 && toolNames.length > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
 		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
+		if (ternTool) sideTools.set(ternTool.name, ternTool);
 		const roundMessages: Message[] = [];
 		try {
 			for (let round = 0; ; round++) {
@@ -18092,7 +18105,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				assistantMessage = roundMessage;
-				if (!roundMessage || !slate || round > toolRounds) break;
+				if (!roundMessage || sideTools.size === 0 || round > toolRounds) break;
 				const calls = roundMessage.content.filter(block => block.type === "toolCall");
 				// The main loop's rules: a call Cursor already resolved in-stream never runs again, and a reply cut
 				// off by the token limit may carry truncated arguments, so neither starts another round.
@@ -18148,8 +18161,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Runs one side-turn tool call from the turn's own slate; a tool outside it is refused. Errors come back as
-	 * the call's result, like the main loop's. Images reach only a model that reads them.
+	 * Runs one side-turn tool call from the turn's own slate; a tool outside it is refused, and so is a call that
+	 * does more than read (an `lsp` rename, a `read` of a URL that acts). Errors come back as the call's result,
+	 * like the main loop's. Images reach only a model that reads them.
 	 */
 	async #runSideTool(
 		call: ToolCall,
@@ -18168,10 +18182,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		try {
 			const context = this.#sideToolContext?.(toolCall);
+			// The side context declares main's tools, `i` included: a harness intent, not an argument.
+			const toolArgs = validateToolCall([tool], {
+				...call,
+				arguments: extractIntent(call.arguments, tool).strippedArgs,
+			});
+			if (resolveToolTier(tool, toolArgs, context) !== "read") {
+				return sideToolResult(call, `This ${call.name} call does more than read; a side turn cannot run it.`);
+			}
 			const result = await tool.execute(
 				call.id,
-				// The side context declares main's tools, `i` included: a harness intent, not an argument.
-				validateToolCall([tool], { ...call, arguments: extractIntent(call.arguments, tool).strippedArgs }),
+				toolArgs,
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,

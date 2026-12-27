@@ -780,7 +780,7 @@ describe("kimi model detection via detectCompat", () => {
 		const model = opencodeGo("kimi-k2.5");
 		expect(model.compat).toMatchObject({
 			requiresReasoningContentForToolCalls: false,
-			requiresAssistantContentForToolCalls: true,
+			requiresAssistantContentForToolCalls: false,
 		});
 		for (const content of [
 			[{ type: "text", text: "Let me research." }],
@@ -792,7 +792,7 @@ describe("kimi model detection via detectCompat", () => {
 	});
 
 	const kimi26 = opencodeGo("kimi-k2.6");
-	const refuselessKimi = getBundledModel<"openai-completions">("refuseless", "kimi-k3.1-pro-abliterated");
+	const moonshotK31 = getBundledModel<"openai-completions">("moonshot", "kimi-k3.1-pro");
 	it.each<{
 		name: string;
 		model: Model<"openai-completions">;
@@ -813,7 +813,7 @@ describe("kimi model detection via detectCompat", () => {
 		},
 		{
 			name: "Kimi replaying another API's readable summaries without the encrypted item or duplicate prose",
-			model: refuselessKimi,
+			model: moonshotK31,
 			content: [
 				{ type: "thinking", thinking: "Check the docs.", summary: true },
 				{ type: "text", text: "Reading now." },
@@ -829,7 +829,7 @@ describe("kimi model detection via detectCompat", () => {
 		},
 		{
 			name: "Kimi replaying another completions model's reasoning in its own field",
-			model: refuselessKimi,
+			model: moonshotK31,
 			content: [thinking("Check README.", "reasoning")],
 			identity: { provider: "refuseless", model: "deepseek-v4.1-flash" },
 			options: { reasoning: "high" },
@@ -837,7 +837,7 @@ describe("kimi model detection via detectCompat", () => {
 		},
 		{
 			name: "Kimi retaining the tool-call placeholder when only opaque state survives",
-			model: refuselessKimi,
+			model: moonshotK31,
 			content: [thinking("", '{"id":"rs_prev","encrypted_content":"opaque"}')],
 			identity: { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6.3-astra" },
 			options: { reasoning: "high" },
@@ -948,14 +948,38 @@ describe("kimi model detection via detectCompat", () => {
 		});
 	});
 
-	// `requiresAssistantContentForToolCalls` keys directly off the provider-agnostic id match.
-	it.each([moonshot("kimi-k2.5"), moonshot("kimi-k1.5"), moonshot("kimi-k2-5"), openrouter("moonshotai/kimi-k2-5")])(
-		"matches kimi model id %#",
-		model => {
-			expect(model.compat.requiresReasoningContentForToolCalls).toBe(true);
-			if (model.provider === "moonshot") expect(model.compat.requiresAssistantContentForToolCalls).toBe(true);
-		},
-	);
+	it.each([moonshot("kimi-k2.5"), moonshot("kimi-k1.5"), moonshot("kimi-k2-5")])("matches kimi model id %#", model => {
+		expect(model.compat.requiresReasoningContentForToolCalls).toBe(true);
+		expect(model.compat.requiresAssistantContentForToolCalls).toBe(true);
+	});
+
+	// Hosts other than Moonshot render the "." filler into the prompt, and K3 echoes it instead of thinking.
+	it.each([
+		["OpenRouter", openrouter("moonshotai/kimi-k3.1-pro")],
+		[
+			"a custom provider on Fireworks",
+			fromGpt4oMini({
+				api: "openai-completions",
+				provider: "my-fireworks",
+				baseUrl: "https://api.fireworks.ai/inference/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			}),
+		],
+	])("sends Kimi on %s its real reasoning and never a filler", (_name, model) => {
+		const wire = (content: AssistantMessage["content"]) =>
+			wireAssistant(
+				convertMessages(
+					model,
+					{ messages: [assistantMessage(content, { provider: model.provider, model: model.id })] },
+					model.compat,
+				),
+			);
+		const bare = wire([readCall]);
+		expectFields(bare, noReasoning);
+		expect(bare.content || "").toBe("");
+		expect(wire([thinking("Read first.", "reasoning_content"), readCall]).reasoning_content).toBe("Read first.");
+	});
 
 	// Moonshot K2.6 `thinking.keep: "all"` preserves historical reasoning across tool calls.
 	// It is K2.6-only (older models reject unknown fields) and Moonshot-host-only; forced
@@ -1252,6 +1276,38 @@ describe("grammar tool-schema normalization (issue #5914)", () => {
 			"task",
 		);
 		expect(properties.outputSchema).toBe(true);
+	});
+});
+
+// Extension and MCP tools built from a discriminated union carry only a root `anyOf`.
+describe("root union tool schemas (issue #24278)", () => {
+	const variant = (op: string) => ({
+		type: "object",
+		properties: { i: { type: "string" }, op: { const: op } },
+		required: ["op", "i"],
+		additionalProperties: false,
+	});
+	const union = { anyOf: [variant("state"), variant("summary")] };
+	const unionTool: Tool = { name: "agency_driver", description: "drive", parameters: union };
+	const wireTools = async (model: Model<"openai-completions">) => {
+		const payload = await capturePayload(model, userContext("go", { tools: [unionTool] }));
+		return payload.tools?.map(tool => tool.function);
+	};
+
+	// Bundled rows carry baked compat, so a rule change reaches them only once models.json is regenerated.
+	it("types the root and keeps every variant for bundled DeepSeek on Stencil", async () => {
+		const model = getBundledModel<"openai-completions">("stencil", "deepseek/deepseek-v4.1-flash");
+		const [unionWire] = (await wireTools(model)) ?? [];
+		expect(unionWire?.parameters).toEqual({ type: "object", ...union });
+		// Strict mode has no form for the typed union.
+		expect(unionWire).not.toHaveProperty("strict");
+	});
+
+	it("leaves the root untyped and strict for DeepSeek's own API, which accepts it", async () => {
+		const model = getBundledModel<"openai-completions">("deepseek", "deepseek-v4-pro");
+		const [unionWire] = (await wireTools(model)) ?? [];
+		expect(unionWire?.parameters).not.toHaveProperty("type");
+		expect(unionWire?.strict).toBe(true);
 	});
 });
 
