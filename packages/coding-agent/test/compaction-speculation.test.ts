@@ -14,6 +14,7 @@ import {
 	resolveSpeculationMethod,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { HandoffDocument } from "@oh-my-pi/pi-coding-agent/session/compaction/handoff";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
@@ -299,9 +300,9 @@ describe("async speculative compaction", () => {
 		"threshold compaction with side-turn-cache $cache, handoff-session $session at $phase over $methods runs handoff: $handoff",
 		async ({ cache, session, phase, methods, handoff }) => {
 			model = { ...defaultModel, sideTurnCache: cache, handoffSession: session };
-			const generateHandoffDocument = vi.fn<SessionMaintenanceHost["generateHandoffDocument"]>(
-				async () => "## Goal\nContinue",
-			);
+			const generateHandoffDocument = vi.fn<SessionMaintenanceHost["generateHandoffDocument"]>(async () => ({
+				text: "## Goal\nContinue",
+			}));
 			const compactSpy = stubCompact();
 			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: methods, generateHandoffDocument });
 			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD, phase });
@@ -659,7 +660,7 @@ describe("async speculative compaction", () => {
 			persistTurnMessagesForMidRunCompaction: async () => true,
 			generateHandoffDocument: async (_instructions, options) => {
 				handoffMessages = options.messages;
-				return "## Goal\nFinish once the tool returns.\n";
+				return { text: "## Goal\nFinish once the tool returns.\n" };
 			},
 		});
 		// The live loop holds the call while its tool runs.
@@ -918,7 +919,7 @@ describe("async speculative compaction", () => {
 
 	/** Remote endpoint answers `status`; returns the endpoint request count and the handoff spy. */
 	function useRejectingRemoteEndpoint(status: number) {
-		const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue from the handoff.\n");
+		const generateHandoffDocument = vi.fn(async () => ({ text: "## Goal\nContinue from the handoff.\n" }));
 		maintenance = createMaintenance({ methodOrder: ["remote", "handoff"], generateHandoffDocument });
 		cfgCompactionRemoteEndpoint.override(maintenanceSettings, REMOTE_ENDPOINT);
 		// End on a turn start: a split turn summarizes its prefix through the side stream, which this host rejects.
@@ -969,11 +970,11 @@ describe("async speculative compaction", () => {
 	});
 
 	describe("handoff speculation", () => {
-		let generateHandoffDocument: Mock<() => Promise<string>>;
+		let generateHandoffDocument: Mock<() => Promise<HandoffDocument | undefined>>;
 
 		beforeEach(() => {
 			let call = 0;
-			generateHandoffDocument = vi.fn(async () => `handoff plan ${++call}`);
+			generateHandoffDocument = vi.fn(async () => ({ text: `handoff plan ${++call}` }));
 			maintenance = createMaintenance({ methodOrder: ["handoff"], generateHandoffDocument });
 		});
 
@@ -1032,7 +1033,7 @@ describe("async speculative compaction", () => {
 			generateHandoffDocument = vi.fn(async () => {
 				const n = ++call;
 				if (n === 1) await held.hold();
-				return `handoff plan ${n}`;
+				return { text: `handoff plan ${n}` };
 			});
 			maintenance = createMaintenance({ methodOrder: ["handoff"], generateHandoffDocument });
 
@@ -1059,7 +1060,7 @@ describe("async speculative compaction", () => {
 			["an unusable document", async () => undefined],
 			["a generation timeout", () => Promise.reject(new HandoffTimeoutError(60))],
 		])("falls back without re-sending the handoff after %s", async (_label, generate) => {
-			const failing = vi.fn<() => Promise<string | undefined>>(generate);
+			const failing = vi.fn<() => Promise<HandoffDocument | undefined>>(generate);
 			maintenance = createMaintenance({
 				methodOrder: ["handoff", "snapcompact"],
 				generateHandoffDocument: failing,
@@ -1088,10 +1089,10 @@ describe("async speculative compaction", () => {
 			const held = gate();
 			let call = 0;
 			generateHandoffDocument = vi.fn(async () => {
-				if (++call > 1) return `handoff plan ${call}`;
+				if (++call > 1) return { text: `handoff plan ${call}` };
 				await held.hold();
 				if (failure) throw failure;
-				return "";
+				return undefined;
 			});
 			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
 			stubSnapcompact();

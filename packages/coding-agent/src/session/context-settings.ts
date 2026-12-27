@@ -445,6 +445,19 @@ export const cfgCompactionDropUseless = register({
 	},
 });
 
+export const cfgCompactionNumberCheck = register({
+	id: "compaction.numberCheck",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Check Summary Numbers",
+		description:
+			"Send numbers a summary or handoff gives that its input never showed back to the writer once, then replace any left with ?",
+	},
+});
+
 export const cfgCompactionSpotlightTargetTokens = register({
 	id: "compaction.spotlightTargetTokens",
 	type: "number",
@@ -489,6 +502,7 @@ export const cfgCompaction = combine({
 	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 	supersedeReads: cfgCompactionSupersedeReads,
 	dropUseless: cfgCompactionDropUseless,
+	numberCheck: cfgCompactionNumberCheck,
 	spotlightTargetTokens: cfgCompactionSpotlightTargetTokens,
 });
 

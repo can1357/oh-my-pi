@@ -82,6 +82,7 @@ import {
 	defaultConvertToLlm,
 	getMessageFromEntry,
 } from "./messages";
+import { type NumberCheckReport, numbersSeenInContext, SummaryNumberCheck } from "./number-check";
 import {
 	assertRemoteCompactionInputFits,
 	buildOpenAiNativeHistory,
@@ -120,6 +121,8 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Numbers the summary gave that its input never showed, when `compaction.numberCheck` found any. */
+	numberCheck?: NumberCheckReport;
 }
 
 /**
@@ -206,6 +209,12 @@ export interface CompactionSettings {
 	remoteEndpoint?: string;
 	remoteStreamingV2Enabled?: boolean;
 	v2RetainedMessageBudget?: number;
+	/**
+	 * Check every number a locally generated summary or handoff document writes
+	 * against the input its writer was sent; unseen numbers get one fix round in
+	 * the same request fork, then any still unseen become `?`.
+	 */
+	numberCheck?: boolean;
 }
 
 /** Reserve applied when {@link CompactionSettings.reserveTokens} is unset. */
@@ -845,6 +854,12 @@ export interface SummaryOptions {
 	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+	/**
+	 * Enables the numeric faithfulness check on local summaries
+	 * (`generateSummary`, the split-turn prefix) and accumulates its findings.
+	 * Remote summarizer endpoints are not checked: they offer no request fork.
+	 */
+	numberCheck?: SummaryNumberCheck;
 }
 
 /**
@@ -1089,8 +1104,15 @@ async function requestRemoteSummary(
 	return remote.summary;
 }
 
+/** A local summarization completion with the request that produced it, so a follow-up turn can fork that request. */
+interface SummaryCompletion {
+	response: AssistantMessage;
+	context: Context;
+	requestOptions: SimpleStreamOptions;
+}
+
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
-function completeSummaryPrompt(
+async function completeSummaryPrompt(
 	promptText: string,
 	model: Model,
 	maxTokens: number,
@@ -1098,36 +1120,34 @@ function completeSummaryPrompt(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions | undefined,
 	oneshotKind: string,
-): Promise<AssistantMessage> {
-	return instrumentedCompleteSimple(
-		model,
-		{
-			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
-			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-		},
-		{
-			maxTokens,
-			signal,
-			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
-			initiatorOverride: options?.initiatorOverride,
-			metadata: options?.metadata,
-			fetch: options?.fetch,
-			sessionId: options?.sessionId,
-			promptCacheKey: options?.promptCacheKey,
-			cacheAffinitySessionId: options?.cacheAffinitySessionId,
-			providerSessionState: options?.providerSessionState,
-			cursorRole: "fork",
-			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
-			codexCompaction: localCodexCompaction(options),
-		},
-		{
-			telemetry: options?.telemetry,
-			oneshotKind,
-			completeImpl: options?.completeImpl,
-			retry: summaryOneshotRetry(options),
-		},
-	);
+): Promise<SummaryCompletion> {
+	const context: Context = {
+		systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+		messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+	};
+	const requestOptions: SimpleStreamOptions = {
+		maxTokens,
+		signal,
+		apiKey,
+		reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
+		initiatorOverride: options?.initiatorOverride,
+		metadata: options?.metadata,
+		fetch: options?.fetch,
+		sessionId: options?.sessionId,
+		promptCacheKey: options?.promptCacheKey,
+		cacheAffinitySessionId: options?.cacheAffinitySessionId,
+		providerSessionState: options?.providerSessionState,
+		cursorRole: "fork",
+		...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
+		codexCompaction: localCodexCompaction(options),
+	};
+	const response = await instrumentedCompleteSimple(model, context, requestOptions, {
+		telemetry: options?.telemetry,
+		oneshotKind,
+		completeImpl: options?.completeImpl,
+		retry: summaryOneshotRetry(options),
+	});
+	return { response, context, requestOptions };
 }
 
 /** One summarization call over a single conversation window. */
@@ -1162,7 +1182,7 @@ async function summarizeConversationWindow(
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
 
-	const response = await completeSummaryPrompt(
+	const { response, context, requestOptions } = await completeSummaryPrompt(
 		promptText,
 		model,
 		maxTokens,
@@ -1184,7 +1204,64 @@ async function summarizeConversationWindow(
 		throw new Error(incompleteOutputError("Summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	return verifySummaryNumbers(
+		options?.numberCheck,
+		joinTextContent(response.content),
+		context,
+		response,
+		model,
+		requestOptions,
+		{ telemetry: options?.telemetry, completeImpl: options?.completeImpl },
+	);
+}
+
+/**
+ * Run `check` on a summary `response` gave for `context`. The fix question goes
+ * out as the next user turn after `response`, with the same request options, so
+ * the fix request extends the summary request's prefix (cacheable where the
+ * provider caches prompts). Fixes must keep the summary within the request's
+ * `maxTokens`. A live session takes no second request, so its unseen numbers are
+ * blanked unasked. Without a check, the summary is returned as written.
+ */
+function verifySummaryNumbers(
+	check: SummaryNumberCheck | undefined,
+	summary: string,
+	context: Context,
+	response: AssistantMessage,
+	model: Model,
+	requestOptions: SimpleStreamOptions,
+	span: Pick<HandoffFromContextOptions, "telemetry" | "completeImpl" | "liveSession">,
+): Promise<string> {
+	if (!check) return Promise.resolve(summary);
+	const { maxTokens } = requestOptions;
+	return check.verify(
+		summary,
+		numbersSeenInContext(context),
+		async fixPrompt => {
+			if (span.liveSession) return undefined;
+			const fork: Context = {
+				...context,
+				messages: [
+					...context.messages,
+					response,
+					{
+						role: "user",
+						content: [{ type: "text", text: fixPrompt }],
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+				],
+			};
+			const fix = await instrumentedCompleteSimple(model, fork, requestOptions, {
+				telemetry: span.telemetry,
+				oneshotKind: "compaction_number_fix",
+				completeImpl: span.completeImpl,
+			});
+			return fix.stopReason === "stop" ? joinTextContent(fix.content) : undefined;
+		},
+		requestOptions.signal,
+		maxTokens ? text => new Tokenizer(model).checkTokenBudget(text, maxTokens).fits : undefined,
+	);
 }
 
 // ============================================================================
@@ -1242,6 +1319,8 @@ export interface HandoffFromContextOptions {
 	telemetry?: AgentTelemetry;
 	/** See {@link HandoffOptions.thinkingLevel}. Unused when {@link conversationShaped}. */
 	thinkingLevel?: ThinkingLevel;
+	/** Enables the numeric faithfulness check on the document and accumulates its findings. */
+	numberCheck?: SummaryNumberCheck;
 	/**
 	 * `streamOptions` carry the live conversation's reasoning for this model (the host shaped the
 	 * request as one more turn over it): keep them, so the request matches the cached prefix,
@@ -1281,7 +1360,7 @@ export async function generateHandoffFromContext(
 				`leave no room for output in its ${model.contextWindow}-token window`,
 		);
 	}
-	const requestOptions: SimpleStreamOptions = {
+	let requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document like a summary: without an explicit cap a local
 		// server falls back to its own (possibly unlimited) output limit, so a
@@ -1298,12 +1377,13 @@ export async function generateHandoffFromContext(
 		retry: options.liveSession ? undefined : {},
 	});
 	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
-		response = await instrumentedCompleteSimple(
-			model,
-			context,
-			{ ...requestOptions, toolChoice: "auto" },
-			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
-		);
+		requestOptions = { ...requestOptions, toolChoice: "auto" };
+		response = await instrumentedCompleteSimple(model, context, requestOptions, {
+			telemetry: options.telemetry,
+			oneshotKind: "handoff",
+			completeImpl: options.completeImpl,
+			retry: {},
+		});
 	}
 
 	if (response.stopReason === "error") {
@@ -1313,7 +1393,15 @@ export async function generateHandoffFromContext(
 		throw new Error(incompleteOutputError("Handoff generation failed"));
 	}
 
-	return joinTextContent(response.content);
+	return verifySummaryNumbers(
+		options.numberCheck,
+		joinTextContent(response.content),
+		context,
+		response,
+		model,
+		requestOptions,
+		{ telemetry: options.telemetry, completeImpl: options.completeImpl, liveSession: options.liveSession },
+	);
 }
 
 export async function generateHandoff(
@@ -1940,6 +2028,7 @@ export async function compact(
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 
+	const numberCheck = settings.numberCheck ? new SummaryNumberCheck() : undefined;
 	// Spread `options` rather than copying fields by hand so newly added transport/cursor
 	// options (e.g. `isolateCompactionTransport`, `thinkingLevel`, `oneshotRetry`) can never
 	// be silently dropped between callers and inner compaction transports.
@@ -1952,6 +2041,7 @@ export async function compact(
 			options && Object.hasOwn(options, "remotePromptCacheKey")
 				? options.remotePromptCacheKey
 				: options?.promptCacheKey,
+		numberCheck,
 	};
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
@@ -2740,7 +2830,11 @@ export async function compact(
 		...(shortSummary !== undefined ? { shortSummary } : {}),
 		firstKeptEntryId: nativeSummary !== undefined ? nativeFirstKeptEntryId : firstKeptEntryId,
 		tokensBefore,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		details: {
+			readFiles,
+			modifiedFiles,
+			...(numberCheck?.report ? { numberCheck: numberCheck.report } : {}),
+		} as CompactionDetails,
 		preserveData: finalPreserveData,
 		...(remoteReplayThroughEntryId ? { providerReplayThroughEntryId: remoteReplayThroughEntryId } : {}),
 	};
@@ -2766,7 +2860,7 @@ async function generateTurnPrefixSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const response = await completeSummaryPrompt(
+	const { response, context, requestOptions } = await completeSummaryPrompt(
 		promptText,
 		model,
 		maxTokens,
@@ -2788,5 +2882,8 @@ async function generateTurnPrefixSummary(
 
 	const summary = joinTextContent(response.content);
 	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
-	return summary;
+	return verifySummaryNumbers(options?.numberCheck, summary, context, response, model, requestOptions, {
+		telemetry: options?.telemetry,
+		completeImpl: options?.completeImpl,
+	});
 }
