@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `parentIrc.informative` to `UserMessage`: it marks a parent agent's progress note or relayed result, which gives the subagent no new work ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Breaking Changes
