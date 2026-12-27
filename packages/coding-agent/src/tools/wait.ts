@@ -23,6 +23,7 @@ import {
 	leftWave,
 	settledJobIds,
 	snapshotJobs,
+	stillRunning,
 	undeliveredJobs,
 	waveHeld,
 } from "../async/job-control";
@@ -309,17 +310,6 @@ function elapsedReport(
 /** Whether `session` has the `wait` tool active, so prompts may point blocked callers at it. */
 export function hasWaitTool(session: ToolSession): boolean {
 	return session.isToolActive?.("wait") ?? true;
-}
-
-/**
- * Whether `job` still holds a wait: it runs, or it is a shell child whose cancellation has not finished.
- * Native cancellation requests TERM first; the unit's actual exit and final output arrive later.
- */
-function stillRunning(job: AsyncJob): boolean {
-	return (
-		job.status === "running" ||
-		(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined)
-	);
 }
 
 /**
