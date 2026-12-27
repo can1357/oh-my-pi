@@ -178,6 +178,7 @@ async fn loosely_matched_context_keeps_the_files_original_text() {
 		),
 		("old\npart\u{a0}name\n", "@@\n-old\n+new\n part name", "new\npart\u{a0}name\n"),
 		("x\n    x\nold\n", "@@\n x\n x\n-old\n+new", "x\n    x\nnew\n"),
+		("    x\nx\n", "@@\n-x\n x", "x\n"),
 	] {
 		let workspace = common::Workspace::new(EditMode::ApplyPatch);
 		workspace.write("fixture.txt", before);

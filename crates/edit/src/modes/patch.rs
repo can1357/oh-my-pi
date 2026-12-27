@@ -97,9 +97,12 @@ enum HunkVariantKind {
 
 #[derive(Debug, Clone)]
 struct HunkVariant {
-	old_lines: Vec<String>,
-	new_lines: Vec<String>,
-	kind:      HunkVariantKind,
+	old_lines:    Vec<String>,
+	new_lines:    Vec<String>,
+	/// [`DiffHunk::context_rows`]; none once repeated rows were collapsed, as
+	/// the one left may stand for a changed row.
+	context_rows: Vec<(usize, usize)>,
+	kind:         HunkVariantKind,
 }
 
 fn is_blank_line(line: &str) -> bool {
@@ -138,30 +141,24 @@ fn apply_indent_delta(lines: &[String], delta: isize, indent: char) -> Vec<Strin
 		.collect()
 }
 
-/// `new_lines` in the matched file lines' indentation. Rows the patch leaves
-/// unchanged keep the file's own text, however loosely they matched.
+/// `new_lines` in the matched file lines' indentation. The rows the patch
+/// leaves unchanged ([`DiffHunk::context_rows`]) keep the file's own text,
+/// however loosely they matched.
 fn adjust_lines_indentation(
 	pattern: &[String],
 	actual: &[String],
 	new_lines: &[String],
+	context_rows: &[(usize, usize)],
 ) -> Vec<String> {
 	if pattern.is_empty() || actual.is_empty() || new_lines.is_empty() || pattern == actual {
 		return new_lines.to_vec();
 	}
 	let mut adjusted = adapt_indentation(pattern, actual, new_lines);
-	let (old_ids, new_ids) = omp_diff::intern(pattern, new_lines);
-	let (mut old, mut new) = (0, 0);
-	for run in omp_diff::myers_diff(&old_ids, &new_ids) {
-		let count = run.count as usize;
-		if !run.added && !run.removed {
-			// The JSON matcher can leave the end of the pattern unmatched.
-			let context = &mut adjusted[new..new + count];
-			for (line, matched) in context.iter_mut().zip(actual.iter().skip(old)) {
-				line.clone_from(matched);
-			}
+	for &(old, new) in context_rows {
+		// The JSON matcher can leave the end of the hunk unmatched.
+		if let (Some(matched), Some(line)) = (actual.get(old), adjusted.get_mut(new)) {
+			line.clone_from(matched);
 		}
-		old += if run.added { 0 } else { count };
-		new += if run.removed { 0 } else { count };
 	}
 	adjusted
 }
@@ -376,7 +373,8 @@ fn adapt_indentation(pattern: &[String], actual: &[String], new_lines: &[String]
 }
 
 #[allow(clippy::suspicious_operation_groupings, reason = "paired index bounds are intentional")]
-fn trim_common_context(old: &[String], new: &[String]) -> Option<HunkVariant> {
+fn trim_common_context(hunk: &DiffHunk) -> Option<HunkVariant> {
+	let (old, new) = (&hunk.old_lines, &hunk.new_lines);
 	let mut start = 0;
 	let mut old_end = old.len();
 	let mut new_end = new.len();
@@ -392,9 +390,16 @@ fn trim_common_context(old: &[String], new: &[String]) -> Option<HunkVariant> {
 	}
 	let old_lines = old[start..old_end].to_vec();
 	let new_lines = new[start..new_end].to_vec();
+	let context_rows = hunk
+		.context_rows
+		.iter()
+		.filter(|(old, new)| (start..old_end).contains(old) && (start..new_end).contains(new))
+		.map(|(old, new)| (old - start, new - start))
+		.collect();
 	(!old_lines.is_empty() || !new_lines.is_empty()).then_some(HunkVariant {
 		old_lines,
 		new_lines,
+		context_rows,
 		kind: HunkVariantKind::TrimCommon,
 	})
 }
@@ -416,6 +421,7 @@ fn collapse_consecutive_shared(old: &[String], new: &[String]) -> Option<HunkVar
 	(old_lines.len() != old.len() || new_lines.len() != new.len()).then_some(HunkVariant {
 		old_lines,
 		new_lines,
+		context_rows: Vec::new(),
 		kind: HunkVariantKind::DedupeShared,
 	})
 }
@@ -456,6 +462,7 @@ fn collapse_repeated_blocks(old: &[String], new: &[String]) -> Option<HunkVarian
 	(old_changed || new_changed).then_some(HunkVariant {
 		old_lines,
 		new_lines,
+		context_rows: Vec::new(),
 		kind: HunkVariantKind::CollapseRepeated,
 	})
 }
@@ -472,15 +479,16 @@ fn reduce_single_line(old: &[String], new: &[String]) -> Option<HunkVariant> {
 		.map(|(i, _)| i)
 		.collect::<Vec<_>>();
 	(changed.len() == 1).then(|| HunkVariant {
-		old_lines: vec![old[changed[0]].clone()],
-		new_lines: vec![new[changed[0]].clone()],
-		kind:      HunkVariantKind::SingleLine,
+		old_lines:    vec![old[changed[0]].clone()],
+		new_lines:    vec![new[changed[0]].clone()],
+		context_rows: Vec::new(),
+		kind:         HunkVariantKind::SingleLine,
 	})
 }
 
 fn fallback_variants(hunk: &DiffHunk, aggressive: bool) -> Vec<HunkVariant> {
 	let mut variants = Vec::new();
-	let trimmed = trim_common_context(&hunk.old_lines, &hunk.new_lines);
+	let trimmed = trim_common_context(hunk);
 	if let Some(value) = &trimmed {
 		variants.push(value.clone());
 	}
@@ -1073,6 +1081,7 @@ fn compute_replacements(
 
 		let mut pattern = hunk.old_lines.clone();
 		let mut new_lines = hunk.new_lines.clone();
+		let mut context_rows = &hunk.context_rows;
 		let match_hint = hunk
 			.old_start_line
 			.map(|value| value.saturating_sub(1) as usize)
@@ -1116,6 +1125,7 @@ fn compute_replacements(
 				if candidate.index.is_some() && candidate.match_count.unwrap_or(1) <= 1 {
 					pattern.clone_from(&variant.old_lines);
 					new_lines.clone_from(&variant.new_lines);
+					context_rows = &variant.context_rows;
 					result = candidate;
 					break;
 				}
@@ -1139,6 +1149,7 @@ fn compute_replacements(
 				) {
 					pattern.clone_from(&variant.old_lines);
 					new_lines.clone_from(&variant.new_lines);
+					context_rows = &variant.context_rows;
 					result.index = Some(found);
 					result.confidence = 0.95;
 					break;
@@ -1285,6 +1296,7 @@ fn compute_replacements(
 					.map(|line| (*line).to_owned())
 					.collect::<Vec<_>>(),
 				&new_lines,
+				context_rows,
 			),
 		});
 		line_index = found + pattern.len();
@@ -1503,6 +1515,7 @@ fn compute_apply_patch_replacements(
 					.map(|line| (*line).to_owned())
 					.collect::<Vec<_>>(),
 				&hunk.new_lines,
+				&hunk.context_rows,
 			),
 		});
 		cursor = found + hunk.old_lines.len();
@@ -2179,6 +2192,7 @@ mod tests {
 			has_context_lines: false,
 			old_lines:         vec!["one".into()],
 			new_lines:         vec!["two".into()],
+			context_rows:      Vec::new(),
 			is_end_of_file:    false,
 		};
 		assert_eq!(
