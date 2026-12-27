@@ -32,12 +32,12 @@ const UNIT = String.raw`(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|ms|us|ns|px|[%smhdBkKMGx]
 /**
  * A number the summary states: a standalone one, with at most one unit suffix (`88.4%`, `4KB`, `3x`). Digits in or
  * joined to a word are not (`IPv6`, `v22.1`, `HTTP/2`, `3.13rc1`, a hash), nor is what follows the first number of a
- * ratio, range or date, whichever dash or colon joins them (`2024–25`, `80%-90%`, `14:05`). Comma-joined digits are one
- * token, read by {@link SeenNumbers.has}. A sign is not part of it: the input shows `45 deletions(-)` for `-45`, and
- * `tail -50` for 50 lines.
+ * ratio, range or date, whichever dash or colon joins them (`2024–25`, `80%-90%`, `14:05`). Group 1 is set on such a
+ * first number. Comma-joined digits are one token, read by {@link SeenNumbers.has}. A sign is not part of it: the input
+ * shows `45 deletions(-)` for `-45`, and `tail -50` for 50 lines.
  */
 const STATED = new RegExp(
-	String.raw`(?<![\p{L}\p{N}_./]|\d,|[\p{L}\p{N}_./\-][\-\u2010\u2011]|\d${UNIT}?[\p{Pd}\u2212~:])\d+(?:[.,]\d+)*(?=${UNIT}(?![\p{L}\p{N}_])|(?![\p{L}\p{N}_]|[.,]\d))`,
+	String.raw`(?<![\p{L}\p{N}_./]|\d,|[\p{L}\p{N}_./\-][\-\u2010\u2011]|\d${UNIT}?[\p{Pd}\u2212~:])\d+(?:[.,]\d+)*(?=${UNIT}(?![\p{L}\p{N}_])|(?![\p{L}\p{N}_]|[.,]\d))(?=(${UNIT}?[\p{Pd}\u2212~:/]\d)?)`,
 	"gu",
 );
 /**
@@ -55,6 +55,8 @@ const CODE_SPAN = /(`+)[^`].*?\1/g;
  * in a row (`run 12 500 times`, `step 3 128 000 rows`), so they are not read at all.
  */
 const SPACED = /(?<!\p{N}|\d[.,])(?:\d{1,3}|\d+[.,]\d{3})(?:[\p{Zs}'\u2019]\d{3}(?:[.,]\d{3})?)+(?!\d)/gu;
+/** A dotted date that ends in its year (`27.12.2026`), which the input may show in another order. */
+const DOTTED_DATE = /(?<![\d.,])\d{1,2}\.\d{1,2}\.(?:19|20)\d\d(?!\d|[.,]\d)/g;
 
 const FIX_OLD = /^\s*OLD:[ \t]?(.*)$/;
 const FIX_NEW = /^\s*NEW:[ \t]?(.*)$/;
@@ -63,13 +65,15 @@ const FIX_NEW = /^\s*NEW:[ \t]?(.*)$/;
 interface NumberToken {
 	index: number;
 	text: string;
+	/** Whether it is the first number of a ratio, range, date or time. */
+	joined: boolean;
 	line: string;
 	lineIndex: number;
 }
 
 /**
  * The numbers `text` states, in order. Code is quoted, not stated: fenced blocks and inline
- * code spans are skipped, as are {@link SPACED} digits and list and heading numbering.
+ * code spans are skipped, as are {@link SPACED} digits, a {@link DOTTED_DATE}, and list and heading numbering.
  */
 function numberTokens(text: string): NumberToken[] {
 	const tokens: NumberToken[] = [];
@@ -92,12 +96,12 @@ function numberTokens(text: string): NumberToken[] {
 			fence = marker;
 			continue;
 		}
-		const skipped = [CODE_SPAN, SPACED].flatMap(pattern =>
+		const skipped = [CODE_SPAN, SPACED, DOTTED_DATE].flatMap(pattern =>
 			[...line.matchAll(pattern)].map(span => [span.index, span.index + span[0].length]),
 		);
-		for (const { index, 0: number } of line.matchAll(STATED)) {
+		for (const { index, 0: number, 1: rest } of line.matchAll(STATED)) {
 			if (index < lead || skipped.some(([start, end]) => index >= start && index < end)) continue;
-			tokens.push({ index: lineStart + index, text: number, line, lineIndex });
+			tokens.push({ index: lineStart + index, text: number, joined: rest !== undefined, line, lineIndex });
 		}
 	}
 	return tokens;
@@ -106,9 +110,10 @@ function numberTokens(text: string): NumberToken[] {
 /**
  * Where an input shows `number`: its digit groups in the same order, with one {@link GAP} or none at each join and no
  * further digit at either end. An undivided integer may be grouped by thousands. Leading zeros do not count, nor do
- * those that end a decimal.
+ * those that end a decimal. The first number of a `joinedRun` may have further digits at both ends: the input may write
+ * `2026-01-05` as `20260105`.
  */
-function shownPattern(number: string): RegExp {
+function shownPattern(number: string, joinedRun: boolean): RegExp {
 	const join = (groups: string) => groups.replace(/[.,]/g, `${GAP}?`);
 	const grouped = number.replace(/^0+(?=\d)/, "").replace(/^\d{4,}/, run => {
 		const head = run.length % 3 || 3;
@@ -122,6 +127,7 @@ function shownPattern(number: string): RegExp {
 		if (fraction && decimal[1] === "0") form = `(?:0${GAP}|\\.)${fraction}0*`;
 		else form += `|${join(decimal[1])}${fraction && `${GAP}${fraction}0*`}`;
 	}
+	if (joinedRun) return new RegExp(form);
 	// Seven digits or more may be the start of a longer commit hash.
 	return new RegExp(`(?<!\\d)0*(?:${form})${/^\d{7,}$/.test(number) ? "" : "(?!\\d)"}`);
 }
@@ -135,20 +141,21 @@ export class SeenNumbers {
 		this.#texts = [...texts];
 	}
 
-	/** Whether the input showed `number`, or the check cannot tell that it did not. */
-	has(number: string): boolean {
+	/** Whether the input showed `number`, or the check cannot tell that it did not. See {@link shownPattern}. */
+	has(number: string, joinedRun = false): boolean {
 		// One digit is too little to go by: the input spells such counts out, or shows that many things.
 		if (number.length === 1) return true;
-		let known = this.#known.get(number);
+		const key = joinedRun ? `${number}-` : number;
+		let known = this.#known.get(key);
 		if (known === undefined) {
-			const pattern = shownPattern(number);
+			const pattern = shownPattern(number, joinedRun);
 			known =
 				this.#texts.some(text => pattern.test(text)) ||
 				// `120,126` may be a packed list of numbers the input shows apart, but `5,000` is one number.
 				(number.includes(",") &&
 					!/^[1-9]\d{0,2}(?:,\d{3})*,0\d\d(?:,\d{3})*(?:\.\d+)?$/.test(number) &&
-					number.split(",").every(item => this.has(item)));
-			this.#known.set(number, known);
+					number.split(",").every(item => this.has(item, joinedRun)));
+			this.#known.set(key, known);
 		}
 		return known;
 	}
@@ -230,17 +237,20 @@ export function numbersSeenInContext(context: Context): SeenNumbers | undefined 
 	return context.messages.some(showsUnreadableContent) ? undefined : new SeenNumbers(contextTexts(context));
 }
 
+function unseenTokens(text: string, seen: SeenNumbers): NumberToken[] {
+	return numberTokens(text).filter(token => !seen.has(token.text, token.joined));
+}
+
 /** The numbers `text` states that `seen` lacks, as `text` writes them, sorted and unique. */
 export function unseenNumbers(text: string, seen: SeenNumbers): string[] {
-	return [...new Set(numberTokens(text).flatMap(token => (seen.has(token.text) ? [] : [token.text])))].sort();
+	return [...new Set(unseenTokens(text, seen).map(token => token.text))].sort();
 }
 
 /** `text` with every number it states that `seen` lacks replaced by `?`. */
 export function blankUnseenNumbers(text: string, seen: SeenNumbers): string {
 	let out = "";
 	let at = 0;
-	for (const token of numberTokens(text)) {
-		if (seen.has(token.text)) continue;
+	for (const token of unseenTokens(text, seen)) {
 		out += `${text.slice(at, token.index)}?`;
 		at = token.index + token.text.length;
 	}
@@ -304,7 +314,7 @@ export class SummaryNumberCheck {
 		signal?: AbortSignal,
 		fits?: (text: string) => boolean,
 	): Promise<string> {
-		const tokens = numberTokens(summary).filter(token => !seen.has(token.text));
+		const tokens = unseenTokens(summary, seen);
 		if (tokens.length === 0) return summary;
 		// Each line once with all its unseen numbers: a line takes only one fix, whose OLD is that line.
 		const items = Array.from(

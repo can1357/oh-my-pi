@@ -522,6 +522,24 @@ describe("compaction.numberCheck", () => {
 		expect(blankUnseenNumbers(`${summary}, 4871 pass`, new SeenNumbers([input]))).toBe(`${summary}, ? pass`);
 	});
 
+	test.each([
+		["a migration name", "migrations/20260105093000_add_users/migration.sql", "add_users (2026-01-05) is pending"],
+		["a compact timestamp", "backup-20261227T114555Z.tar.gz", "backup of 2026-12-27 11:45 UTC"],
+		["a dated model id", "claude-opus-4-20250514", "Opus 4 of 2025-05-14"],
+		["a time without a colon", "cron at 0930", "runs at 09:30"],
+		["a phone number", "+15551234567", "call 555-123-4567"],
+		["a slashed date", "log.20261227", "log of 2026/12/27"],
+		["an ISO date", "Release on 2026-12-27", "Release am 27.12.2026"],
+	])("keeps a date, time or phone number the input shows as %s", (_label, input, summary) => {
+		expect(blankUnseenNumbers(summary, new SeenNumbers([input]))).toBe(summary);
+	});
+
+	test("checks a number that stands alone against whole numbers, and versions of any shape", () => {
+		const seen = new SeenNumbers(["migrations/20260105093000_add_users", "version 18.20.2, build 6.1.7601"]);
+
+		expect(blankUnseenNumbers("in 2026, 2027-01-05, 18.20.3, 6.1.7602", seen)).toBe("in ?, ?-01-05, ?, ?");
+	});
+
 	test("counts numbers in the definitions of withdrawn and redefined tools", async () => {
 		const tool = (name: string, description: string) => ({ name, description, parameters: Type.Object({}) });
 		const context: Context = {
