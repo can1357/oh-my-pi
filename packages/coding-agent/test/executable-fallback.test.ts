@@ -183,6 +183,14 @@ console.log(JSON.stringify({ build: import.meta.path.split("/").at(-3), restart,
 				child: [null, "/usr/bin:/bin"],
 				withoutLauncher: true,
 			});
+
+			// A minimal PATH would start another bun than this one, so the launcher is not named.
+			const otherBun = path.join(dir.path(), "other", "bun");
+			fs.mkdirSync(path.dirname(otherBun));
+			fs.renameSync(bun, otherBun);
+			fs.writeFileSync(bun, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+			const mixed = launch("old", [devLauncher], `${path.dirname(otherBun)}:/usr/bin:/bin`);
+			expect(mixed.restart.at(-1)).toBe(resolveCliEntryCmd().at(-1));
 		},
 		30_000,
 	);
