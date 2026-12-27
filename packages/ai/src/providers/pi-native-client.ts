@@ -19,6 +19,7 @@ import * as os from "node:os";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import type {
 	Api,
@@ -132,7 +133,7 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
 		"x-omp-app": getAppName(),
 		...model.headers,
 	};
-	if (apiKey) {
+	if (apiKey && apiKey !== NO_AUTH_SENTINEL) {
 		let authHeader = "Authorization";
 		for (const name in model.headers) {
 			if (name.toLowerCase() === "authorization") {
