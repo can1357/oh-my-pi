@@ -21,7 +21,10 @@ use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFBoolean, CFString, Type};
 use objc2_foundation::{NSBundle, NSString, ns_string};
 
-use super::{copy_attribute, copy_string, element_list};
+use super::{
+	TextSurface, copy_attribute, copy_bool, copy_string, copy_strings_from_action_names,
+	element_list, element_pid, supported_action, text_surface,
+};
 use crate::desktop::{control, error::CoreResult, macos::process};
 
 const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
@@ -103,6 +106,31 @@ fn family(pid: libc::pid_t) -> Family {
 /// accessibility of Chrome and Electron 23 and later.
 pub(super) fn activate(app: &AXUIElement) {
 	let _ = copy_string(app, "AXRole");
+}
+
+/// The first Electron whose web content takes `AXPress` only on an element
+/// whose default action the page sent.
+const PRESS_NEEDS_DEFAULT_ACTION: u32 = 35;
+
+/// Whether `element`, web content of an Electron app in the mode [`activate`]
+/// switches on, would answer `AXPress` with success and do nothing.
+///
+/// In that mode the page leaves out each element's default action, which a
+/// press needs since Electron 35, while up to Electron 44 the element still
+/// lists `AXPress` for its role; later ones do not list it. The page leaves
+/// out its language in the same mode and sends one in every fuller mode, so an
+/// empty `AXLanguage`, which web content inherits, tells the two apart. A
+/// disabled element is left to the press, which refuses it.
+pub(super) fn drops_press(element: &AXUIElement) -> bool {
+	copy_string(element, "AXLanguage").is_some_and(|language| language.is_empty())
+		&& element_pid(element)
+			.ok()
+			.and_then(process::electron_major)
+			.is_some_and(|major| major >= PRESS_NEEDS_DEFAULT_ACTION)
+		&& text_surface(element) == TextSurface::Web
+		&& copy_bool(element, "AXEnabled") != Some(false)
+		&& copy_strings_from_action_names(element)
+			.is_ok_and(|actions| supported_action(&actions, "AXPress").is_some())
 }
 
 /// On this session's first read of a Chromium-family `pid`, waits at most

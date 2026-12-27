@@ -24,6 +24,8 @@
 - Fixed `computer.apps.open()` on macOS refusing an app's name or ID as ambiguous when two copies of it are installed and only one is running: it now opens the running copy ([#24395](https://github.com/can1357/oh-my-pi/pull/24395) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS `setValue` into an app's password field, such as Screen Sharing's sign-in, throwing `AxFailed` although the password was written ([#24381](https://github.com/can1357/oh-my-pi/pull/24381) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed cancelled or timed-out macOS computer calls still pressing, raising or writing once a slow app answered ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `el.press()` in Electron 35 to 44 apps reporting success while the page received nothing: it now sends the element's click ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `el.click()` on a control scrolled out of view in a Chromium page reporting success after clicking nothing, or whatever was drawn at the view's edge: it is scrolled into view first ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 

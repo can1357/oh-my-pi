@@ -139,7 +139,7 @@ pub struct AxProps {
 /// sums.
 pub(crate) const UNKNOWN_UNREAD_CHILDREN: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AxBounds {
 	pub x:      f64,
 	pub y:      f64,
