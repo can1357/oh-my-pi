@@ -1406,7 +1406,13 @@ describe("imported tool calls", () => {
 		expect(patch).toMatchObject({
 			toolName: "edit",
 			content: [{ type: "text", text: "Success. Updated a.ts" }],
-			details: { path: "/w/a.ts", diff: " 2|keep\n-3|old\n+3|new", firstChangedLine: 3, op: "update" },
+			details: {
+				path: "/w/a.ts",
+				diff: " 2|keep\n-3|old\n+3|new",
+				firstChangedLine: 3,
+				op: "update",
+				editedPaths: ["/w/a.ts"],
+			},
 		});
 		expect(getLatestTodoPhasesFromEntries(manager.getEntries())).toEqual([
 			{ name: "Tasks", tasks: [{ content: "Fix", status: "in_progress" }] },

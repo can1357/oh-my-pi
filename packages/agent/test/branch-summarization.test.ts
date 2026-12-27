@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	type GenerateBranchSummaryOptions,
@@ -6,10 +6,16 @@ import {
 	prepareBranchEntries,
 	type SessionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, OptionsForApi, StreamFunction } from "@oh-my-pi/pi-ai";
+import * as builtins from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 const MODEL: Model = buildModel({
 	id: "mock-model",
@@ -86,6 +92,35 @@ describe("branch summarization", () => {
 
 		expect(prompts[0]).toContain("BRANCH_ONLY_FACT_4076=enabled");
 		expect(prompts[0]).not.toContain("NO_MATCH_SENTINEL_4076");
+	});
+
+	test("excludes display-only errorRequiresCompaction diagnostics while keeping ordinary branch dialogue", async () => {
+		const diagnosticText = "PROVIDER_REBUILD_DIAGNOSTIC_ONLY_DO_NOT_SUMMARIZE";
+		const ordinaryErrorText = "ORDINARY_ERROR_TEXT_KEPT_IN_BRANCH_SUMMARY";
+		const compactionRejection: AssistantMessage = {
+			...createAssistantMessage([{ type: "text", text: diagnosticText }], "error"),
+			errorMessage: "Rebuilding this conversation would require 503 hidden seed steps.",
+			errorRequiresCompaction: true,
+		};
+		const ordinaryError: AssistantMessage = {
+			...createAssistantMessage([{ type: "text", text: ordinaryErrorText }], "error"),
+			errorMessage: "Upstream stream interrupted after partial reply.",
+		};
+		const entries = chain(
+			user("Check the branch decision."),
+			createAssistantMessage([{ type: "text", text: "BRANCH_DECISION_KEEP_ME" }]),
+			compactionRejection,
+			ordinaryError,
+		);
+		const { prompts, completeImpl } = recordingSummarizer();
+
+		await summarize(entries, { completeImpl });
+
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("Check the branch decision.");
+		expect(prompts[0]).toContain("BRANCH_DECISION_KEEP_ME");
+		expect(prompts[0]).toContain(ordinaryErrorText);
+		expect(prompts[0]).not.toContain(diagnosticText);
 	});
 
 	test("a Claude summarizer reads a compaction summary without its archived reasoning", async () => {
@@ -243,5 +278,39 @@ describe("branch summarization", () => {
 		const outcome = await summarize(chain(user("Summarize this branch.")), { completeImpl: summarizer.completeImpl });
 		expect(outcome).toEqual({ error: "Summarization failed: model output ended incomplete (stopReason: length)" });
 		expect(summarizer.calls()).toBe(1);
+	});
+
+	test("marks Antigravity CLI branch summaries oneOff while keeping the minted sessionId", async () => {
+		const seen: OptionsForApi<"antigravity-acp">[] = [];
+		const stub: StreamFunction<"antigravity-acp"> = (_model, _context, options) => {
+			seen.push(options);
+			const stream = new AssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: createAssistantMessage([{ type: "text", text: "branch summary" }]),
+			});
+			return stream;
+		};
+		vi.spyOn(builtins, "streamAntigravityCli").mockImplementation(stub);
+		const agyModel = buildModel({
+			id: "test-model",
+			name: "Test Model",
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			baseUrl: "https://antigravity.invalid",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400_000,
+			maxTokens: 128_000,
+		});
+
+		const summary = await summarize(chain(user("branch fact")), { model: agyModel });
+
+		expect(summary.summary).toContain("branch summary");
+		expect(seen).toHaveLength(1);
+		expect(seen[0]?.oneOff).toBe(true);
+		expect(seen[0]?.sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 	});
 });

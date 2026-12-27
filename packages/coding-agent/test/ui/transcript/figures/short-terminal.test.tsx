@@ -14,7 +14,7 @@ import { computeFigureMaxRows } from "../../../../src/modes/interactive-mode";
 import { Transcript } from "../../../../src/ui/shell/transcript";
 import { DEFAULT_FIGURE_CELL, figureMaxRows, figureWorkSettled } from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
-import { KITTY } from "./harness";
+import { KITTY } from "../messages/harness";
 import "../../../../src/ui/styles/messages";
 
 const ITERM: TerminalCapabilities = { ...KITTY, images: "iterm", cell: DEFAULT_FIGURE_CELL };

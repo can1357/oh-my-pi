@@ -137,6 +137,7 @@ export class OmpCommitInference implements CommitInference {
 						maxTokens: 16_384,
 						reasoning,
 						signal,
+						oneOff: true,
 					},
 				);
 				// Before the checks below: a provider error or an unparseable reply was billed as well.

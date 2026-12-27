@@ -13,6 +13,7 @@ import { isEnoent, parseImageMetadata, prompt } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import {
 	FINAL_NOTICE,
+	mapAgyError,
 	quotaNotice,
 	rateLimitError,
 	spawnAgyAcp,
@@ -34,6 +35,7 @@ const AGENT_NAME = "omp-image";
  * # Errors
  * - `ValidationError` for malformed input images.
  * - A 429 `ProviderHttpError` when agy ends the turn on a quota notice, so `withAuth` rotates accounts.
+ * - A 401 `ProviderHttpError` when agy rejects the sign-in, so `withAuth` refreshes or rotates accounts.
  * - `ImageApiError` (502) when the turn ends without an image; the message carries agy's reply.
  */
 export async function generateAntigravityCliImage(
@@ -107,7 +109,7 @@ async function runImageSession(
 	} catch (error) {
 		// A killed process rejects the pending ACP call with a transport error; report the abort instead.
 		signal?.throwIfAborted();
-		throw error;
+		throw mapAgyError(error);
 	} finally {
 		signal?.removeEventListener("abort", abort);
 		agy.close();
