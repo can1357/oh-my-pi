@@ -118,8 +118,9 @@ export interface ProcessWatchHost {
 	/** The session's recent conversation, already masked, shown to the judge beside the jobs. */
 	recent(): JsonValue;
 	/**
-	 * `text` with the session's secrets masked. Applied to each job text whole:
-	 * once it is cut or its lines are joined, a secret no longer matches.
+	 * `text` with the session's secrets masked, values a secret pattern matched in an
+	 * earlier call included. Applied to each job text whole: once it is cut or its
+	 * lines are joined, a secret no longer matches.
 	 */
 	mask(text: string): string;
 	/** Host resource snapshot shown to the judge as `host`; omitted or `undefined` leaves it out. */
@@ -304,7 +305,14 @@ export class ProcessWatch {
 		]);
 		if (signal.aborted) return;
 		const now = Date.now();
-		const shown = jobs.map((job, i) => describe(job, outputs[i], now, text => this.#host.mask(text)));
+		const mask = (text: string) => this.#host.mask(text);
+		const describeAll = () => ({
+			recent: this.#host.recent(),
+			shown: jobs.map((job, i) => describe(job, outputs[i], now, mask)),
+		});
+		// Twice: a secret pattern may match a value in one text only, and the first pass finds it for all of them.
+		describeAll();
+		const { recent, shown } = describeAll();
 		const questions: Record<string, (typeof QUESTIONS)["check"]> = {};
 		for (const [i, entry] of shown.entries()) {
 			// Named by id only: the command sits in `state.processes`, which the judge
@@ -317,7 +325,7 @@ export class ProcessWatch {
 			});
 		}
 		const state = {
-			recent: this.#host.recent(),
+			recent,
 			...(pressure ? { host: summarizeHostPressure(pressure) } : {}),
 			processes: shown.map(entry => ({
 				id: entry.id,
@@ -443,7 +451,9 @@ function describe(
  * written, since tidying changes tabs and line ends inside a secret, and once more after it, since
  * escapes within a secret hid it until then.
  */
-function lastLines({ text, cut }: JobOutputTail, mask: (text: string) => string): string | undefined {
+function lastLines({ text, raw, cut }: JobOutputTail, mask: (text: string) => string): string | undefined {
+	// Masked for the values found in it, which the command may show too; the result is not used.
+	if (raw !== undefined) mask(raw);
 	let written = mask(text);
 	// The rest of a line that began before the text may be the rest of a secret.
 	if (cut) written = written.slice(written.search(/[\r\n]|$/));

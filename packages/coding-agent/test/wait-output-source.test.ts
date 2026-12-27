@@ -82,10 +82,14 @@ describe("absolute job output", () => {
 		const outputs = runJobOutputs(journal, undefined, text => text.replaceAll("a\tb\r\nc", "masked"));
 		expect(await outputs.readTail(0, 100)).toEqual({ text: "", cut: false });
 		journal.push("a\tb\r\nc");
-		expect(await outputs.readTail(0, 100)).toEqual({ text: "masked", cut: false });
+		expect(await outputs.readTail(0, 100)).toEqual({ text: "masked", raw: "a\tb\r\nc", cut: false });
 		for (let i = 0; i < 40; i++) journal.push(`${"x".repeat(32 * 1024 - 1)}\n`);
 		journal.push("a\tb\r\nc [y/N] ");
-		expect(await outputs.readTail(0, 15)).toEqual({ text: "x\nmasked [y/N] ", cut: true });
+		expect(await outputs.readTail(0, 15)).toEqual({
+			text: "x\nmasked [y/N] ",
+			raw: "x\na\tb\r\nc [y/N] ",
+			cut: true,
+		});
 	});
 
 	it("reads what a shell job wrote to its output and to a file, line ends and unfinished line included", async () => {

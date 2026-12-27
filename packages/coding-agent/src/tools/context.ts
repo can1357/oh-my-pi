@@ -15,8 +15,8 @@ export interface ToolSecretBoundary {
 		toolName: string,
 		deliver: (update: AgentToolResult<unknown>) => void,
 	): void;
-	/** `lineEnds`: CRLF in `text` may have become LF, so a secret containing CR is masked in that form too. */
-	sanitizeText(text: string, lineEnds?: "normalized"): string;
+	/** `"shown"`: `text` is never written back, so secrets are masked in more forms (`SecretObfuscator.obfuscateShown`). */
+	sanitizeText(text: string, use?: "shown"): string;
 }
 
 declare module "@oh-my-pi/pi-agent-core" {

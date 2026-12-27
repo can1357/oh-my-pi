@@ -37,6 +37,11 @@ export interface JobOutputLines {
 export interface JobOutputTail {
 	/** Masked by the job's sanitizer as one text: a secret can span lines, tabs and line ends. */
 	readonly text: string;
+	/**
+	 * The same output unmasked, when masking changed it. Only for finding which values are secret: the
+	 * reader's session may not know a value the job's own sanitizer found, as with a job handed to a parent.
+	 */
+	readonly raw?: string;
 	/** Older output precedes `text`, so its first line may be the rest of a longer one. */
 	readonly cut: boolean;
 }
@@ -64,8 +69,8 @@ export interface JobResultTail {
 export const RESULT_TAIL_LINES = 20;
 const RETAINED_BYTES = 1024 * 1024;
 
-/** `lineEnds`: CRLF in the text may have become LF, so a secret containing CR is masked in that form too. */
-type Sanitizer = (text: string, lineEnds?: "normalized") => string;
+/** `"shown"`: the text is never written back, so secrets are masked in more forms (`SecretObfuscator.obfuscateShown`). */
+type Sanitizer = (text: string, use?: "shown") => string;
 
 /** One raw output line as it is shown: no escapes, overwritten text or control characters, and tabs as spaces. */
 export function normalizeOutputLine(text: string, sanitize?: Sanitizer): string {
@@ -279,8 +284,9 @@ export class LineJournal {
 }
 
 function outputTail(data: Buffer, cut: boolean, sanitize: Sanitizer | undefined): JobOutputTail {
-	const text = data.toString();
-	return { text: sanitize ? sanitize(text, "normalized") : text, cut };
+	const raw = data.toString();
+	const text = sanitize ? sanitize(raw, "shown") : raw;
+	return text === raw ? { text, cut } : { text, raw, cut };
 }
 
 function streamInfo(info: PipeStreamInfo, sanitize?: Sanitizer): JobOutputStreamInfo {

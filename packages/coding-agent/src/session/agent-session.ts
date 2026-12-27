@@ -3715,8 +3715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Process watch (`async.processWatch.*`): the judge looks at this agent's running
 			// jobs on a schedule and its notices ride this session's yield queue.
 			const ownerId = this.#agentId;
-			// A command's or eval cell's output reaches the watch with LF line ends.
-			const mask = (text: string) => this.#obfuscator?.obfuscateWithLineEnds(text) ?? text;
+			const mask = (text: string) => this.#obfuscator?.obfuscateShown(text) ?? text;
 			this.#processWatch = new ProcessWatch({
 				settings: this.settings,
 				// A `/tan` and its later turns are the user's work: this agent is not told to check on or stop them.
@@ -3740,22 +3739,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						telemetry: this.agent.telemetry,
 						costGate: this.#costGate,
 					});
-					// The judgment carries user text and output, so it follows the session's credential redaction, and a
-					// value a secret pattern finds in one text is masked in the others too.
+					// The judgment carries user text and output, so it follows the session's credential redaction.
 					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
-					const obfuscator = this.#obfuscator;
 					return {
 						label: judge.label,
-						judge: (request, options) => {
-							const masked =
-								obfuscator?.obfuscates() && isRecord(request.state)
-									? {
-											...request,
-											state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
-										}
-									: request;
-							return withCredentialRedaction(redact, () => judge.judge(masked, options));
-						},
+						judge: (request, options) => withCredentialRedaction(redact, () => judge.judge(request, options)),
 					};
 				},
 				recent: () => buildTitleDriftTurns(this.agent.state.messages, mask),

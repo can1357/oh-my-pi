@@ -4521,10 +4521,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						deliveringDetails = undefined;
 					}
 				},
-				sanitizeText: (text, lineEnds) =>
+				sanitizeText: (text, use) =>
 					redactOutput
 						? obfuscator.withOutputRedaction(() =>
-								lineEnds ? obfuscator.obfuscateWithLineEnds(text) : obfuscator.obfuscate(text),
+								use === "shown" ? obfuscator.obfuscateShown(text) : obfuscator.obfuscate(text),
 							)
 						: text,
 			};

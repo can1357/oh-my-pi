@@ -13,7 +13,7 @@ import { startExtensionAgent } from "@oh-my-pi/pi-coding-agent/extensibility/ext
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -63,6 +63,8 @@ afterEach(async () => {
 });
 
 interface Watched {
+	/** The session's configured secrets, in place of `SECRETS`. */
+	secrets?: SecretEntry[];
 	/** A message stored as written, as one sent before the secret was configured is. A typed prompt is masked when sent. */
 	stored?: AgentMessage;
 	label?: string;
@@ -75,7 +77,7 @@ interface Watched {
 }
 
 /** Runs one job in a real session until the watch has looked at it; returns what the judge, the log and the agent got. */
-async function look({ stored, label = "job", output = "working", options, late, start }: Watched) {
+async function look({ secrets = SECRETS, stored, label = "job", output = "working", options, late, start }: Watched) {
 	const asked = Promise.withResolvers<JudgmentRequest>();
 	const logged = Promise.withResolvers<unknown>();
 	const info = logger.info;
@@ -141,7 +143,7 @@ async function look({ stored, label = "job", output = "working", options, late, 
 		modelRegistry: new ModelRegistry(auth, undefined, { settings }),
 		agentId: "Lead",
 		asyncJobManager: manager,
-		obfuscator: new SecretObfuscator(SECRETS),
+		obfuscator: new SecretObfuscator(secrets),
 	});
 	const enqueue = vi.spyOn(session.yieldQueue, "enqueue");
 	await session.prompt("start it and wait");
@@ -154,10 +156,10 @@ async function look({ stored, label = "job", output = "working", options, late, 
 
 const typed = (content: string): AgentMessage => ({ role: "user", content, attribution: "user", timestamp: 1 });
 /** Output streams holding `text`, masked as production does, as a job started with `cmd &` has instead of progress text. */
-function streams(text: string) {
+function streams(text: string, secrets: SecretEntry[] = SECRETS) {
 	const journal = new LineJournal();
 	journal.push(text);
-	const obfuscator = new SecretObfuscator(SECRETS);
+	const obfuscator = new SecretObfuscator(secrets);
 	return runJobOutputs(journal, undefined, output => obfuscator.obfuscate(output));
 }
 const process = (command: string) => ({ command, cwd: "/repo", pids: () => [] });
@@ -166,6 +168,11 @@ describe("process watch secrets", () => {
 	it.each<[string, Watched, string]>([
 		["in a user message", { stored: typed(`use password ${TOKEN} please`) }, "use password"],
 		["in a reply", { stored: createAssistantMessage(`I use password ${TOKEN}`) }, "I use password"],
+		[
+			"split by a terminal escape at the cut of a conversation turn",
+			{ stored: typed(`${"word ".repeat(197)}${TOKEN.replace("-", "\x1b[0m-")} and on`) },
+			"word word",
+		],
 		["on two lines of the conversation", { stored: typed(`the key is ${KEY} ok`) }, "the key is"],
 		["at the cut of a conversation turn", { stored: typed(`${"word ".repeat(197)}${TOKEN} and on`) }, "word word"],
 		["in a command", { options: { process: process(`login --password ${TOKEN}`) } }, "login --password"],
@@ -221,6 +228,71 @@ describe("process watch secrets", () => {
 		expect(seen.notice).toContain("bg1");
 		expect(seen.notice).not.toMatch(LEAK);
 	});
+
+	it.each<[string, "obfuscate" | "replace", (secrets: SecretEntry[]) => Watched, string]>([
+		[
+			"the command, found in a stream",
+			"obfuscate",
+			secrets => ({
+				output: "",
+				options: { process: process(`login ${TOKEN}`), outputs: streams(`password=${TOKEN}\n`, secrets) },
+			}),
+			"login",
+		],
+		[
+			"the command, found in a stream by a pattern in replace mode",
+			"replace",
+			secrets => ({
+				output: "",
+				options: { process: process(`login ${TOKEN}`), outputs: streams(`password=${TOKEN}\n`, secrets) },
+			}),
+			"login",
+		],
+		[
+			"the command, at its cut",
+			"obfuscate",
+			() => ({
+				output: `password=${TOKEN}`,
+				options: { process: process(`${"a".repeat(388)} ${TOKEN} b`) },
+			}),
+			"aaaa",
+		],
+		[
+			"the intent and the conversation",
+			"obfuscate",
+			() => ({
+				stored: typed(`sign in with ${TOKEN} please`),
+				output: `password=${TOKEN}`,
+				options: { intent: `Logging in with ${TOKEN}` },
+			}),
+			"sign in with",
+		],
+		[
+			"the output, found in the command",
+			"obfuscate",
+			() => ({ output: `signed in with ${TOKEN}`, options: { process: process(`login password=${TOKEN}`) } }),
+			"signed in with",
+		],
+		[
+			"the output, found in the conversation",
+			"replace",
+			() => ({ stored: typed(`it is password=${TOKEN}`), output: `signed in with ${TOKEN}` }),
+			"signed in with",
+		],
+	])(
+		"never sends a value a secret pattern matches only in another text: in %s",
+		async (_where, mode, watched, kept) => {
+			const secrets: SecretEntry[] = [{ type: "regex", content: "(?<=password=)[A-Za-z0-9-]+", mode }];
+			const seen = await look({ secrets, ...watched(secrets) });
+
+			expect(seen.request).toContain(kept);
+			expect(seen.request).not.toMatch(LEAK);
+			expect(seen.log).toContain("bg1");
+			expect(seen.log).not.toMatch(LEAK);
+			expect(seen.notice).toContain("bg1");
+			expect(seen.notice).not.toMatch(LEAK);
+		},
+	);
 
 	it("never sends the start of a secret the output view cut to its column limit", async () => {
 		await using dir = await TempDir.create("process-watch-long-secret-");

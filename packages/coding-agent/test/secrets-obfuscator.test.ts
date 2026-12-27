@@ -2421,14 +2421,55 @@ describe("native replay secret obfuscation", () => {
 	});
 });
 
-describe("SecretObfuscator.obfuscateWithLineEnds", () => {
+describe("SecretObfuscator.obfuscateShown", () => {
+	it.each(["obfuscate", "replace"] as const)(
+		"masks a value a pattern found in one text where the pattern does not match it: %s",
+		mode => {
+			const obfuscator = new SecretObfuscator(
+				[{ type: "regex", content: "(?<=password=)[A-Za-z0-9-]+", mode }],
+				KEY,
+			);
+			const command = "login front-back-value now";
+			expect(obfuscator.obfuscateShown(command)).toBe(command);
+			const masked = obfuscator.obfuscate("password=front-back-value").slice("password=".length);
+
+			expect(obfuscator.obfuscateShown(command)).toBe(`login ${masked} now`);
+			expect(obfuscator.obfuscateShown(`password=front-back-value, front-back-value`)).toBe(
+				`password=${masked}, ${masked}`,
+			);
+			// Text that can be written back keeps what the pattern does not match.
+			expect(obfuscator.obfuscate(command)).toBe(command);
+		},
+	);
+
+	it.each(["obfuscate", "replace"] as const)("masks a value first seen half printed as a whole: %s", mode => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+", mode }], KEY);
+		obfuscator.obfuscateShown("tok_abcdefgh");
+
+		const whole = "use tok_abcdefgh1234 now";
+		expect(obfuscator.obfuscateShown(whole)).toBe(obfuscator.obfuscate(whole));
+		expect(obfuscator.obfuscateShown(whole)).not.toContain("1234");
+	});
+
+	it("masks a found value whole when it contains a plain secret, and a plain secret that contains one", () => {
+		const longer = "outer-front-inner-value-back-outer";
+		const obfuscator = new SecretObfuscator(
+			[plain("inner-value"), plain(longer), { type: "regex", content: "(?<=password=)[A-Za-z0-9-]+" }],
+			KEY,
+		);
+		obfuscator.obfuscateShown("password=front-inner-value-back");
+
+		expect(obfuscator.obfuscateShown("login front-inner-value-back")).not.toMatch(/front|inner|back/);
+		expect(obfuscator.obfuscateShown(longer)).toBe(obfuscator.obfuscate(longer));
+	});
+
 	it("masks a secret containing CR in its LF form as the same secret, and only there", () => {
 		const secret = "first-line\r\nsecond-line\rthird-line";
 		const obfuscator = new SecretObfuscator([plain(secret)], KEY);
 		const lf = "key first-line\nsecond-line\nthird-line end";
 
-		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(obfuscator.obfuscate(`key ${secret} end`));
-		expect(obfuscator.obfuscateWithLineEnds(`key ${secret} end`)).toBe(obfuscator.obfuscate(`key ${secret} end`));
+		expect(obfuscator.obfuscateShown(lf)).toBe(obfuscator.obfuscate(`key ${secret} end`));
+		expect(obfuscator.obfuscateShown(`key ${secret} end`)).toBe(obfuscator.obfuscate(`key ${secret} end`));
 		expect(obfuscator.obfuscate(lf)).toBe(lf);
 	});
 
@@ -2436,17 +2477,17 @@ describe("SecretObfuscator.obfuscateWithLineEnds", () => {
 		const longer = "head-part\nfirst-line\nsecond-line\ntail-part";
 		const obfuscator = new SecretObfuscator([plain("first-line\r\nsecond-line"), plain(longer)], KEY);
 
-		expect(obfuscator.obfuscateWithLineEnds(longer)).toBe(obfuscator.obfuscate(longer));
+		expect(obfuscator.obfuscateShown(longer)).toBe(obfuscator.obfuscate(longer));
 	});
 
 	it("follows secrets added and removed later", () => {
 		const obfuscator = new SecretObfuscator([plain("unrelated-value")], KEY);
 		const lf = "first-line\nsecond-line";
-		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(lf);
+		expect(obfuscator.obfuscateShown(lf)).toBe(lf);
 		const placeholder = obfuscator.registerNamedSecret("pem", "first-line\r\nsecond-line");
-		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(placeholder);
+		expect(obfuscator.obfuscateShown(lf)).toBe(placeholder);
 		obfuscator.removeNamedSecret("pem");
-		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(lf);
+		expect(obfuscator.obfuscateShown(lf)).toBe(lf);
 	});
 });
 

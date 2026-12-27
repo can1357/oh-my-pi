@@ -255,8 +255,9 @@ export type TitleDriftTurn = { role: "user" | "assistant"; text: string };
  * thinking), newest turns kept until {@link TITLE_DRIFT_CONTEXT_CHARS}. The
  * latest operator prompt leads when the window holds none, since the notes of a
  * long tool loop rarely say what was asked; it displaces the oldest turns it
- * would push past the window. `mask` hides secrets in each message as stored:
- * once a turn is cleaned and cut, a secret no longer matches.
+ * would push past the window. `mask` hides secrets in each message as stored,
+ * since cleaning can change one so that it no longer matches, and again before
+ * the turn is cut, since cleaning can also join the parts of one.
  */
 export function buildTitleDriftTurns(
 	messages: readonly AgentMessage[],
@@ -301,7 +302,8 @@ function titleDriftTurn(
 		role = "user";
 		raw = operatorTitleText(message, mask);
 	}
-	const text = raw ? cleanTinyMessage(raw).slice(0, TITLE_DRIFT_TURN_CHARS) : "";
+	const cleaned = raw ? cleanTinyMessage(raw) : "";
+	const text = (mask?.(cleaned) ?? cleaned).slice(0, TITLE_DRIFT_TURN_CHARS);
 	return text ? { role, text } : undefined;
 }
 

@@ -339,6 +339,14 @@ export class SecretObfuscator {
 	/** Regex-discovered values; configured and named literals are tracked separately. */
 	#mintedSecretValues = new SecretValueSet(undefined, this.#revision);
 
+	/**
+	 * Each value a regex entry masked as a whole → what stood in for it. Outside the class invariant:
+	 * only {@link obfuscateShown} reads it, and no result of that is reused.
+	 */
+	readonly #foundRegexValues = new Map<string, string>();
+	/** Finds those values and the configured literals; stale once a value or a literal is added. */
+	#foundValueDetector: RegExp | undefined;
+
 	/** Regex values seen in the current obfuscate input, used to keep friendly labels from exposing normalized matches that are discovered later in the same pass. */
 	#currentRegexSecretValues = new SecretValueSet();
 
@@ -673,6 +681,7 @@ export class SecretObfuscator {
 		this.#streamLiterals = undefined;
 		this.#configuredLiteralDetector = undefined;
 		this.#lineEndForms = undefined;
+		this.#foundValueDetector = undefined;
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
 	}
@@ -941,17 +950,65 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * {@link obfuscate} for text whose CRLF and lone CR line ends may have become LF, as the output sink
-	 * leaves them: a plain secret containing CR is also masked in its LF form. Its placeholder still stands
-	 * for the secret as configured, so this is for text that is shown, never for text that is written back.
+	 * {@link obfuscate} for text that is only shown, never written back, which also masks:
+	 *
+	 * - a plain secret containing CR in its LF form, as the output sink leaves CRLF and lone CR line ends.
+	 *   Its placeholder still stands for the secret as configured;
+	 * - every value a regex entry has matched in any text so far, also where the pattern does not match it.
+	 *   Values shorter than {@link MIN_OBFUSCATE_SECRET_LEN} are left out: they may be ordinary words.
 	 */
-	obfuscateWithLineEnds(text: string): string {
+	obfuscateShown(text: string): string {
 		if (!this.obfuscates()) return text;
 		this.#syncLiteralCaches();
 		if (this.#lineEndForms === undefined) this.#lineEndForms = this.#buildLineEndForms();
-		if (this.#lineEndForms === null) return this.obfuscate(text);
-		const { detector, secrets } = this.#lineEndForms;
-		return this.obfuscate(text.replace(detector, found => secrets.get(found) ?? found));
+		if (this.#lineEndForms !== null) {
+			const { detector, secrets } = this.#lineEndForms;
+			text = text.replace(detector, found => secrets.get(found) ?? found);
+		}
+		// First, since it also finds the values in this text.
+		const masked = this.obfuscate(text);
+		const known = this.#maskFoundRegexValues(text);
+		return known === text ? masked : this.obfuscate(known);
+	}
+
+	/** `text` with every value in `#foundRegexValues` replaced, except where {@link obfuscate} masks more than the value. */
+	#maskFoundRegexValues(text: string): string {
+		const values = this.#foundRegexValues;
+		if (values.size === 0) return text;
+		// The masking before this may have resolved the placeholder key, which is a literal too.
+		this.#syncLiteralCaches();
+		// Longest first, configured secrets included: a value inside a longer secret must not break that match.
+		this.#foundValueDetector ??= new RegExp(
+			[...this.#configuredLiterals, ...values.keys()]
+				.sort((a, b) => b.length - a.length)
+				.map(literal => RegExp.escape(literal))
+				.join("|"),
+			"g",
+		);
+		let whole: { start: number; end: number }[] | undefined;
+		return text.replace(this.#foundValueDetector, (found, start: number) => {
+			const replacement = values.get(found);
+			if (replacement === undefined) return found;
+			if (whole === undefined) {
+				const placeholders = this.#knownPlaceholderRanges(text);
+				// A longer match, such as a secret first seen half printed, is masked as one. One that spans a
+				// placeholder is no such match: it is masked around the placeholder, or not at all.
+				whole = this.#regexMatches(text).filter(
+					match => !placeholders.some(range => match.start < range.end && range.start < match.end),
+				);
+				whole.push(...placeholders);
+			}
+			const end = start + found.length;
+			return whole.some(range => range.start <= start && end <= range.end) ? found : replacement;
+		});
+	}
+
+	/** Remember a value a regex entry matched, for {@link obfuscateShown}. */
+	#noteFoundRegexValue({ canonicalValue: value, scanMatchLength }: CollectedRegexMatch, replacement: string): void {
+		// A match clamped beside a placeholder leaves only a fragment of the value.
+		if (value.length < MIN_OBFUSCATE_SECRET_LEN || value.length !== scanMatchLength || value === replacement) return;
+		if (!this.#foundRegexValues.has(value)) this.#foundValueDetector = undefined;
+		this.#foundRegexValues.set(value, replacement);
 	}
 
 	#buildLineEndForms(): { detector: RegExp; secrets: ReadonlyMap<string, string> } | null {
@@ -1204,6 +1261,7 @@ export class SecretObfuscator {
 						if (replacement === undefined) {
 							throw new Error("regex replace match missing a generated replacement");
 						}
+						this.#noteFoundRegexValue(match, replacement);
 						result = replaceRange(result, match.start, match.end, replacement);
 						origin = replaceRange(origin, match.start, match.end, "I".repeat(replacement.length));
 					}
@@ -1245,6 +1303,7 @@ export class SecretObfuscator {
 						entry.friendlyName,
 						match.recursive,
 					);
+					this.#noteFoundRegexValue(match, placeholder);
 					result = replaceRange(result, match.start, match.end, placeholder);
 					origin = replaceRange(origin, match.start, match.end, "F".repeat(placeholder.length));
 				}
