@@ -50,6 +50,7 @@ The tool returns a single text block in `content[0].text` plus structured `detai
    - `missingPaths` — multi-path entries skipped because their base path did not exist.
    - `binaryMatches` — cwd-relative paths of files skipped as binary during directory or glob scans although their content matches.
 - No-match result text is `No matches found` (`No matches in text files` when only skipped binary files match, `No matches in searched content` when a multiline search limited large files to their first 4MB, or `No more results (<total> files total; skip=<N> is past the end)` when `skip` points past the last file page), optionally followed by skipped missing-path, unreadable-archive, oversized-file, or binary-match notes. The binary-match note names up to five matching binary files. Matching results append the same notes in the closing trailer, and `grepPresenter` (`packages/coding-agent/src/ui/tools/grep.tsx`) shows a `binary matches` count in both terminal (`renderResult`) and native Tern (`describeResult`) views.
+- A pattern that is no valid regex even with its stray parentheses escaped is searched as literal text, and one note says so with or without matches, e.g. `[Invalid regex (repetition operator missing expression); searched as literal text]`.
 
 ## Flow
 
