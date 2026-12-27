@@ -2,6 +2,7 @@ import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/p
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { toFireworksPublicModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
@@ -1718,9 +1719,11 @@ const streamOpenAICompletionsOnce = (
 				}
 
 				servedServiceTier = chunk.service_tier ?? servedServiceTier;
-				// A router answers with the id of the model it picked.
+				// A router answers with the id of the model it picked. Nexus answers with the
+				// wire spelling (`kimi-k3p1-pro`); identity lookups need the public one.
 				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
-					output.upstreamModel ??= chunk.model;
+					output.upstreamModel ??=
+						model.provider === "fireworks-nexus" ? toFireworksPublicModelId(chunk.model) : chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -3476,6 +3479,10 @@ function applyToolSchemaFlavor(
 		// `toolWireSchema` emits for open fields (issue #5914).
 		case "grammar":
 			return sanitizeSchemaForGrammar(parameters);
+		// Tool arguments are always an object, so the added `type` admits the
+		// same calls; the root union stays as the per-variant constraint.
+		case "typed-root":
+			return parameters.type === undefined ? { type: "object", ...parameters } : parameters;
 		default:
 			return parameters;
 	}
@@ -3488,10 +3495,13 @@ function convertTools(
 ): BuiltOpenAICompletionTools {
 	const rejectRootObjectUnion = compat.rejectRootObjectUnion;
 	const adaptedTools = tools.map(tool => {
-		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false;
 		const baseParameters = rejectRootObjectUnion
 			? flattenExclusiveRequiredRootUnion(toolWireSchema(tool))
 			: toolWireSchema(tool);
+		// A root union typed as object has no strict form: strict mode requires
+		// every object to list its properties and close, which would admit only `{}`.
+		const typesRoot = compat.toolSchemaFlavor === "typed-root" && baseParameters.type === undefined;
+		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false && !typesRoot;
 		const adapted = adaptSchemaForStrict(baseParameters, strict);
 		return {
 			tool,

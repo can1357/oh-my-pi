@@ -40,6 +40,7 @@ import type {
 	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
+	HeadReload,
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
@@ -58,6 +59,13 @@ import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 import type { TranscriptViewOptions } from "./transcript-view";
+
+/** What a session hands the subagents below it, as it stands when read. */
+export interface InheritedContext {
+	rules?: Rule[];
+	contextFiles?: Array<{ path: string; content: string }>;
+	skills?: Skill[];
+}
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -190,8 +198,13 @@ export interface AgentSessionHandle {
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
-	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
-	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * `/reload` on this session: reload skills and commands, re-render and apply its head. A subagent first
+	 * takes what its spawn handed it from its live parent again.
+	 */
+	reloadContext(keepCache?: boolean): Promise<HeadReload>;
+	/** What this session would hand a subagent it spawned now. */
+	inheritableContext(): Promise<InheritedContext>;
 	/**
 	 * Render this session's full branch transcript (compacted turns and
 	 * running tool calls included) on its home thread; null when the home is
