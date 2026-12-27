@@ -13,7 +13,7 @@ use std::sync::{
 	atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use opus::{Channels, Decoder};
+use etude::{Channels, Decoder};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -324,7 +324,7 @@ fn samples_to_ms(samples: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
-	use opus::{Application, Encoder};
+	use etude::{Application, Encoder};
 
 	use super::*;
 	use crate::{
@@ -373,9 +373,11 @@ mod tests {
 						phase.sin() * 0.4
 					})
 					.collect();
-				encoder
-					.encode_vec_float(&samples, 1_275)
-					.expect("packet encodes")
+				let mut out = [0u8; 1_275];
+				let len = encoder
+					.encode_float(&samples, &mut out)
+					.expect("packet encodes");
+				out[..len].to_vec()
 			})
 			.collect()
 	}
