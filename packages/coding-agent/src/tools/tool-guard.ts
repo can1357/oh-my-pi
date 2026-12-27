@@ -503,6 +503,11 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 	return message.role === "user";
 }
 
+/** Whether the harness or an MCP server put `message` in the session, rather than the user or a parent agent. */
+function isInjected(message: Extract<AgentMessage, { role: "user" }>): boolean {
+	return message.synthetic === true || message.mcpNotification === true;
+}
+
 /** What the user asked for in a steer a /btw side answer wrote; one that does not record it asks for nothing. */
 function btwSteerRequest(message: AgentMessage): string | undefined {
 	if (message.role !== "custom" || message.customType !== BTW_INJECT_MESSAGE_TYPE) return undefined;
@@ -519,7 +524,7 @@ interface GuardRequest {
 
 /** `message` as a request of the user's; undefined when it is none. */
 function userRequest(message: AgentMessage): GuardRequest | undefined {
-	if (userRole(message) && message.synthetic) return undefined;
+	if (userRole(message) && isInjected(message)) return undefined;
 	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
 	return {
 		timestamp: message.timestamp,
@@ -549,7 +554,7 @@ function sessionRequests(
 	const own = messages.flatMap(message => userRequest(message) ?? []);
 	if (own.length > 0) return own;
 	const assigned = messages.flatMap((message): GuardRequest[] => {
-		if (!userRole(message) || message.synthetic || message.steering || !textFromContent(message.content)) return [];
+		if (!userRole(message) || isInjected(message) || message.steering || !textFromContent(message.content)) return [];
 		return [{ timestamp: message.timestamp, text: mask => maskedText(message.content, mask) }];
 	});
 	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
@@ -586,7 +591,7 @@ export function guardConsents(consents: readonly AskConsent[], mask: Mask): stri
 function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
 	switch (message.role) {
 		case "user": {
-			if (message.synthetic) return undefined;
+			if (isInjected(message)) return undefined;
 			const text = maskedText(message.content, mask);
 			if (!text) return undefined;
 			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;

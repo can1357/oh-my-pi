@@ -93,6 +93,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"synthetic",
 		"steering",
 		"liveSteered",
+		"mcpNotification",
 		"userInitiated",
 		"credentialId",
 		"isError",

@@ -224,6 +224,43 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		expect(continueSpy).not.toHaveBeenCalled();
 	});
 
+	it.each<[string, SeedOptions]>([
+		["with no recorded consent", {}],
+		[
+			"behind its recorded consent",
+			{
+				between: sm => {
+					sm.appendCustomEntry("tool_execution_start", { toolCallId: ASK_ID, toolName: "ask" });
+					sm.appendCustomEntry(ASK_CONSENT_ENTRY, {
+						toolCallId: ASK_ID,
+						answers: answer("staging").details!.answers,
+					});
+				},
+			},
+		],
+	])("lands an off-branch pick of the ask call on the newest answer, the first one %s", async (_, seed) => {
+		const { session, sm } = createTestSession();
+		const { askCallEntryId, tr1Id } = seedAsk(sm, seed);
+		const root = sm.getEntry(askCallEntryId)!.parentId!;
+		const reanswer = async (targetId: string, target: string) => {
+			await session.navigateTree(targetId, { allowAskReopen: true, reanswerAskResult: answer(target) });
+			return sm.getLeafId()!;
+		};
+		const pickOffBranch = async () => {
+			sm.branch(root);
+			sm.appendMessage(assistantMsg("another branch"));
+			await session.navigateTree(askCallEntryId);
+			return sm.getLeafId();
+		};
+
+		const second = await reanswer(tr1Id, "production");
+		expect(await pickOffBranch()).toBe(second);
+		await reanswer(tr1Id, "canary");
+		// Answering an older answer again still makes the newest one.
+		const newest = await reanswer(second, "preview");
+		expect(await pickOffBranch()).toBe(newest);
+	});
+
 	it("summarizes the abandoned branch, including the replaced answer, on a re-answer completion", async () => {
 		const capturedEntryIds: string[][] = [];
 		const extensionRunner = {

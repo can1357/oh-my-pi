@@ -7,6 +7,7 @@ import { writeFileAtomically } from "../utils/atomic-file";
 import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 
 export {
+	type BtwConversation,
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
 	type BtwInjectResolution,
