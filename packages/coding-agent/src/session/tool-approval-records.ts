@@ -28,7 +28,10 @@ export interface ToolApprovalResolvedData {
 	resolvedAt: string;
 }
 
-export type ApprovalRecordSink = Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush">;
+export type ApprovalRecordSink = Pick<
+	SessionManager,
+	"appendCustomEntry" | "continuesSession" | "ensureOnDisk" | "flush" | "getSessionId"
+>;
 
 /**
  * Approval prompts otherwise reach only extension hooks and the terminal, so a process reading the
@@ -44,33 +47,42 @@ export type ApprovalRecordSink = Pick<SessionManager, "appendCustomEntry" | "ens
 export async function recordToolApprovalRequested(
 	sink: ApprovalRecordSink,
 	data: Omit<ToolApprovalRequestedData, "requestedAt">,
-): Promise<void> {
-	await persist(sink, async () => {
+): Promise<string | undefined> {
+	const sessionId = sink.getSessionId();
+	let ownerSessionId: string | undefined;
+	await persist(async () => {
 		await sink.ensureOnDisk();
+		if (!sink.continuesSession(sessionId)) return;
 		sink.appendCustomEntry(TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE, {
 			...data,
 			requestedAt: new Date().toISOString(),
 		} satisfies ToolApprovalRequestedData);
+		// Appended, so it needs its resolution even when the flush fails: a later one can still write both.
+		ownerSessionId = sessionId;
+		await sink.flush();
 	});
+	return ownerSessionId;
 }
 
 export async function recordToolApprovalResolved(
 	sink: ApprovalRecordSink,
+	ownerSessionId: string | undefined,
 	data: Omit<ToolApprovalResolvedData, "resolvedAt">,
 ): Promise<void> {
-	await persist(sink, async () => {
+	if (!ownerSessionId || !sink.continuesSession(ownerSessionId)) return;
+	await persist(async () => {
 		sink.appendCustomEntry(TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE, {
 			...data,
 			resolvedAt: new Date().toISOString(),
 		} satisfies ToolApprovalResolvedData);
+		await sink.flush();
 	});
 }
 
 /** The records serve observers; a failed disk write must not decide the approval itself. */
-async function persist(sink: ApprovalRecordSink, append: () => Promise<void>): Promise<void> {
+async function persist(append: () => Promise<void>): Promise<void> {
 	try {
 		await append();
-		await sink.flush();
 	} catch (error) {
 		logger.warn("Failed to persist a tool approval record", { error: String(error) });
 	}

@@ -74,6 +74,11 @@ class "deepseek" {
 	on "alibaba-token-plan" "deepseek" {
 		supports-developer-role #false
 	}
+	// Stencil's DeepSeek route 400s a tool whose parameters omit the root `type`,
+	// such as an `anyOf` of objects (#24278). DeepSeek's own API accepts them.
+	on "stencil" {
+		tool-schema-flavor "typed-root"
+	}
 	on "deepseek" "opencode-go" {
 		family "pro" {
 			max-tokens-field "max_tokens"

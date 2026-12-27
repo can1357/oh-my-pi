@@ -382,12 +382,12 @@ fn lib_change(i: &mut Interp<'_>, a: &[Sv], on: bool) -> PResult<Ret> {
 	for sv in a.iter().skip(1) {
 		let value = sv.get();
 		let path = i.stringify(&value)?;
-		let rendered = path.to_string_lossy();
+		let rendered = path.native_lossy();
 		if rendered.is_empty() { i.warn("Empty compile time value given to use lib"); }
 		let arch = super::archname();
 		for sub in [format!("5.34.1/{arch}"), "5.34.1".to_owned(), arch] {
 			let child = Path::new(rendered.as_ref()).join(sub);
-			let path = PStr::from_str(&child.to_string_lossy());
+			let path = PStr::from_native(&child.to_string_lossy());
 			let resolved = i.resolve_path(&path.bytes);
 			if !on || i.host().fs().metadata(&resolved).is_ok_and(|m| m.is_dir()) { paths.push(path); }
 		}
@@ -631,7 +631,7 @@ fn deprecate(i: &mut Interp<'_>, a: Vec<Sv>, _: Cx) -> PResult<Ret> {
 	if !i.warn_on("deprecated") { return Ok(Ret::empty()); }
 	let module = if a.len() > 1 { text(&a, 1) } else { i.package().to_string() };
 	let key = format!("{}.pm", module.replace("::", "/"));
-	let loaded = i.hv("main::INC").entries().get(&HKey::new(&PStr::from_str(&key))).map(|sv| sv.get().to_pstr().to_string_lossy().into_owned());
+	let loaded = i.hv("main::INC").entries().get(&HKey::from_pstr(PStr::from_native(&key))).map(|sv| sv.get().to_pstr().native_lossy().into_owned());
 	let Some(dir) = loaded.as_deref().and_then(|file| file.strip_suffix(key.as_str())) else { return Ok(Ret::empty()) };
 	let dir = dir.trim_end_matches('/');
 	let overrides = i.hv("deprecate::Config");

@@ -4,7 +4,6 @@ import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { splitPathAndSel } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import {
 	expandPath,
 	probeLiteralPathExists,
@@ -15,7 +14,7 @@ import {
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { GrepOutputMode } from "@oh-my-pi/pi-natives";
 import * as nativePath from "@oh-my-pi/pi-natives/path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { splitPathAndSel, TempDir } from "@oh-my-pi/pi-utils";
 import { runGrepCommand } from "../../src/cli/grep-cli";
 import { GrepTool } from "../../src/tools/grep";
 import { initTheme } from "../../src/ui/theme/service";

@@ -16,7 +16,7 @@ import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
-	estimateContextToolSchemaTokens,
+	computeSessionToolSchemaTokens,
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
@@ -36,6 +36,8 @@ interface PendingContextSnapshot {
 	nonMessageTokens: number;
 	toolSchemaTokens: number;
 	cutoffCount: number;
+	/** The reply whose billed usage `promptTokens` was derived from; absent for a local count. */
+	anchor?: AssistantMessage;
 	/**
 	 * Compaction epoch at rebase time. Distinguishes a genuinely fresh in-turn
 	 * anchor (same epoch) from a post-cutoff anchor that predates a mid-run
@@ -148,10 +150,7 @@ export class SessionStatsTracker {
 	/** Tool-schema tokens the active model carries in its prompt. */
 	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		return estimateContextToolSchemaTokens(session.agent?.state?.tools ?? [], tokenizer, session.model, {
-			sourceRevision: session.settings?.revision,
-			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
-		});
+		return computeSessionToolSchemaTokens(session, tokenizer, session.settings?.revision);
 	}
 
 	/**
@@ -339,12 +338,13 @@ export class SessionStatsTracker {
 		tokenizer: Tokenizer,
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
-	): { usedTokens: number; anchored: boolean } {
+	): { usedTokens: number; anchored: boolean; anchor?: AssistantMessage } {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 		let usedTokens = 0;
 		let anchored = false;
+		let anchor: AssistantMessage | undefined;
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
 		const pending = this.#pendingContextSnapshot;
@@ -381,6 +381,7 @@ export class SessionStatsTracker {
 			this.#sharesEncoding(anchorAssistant, tokenizer);
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
+			anchor = anchorAssistant;
 			usedTokens = this.#anchoredUsedTokens(
 				correctedPromptTokens(anchorAssistant),
 				anchorAssistant.contextSnapshot ?? current,
@@ -392,6 +393,7 @@ export class SessionStatsTracker {
 			);
 		} else if (pending) {
 			anchored = true;
+			anchor = pending.anchor;
 			usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
 				pending,
@@ -416,12 +418,13 @@ export class SessionStatsTracker {
 					tokenizer,
 				);
 				anchored = true;
+				anchor = liveAnchor.message;
 			}
 		}
 		if (!anchored) {
 			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
-		return { usedTokens, anchored };
+		return { usedTokens, anchored, anchor };
 	}
 
 	/**
@@ -505,10 +508,11 @@ export class SessionStatsTracker {
 			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
 			toolSchemaTokens: toolsTokens,
 		};
-		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
+		const { usedTokens, anchored, anchor } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
 		return {
 			contextWindow,
 			anchored,
+			anchor,
 			usedTokens,
 			systemPromptTokens,
 			systemToolsTokens: toolsTokens,
@@ -557,15 +561,30 @@ export class SessionStatsTracker {
 		return this.#currentNonMessageSnapshot();
 	}
 
+	#currentNonMessageTokens(tokenizer = this.#tokenizer): number {
+		const session = this.#host.session;
+		return computeNonMessageTokens(session, tokenizer, session.settings?.revision);
+	}
+
 	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
-			nonMessageTokens: computeNonMessageTokens(
-				this.#host.session,
-				tokenizer,
-				this.#host.session.settings?.revision,
-			),
+			nonMessageTokens: this.#currentNonMessageTokens(tokenizer),
 			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
+	}
+
+	/** A held change may fold after prompt setup. Anchor the reply to the head this request captured. */
+	capturePendingHead(): void {
+		const pending = this.#pendingContextSnapshot;
+		if (!pending) return;
+		const tokenizer = this.#tokenizer;
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
+		const toolSchemaTokens = this.#currentToolSchemaTokens(tokenizer);
+		if (pending.nonMessageTokens === nonMessageTokens && pending.toolSchemaTokens === toolSchemaTokens) return;
+		pending.promptTokens = Math.max(0, pending.promptTokens + nonMessageTokens - pending.nonMessageTokens);
+		pending.nonMessageTokens = nonMessageTokens;
+		pending.toolSchemaTokens = toolSchemaTokens;
+		this.#contextUsageRevision++;
 	}
 
 	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
@@ -597,11 +616,7 @@ export class SessionStatsTracker {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
 		const tokenizer = this.#tokenizer;
-		const nonMessageTokens = computeNonMessageTokens(
-			this.#host.session,
-			tokenizer,
-			this.#host.session.settings?.revision,
-		);
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
 			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),

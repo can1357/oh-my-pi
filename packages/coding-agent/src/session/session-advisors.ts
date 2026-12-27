@@ -96,7 +96,7 @@ import { MODEL_ROLES } from "../config/model-roles";
 import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
-import { estimateContextToolSchemaTokens } from "./context-usage";
+import { computeSessionToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
@@ -2822,20 +2822,16 @@ export class SessionAdvisors {
 		// local arm against the promoted model's schema policy.
 		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
 		const fixedPromptTokens = agent.tokenizer.countTokens(agent.state.systemPrompt);
-		const contextTokensFor = (model: Model): number =>
+		const contextTokens = (): number =>
 			compactionContextTokens(
 				providerContextTokens,
 				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent.state.tools, agent.tokenizer, model, {
-						sourceRevision: this.#host.settings.revision,
-						pruneDescriptions: agent.prunesToolDescriptions(model),
-					}) +
+					computeSessionToolSchemaTokens(advisor, agent.tokenizer, this.#host.settings.revision) +
 					storedConversationTokens +
 					incomingTokens,
 			);
-		const contextTokens = contextTokensFor(advisorModel);
 
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
+		if (!shouldCompact(contextTokens(), contextWindow, compactionSettings)) {
 			return false;
 		}
 
@@ -2849,7 +2845,7 @@ export class SessionAdvisors {
 			);
 			const newWindow = newModel.contextWindow ?? 0;
 			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
+				const stillNeedsCompaction = shouldCompact(contextTokens(), newWindow, compactionSettings);
 				if (!stillNeedsCompaction) return false;
 			}
 		}

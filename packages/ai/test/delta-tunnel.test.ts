@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as zlib from "node:zlib";
 import { AuthGatewayTunnel, type AuthGatewayTunnelLimits, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
 import {
+	decodeTunnelDelta,
+	decodeTunnelDeltaAsync,
 	decodeTunnelFrame,
 	encodeTunnelDelta,
+	encodeTunnelDeltaAsync,
 	encodeTunnelFrame,
+	TUNNEL_MIN_BUN_VERSION,
 	TUNNEL_SUBPROTOCOL,
 	type TunnelFrame,
 	type TunnelHello,
@@ -12,18 +16,24 @@ import {
 	tunnelBodySum,
 	tunnelRequestFrames,
 } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
-import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
+import { DeltaTunnelSession, DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { complete, completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { createInitialAssistantMessage } from "../src/providers/assistant-stream";
 import { GW_TOKEN, startGateway } from "./helpers/tai7";
 import { textEvents } from "./helpers/tai10-anthropic";
 import { chatSse, responsesSse } from "./helpers/tai12";
 
 const ENCODER = new TextEncoder();
+// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+// Gate on the version floor rather than `tunnelZstdSupported()` so a probe regression on >= 1.4.5 still fails.
+const tunnelUnsupported = Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0;
+const describeTunnel = describe.skipIf(tunnelUnsupported);
+const itTunnel = it.skipIf(tunnelUnsupported);
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -156,7 +166,10 @@ interface Endpoint {
 	signals: AbortSignal[];
 	/** A reply to a request arriving while this is set stops after its first event until it resolves: keeps a turn in flight. */
 	gate?: Promise<void>;
+	/** Overrides turn admission when set; returning undefined simulates a revoked credential. */
+	admit?: () => { release(): void } | undefined;
 	tunnel: AuthGatewayTunnel;
+	socket?: Bun.ServerWebSocket<AuthGatewayTunnelSocket>;
 }
 
 function aborted(signal: AbortSignal): Promise<void> {
@@ -166,8 +179,8 @@ function aborted(signal: AbortSignal): Promise<void> {
 	return promise;
 }
 
-/** A provider endpoint serving `/v1/messages` over HTTP and through the gateway's tunnel server. */
-function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
+/** A provider endpoint serving inference routes over HTTP and through the gateway's tunnel server. */
+function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>, requests?: TunnelRequestHeader[]): Endpoint {
 	const route = async (req: Request): Promise<Response> => {
 		const gate = endpoint.gate;
 		endpoint.bodies.push(new Uint8Array(await req.arrayBuffer()));
@@ -187,7 +200,11 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 		});
 		return new Response(stream, { headers: { "content-type": "text/event-stream" } });
 	};
-	const tunnel = new AuthGatewayTunnel(route, ["/v1/messages", "/v1/responses", "/v1/chat/completions"], limits);
+	const tunnel = new AuthGatewayTunnel(
+		route,
+		["/v1/messages", "/v1/responses", "/v1/chat/completions", "/v1/pi/stream"],
+		limits,
+	);
 	const handlers = tunnel.websocket;
 	const server = Bun.serve<AuthGatewayTunnelSocket>({
 		hostname: "127.0.0.1",
@@ -195,7 +212,12 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 		websocket: {
 			...handlers,
 			message: (ws, message) => {
+				endpoint.socket = ws;
 				endpoint.wsBytes += message.length;
+				if (requests && typeof message !== "string") {
+					const frame = decodeTunnelFrame(message);
+					if (frame.type === "req") requests.push(frame.header);
+				}
 				return handlers.message?.(ws, message);
 			},
 		},
@@ -208,7 +230,7 @@ function startEndpoint(limits?: Partial<AuthGatewayTunnelLimits>): Endpoint {
 					peer: "test",
 					origin: url.origin,
 					headers: { authorization: req.headers.get("authorization") ?? "none" },
-					admit: () => ({ release: () => {} }),
+					admit: () => (endpoint.admit ? endpoint.admit() : { release: () => {} }),
 				});
 				return bunServer.upgrade(req, { data, headers: { "Sec-WebSocket-Protocol": TUNNEL_SUBPROTOCOL } })
 					? undefined
@@ -274,7 +296,7 @@ function post(
 	});
 }
 
-describe("delta tunnel against the gateway tunnel server", () => {
+describeTunnel("delta tunnel against the gateway tunnel server", () => {
 	it("uploads at most 2% of the HTTP bytes over 60 turns and delivers identical bodies and responses", async () => {
 		const endpoint = startEndpoint();
 		const client = tunneled();
@@ -466,6 +488,25 @@ describe("delta tunnel against the gateway tunnel server", () => {
 	});
 });
 
+function gateZstd(method: "zstdCompress" | "zstdDecompress") {
+	type Codec = (input: zlib.InputType, options: zlib.ZstdOptions, callback: zlib.CompressCallback) => void;
+	const codecs: Record<typeof method, Codec> = zlib;
+	const original = codecs[method];
+	const pending = Promise.withResolvers<zlib.ZstdOptions>();
+	const gate = Promise.withResolvers<Error | void>();
+	const spy = spyOn(codecs, method).mockImplementation((input, options, callback) => {
+		original(input, options, (error, result) => {
+			pending.resolve(options);
+			void gate.promise.then(forced => callback(forced instanceof Error ? forced : error, result));
+		});
+	});
+	cleanups.push(() => {
+		spy.mockRestore();
+		gate.resolve();
+	});
+	return { pending: pending.promise, release: gate.resolve, spy };
+}
+
 /** A raw tunnel client, for driving a server frame by frame. */
 async function rawClient(url: string): Promise<{
 	socket: WebSocket;
@@ -524,6 +565,140 @@ function requestFrames(
 }
 
 describe("gateway tunnel server", () => {
+	for (const outcome of ["success", "bad_delta"]) {
+		it(`finishes a pending decode before closing for drain: ${outcome}`, async () => {
+			const endpoint = startEndpoint();
+			endpoint.replies.push(["data: one\n\n"]);
+			const client = await rawClient(endpoint.url);
+			await client.next();
+			const decode = gateZstd("zstdDecompress");
+			const body = '{"prompt":"hello"}';
+			for (const frame of requestFrames(1, body, undefined, header => {
+				if (outcome === "bad_delta") header.sum = tunnelBodySum(ENCODER.encode("{}"));
+			})) {
+				client.send(frame);
+			}
+			await decode.pending;
+			endpoint.tunnel.drain();
+			expect(await client.next()).toMatchObject({ type: "goaway", reason: "drain" });
+			decode.release();
+			if (outcome === "success") {
+				expect(await client.next()).toMatchObject({ type: "res_head", seq: 1, status: 200 });
+				expect(await client.next()).toMatchObject({ type: "res_data", seq: 1 });
+				expect(await client.next()).toMatchObject({ type: "res_end", seq: 1, complete: true });
+				expect(endpoint.bodies).toEqual([ENCODER.encode(body)]);
+			} else {
+				expect(await client.next()).toMatchObject({ type: "res_err", seq: 1, code: "bad_delta", started: false });
+				expect(endpoint.bodies).toEqual([]);
+			}
+			expect(await client.closed).toBe(4000);
+		});
+	}
+
+	it("does not dispatch a cancelled decode and accepts the next request", async () => {
+		const endpoint = startEndpoint();
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		const decode = gateZstd("zstdDecompress");
+		for (const frame of requestFrames(1, "{}")) client.send(frame);
+		await decode.pending;
+		client.send({ type: "cancel", lane: 0, seq: 1 });
+		for (const frame of requestFrames(2, "{}")) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_err", seq: 2, code: "busy" });
+		decode.release();
+		expect(await client.next()).toMatchObject({ type: "res_err", seq: 1, code: "cancelled", started: false });
+		for (const frame of requestFrames(3, "[]")) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_head", seq: 3 });
+		expect(endpoint.bodies).toEqual([ENCODER.encode("[]")]);
+	});
+
+	it("defers zeroing the decoder's dictionary on close and never dispatches the turn", async () => {
+		const endpoint = startEndpoint();
+		endpoint.replies.push([]);
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		const first = '{"prompt":"private"}';
+		for (const frame of requestFrames(1, first)) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_head", seq: 1 });
+		expect(await client.next()).toMatchObject({ type: "res_end", seq: 1, complete: true });
+
+		const decode = gateZstd("zstdDecompress");
+		const writes = spyOn(endpoint.socket!, "send");
+		cleanups.push(() => {
+			writes.mockRestore();
+		});
+		for (const frame of requestFrames(2, ` ${first}`, { seq: 1, body: first })) client.send(frame);
+		const { dictionary } = await decode.pending;
+		for (const frame of requestFrames(3, "{}")) client.send(frame);
+		expect(await client.next()).toMatchObject({ type: "res_err", seq: 3, code: "busy" });
+		client.socket.close();
+		await client.closed;
+		expect(dictionary).toEqual(ENCODER.encode(first));
+		decode.release();
+		const resumed = Promise.withResolvers<void>();
+		setImmediate(resumed.resolve);
+		await resumed.promise;
+		expect(dictionary).toEqual(new Uint8Array(first.length));
+		expect(endpoint.bodies).toEqual([ENCODER.encode(first)]);
+		expect(writes).toHaveBeenCalledTimes(1);
+		const frame = writes.mock.calls[0][0];
+		if (!(frame instanceof Uint8Array)) throw new Error("Expected a binary tunnel frame");
+		expect(decodeTunnelFrame(frame)).toMatchObject({ type: "res_err", seq: 3, code: "busy" });
+	});
+
+	it("queues requests past the decode limit, skips closed ones, and holds a slot until zstd settles after close", async () => {
+		const endpoint = startEndpoint({ maxConcurrentDecodes: 1 });
+		endpoint.replies.push([]);
+		const first = await rawClient(endpoint.url);
+		const abandoned = await rawClient(endpoint.url);
+		const second = await rawClient(endpoint.url);
+		for (const client of [first, abandoned, second]) await client.next();
+		let admitted = Promise.withResolvers<void>();
+		let released = Promise.withResolvers<void>();
+		endpoint.admit = () => {
+			admitted.resolve();
+			return { release: () => released.resolve() };
+		};
+
+		const decode = gateZstd("zstdDecompress");
+		for (const frame of requestFrames(1, '{"turn":1}')) first.send(frame);
+		await decode.pending;
+
+		admitted = Promise.withResolvers<void>();
+		for (const frame of requestFrames(1, '{"turn":2}')) abandoned.send(frame);
+		await admitted.promise;
+		admitted = Promise.withResolvers<void>();
+		for (const frame of requestFrames(1, '{"turn":3}')) second.send(frame);
+		await admitted.promise;
+
+		// A waiting request gives up its place, and its claim on the caller, with its socket.
+		released = Promise.withResolvers<void>();
+		abandoned.socket.close();
+		await released.promise;
+		first.socket.close();
+		await first.closed;
+		expect(decode.spy).toHaveBeenCalledTimes(1);
+
+		decode.release();
+		expect(await second.next()).toMatchObject({ type: "res_head", seq: 1 });
+		expect(await second.next()).toMatchObject({ type: "res_end", seq: 1, complete: true });
+		expect(decode.spy).toHaveBeenCalledTimes(2);
+		expect(endpoint.bodies).toEqual([ENCODER.encode('{"turn":3}')]);
+	});
+
+	it("rejects revoked callers before starting async zstd decompression", async () => {
+		const endpoint = startEndpoint();
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		endpoint.admit = () => undefined;
+
+		const decode = gateZstd("zstdDecompress");
+		for (const frame of requestFrames(1, '{"turn":1}')) client.send(frame);
+		expect(await client.closed).toBe(4001);
+		expect(decode.spy).toHaveBeenCalledTimes(0);
+		expect(endpoint.bodies).toEqual([]);
+	});
+
 	it("refuses a bad delta, forgets the anchor, and serves the full resend", async () => {
 		const endpoint = startEndpoint();
 		const client = await rawClient(endpoint.url);
@@ -682,6 +857,20 @@ describe("gateway tunnel server", () => {
 		expect(await client.closed).toBe(4060);
 	});
 
+	it("rearms the idle limit after refusing a request", async () => {
+		const endpoint = startEndpoint({ idleMs: 30 });
+		const client = await rawClient(endpoint.url);
+		await client.next();
+		for (const frame of requestFrames(1, "{}", undefined, header => {
+			header.path = "/unsupported";
+		})) {
+			client.send(frame);
+		}
+		expect(await client.next()).toMatchObject({ type: "res_err", code: "unsupported_path", started: false });
+		expect(await client.next()).toMatchObject({ type: "goaway", reason: "idle" });
+		expect(await client.closed).toBe(4008);
+	});
+
 	it("closes a socket that sends no request for the idle limit", async () => {
 		const endpoint = startEndpoint({ idleMs: 30 });
 		const client = await rawClient(endpoint.url);
@@ -709,6 +898,8 @@ function startScripted(
 		refuse?: (req: Request, upgrade: number) => Response | undefined;
 		hello?: Partial<TunnelHello>;
 		onOpen?: (ws: ScriptSocket) => void;
+		onPong?: () => void;
+		onClose?: (ws: ScriptSocket, code: number) => void;
 		/** Serves the tunnel under this path prefix, as a proxy in front that strips it before the server. */
 		mount?: string;
 	} = {},
@@ -730,6 +921,10 @@ function startScripted(
 			open: ws => {
 				if (options.onOpen) return options.onOpen(ws);
 				ws.send(encodeTunnelFrame({ type: "hello", lane: 0, seq: 0, hello }));
+			},
+			pong: () => options.onPong?.(),
+			close: (ws, code) => {
+				options.onClose?.(ws, code);
 			},
 			message: (ws, message) => {
 				if (typeof message === "string") return;
@@ -773,7 +968,171 @@ function refuse(ws: ScriptSocket, seq: number, code: string): void {
 describe("delta tunnel client", () => {
 	const bodyOf = (turn: number) => JSON.stringify({ turn, text: prose(3_000) });
 
-	it("resends in full on the same socket when the server no longer holds the anchor", async () => {
+	itTunnel(
+		"aborts immediately during gated encode with the caller's reason and zeroes the anchor once zstd settles",
+		async () => {
+			const endpoint = startEndpoint();
+			endpoint.replies.push([]);
+			const url = `${endpoint.url.replace("http", "ws")}/v1/tunnel`;
+			const session = new DeltaTunnelSession(url, {}, undefined, 10_000);
+			cleanups.push(() => session.close());
+			const first = '{"prompt":"private"}';
+			const request = { path: "/v1/messages", headers: {}, body: ENCODER.encode(first) };
+			const response = await session.request(request, { anchors: true });
+			expect(await new Response(response.body).text()).toBe("");
+
+			const encode = gateZstd("zstdCompress");
+			const abort = new AbortController();
+			const next = session.request(
+				{ ...request, body: ENCODER.encode(` ${first}`), signal: abort.signal },
+				{ anchors: true },
+			);
+			await encode.pending;
+			const reason = new Error("stop encoding");
+			abort.abort(reason);
+			await expect(next).rejects.toBe(reason);
+			expect(request.body).toEqual(ENCODER.encode(first));
+			encode.release(new Error("zstd failed late"));
+			const settled = Promise.withResolvers<void>();
+			setImmediate(settled.resolve);
+			await settled.promise;
+			expect(request.body).toEqual(new Uint8Array(first.length));
+			expect(endpoint.bodies).toHaveLength(1);
+		},
+	);
+
+	itTunnel("does not reopen a socket or send a request when releaseSession runs during gated encode", async () => {
+		const server = startScripted((ws, seq, header) => answer(ws, seq, `base ${header.base}`));
+		const client = tunneled();
+		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("base 0");
+		const bytesAfterFirst = client.sessions.wireRequestBytes;
+
+		const encode = gateZstd("zstdCompress");
+		const next = post(client.fetch, server.url, bodyOf(2));
+		await encode.pending;
+		client.sessions.releaseSession("session-1");
+		await expect(next).rejects.toThrow("websocket closed (released)");
+		encode.release();
+		const settled = Promise.withResolvers<void>();
+		setImmediate(settled.resolve);
+		await settled.promise;
+
+		expect(server.upgrades).toBe(1);
+		expect(server.requests).toHaveLength(1);
+		expect(server.httpCalls).toBe(0);
+		expect(client.sessions.wireRequestBytes).toBe(bytesAfterFirst);
+	});
+
+	itTunnel(
+		"retries peer close without GOAWAY during encode on a fresh socket without counting connect failures or wire bytes",
+		async () => {
+			let currentSocket: ScriptSocket | undefined;
+			const server = startScripted((ws, seq, header) => {
+				currentSocket = ws;
+				answer(ws, seq, `base ${header.base}`);
+			});
+			const sessionsSeen: DeltaTunnelSession[] = [];
+			const originalRequest = DeltaTunnelSession.prototype.request;
+			const requestSpy = spyOn(DeltaTunnelSession.prototype, "request").mockImplementation(function (
+				this: DeltaTunnelSession,
+				request,
+				options,
+			) {
+				sessionsSeen.push(this);
+				return originalRequest.call(this, request, options);
+			});
+			cleanups.push(() => requestSpy.mockRestore());
+
+			const client = tunneled();
+			expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("base 0");
+			const singleFullWireBytes = client.sessions.wireRequestBytes;
+
+			for (const turn of [2, 3]) {
+				const encode = gateZstd("zstdCompress");
+				const next = post(client.fetch, server.url, bodyOf(turn));
+				await encode.pending;
+				const activeSession = sessionsSeen.at(-1)!;
+				currentSocket!.close(1001, "peer dropped");
+				while (activeSession.connection.isOpen()) {
+					const tick = Promise.withResolvers<void>();
+					setImmediate(tick.resolve);
+					await tick.promise;
+				}
+				const bytesBeforeRelease = client.sessions.wireRequestBytes;
+				const streamCalls = spyOn(activeSession.connection, "streamRequest");
+				encode.spy.mockRestore();
+				encode.release();
+				expect(await (await next).text()).toBe("base 0");
+				expect(streamCalls).toHaveBeenCalledTimes(0);
+				// The closed socket did not charge wire bytes; only the replacement socket's full request counted.
+				expect(client.sessions.wireRequestBytes - bytesBeforeRelease).toBeLessThan(singleFullWireBytes + 64);
+			}
+
+			// Two peer closes during encode must not have made the logical session HTTP-only.
+			expect(await (await post(client.fetch, server.url, bodyOf(4))).text()).toBe("base 1");
+			expect(server.upgrades).toBe(3);
+			expect(server.httpCalls).toBe(0);
+			expect(server.requests.map(request => request.seq)).toEqual([1, 1, 1, 2]);
+
+			// Direct session check: closing during encode throws retryable "socket" without invoking onSend.
+			const direct = new DeltaTunnelSession(`${server.url.replace("http", "ws")}/v1/tunnel`, {}, undefined, 10_000);
+			cleanups.push(() => direct.close());
+			const initial = await direct.request(
+				{ path: "/v1/messages", headers: {}, body: ENCODER.encode(bodyOf(5)) },
+				{ anchors: true },
+			);
+			expect(await new Response(initial.body).text()).toBe("base 0");
+			const encode = gateZstd("zstdCompress");
+			let charged = 0;
+			const failed = direct.request(
+				{ path: "/v1/messages", headers: {}, body: ENCODER.encode(bodyOf(6)) },
+				{
+					anchors: true,
+					onSend: bytes => {
+						charged += bytes;
+					},
+				},
+			);
+			await encode.pending;
+			currentSocket!.close(1001, "peer dropped");
+			while (direct.connection.isOpen()) {
+				const tick = Promise.withResolvers<void>();
+				setImmediate(tick.resolve);
+				await tick.promise;
+			}
+			encode.release();
+			await expect(failed).rejects.toMatchObject({ name: "DeltaTunnelUnsentError", reason: "socket" });
+			expect(charged).toBe(0);
+		},
+	);
+
+	itTunnel("moves a request to a fresh socket without sending on the one that sent GOAWAY during encode", async () => {
+		const peer = Promise.withResolvers<ScriptSocket>();
+		const pong = Promise.withResolvers<void>();
+		const server = startScripted(
+			(ws, seq, header) => {
+				peer.resolve(ws);
+				answer(ws, seq, `base ${header.base}`);
+			},
+			{ onPong: () => pong.resolve() },
+		);
+		const client = tunneled();
+		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("base 0");
+		const ws = await peer.promise;
+		const encode = gateZstd("zstdCompress");
+		const next = post(client.fetch, server.url, bodyOf(2));
+		await encode.pending;
+		ws.send(encodeTunnelFrame({ type: "goaway", lane: 0, seq: 0, reason: "drain" }));
+		ws.ping();
+		await pong.promise;
+		encode.release();
+		expect(await (await next).text()).toBe("base 0");
+		expect(server.requests.map(request => request.seq)).toEqual([1, 1]);
+		expect(server.upgrades).toBe(2);
+		expect(server.httpCalls).toBe(0);
+	});
+
+	itTunnel("resends in full on the same socket when the server no longer holds the anchor", async () => {
 		const server = startScripted((ws, seq, header, index) => {
 			if (index === 1) refuse(ws, seq, "base_unknown");
 			else answer(ws, seq, `ok ${index} base ${header.base}`);
@@ -792,7 +1151,7 @@ describe("delta tunnel client", () => {
 		expect(server.upgrades).toBe(1);
 	});
 
-	it("stops sending deltas for a session after three rejected anchors in a row", async () => {
+	itTunnel("stops sending deltas for a session after three rejected anchors in a row", async () => {
 		const server = startScripted((ws, seq, header) => {
 			if (header.base !== 0) refuse(ws, seq, "bad_delta");
 			else answer(ws, seq, "ok");
@@ -815,7 +1174,7 @@ describe("delta tunnel client", () => {
 		expect(server.httpCalls).toBe(0);
 	});
 
-	it("starts over without an anchor when the server dropped it", async () => {
+	itTunnel("starts over without an anchor when the server dropped it", async () => {
 		// The next request may leave before ANCHOR_DROP is read; the server then refuses the stale base.
 		const server = startScripted((ws, seq, header, index) => {
 			if (header.base === 1) return refuse(ws, seq, "base_unknown");
@@ -831,7 +1190,7 @@ describe("delta tunnel client", () => {
 		expect(server.httpCalls).toBe(0);
 	});
 
-	it("moves to a new socket after GOAWAY, and when a request races the server's idle close", async () => {
+	itTunnel("moves to a new socket after GOAWAY, and when a request races the server's idle close", async () => {
 		const draining = new Set<ScriptSocket>();
 		const goaway = startScripted((ws, seq, header) => {
 			if (draining.has(ws)) return refuse(ws, seq, "draining");
@@ -862,7 +1221,7 @@ describe("delta tunnel client", () => {
 		expect(idle.httpCalls).toBe(0);
 	});
 
-	it("rejects without replaying when the socket dies after the request was sent", async () => {
+	itTunnel("rejects without replaying when the socket dies after the request was sent", async () => {
 		const server = startScripted(ws => ws.close(1011, "boom"));
 		const client = tunneled();
 		await expect(post(client.fetch, server.url, bodyOf(1))).rejects.toBeInstanceOf(ResponsesWebSocketTransportError);
@@ -870,7 +1229,7 @@ describe("delta tunnel client", () => {
 		expect(server.httpCalls).toBe(0);
 	});
 
-	it("fails the response body when the socket dies mid-response, then recovers on a new socket", async () => {
+	itTunnel("fails the response body when the socket dies mid-response, then recovers on a new socket", async () => {
 		const server = startScripted((ws, seq, header, index) => {
 			if (index > 0) return answer(ws, seq, `base ${header.base}`);
 			ws.send(encodeTunnelFrame({ type: "res_head", lane: 0, seq, status: 200, h: {} }));
@@ -885,7 +1244,7 @@ describe("delta tunnel client", () => {
 		expect(server.httpCalls).toBe(0);
 	});
 
-	it("falls back to HTTP when the upgrade is refused and leaves the origin alone afterwards", async () => {
+	itTunnel("falls back to HTTP when the upgrade is refused and leaves the origin alone afterwards", async () => {
 		const server = startScripted(() => {}, { upgradeStatus: 404 });
 		const client = tunneled();
 		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("http");
@@ -894,7 +1253,7 @@ describe("delta tunnel client", () => {
 		expect(server.httpCalls).toBe(2);
 	});
 
-	it("lets a refreshed token open a socket right after the expired one was refused", async () => {
+	itTunnel("lets a refreshed token open a socket right after the expired one was refused", async () => {
 		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
 			refuse: req =>
 				req.headers.get("authorization") === "Bearer expired" ? new Response("{}", { status: 401 }) : undefined,
@@ -909,28 +1268,31 @@ describe("delta tunnel client", () => {
 		expect(server.upgrades).toBe(2);
 	});
 
-	it("keeps the sockets it has, honours Retry-After, and never sticks a session to HTTP over refused upgrades", async () => {
-		// The second and third upgrades hit a socket cap.
-		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
-			refuse: (_req, upgrade) =>
-				upgrade === 2 || upgrade === 3
-					? new Response("{}", { status: 429, headers: { "retry-after": "1" } })
-					: undefined,
-		});
-		const client = tunneled();
-		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("tunnel");
-		expect(await (await post(client.fetch, server.url, bodyOf(1), { session: "s2" })).text()).toBe("http");
-		// The healthy session stays on its socket through the cool-down.
-		expect(await (await post(client.fetch, server.url, bodyOf(2))).text()).toBe("tunnel");
-		cleanups.push(() => {
-			setSystemTime();
-		});
-		setSystemTime(Date.now() + 1_100);
-		expect(await (await post(client.fetch, server.url, bodyOf(2), { session: "s2" })).text()).toBe("http");
-		setSystemTime(Date.now() + 1_100);
-		expect(await (await post(client.fetch, server.url, bodyOf(3), { session: "s2" })).text()).toBe("tunnel");
-		expect(server.upgrades).toBe(4);
-	});
+	itTunnel(
+		"keeps the sockets it has, honours Retry-After, and never sticks a session to HTTP over refused upgrades",
+		async () => {
+			// The second and third upgrades hit a socket cap.
+			const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
+				refuse: (_req, upgrade) =>
+					upgrade === 2 || upgrade === 3
+						? new Response("{}", { status: 429, headers: { "retry-after": "1" } })
+						: undefined,
+			});
+			const client = tunneled();
+			expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("tunnel");
+			expect(await (await post(client.fetch, server.url, bodyOf(1), { session: "s2" })).text()).toBe("http");
+			// The healthy session stays on its socket through the cool-down.
+			expect(await (await post(client.fetch, server.url, bodyOf(2))).text()).toBe("tunnel");
+			cleanups.push(() => {
+				setSystemTime();
+			});
+			setSystemTime(Date.now() + 1_100);
+			expect(await (await post(client.fetch, server.url, bodyOf(2), { session: "s2" })).text()).toBe("http");
+			setSystemTime(Date.now() + 1_100);
+			expect(await (await post(client.fetch, server.url, bodyOf(3), { session: "s2" })).text()).toBe("tunnel");
+			expect(server.upgrades).toBe(4);
+		},
+	);
 
 	it("goes over HTTP when an open socket never says HELLO", async () => {
 		const server = startScripted(() => {}, { onOpen: () => {} });
@@ -944,7 +1306,7 @@ describe("delta tunnel client", () => {
 		expect(server.requests.length).toBe(0);
 	});
 
-	it("fails without a resend when a refusal does not say the request was unstarted", async () => {
+	itTunnel("fails without a resend when a refusal does not say the request was unstarted", async () => {
 		const server = startScripted((ws, seq) => {
 			// `started` omitted, as a nonconforming peer might send it.
 			ws.send(new Uint8Array([0x14, 0, seq, ...ENCODER.encode('{"code":"bad_delta"}')]));
@@ -955,19 +1317,22 @@ describe("delta tunnel client", () => {
 		expect(server.httpCalls).toBe(0);
 	});
 
-	it("sends a request whose upload missed the server's deadline, and the session's later ones, over HTTP", async () => {
-		const server = startScripted((ws, seq) => {
-			refuse(ws, seq, "upload_timeout");
-			ws.close(4010, "upload timeout");
-		});
-		const client = tunneled();
-		expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("http");
-		expect(await (await post(client.fetch, server.url, bodyOf(2))).text()).toBe("http");
-		expect(server.upgrades).toBe(1);
-		expect(server.httpCalls).toBe(2);
-	});
+	itTunnel(
+		"sends a request whose upload missed the server's deadline, and the session's later ones, over HTTP",
+		async () => {
+			const server = startScripted((ws, seq) => {
+				refuse(ws, seq, "upload_timeout");
+				ws.close(4010, "upload timeout");
+			});
+			const client = tunneled();
+			expect(await (await post(client.fetch, server.url, bodyOf(1))).text()).toBe("http");
+			expect(await (await post(client.fetch, server.url, bodyOf(2))).text()).toBe("http");
+			expect(server.upgrades).toBe(1);
+			expect(server.httpCalls).toBe(2);
+		},
+	);
 
-	it("keeps a session on HTTP after two connections that never said HELLO", async () => {
+	itTunnel("keeps a session on HTTP after two connections that never said HELLO", async () => {
 		const server = startScripted(() => {}, { onOpen: ws => ws.close(1011, "no hello") });
 		const client = tunneled();
 		for (let turn = 0; turn < 4; turn++)
@@ -978,25 +1343,28 @@ describe("delta tunnel client", () => {
 		expect(server.upgrades).toBe(3);
 	});
 
-	it("sends a body over the server's limit over HTTP, and never resends one the server closed on as too large", async () => {
-		const small = startScripted((ws, seq) => answer(ws, seq, "tunnel"), { hello: { max_body: 1_000 } });
-		const client = tunneled();
-		expect(await (await post(client.fetch, small.url, bodyOf(1))).text()).toBe("http");
-		expect(small.requests.length).toBe(0);
-		expect(await (await post(client.fetch, small.url, "{}")).text()).toBe("tunnel");
+	itTunnel(
+		"sends a body over the server's limit over HTTP, and never resends one the server closed on as too large",
+		async () => {
+			const small = startScripted((ws, seq) => answer(ws, seq, "tunnel"), { hello: { max_body: 1_000 } });
+			const client = tunneled();
+			expect(await (await post(client.fetch, small.url, bodyOf(1))).text()).toBe("http");
+			expect(small.requests.length).toBe(0);
+			expect(await (await post(client.fetch, small.url, "{}")).text()).toBe("tunnel");
 
-		// The request respected every limit, so the close may not be about it: it may have been dispatched.
-		for (const code of [1009, 4009]) {
-			const closing = startScripted(ws => ws.close(code, "too big"));
-			await expect(post(client.fetch, closing.url, bodyOf(2))).rejects.toBeInstanceOf(
-				ResponsesWebSocketTransportError,
-			);
-			expect(closing.httpCalls).toBe(0);
-			// The path refuses this session's messages: its later requests go over HTTP.
-			expect(await (await post(client.fetch, closing.url, bodyOf(3))).text()).toBe("http");
-			expect(closing.upgrades).toBe(1);
-		}
-	});
+			// The request respected every limit, so the close may not be about it: it may have been dispatched.
+			for (const code of [1009, 4009]) {
+				const closing = startScripted(ws => ws.close(code, "too big"));
+				await expect(post(client.fetch, closing.url, bodyOf(2))).rejects.toBeInstanceOf(
+					ResponsesWebSocketTransportError,
+				);
+				expect(closing.httpCalls).toBe(0);
+				// The path refuses this session's messages: its later requests go over HTTP.
+				expect(await (await post(client.fetch, closing.url, bodyOf(3))).text()).toBe("http");
+				expect(closing.upgrades).toBe(1);
+			}
+		},
+	);
 
 	it("leaves requests without a session id, and other routes, on HTTP", async () => {
 		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
@@ -1012,20 +1380,23 @@ describe("delta tunnel client", () => {
 		expect(server.upgrades).toBe(0);
 	});
 
-	it("keys on the caller's session id when the request names none, and never tunnels another origin", async () => {
-		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
-		const elsewhere = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
-		const sessions = new DeltaTunnelSessions();
-		cleanups.push(() => sessions.close());
-		const fetchImpl = tunnelFetch(fetch, { url: `${server.url}/v1/tunnel`, sessionId: "from-options" }, sessions);
-		const init = { method: "POST", headers: { authorization: "Bearer secret" }, body: "{}" };
-		expect(await (await fetchImpl(`${server.url}/v1/messages`, init)).text()).toBe("tunnel");
-		expect(await (await fetchImpl(`${elsewhere.url}/v1/messages`, init)).text()).toBe("http");
-		expect(server.upgrades).toBe(1);
-		expect(elsewhere.upgrades).toBe(0);
-	});
+	itTunnel(
+		"keys on the caller's session id when the request names none, and never tunnels another origin",
+		async () => {
+			const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
+			const elsewhere = startScripted((ws, seq) => answer(ws, seq, "tunnel"));
+			const sessions = new DeltaTunnelSessions();
+			cleanups.push(() => sessions.close());
+			const fetchImpl = tunnelFetch(fetch, { url: `${server.url}/v1/tunnel`, sessionId: "from-options" }, sessions);
+			const init = { method: "POST", headers: { authorization: "Bearer secret" }, body: "{}" };
+			expect(await (await fetchImpl(`${server.url}/v1/messages`, init)).text()).toBe("tunnel");
+			expect(await (await fetchImpl(`${elsewhere.url}/v1/messages`, init)).text()).toBe("http");
+			expect(server.upgrades).toBe(1);
+			expect(elsewhere.upgrades).toBe(0);
+		},
+	);
 
-	it("names a route without the mount prefix of a tunnel behind a path-routing proxy", async () => {
+	itTunnel("names a route without the mount prefix of a tunnel behind a path-routing proxy", async () => {
 		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), { mount: "/gw" });
 		const sessions = new DeltaTunnelSessions();
 		cleanups.push(() => sessions.close());
@@ -1037,7 +1408,7 @@ describe("delta tunnel client", () => {
 		expect(server.requests.map(request => request.header.path)).toEqual(["/v1/pi/stream"]);
 	});
 
-	it("keeps credentials on the upgrade and sends only allowlisted headers with a turn", async () => {
+	itTunnel("keeps credentials on the upgrade and sends only allowlisted headers with a turn", async () => {
 		let upgradeAuth: string | null = null;
 		const server = startScripted((ws, seq) => answer(ws, seq, "ok"));
 		const recording: FetchImpl = async (input, init) => {
@@ -1067,9 +1438,229 @@ describe("delta tunnel client", () => {
 			"x-session-id": "s",
 		});
 	});
+
+	itTunnel(
+		"keeps custom headers off direct provider upgrades while forwarding them on pi-native upgrades",
+		async () => {
+			const requests: TunnelRequestHeader[] = [];
+			const endpoint = startEndpoint(undefined, requests);
+			const client = tunneled();
+			await (
+				await client.fetch(`${endpoint.url}/v1/messages`, {
+					method: "POST",
+					headers: {
+						"x-session-id": "direct",
+						"x-api-key": "provider-key",
+						"x-tenant": "engineering",
+						"x-account": "primary",
+					},
+					body: "{}",
+				})
+			).text();
+			expect(endpoint.upgradeHeaders[0].get("x-api-key")).toBe("provider-key");
+			expect(endpoint.upgradeHeaders[0].has("x-tenant")).toBe(false);
+			expect(endpoint.upgradeHeaders[0].has("x-account")).toBe(false);
+
+			await (
+				await client.fetch(`${endpoint.url}/v1/pi/stream`, {
+					method: "POST",
+					headers: {
+						"x-session-id": "native",
+						authorization: "Bearer gateway-key",
+						"x-tenant": "engineering",
+						"x-account": "primary",
+						"x-hop": "drop-me",
+						"anthropic-beta": "nominated-hop",
+						"content-type": "application/json",
+						accept: "text/event-stream",
+						connection: "close, X-Hop, Anthropic-Beta",
+						"content-length": "999",
+						"sec-websocket-protocol": "evil",
+						"sec-websocket-extensions": "permessage-deflate",
+					},
+					body: "{}",
+				})
+			).text();
+			const upgrade = endpoint.upgradeHeaders[1];
+			expect(upgrade.get("authorization")).toBe("Bearer gateway-key");
+			expect(upgrade.get("x-tenant")).toBe("engineering");
+			expect(upgrade.get("x-account")).toBe("primary");
+			expect(upgrade.has("x-hop")).toBe(false);
+			expect(upgrade.has("anthropic-beta")).toBe(false);
+			expect(upgrade.has("content-type")).toBe(false);
+			expect(upgrade.has("accept")).toBe(false);
+			expect(upgrade.has("content-length")).toBe(false);
+			expect(upgrade.get("sec-websocket-protocol")).toBe(TUNNEL_SUBPROTOCOL);
+			expect(requests[1].h["anthropic-beta"]).toBeUndefined();
+			expect(requests[1].h["x-hop"]).toBeUndefined();
+			expect(requests[1].h["content-type"]).toBe("application/json");
+		},
+	);
 });
 
-describe("stencil provider delta tunnel", () => {
+describeTunnel("pi-native provider delta tunnel", () => {
+	const piNativeReply = (api: Api, provider: string, id: string, text: string) => {
+		const message = createInitialAssistantMessage(api, provider, id);
+		message.content.push({ type: "text", text });
+		return `data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\n`;
+	};
+
+	it("forwards configured model headers on upgrade and opens a new socket when they change or disappear", async () => {
+		const requests: TunnelRequestHeader[] = [];
+		const endpoint = startEndpoint(undefined, requests);
+		let routing: Record<string, string> = {
+			"X-Tenant": "engineering",
+			"X-Account": "id:1",
+		};
+		const model = buildModel({
+			id: "claude-test",
+			name: "claude-test",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			baseUrl: endpoint.url,
+			transport: "pi-native",
+			resolveHeaders: async () => ({ ...routing }),
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+		const messages: Context["messages"] = [];
+		const turn = async (text: string) => {
+			messages.push({ role: "user", content: `${text}: ${prose(2_000)}`, timestamp: messages.length });
+			endpoint.replies.push([piNativeReply(model.api, model.provider, model.id, text)]);
+			const reply = await completeSimple(
+				model,
+				{ messages },
+				{ apiKey: "gw-token", sessionId: "pi-native-headers", deltaTunnel: true },
+			);
+			expect(reply.content).toEqual([{ type: "text", text }]);
+			messages.push(reply);
+		};
+
+		await turn("one");
+		await turn("two");
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgrades).toBe(1);
+		expect(endpoint.upgradeHeaders[0].get("authorization")).toBe("Bearer gw-token");
+		expect(endpoint.upgradeHeaders[0].get("x-tenant")).toBe("engineering");
+		expect(endpoint.upgradeHeaders[0].get("x-account")).toBe("id:1");
+		expect(requests[1].base).toBe(1);
+		expect(requests[1].keep).toBeGreaterThan(0);
+		expect(requests[1].h).toEqual({ "content-type": "application/json", accept: "text/event-stream" });
+
+		// A changed routing header must establish a fresh socket and drop the previous anchor.
+		routing = { "X-Tenant": "engineering", "X-Account": "id:2" };
+		await turn("three");
+		expect(endpoint.upgrades).toBe(2);
+		expect(endpoint.upgradeHeaders[1].get("x-account")).toBe("id:2");
+		expect(requests[2].base).toBe(0);
+
+		// Removing a routing header must also establish a fresh socket without it.
+		routing = { "X-Tenant": "engineering" };
+		await turn("four");
+		expect(endpoint.upgrades).toBe(3);
+		expect(endpoint.upgradeHeaders[2].get("x-tenant")).toBe("engineering");
+		expect(endpoint.upgradeHeaders[2].has("x-account")).toBe(false);
+		expect(requests[3].base).toBe(0);
+		expect(endpoint.httpCalls).toBe(0);
+	});
+
+	it("keeps separate sockets and anchors per provider when multiple pi-native providers share one gateway and session", async () => {
+		const requests: TunnelRequestHeader[] = [];
+		const endpoint = startEndpoint(undefined, requests);
+		const modelFor = (provider: string, api: Api, account: string) =>
+			buildModel({
+				id: `${provider}-model`,
+				name: `${provider}-model`,
+				provider,
+				api,
+				baseUrl: endpoint.url,
+				transport: "pi-native",
+				headers: { "X-Tenant": "shared", "X-Account": account },
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 1024,
+			});
+		const codex = modelFor("openai-codex", "openai-codex-responses", "id:1");
+		const claude = modelFor("anthropic", "anthropic-messages", "id:2");
+		const sessionId = "shared-gateway-session";
+		const codexMessages: Context["messages"] = [];
+		const claudeMessages: Context["messages"] = [];
+		const send = async (model: typeof codex, history: Context["messages"], label: string) => {
+			history.push({ role: "user", content: `${label}: ${prose(2_000)}`, timestamp: history.length });
+			endpoint.replies.push([piNativeReply(model.api, model.provider, model.id, label)]);
+			const reply = await completeSimple(
+				model,
+				{ messages: history },
+				{ apiKey: "gw-token", sessionId, deltaTunnel: true },
+			);
+			history.push(reply);
+		};
+
+		// Interleave providers under the same sessionId and gateway URL: each keeps its own socket and delta anchor.
+		await send(codex, codexMessages, "codex-1");
+		await send(claude, claudeMessages, "claude-1");
+		await send(codex, codexMessages, "codex-2");
+		await send(claude, claudeMessages, "claude-2");
+
+		expect(endpoint.httpCalls).toBe(0);
+		expect(endpoint.upgrades).toBe(2);
+		expect(endpoint.upgradeHeaders.map(headers => headers.get("x-account"))).toEqual(["id:1", "id:2"]);
+		expect(requests.map(request => request.base)).toEqual([0, 0, 1, 1]);
+	});
+
+	it("releases and closes all provider lanes for a session without colliding with unlaned session ids", async () => {
+		const closed: ScriptSocket[] = [];
+		const bothClosed = Promise.withResolvers<void>();
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
+			onClose: ws => {
+				closed.push(ws);
+				if (closed.length === 2) bothClosed.resolve();
+			},
+		});
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		const fetchA = tunnelFetch(
+			fetch,
+			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes", lane: "provider-a" },
+			sessions,
+		);
+		const fetchB = tunnelFetch(
+			fetch,
+			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes", lane: "provider-b" },
+			sessions,
+		);
+		const fetchUnlaned = tunnelFetch(
+			fetch,
+			{ url: `${server.url}/v1/tunnel`, sessionId: "s-lanes\u0000provider-a" },
+			sessions,
+		);
+		const initA = { method: "POST", headers: { "x-account": "a" }, body: "{}" };
+		const initB = { method: "POST", headers: { "x-account": "b" }, body: "{}" };
+
+		await (await fetchA(`${server.url}/v1/pi/stream`, initA)).text();
+		await (await fetchB(`${server.url}/v1/pi/stream`, initB)).text();
+		await (await fetchUnlaned(`${server.url}/v1/pi/stream`, initA)).text();
+		expect(server.upgrades).toBe(3);
+
+		sessions.releaseSession("s-lanes");
+		await bothClosed.promise;
+		expect(closed).toHaveLength(2);
+
+		// The unlaned session whose id contains `\0` stays pooled and open, while both released lanes reconnect.
+		await (await fetchUnlaned(`${server.url}/v1/pi/stream`, initA)).text();
+		expect(server.upgrades).toBe(3);
+		await (await fetchA(`${server.url}/v1/pi/stream`, initA)).text();
+		await (await fetchB(`${server.url}/v1/pi/stream`, initB)).text();
+		expect(server.upgrades).toBe(5);
+	});
+});
+
+describeTunnel("stencil provider delta tunnel", () => {
 	const ROUTES = [
 		{
 			id: "anthropic/claude-test",
@@ -1277,7 +1868,7 @@ describe("stencil provider delta tunnel", () => {
 	});
 });
 
-describe("auth-gateway tunnel route", () => {
+describeTunnel("auth-gateway tunnel route", () => {
 	it("answers a tunneled chat request like the same request over HTTP, from the same upstream body", async () => {
 		const chatModel = buildModel({
 			id: "chat-model",
@@ -1336,5 +1927,36 @@ describe("auth-gateway tunnel route", () => {
 		});
 		expect(response.status).toBe(401);
 		expect(client.sessions.wireRequestBytes).toBe(0);
+	});
+
+	it("async delta encode/decode matches sync framing byte-for-byte", async () => {
+		const anchor = {
+			seq: 1,
+			body: ENCODER.encode(
+				`{"messages":[${Array.from({ length: 200 }, (_, i) => `{"i":${i},"t":"payload_${i}"}`).join(",")}]}`,
+			),
+			resp: ENCODER.encode('{"reply":"tail"}'),
+		};
+		const next = ENCODER.encode(
+			`{"shifted":true,"messages":[${Array.from({ length: 201 }, (_, i) => `{"i":${i},"t":"payload_${i}"}`).join(",")}]}`,
+		);
+		const sync = encodeTunnelDelta(next, anchor);
+		const asyncEncoded = await encodeTunnelDeltaAsync(next, anchor);
+		expect(asyncEncoded.base).toBe(sync.base);
+		expect(asyncEncoded.keep).toBe(sync.keep);
+		expect(Buffer.compare(asyncEncoded.payload, sync.payload)).toBe(0);
+		const header = {
+			path: "/v1/pi/stream",
+			h: {},
+			base: asyncEncoded.base,
+			keep: asyncEncoded.keep,
+			len: next.length,
+			sum: tunnelBodySum(next),
+			plen: asyncEncoded.payload.length,
+		};
+		const syncDecoded = decodeTunnelDelta(header, asyncEncoded.payload, anchor);
+		const asyncDecoded = await decodeTunnelDeltaAsync(header, asyncEncoded.payload, anchor);
+		expect(Buffer.compare(asyncDecoded, syncDecoded)).toBe(0);
+		expect(Buffer.compare(asyncDecoded, next)).toBe(0);
 	});
 });

@@ -9,6 +9,7 @@ import type {
 	ImageContent,
 	Message,
 	MessageAttribution,
+	ModelDoses,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
@@ -345,7 +346,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 export type SamplingParameter = "temperature" | "topP" | "topK";
 
 /** A snapshot of session sampling overrides; omitted parameters inherit settings. */
-export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>> & { doses?: ModelDoses }>;
 
 /** Session-wide sampling state, recorded without moving the conversation leaf. */
 export interface SamplingChangeEntry extends SessionEntryBase {
