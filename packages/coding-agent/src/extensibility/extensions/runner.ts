@@ -43,7 +43,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, type ApprovalMode } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -686,6 +686,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
@@ -889,6 +890,11 @@ export class ExtensionRunner {
 		resolve: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined,
 	): void {
 		this.#nativeToolResolver = resolve;
+	}
+
+	/** Wires the session's enforced approval mode into `ctx.getApprovalMode()`. */
+	setApprovalModeReader(read: () => ApprovalMode): void {
+		this.#getApprovalModeFn = read;
 	}
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
@@ -2270,6 +2276,7 @@ export class ExtensionRunner {
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
+			getApprovalMode: () => this.#getApprovalModeFn(),
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
