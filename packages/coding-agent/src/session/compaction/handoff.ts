@@ -42,11 +42,19 @@ function throwIfHandoffAborted(signal: AbortSignal): void {
 	if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 }
 
-/** A fired deadline is a failure, not a cancel, so automatic maintenance moves on to its next method. */
-function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSeconds: number): void {
-	if (deadline?.aborted) {
-		throw new Error(`Handoff timed out after ${timeoutSeconds}s (compaction.handoffTimeoutSeconds)`);
+/**
+ * A handoff outlived `compaction.handoffTimeoutSeconds`. A failure, not a cancel, so automatic maintenance
+ * moves on to its next method; typed because, unlike a transport timeout, a retry would run as long again.
+ */
+export class HandoffTimeoutError extends Error {
+	constructor(timeoutSeconds: number) {
+		super(`Handoff timed out after ${timeoutSeconds}s (compaction.handoffTimeoutSeconds)`);
+		this.name = "HandoffTimeoutError";
 	}
+}
+
+function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSeconds: number): void {
+	if (deadline?.aborted) throw new HandoffTimeoutError(timeoutSeconds);
 }
 
 /** Request snapshot and cancellation owned by the compaction pass. */

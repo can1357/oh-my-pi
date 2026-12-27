@@ -27,6 +27,9 @@ provider "firepass" {
 	thinking-effort-map {
 		minimal "none"
 	}
+	// Same Fireworks inference gateway as `providers/fireworks.kdl`.
+	supports-prompt-cache-key #true
+	replay-reasoning-content #true
 	// Replaces the Fire Pass wire-model-id dispatch baseline.
 	wire-model-id-mode "firepass"
 	class "glm" priority=1 {
