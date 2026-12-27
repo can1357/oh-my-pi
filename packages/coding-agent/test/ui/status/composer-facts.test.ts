@@ -37,6 +37,8 @@ test("the native composer cache fact describes the next message only when cache 
 				cachedTokens: 42,
 				nextTokens: 60,
 				tier: "short",
+				ttlMs: 300_000,
+				expiresAt: base.now + 300_000,
 			} as const;
 			facts.set({ ...base, promptCache: { ...cache, state: "warm" } });
 			const warm = (native() as NativeNode).c?.[0];
@@ -46,7 +48,7 @@ test("the native composer cache fact describes the next message only when cache 
 				p: {
 					role: "omp.composer.cache",
 					side: "right",
-					aria: "Likely cached, no expiry",
+					aria: expect.stringMatching(/^Likely cached until \S/),
 					actions: { click: "status.cache" },
 				},
 			});
@@ -54,7 +56,7 @@ test("the native composer cache fact describes the next message only when cache 
 				k: "col",
 				p: { role: "omp.composer.cache.card" },
 				c: [
-					{ k: "text", p: { text: "Likely cached, no expiry" } },
+					{ k: "text", p: { text: expect.stringMatching(/^Likely cached until \S/) } },
 					{ k: "text", p: { spans: [{ t: "Next message reads ~42 from cache", s: "muted" }] } },
 				],
 			});

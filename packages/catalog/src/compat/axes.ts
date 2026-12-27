@@ -679,13 +679,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-lookback": { key: "promptCacheLookback", set: "catalog", shape: "scalar" },
 	/**
-	 * The provider's own endpoint keeps prompt-cache entries indefinitely
-	 * (logged-in Codex subscriptions): an idle gap never cools the prefix, so
-	 * rewriting it while idle only discards a warm cache. Read through
-	 * `compat/prompt-cache-persistent.ts`. Unassigned: entries expire.
-	 */
-	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
-	/**
 	 * When a forked `:side:` turn shares the live conversation's prompt cache.
 	 * "always" (default): both mid-turn and turn-end forks hit the parent's cache.
 	 * "turn-end": only forks taken after a completed turn hit cache; mid-turn forks go cold.

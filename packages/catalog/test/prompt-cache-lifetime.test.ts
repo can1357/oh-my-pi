@@ -7,6 +7,8 @@ test.each([
 	["openai", "gpt-5.6-sol", 1800],
 	["openai", "daybreak-blue-latest", 1800],
 	["stencil", "openai/gpt-6.3-astra", 1800],
+	["openai-codex", "gpt-6.2-sol", 1800],
+	["openai-codex", "gpt-daybreak-blue-latest", 1800],
 	["openai", "gpt-5.5", undefined],
 	["openrouter", "openai/gpt-6.3-astra", undefined],
 ] as const)("%s/%s keeps a prompt cached for %p seconds", (provider, id, seconds) => {

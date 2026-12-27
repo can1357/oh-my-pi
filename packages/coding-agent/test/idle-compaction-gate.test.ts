@@ -1,22 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PromptCacheStatus } from "../src/modes/view-model/status-line/host";
 import { computeIdleCompactionDelayMs, evaluateIdleCompactionGate } from "../src/session/compaction/idle-gate";
 import { cfgCompaction, type CompactionSettings } from "../src/session/context-settings";
 
-const persistent = buildModel({
-	id: "gpt-5.5",
-	name: "Codex",
-	api: "openai-codex-responses",
-	provider: "openai-codex",
-	baseUrl: "https://chatgpt.com/backend-api",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: null,
-	maxTokens: null,
-});
 const nowMs = 5_000_000;
 const settings: CompactionSettings = {
 	...cfgCompaction.get(Settings.isolated({})),
@@ -32,6 +19,8 @@ const warm: PromptCacheStatus = {
 	state: "warm",
 	tier: "long",
 	touchedAt: nowMs - 400_000,
+	ttlMs: 3_600_000,
+	expiresAt: nowMs + 3_200_000,
 	cachedTokens: 100,
 	nextTokens: 100,
 	inferred: false,
@@ -39,7 +28,7 @@ const warm: PromptCacheStatus = {
 
 describe("idle compaction gate", () => {
 	for (const input of [timer, resume]) {
-		it(`${input.mode} checks settings, persistence, and context size before allowing work`, () => {
+		it(`${input.mode} checks settings and context size before allowing work`, () => {
 			expect(
 				evaluateIdleCompactionGate({
 					...input,
@@ -49,14 +38,9 @@ describe("idle compaction gate", () => {
 			expect(
 				evaluateIdleCompactionGate({
 					...input,
-					model: persistent,
 					settings: { ...settings, idleThresholdTokens: 0 },
 				}),
 			).toEqual({ shouldRun: false, reason: "invalid-threshold" });
-			expect(evaluateIdleCompactionGate({ ...input, model: persistent, contextTokens: 99 })).toEqual({
-				shouldRun: false,
-				reason: "persistent-cache",
-			});
 			expect(evaluateIdleCompactionGate({ ...input, contextTokens: 99 })).toEqual({
 				shouldRun: false,
 				reason: "below-threshold",
@@ -159,8 +143,8 @@ describe("idle compaction gate", () => {
 		expect(evaluateIdleCompactionGate(under)).toEqual({ shouldRun: false, reason: "below-threshold" });
 	});
 
-	it("runs only prefix-free methods on a switched user submission, even before a persistent target has cached anything", () => {
-		const switched = { ...resume, model: persistent, lastAssistantTimestamp: nowMs, modelSwitched: true };
+	it("runs only prefix-free methods on a switched user submission, even before the target has cached anything", () => {
+		const switched = { ...resume, lastAssistantTimestamp: nowMs, modelSwitched: true };
 		expect(evaluateIdleCompactionGate(switched)).toMatchObject({
 			shouldRun: true,
 			methods: ["shake"],
@@ -180,7 +164,7 @@ describe("idle compaction gate", () => {
 			shouldRun: false,
 			reason: "below-threshold",
 		});
-		expect(evaluateIdleCompactionGate({ ...switched, model: undefined, isUserTurn: false })).toEqual({
+		expect(evaluateIdleCompactionGate({ ...switched, isUserTurn: false })).toEqual({
 			shouldRun: false,
 			reason: "not-user-turn",
 		});

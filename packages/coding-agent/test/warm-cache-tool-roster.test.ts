@@ -79,9 +79,9 @@ interface SessionOptions {
 
 const FIRST_MODEL = createModel();
 const SECOND_MODEL = createModel("mock-b");
-/** A model whose prompt cache does not expire (ChatGPT sign-in). */
-const PERSISTENT_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
-const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL];
+/** A ChatGPT sign-in model: 30-minute prompt cache, no carried tool changes. */
+const CODEX_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
+const MODELS = [FIRST_MODEL, SECOND_MODEL, CODEX_MODEL];
 
 function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
@@ -973,16 +973,18 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.wireTools[1]).toEqual(BOTH);
 	});
 
-	it.each([
-		["a persistent cache folds it at once", PERSISTENT_MODEL, BOTH],
-		["a lifetime cache holds it", FIRST_MODEL, READ],
-	] as const)("on a warm model a roster change: %s", async (_label, model, declared) => {
-		const harness = await firstTurn({ model });
+	it("holds a roster change on Codex while its cache is warm and folds it after 30 idle minutes", async () => {
+		const harness = await firstTurn({ model: CODEX_MODEL });
 
 		await roster(harness);
+		setSystemTime(new Date(Date.now() + 20 * 60_000));
 		await harness.session.prompt("second");
+		setSystemTime(new Date(Date.now() + 31 * 60_000));
+		await harness.session.prompt("third");
 
-		expect(harness.wireTools[1]).toEqual(declared);
+		expect(harness.wireTools[1]).toEqual(READ);
+		expect(requestText(harness, 1)).toContain(ADDED_NOTICE);
+		expect(harness.wireTools[2]).toEqual(BOTH);
 	});
 
 	it("moves no other model's sent-form epoch on a round trip to a second model", async () => {

@@ -31,6 +31,7 @@
 - Typing no longer lags more and more while a long-running `bash` loop calls tool commands; its card shows the latest 10 calls and counts the earlier ones
 - An aside or `/btw` follow-up no longer loses the earlier questions and answers of its side conversation after one of them fails or is stopped, or after a restart.
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
+- On ChatGPT (Codex) sign-ins, the prompt cache now counts as expired after 30 idle minutes instead of never: idle compaction runs there, and prompt or tool changes made while the cache is warm wait, as on other providers, instead of voiding it. An idle `wait` there can block up to 10 minutes instead of 4 ([#24663](https://github.com/can1357/oh-my-pi/issues/24663))
 - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
 - `ultrathink` and `chillax` now apply when a message sent while the agent works is passed on by the side conversation ([#24073](https://github.com/can1357/oh-my-pi/issues/24073))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch

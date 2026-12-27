@@ -105,16 +105,15 @@ export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): read
 		return [`Not cached${why}`, `Next message ${resendText(status)}`];
 	}
 	const cached = status.inferred ? "Likely cached" : "Cached";
-	const until = status.expiresAt === undefined ? ", no expiry" : ` until ${when(status.expiresAt, nowMs)}`;
-	return [`${cached}${until}`, `Next message reads ~${formatNumber(cachedReads(status))} from cache`];
+	return [
+		`${cached} until ${when(status.expiresAt, nowMs)}`,
+		`Next message reads ~${formatNumber(cachedReads(status))} from cache`,
+	];
 }
 
 /** The `/session` rows, in display order; times say how long ago or ahead of `nowMs` they are. */
 export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): PromptCacheDetailRow[] {
-	const tier: PromptCacheDetailRow = {
-		label: "Tier",
-		value: status.ttlMs === undefined ? "no expiry" : formatDuration(status.ttlMs),
-	};
+	const tier: PromptCacheDetailRow = { label: "Tier", value: formatDuration(status.ttlMs) };
 	const warming: PromptCacheDetailRow[] = status.warming
 		? [{ label: "Warming", value: warmingText(status.warming, nowMs) }]
 		: [];
@@ -133,13 +132,7 @@ export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): Pr
 	const reads = cachedReads(status);
 	return [
 		{ label: "State", value: status.inferred ? "Likely cached" : "Cached" },
-		{
-			label: "Expires",
-			value:
-				expiresAt === undefined
-					? "never (the provider keeps it)"
-					: `${when(expiresAt, nowMs)}${relative(expiresAt, nowMs)}`,
-		},
+		{ label: "Expires", value: `${when(expiresAt, nowMs)}${relative(expiresAt, nowMs)}` },
 		tier,
 		...warming,
 		{

@@ -707,7 +707,6 @@ import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime"
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
-import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
 import {
 	samePromptBlocks,
 	type HeadFold,
@@ -3517,7 +3516,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			forcedSeq: () => this.#forcedHeadSeq,
 			headFoldAllowed: (modelKey, foldedAtSeq) =>
 				foldedAtSeq < this.#forcedHeadSeq ||
-				this.#promptCachePersistentFor(modelKey) ||
 				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
 			onHeadFolded: fold => this.#onHeadFolded(fold),
 			persistedHead: model => this.#persistedHeadFor(model),
@@ -8063,7 +8061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether `modelKey`'s prompt cache still holds this branch's prefix: its newest cached reply on
 	 * the branch (or the warmer's live entry for it) is within the cache lifetime, with no history
-	 * rewrite after it. Persistent caches stay warm. Decides whether a held head may fold.
+	 * rewrite after it. Decides whether a held head may fold.
 	 */
 	#promptCacheWarmFor(modelKey: string, nowMs = Date.now()): boolean {
 		const [provider = "", modelId = ""] = modelKey.split("\u0000");
@@ -8071,7 +8069,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!observed || observed.compacted || observed.refreshMissed) return false;
 		const model = this.#modelRegistry.find(provider, modelId);
 		if (!model) return false;
-		if (isPromptCachePersistent(model)) return true;
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const tier = observedPromptCacheTier(observed.reply.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return false;
@@ -8151,16 +8148,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#moveModelPrefix(provider: string, modelId: string): void {
 		const key = cacheModelKey(provider, modelId);
 		this.#modelPrefixEpochs.set(key, (this.#modelPrefixEpochs.get(key) ?? 0) + 1);
-	}
-
-	/**
-	 * Whether `modelKey`'s model keeps its prompt cache without a lifetime: holding a change would wait
-	 * for a cold cache that never comes, so its head changes always fold at once.
-	 */
-	#promptCachePersistentFor(modelKey: string): boolean {
-		const [provider = "", modelId = ""] = modelKey.split("\u0000");
-		const model = this.#modelRegistry.find(provider, modelId);
-		return model !== undefined && isPromptCachePersistent(model);
 	}
 
 	/**

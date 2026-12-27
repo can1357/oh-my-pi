@@ -564,6 +564,7 @@ describe("prefix-aware idle compaction routing", () => {
 			tier: "long",
 			touchedAt: Date.now() - 10_000,
 			ttlMs: 3_600_000,
+			expiresAt: Date.now() + 3_590_000,
 			cachedTokens: 250_000,
 			nextTokens: 250_000,
 		});
@@ -578,6 +579,7 @@ describe("prefix-aware idle compaction routing", () => {
 			tier: "long",
 			touchedAt: twoHoursAgo,
 			ttlMs: 3_600_000,
+			expiresAt: Date.now() - 60_000,
 			cachedTokens: 250_000,
 			nextTokens: 250_000,
 		});
@@ -680,6 +682,7 @@ describe("prefix-aware idle compaction routing", () => {
 			tier: "long",
 			touchedAt: twoHoursAgo,
 			ttlMs: 3_600_000,
+			expiresAt: Date.now() - 60_000,
 			cachedTokens: 250_000,
 			nextTokens: 250_000,
 		});

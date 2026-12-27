@@ -1,5 +1,4 @@
 import type { Model } from "@oh-my-pi/pi-ai";
-import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { getCacheWarmingDelayMs, type PromptCacheEntry } from "../cache-warmer";
 import type { CompactionSettings } from "../context-settings";
@@ -42,7 +41,6 @@ export type IdleCompactionGateInput = {
 export type IdleCompactionGateSkipReason =
 	| "disabled"
 	| "invalid-threshold"
-	| "persistent-cache"
 	| "below-threshold"
 	| "no-eligible-methods"
 	| "not-user-turn"
@@ -85,9 +83,6 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	if (!settings.idleEnabled) return { shouldRun: false, reason: "disabled" };
 	if (thresholdTokens <= 0) return { shouldRun: false, reason: "invalid-threshold" };
 	const switched = input.mode === "cold-resume" && input.isUserTurn && input.modelSwitched === true;
-	// Persistent entries do not expire, but an entry for the old model does not warm the new one.
-	if (!switched && model !== undefined && isPromptCachePersistent(model))
-		return { shouldRun: false, reason: "persistent-cache" };
 	const trigger = switched && input.mode === "cold-resume" ? input.compactionTriggerTokens : undefined;
 	const runAtTokens = trigger === undefined ? thresholdTokens : Math.min(thresholdTokens, trigger);
 	if (contextTokens < runAtTokens) return { shouldRun: false, reason: "below-threshold" };

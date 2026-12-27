@@ -43,9 +43,15 @@ provider "openai-codex" {
 	// The backend decodes zstd request bodies, as the official client sends.
 	// Its rejection body is undocumented, so any 400/415 re-checks uncompressed.
 	request-encodings "zstd"
-	// Logged-in Codex accounts keep prompt-cache entries with no TTL, so
-	// idle compaction would only discard a prefix that stays warm.
-	prompt-cache-persistent #true
+	// OpenAI documents no lifetime for ChatGPT sign-ins. A staff post promised
+	// entries are kept forever (https://x.com/thsottiaux/status/2112712984644784534),
+	// but idle returns miss: rarely within 30 minutes, nearly always after a few
+	// hours (https://github.com/openai/codex/issues/70700, .../issues/56050).
+	// Declare the 30-minute minimum the API documents for the same models.
+	prompt-cache {
+		short 1800
+		long 1800
+	}
 
 	seed api="openai-codex-responses" base-url="https://chatgpt.com/backend-api" bundle="always" {
 		model "gpt-6.3-astra" name="GPT-6.3 Astra" {

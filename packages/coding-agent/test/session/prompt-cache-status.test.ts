@@ -303,12 +303,13 @@ describe("AgentSession prompt-cache status", () => {
 			await tick(0);
 		});
 
-		it("keeps a logged-in Codex entry warm across any gap", async () => {
+		it("expires a logged-in Codex entry after 30 idle minutes", () => {
 			createSession(getBundledModel("openai-codex", "gpt-5.6-sol") as Model);
 			session.setCacheWarmingMode("off");
-			const status = session.getPromptCacheStatus(send() + 24 * 3_600_000);
-			expect(status?.state).toBe("warm");
-			expect(status?.expiresAt).toBeUndefined();
+			const sentAt = send();
+			const expiresAt = sentAt + 30 * 60_000;
+			expectStatus(expiresAt - 1, { state: "warm", expiresAt });
+			expectStatus(expiresAt, expired(expiresAt));
 		});
 
 		it("assumes a five-minute lifetime for a model that declares none", () => {
