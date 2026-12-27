@@ -9,6 +9,10 @@ provider "groq" {
 	// never replayed here.
 	requires-reasoning-content-for-tool-calls #false
 	replay-reasoning-content #false
+	// Server-side `browser_search` runs only on the GPT-OSS models.
+	class "gpt-oss" {
+		web-search "groq"
+	}
 	thinking-mode "effort"
 	class "unknown" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
