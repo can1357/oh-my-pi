@@ -43,7 +43,12 @@ function paintSkill(node: UiNode, cx: PaintContext): Block {
 	if (term.leading && term.draft)
 		content.push(
 			"",
-			...bubbleMarkdown(theme, term.draft, inner, { chips: term.chips, paintProse, hyperlinks: cx.hyperlinks }),
+			...bubbleMarkdown(theme, term.draft, inner, {
+				chips: term.chips,
+				paintProse,
+				typed: true,
+				hyperlinks: cx.hyperlinks,
+			}),
 		);
 	if (term.expanded && term.prompt) {
 		const rows = bubbleMarkdown(theme, term.prompt, inner, { chips: term.promptChips, hyperlinks: cx.hyperlinks });
@@ -56,6 +61,7 @@ function paintSkill(node: UiNode, cx: PaintContext): Block {
 		? bubbleMarkdown(theme, term.draft, width, {
 				chips: term.chips,
 				paintProse,
+				typed: true,
 				padding: 1,
 				hyperlinks: cx.hyperlinks,
 			}).map(row => fillRow(theme, BG, row, width))

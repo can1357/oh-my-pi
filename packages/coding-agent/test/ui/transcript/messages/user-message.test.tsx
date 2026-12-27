@@ -1,13 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import { setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, type JSXNode, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import "../../../../src/ui/styles/messages";
 import { replaysPromptMarks } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { type MemoryTerminalInit, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { SkillMessage } from "../../../../src/ui/transcript/messages/skill-message";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -102,6 +104,27 @@ test("emits one OSC 133 zone per prompt in terminal history, and marks it again 
 		expect(held.match(/\x1b]133;[ABCD]/g)).toHaveLength(8);
 	} finally {
 		await session.dispose();
+	}
+});
+
+test("keeps list numbers the user typed, and counts up the ones in other text", () => {
+	const listRows = (main: JSXNode) =>
+		createRoot(dispose => {
+			const term = createTestTerminal(() => ({ main: [main] }), { columns: 40, rows: 20, theme: PLAIN_THEME });
+			const rows = term.rows().flatMap(row => Bun.stripANSI(row).match(/\d+\. \w+/) ?? []);
+			term.dispose();
+			dispose();
+			return rows;
+		});
+	const list = ["3. yes\n17. no"];
+	expect(listRows(<UserMessage model={{ richText: list }} />)).toEqual(["3. yes", "17. no"]);
+	expect(listRows(<UserMessage model={{ richText: list, synthetic: true }} />)).toEqual(["3. yes", "4. no"]);
+	// With a path the skill leads the draft in its callout; without one the draft is a plain bubble above it.
+	for (const path of ["/s/SKILL.md", undefined]) {
+		const details = { name: "implement", path, prompt: "/skill:implement\n\n3. yes\n17. no" };
+		expect(
+			listRows(<SkillMessage content={"1. read\n1. write"} details={details} expanded={signal(true)} />),
+		).toEqual(["3. yes", "17. no", "1. read", "2. write"]);
 	}
 });
 

@@ -80,6 +80,8 @@ export function bubbleMarkdown(
 		chips?: readonly RichTextTermChip[];
 		paintProse?: (prose: string, from: number) => string;
 		synthetic?: boolean;
+		/** The user typed the text: its lists keep the numbers they were given. */
+		typed?: boolean;
 		padding?: number;
 		/** The terminal draws OSC 8 links: chips link to their files. */
 		hyperlinks?: boolean;
@@ -93,6 +95,7 @@ export function bubbleMarkdown(
 		paddingX: padding,
 		paddingY: padding,
 		textStyle: options.synthetic ? "dim" : "userMessageText",
+		sourceListNumbers: options.typed,
 	}).rows;
 }
 
@@ -105,6 +108,7 @@ export function bubbleRows(cx: PaintContext, prompt: UiNode, width: number): str
 		paintProse: glowKeywords(cx, text, term.keywords ?? [], term.chips ?? []),
 		chips: term.chips,
 		synthetic: term.synthetic,
+		typed: !term.synthetic,
 		padding: 1,
 		hyperlinks: cx.hyperlinks,
 	});

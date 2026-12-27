@@ -72,6 +72,8 @@ export interface MarkdownOptions {
 	readonly mermaid?: boolean;
 	/** TSP span tokens every prose run is drawn with (`"muted em"` for thinking traces). */
 	readonly textStyle?: string;
+	/** Number ordered list items as the source does (`3.`, `17.`) instead of counting up from the first (default false). */
+	readonly sourceListNumbers?: boolean;
 	/** The hyperlink target of an href; the href itself when undefined. */
 	readonly linkTarget?: (href: string) => string | undefined;
 	/**
@@ -1055,8 +1057,9 @@ function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: Inlin
 	return rows.flatMap(row => wrap(row, width));
 }
 
-function listMarker(token: Tokens.List, index: number): string {
+function listMarker(r: Renderer, token: Tokens.List, index: number): string {
 	if (!token.ordered) return "- ";
+	if (r.options.sourceListNumbers) return `${Number.parseInt(token.items[index]!.raw, 10)}. `;
 	const start = token.start === "" ? 1 : token.start;
 	return `${start + index}. `;
 }
@@ -1064,7 +1067,7 @@ function listMarker(token: Tokens.List, index: number): string {
 function renderList(r: Renderer, token: Tokens.List, width: number, ctx: InlineContext): Row[] {
 	const out: Row[] = [];
 	token.items.forEach((item, index) => {
-		out.push(...renderListItem(r, item, listMarker(token, index), width, ctx));
+		out.push(...renderListItem(r, item, listMarker(r, token, index), width, ctx));
 	});
 	return out;
 }
@@ -1361,6 +1364,7 @@ function blockKey(width: number, options: MarkdownOptions, links: string): strin
 		options.mermaid ?? true,
 		options.codeFrame ?? false,
 		options.textStyle ?? "",
+		options.sourceListNumbers ?? false,
 		options.codeIndent ?? 2,
 		options.linkSchemes?.join(",") ?? "",
 		links,

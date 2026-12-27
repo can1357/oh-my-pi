@@ -141,6 +141,15 @@ describe("layout", () => {
 		expect(rows.filter(row => /^\d+\./.test(row))).toEqual(["1. First", "2. Second", "3. Third"]);
 	});
 
+	it("counts list numbers up from the first, or keeps the ones in the source", () => {
+		const source = "3. a\n17. b\n\n    5. deep\n    9. er\n\n18. c";
+		const numbers = (options: Partial<MarkdownOptions> = {}) =>
+			plainRows(renderMarkdownFrame(source, 40, { theme, ...options }).rows).map(row => row.trim());
+		expect(numbers()).toEqual(["3. a", "4. b", "5. deep", "6. er", "5. c"]);
+		expect(numbers({ sourceListNumbers: true })).toEqual(["3. a", "17. b", "5. deep", "9. er", "18. c"]);
+		expect(plain("1) a\n1) b", 40, { sourceListNumbers: true })).toEqual(["1. a", "1. b"]);
+	});
+
 	it("keeps list rows within the width when the marker fills the row", () => {
 		const rows = plain("123456789. x", 8);
 		expect(rows.every(row => visibleWidth(row) <= 8)).toBe(true);
