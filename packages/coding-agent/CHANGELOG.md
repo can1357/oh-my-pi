@@ -8,7 +8,7 @@
 
 ### Changed
 
-- The TODO HUD's collapsed state is a compact status line now — the stage the plan is on, the `closed/total` fraction (`closed` counts completed and abandoned alike), and that task — instead of a truncated preview of its task list. `/todo collapse` and `Alt+T` (`app.todo.toggle`) show the same state; `/todo expand` still shows every stage and task.
+- The TODO HUD's collapsed state is a compact status line now — the stage the plan is on, the `closed/total` fraction (`closed` counts completed and abandoned alike), and that task — instead of a truncated preview of its task list. `/todo collapse` and `Alt+T` (`app.todo.toggle`) show the same state; `/todo expand` still shows every stage and task. ([#24673](https://github.com/can1357/oh-my-pi/pull/24673) by [@B-A-M-N](https://github.com/B-A-M-N))
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
 - `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
@@ -54,7 +54,7 @@
 - Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
-- `app.todo.toggle` (`Alt+T`) expands and collapses the TODO HUD, the keyboard twin of `/todo expand` and `/todo collapse`
+- `app.todo.toggle` (`Alt+T`) expands and collapses the TODO HUD, the keyboard twin of `/todo expand` and `/todo collapse` ([#24673](https://github.com/can1357/oh-my-pi/pull/24673) by [@B-A-M-N](https://github.com/B-A-M-N))
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
