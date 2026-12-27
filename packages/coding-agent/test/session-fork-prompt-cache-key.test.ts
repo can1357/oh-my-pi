@@ -164,7 +164,7 @@ describe("provider prompt-cache key session affinity", () => {
 			expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(session.sessionId);
 			expect(requests.at(-1)).toMatchObject({
 				prompt_cache_key: root,
-				client_metadata: { session_id: session.sessionId },
+				client_metadata: { session_id: session.sessionId, thread_id: session.sessionId },
 			});
 			expect(requests.at(-1)?.previous_response_id).toBeUndefined();
 			const previous = `resp_${requests.length}`;
@@ -181,6 +181,7 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(handshakes).toHaveLength(4);
 		expect(handshakes.at(-1)?.get("session-id")).toBe(root);
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(reopened.getSessionId());
+		expect(handshakes.at(-1)?.get("thread-id")).toBe(reopened.getSessionId());
 		await resumed.dispose();
 
 		const pinned = await kit.start({
@@ -193,6 +194,7 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(handshakes).toHaveLength(5);
 		expect(handshakes.at(-1)?.get("session-id")).toBe("pinned");
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe("pinned");
+		expect(handshakes.at(-1)?.get("thread-id")).toBe("pinned");
 		expect(requests.at(-1)?.prompt_cache_key).toBe(root);
 		await pinned.dispose();
 

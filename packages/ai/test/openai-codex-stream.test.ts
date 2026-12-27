@@ -2915,7 +2915,7 @@ describe("openai-codex streaming", () => {
 		await prewarmOpenAICodexResponses(model, options);
 		const prewarmHeaders = ws.headers() ?? {};
 		expect(prewarmHeaders["session-id"]).toBe("ws-reuse-session");
-		expect(prewarmHeaders["thread-id"]).toBeDefined();
+		expect(prewarmHeaders["thread-id"]).toBe("ws-reuse-session");
 		expect(prewarmHeaders["x-codex-window-id"]).toBeDefined();
 		expect(prewarmHeaders["x-codex-turn-metadata"]).toBeUndefined();
 		expect(prewarmHeaders["x-codex-installation-id"]).toBeUndefined();
@@ -3301,10 +3301,14 @@ describe("openai-codex streaming", () => {
 		const first = await runCodex(model, context, { ...options, parentSessionId: "parent" });
 		expect(first.stopReason).toBe("stop");
 		expect(ws.headers(0)?.["session-id"]).toBe("child");
-		expect(ws.headers(1)).toMatchObject({ "session-id": "parent", "x-client-request-id": "child" });
+		expect(ws.headers(1)).toMatchObject({
+			"session-id": "parent",
+			"thread-id": "child",
+			"x-client-request-id": "child",
+		});
 		expect(ws.requests[0]).toMatchObject({
 			prompt_cache_key: "shared-prefix",
-			client_metadata: { session_id: "child" },
+			client_metadata: { session_id: "child", thread_id: "child" },
 		});
 
 		// Dropping affinity must also replace an appendable connection; its response belongs to the old route.
