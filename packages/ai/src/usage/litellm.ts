@@ -116,8 +116,26 @@ async function fetchLiteLLMUsage(params: UsageFetchParams, ctx: UsageFetchContex
 		provider: params.provider,
 		fetchedAt: Date.now(),
 		limits,
-		metadata: { endpoint: baseUrl, ...(accountId ? { accountId } : {}), ...(email ? { email } : {}) },
+		metadata: {
+			endpoint: baseUrl,
+			...(accountId ? { accountId } : {}),
+			...(email ? { email } : {}),
+			...(keyInfo?.team_id === null ? { personalKey: true } : {}),
+		},
 	};
+}
+
+/**
+ * Budgets LiteLLM enforces on a request. By default it checks the user's own
+ * budget only for a key outside any team. `apply_user_budget_to_team_keys` is
+ * not visible to a client, so the user budget counts only for a key known to
+ * be personal. LiteLLM also waives budgets for a group that declares a zero
+ * price, but its model metadata cannot prove that, so every model counts.
+ */
+function litellmRequestLimits(report: UsageReport): UsageLimit[] {
+	if (report.metadata?.personalKey === true) return report.limits;
+	const userBudget = `${report.provider}:user:budget`;
+	return report.limits.filter(limit => limit.id !== userBudget);
 }
 
 /**
@@ -128,5 +146,6 @@ async function fetchLiteLLMUsage(params: UsageFetchParams, ctx: UsageFetchContex
 export const litellmUsageProvider: UsageProvider = {
 	id: "litellm",
 	usesRequestKey: true,
+	requestLimits: litellmRequestLimits,
 	fetchUsage: fetchLiteLLMUsage,
 };

@@ -89,6 +89,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- With `retry.usageAwareFallback` on, fallback chains no longer switch to a Bifrost or LiteLLM model whose gateway key is out of quota or inside its reserve after a request fails ([#20287](https://github.com/can1357/oh-my-pi/pull/20287) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 

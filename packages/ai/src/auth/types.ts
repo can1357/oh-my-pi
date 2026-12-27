@@ -465,8 +465,12 @@ export interface UsageLimitMarkResult {
 /** Combined model availability state across stored accounts. */
 export type ModelUsageHealthState = "healthy" | "reserve" | "depleted" | "unknown";
 
-/** Usage health of one stored credential for a model. */
+/** {@link ModelUsageAccountHealth.credentialId} of a static runtime/config/env key, which has no stored row. */
+export const STATIC_KEY_CREDENTIAL_ID = -1;
+
+/** Usage health of one credential for a model. */
 export interface ModelUsageAccountHealth {
+	/** Stored row id, or {@link STATIC_KEY_CREDENTIAL_ID} for a static key. */
 	credentialId: number;
 	credentialType: AuthCredential["type"];
 	/** True when this credential is currently sticky for options.sessionId. */
@@ -489,6 +493,12 @@ export interface ModelUsageHealthOptions {
 	baseUrl?: string;
 	reserveFraction: number;
 	signal?: AbortSignal;
+	/**
+	 * Evaluate only a static key whose own quota the usage adapter reads
+	 * (`usesRequestKey`); a stored account pool reads as unknown. Without it a
+	 * static key reads as unknown.
+	 */
+	requestKeyOnly?: boolean;
 }
 
 /** Options controlling model, base URL, cancellation, and forced OAuth refresh in KeysApi.get. */
@@ -1513,8 +1523,8 @@ export interface HealthApi {
 	 *
 	 * Pool aggregation is deliberately conservative: one healthy sibling makes
 	 * the model healthy, while any unknown sibling prevents a depleted/reserve
-	 * conclusion. Static runtime/config/env credentials return unknown because
-	 * they bypass the managed account pool.
+	 * conclusion. Static runtime/config/env credentials bypass the managed
+	 * account pool, so they return unknown unless `requestKeyOnly` asks for them.
 	 */
 	model(provider: Provider, options: ModelUsageHealthOptions): Promise<ModelUsageHealth>;
 	/**

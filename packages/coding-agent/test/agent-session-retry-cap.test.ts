@@ -1052,6 +1052,36 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
 	});
 
+	it("switches to a free model under usage-aware fallback while its provider's paid quota is spent", async () => {
+		const paid = "commandcode/claude-sonnet-5";
+		const free = "commandcode/recursive/flint-v1.1:free";
+		const storage = await isolatedStorage({ usageProviderResolver: () => undefined });
+		await storage.credentials.set("commandcode", [{ type: "api_key", key: "commandcode-key", source: "login" }]);
+		const { requested, waits } = await run({
+			model: paid,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: true,
+			replies: [
+				{ throw: "429 You have reached your 5-hour usage limit. retry-after-ms=240000" },
+				{ content: ["recovered on the free model"] },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [free] },
+				"retry.usageAwareFallback": true,
+			},
+		});
+
+		expect(requested).toEqual([paid, free]);
+		expect(Math.max(0, ...waits())).toBeLessThan(240_000);
+		// The account is blocked by the paid window, which does not bill the free model.
+		expect((await storage.health.model("commandcode", { modelId: free, reserveFraction: 0.1 })).state).toBe(
+			"depleted",
+		);
+	});
+
 	it.each([
 		{ maxRetries: 2, nextModel: GO_FLASH },
 		{ maxRetries: 0, nextModel: GPT55 },

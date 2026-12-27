@@ -119,6 +119,8 @@ export interface KnownUsageOptions {
 	baseUrl?: string;
 	signal?: AbortSignal;
 	waitForRefresh?: boolean;
+	/** Whether the last good report may answer after a later refresh failed. Defaults to true. */
+	retainLastGoodOnFailure?: boolean;
 }
 
 /** Dependencies for usage fetching and cache coordination; supplied by AuthStorage. */
@@ -657,7 +659,8 @@ export class UsageService implements UsageApi {
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
 				// The cooldown owns its reason. A subsequent process can explain a cached
 				// rejection without resolving the stored reference again for display.
-				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
+				// Kept as long as the report it outdates, so that a restart still sees the failure.
+				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown }, true);
 			}
 			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
 			return lastGood;
@@ -1045,7 +1048,7 @@ export class UsageService implements UsageApi {
 	}
 
 	/**
-	 * One stored credential's usage without waiting on a usage endpoint or the
+	 * One credential's usage without waiting on a usage endpoint or the
 	 * auth broker, minus limits whose window reset after it was fetched. Starts a
 	 * {@link report} (cached, coalesced, cooled down) and takes its answer when
 	 * that needs no I/O (a fresh cache entry, an in-process provider); otherwise
@@ -1062,6 +1065,7 @@ export class UsageService implements UsageApi {
 		if (providerPauseReason(provider) !== undefined) return null;
 		let lastKnown: () => UsageReport | null;
 		let refresh: Promise<UsageReport | null>;
+		let failureKey: string | undefined;
 		if (this.#storeCoversUsage(provider, credential)) {
 			lastKnown = () => this.#deps.store.knownUsageReport?.(provider, credential) ?? null;
 			refresh = this.#storeReport(provider, credential, options?.baseUrl);
@@ -1069,6 +1073,7 @@ export class UsageService implements UsageApi {
 			const request = await this.#localUsageRequest(provider, credential, options?.baseUrl);
 			if (!request) return null;
 			const cacheKey = this.#deps.cache.reportKey(request);
+			if (options?.retainLastGoodOnFailure === false) failureKey = this.#deps.cache.failureKey(cacheKey);
 			lastKnown = () => this.#deps.cache.lastGood(cacheKey);
 			refresh = this.#fetchUsageCached(request, { timeoutMs: this.requestTimeoutMs, background: true });
 		}
@@ -1090,6 +1095,11 @@ export class UsageService implements UsageApi {
 			report = await settledWithoutIo(pending, lastKnown);
 		}
 		if (!report) return null;
+		if (failureKey !== undefined) {
+			// No probe starts before a failure's cooldown ends, so a report fetched earlier than that predates the failure.
+			const failure = this.#deps.cache.getStale<number | null>(failureKey);
+			if (failure && failure.expiresAt > report.fetchedAt) return null;
+		}
 		const nowMs = Date.now();
 		const limits = report.limits.filter(limit => isCurrentUsageLimit(report, limit, nowMs));
 		return limits.length === report.limits.length ? report : { ...report, limits };

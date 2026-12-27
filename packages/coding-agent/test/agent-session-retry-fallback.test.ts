@@ -725,6 +725,200 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("walks past a gateway entry whose key is out of quota under usage-aware fallback", async () => {
+		const baseUrl = "https://litellm.example.net/v1";
+		const usageFetch = Object.assign(
+			async (input: string | URL | Request) =>
+				String(input) === "https://litellm.example.net/key/info"
+					? Response.json({ info: { spend: 50, max_budget: 50 } })
+					: new Response(null, { status: 404 }),
+			{ preconnect: fetch.preconnect },
+		);
+		using dir = TempDir.createSync("omp-fallback-gateway-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch });
+		try {
+			auth.keys.setRuntime("anthropic", "anthropic-test-key");
+			auth.keys.setRuntime("openai", "openai-test-key");
+			const config = await writeLitellmConfig(dir, "gateway-models.json", {
+				baseUrl,
+				apiKey: "sk-gateway",
+				models: [{ id: "gateway-model", contextWindow: 200_000, maxTokens: 32_000 }],
+			});
+			h.registry = new ModelRegistry(auth, config);
+			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
+			const { session, requested, events } = h.fallback({
+				chains: ["litellm/gateway-model", GPT4O],
+				settings: USAGE_AWARE,
+				respond: { [SONNET]: { throw: OVERLOADED_503 } },
+			});
+
+			await turn(session, "Recover past the gateway entry whose budget is spent");
+
+			// The walk itself skips the depleted entry: its only hop lands on the next one.
+			expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
+				`${SONNET} -> ${GPT4O}`,
+			]);
+			expect(requested).toEqual([SONNET, GPT4O]);
+			await session.dispose();
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("sends the turn on a gateway model whose key is out of quota, even under a fail-closed reserve policy", async () => {
+		const baseUrl = "https://litellm.example.net/v1";
+		const usageFetch = Object.assign(async () => Response.json({ info: { spend: 50, max_budget: 50 } }), {
+			preconnect: fetch.preconnect,
+		});
+		using dir = TempDir.createSync("omp-preflight-gateway-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch });
+		try {
+			const config = await writeLitellmConfig(dir, "gateway-models.json", {
+				baseUrl,
+				apiKey: "sk-gateway",
+				models: [{ id: "gateway-model", contextWindow: 200_000, maxTokens: 32_000 }],
+			});
+			h.registry = new ModelRegistry(auth, config);
+			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
+			const { session, requested } = h.fallback({
+				model: h.registry.find("litellm", "gateway-model"),
+				settings: FAIL_CLOSED,
+			});
+
+			await turn(session, "Use the configured gateway key");
+
+			expect(requested).toEqual(["litellm/gateway-model"]);
+			await session.dispose();
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("walks past a LiteLLM model priced at zero by the cost map once the key's budget is spent", async () => {
+		const baseUrl = "https://litellm.example.net/v1";
+		const zeroPrice = { input_cost_per_token: 0, output_cost_per_token: 0 };
+		const routes: Record<string, unknown> = {
+			"https://litellm.example.net/key/info": { info: { spend: 50, max_budget: 50 } },
+			"https://litellm.example.net/model_group/info": {
+				data: [
+					{
+						model_group: "local-llama",
+						mode: "chat",
+						max_input_tokens: 200_000,
+						max_output_tokens: 32_000,
+						...zeroPrice,
+					},
+				],
+			},
+			// No declared price: LiteLLM still checks the budget.
+			"https://litellm.example.net/model/info": {
+				data: [{ model_name: "local-llama", model_info: { ...zeroPrice, pricing_overrides: [] } }],
+			},
+		};
+		const gatewayFetch = Object.assign(
+			async (input: string | URL | Request) => {
+				const body = routes[input instanceof Request ? input.url : String(input)];
+				return body ? Response.json(body) : new Response(null, { status: 404 });
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		using dir = TempDir.createSync("omp-fallback-gateway-zero-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch: gatewayFetch });
+		try {
+			auth.keys.setRuntime("anthropic", "anthropic-test-key");
+			auth.keys.setRuntime("openai", "openai-test-key");
+			const config = await writeLitellmConfig(dir, "gateway-models.json", {
+				baseUrl,
+				apiKey: "sk-gateway",
+				discovery: { type: "litellm" },
+			});
+			h.registry = new ModelRegistry(auth, config, { fetch: gatewayFetch });
+			await h.registry.refreshProvider("litellm", "online");
+			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
+			const { session, requested } = h.fallback({
+				chains: ["litellm/local-llama", GPT4O],
+				settings: USAGE_AWARE,
+				respond: { [SONNET]: { throw: OVERLOADED_503 } },
+			});
+
+			await turn(session, "Recover past the zero-priced gateway model");
+
+			expect(h.registry.find("litellm", "local-llama")).toBeDefined();
+			expect(requested).toEqual([SONNET, GPT4O]);
+			await session.dispose();
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("walks a fallback chain without probing usage when usage-aware fallback is off", async () => {
+		const usageHealth = vi
+			.spyOn(h.registry.authStorage.health, "model")
+			.mockResolvedValue({ state: "depleted", accounts: [] });
+		const { session, requested } = h.fallback({
+			chains: [MINI, GPT4O],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+
+		await turn(session, "Recover on the first chain entry");
+
+		expect(usageHealth).not.toHaveBeenCalled();
+		expect(requested).toEqual([SONNET, MINI]);
+	});
+
+	it("sends no fallback request when the retry is aborted while a chain entry's usage probe is pending", async () => {
+		const probeStarted = Promise.withResolvers<void>();
+		const probe = Promise.withResolvers<ModelUsageHealth>();
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (options.modelId !== "gpt-4o") return { state: "healthy", accounts: [] };
+			probeStarted.resolve();
+			return probe.promise;
+		});
+		const { session, requested } = h.fallback({
+			chains: [GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+
+		const run = session.prompt("Cancel the retry while the fallback's usage loads");
+		try {
+			await withTimeout(probeStarted.promise, 2_000, "fallback usage probe did not start");
+			session.abortRetry();
+			probe.resolve({ state: "unknown", accounts: [] });
+			await withTimeout(session.waitForIdle(), 2_000, "cancelled retry did not settle");
+			await run;
+		} finally {
+			probe.resolve({ state: "unknown", accounts: [] });
+		}
+
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+	});
+
+	it("neither probes nor switches to a chain entry when the retry was cancelled before the walk", async () => {
+		const checks = depleteUsageOf(h, "gpt-4o-mini");
+		const { session, requested, events } = h.fallback({
+			chains: [MINI, GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+		// The failed model's cooldown is recorded after the saga opens and before the walk: no wait is armed there.
+		const suppress = h.registry.suppressSelector.bind(h.registry);
+		vi.spyOn(h.registry, "suppressSelector").mockImplementation((selector, untilMs) => {
+			suppress(selector, untilMs);
+			session.abortRetry();
+		});
+
+		await turn(session, "Cancel the retry before its fallback walk");
+
+		expect(checks).not.toContain("gpt-4o-mini");
+		expect(checks).not.toContain("gpt-4o");
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(events("auto_retry_end").map(event => event.finalError)).toEqual(["Retry cancelled"]);
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+	});
+
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");
 		const opus = "anthropic/claude-opus-5-5";

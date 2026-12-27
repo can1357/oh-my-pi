@@ -510,6 +510,12 @@ export interface UsageProvider {
 	 * auth cascade) instead of every stored credential.
 	 */
 	usesRequestKey?: boolean;
+	/**
+	 * For a `usesRequestKey` adapter: the limits of `report` that can refuse a
+	 * request for `modelId`. Read only for the health of a static key, never to
+	 * rank or block stored credentials. Defaults to every limit.
+	 */
+	requestLimits?(report: UsageReport, modelId?: string): UsageLimit[];
 }
 
 /** Request context used when ranking usage for a specific model. */
