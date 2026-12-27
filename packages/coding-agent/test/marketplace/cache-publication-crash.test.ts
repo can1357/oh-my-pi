@@ -2,6 +2,10 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	getInstalledPlugin,
+	readInstalledPluginsRegistry,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import {
 	control,
@@ -14,6 +18,7 @@ import {
 	newCommand,
 	oldCommand,
 	plugin,
+	pluginId,
 	type Publication,
 	type PublicationPhase,
 	version,
@@ -53,7 +58,7 @@ function spawnWorker(
 	arm: string,
 	mode: Mode,
 	receipt: string,
-	writer?: { installedPath: string; phase: PublicationPhase; ipc: (message: unknown) => void },
+	writer?: { phase: PublicationPhase; ipc: (message: unknown) => void },
 ) {
 	const { home, project } = fixturePaths(arm);
 	const env = {
@@ -75,7 +80,6 @@ function spawnWorker(
 			mode,
 			arm,
 			receipt,
-			writer?.installedPath ?? "",
 			writer?.phase ?? "",
 		],
 		{
@@ -152,7 +156,7 @@ function isPublication(message: unknown): message is Publication {
 		"pid" in message &&
 		typeof message.pid === "number" &&
 		"kind" in message &&
-		(message.kind === "legacy" || message.kind === "generation") &&
+		(message.kind === "retire" || message.kind === "publish") &&
 		"phase" in message &&
 		(message.phase === "before" || message.phase === "after") &&
 		"from" in message &&
@@ -169,9 +173,6 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 	const { plugins, catalog } = fixturePaths(arm);
 	const registry = path.join(plugins, "installed_plugins.json");
 	const before = await Bun.file(registry).text();
-	const initial: { plugins: Record<string, { installPath: string }[]> } = JSON.parse(before);
-	const installedPath = initial.plugins[`${plugin}@${marketplace}`]?.[0]?.installPath;
-	if (!installedPath) throw new Error("The previous install was not registered");
 	const link = path.join(plugins, "node_modules", plugin);
 	const oldLink = await fs.readlink(link);
 	await Bun.write(path.join(catalog, "plugins", plugin, "extension.ts"), extensionSource(newCommand));
@@ -179,7 +180,7 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 	const phase = outcome === "kill-before" ? "before" : "after";
 	const ready = Promise.withResolvers<unknown>();
 	const writerReceipt = path.join(arm, "writer.json");
-	const process = spawnWorker(arm, "replace", writerReceipt, { installedPath, phase, ipc: ready.resolve });
+	const process = spawnWorker(arm, "replace", writerReceipt, { phase, ipc: ready.resolve });
 	let publication: Publication;
 	try {
 		const event = await Promise.race([
@@ -212,8 +213,7 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 		await process.close();
 	}
 	const commands = await loadedCommands(arm, "fresh-after.json");
-	const registered: typeof initial = await Bun.file(registry).json();
-	const registeredPath = registered.plugins[`${plugin}@${marketplace}`]?.[0]?.installPath;
+	const registeredPath = getInstalledPlugin(await readInstalledPluginsRegistry(registry), pluginId)?.[0]?.installPath;
 	if (!registeredPath) throw new Error("The reinstall lost the registry entry");
 	let registryCopy: string | null = null;
 	try {

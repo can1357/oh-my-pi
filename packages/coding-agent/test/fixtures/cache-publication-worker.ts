@@ -1,14 +1,26 @@
+import { spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { discoverAndLoadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/manager";
+import {
+	getInstalledPlugin,
+	getInstalledPluginsRegistryPath,
+	getMarketplacesCacheDir,
+	getMarketplacesRegistryPath,
+	getPluginsCacheDir,
+	readInstalledPluginsRegistry,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
+import { buildPluginId } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/types";
+import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
 import { getPluginsDir } from "@oh-my-pi/pi-utils/dirs";
 
 export const marketplace = "race-market";
 export const plugin = "race-plugin";
+export const pluginId = buildPluginId(plugin, marketplace);
 export const control = "control-plugin";
 export const version = "1.0.0";
-export const logicalKey = `${marketplace}___${plugin}___${version}`;
 export const oldCommand = "cache-probe-old";
 export const newCommand = "cache-probe-new";
 export const controlCommand = "cache-probe-working-control";
@@ -23,8 +35,12 @@ export interface LoadReceipt {
 	extensions: { path: string; commands: string[] }[];
 }
 
+/**
+ * The first rename inside the plugin cache that a reinstall makes. `retire` moves the registered copy
+ * away, as an in-place replacement does; `publish` moves the complete replacement to a cache path.
+ */
 export interface Publication {
-	kind: "legacy" | "generation";
+	kind: "retire" | "publish";
 	phase: PublicationPhase;
 	pid: number;
 	from: string;
@@ -54,6 +70,16 @@ export function fixturePaths(arm: string) {
 	};
 }
 
+/** True when `dir` is a plugin copy whose extension registers `command`. */
+async function holdsExtension(dir: string, command: string): Promise<boolean> {
+	try {
+		return (await Bun.file(path.join(dir, "extension.ts")).text()) === extensionSource(command);
+	} catch (error) {
+		if (isEnoent(error) || hasFsCode(error, "ENOTDIR")) return false;
+		throw error;
+	}
+}
+
 async function pauseAtPublication(boundary: Publication): Promise<void> {
 	if (!process.send) throw new Error("The publication writer has no supervisor IPC channel");
 	const released = Promise.withResolvers<void>();
@@ -74,7 +100,7 @@ async function pauseAtPublication(boundary: Publication): Promise<void> {
 }
 
 async function runWorker(): Promise<void> {
-	const [mode, arm, reportPath, installedPath, phase] = process.argv.slice(3);
+	const [mode, arm, reportPath, phase] = process.argv.slice(3);
 	if ((mode !== "seed" && mode !== "read" && mode !== "replace") || !arm || !reportPath) {
 		throw new Error("Expected a fixture mode, private arm directory, and receipt path");
 	}
@@ -85,8 +111,7 @@ async function runWorker(): Promise<void> {
 	if (getPluginsDir() !== plugins) throw new Error(`Unexpected plugin root: ${getPluginsDir()}`);
 
 	if (mode === "read") {
-		// Keep extension discovery out of the seed and writer processes.
-		const { discoverAndLoadExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/loader");
+		// Discovery alone, as a fresh session runs it: this process constructs no marketplace manager.
 		const { extensions, errors } = await discoverAndLoadExtensions([], project);
 		const receipt: LoadReceipt = {
 			pid: process.pid,
@@ -97,10 +122,6 @@ async function runWorker(): Promise<void> {
 		return;
 	}
 
-	// The reader discovers the installed extension without loading the marketplace writer.
-	const { MarketplaceManager } = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/manager");
-	const { getInstalledPluginsRegistryPath, getMarketplacesCacheDir, getMarketplacesRegistryPath, getPluginsCacheDir } =
-		await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry");
 	const dirs = {
 		marketplacesRegistryPath: getMarketplacesRegistryPath(),
 		installedRegistryPath: getInstalledPluginsRegistryPath(),
@@ -122,17 +143,17 @@ async function runWorker(): Promise<void> {
 	}
 
 	const cache = dirs.pluginsCacheDir;
-	const logical = path.join(cache, logicalKey);
-	if (
-		!installedPath ||
-		path.dirname(installedPath) !== cache ||
-		(installedPath !== logical && !installedPath.startsWith(`${logical}@`))
-	) {
-		throw new Error("No existing install from this fixture was supplied to the writer");
+	const registeredPaths = async () =>
+		(getInstalledPlugin(await readInstalledPluginsRegistry(dirs.installedRegistryPath), pluginId) ?? []).map(
+			entry => entry.installPath,
+		);
+	// The seed's registration names the copy this reinstall replaces.
+	const seeded = await registeredPaths();
+	const installedPath = seeded[0];
+	if (seeded.length !== 1 || !installedPath || path.dirname(installedPath) !== cache) {
+		throw new Error(`The seeded registration does not name one plugin cache copy: ${JSON.stringify(seeded)}`);
 	}
 	if (phase !== "before" && phase !== "after") throw new Error("Expected a publication barrier phase");
-	// Only the writer loads the test spy; seed and discovery run without instrumentation.
-	const { spyOn } = await import("bun:test");
 	const runtimeLink = path.join(plugins, "node_modules", plugin);
 	const receipt: WriteReceipt = {
 		pid: process.pid,
@@ -151,14 +172,7 @@ async function runWorker(): Promise<void> {
 	const observeRemoval = async (operation: Mutation, file: unknown, perform: () => Promise<void>) => {
 		if (file !== installedPath && file !== runtimeLink) return perform();
 		const runtimeTarget = await readRuntimeTarget();
-		let registryStillReferences = false;
-		if (file === installedPath) {
-			const registry: { plugins: Record<string, { installPath: string }[]> } = await Bun.file(
-				dirs.installedRegistryPath,
-			).json();
-			registryStillReferences =
-				registry.plugins[`${plugin}@${marketplace}`]?.some(entry => entry.installPath === installedPath) ?? false;
-		}
+		const registryStillReferences = file === installedPath && (await registeredPaths()).includes(installedPath);
 		await perform();
 		if (file === installedPath && (registryStillReferences || runtimeTarget === installedPath)) {
 			receipt.referencedCacheRemovals.push({
@@ -171,6 +185,8 @@ async function runWorker(): Promise<void> {
 			receipt.runtimeLinkGaps.push(operation);
 		}
 	};
+	// Every mode loads bun:test, which `bun run` allows; only this writer installs spies, so the seed and
+	// discovery processes run uninstrumented.
 	const rename = fs.rename;
 	const rm = fs.rm;
 	const unlink = fs.unlink;
@@ -189,30 +205,22 @@ async function runWorker(): Promise<void> {
 			path.dirname(from) === cache &&
 			path.dirname(to) === cache
 		) {
-			const previousPrefix = `${installedPath}.previous-`;
-			const generationPrefix = `${logical}@`;
+			// Recognize the publication by what moves, not by the cache's names for its copies.
 			let kind: Publication["kind"] | undefined;
-			if (from === installedPath && to.startsWith(previousPrefix)) {
-				kind = "legacy";
-			} else if (
-				from !== installedPath &&
-				to !== installedPath &&
-				to.startsWith(generationPrefix) &&
-				to.length > generationPrefix.length
-			) {
-				kind = "generation";
-			}
+			if (from === installedPath) kind = "retire";
+			else if (await holdsExtension(from, newCommand)) kind = "publish";
 			if (kind) {
 				if (phase === "before") {
-					// The legacy first rename moves the old tree, not the already prepared copy.
-					const staging = kind === "legacy" ? `${installedPath}.staging-${to.slice(previousPrefix.length)}` : from;
-					if ((await Bun.file(path.join(staging, "extension.ts")).text()) !== extensionSource(newCommand)) {
-						throw new Error("The replacement must be complete before the first cache rename");
+					// A retire moves the old copy, so look for the prepared replacement anywhere in the cache.
+					let prepared = false;
+					for (const entry of await fs.readdir(cache)) {
+						if (await holdsExtension(path.join(cache, entry), newCommand)) prepared = true;
 					}
+					if (!prepared) throw new Error("The replacement must be complete before the first cache rename");
 				} else {
 					await observeRemoval("rename", from, () => rename(from, to));
-					const command = kind === "legacy" ? oldCommand : newCommand;
-					if ((await Bun.file(path.join(to, "extension.ts")).text()) !== extensionSource(command)) {
+					const command = kind === "retire" ? oldCommand : newCommand;
+					if (!(await holdsExtension(to, command))) {
 						throw new Error(`Matched ${kind} rename did not carry the complete expected fixture`);
 					}
 				}
