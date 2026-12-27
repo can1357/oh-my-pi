@@ -220,15 +220,9 @@ pub fn read_zsh_script(
 	env: &[(BString, BString)],
 ) -> Result<(BString, Vec<u8>), ScriptError> {
 	let usable = |p: &[u8]| fs::metadata(os_path(p)).is_ok_and(|m| !m.is_dir());
-	let pathscript = args
-		.zsh_options
-		.iter()
-		.rev()
-		.find(|(opt, _)| *opt == ZshOpt::Pathscript)
-		.map_or(args.mode != ModeId::Zsh, |&(_, on)| on);
 	let path = if usable(script) {
 		Some(BString::from(script))
-	} else if pathscript && !script.contains(&b'/') {
+	} else if args.pathscript() && !script.contains(&b'/') {
 		search_path(env, Platform::current()).find_map(|dir| {
 			let mut cand = BString::from(dir);
 			cand.push(b'/');

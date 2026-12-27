@@ -582,13 +582,18 @@ export interface OpenAICompat {
 	 * keywords) for Gemini models behind an OpenAI-compatible host (GitHub
 	 * Copilot), which 400s on JSON Schema `type` arrays.
 	 *
+	 * `"typed-root"` declares `type: "object"` on a root that omits it (a bare
+	 * `anyOf` of objects) and sends that tool non-strict, because Stencil's DeepSeek
+	 * route 400s with `schema must be a JSON Schema of 'type: "object"'` (issue #24278).
+	 * Chat completions only. xAI must not use it: it rejects a typed root union.
+	 *
 	 * Default: auto-detected — `"moonshot-mfjs"` on Moonshot native hosts
 	 * (api.moonshot.ai / api.kimi.com) and Kimi-family model ids on any host,
 	 * since proxies (OpenRouter, custom gateways) forward schemas to Moonshot
 	 * verbatim; `"grammar"` on local OpenAI-compatible backends. Set `"none"`
 	 * to opt a host out.
 	 */
-	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "none";
+	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "typed-root" | "none";
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected
