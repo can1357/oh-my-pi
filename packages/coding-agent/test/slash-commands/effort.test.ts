@@ -17,7 +17,14 @@ import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-com
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
-function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}) {
+function harness(
+	options: {
+		reasoning?: boolean;
+		efforts?: readonly Effort[];
+		effortMap?: Partial<Record<Effort, string>>;
+		ceiling?: Effort;
+	} = {},
+) {
 	const outputs: string[] = [];
 	const events: string[] = [];
 	let configured: ConfiguredThinkingLevel | undefined;
@@ -26,7 +33,10 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		provider: "test",
 		id: "test-model",
 		reasoning: options.reasoning ?? true,
-		thinking: { efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High] },
+		thinking: {
+			efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High],
+			...(options.effortMap ? { effortMap: options.effortMap } : {}),
+		},
 	} as unknown as Model;
 	// Real ModelControls: the selector list under test is the production one.
 	const controls = new ModelControls(
@@ -134,6 +144,19 @@ describe("/effort slash command", () => {
 			ThinkingLevel.Medium,
 			ThinkingLevel.High,
 		]);
+	});
+
+	it("resolves an effort alias to its served tier", async () => {
+		const h = harness({
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.Max },
+		});
+		await h.run("xhigh");
+		expect(h.level()).toBe(Effort.Max);
+		expect(h.outputs[0]).toContain("set to max");
+		await h.run("medium");
+		expect(h.level()).toBe(Effort.High);
+		expect(h.outputs[1]).toContain("set to high");
 	});
 
 	it("reports the configured level and selectable levels, and sets a supported level as current", async () => {

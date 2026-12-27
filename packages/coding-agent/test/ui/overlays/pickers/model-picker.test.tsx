@@ -18,6 +18,34 @@ function registry(models: Model[], refresh: () => Promise<boolean>): ModelPicker
 	};
 }
 
+test("agent picker resolves an effort alias to the served max tier", () => {
+	const aliased = getBundledModel("refuseless", "deepseek-v4.1-flash-fast")!;
+	const picked: unknown[] = [];
+	const catalogue = registry([aliased], async () => false);
+	const settings = source({}, []);
+	const term = mountOverlay(() => (
+		<ModelPicker
+			source={settings}
+			registry={catalogue}
+			scopedModels={[{ model: aliased }]}
+			options={{ agentTargets: 2 }}
+			callbacks={{
+				onPick: (_model, selector, meta) => picked.push([selector, meta]),
+				onCancel: () => {},
+			}}
+		/>
+	));
+	try {
+		term.type("deepseek-v4.1-flash-fast:xhigh");
+		term.press("enter");
+		expect(picked).toEqual([
+			["refuseless/deepseek-v4.1-flash-fast", { thinkingLevel: Effort.Max }],
+		]);
+	} finally {
+		term.dispose();
+	}
+});
+
 test("agent picker keeps suffix queries searchable and applies both modifiers with literal-id precedence", () => {
 	const opus = getBundledModel("anthropic", "claude-opus-4-5")!;
 	const literal = model("demo", "demo:high");

@@ -79,16 +79,32 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return undefined;
 	}
 
-	const levels = getSupportedEfforts(model);
-	if (levels.includes(requested)) {
-		return requested;
-	}
+	const served = resolveServedEffortForModel(model, requested);
+	if (served !== undefined) return served;
 
 	if (requested === Effort.Persistent) {
+		const levels = getSupportedEfforts(model);
 		const fallback = model.thinking?.defaultLevel;
 		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
 	}
 
+	return resolveEffortCeilingForModel(model, requested) ?? minimumSupportedEffort(model);
+}
+
+/**
+ * Returns the served effort `requested` maps to: itself when the model serves
+ * it, or its explicit effort alias when `requested` is unserved and the alias
+ * targets a served tier. Unlike {@link clampThinkingLevelForModel}, unsupported
+ * levels return undefined instead of stepping down or rounding to the floor.
+ */
+export function resolveServedEffortForModel<TApi extends Api>(
+	model: ApiModel<TApi> | undefined,
+	requested: Effort | undefined,
+): Effort | undefined {
+	if (!model?.reasoning || requested === undefined) return undefined;
+	const levels = getSupportedEfforts(model);
+	if (levels.includes(requested)) return requested;
+	if (requested === Effort.Persistent) return undefined;
 	const effortMap = model.thinking?.effortMap;
 	const aliased = effortMap?.[requested] as Effort | undefined;
 	if (
@@ -99,21 +115,38 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 	) {
 		return aliased;
 	}
+	return undefined;
+}
 
-	const requestedIndex = STANDARD_EFFORTS.indexOf(requested);
-	if (requestedIndex === -1) {
-		return undefined;
-	}
-
-	let clamped: Effort | undefined;
+/**
+ * Maps an effort ceiling onto `model`'s supported ladder for clamping bounds.
+ * A served ceiling stays; an unserved ceiling follows an explicit effort alias
+ * to its served tier (even when that tier sits above it canonically), otherwise
+ * it steps down to the highest supported tier at or below it. A Persistent
+ * ceiling allows the model's highest standard tier when Persistent is not
+ * served. Unlike {@link clampThinkingLevelForModel}, absence of any qualifying
+ * tier returns undefined instead of rounding up to the model's floor, so a
+ * ceiling below the floor stays unhonorable.
+ */
+export function resolveEffortCeilingForModel<TApi extends Api>(
+	model: ApiModel<TApi>,
+	ceiling: Effort,
+): Effort | undefined {
+	if (!model.reasoning) return undefined;
+	const levels = getSupportedEfforts(model);
+	if (levels.length === 0) return undefined;
+	if (levels.includes(ceiling)) return ceiling;
+	if (ceiling === Effort.Persistent) return levels.findLast(level => level !== Effort.Persistent);
+	const aliased = resolveServedEffortForModel(model, ceiling);
+	if (aliased !== undefined) return aliased;
+	const ceilingIndex = STANDARD_EFFORTS.indexOf(ceiling);
+	if (ceilingIndex === -1) return undefined;
+	let resolved: Effort | undefined;
 	for (const effort of levels) {
-		if (effort === Effort.Persistent || STANDARD_EFFORTS.indexOf(effort) > requestedIndex) {
-			break;
-		}
-		clamped = effort;
+		if (effort === Effort.Persistent || STANDARD_EFFORTS.indexOf(effort) > ceilingIndex) break;
+		resolved = effort;
 	}
-
-	return clamped ?? minimumSupportedEffort(model);
+	return resolved;
 }
 
 export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, effort: Effort): Effort {
