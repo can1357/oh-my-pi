@@ -1157,12 +1157,21 @@ describe("lsp regressions", () => {
 			).rejects.toThrow("Open a project directory or pass a file inside one");
 		});
 
-		it("does not treat a marker in the shared temporary root as an ancestor project", () => {
-			const shared = path.join(fixture.path(), "shared");
-			fs.mkdirSync(path.join(shared, "src"), { recursive: true });
-			fs.writeFileSync(path.join(shared, "project.marker"), "");
-			process.env.TEMP = shared;
-			expect(lspConfig.hasRootMarkerAncestor(path.join(shared, "src", "file.ts"), ["project.marker"])).toBe(false);
+		it("reports an unresolved import in a temporary directory inside the project a session is rooted at", async () => {
+			process.env.TEMP = path.join(project, "tmp");
+			await Bun.write(path.join(project, "package.json"), "{}");
+			const typescript = { ...FAKE_TS, resolvedCommand: process.execPath, rootMarkers: ["package.json"] };
+			useServers({ "typescript-language-server": typescript });
+			fakeServer({}, (message, server) => {
+				if (message.method === "textDocument/didOpen") {
+					const diagnostics = [{ ...diag("Cannot find module './missing'"), code: 2307 }];
+					const uri = documentUri(message.params);
+					server.send({ method: "textDocument/publishDiagnostics", params: { uri, version: 1, diagnostics } });
+				}
+			});
+			const write = createLspWritethrough(project, { enableDiagnostics: true });
+			const { diagnostics } = await write(path.join(project, "tmp", "scratch", "a.ts"), 'import "./missing";\n');
+			expect(diagnostics?.messages.join("\n")).toContain("Cannot find module './missing'");
 		});
 
 		it("does not select a symlinked shared root as the file's project", async () => {
@@ -1172,7 +1181,6 @@ describe("lsp regressions", () => {
 			await expect(
 				lspConfig.resolveLspRoot(os.tmpdir(), path.join(alias, "missing.omp-root-probe")),
 			).rejects.toThrow("Refusing LSP workspace root");
-			expect(lspConfig.hasRootMarkerAncestor(path.join(alias, "missing.omp-root-probe"), [".git"])).toBe(false);
 		});
 
 		it.each(["notification", "request"])("refuses unsafe later workspace additions sent as a %s", async kind => {

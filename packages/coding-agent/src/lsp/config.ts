@@ -384,12 +384,7 @@ export async function resolveLspRoot(
  * Check whether any ancestor directory of a file is an LSP project root.
  */
 export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
-	if (markers.length === 0) return false;
-
-	for (const dir of lspProjectAncestors(path.dirname(path.resolve(filePath)))) {
-		if (hasRootMarkers(dir, markers)) return true;
-	}
-	return false;
+	return markers.length > 0 && nearestRootMarkerDir(path.resolve(filePath), markers) !== null;
 }
 
 // =============================================================================
