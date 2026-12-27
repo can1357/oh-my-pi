@@ -1826,7 +1826,7 @@ it("retains user-steer provenance while delivery is pending and restores it on a
 });
 
 it.each(["extension broker", "session-tools ACP gate"] as const)(
-	"steers a parallel %s approval while its journal flush is blocked",
+	"steers a parallel %s approval while its journal record waits for a slow disk",
 	async path => {
 		const broker = path === "extension broker";
 		const name = broker ? "read" : "delete";
@@ -1850,25 +1850,22 @@ it.each(["extension broker", "session-tools ACP gate"] as const)(
 				{ content: ["steer received"] },
 			],
 		});
-		// Both calls append their requested records before flushing; park the second flush.
-		const flushing = Promise.withResolvers<void>();
-		const releaseFlush = Promise.withResolvers<void>();
-		cleanups.push(releaseFlush.resolve);
-		const originalFlush = manager.flush.bind(manager);
-		let flushes = 0;
-		spyOn(manager, "flush").mockImplementation(async () => {
-			if (++flushes === 2) {
-				flushing.resolve();
-				await releaseFlush.promise;
-			}
-			return originalFlush();
+		// Both calls append their requested records before waiting for them; park the second wait.
+		const saving = Promise.withResolvers<void>();
+		const releaseSave = Promise.withResolvers<void>();
+		cleanups.push(releaseSave.resolve);
+		let waits = 0;
+		spyOn(manager, "pendingSaves").mockImplementation(() => {
+			if (approvalRecords(manager).length === 0 || ++waits !== 2) return undefined;
+			saving.resolve();
+			return releaseSave.promise;
 		});
 		const prompt = session!.prompt("use both files");
 		await dialogs.opened();
-		await withTimeout(flushing.promise, 3000, "second journal flush did not start");
+		await withTimeout(saving.promise, 3000, "second journal wait did not start");
 		await userSteer("stop now")();
 		loopSteering.abort();
-		releaseFlush.resolve();
+		releaseSave.resolve();
 		await withTimeout(prompt, 3000, "steer did not finish both tools");
 		expect(dialogs.ids()).toEqual([`${name}-one`]);
 		expect(dialogs.cancelled).toContain(`${name}-one`);

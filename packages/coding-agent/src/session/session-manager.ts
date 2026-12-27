@@ -74,6 +74,7 @@ import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
+	COMMITTED_HEAD_CUSTOM_TYPE,
 	type CompactionEntry,
 	type CredentialPinEntry,
 	CURRENT_SESSION_VERSION,
@@ -167,6 +168,8 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	settleBackgroundSessionWrites,
+	settleBackgroundSessionWritesIn,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -261,6 +264,8 @@ export async function copySessionArtifacts(
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
 			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+			// The transcripts of subagents and advisors lie in it.
+			settleBackgroundSessionWritesIn(sourceArtifactsDir);
 			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
 				recursive: true,
 				force: false,
@@ -298,6 +303,8 @@ async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: 
 		await fs.promises.rename(from, to);
 		return;
 	}
+	// The entry may be a transcript: a line queued since the merge began must not miss the copy.
+	settleBackgroundSessionWrites(from);
 	try {
 		await fs.promises.link(from, to);
 	} catch (err) {
@@ -412,6 +419,8 @@ async function mergeDirectoryInto(
  * space cannot both be.
  */
 async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
+	// The transcripts of subagents and advisors lie in it.
+	settleBackgroundSessionWritesIn(source);
 	try {
 		await fs.promises.rename(source, destination);
 		return "renamed";
@@ -693,6 +702,8 @@ export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
 	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
+	/** Ids of the `committed-head` entries another one names in `withdraws`, on any branch. */
+	#withdrawnHeads = new Set<string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
@@ -732,6 +743,7 @@ export class SessionEntryIndex {
 		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
+		this.#withdrawnHeads.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
@@ -783,6 +795,13 @@ export class SessionEntryIndex {
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
 			else this.#labels.delete(entry.targetId);
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === COMMITTED_HEAD_CUSTOM_TYPE &&
+			isRecord(entry.data) &&
+			typeof entry.data.withdraws === "string"
+		) {
+			this.#withdrawnHeads.add(entry.data.withdraws);
 		}
 
 		const usage = entryUsage(entry);
@@ -810,6 +829,10 @@ export class SessionEntryIndex {
 
 	get(id: string): SessionEntry | undefined {
 		return this.#entriesById.get(id);
+	}
+
+	isWithdrawnHead(id: string): boolean {
+		return this.#withdrawnHeads.has(id);
 	}
 
 	/**
@@ -1420,12 +1443,14 @@ export class SessionManager {
 	);
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
 	#entriesReleased = false;
-	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
+	/** Serializes async disk work (flush/close/atomic rewrite). Appends bypass it: they are synchronous, or queued by the writer. */
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
+	/** The newest title change until its entry is saved or its failure was reported; never rejects. */
+	#titleSave: Promise<void> | undefined;
 	/** Observer notifications withheld until their entries are proven durable. */
 	#pendingDurabilityNotifications: SessionEntry[] = [];
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
@@ -1908,6 +1933,8 @@ export class SessionManager {
 		const scheduled = this.#diskTail
 			.catch(() => undefined)
 			.then(async () => {
+				// A queued append that fails reports before the checks below, as an in-body one had.
+				this.#settleAppends();
 				if (!options.ignoreEpoch && epoch !== this.#diskEpoch) return;
 				if (this.#diskFailure && !options.ignorePriorError) throw this.#diskFailure;
 				await work();
@@ -1942,12 +1969,28 @@ export class SessionManager {
 				{ ignorePriorError: true, ignoreEpoch: true },
 			);
 		} finally {
+			// An entry recorded during the drain opened a writer of its own.
+			this.#settleAppends();
 			this.#writer = undefined;
 			this.#diskTail = Promise.resolve();
 		}
 	}
 
+	/**
+	 * Finish the appends still queued (`SessionStorageWriter.appendQueued`) before this returns. Everything that
+	 * reads, replaces or leaves the session file, or reads its recorded size, calls this first and so finds what
+	 * in-body appends would have left. It blocks as long as the disk does, as those appends would have.
+	 */
+	#settleAppends(): void {
+		try {
+			this.#writer?.flushSync?.();
+		} catch {
+			// The append that failed reported it (`#appendFinished`).
+		}
+	}
+
 	#closeWriterEventually(): void {
+		this.#settleAppends();
 		const writer = this.#writer;
 		this.#writer = undefined;
 		if (writer) {
@@ -1958,6 +2001,7 @@ export class SessionManager {
 	}
 
 	async #closeWriterHandle(): Promise<void> {
+		this.#settleAppends();
 		const writer = this.#writer;
 		if (!writer) return;
 		this.#writer = undefined;
@@ -2002,6 +2046,7 @@ export class SessionManager {
 			return;
 		}
 		if (!this.#persist || !this.#sessionFile) return;
+		this.#settleAppends();
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
 		this.#diskEpoch++;
@@ -2265,6 +2310,10 @@ export class SessionManager {
 	#rewriteSynchronously(): void {
 		if (this.#released) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
+		const epoch = this.#diskEpoch;
+		this.#settleAppends();
+		// One of them failed, and `#appendFinished` rewrote the file already.
+		if (this.#diskEpoch !== epoch) return;
 		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
 		if (!targetPath) return;
 
@@ -2358,13 +2407,16 @@ export class SessionManager {
 	 * cannot open a fresh writer that the pending replacement would then detach
 	 * from the current JSONL path. A `commitGuard` also prevents a superseding
 	 * synchronous rewrite from being overwritten by the stale body serialized
-	 * before it ran.
+	 * before it ran. Returns whether this call published the body.
 	 */
-	async #rewriteAtomically(): Promise<void> {
-		if (!this.#persist || !this.#sessionFile) return;
-		if (this.#released) return;
+	async #rewriteAtomically(): Promise<boolean> {
+		if (!this.#persist || !this.#sessionFile) return false;
+		if (this.#released) return false;
 
+		// Before the epoch is read: one that fails can raise it, and the task below would then skip without its error.
+		this.#settleAppends();
 		const startEpoch = this.#diskEpoch;
+		let published = false;
 		await this.#scheduleDiskWork(
 			async () => {
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
@@ -2372,10 +2424,12 @@ export class SessionManager {
 					this.#materializeBreadcrumb();
 					this.#rewriteRequired = false;
 					this.#hasTitleSlot = true;
+					published = true;
 				}
 			},
 			{ epoch: startEpoch },
 		);
+		return published;
 	}
 
 	/**
@@ -2530,8 +2584,8 @@ export class SessionManager {
 		}
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
-		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// message or someone forces creation, as the first model request does, so
+		// sessions that never ask a model never create a file.
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
@@ -2546,8 +2600,14 @@ export class SessionManager {
 			!isDraftOnlyMetadataEntry(entry) &&
 			this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
 		) {
+			const epoch = this.#diskEpoch;
 			try {
-				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile(entry));
+				this.#storage.withSessionFileLockSync(this.#sessionFile, () => {
+					// Taking the lock finished the queued appends. One that failed may have rewritten the file, this entry included.
+					if (this.#diskEpoch !== epoch && this.#fileIsCurrent) return;
+					this.#appendToCurrentSessionFile(entry);
+					this.#settleAppends();
+				});
 			} catch (err) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
@@ -2613,6 +2673,7 @@ export class SessionManager {
 			const writer = this.#appendWriter();
 			let text = "";
 			for (const entry of entries) text += this.#lineFor(entry);
+			if (writer.appendQueued?.(text, error => this.#appendFinished(writer, text, error))) return;
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
 				writer.appendSync(text);
 				this.#recordDurableAppend(text);
@@ -2633,18 +2694,34 @@ export class SessionManager {
 					});
 			}
 		} catch (err) {
-			this.#fileIsCurrent = false;
-			this.#rewriteRequired = true;
-			if (err instanceof SessionFileMissingError) {
-				// Deleted from outside while open. Republish every entry now: waiting
-				// for the next write would leave this one only in memory if the
-				// session ends first.
-				logger.warn("Session file was deleted while open; rewriting it", { sessionFile: err.path });
-				this.#rewriteSynchronously();
-				return;
-			}
-			this.#noteDiskFailure(err);
+			this.#appendFailed(err);
 		}
+	}
+
+	/** A queued append reported, possibly from inside {@link #settleAppends}. */
+	#appendFinished(writer: SessionStorageWriter, text: string, error: Error | undefined): void {
+		if (!error) {
+			this.#recordDurableAppend(text);
+			return;
+		}
+		const othersWaited = writer.dropQueued?.() ?? false;
+		this.#appendFailed(error);
+		// An in-body append would have left a later entry to try the full rewrite; those entries are recorded already.
+		if (othersWaited && !(error instanceof SessionFileMissingError)) this.#rewriteSynchronously();
+	}
+
+	#appendFailed(err: unknown): void {
+		this.#fileIsCurrent = false;
+		this.#rewriteRequired = true;
+		if (err instanceof SessionFileMissingError) {
+			// Deleted from outside while open. Republish every entry now: waiting
+			// for the next write would leave this one only in memory if the
+			// session ends first.
+			logger.warn("Session file was deleted while open; rewriting it", { sessionFile: err.path });
+			this.#rewriteSynchronously();
+			return;
+		}
+		this.#noteDiskFailure(err);
 	}
 
 	/**
@@ -2744,6 +2821,7 @@ export class SessionManager {
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
 	): string | undefined {
+		this.#settleAppends();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -2989,6 +3067,7 @@ export class SessionManager {
 	}
 
 	captureState(): SessionManagerStateSnapshot {
+		this.#settleAppends();
 		return {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
@@ -3227,6 +3306,7 @@ export class SessionManager {
 		// to the pre-move snapshot size, so capture the post-relocation size and
 		// reapply it — otherwise the final rewrite would compare a stale size and
 		// reject an otherwise successful rollback.
+		this.#settleAppends();
 		const relocatedDiskSize = this.#expectedDiskSize;
 		this.restoreState(snapshot);
 		// Persist the captured header so disk and memory agree after a fresh open.
@@ -3265,11 +3345,15 @@ export class SessionManager {
 			);
 		}
 
+		// Entries recorded while the target loaded belong to the previous file.
+		this.#settleAppends();
 		// A switch gives up the previous file only once the target has loaded with a valid header.
 		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 
+		// An entry recorded while the target loaded opened a writer on the previous file.
+		this.#closeWriterEventually();
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
@@ -3322,6 +3406,7 @@ export class SessionManager {
 			this.#fallbackRuntimeOnly = false;
 		}
 
+		this.#settleAppends();
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
@@ -3461,6 +3546,7 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		this.#settleAppends();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// The source file holds every entry already: copy its lines rather than serialize the history.
@@ -3656,6 +3742,8 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
+						// Another manager of this session may have queued a line since the drain.
+						settleBackgroundSessionWrites(oldSessionFile);
 						try {
 							await fs.promises.rename(oldSessionFile, newSessionFile);
 						} catch (error) {
@@ -3793,6 +3881,7 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#forceFileCreation = true;
+		this.#settleAppends();
 		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
 		await this.#rewriteAtomically();
 	}
@@ -3866,6 +3955,7 @@ export class SessionManager {
 		}
 
 		options?.assertCurrent?.();
+		this.#settleAppends();
 		const file = this.#sessionFile;
 		const appendStart = this.#expectedDiskSize;
 		const batch: AtomicEntryBatch = {
@@ -3886,7 +3976,10 @@ export class SessionManager {
 				batch.collecting = false;
 			}
 			if (batch.appendOnly) await this.flush();
-			else await this.#rewriteAtomically();
+			else {
+				// An entry recorded after the last pass read the journal, while the batch is still open, needs another.
+				while ((await this.#rewriteAtomically()) && this.#atomicRewriteDirty);
+			}
 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -3915,7 +4008,9 @@ export class SessionManager {
 						}
 					}
 				}
-				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				// As above: an entry can be recorded between the repair's last pass and the end of the batch.
+				do await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				while (this.#atomicRewriteDirty && !this.#released);
 			} catch (repairError) {
 				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 				this.#pendingDurabilityNotifications.push(...retainedNotifications);
@@ -3948,6 +4043,44 @@ export class SessionManager {
 		});
 	}
 
+	/**
+	 * Resolves once every entry recorded so far is in the store, or its failure was reported;
+	 * `undefined` when nothing can be pending. A store that defers its publishes (`defersSyncPublish`)
+	 * has only queued an entry when its append returns. A file store has written it, except for a title
+	 * change, for an entry its writer queued (`setBackgroundSessionWrites`), and for an entry recorded
+	 * while an atomic batch replaces the file: that one is in memory until the batch, or the repair
+	 * after it failed, writes it. The one wait for queued appends that does not block. Nothing under
+	 * the atomic persistence lock or in the disk queue may await this.
+	 */
+	pendingSaves(): Promise<void> | undefined {
+		if (!this.#persist || !this.#sessionFile) return undefined;
+		if (this.#storage.defersSyncPublish) return this.#deferredPublishesSettled();
+		if (this.#atomicEntryBatch && !this.#atomicEntryBatch.appendOnly) {
+			return this.#atomicPersistenceTail.then(() => this.#queuedSaves());
+		}
+		return this.#queuedSaves();
+	}
+
+	/** The appends the writer queued and the title change under way; `undefined` when there is neither. */
+	#queuedSaves(): Promise<void> | undefined {
+		const appends = this.#writer?.pending?.();
+		const title = this.#titleSave;
+		return appends && title ? appends.then(() => title) : (appends ?? title);
+	}
+
+	async #deferredPublishesSettled(): Promise<void> {
+		let generation: number;
+		do {
+			generation = this.#deferredPublishGen;
+			// A repair replaces `#diskTail` and publishes outside it.
+			await this.#atomicPersistenceTail;
+			await this.#diskTail;
+			// The publish that failed reports it (`#noteDiskFailure`).
+			if (this.#sessionFile) await this.#storage.confirmWrites?.(this.#sessionFile).catch(() => {});
+			// Entries that raced a full rewrite go out in another one, issued when the first is confirmed.
+		} while (generation !== this.#deferredPublishGen);
+	}
+
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
@@ -3961,6 +4094,7 @@ export class SessionManager {
 			await this.#storage.drain();
 		});
 		await this.#pendingArtifactCopy?.done;
+		this.#settleAppends();
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
@@ -3980,6 +4114,7 @@ export class SessionManager {
 		this.#moveWriter.assertWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
+		this.#settleAppends();
 		if (this.#diskFailure) throw this.#diskFailure;
 		if (this.#fileIsCurrent && !this.#rewriteRequired) {
 			this.#writer?.flushSync?.();
@@ -4049,6 +4184,7 @@ export class SessionManager {
 	async close(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
+		this.#settleAppends();
 		// Closing gives up this process's ownership claims, those that switches in flight hold
 		// included; a later write reclaims the session.
 		SessionManager.#giveUpClaim(this.#sessionClaim);
@@ -4122,6 +4258,8 @@ export class SessionManager {
 	 */
 	seal(): void {
 		if (this.#released) return;
+		// Behind the seal, a failed append could no longer be saved with a full rewrite.
+		this.#settleAppends();
 		this.#released = true;
 		this.#diskEpoch++;
 	}
@@ -4393,8 +4531,8 @@ export class SessionManager {
 	 * storage (the JSONL exists on disk / in the active storage backend).
 	 *
 	 * Session persistence is lazy: the file is only written once the history
-	 * contains an assistant message (or an explicit {@link ensureOnDisk}
-	 * caller forces it). Until then {@link getSessionFile} returns an allocated
+	 * contains an assistant message or an {@link ensureOnDisk} caller forces it,
+	 * as the first model request does. Until then {@link getSessionFile} returns an allocated
 	 * path that leads nowhere, so a `--resume <id>` hint built from it would
 	 * always fail. Consumers that advertise a resume command must gate on this
 	 * (issue #8860).
@@ -4602,6 +4740,8 @@ export class SessionManager {
 		const title = SessionManager.#cleanTitle(name);
 		if (!title) return false;
 
+		// Before the entry is recorded: an append that fails here rewrites the file, which must not hold the entry yet.
+		this.#settleAppends();
 		const previousTitle = this.#sessionName;
 		const timestamp = nowIso();
 		this.#sessionName = title;
@@ -4623,7 +4763,14 @@ export class SessionManager {
 		this.#entries.push(entry);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
-		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		const persisted = this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
+		// A repair supersedes the queued title and writes its entry itself.
+		const saved = persisted.catch(() => {}).then(() => this.#atomicPersistenceTail);
+		this.#titleSave = saved;
+		void saved.then(() => {
+			if (this.#titleSave === saved) this.#titleSave = undefined;
+		});
+		await persisted;
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
@@ -5251,6 +5398,12 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
+
+	/** Whether `entryId` holds a request head that was never sent; the entry saying so may be on another branch. */
+	isWithdrawnHead(entryId: string): boolean {
+		return this.#index.isWithdrawnHead(entryId);
+	}
+
 	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
 	getModelBranch(): SessionEntry[] {
 		return this.getModelBranchView().slice();
@@ -5494,6 +5647,7 @@ export class SessionManager {
 		const branchPath = this.getBranch(leafId);
 		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
+		this.#settleAppends();
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
@@ -5501,6 +5655,11 @@ export class SessionManager {
 		const entriesToKeep: SessionEntry[] = [];
 		for (const entry of branchPath) {
 			if (entry.type === "label") continue;
+			// The entry that withdraws a head may stay behind, so the copy of that head keeps only its place.
+			if (entry.type === "custom" && this.#index.isWithdrawnHead(entry.id)) {
+				entriesToKeep.push({ ...entry, activeLeafId: undefined, data: undefined });
+				continue;
+			}
 			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));

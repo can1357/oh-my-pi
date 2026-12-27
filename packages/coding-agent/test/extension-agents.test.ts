@@ -31,7 +31,11 @@ import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-j
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	MemorySessionStorage,
+	type SessionStorage,
+	setBackgroundSessionWrites,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
@@ -41,6 +45,7 @@ import {
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { holdSessionWrites } from "./helpers/held-session-write";
 
 function assistant(text: string, tool?: string): AssistantMessage {
 	return {
@@ -283,6 +288,35 @@ describe("ExtensionContext.startAgent", () => {
 		expect(output.content).toContain("The race is fixed.");
 		expect(await Bun.file(sessionFile).text()).not.toContain('"session_init"');
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"goes idle after a turn once its transcript is saved, without saving it on the thread that reads keys",
+		async () => {
+			await start();
+			const agent = gated();
+			let runCtx: ExtensionAgentRunContext | undefined;
+			const { id } = await ctx.startAgent!({ name: "SlowDisk", onFollowUp: async () => "next" }, async run => {
+				runCtx = run;
+				return agent.run(run);
+			});
+			const ref = AgentRegistry.global().get(id)!;
+			const held = holdSessionWrites(tempDir);
+			try {
+				runCtx!.append([assistant("Found the race.")]);
+				agent.open("done");
+				while (!ref.history?.outputPath) await untilTick();
+				await untilTick();
+				expect(await Bun.file(ref.sessionFile!).text()).not.toContain("Found the race.");
+				expect(ref.status).toBe("running");
+				held.release();
+				await untilStatus(id, "idle");
+				expect(await Bun.file(ref.sessionFile!).text()).toContain("Found the race.");
+			} finally {
+				held.release();
+				setBackgroundSessionWrites(false);
+			}
+		},
+	);
 
 	it("sums tokens, requests, cost and tools from appended messages into its progress", async () => {
 		await start();

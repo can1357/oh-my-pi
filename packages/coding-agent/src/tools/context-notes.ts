@@ -102,6 +102,8 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 			throw new ToolError("Saving experimental context notes requires a journal that tracks branch navigation.");
 		}
 		const branchLeafId = manager.getBranch().at(-1)?.id;
+		// Without blocking the thread that reads keys, as `ensureOnDisk` and `flush` do for queued lines.
+		await manager.pendingSaves?.();
 		await manager.ensureOnDisk();
 		throwIfAborted(signal);
 		// Re-resolving also rejects a disposed session or a journal that changed owner while saving.
@@ -116,6 +118,7 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 
 		const data: ContextNotesEntry = { version: 1, text: params.text };
 		const entryId = manager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, data);
+		await manager.pendingSaves?.();
 		await manager.flush();
 		return {
 			content: [{ type: "text", text: "Context notes saved." }],

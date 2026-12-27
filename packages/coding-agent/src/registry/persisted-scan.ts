@@ -14,6 +14,7 @@ import {
 	directChildKeyName,
 	type SessionStorage,
 	type SessionStorageStat,
+	settleBackgroundSessionWrites,
 } from "../session/session-storage";
 import { isSubSessionTranscriptName } from "../session/sub-sessions";
 import { loadBundledAgents } from "../task/agents";
@@ -63,6 +64,7 @@ const historyStamps = new WeakMap<AgentRef, string>();
 
 async function transcriptStamp(sessionFile: string, storage?: SessionStorage): Promise<string | undefined> {
 	try {
+		settleBackgroundSessionWrites(sessionFile);
 		const stat = storage ? storage.statSync(sessionFile) : await fs.promises.stat(sessionFile);
 		return `${stat.size}:${stat.mtimeMs}`;
 	} catch (error) {

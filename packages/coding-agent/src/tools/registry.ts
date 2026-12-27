@@ -360,6 +360,7 @@ export interface ToolSession {
 				| "getSessionStorageDirs"
 				| "getStorage"
 				| "branchNavigationRevision"
+				| "pendingSaves"
 				| "getRecapJournalPath"
 			>
 		>;

@@ -400,9 +400,12 @@ export class VibeSessionRegistry {
 			);
 		};
 		if (!matchesCurrentScope()) return false;
+		// Without blocking the thread that reads keys, as `ensureOnDisk` and `flush` do for queued lines.
+		await session.sessionManager.pendingSaves?.();
 		await session.sessionManager.ensureOnDisk();
 		if (!matchesCurrentScope()) return false;
 		session.sessionManager.appendCustomEntry(VIBE_LIFECYCLE_CUSTOM_TYPE, event);
+		await session.sessionManager.pendingSaves?.();
 		await session.sessionManager.flush();
 		return true;
 	}

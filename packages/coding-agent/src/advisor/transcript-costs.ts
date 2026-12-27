@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
+import { FileSessionStorage } from "../session/session-storage";
 import {
 	ADVISOR_TRANSCRIPT_FILENAME,
 	ADVISOR_TRANSCRIPT_STEM,
@@ -55,6 +56,7 @@ export async function loadAdvisorTranscriptCosts(
 ): Promise<Map<string, number>> {
 	await options.beforeSnapshot;
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
+	const storage = new FileSessionStorage();
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
 		const dirents = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
@@ -69,7 +71,8 @@ export async function loadAdvisorTranscriptCosts(
 						dirent.name === ADVISOR_TRANSCRIPT_FILENAME
 							? ""
 							: dirent.name.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length),
-					maxBytes: (await fs.stat(file)).size,
+					// In one step with finishing the queued lines, so it never ends inside one.
+					maxBytes: storage.statSync(file).size,
 				});
 			} catch {}
 		}

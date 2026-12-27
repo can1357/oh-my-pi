@@ -28,7 +28,10 @@ export interface ToolApprovalResolvedData {
 	resolvedAt: string;
 }
 
-export type ApprovalRecordSink = Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush">;
+export type ApprovalRecordSink = Pick<
+	SessionManager,
+	"appendCustomEntry" | "ensureOnDisk" | "isSessionOnDisk" | "pendingSaves"
+>;
 
 /**
  * Approval prompts otherwise reach only extension hooks and the terminal, so a process reading the
@@ -46,7 +49,8 @@ export async function recordToolApprovalRequested(
 	data: Omit<ToolApprovalRequestedData, "requestedAt">,
 ): Promise<void> {
 	await persist(sink, async () => {
-		await sink.ensureOnDisk();
+		// Only for a missing file: with one, it would finish queued lines on the thread that reads keys.
+		if (!sink.isSessionOnDisk()) await sink.ensureOnDisk();
 		sink.appendCustomEntry(TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE, {
 			...data,
 			requestedAt: new Date().toISOString(),
@@ -66,11 +70,14 @@ export async function recordToolApprovalResolved(
 	});
 }
 
-/** The records serve observers; a failed disk write must not decide the approval itself. */
+/**
+ * The records serve observers; a failed disk write must not decide the approval itself. Waits with
+ * `pendingSaves`, not `flush`, which would write a queued record on the thread that reads keys.
+ */
 async function persist(sink: ApprovalRecordSink, append: () => Promise<void>): Promise<void> {
 	try {
 		await append();
-		await sink.flush();
+		await sink.pendingSaves();
 	} catch (error) {
 		logger.warn("Failed to persist a tool approval record", { error: String(error) });
 	}

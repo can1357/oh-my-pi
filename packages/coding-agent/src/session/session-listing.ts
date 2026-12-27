@@ -35,6 +35,7 @@ import {
 	isSessionLeaseHeld,
 	type SessionStorage,
 	type SessionStorageStat,
+	settleBackgroundSessionWrites,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
@@ -1864,12 +1865,13 @@ async function statNewestFirst(
 		}
 		return stated.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
 	}
-	const stated = await mapSessionFiles(files, file =>
-		fs.promises.stat(file).then(
+	const stated = await mapSessionFiles(files, file => {
+		settleBackgroundSessionWrites(file);
+		return fs.promises.stat(file).then(
 			stat => ({ file, stat }),
 			() => undefined,
-		),
-	);
+		);
+	});
 	let found = stated.filter(entry => entry !== undefined);
 	if (dedupeAliases) {
 		// Symlinks to the same transcript stat to the same inode. Resolve only

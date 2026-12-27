@@ -97,6 +97,21 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
 	return typeof current === "function" ? current : undefined;
 }
 
+const exitWriters = new Set<() => void>();
+
+/**
+ * Register a synchronous writer of data that must not be lost when the process ends. It runs last, on
+ * every exit JavaScript sees, without a time limit: also after the cleanup deadline and on hard exits,
+ * which skip the `exit` event. It must not throw.
+ */
+export function registerExitWriter(write: () => void): void {
+	exitWriters.add(write);
+}
+
+function runExitWriters(): void {
+	for (const write of exitWriters) write();
+}
+
 /**
  * Hard-exit the process through the native primitive, resolved on every call.
  *
@@ -118,11 +133,12 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
  * hooks (including terminal restoration). The other primitive and finally
  * `SIGKILL` are fallbacks if the preferred one cannot terminate the process.
  *
- * Buffered log records are written first: `reallyExit` skips the `exit` event
+ * {@link registerExitWriter} writers and buffered log records are written first: `reallyExit` skips the `exit` event
  * the logger otherwise flushes on, which would drop the last batch on every
  * signal and fatal exit.
  */
 export function exitProcess(code: number, options?: { emitExitEvent: boolean }): never {
+	runExitWriters();
 	logger.flush();
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
 	const exit = nativeHardExit(process.exit as HardExitFn);
@@ -781,6 +797,7 @@ export async function fatal(error: unknown): Promise<never> {
 // handlers change the process lifecycle, so only {@link installProcessHandlers} adds them.
 process.on("exit", () => {
 	void runCleanup(Reason.EXIT); // fire and forget (exit imminent)
+	runExitWriters();
 });
 
 let processHandlersInstalled = false;

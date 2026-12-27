@@ -4,6 +4,7 @@ import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "@oh-my-pi/pi-co
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { LspStartupServerInfo } from "@oh-my-pi/pi-coding-agent/tools";
+import { setBackgroundSessionWrites } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode LSP startup events", () => {
@@ -40,6 +41,8 @@ describe("InteractiveMode LSP startup events", () => {
 		await mode.init();
 		await session.sessionManager.ensureOnDisk();
 		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		// The mock below fails writes of this thread only.
+		setBackgroundSessionWrites(false);
 		const writeFailure = vi.spyOn(fs, "writeSync").mockImplementation(() => {
 			throw Object.assign(new Error("ENOSPC:\tdisk full\n\u001b[31mretry later\u001b[0m"), { code: "ENOSPC" });
 		});

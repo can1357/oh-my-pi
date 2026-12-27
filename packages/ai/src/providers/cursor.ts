@@ -1994,7 +1994,7 @@ export async function handleServerMessage(
 				stream,
 				state,
 				externalToolExecutor,
-				signal,
+				frame: signal ? { signal } : undefined,
 			}),
 		);
 	} else if (msgCase === "interactionQuery") {
@@ -2070,7 +2070,7 @@ async function handleShellStreamArgs(
 	execMsg: proto.ExecServerMessage,
 	ctx: CursorExecContext,
 ): Promise<void> {
-	const { runTransport, execHandlers } = ctx;
+	const { runTransport, execHandlers, frame } = ctx;
 	const normalizedArgs: proto.ShellArgs = { ...args, workingDirectory: args.workingDirectory || process.cwd() };
 	const startTs = performance.now();
 	log("shellStream", "start", {
@@ -2110,9 +2110,10 @@ async function handleShellStreamArgs(
 
 	// Prefer the streaming handler, which forwards output chunks in real time.
 	const streamHandler = execHandlers?.shellStream?.bind(execHandlers);
+	const shellHandler = execHandlers?.shell?.bind(execHandlers);
 	const handler = streamHandler
-		? (shellArgs: proto.ShellArgs) => streamHandler(shellArgs, streamCallbacks)
-		: execHandlers?.shell?.bind(execHandlers);
+		? (shellArgs: proto.ShellArgs) => streamHandler(shellArgs, streamCallbacks, frame)
+		: shellHandler && ((shellArgs: proto.ShellArgs) => shellHandler(shellArgs, frame));
 	const { execResult } = await resolveExecHandler(
 		args,
 		handler,
@@ -2212,8 +2213,6 @@ function execFrameCallId(execMsg: proto.ExecServerMessage): string {
 	return typeof toolCallId === "string" && toolCallId.length > 0 ? toolCallId : `exec:${execMsg.id}:${execMsg.execId}`;
 }
 
-const EDIT_MATERIALIZATION: CursorExecFrameContext = { editMaterialization: true };
-
 type ExecCase = NonNullable<proto.ExecServerMessage["message"]["case"]>;
 type ExecResultCase = NonNullable<proto.ExecClientMessage["message"]["case"]>;
 type ExecResultOf<C extends ExecResultCase> = Extract<proto.ExecClientMessage["message"], { case: C }>["value"];
@@ -2230,8 +2229,8 @@ interface CursorExecContext {
 	stream: AssistantMessageEventStream;
 	state: BlockState;
 	externalToolExecutor: boolean;
-	/** Caller's cancellation signal for the streaming Cursor turn. */
-	signal?: AbortSignal;
+	/** Passed to every handler; carries the caller's cancellation signal for the streaming Cursor turn. */
+	frame: CursorExecFrameContext | undefined;
 }
 
 /**
@@ -2393,7 +2392,7 @@ async function runExecServerMessage(
 	ctx: CursorExecContext,
 	predecodedMcpCall?: CursorMcpCall,
 ): Promise<void> {
-	const { runTransport, execHandlers, onToolResult, output, stream, state, signal } = ctx;
+	const { runTransport, execHandlers, onToolResult, output, stream, state, frame } = ctx;
 	const message = execMsg.message;
 	log("exec", "dispatch", { execCase: message.case, execId: execMsg.execId, hasHandlers: !!execHandlers });
 	const send = <C extends ExecResultCase>(resultCase: C, value: ExecResultOf<C>): void =>
@@ -2407,7 +2406,9 @@ async function runExecServerMessage(
 		toolName: string,
 		display: Record<string, unknown>,
 		args: TArgs,
-		handler: ((args: TArgs) => Promise<CursorExecHandlerResult<ExecResultOf<C>>>) | undefined,
+		handler:
+			| ((args: TArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<ExecResultOf<C>>>)
+			| undefined,
 		fromToolResult: (toolResult: ToolResultMessage) => ExecResultOf<C>,
 		rejected: (reason: string) => ExecResultOf<C>,
 		error: (error: string) => ExecResultOf<C> = rejected,
@@ -2415,7 +2416,15 @@ async function runExecServerMessage(
 	): Promise<void> => {
 		synthesize(toolCallId, toolName, display);
 		const pairing = { toolCallId, toolName };
-		const resolved = await resolveExecHandler(args, handler, onToolResult, fromToolResult, rejected, error, pairing);
+		const resolved = await resolveExecHandler(
+			args,
+			handler && (handlerArgs => handler(handlerArgs, frame)),
+			onToolResult,
+			fromToolResult,
+			rejected,
+			error,
+			pairing,
+		);
 		send(resultCase, finish(resolved.execResult));
 	};
 	// Pi frames carry no call id: each run is a fresh call.
@@ -2425,7 +2434,10 @@ async function runExecServerMessage(
 		display: Record<string, unknown>,
 		args: TArgs,
 		handler:
-			| ((args: { args: TArgs; toolCallId: string }) => Promise<CursorExecHandlerResult<ExecResultOf<C>>>)
+			| ((
+					args: { args: TArgs; toolCallId: string },
+					frame?: CursorExecFrameContext,
+			  ) => Promise<CursorExecHandlerResult<ExecResultOf<C>>>)
 			| undefined,
 		ok: (toolResult: ToolResultMessage) => ExecResultOf<C>,
 		rejected: (reason: string) => ExecResultOf<C>,
@@ -2513,7 +2525,9 @@ async function runExecServerMessage(
 			const ranged = args.offset !== undefined || args.limit !== undefined || piReadPathHasRange(args.path);
 			const { execResult, toolResult } = await resolveExecHandler(
 				handlerArgs,
-				read && editOwned ? (readArgs: typeof handlerArgs) => read(readArgs, EDIT_MATERIALIZATION) : read,
+				read &&
+					((readArgs: typeof handlerArgs) =>
+						read(readArgs, editOwned ? { ...frame, editMaterialization: true } : frame)),
 				editOwned ? undefined : onToolResult,
 				result => buildReadResultFromToolResult(args.path, result, ranged),
 				reason => buildReadRejectedResult(args.path, reason),
@@ -2576,8 +2590,8 @@ async function runExecServerMessage(
 			const writeHandler = write
 				? async (writeArgs: typeof args) =>
 						editOwned
-							? remapExecHandlerToolName(await write(writeArgs, EDIT_MATERIALIZATION), "edit")
-							: await write(writeArgs)
+							? remapExecHandlerToolName(await write(writeArgs, { ...frame, editMaterialization: true }), "edit")
+							: await write(writeArgs, frame)
 				: undefined;
 			const { execResult } = await resolveExecHandler(
 				args,
@@ -2593,14 +2607,13 @@ async function runExecServerMessage(
 		}
 		case "deleteArgs": {
 			const args = message.value;
-			const deleteHandler = execHandlers?.delete?.bind(execHandlers);
 			return runTool(
 				"deleteResult",
 				(args.toolCallId ||= crypto.randomUUID()),
 				"delete",
 				{ path: args.path },
 				args,
-				deleteHandler && (deleteArgs => deleteHandler(deleteArgs, signal ? { signal } : undefined)),
+				execHandlers?.delete?.bind(execHandlers),
 				toolResult => buildDeleteResultFromToolResult(args.path, toolResult),
 				reason => buildDeleteRejectedResult(args.path, reason),
 				error => buildDeleteErrorResult(args.path, error),
@@ -2713,7 +2726,7 @@ async function runExecServerMessage(
 						uri: args.uri,
 						downloadPath: args.downloadPath,
 					},
-					signal ? { signal } : undefined,
+					frame,
 				);
 				execResult = create(proto.ReadMcpResourceExecResultSchema, {
 					result: content
@@ -3001,9 +3014,10 @@ async function runMcpExec(
 		state.holdExternalCall(execMsg, mcpCall);
 		return undefined;
 	}
+	const mcp = execHandlers?.mcp?.bind(execHandlers);
 	const { execResult } = await resolveExecHandler(
 		mcpCall,
-		execHandlers?.mcp?.bind(execHandlers),
+		mcp && ((call: CursorMcpCall) => mcp(call, ctx.frame)),
 		ctx.onToolResult,
 		toolResult => buildMcpResultFromToolResult(mcpCall, toolResult),
 		() => (externalHandoff ? buildMcpExternalHandoffResult() : buildMcpToolNotFoundResult(mcpCall)),

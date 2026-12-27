@@ -1,6 +1,7 @@
 import { activityOneLine, compareActivityRows, toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
+import { backgroundSessionWritesSettled } from "../session/session-storage";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import type { AgentActivityRow, AgentActivityQuery } from "../modes/view-model/overlays/agent-activity";
 export type {
@@ -38,6 +39,8 @@ interface TranscriptState {
 	file?: TranscriptFileIdentity;
 	mtimeMs: number;
 	pending: string;
+	/** Local reads: holds back the bytes of a character cut at `offset` until the next read brings the rest. */
+	decoder?: TextDecoder;
 	rows: AgentActivityRow[];
 	toolRows: Map<string, AgentActivityRow>;
 }
@@ -351,6 +354,7 @@ export class AgentActivityIndex {
 	async #syncLocal(agentId: string, sessionFile: string): Promise<void> {
 		let stat: Stats;
 		try {
+			await backgroundSessionWritesSettled(sessionFile);
 			stat = await fs.stat(sessionFile);
 		} catch {
 			return;
@@ -379,15 +383,17 @@ export class AgentActivityIndex {
 		}
 		if (stat.size === state.offset && stat.mtimeMs === state.mtimeMs) return;
 		const start = state.offset;
-		let text: string;
+		let bytes: Uint8Array;
 		try {
-			text = await Bun.file(sessionFile).slice(start, stat.size).text();
+			bytes = await Bun.file(sessionFile).slice(start, stat.size).bytes();
 		} catch {
 			return;
 		}
-		state.offset = stat.size;
+		// Shorter than asked for when a failed write was rolled back since the stat.
+		state.offset = start + bytes.byteLength;
 		state.mtimeMs = stat.mtimeMs;
-		this.#consume(agentId, state, text);
+		state.decoder ??= new TextDecoder();
+		this.#consume(agentId, state, state.decoder.decode(bytes, { stream: true }));
 	}
 
 	async #syncRemote(agentId: string): Promise<void> {

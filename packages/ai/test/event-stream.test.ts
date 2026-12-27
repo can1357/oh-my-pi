@@ -1,7 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AssistantMessageEventStream, EventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
 function createPartial(text = ""): AssistantMessage {
 	return {
@@ -113,5 +113,47 @@ describe("AssistantMessageEventStream", () => {
 		expect(AIError.is(result.errorId, AIError.Flag.Class)).toBe(true);
 		expect(AIError.is(result.errorId, AIError.Flag.Timeout)).toBe(true);
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
+	});
+});
+
+describe("EventStream.delivered", () => {
+	const numbers = () =>
+		new EventStream<number, void>(
+			() => false,
+			() => {},
+		);
+
+	it("resolves once the events pushed before the call are handled, whatever follows them", async () => {
+		const stream = numbers();
+		stream.push(1);
+		const first = stream.delivered();
+		stream.push(2);
+		const second = stream.delivered();
+		const done: string[] = [];
+		void first?.then(() => done.push("first"));
+		void second?.then(() => done.push("second"));
+
+		const reader = stream[Symbol.asyncIterator]();
+		expect((await reader.next()).value).toBe(1);
+		await Bun.sleep(0);
+		expect(done).toEqual([]);
+		expect((await reader.next()).value).toBe(2);
+		await Bun.sleep(0);
+		expect(done).toEqual(["first"]);
+		void reader.next();
+		await Bun.sleep(0);
+		expect(done).toEqual(["first", "second"]);
+		expect(stream.delivered()).toBeUndefined();
+	});
+
+	it("resolves when the consumer stops reading", async () => {
+		const stream = numbers();
+		stream.push(1);
+		stream.push(2);
+		const delivered = stream.delivered();
+		for await (const _ of stream) break;
+		await delivered;
+		stream.push(3);
+		expect(stream.delivered()).toBeUndefined();
 	});
 });

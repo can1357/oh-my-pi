@@ -190,6 +190,18 @@ const CONNECT_TIMEOUT_MS = 15_000;
 /** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
 export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
+
+/** Where the last whole UTF-8 character of `bytes` ends: before a character whose last bytes are missing. */
+function wholeCharactersEnd(bytes: Uint8Array): number {
+	for (let back = 1; back <= Math.min(3, bytes.length); back++) {
+		const byte = bytes[bytes.length - back]!;
+		if ((byte & 0xc0) === 0x80) continue;
+		const length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+		return length > back ? bytes.length - back : bytes.length;
+	}
+	return bytes.length;
+}
+
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
  * ~3s through the default relay, so a 512 KB chunk lands well under the
@@ -1634,8 +1646,12 @@ export class CollabHost {
 					}
 					slice = slice.subarray(1);
 				}
-				const reachedEof = fromByte + slice.byteLength >= size;
-				if (!reachedEof) {
+				// By the size, not the bytes read: a failed write rolled back since the stat leaves fewer.
+				const reachedEof = size - fromByte <= TRANSCRIPT_READ_CAP;
+				if (reachedEof) {
+					// The last line may be half written: leave a character cut at the end for the next read.
+					slice = slice.subarray(0, wholeCharactersEnd(slice));
+				} else {
 					// Trim to the last complete JSONL line so no line or UTF-8 char is split.
 					const lastNewline = slice.lastIndexOf(0x0a);
 					if (lastNewline < 0) {
@@ -1644,7 +1660,7 @@ export class CollabHost {
 					}
 					slice = slice.subarray(0, lastNewline + 1);
 				}
-				reply(slice.toString("utf-8"), reachedEof ? size : fromByte + slice.byteLength, undefined, identity);
+				reply(slice.toString("utf-8"), fromByte + slice.byteLength, undefined, identity);
 			} finally {
 				await handle.close();
 			}
