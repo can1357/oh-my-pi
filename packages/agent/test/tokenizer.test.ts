@@ -968,12 +968,13 @@ describe("replayed Responses reasoning", () => {
 	});
 
 	test.each([
-		["moonshotai/kimi-k2.5", true],
+		["z-ai/glm-5.2", true],
+		["moonshotai/kimi-k2.5", false],
 		["anthropic/claude-sonnet-4.5", false],
 	] as const)(
 		"prices filtered tool-call thinking for %s according to its reconstruction policy",
 		async (id, rebuilds) => {
-			// Force filtering on two routes: Kimi requires synthetic reasoning for tool calls,
+			// Force filtering on each route: GLM requires synthetic reasoning for tool calls,
 			// while Claude must not receive synthetic reasoning.
 			const model = bundled<"openrouter">("openrouter", id);
 			const openRouter = { ...model, compat: { ...model.compat, filterReasoningHistory: true } };
