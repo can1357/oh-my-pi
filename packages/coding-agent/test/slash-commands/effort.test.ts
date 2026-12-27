@@ -118,16 +118,22 @@ describe("/effort slash command", () => {
 		expect(regular.outputs).toEqual([expect.stringContaining("Unknown thinking level: persistent")]);
 	});
 
-	it("rejects levels above the session ceiling and keeps cycling within it", async () => {
+	it("offers and applies levels above the session ceiling to an explicit user selection", async () => {
 		const h = harness({ ceiling: Effort.Low });
-		expect(await h.completions()).toEqual(["off", "auto", "low"]);
-		expect(h.effort?.getInlineHint?.("hi")).toBeNull();
+		expect(await h.completions()).toEqual(["off", "auto", "low", "medium", "high"]);
+		expect(h.effort?.getInlineHint?.("hi")).toBeTruthy();
 		await h.run("high");
-		expect(h.level()).toBeUndefined();
-		expect(h.outputs[0]).toContain("Unknown thinking level: high");
-		expect(h.configChanges()).toBe(0);
-		const cycled = Array.from({ length: 4 }, () => h.controls.cycleThinkingLevel());
-		expect(cycled).toEqual([ThinkingLevel.Off, AUTO_THINKING, ThinkingLevel.Low, ThinkingLevel.Off]);
+		expect(h.level()).toBe(ThinkingLevel.High);
+		expect(h.outputs[0]).toContain("set to high");
+		expect(h.configChanges()).toBe(1);
+		const cycled = Array.from({ length: 5 }, () => h.controls.cycleThinkingLevel());
+		expect(cycled).toEqual([
+			ThinkingLevel.Off,
+			AUTO_THINKING,
+			ThinkingLevel.Low,
+			ThinkingLevel.Medium,
+			ThinkingLevel.High,
+		]);
 	});
 
 	it("reports the configured level and selectable levels, and sets a supported level as current", async () => {
