@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed hangs and out-of-memory errors when terminal output contains oversized scroll counts or unterminated CSI escape sequences ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed hangs and out-of-memory errors when terminal output contains oversized scroll counts or unterminated CSI escape sequences ([#24683](https://github.com/can1357/oh-my-pi/pull/24683) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 
