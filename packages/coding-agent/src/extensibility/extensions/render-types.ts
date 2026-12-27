@@ -136,10 +136,17 @@ export type AssistantTextRenderer = (context: AssistantTextRenderContext) => str
  *   block appears only for the files no card took.
  * - `event`: a TTSR rule hit or an incomplete-todo reminder, shaped like the extension event of
  *   the same `type`. These exist only in the session that raised them; `id` is unique per process.
+ * - `thinking`: one thinking section of an assistant reply, as that host draws it. On a plain
+ *   terminal each reasoning item is its own section; in Tern a run of adjacent items is one, and
+ *   `id` is `${timestamp}:${index}` of the first item (`index` in the reply's `content`). Messages
+ *   recorded in the same millisecond can share a timestamp, as they share `rerenderMessage`'s.
+ *   `text` is the string that section would draw, a copy. `streaming` is true while it is still
+ *   being written. `took` is how long it ran (ms), once that is known; omitted while it streams
+ *   or when the stream never stamped it.
  *
  * Read-only, and not a copy: `args`, `result`'s `content` and `details`, `message` and `event`
  * are the live objects omp draws the block from, often the session's own message data. Never
- * mutate them: the change would reach the block and possibly the session.
+ * mutate them: the change would reach the block and possibly the session. `thinking.text` is a copy.
  */
 export type TranscriptBlock =
 	| {
@@ -160,6 +167,13 @@ export type TranscriptBlock =
 			readonly type: "event";
 			readonly id: string;
 			readonly event: TranscriptEvent;
+	  }
+	| {
+			readonly type: "thinking";
+			readonly id: string;
+			readonly text: string;
+			readonly streaming: boolean;
+			readonly took?: number;
 	  };
 
 /** The session event an `event` {@link TranscriptBlock} draws, shaped like the extension event of the same `type`. */

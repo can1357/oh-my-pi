@@ -17,8 +17,9 @@
  *   side by side.
  * - A run of thinking items shares one collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
- *   (folded unless thinking stays expanded). Hidden thinking shows only the
- *   live head.
+ *   (folded unless thinking stays expanded). A presenter that answers the section
+ *   can hide it or replace it with one row; no answer keeps this drawing.
+ *   Hidden thinking shows only the live head.
  * - Images, then tool-result images, then the turn-ending error (an error
  *   card with the status chip and Retry / Copy error / Switch model, the
  *   abort label, or the recovered-retry note).
@@ -34,6 +35,7 @@
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
 import type { AssistantMessage, ImageContent, ThinkingContent } from "@oh-my-pi/pi-ai";
+import type { TranscriptBlock, TranscriptPresentation } from "../../../extensibility/extensions/render-types";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import {
 	computed,
@@ -48,11 +50,12 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { formatDuration, formatNumber, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import {
@@ -119,6 +122,17 @@ export interface AssistantMessageModel {
 	readonly hideThinking?: Reactive<boolean>;
 	/** Keep finished thinking expanded. */
 	readonly expandThinking?: Reactive<boolean>;
+	/**
+	 * A transcript presenter's answer for one thinking section, when presenters are on.
+	 * `undefined` (or no callback) keeps today's drawing. Asked while the reply is built,
+	 * so a `refreshTranscript` of that id rebuilds it.
+	 */
+	readonly thinkingPresentation?: (block: Extract<TranscriptBlock, { type: "thinking" }>) => TranscriptPresentation;
+	/**
+	 * Watch this reply's thinking display for the life of the block. The host replays scrollback
+	 * only when the serialized answer changes, the same way a tool card does.
+	 */
+	readonly watchThinking?: (answers: () => readonly unknown[]) => void;
 	/** Elide fenced code in thinking. */
 	readonly proseOnlyThinking?: boolean;
 	/** Assistant and tool-result images (default true). */
@@ -246,6 +260,12 @@ type Part =
 			 * else the span it was seen streaming here; unset when neither knows.
 			 */
 			took?: number;
+			/**
+			 * A presenter's one-line label, when it asked for `compact`. The terminal draws this
+			 * instead of the body while the section is folded; Tern uses it as the section head.
+			 * Spans keep their styles. A plain string is muted.
+			 */
+			label?: readonly TspSpan[];
 			spaceAfter: boolean;
 	  }
 	| {
@@ -361,10 +381,47 @@ export function formatTurnUsage(
 }
 
 /** "Thought for 12s" once the thought's time is known, else "Thought". */
-function thoughtLabel(part: ThinkingPart | undefined): string {
-	const ms = part?.took;
+function thoughtLine(ms: number | undefined): string {
 	if (ms === undefined) return "Thought";
 	return `Thought for ${ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : formatDuration(ms)}`;
+}
+
+function thoughtLabel(part: ThinkingPart | undefined): string {
+	return thoughtLine(part?.took);
+}
+
+/** `compact` is one row; `rows` on a thinking answer are ignored (a thought is not a tool card). */
+function thinkingDraw(answer: TranscriptPresentation | undefined): "full" | "hidden" | "compact" {
+	if (answer === "hidden") return "hidden";
+	if (answer === "compact" || (typeof answer === "object" && answer !== null)) return "compact";
+	return "full";
+}
+
+function mutedLine(text: string): readonly TspSpan[] {
+	return [{ t: text, s: "muted" }];
+}
+
+/** The presenter's label as one line, or the stock "Thought" line when it gave none. Spans keep their styles. */
+function thinkingLabel(answer: TranscriptPresentation, fallback: string): readonly TspSpan[] {
+	if (typeof answer !== "object" || answer === null || answer.compact?.label === undefined) return mutedLine(fallback);
+	return labelSpans(answer.compact.label, fallback);
+}
+
+/** One fragment of a compact label: escapes and controls out, then one line. Styles stay. */
+function cleanLabel(text: string): string {
+	return sanitizeText(stripEscapes(text)).replace(/\s+/g, " ").trim();
+}
+
+function labelSpans(label: TspText, fallback: string): readonly TspSpan[] {
+	if (typeof label === "string") {
+		const text = cleanLabel(label);
+		return mutedLine(text || fallback);
+	}
+	const spans = label.flatMap(span => {
+		const text = cleanLabel(span.t);
+		return text.length > 0 ? [{ ...span, t: text }] : [];
+	});
+	return spans.length > 0 ? spans : mutedLine(fallback);
 }
 
 /** An assistant reply. */
@@ -372,6 +429,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const { model } = props;
 	const now = model.now ?? (() => performance.now());
 	const clocks = new Map<number, ThinkingClock>();
+	/** Last thinking part per slot. A refresh of another section reuses it, so that slot does not redraw. */
+	const heldThinking = new Map<string, Extract<Part, { kind: "thinking" }>>();
 	/** Thinking sections a native terminal folded or opened, by content index. */
 	const toggled = signal<ReadonlyMap<number, boolean>>(new Map());
 	const flag = (value: Reactive<boolean> | undefined, fallback: boolean): boolean =>
@@ -480,20 +539,43 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			const streaming = live && last === tailIndex;
 			const thinkingLive = last === liveThought;
 			const shown = providerTextView(text, obfuscator, streaming, wireRefs);
-			out.set(`k${first}`, {
+			const drawn = shown?.text ?? text;
+			const elapsed = thinkingLive ? undefined : took;
+			// Asked here, once per section this host draws. A refresh names one id; the host
+			// returns the sibling's cached answer, and the part below is reused.
+			// `hideThinking` already returned before this run was opened, so it still wins.
+			const presentation = model.thinkingPresentation?.({
+				type: "thinking",
+				id: `${answer.timestamp}:${offset + first}`,
+				text: drawn,
+				streaming,
+				...(elapsed === undefined ? {} : { took: elapsed }),
+			});
+			const draw = thinkingDraw(presentation);
+			if (draw === "hidden") return;
+			// Compact stays one row while the thought streams. A section the user opened stays open.
+			const collapsed = toggles.get(first) ?? (draw === "compact" ? true : !thinkingLive && !expand);
+			const key = `k${first}`;
+			const next: Extract<Part, { kind: "thinking" }> = {
 				kind: "thinking",
-				text: shown?.text ?? text,
+				text: drawn,
 				marks: shown?.marks,
 				termChips: shown?.termChips,
 				live: thinkingLive,
 				stream: streaming,
-				collapsed: toggles.get(first) ?? (!thinkingLive && !expand),
+				collapsed,
 				tokens,
 				start,
-				took: thinkingLive ? undefined : took,
+				took: elapsed,
+				...(draw === "compact" && presentation ? { label: thinkingLabel(presentation, thoughtLine(elapsed)) } : {}),
 				spaceAfter: lastVisible > last,
-			});
-			if (extensions) {
+			};
+			const prev = heldThinking.get(key);
+			const part = prev && Bun.deepEquals(prev, next) ? prev : next;
+			heldThinking.set(key, part);
+			out.set(key, part);
+			// A folded compact row has no body, so the renderer under it stays hidden until the section opens.
+			if (extensions && !(draw === "compact" && collapsed)) {
 				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
 			}
 		};
@@ -667,8 +749,20 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		}
 		const error = errorPart(displayed, model);
 		if (error) out.set("error", { kind: "error", error });
+		for (const key of heldThinking.keys()) if (!out.has(key)) heldThinking.delete(key);
 		return out;
 	});
+	// Keep the section answers subscribed after the reply leaves the viewport, and replay only
+	// when they change. `block` is assigned once mount returns; the first run does not read it.
+	const thinkingShown = computed(() => {
+		const rows: unknown[] = [];
+		for (const [key, part] of parts()) {
+			if (part.kind !== "thinking") continue;
+			rows.push([key, part.collapsed, part.live, part.took ?? null, part.label ?? null, part.text]);
+		}
+		return rows;
+	});
+	model.watchThinking?.(thinkingShown);
 
 	// Grouped reads may finish after the assistant's block has settled in the native host.
 	const revise = settledRevision();
@@ -763,20 +857,24 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			}}
 		>
 			<For each={slots}>
-				{slot => (
-					<ReplyPart
-						slot={slot}
-						part={() => parts().get(slot)}
-						now={now}
-						figureCell={model.figureCell}
-						figureRows={model.figureRows}
-						embedHost={model.embedHost}
-						showFigureImages={showFigureImages}
-						rate={() => read(model.thinkingRate) ?? 0}
-						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
-						fleet={model.fleet}
-					/>
-				)}
+				{slot => {
+					// A sibling section's refresh re-runs `parts`. The same part object does not redraw this slot.
+					const part = computed(() => parts().get(slot));
+					return (
+						<ReplyPart
+							slot={slot}
+							part={part}
+							now={now}
+							figureCell={model.figureCell}
+							figureRows={model.figureRows}
+							embedHost={model.embedHost}
+							showFigureImages={showFigureImages}
+							rate={() => read(model.thinkingRate) ?? 0}
+							thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
+							fleet={model.fleet}
+						/>
+					);
+				}}
 			</For>
 			<RequestLine
 				trace={() => read(model.request)}
@@ -1059,10 +1157,24 @@ function ReplyPart(props: {
 					const took = thinking()?.took;
 					return took === undefined ? undefined : Math.max(0, Math.round(took));
 				}}
-				term={() => ({ spaceAfter: thinking()?.spaceAfter })}
+				term={() => {
+					const part = thinking();
+					// The terminal painter ignores `collapsed` and always drew the body. A presenter's
+					// folded row is the only case it draws a line instead.
+					return {
+						spaceAfter: part?.spaceAfter,
+						...(part?.collapsed && part.label ? { row: part.label } : {}),
+					};
+				}}
 			>
 				{() =>
-					live() ? (
+					thinking()?.label ? (
+						<text
+							key="head"
+							spans={() => thinking()?.label ?? []}
+							title={() => thinkingTokenTitle(thinking()?.tokens)}
+						/>
+					) : live() ? (
 						<LiveThinkingHead key="head" progress={thinking} now={props.now} rate={props.rate} />
 					) : (
 						<text

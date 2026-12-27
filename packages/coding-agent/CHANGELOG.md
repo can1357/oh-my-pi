@@ -4,6 +4,7 @@
 
 ### Added
 
+- A transcript presenter can answer for a thinking section (`hidden`, `compact`, or `full`), including while it streams. A compact label keeps its spans. With no answer, thinking draws as before, in the terminal and in Tern ([#24677](https://github.com/can1357/oh-my-pi/pull/24677) by [@sllrs](https://github.com/sllrs)).
 - Extensions can read the effective session approval mode with `ctx.getApprovalMode()` without waiting for a prompt ([#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
 - Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent or thinking title, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - In Spotlight experiment sessions, `web_search` shows the most relevant passages of each long source snippet instead of its first 240 characters while the result stays short, so evidence deep in a snippet reaches the model ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz))
