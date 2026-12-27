@@ -14,7 +14,11 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
 import { decodePixels, type RgbaPixels, readImageHeaderDimensions } from "../../../utils/image-resize";
-import { readBoundedImageFile, readBoundedImageResponse } from "../../../utils/bounded-image-source";
+import {
+	decodeBoundedImageDataUrl,
+	readBoundedImageFile,
+	readBoundedImageResponse,
+} from "../../../utils/bounded-image-source";
 import {
 	DEFAULT_FIGURE_CELL,
 	type FigureCell,
@@ -69,7 +73,9 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 };
 
 async function loadImage(src: string, cwd: string, signal: AbortSignal): Promise<{ bytes: Uint8Array; mime: string }> {
-	if (/^https?:/i.test(src) || src.startsWith("data:")) {
+	const data = decodeBoundedImageDataUrl(src);
+	if (data) return { bytes: data.bytes, mime: data.mime ?? "image/png" };
+	if (/^https?:/i.test(src)) {
 		const response = await fetch(src, { signal });
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
 		return {
@@ -103,7 +109,8 @@ export interface FormMediaOptions {
 
 /**
  * The pictures of `form` by content key (`c<section>.<block>`, and `k<card>.<block>` in its cards), loading in
- * the background.
+ * the background. All image loads share one 30-second deadline starting at this call; callers must call
+ * `dispose()` on close to abort pending loads and drop late results.
  */
 export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions = {}) {
 	const controller = new AbortController();

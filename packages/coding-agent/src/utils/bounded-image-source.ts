@@ -14,15 +14,22 @@ function checkImageFile(stat: { isFile(): boolean; size: number }): void {
 	if (stat.size > MAX_BYTES) throw imageTooLarge();
 }
 
-/** Decode a data URL without allocating a base64 payload over the display limit. */
+/** Decode a data URL without allocating a payload over the display limit. */
 export function decodeBoundedImageDataUrl(src: string): { bytes: Uint8Array; mime?: string } | undefined {
-	const data = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(src);
+	const data = /^data:([^,]*),(.*)$/is.exec(src);
 	if (!data) return undefined;
-	const encoded = data[3]!;
-	const mime = data[1] || undefined;
-	if (data[2]) {
+	const header = data[1]!;
+	const encoded = data[2]!;
+	const base64 = /;\s*base64\s*$/i.exec(header);
+	const mime = (base64 ? header.slice(0, base64.index) : header).trim() || undefined;
+	if (base64) {
 		if (Buffer.byteLength(encoded, "base64") > MAX_BYTES) throw imageTooLarge();
 		return { bytes: Buffer.from(encoded, "base64"), mime };
+	}
+	let decodedBytes = 0;
+	for (let i = 0; i < encoded.length; i++) {
+		if (encoded[i] === "%" && i + 2 < encoded.length) i += 2;
+		if (++decodedBytes > MAX_BYTES) throw imageTooLarge();
 	}
 	const bytes = Buffer.from(decodeURIComponent(encoded));
 	if (bytes.byteLength > MAX_BYTES) throw imageTooLarge();
