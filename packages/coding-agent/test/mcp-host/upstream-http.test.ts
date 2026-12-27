@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { type McpRemoteSpec, mcpIdentity, mcpPublicIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/http-upstream";
@@ -18,6 +19,7 @@ import {
 	MCPMeta,
 	requestMeta,
 } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { postmortem, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { httpSpec, realDeps } from "./upstream-support";
@@ -1330,18 +1332,25 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 	});
 
 	it("stops reopening a listener that repeatedly closes without messages", async () => {
+		const retryPause = vi.spyOn(piUtils, "sleepLong").mockResolvedValue();
 		const fourth = Promise.withResolvers<void>();
 		const { url, seen } = serve(() => {
 			if (seen.length === 4) fourth.resolve();
-			return new Response("retry: 10\n\n", SSE);
+			return seen.length <= 4 ? new Response("retry: 10\n\n", SSE) : stalled(": open\n\n", SSE);
 		});
 		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
 
 		await upstream.startSSEListener();
-
 		await withTimeout(fourth.promise, SETTLE_MS, "the listener never reached its retry budget");
-		await Bun.sleep(100);
-		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET"]);
+
+		// Starting a listener does nothing while the old one still runs, so the fifth GET is either its retry, which
+		// pauses first, or the new listener, which shows the old one gave up.
+		while (seen.length === 4) {
+			await upstream.startSSEListener();
+			await scheduler.yield();
+		}
+		expect(retryPause).toHaveBeenCalledTimes(3);
+		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET", "GET"]);
 	});
 
 	it("keeps polling a server that primes each listener with an event id and closes it", async () => {
