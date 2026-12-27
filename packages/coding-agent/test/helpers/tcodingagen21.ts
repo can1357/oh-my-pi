@@ -91,6 +91,7 @@ export function hostContext(
 			model: undefined,
 			thinkingLevel: undefined,
 			subscribe: () => noop,
+			subscribeUserWaits: () => noop,
 			emitNotice: noop,
 			promptCustomMessage: resolved,
 			abort: resolved,

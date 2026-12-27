@@ -188,9 +188,13 @@ export interface UsageFallbackConfirmation {
  * Confirms whether a reserve-triggered model fallback may proceed.
  *
  * Interactive callers use the confirmation details to present the pending
- * route change; aborting `signal` cancels that pending confirmation.
+ * route change; aborting `signal` cancels that pending confirmation. `onScreen` hears whether it shows.
  */
-export type UsageFallbackConfirmer = (confirmation: UsageFallbackConfirmation, signal: AbortSignal) => Promise<boolean>;
+export type UsageFallbackConfirmer = (
+	confirmation: UsageFallbackConfirmation,
+	signal: AbortSignal,
+	onScreen?: (shown: boolean) => void,
+) => Promise<boolean>;
 
 /** Identifies a retry fallback chain already entered during startup model resolution. */
 export interface InitialRetryFallbackState {

@@ -47,6 +47,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import type { OnScreen } from "../../extensibility/extensions/user-wait";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
@@ -162,6 +163,11 @@ function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectIt
 function ownKeys(node: UiNode): UiNode {
 	node.ownsKeys = true;
 	return node;
+}
+
+/** Reports a dialog's view gone however it closed, after a queued dialog that follows it is up: no gap between their waits. */
+function leftScreen(options: Pick<ExtensionUIDialogOptions, "onScreen"> | undefined): () => void {
+	return () => queueMicrotask(() => options?.onScreen?.(false));
 }
 
 /** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
@@ -299,8 +305,8 @@ export class ExtensionUiController {
 			},
 			getEditorText: () => this.ctx.composer.text(),
 			editor: (title, prefill, dialogOptions, editorOptions) =>
-				this.#raceCollabDialog({ kind: "editor", title, prefill }, dialogOptions?.signal, signal =>
-					this.showHookEditor(title, prefill, { ...dialogOptions, signal }, editorOptions),
+				this.#raceCollabDialog({ kind: "editor", title, prefill }, dialogOptions, shown =>
+					this.showHookEditor(title, prefill, shown, editorOptions),
 				),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
 			composer: {
@@ -370,7 +376,7 @@ export class ExtensionUiController {
 		};
 		this.ctx.setToolUIContext(uiContext, true);
 		this.#toolUIContext = uiContext;
-		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal) => {
+		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal, onScreen) => {
 			const reserve =
 				confirmation.remainingPercent === undefined
 					? "inside the configured reserve margin"
@@ -378,7 +384,7 @@ export class ExtensionUiController {
 			return this.showHookConfirm(
 				"Coding-plan reserve reached",
 				`${confirmation.from} has ${reserve}. Switch to ${confirmation.to}? Choose No to keep using the current plan.`,
-				{ signal },
+				{ signal, onScreen },
 			);
 		});
 		this.#unsubscribeBeforeSessionSwitch?.();
@@ -428,7 +434,7 @@ export class ExtensionUiController {
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
 			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),
-			openPlanReview: () => this.ctx.openPlanReview({ fromExtension: true }),
+			openPlanReview: userOpened => this.ctx.openPlanReview({ fromExtension: true, userOpened }),
 			sessionModes: this.ctx.sessionModes,
 			keybindings: this.ctx.keybindings,
 			getContextUsage: () => session.getContextUsage(),
@@ -621,8 +627,8 @@ export class ExtensionUiController {
 			helpText: dialogOptions?.helpText,
 			...(extra?.kind === "permission" ? { approval: true } : {}),
 		};
-		return this.#raceCollabDialog(request, dialogOptions?.signal, signal =>
-			this.showHookSelector(title, options, { ...dialogOptions, signal }, extra),
+		return this.#raceCollabDialog(request, dialogOptions, shown =>
+			this.showHookSelector(title, options, shown, extra),
 		);
 	}
 
@@ -668,8 +674,9 @@ export class ExtensionUiController {
 			}
 		});
 		try {
-			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
-				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
+			const signal = linkedSignal(dialogOptions?.signal, steered);
+			const choice = await this.#raceCollabDialog(request, { signal, onScreen: dialogOptions?.onScreen }, shown =>
+				this.#presentDialog({ kind: "permission", msg: prompt.compact }, shown, settle => {
 					const composer = this.ctx.composer;
 					const grants = prompt.grants ?? [];
 					const answer = (choice: ApprovalChoice): void => {
@@ -757,9 +764,9 @@ export class ExtensionUiController {
 		// strings/arrays instead of throwing on the guest path or taking down the local render.
 		const normalized = normalizeDialogQuestions(questions);
 		return this.#raceGuest(
-			dialogOptions?.signal,
-			signal => this.#showLocalAskDialog(normalized, signal, dialogOptions),
-			(host, signal) => this.#runGuestAskDialog(host, normalized, signal),
+			dialogOptions,
+			shown => this.#showLocalAskDialog(normalized, shown.signal, shown),
+			(host, signal, onHeld) => this.#runGuestAskDialog(host, normalized, signal, onHeld),
 		);
 	}
 
@@ -792,41 +799,55 @@ export class ExtensionUiController {
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
 		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
-			dialogOptions?.signal,
-			signal =>
+			dialogOptions,
+			shown =>
 				form.cards.length > 0
-					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
-					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
-			(host, signal) => this.#runGuestForm(host, form, signal),
+					? this.#showLocalSwipeDeck(form, shown.signal, shown)
+					: this.#showLocalFormDialog(form, shown.signal, shown, declinable),
+			(host, signal, onHeld) => this.#runGuestForm(host, form, signal, onHeld),
 		);
 	}
 
 	/**
 	 * Race a local dialog against its collab-guest mirror: the first answer (a guest cancel included)
 	 * wins and aborts the other side. A guest `unavailable` is not an answer: the local dialog (the
-	 * host user may be mid-keystroke in it) keeps running and its result is returned.
+	 * host user may be mid-keystroke in it) keeps running and its result is returned. The question is
+	 * on screen while the local dialog is, or while a guest who can answer has it.
 	 */
 	async #raceGuest<T>(
-		signal: AbortSignal | undefined,
-		local: (signal: AbortSignal | undefined) => Promise<T | undefined>,
-		remote: (host: CollabHost, signal: AbortSignal) => Promise<GuestResult<T | undefined>> | null,
+		options: ExtensionUIDialogOptions | undefined,
+		local: (options: ExtensionUIDialogOptions) => Promise<T | undefined>,
+		remote: (host: CollabHost, signal: AbortSignal, onHeld: OnScreen) => Promise<GuestResult<T | undefined>> | null,
 	): Promise<T | undefined> {
+		const signal = options?.signal;
 		const host = this.ctx.collabHost;
 		const remoteAbort = new AbortController();
-		const remoteResult = host ? remote(host, linkedSignal(signal, remoteAbort)) : null;
-		if (!remoteResult) return local(signal);
+		// The local dialog starts right after the guests' copies go out, and says so itself if it has to queue.
+		const shown = { local: true, guest: false };
+		const report = (side: "local" | "guest", onScreen: boolean): void => {
+			shown[side] = onScreen;
+			options?.onScreen?.(shown.local || shown.guest);
+		};
+		const remoteResult = host ? remote(host, linkedSignal(signal, remoteAbort), held => report("guest", held)) : null;
+		if (!remoteResult) return local(options ?? {});
 		const localAbort = new AbortController();
-		const localWinner = local(linkedSignal(signal, localAbort)).then(value => ({ remote: false, value }));
+		const localWinner = local({
+			...options,
+			signal: linkedSignal(signal, localAbort),
+			onScreen: onScreen => report("local", onScreen),
+		}).then(value => ({ remote: false, value }));
 		const winner = await Promise.race([
 			localWinner,
-			remoteResult.then(result =>
-				result.kind === "unavailable"
-					? localWinner
-					: {
-							remote: true,
-							value: result.kind === "answered" ? result.value : undefined,
-						},
-			),
+			remoteResult.then(result => {
+				if (result.kind === "unavailable") {
+					report("guest", false);
+					return localWinner;
+				}
+				return {
+					remote: true,
+					value: result.kind === "answered" ? result.value : undefined,
+				};
+			}),
 		]);
 		(winner.remote ? localAbort : remoteAbort).abort();
 		return winner.value;
@@ -835,11 +856,11 @@ export class ExtensionUiController {
 	/** Race a single local prompt against the same prompt mirrored to collab guests. */
 	#raceCollabDialog(
 		request: CollabUiRequestDraft,
-		signal: AbortSignal | undefined,
-		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+		options: ExtensionUIDialogOptions | undefined,
+		local: (options: ExtensionUIDialogOptions) => Promise<string | undefined>,
 	): Promise<string | undefined> {
-		return this.#raceGuest(signal, local, (host, remoteSignal) =>
-			host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
+		return this.#raceGuest(options, local, (host, signal, onHeld) =>
+			host.requestGuestUi(request, signal, { retainOnReconnect: true, onHeld }),
 		);
 	}
 
@@ -976,7 +997,8 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
+		const shown = { signal, onScreen: dialogOptions.onScreen };
+		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, shown, settle => {
 			const model = new HtmlFormModel(
 				form,
 				{
@@ -1067,7 +1089,8 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: cardQuestion(form.cards[0]!),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
+		const shown = { signal, onScreen: dialogOptions.onScreen };
+		return this.#presentDialog<ExtensionFormDialogResult>(prompt, shown, settle => {
 			const model = new SwipeDeckModel(
 				form,
 				{
@@ -1118,6 +1141,7 @@ export class ExtensionUiController {
 		host: CollabHost,
 		form: HtmlForm,
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<ExtensionFormDialogResult>> {
 		const questions = fieldQuestions(form);
 		const data: HtmlFormData = Object.fromEntries(form.hidden);
@@ -1126,14 +1150,20 @@ export class ExtensionUiController {
 			const question = sanitizeCarriageReturns(questions.get(field) ?? field.name);
 			const result =
 				field.kind === "choice"
-					? await this.#runGuestFormChoice(host, field, question, signal)
-					: await this.#runGuestFormText(host, field, question, signal);
+					? await this.#runGuestFormChoice(host, field, question, signal, onHeld)
+					: await this.#runGuestFormText(host, field, question, signal, onHeld);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[field.name] = result.value;
 		}
 		for (const card of form.cards) {
 			if (!card.name) continue;
-			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal);
+			const result = await this.#runGuestCard(
+				host,
+				card,
+				sanitizeCarriageReturns(cardQuestion(card)),
+				signal,
+				onHeld,
+			);
 			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[card.name] = result.value;
 		}
@@ -1146,6 +1176,7 @@ export class ExtensionUiController {
 		card: SwipeCard,
 		question: string,
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<boolean | undefined>> {
 		const rows = disambiguateDisplayLabels(
 			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
@@ -1160,6 +1191,7 @@ export class ExtensionUiController {
 				helpText: guestAskHelpText("select"),
 			},
 			signal,
+			onHeld,
 		);
 		if (choice.kind !== "answered") return choice;
 		const picked = rows.indexOf(choice.value);
@@ -1175,6 +1207,7 @@ export class ExtensionUiController {
 		field: ChoiceField,
 		question: string,
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<HtmlFormValue | undefined>> {
 		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
 		// Nothing a guest could pick: the group contributes nothing, as in the local form.
@@ -1213,7 +1246,7 @@ export class ExtensionUiController {
 						selectionMarker: "radio",
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestAsk(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal, onHeld);
 			if (choice.kind !== "answered") return choice;
 			if (field.multi && choice.value === ASK_NEXT_OPTION) {
 				return { kind: "answered", value: choiceValue(field, checked, other) };
@@ -1224,7 +1257,7 @@ export class ExtensionUiController {
 					continue;
 				}
 				// A free-text answer on one line.
-				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal, onHeld);
 				if (typed.kind === "unavailable") return typed;
 				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
 				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
@@ -1254,6 +1287,7 @@ export class ExtensionUiController {
 		field: TextField,
 		question: string,
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<HtmlFormValue>> {
 		let text = field.value;
 		let error: string | undefined;
@@ -1266,6 +1300,7 @@ export class ExtensionUiController {
 					prefill: text,
 				},
 				signal,
+				onHeld,
 			);
 			if (input.kind !== "answered") return input;
 			// A single-line input cannot hold line breaks.
@@ -1286,7 +1321,8 @@ export class ExtensionUiController {
 	): Promise<ExtensionAskDialogResult | undefined> {
 		type PromptAnswer = AskDialogPromptValue | AskDialogPromptDraft | undefined;
 		const prompt = { kind: "question", msg: questions[0]?.question } as const;
-		return this.#presentDialog<ExtensionAskDialogResult>(prompt, signal, settle => {
+		const shown = { signal, onScreen: dialogOptions.onScreen };
+		return this.#presentDialog<ExtensionAskDialogResult>(prompt, shown, settle => {
 			let promptEditor: OverlayHandle | undefined;
 			let promptResolve: ((value: PromptAnswer) => void) | undefined;
 			let closed = false;
@@ -1414,10 +1450,11 @@ export class ExtensionUiController {
 		host: CollabHost,
 		questions: ExtensionAskDialogQuestion[],
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<ExtensionAskDialogResult>> {
 		const results: ExtensionAskDialogResultItem[] = [];
 		for (const question of questions) {
-			const result = await this.#runGuestAskQuestion(host, question, signal);
+			const result = await this.#runGuestAskQuestion(host, question, signal, onHeld);
 			if (result.kind !== "answered") return result;
 			if (result.value === "chat") return { kind: "answered", value: { kind: "chat" } };
 			results.push(result.value);
@@ -1429,6 +1466,7 @@ export class ExtensionUiController {
 		host: CollabHost,
 		question: ExtensionAskDialogQuestion,
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<ExtensionAskDialogResultItem | "chat">> {
 		const selected = new Set<string>();
 		let customInput: string | undefined;
@@ -1475,7 +1513,7 @@ export class ExtensionUiController {
 						markableCount,
 						helpText: guestAskHelpText("select"),
 					};
-			const choice = await this.#requestGuestAsk(host, request, signal);
+			const choice = await this.#requestGuestAsk(host, request, signal, onHeld);
 			if (choice.kind !== "answered") return choice;
 			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
 			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
@@ -1487,6 +1525,7 @@ export class ExtensionUiController {
 						title: boundPromptTitle("Custom answer: ", displayQuestion, this.ctx.shell.size().columns),
 					},
 					signal,
+					onHeld,
 				);
 				if (input.kind === "unavailable") return input;
 				// Guest cancelled the Other editor: return to the option list instead of cancelling the whole ask.
@@ -1519,10 +1558,12 @@ export class ExtensionUiController {
 		host: CollabHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
+		onHeld: OnScreen,
 	): Promise<GuestResult<string>> {
 		const remote = host.requestGuestUi(request, signal, {
 			retainOnReconnect: true,
 			ask: true,
+			onHeld,
 		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
@@ -1547,7 +1588,7 @@ export class ExtensionUiController {
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { slider?: HookSelectorSlider; kind?: DialogKind; confirm?: boolean },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			// Left/Right report the key, then dismiss the selector.
 			const thenCancel = (key: "onLeft" | "onRight") =>
@@ -1572,7 +1613,7 @@ export class ExtensionUiController {
 						maxVisible,
 						slider: extra?.slider,
 					}),
-				focusKind("picker", "list"),
+				{ ...focusKind("picker", "list"), onClose: leftScreen(dialogOptions) },
 			);
 			return () => this.hideHookSelector();
 		});
@@ -1587,7 +1628,7 @@ export class ExtensionUiController {
 		source: ExtensionUISearchSource<T>,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<T | undefined> {
-		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			this.ctx.hookSelector = this.#showEditorAreaDialog(
 				() =>
@@ -1601,7 +1642,7 @@ export class ExtensionUiController {
 						anchor: this.ctx.shell.native() ? "composer" : undefined,
 						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
-				focusKind("picker", "list"),
+				{ ...focusKind("picker", "list"), onClose: leftScreen(dialogOptions) },
 			);
 			return () => this.hideHookSelector();
 		});
@@ -1633,7 +1674,7 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, settle => {
 			this.ctx.hookInput = this.#showEditorAreaDialog(
 				() =>
 					HookInput({
@@ -1647,7 +1688,7 @@ export class ExtensionUiController {
 						onSubmit: value => settle(value),
 						onCancel: () => settle(undefined),
 					}),
-				focusKind("input"),
+				{ ...focusKind("input"), onClose: leftScreen(dialogOptions) },
 			);
 			return () => this.hideHookInput();
 		});
@@ -1688,7 +1729,7 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, settle => {
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
@@ -1704,7 +1745,7 @@ export class ExtensionUiController {
 						onSubmit: value => settle(value),
 						onCancel: () => settle(undefined),
 					}),
-				focusKind("editor"),
+				{ ...focusKind("editor"), onClose: leftScreen(dialogOptions) },
 			);
 			return () => this.hideHookEditor();
 		});
@@ -1772,8 +1813,9 @@ export class ExtensionUiController {
 							onError: error => this.#reportRenderError("custom view", error),
 						}) ?? [],
 					);
+				options?.onScreen?.(true);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
+					handle = this.#showEditorAreaDialog(view, { focus: ownKeys, onClose: leftScreen(options) });
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
@@ -1784,6 +1826,7 @@ export class ExtensionUiController {
 					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
+					onClose: leftScreen(options),
 				});
 				options.onHandle?.({
 					get closed() {
@@ -1984,9 +2027,10 @@ export class ExtensionUiController {
 	 */
 	#presentDialog<T = string>(
 		prompt: { readonly kind: DialogKind; readonly msg?: string },
-		signal: AbortSignal | undefined,
+		options: Pick<ExtensionUIDialogOptions, "signal" | "onScreen"> | undefined,
 		present: (settle: (value: T | undefined) => void) => () => void,
 	): Promise<T | undefined> {
+		const signal = options?.signal;
 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
 		let settled = false;
 		let started = false;
@@ -2016,6 +2060,7 @@ export class ExtensionUiController {
 			if (settled) return this.#advanceDialogQueue();
 			started = true;
 			this.#dialogActive = true;
+			options?.onScreen?.(true);
 			// Held before `present` so a synchronous settle still releases it.
 			const { kind, msg } = prompt;
 			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
@@ -2034,8 +2079,10 @@ export class ExtensionUiController {
 			return promise;
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
-		if (this.#dialogActive) this.#dialogQueue.push(startPresentation);
-		else startPresentation();
+		if (this.#dialogActive) {
+			options?.onScreen?.(false);
+			this.#dialogQueue.push(startPresentation);
+		} else startPresentation();
 		return promise;
 	}
 

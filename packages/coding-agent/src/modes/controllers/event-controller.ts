@@ -563,6 +563,7 @@ export class EventController {
 	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
 	#pendingReply: AssistantView | undefined;
 	#unwatchRequests: (() => void) | undefined;
+	#unwatchUserWaits: (() => void) | undefined;
 	// Deltas already fed to speech at arrival by the coalescer. `#handleMessageUpdate`
 	// also vocalizes so the direct `handleEvent` path (tests, session focus replay)
 	// keeps working — the WeakSet makes the coalesced path speak each delta exactly
@@ -717,6 +718,8 @@ export class EventController {
 	dispose(): void {
 		this.#unwatchRequests?.();
 		this.#unwatchRequests = undefined;
+		this.#unwatchUserWaits?.();
+		this.#unwatchUserWaits = undefined;
 		this.#detachToolApprovalPreviewWaiter?.();
 		this.#detachToolApprovalPreviewWaiter = undefined;
 		this.#clearApprovalPreviewGates();
@@ -1499,7 +1502,8 @@ export class EventController {
 
 	/**
 	 * Follow `session`'s main-loop requests: each one mounts its reply view as it
-	 * is sent, so the connection line can show before the provider answers.
+	 * is sent, so the connection line can show before the provider answers. Its
+	 * waits for the user show in the working row as they begin and end.
 	 * Called when the UI subscribes and whenever focus re-points the transcript.
 	 */
 	watchRequests(session: AgentViewSession): void {
@@ -1509,6 +1513,10 @@ export class EventController {
 				// Queued work can outlive a focus change: only the viewed session's requests mount.
 				if (this.ctx.viewSession === session) this.#presentPendingReply(trace);
 			});
+		});
+		this.#unwatchUserWaits?.();
+		this.#unwatchUserWaits = session.subscribeUserWaits?.(() => {
+			if (this.ctx.viewSession === session && this.ctx.working !== undefined) this.ctx.ensureWorkingRow();
 		});
 	}
 

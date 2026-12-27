@@ -7,10 +7,15 @@
 import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { Extension, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EventController } from "../src/modes/controllers/event-controller";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../src/thread/remote-agent-session";
+import { cfgCompactionEnabled, cfgCompactionThresholdTokens } from "../src/session/context-settings";
 import { cfgDisplayWorkingTime } from "../src/modes/settings";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { StatusHud } from "../src/ui/dock";
@@ -22,16 +27,26 @@ describe("InteractiveMode live working label", () => {
 	let jobs: AsyncJobManager;
 	let jobGate: PromiseWithResolvers<string>;
 	let mock: MockModel;
+	/** The session's extensions; the runner reads them live. */
+	let extensions: Extension[];
 	const h = useModeHarness({
 		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
 		agent: { getApiKey: () => "test-key", streamFn: (...args) => mock.stream(...args) },
-		session: () => {
+		session: ({ dir, sessionManager, modelRegistry }) => {
 			mock = createMockModel({ responses: [{ content: ["job started"], stopReason: "stop" }] });
 			jobs = new AsyncJobManager({});
 			jobGate = Promise.withResolvers<string>();
+			extensions = [];
 			return {
 				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
 				asyncJobManager: jobs,
+				extensionRunner: new ExtensionRunner(
+					extensions,
+					new ExtensionRuntime(),
+					dir,
+					sessionManager,
+					modelRegistry,
+				),
 			};
 		},
 	});
@@ -125,6 +140,12 @@ describe("InteractiveMode live working label", () => {
 		const state = { runStartedAt: start + 1_000_000, lastPromptAt: start + 2_000_000 };
 		const guest = spyOn(h.mode, "collabGuest", "get").mockReturnValue({ state } as typeof h.mode.collabGuest);
 		expect(times()).toEqual([start + 2_000_000, start + 1_000_000]);
+		// Without `userWaits` above the host is an older one; a newer one says when it waits.
+		guest.mockReturnValue({
+			state: { ...state, userWaits: { ms: 0, since: start + 2_500_000 } },
+		} as typeof h.mode.collabGuest);
+		expect(times()).toEqual([start + 2_500_000, start + 1_000_000]);
+		expect(statusRows().join()).toContain("Waiting for you");
 		guest.mockRestore();
 	});
 
@@ -238,6 +259,135 @@ describe("InteractiveMode live working label", () => {
 			}
 		},
 	);
+
+	it("shows a wait for the user as it begins, keeps it over new work labels, and goes on where it stopped", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const start = Date.now();
+		setSystemTime(start);
+		const seen: unknown[] = [];
+		const row = () => [statusRows().join(), shownTimes()];
+		mock = createMockModel({
+			responses: [
+				async () => {
+					await h.mode.eventController.runSerialized(async () => {});
+					h.mode.setWorkingMessage("Listing files");
+					setSystemTime(start + 60_000);
+					const answer = Promise.withResolvers<void>();
+					const settled = h.session.waitForUser(() => answer.promise);
+					h.mode.setWorkingMessage("Reading notes");
+					seen.push(row());
+					setSystemTime(start + 660_000);
+					answer.resolve();
+					await settled;
+					seen.push(row());
+					return { content: ["ok"] };
+				},
+			],
+		});
+		await h.session.prompt("go");
+		await h.session.waitForIdle();
+		expect(seen).toEqual([
+			[expect.stringContaining("Waiting for you"), [start + 60_000, undefined]],
+			[expect.stringContaining("Reading notes"), [start + 600_000, undefined]],
+		]);
+	});
+
+	it("shows a wait for the user over the compaction row, and that row again after the answer", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const start = Date.now();
+		setSystemTime(start);
+		const seen: unknown[] = [];
+		const row = () => [statusRows().join(), shownTimes()];
+		const ask = Promise.withResolvers<void>();
+		const askFirst: ExtensionFactory = pi =>
+			pi.on("session_before_compact", async () => {
+				if (seen.length > 0) return { cancel: true };
+				// The app shows the compaction's row first.
+				await Bun.sleep(5);
+				setSystemTime(start + 60_000);
+				seen.push(row());
+				const settled = h.session.waitForUser(() => ask.promise);
+				seen.push(row());
+				// A guest hears of an answer and the next question in one update.
+				const waits = spyOn(h.session, "userWaits", "get");
+				waits.mockReturnValue({ ms: 240_000, since: start + 300_000 });
+				h.mode.ensureWorkingRow();
+				seen.push(row());
+				waits.mockRestore();
+				setSystemTime(start + 660_000);
+				ask.resolve();
+				await settled;
+				seen.push(row());
+				return { cancel: true };
+			});
+		extensions.push(
+			await loadExtensionFromFactory(askFirst, h.dir, new EventBus(), new ExtensionRuntime(), "ask-first"),
+		);
+		mock = createMockModel({
+			responses: [
+				{ content: ["read"] },
+				() => {
+					// From here on, so the run is open when it compacts.
+					cfgCompactionEnabled.override(h.session.settings, true);
+					cfgCompactionThresholdTokens.override(h.session.settings, 1000);
+					return { content: [{ type: "toolCall", name: "none", arguments: {} }], stopReason: "toolUse" };
+				},
+				{ content: ["ok"] },
+			],
+		});
+		await h.session.prompt("an earlier question ".repeat(10_000));
+		await h.session.waitForIdle();
+		await h.session.prompt("go");
+		await h.session.waitForIdle();
+		expect(seen).toEqual([
+			[expect.stringContaining("Handing off…"), [start, undefined]],
+			[expect.stringContaining("Waiting for you"), [start + 60_000, undefined]],
+			[expect.stringContaining("Waiting for you"), [start + 300_000, undefined]],
+			[expect.stringContaining("Handing off…"), [start, undefined]],
+		]);
+	});
+
+	it("shows the wait of a viewed worker subagent opened before or during the view", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		const start = Date.now() - 3_600_000;
+		const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...mirrored } = emptyMirrorState();
+		const remote = new RemoteAgentSession({
+			key: "w2:1",
+			home: "w2" as RemoteAgentSession["home"],
+			agentId: "W2",
+			host: new SessionHostClient({ notify() {}, call: async () => undefined } as never),
+			state: {
+				...mirrored,
+				pendingWake: hasPendingWake,
+				ownSessionStats: sessionStats,
+				extensionRoots: effectiveExtensionRoots,
+				isStreaming: true,
+				runStartedAt: start,
+				lastPromptAt: start,
+				userWaits: { ms: 0, since: start + 60_000 },
+			},
+			messages: [],
+		});
+		const registry = AgentRegistry.global();
+		registry.register({ id: "W2", displayName: "W2", kind: "sub", session: remote, status: "running" });
+		try {
+			await h.mode.focusAgentSession("W2");
+			expect(statusRows().join()).toContain("Waiting for you");
+			expect(shownTimes()).toEqual([start + 60_000, undefined]);
+			remote.applyPatch({ userWaits: { ms: 600_000 } });
+			expect(statusRows().join()).not.toContain("Waiting for you");
+			expect(shownTimes()).toEqual([start + 600_000, undefined]);
+			remote.applyPatch({ userWaits: { ms: 600_000, since: start + 1_200_000 } });
+			expect(shownTimes()).toEqual([start + 1_200_000, undefined]);
+			await h.mode.unfocusSession();
+			// Main is idle: the worker's wait does not follow the view back.
+			remote.applyPatch({ userWaits: { ms: 900_000, since: start + 1_800_000 } });
+			expect(statusRows()).toEqual([]);
+		} finally {
+			await h.mode.unfocusSession();
+			registry.unregister("W2");
+		}
+	});
 
 	/** Drive a loop whose parallel calls start and finish; returns the row reader. */
 	async function finishedParallelTools(...intents: string[]) {

@@ -1087,6 +1087,7 @@ describe("AgentSession retry fallback", () => {
 		expect(confirmFallback).toHaveBeenCalledWith(
 			{ from: SONNET, to: MINI, remainingPercent: 2 },
 			expect.any(AbortSignal),
+			expect.any(Function),
 		);
 		expect(requested).toEqual([MINI]);
 		expect(asked).toEqual({ turn: undefined, releases: [1] });

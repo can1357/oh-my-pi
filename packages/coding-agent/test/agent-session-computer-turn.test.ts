@@ -140,14 +140,7 @@ describe("AgentSession computer display hold per turn", () => {
 		let running = session.prompt("go").catch(() => undefined);
 		await fixture.streaming.promise;
 		expect(held()).toBe(1);
-		// A plan proposal handler runs as a wait for the user.
-		let during: number | undefined = -1;
-		session.setPlanProposalHandler(async () => {
-			during = held();
-			return { content: [{ type: "text", text: "approved" }] };
-		});
-		await session.peekPlanProposalHandler()!("plan");
-		expect(during).toBeUndefined();
+		await openDialog()();
 		expect(held()).toBe(2);
 
 		const settleFirst = openDialog();
@@ -179,5 +172,30 @@ describe("AgentSession computer display hold per turn", () => {
 		await running;
 		expect(releases).toEqual([1, 2, 3, 4]);
 		expect(resumes).toEqual(["1->2", "2->3"]);
+	});
+
+	it("holds again once a dialog leaves the screen unanswered, whenever it settles", async () => {
+		const { session, fixture, held } = createSession([slow]);
+		const running = session.prompt("go").catch(() => undefined);
+		await fixture.streaming.promise;
+		const answer = Promise.withResolvers<string>();
+		let onScreen = (_shown: boolean) => {};
+		const settled = session.waitForUser(report => {
+			onScreen = report;
+			return answer.promise;
+		});
+		expect(held()).toBeUndefined();
+		expect(session.userWaits?.since).toBeNumber();
+		onScreen(false);
+		expect(held()).toBe(2);
+		expect(session.userWaits?.since).toBeUndefined();
+		answer.resolve("late");
+		expect(await settled).toBe("late");
+		// Nothing a settled dialog reports counts any more.
+		onScreen(true);
+		expect(held()).toBe(2);
+		expect(session.userWaits?.since).toBeUndefined();
+		await session.abort();
+		await running;
 	});
 });

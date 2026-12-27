@@ -45,6 +45,7 @@ import type {
 	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import type { UserWaits } from "../session/user-wait-clock";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
@@ -246,6 +247,7 @@ export interface SessionMirrorState {
 	isStreaming: boolean;
 	runStartedAt: number | undefined;
 	lastPromptAt: number | undefined;
+	userWaits: UserWaits | undefined;
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
@@ -549,6 +551,7 @@ export const SESSION_STATE_READERS: {
 	isStreaming: session => session.isStreaming,
 	runStartedAt: session => session.runStartedAt,
 	lastPromptAt: session => session.lastPromptAt,
+	userWaits: session => session.userWaits,
 	ircWakesPending: session => session.ircWakesPending,
 	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,

@@ -32,6 +32,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
+import type { UserWaits } from "./user-wait-clock";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -132,6 +133,8 @@ export interface AgentSessionHandle {
 	readonly runStartedAt: number | undefined;
 	/** When the current run took its last prompt; undefined between runs or when no prompt started it. */
 	readonly lastPromptAt: number | undefined;
+	/** The current run's waits for the user's answers since that prompt; undefined before the first. */
+	readonly userWaits: UserWaits | undefined;
 	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
 	readonly ircWakesPending: boolean;
 	/**
@@ -356,6 +359,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly compactionSpeculation: "idle" | "running" | "armed";
 	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
 	subscribeSpeculationState?(listener: () => void): () => void;
+	/** Subscribe to waits for the user that begin or end; returns the unsubscribe function. */
+	subscribeUserWaits?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */

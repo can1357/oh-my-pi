@@ -30,6 +30,7 @@ import type {
 	SteerOptions,
 } from "../session/agent-session-types";
 import type { CustomMessage } from "../session/messages";
+import type { UserWaits } from "../session/user-wait-clock";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
@@ -119,6 +120,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	get lastPromptAt(): number | undefined {
 		return this.#field("lastPromptAt");
+	}
+
+	get userWaits(): UserWaits | undefined {
+		return this.#field("userWaits");
 	}
 
 	get runStartedAt(): number | undefined {

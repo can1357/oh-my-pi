@@ -56,6 +56,7 @@ describe("RPC plan mode", () => {
 		let referencePath: string | undefined;
 		let referenceSent = false;
 		let awaitsUser = false;
+		let openWaits = 0;
 		let tools = options.writeDisabled ? ["read", "bash"] : ["read", "write", "bash"];
 		let failRestore = options.failRestore === true;
 		// Held steps stay pending until the test releases them.
@@ -116,6 +117,14 @@ describe("RPC plan mode", () => {
 			awaitUserBeforePlanDecision: () => {
 				awaitsUser = true;
 			},
+			waitForUser: async dialog => {
+				openWaits++;
+				try {
+					return await dialog(() => {});
+				} finally {
+					openWaits--;
+				}
+			},
 		};
 
 		// The plan the agent proposes: more lines than the approval previews.
@@ -166,6 +175,7 @@ describe("RPC plan mode", () => {
 			reference: () => referencePath,
 			referenceSent: () => referenceSent,
 			awaitsUser: () => awaitsUser,
+			waiting: () => openWaits > 0,
 			approvalsShown: () => approvalsShown,
 			handler: () => handler,
 			releaseActivation: () => activation.resolve(),
@@ -236,6 +246,18 @@ describe("RPC plan mode", () => {
 		expect(planning()).toBe(true);
 		expect(awaitsUser()).toBe(true);
 		expect(reference()).toBeUndefined();
+	});
+
+	test("waits for the user only while the approval is open", async () => {
+		const { controller, startProposal, waiting } = await setup();
+		await controller.setEnabled(true);
+		const { result, shown } = startProposal();
+		expect(waiting()).toBe(false);
+		const approval = await shown;
+		expect(waiting()).toBe(true);
+		approval.answer(RPC_PLAN_REFINE_OPTION);
+		await result;
+		expect(waiting()).toBe(false);
 	});
 
 	test("Stop closes the open approval and does not approve", async () => {

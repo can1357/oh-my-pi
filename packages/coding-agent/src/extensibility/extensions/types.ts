@@ -192,6 +192,7 @@ export interface ExtensionUISelectOption {
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
 
 import type { ExtensionUISearchSource } from "./search-select";
+import type { UserOpened } from "./user-wait";
 
 import type {
 	ExtensionAskDialogQuestion,
@@ -251,6 +252,12 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
  * UI dialog options for extensions.
  */
 export interface ExtensionUIDialogOptions {
+	/**
+	 * Set by omp; an extension's own is ignored. The host reports whether the dialog is on screen: `false` when it
+	 * waits behind another one or its view closed unanswered, and no collab guest can answer it. A host that never
+	 * calls it shows the dialog throughout.
+	 */
+	onScreen?: (shown: boolean) => void;
 	signal?: AbortSignal;
 	timeout?: number;
 	/** Invoked when the UI times out while waiting for a selection/input */
@@ -340,6 +347,8 @@ export interface ExtensionCustomOptions {
 	onHandle?: (handle: ExtensionOverlayHandle) => void;
 	/** Abort the custom UI and reject its promise. */
 	signal?: AbortSignal;
+	/** Set by omp; an extension's own is ignored. The host reports when the view is on screen and when it is gone. */
+	onScreen?: (shown: boolean) => void;
 }
 
 /** Builds a `ExtensionUIContext.custom()` view; call `done` to close it and resolve `custom()`. */
@@ -2874,7 +2883,8 @@ export interface ExtensionContextActions {
 		input?: { feedback?: string; role?: string },
 	) => boolean;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
-	openPlanReview?: () => Promise<boolean>;
+	/** `userOpened` names the command or link of the user's that asks for the review; left out, the extension does. */
+	openPlanReview?: (userOpened?: UserOpened) => Promise<boolean>;
 	sessionModes?: ExtensionSessionModes;
 	/** The host's effective keymap, user remaps included; omitted outside the TUI, where omp's default keymap applies. */
 	keybindings?: KeybindingsManager;

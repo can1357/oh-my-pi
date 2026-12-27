@@ -66,6 +66,9 @@ export interface AgentsProbe {
 	toolCall(key: string, toolName: string): Promise<void>;
 	/** Let gated model calls answer. */
 	openGate(): Promise<void>;
+	/** Open a question in the run of `id`, and answer it. */
+	openDialog(id: string): Promise<void>;
+	answerDialog(): Promise<void>;
 	/** Rewrite the second message's text through `replaceMessages`, keeping the first and last objects (as pruning does). */
 	rewriteInterior(id: string, text: string): Promise<void>;
 	/** Custom message types of the local session's transcript. */
@@ -126,6 +129,7 @@ const peerSeen: { events: string[]; runStates: string[] } = { events: [], runSta
 let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
+let dialog = Promise.withResolvers<void>();
 const teardownGate = Promise.withResolvers<void>();
 let heldTeardowns = 0;
 let abortsSeen = 0;
@@ -246,6 +250,12 @@ const probe: AgentsProbe = {
 		gate.resolve();
 		gate = Promise.withResolvers<void>();
 	},
+	openDialog: async id => {
+		dialog = Promise.withResolvers<void>();
+		const session = local(id);
+		void session.waitForUser(() => dialog.promise);
+	},
+	answerDialog: async () => dialog.resolve(),
 	localCustomTypes: async id =>
 		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),
 	grab: async id => {

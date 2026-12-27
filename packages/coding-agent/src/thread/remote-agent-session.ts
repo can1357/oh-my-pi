@@ -69,6 +69,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import type { UserWaits } from "../session/user-wait-clock";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -147,6 +148,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		isStreaming: false,
 		runStartedAt: undefined,
 		lastPromptAt: undefined,
+		userWaits: undefined,
 		ircWakesPending: false,
 		hasPendingWake: false,
 		ircQueuedFrom: [],
@@ -337,6 +339,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
+	readonly #userWaitListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -444,6 +447,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get lastPromptAt(): number | undefined {
 		return this.#state.lastPromptAt;
+	}
+
+	get userWaits(): UserWaits | undefined {
+		return this.#state.userWaits;
 	}
 
 	get runStartedAt(): number | undefined {
@@ -934,6 +941,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	subscribeUserWaits(listener: () => void): () => void {
+		this.#userWaitListeners.add(listener);
+		return () => {
+			this.#userWaitListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -1010,6 +1024,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+		if ("userWaits" in patch) for (const listener of this.#userWaitListeners) listener();
 	}
 
 	#emitSpeculationChange(): void {
@@ -1148,6 +1163,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			isStreaming: false,
 			runStartedAt: undefined,
 			lastPromptAt: undefined,
+			userWaits: undefined,
 			pendingWake: false,
 			streamMessage: null,
 		};
@@ -1160,6 +1176,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
+		this.#userWaitListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

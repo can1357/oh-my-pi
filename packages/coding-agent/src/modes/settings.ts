@@ -940,7 +940,11 @@ export const cfgDisplayWorkingTime = register({
 		label: "Working Time",
 		description: "What the time beside Working… counts from in Tern (a plain terminal's row shows no time)",
 		options: [
-			{ value: "prompt", label: "Last prompt", description: "Since the run took your last prompt" },
+			{
+				value: "prompt",
+				label: "Last prompt",
+				description: "Since the run took your last prompt, without waits for your answers",
+			},
 			{ value: "run", label: "Whole run", description: "Since the run started, waits and queued prompts included" },
 			{ value: "both", label: "Both", description: "Since the last prompt, plus the run's time once it is older" },
 		],

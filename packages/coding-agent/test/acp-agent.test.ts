@@ -191,6 +191,8 @@ class FakeAgentSession {
 	planModeState: PlanModeState | undefined;
 	planProposalHandler: PlanProposalHandler | undefined;
 	planReferencePath: string | undefined;
+	/** Questions to the user open now. */
+	openWaits = 0;
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: (() => Promise<boolean>) | undefined;
@@ -412,6 +414,14 @@ class FakeAgentSession {
 	}
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
 		this.planProposalHandler = handler ?? undefined;
+	}
+	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
+		this.openWaits++;
+		try {
+			return await dialog();
+		} finally {
+			this.openWaits--;
+		}
 	}
 	setPlanReferencePath(planPath: string): void {
 		this.planReferencePath = planPath;
@@ -1206,6 +1216,22 @@ describe("ACP agent", () => {
 		expect(modeIds(harness, before)).toContain("default");
 		const restored = updatesOf(harness, "config_option_update", undefined, before).at(-1)!;
 		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
+	});
+
+	it("plan-proposal handler waits for the user only while the client asks him", async () => {
+		const waits: number[] = [];
+		const { session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => {
+				waits.push(session.openWaits);
+				return { action: "cancel" };
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const proposed = session.planProposalHandler!("words-counter");
+		waits.push(session.openWaits);
+		await proposed;
+		waits.push(session.openWaits);
+		expect(waits).toEqual([0, 1, 0]);
 	});
 
 	it("plan-proposal without elicitation form does not exit plan mode", async () => {

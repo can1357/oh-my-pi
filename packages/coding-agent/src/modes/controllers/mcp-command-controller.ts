@@ -459,12 +459,16 @@ export class MCPCommandController {
 	 * Esc is claimed when the flow's single-flight claim resolves (`onClaimed`), not when it starts: a flow
 	 * superseded while queued holds nothing. Claims stack newest first, so overlapping flows unwind in any order
 	 * and the key returns to its default once the last settles. A wizard holding the keys absorbs Esc itself.
+	 *
+	 * `asksUser`: a tool call needs this sign-in, not a command of the user's, so the session waits for the user from
+	 * when it is shown until it completes, is cancelled or fails.
 	 */
-	async #runOAuth<T>(run: (host: OAuthHostOptions) => Promise<T>): Promise<T> {
+	async #runOAuth<T>(run: (host: OAuthHostOptions) => Promise<T>, asksUser = false): Promise<T> {
 		const ctx = this.#ctx;
 		const manualInput = ctx.oauthManualInput;
 		const escape = new AbortController();
 		let releaseEscape: (() => void) | undefined;
+		let shownSignIn: PromiseWithResolvers<void> | undefined;
 		let manualInputClaim: { promise: Promise<string>; clear: (reason?: string) => void } | undefined;
 		let manualInputReleased = false;
 		// Idempotent: the engine releases the manual claim in its `finally` (before the single-flight release, so a
@@ -497,11 +501,16 @@ export class MCPCommandController {
 					void copyToClipboard(info.url).catch(() => {});
 					const interruptKey = actionKey("app.interrupt", ctx.keybindings);
 					ctx.present(() => mcpOAuthBlock({ url: info.url, launchUrl: info.launchUrl, interruptKey }));
+					if (!asksUser) return;
+					const signIn = Promise.withResolvers<void>();
+					shownSignIn = signIn;
+					void ctx.session.waitForUser(() => signIn.promise);
 				},
 				onProgress: message => {
 					ctx.present(() => mcpNoteBlock("muted", message));
 				},
 				onFlowComplete: () => {
+					shownSignIn?.resolve();
 					ctx.present(() => mcpNoteBlock("success", "✓ Authorization completed in browser."));
 				},
 				onManualCodeInput: signal => {
@@ -529,6 +538,7 @@ export class MCPCommandController {
 				releaseManualInput,
 			});
 		} finally {
+			shownSignIn?.resolve();
 			releaseEscape?.();
 			releaseManualInput();
 		}
@@ -1009,14 +1019,16 @@ export class MCPCommandController {
 				return;
 			}
 
-			const outcome = await this.#runOAuth(host =>
-				reauthorizeMcpServer(name, found, {
-					...host,
-					authChallenge: options.authChallenge,
-					mcpManager: this.#ctx.mcpManager,
-					silent: options.silent,
-					onReauthorizing: () => this.#note("muted", `Reauthorizing "${name}"...`),
-				}),
+			const outcome = await this.#runOAuth(
+				host =>
+					reauthorizeMcpServer(name, found, {
+						...host,
+						authChallenge: options.authChallenge,
+						mcpManager: this.#ctx.mcpManager,
+						silent: options.silent,
+						onReauthorizing: () => this.#note("muted", `Reauthorizing "${name}"...`),
+					}),
+				options.authChallenge !== undefined,
 			);
 
 			if (options.reload !== false) {

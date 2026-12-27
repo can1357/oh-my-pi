@@ -33,6 +33,7 @@ import type {
 	PlanReviewChoice,
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
+import type { UserOpened } from "../extensibility/extensions/user-wait";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
@@ -1274,7 +1275,7 @@ export interface InteractiveModeContext {
 	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
 	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
-	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
+	openPlanReview(options?: { fromExtension?: boolean; userOpened?: UserOpened }): Promise<boolean>;
 	readonly sessionModes: ExtensionSessionModes;
 
 	// Hook UI methods

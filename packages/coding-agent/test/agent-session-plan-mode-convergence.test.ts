@@ -50,7 +50,7 @@ interface PlanOptions {
 	rebuildGate?: { fail: boolean };
 	advisorResponses?: MockResponse[];
 	/** Runs inside the fake `propose`, as a host's proposal handler would. */
-	onPropose?: (session: AgentSession) => void;
+	onPropose?: (session: AgentSession) => unknown;
 }
 
 const BUILT_INS = ["ask", "write", "read", "bash"];
@@ -70,7 +70,7 @@ function createPlanSession(
 		...fakeTool("propose"),
 		approval: "read",
 		execute: async () => {
-			onPropose?.(harness.session);
+			await onPropose?.(harness.session);
 			return { content, details };
 		},
 	});
@@ -259,6 +259,18 @@ describe("AgentSession plan-mode convergence", () => {
 		await handler("retry");
 		expect(session.getPlanModeState()).toBeUndefined();
 		expect(session.getActiveToolNames()).toEqual(["read", "bash"]);
+	});
+
+	it("counts no wait for the user while PlanYolo approves a plan by itself", async () => {
+		let waits = 0;
+		const { session } = createPlanSession([call("propose")], {
+			yolo: {},
+			onPropose: planning => approve(planning, "unattended"),
+		});
+		session.subscribeUserWaits(() => waits++);
+		await run(session, "make a plan");
+		expect(session.getPlanModeState()).toBeUndefined();
+		expect(waits).toBe(0);
 	});
 
 	it("retains MCP tools discovered while PlanYolo is active, serializing restoration after a pending refresh", async () => {

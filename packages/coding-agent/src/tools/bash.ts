@@ -58,6 +58,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
+import { userOpenedUI } from "../extensibility/extensions/user-wait";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
@@ -2360,7 +2361,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					})
 			: undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
-			? await this.#runOnTerminal(interactiveUi, {
+			? await this.#runOnTerminal(userOpenedUI(interactiveUi, "terminal"), {
 					command,
 					hostCwd,
 					urlCwd: virtualCwd,

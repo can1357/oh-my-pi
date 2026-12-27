@@ -57,7 +57,7 @@ import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
-import { trackUserWaits, type UserWaitTracker } from "./user-wait";
+import { trackUserWaits, userOpenedUI, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
 import { extensionLinkClicksAvailable } from "./link-clicks";
@@ -1270,10 +1270,10 @@ export class ExtensionRunner {
 		return this.#uiContext;
 	}
 
-	#uiForPath(extensionPath: string): ExtensionUIContext {
-		if (!this.#uiContext.setOwnedWidget) return this.#uiContext;
+	#uiForPath(ui: ExtensionHostUIContext, extensionPath: string | undefined): ExtensionUIContext {
+		if (!extensionPath || !ui.setOwnedWidget) return ui;
 		const owner = this.getLoadedExtensions().find(extension => extension.path === extensionPath);
-		return owner ? this.#uiForOwner(this.#uiContext, owner.resolvedPath) : this.#uiContext;
+		return owner ? this.#uiForOwner(ui, owner.resolvedPath) : ui;
 	}
 
 	#uiForOwner(ui: ExtensionHostUIContext, owner: string): ExtensionUIContext {
@@ -2082,7 +2082,8 @@ export class ExtensionRunner {
 		const base = this.createContext();
 		const ctx: ExtensionContext =
 			ui && ui !== this.#uiContext ? Object.create(base, { hasUI: { value: true } }) : base;
-		ctx.ui = this.#uiForOwner(ui ?? this.#uiContext, owner.resolvedPath);
+		ctx.ui = this.#uiForOwner(userOpenedUI(ui ?? this.#uiContext, "link"), owner.resolvedPath);
+		ctx.openPlanReview = () => this.#openPlanReviewFn("link");
 		for (const handler of handlers) {
 			try {
 				await this.runScoped(() => handler(event, ctx));
@@ -2191,7 +2192,7 @@ export class ExtensionRunner {
 			sessionManager: this.sessionManager,
 		};
 		return {
-			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
+			ui: this.#uiForPath(this.#uiContext, delegation?.extensionPath),
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
@@ -2345,13 +2346,16 @@ export class ExtensionRunner {
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		const getSkills = () => this.#skillsView();
+		const base = this.createContext();
+		// Set before the spread reads `annotations`, which opens its dialogs on this object's `ui`.
+		base.ui = this.#uiForPath(userOpenedUI(this.#uiContext, "command"), extensionPath);
 		return {
-			...this.createContext(),
+			...base,
 			// The spread copied a snapshot; keep the list live across `reload()`.
 			get skills() {
 				return getSkills();
 			},
-			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
+			openPlanReview: () => this.#openPlanReviewFn("command"),
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
 			newSession: options => this.#newSessionHandler(options),

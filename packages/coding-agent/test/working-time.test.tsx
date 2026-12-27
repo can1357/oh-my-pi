@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { type WorkingRun, WorkingRows, type WorkingTimeOrigin } from "../src/modes/interactive/working";
 import { AgentRegistry } from "../src/registry/agent-registry";
-import { LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
+import type { UserWaitOptions } from "../src/extensibility/extensions/user-wait";
+import type { AgentSession } from "../src/session/agent-session";
+import { LIVE_DELEGATION_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { StatusHud, StatusHudModel } from "../src/ui/dock";
 import { Shell } from "../src/ui/shell/shell";
 import { useSessionHarness } from "./helpers/agent-session-8";
@@ -151,6 +153,153 @@ describe("the last prompt a run took", () => {
 	});
 });
 
+describe("waits for the user's answer", () => {
+	const harness = useSessionHarness();
+
+	/** Runs `steps` during the model calls of one prompt, in order. */
+	async function duringRun(...steps: ((session: AgentSession) => void | Promise<void>)[]): Promise<AgentSession> {
+		const { session } = harness.create({
+			mock: {
+				handler: async () => {
+					await Bun.sleep(1);
+					await steps.shift()?.(session);
+					return { content: ["ok"] };
+				},
+			},
+			settings: { "todo.enabled": false },
+		});
+		await session.prompt("first").catch(() => undefined);
+		await session.waitForRunEnd();
+		return session;
+	}
+	/** A question on screen; the returned function answers it. */
+	function open(session: AgentSession, options?: UserWaitOptions) {
+		const answer = Promise.withResolvers<void>();
+		const settled = session.waitForUser(() => answer.promise, options);
+		return () => {
+			answer.resolve();
+			return settled;
+		};
+	}
+	const at = (minutes: number) => setSystemTime(START + minutes * MINUTE);
+
+	it("adds up, with dialogs open together counted once and a timed one like the rest", async () => {
+		const seen: unknown[] = [];
+		const session = await duringRun(async session => {
+			at(1);
+			const first = open(session);
+			at(3);
+			const second = open(session, { timed: true });
+			at(4);
+			await first();
+			seen.push(session.userWaits);
+			at(6);
+			await second();
+			seen.push(session.userWaits);
+			at(10);
+			const third = open(session);
+			at(12);
+			await third();
+			seen.push(session.userWaits);
+		});
+		expect(seen).toEqual([{ ms: 0, since: START + MINUTE }, { ms: 5 * MINUTE }, { ms: 7 * MINUTE }]);
+		expect(session.userWaits).toBeUndefined();
+	});
+
+	it("is no wait when the user opened the dialog himself, or no run was open", async () => {
+		const session = await duringRun(async session => {
+			const answer = open(session, { userOpened: "command" });
+			expect(session.userWaits).toBeUndefined();
+			await answer();
+		});
+		const answer = open(session);
+		expect(session.userWaits).toBeUndefined();
+		await answer();
+		expect.assertions(2);
+	});
+
+	it("starts over with the next prompt, from which a question still open waits on", async () => {
+		const answers: (() => Promise<void>)[] = [];
+		await duringRun(
+			async session => {
+				at(1);
+				answers.push(open(session));
+				at(2);
+				await session.followUp("and then this");
+			},
+			async session => {
+				expect(session.lastPromptAt).toBe(START + 2 * MINUTE);
+				expect(session.userWaits).toEqual({ ms: 0, since: START + 2 * MINUTE });
+				at(5);
+				await answers[0]!();
+				expect(session.userWaits).toEqual({ ms: 3 * MINUTE });
+				// Not a prompt of the user's: the wait stays.
+				await session.followUp("carry on", undefined, { synthetic: true });
+			},
+			async session => {
+				expect(session.userWaits).toEqual({ ms: 3 * MINUTE });
+				at(6);
+				await session.followUp("one more");
+			},
+			session => {
+				expect(session.lastPromptAt).toBe(START + 6 * MINUTE);
+				expect(session.userWaits).toBeUndefined();
+			},
+		);
+		expect.assertions(6);
+	});
+
+	it.each([
+		["an interrupt", (session: AgentSession) => session.abort({ reason: USER_INTERRUPT_LABEL })],
+		["a session switch", (session: AgentSession) => session.newSession()],
+	])("leaves nothing behind after %s with a question open", async (_how, end) => {
+		let answer = async () => {};
+		let ended: Promise<unknown> | undefined;
+		const session = await duringRun(async session => {
+			answer = open(session);
+			at(1);
+			ended = end(session);
+			await Promise.race([ended, Bun.sleep(1)]);
+			expect(session.userWaits?.since).toBeUndefined();
+		});
+		await ended;
+		expect(session.userWaits).toBeUndefined();
+		await answer();
+		expect(session.userWaits).toBeUndefined();
+		expect.assertions(3);
+	});
+
+	it("leaves no wait to the prompt an interrupt delivers with a question open", async () => {
+		let answer = async () => {};
+		let aborted: Promise<void> | undefined;
+		const seen: unknown[] = [];
+		const session = await duringRun(
+			async session => {
+				answer = open(session);
+				await session.followUp("go on");
+				aborted = session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+			},
+			session => {
+				seen.push(session.userWaits);
+			},
+		);
+		await aborted;
+		await session.waitForIdle();
+		expect(seen).toEqual([undefined]);
+		await answer();
+	});
+
+	it("leaves nothing behind when the run ends with a question open", async () => {
+		let answer = async () => {};
+		const session = await duringRun(session => {
+			answer = open(session);
+		});
+		expect(session.userWaits).toBeUndefined();
+		await answer();
+		expect(session.userWaits).toBeUndefined();
+	});
+});
+
 describe("the working row's time", () => {
 	/** The row of a view whose run and setting the test changes, and the times it shows. */
 	function rowOf(run: WorkingRun, origin: WorkingTimeOrigin) {
@@ -204,6 +353,30 @@ describe("the working row's time", () => {
 		expect(times()).toEqual({ startedAt: START, runStartedAt: old.runStartedAt });
 		view.run = { runStartedAt: START - MINUTE, lastPromptAt: START - MINUTE };
 		expect(times()).toEqual({ startedAt: START - MINUTE, runStartedAt: undefined });
+	});
+
+	it.each([
+		["prompt", undefined, old.lastPromptAt],
+		["run", old.runStartedAt, old.runStartedAt],
+		["both", old.runStartedAt, old.lastPromptAt],
+	] as const)("shows a wait for the user with its own time under display.workingTime %s", (origin, run, counted) => {
+		const { view, spec, times } = rowOf({ ...old, userWaits: { ms: MINUTE, since: START } }, origin);
+		expect(times()).toEqual({ startedAt: START, runStartedAt: run });
+		expect(spec().label).toBe("Waiting for you");
+		// Answered after ten minutes: the prompt's time goes on without both waits, the run's keeps them.
+		view.run = { ...old, userWaits: { ms: 11 * MINUTE } };
+		const { startedAt, runStartedAt } = times();
+		expect(startedAt).toBe(origin === "run" ? counted : counted + 11 * MINUTE);
+		expect(runStartedAt).toBe(origin === "both" ? run : undefined);
+		expect(spec().label).toBeFunction();
+	});
+
+	it("does not add the run's time because of a wait alone", () => {
+		const fresh = { runStartedAt: START, lastPromptAt: START };
+		const { view, times } = rowOf({ ...fresh, userWaits: { ms: 0, since: START + MINUTE } }, "both");
+		expect(times()).toEqual({ startedAt: START + MINUTE, runStartedAt: undefined });
+		view.run = { ...fresh, userWaits: { ms: 60 * MINUTE } };
+		expect(times()).toEqual({ startedAt: START + 60 * MINUTE, runStartedAt: undefined });
 	});
 
 	it("sends Tern the ages once, and a restart at the same age again", async () => {

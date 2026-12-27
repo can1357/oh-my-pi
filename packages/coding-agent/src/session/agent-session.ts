@@ -240,6 +240,8 @@ import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import type { OnScreen, UserWaitOptions } from "../extensibility/extensions/user-wait";
+import { UserWaitClock, type UserWaits } from "./user-wait-clock";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
@@ -1453,6 +1455,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runStartedAt: number | undefined;
 	/** Epoch ms the current run took its last prompt; undefined while idle or when none started it. */
 	#lastPromptAt: number | undefined;
+	/** Waits for the user's answers since {@link #lastPromptAt}, or since the run started. */
+	readonly #userWaitClock = new UserWaitClock();
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
@@ -1659,7 +1663,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #unsettledTurnObservations = new Set<Promise<void>>();
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
-	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
+	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is on screen. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	/** Names `agent://` and `session://` mention chips: this session's agents, mesh peers, indexed session titles. */
 	readonly mentionHost: MentionChipHost = {
@@ -1868,9 +1872,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * client-owned (retries and continuations inside the bracket stay steerable).
 	 */
 	#clientRunClaimed = false;
-	/** Dialogs open and waiting for the user's answer; while any is, the computer turn is ended. */
+	/** Dialogs on screen and waiting for the user's answer; while any is, the computer turn is ended. */
 	#userWaitCount = 0;
-	/** Whether the open dialogs ended a prompt's computer turn, which goes on once they settle. */
+	/** Whether those dialogs ended a prompt's computer turn, which goes on once none is on screen. */
 	#userWaitEndedTurn = false;
 	#inFlightEpoch = 0;
 	#abortInProgress = false;
@@ -2103,11 +2107,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Runs `dialog`, which waits for the user's answer (`ask`, a tool approval, an extension prompt), with the
 	 * computer turn ended, so an unattended Mac sleeps and locks on its own timer rather than showing the pending
-	 * question. Once the last open dialog settles, if a prompt is still in flight, the turn goes on: the run still active
+	 * question. Once no such dialog is on screen, if a prompt is still in flight, the turn goes on: the run still active
 	 * in it (a dialog can be that run's control confirmation) and later runs hold the display again. While it is open,
-	 * the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends.
+	 * the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends. A `timed`
+	 * dialog settles on its own and the agent goes on, so neither applies to it.
+	 *
+	 * The time since the run's last prompt stops for every dialog opened while a run is open, until it closes, unless
+	 * the user opened it himself ({@link UserWaitOptions.userOpened}).
+	 *
+	 * All of this lasts only while the dialog is on screen, here or for a collab guest who can answer it, as it reports
+	 * through `onScreen`: one that waits behind another, or whose view closed unanswered, holds nothing, whenever it
+	 * settles.
 	 */
-	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
+	async waitForUser<T>(dialog: (onScreen: OnScreen) => Promise<T>, options?: UserWaitOptions): Promise<T> {
+		let endWait: (() => void) | undefined;
+		let settled = false;
+		const onScreen: OnScreen = shown => {
+			if (shown && !settled) endWait ??= this.#beginUserWait(options);
+			else {
+				endWait?.();
+				endWait = undefined;
+			}
+		};
+		if (!options?.shownLater) onScreen(true);
+		try {
+			return await dialog(onScreen);
+		} finally {
+			settled = true;
+			onScreen(false);
+		}
+	}
+
+	#beginUserWait(options: UserWaitOptions | undefined): () => void {
+		const stopClock =
+			this.#runStartedAt === undefined || options?.userOpened ? undefined : this.#userWaitClock.begin();
+		const holdAgain = options?.timed ? undefined : this.#releaseForUser();
+		return () => {
+			holdAgain?.();
+			stopClock?.();
+		};
+	}
+
+	/** Ends the computer turn and marks the agent blocked on the user until the returned function runs. */
+	#releaseForUser(): () => void {
 		if (this.#userWaitCount++ === 0) {
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
 			this.#endComputerTurn();
@@ -2115,15 +2157,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const releaseUserHold = this.#agentId
 			? this.#agentRegistry?.awaits.hold(this.#agentId, [USER_AWAIT_ID], { interruptible: false })
 			: undefined;
-		try {
-			return await dialog();
-		} finally {
+		return () => {
 			releaseUserHold?.();
 			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
 				else this.#resumeComputerTurn();
 			}
-		}
+		};
 	}
 
 	/**
@@ -4442,11 +4482,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#planModeState?.enabled ? title => this.preparePlanForReview(title) : undefined;
 	}
 
-	/** The handler can ask the user to approve the plan mid-turn (ACP), so it runs as a {@link waitForUser}. */
+	/** A handler that asks the user to approve the plan runs that question as a {@link waitForUser} itself. */
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
-		this.#planProposalHandler = handler
-			? (title, signal) => this.waitForUser(() => handler(title, signal))
-			: undefined;
+		this.#planProposalHandler = handler ?? undefined;
 	}
 
 	#sessionBeforeSwitchReconciler: (() => Promise<void>) | undefined;
@@ -5305,6 +5343,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (state === "idle") {
 			this.#runStartedAt = undefined;
 			this.#lastPromptAt = undefined;
+			this.#userWaitClock.reset();
 		} else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
 			try {
@@ -5702,6 +5741,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isRunPrompt(event.message, this.#agentKind === "sub")
 		) {
 			this.#lastPromptAt = Date.now();
+			this.#userWaitClock.restart();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -7796,6 +7836,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#lastPromptAt;
 	}
 
+	/** The current run's waits for the user's answers since that prompt; undefined before the first. */
+	get userWaits(): UserWaits | undefined {
+		return this.#userWaitClock.waits;
+	}
+
+	/** Subscribe to waits for the user that begin or end; returns the unsubscribe function. */
+	subscribeUserWaits(listener: () => void): () => void {
+		return this.#userWaitClock.subscribe(listener);
+	}
+
 	/**
 	 * Current prompt-cache warming state, for hosts that surface it. Undefined
 	 * when the session has no warmer (side-channels, subagents, older hosts).
@@ -9141,6 +9191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
+		this.#userWaitClock.dispose();
 		this.#beforeSessionSwitchListeners.clear();
 		this.#sessionChangeCallbacks.clear();
 		this.#secrets.dispose();
@@ -9447,7 +9498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
 		this.#usageFallbackConfirmer = confirmer
-			? (confirmation, signal) => this.waitForUser(() => confirmer(confirmation, signal))
+			? (confirmation, signal) => this.waitForUser(onScreen => confirmer(confirmation, signal, onScreen))
 			: undefined;
 	}
 
@@ -15423,6 +15474,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
+		this.#userWaitClock.drop();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();

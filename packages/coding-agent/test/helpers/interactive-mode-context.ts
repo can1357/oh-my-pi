@@ -190,6 +190,7 @@ export function createSessionStub(
 		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
 		subscribeRunState: vi.fn(() => () => {}),
+		subscribeUserWaits: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;
 	if (overrides) layer(stub, overrides);

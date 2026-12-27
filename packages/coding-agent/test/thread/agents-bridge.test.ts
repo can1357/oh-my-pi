@@ -106,6 +106,15 @@ describe("agent bridging across subagent workers", () => {
 		await waitFor(() => promptTimes.length > 0);
 		expect(promptTimes[0]).toBeGreaterThanOrEqual(remote.runStartedAt!);
 
+		// A wait has no event of its own: a view of this session learns of it from the subscription.
+		const waits: boolean[] = [];
+		remote.subscribeUserWaits(() => waits.push(remote.userWaits?.since !== undefined));
+		await probe.openDialog("W1");
+		await waitFor(() => waits.length === 1);
+		await probe.answerDialog();
+		await waitFor(() => waits.length === 2);
+		expect(waits).toEqual([true, false]);
+
 		await probe.openGate();
 		expect(await prompting).toBe(true);
 		await waitFor(() => !remote.isStreaming && ref.status === "idle");

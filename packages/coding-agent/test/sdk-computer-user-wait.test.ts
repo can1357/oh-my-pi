@@ -87,6 +87,8 @@ describe("SDK session dialogs and the computer display hold", () => {
 		const running = session.prompt("go");
 		const open = await dialog.promise;
 		expect(open).toMatchObject(held ? { turn: 1, releases: 0 } : { turn: undefined, releases: 1 });
+		// Timed or not, the prompt's time stands still until the answer.
+		expect(session.userWaits?.since).toBeNumber();
 		open.answer(answer);
 		await running;
 		// Without the hold, the answer began turn 2, which ended with the prompt.
@@ -107,7 +109,7 @@ describe("trackUserWaits", () => {
 		};
 		const ui = trackUserWaits(rpcLike as unknown as ExtensionUIContext, dialog => {
 			tracked.push("ask");
-			return dialog();
+			return dialog(() => {});
 		});
 		await ui.askDialog?.([]);
 		expect(tracked).toEqual(["ask"]);
@@ -120,7 +122,7 @@ describe("trackUserWaits", () => {
 	it("calls a dialog the context replaced after the first access", async () => {
 		const calls: string[] = [];
 		const replaceable = { select: async () => calls.push("first") };
-		const ui = trackUserWaits(replaceable as unknown as ExtensionUIContext, dialog => dialog());
+		const ui = trackUserWaits(replaceable as unknown as ExtensionUIContext, dialog => dialog(() => {}));
 		await ui.select("a", []);
 		replaceable.select = async () => calls.push("second");
 		await ui.select("b", []);

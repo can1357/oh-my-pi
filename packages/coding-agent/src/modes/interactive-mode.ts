@@ -82,6 +82,7 @@ import type {
 	SessionModeState,
 	ExtensionCustomFactory,
 } from "../extensibility/extensions/types";
+import type { OnScreen, UserOpened } from "../extensibility/extensions/user-wait";
 import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
@@ -1798,9 +1799,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#toolUiContextSetter = setToolUIContext;
 		this.lspServers = lspServers;
 		this.mcpManager = mcpManager;
-		// An MCP sign-in can wait for the user mid-turn, so it runs as a wait for the user.
 		this.mcpManager?.setAuthHandler((serverName, challenge) =>
-			this.session.waitForUser(() => new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge)),
+			new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge),
 		);
 		if (this.mcpManager) {
 			// Every connect reports here, startup or not; a skipped login needs the user's action even under quiet
@@ -2564,16 +2564,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
-			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance)),
+			grievance => this.session.waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen)),
 			Settings.instance,
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
-			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
 			approve: (request, options) =>
-				askTimeoutMs(this.session.settings) === undefined
-					? this.session.waitForUser(() => this.#promptCfgChange(request, options?.signal))
-					: this.#promptCfgChange(request, options?.signal),
+				this.session.waitForUser(onScreen => this.#promptCfgChange(request, onScreen, options?.signal), {
+					timed: askTimeoutMs(this.session.settings) !== undefined,
+				}),
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
 				this.#selectorController.handleSettingChange(change.path, change.value);
@@ -6280,9 +6279,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * (Re-)open the plan review on the newest `local://<slug>-plan.md` (`/plan-review`). `fromExtension` backs
 	 * `ctx.openPlanReview`: a busy session refuses instead of aborting, an open review is kept, refusals are
-	 * silent. Resolves once a review awaits an answer.
+	 * silent; `userOpened` names the user's own command or link behind it. Resolves once a review awaits an answer.
 	 */
-	async openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean> {
+	async openPlanReview(options?: { fromExtension?: boolean; userOpened?: UserOpened }): Promise<boolean> {
 		const fromExtension = options?.fromExtension === true;
 		const warn = (message: string): void => {
 			if (!fromExtension) this.showWarning(message);
@@ -6313,6 +6312,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ planFilePath, title, planExists: true },
 			{
 				abortTurn: !fromExtension,
+				userOpened: fromExtension ? options.userOpened : "plan-review",
 				onOpened: () => {
 					isOpen = true;
 					opened.resolve(true);
@@ -6338,7 +6338,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** `abortTurn: false` skips the turn abort (the review is refused if a turn started); `onOpened` runs once open. */
 	async handlePlanApproval(
 		details: PlanApprovalDetails,
-		options?: { abortTurn?: boolean; onOpened?: () => void },
+		options?: { abortTurn?: boolean; userOpened?: UserOpened; onOpened?: () => void },
 	): Promise<void> {
 		if (!this.planModeEnabled) {
 			this.showWarning("Plan mode is not active.");
@@ -6593,7 +6593,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => requestDelivered.resolve(),
 		);
 		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: `Review plan: ${details.title}` });
-		const choice = await choicePromise.finally(() => {
+		// The aborted turn's run is still open when jobs or agents hold it.
+		const answered = this.session.waitForUser(() => choicePromise, { userOpened: options?.userOpened });
+		const choice = await answered.finally(() => {
 			guestReview?.abort();
 			release();
 		});
@@ -6706,7 +6708,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * The report_tool_issue consent popup (mirrored to writable `/collab` guests). Shows the grievance that
 	 * triggered it, with every field that gets sent; a long report is previewed until the user asks for all of it.
 	 */
-	async #promptAutoQaConsent(grievance: AutoQaGrievance): Promise<boolean | null> {
+	async #promptAutoQaConsent(grievance: AutoQaGrievance, onScreen: OnScreen): Promise<boolean | null> {
 		const pool = InteractiveMode.#AUTOQA_CONSENT_PROMPTS;
 		const [headline, body] = pool[Math.floor(Math.random() * pool.length)];
 		let preview = autoQaReportPreview(grievance.report);
@@ -6719,7 +6721,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const choice = await this.#extensionUiController.showCollabAwareSelector(
 				`${headline}\n${body}\n\n${payload}\n\nYes also sends later reports without asking; review them with \`omp grievances\`.`,
 				preview === undefined ? ["Yes", "No"] : ["Yes", "No", AUTOQA_SHOW_FULL_REPORT],
-				undefined,
+				{ onScreen },
 				{ kind: "permission" },
 			);
 			if (choice !== AUTOQA_SHOW_FULL_REPORT) return choice === "Yes";
@@ -6731,7 +6733,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Ask to approve one `cfg://` change (collab guests too; first answer wins). Dismissal, a turn abort or a stop
 	 * denies; an `ask.timeout` expiry drops the write as `timeout`.
 	 */
-	async #promptCfgChange(request: CfgChangeRequest, callerSignal?: AbortSignal): Promise<CfgApproval> {
+	async #promptCfgChange(
+		request: CfgChangeRequest,
+		onScreen: OnScreen,
+		callerSignal?: AbortSignal,
+	): Promise<CfgApproval> {
 		const headline = request.save
 			? `💾 Your agent wants to save \`${request.path}\` to your config.`
 			: `⚙️ Your agent wants to change \`${request.path}\` for this session.`;
@@ -6750,6 +6756,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{
 				// A reflexive Enter approves this change only, never the whole session.
 				initialIndex: 1,
+				onScreen,
 				timeout,
 				signal,
 				// An unanswered prompt approves nothing (the selector would auto-pick on expiry).

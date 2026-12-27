@@ -85,6 +85,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 			get isStreaming() {
 				return state.isStreaming;
 			},
+			subscribeUserWaits: () => () => {},
 			subscribe: (listener: SessionListener) => {
 				state.subscribed = listener;
 				return () => {};

@@ -9,9 +9,12 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { StatusHudModel, WorkingAccent, WorkingSpec } from "../../ui/dock";
 import { sessionAccentHex } from "../../ui/status/accent";
 import type { WorkingKind } from "../types";
+import type { UserWaits } from "../../session/user-wait-clock";
 
 /** The turn row's label until something more specific is set. */
 export const DEFAULT_WORKING_MESSAGE = "Working…";
+/** The turn row's label while a question to the user is open. */
+const USER_WAIT_MESSAGE = "Waiting for you";
 
 /** How much older than its last prompt a run must be for the row to show its time too. */
 const RUN_TIME_GAP_MS = 60_000;
@@ -21,10 +24,11 @@ const START_SLACK_MS = 1000;
 /** What `display.workingTime` counts from. */
 export type WorkingTimeOrigin = "prompt" | "run" | "both";
 
-/** When a run started and took its last prompt (epoch ms). */
+/** When a run started and took its last prompt (epoch ms), and how long it waited for the user since. */
 export interface WorkingRun {
 	readonly runStartedAt?: number;
 	readonly lastPromptAt?: number;
+	readonly userWaits?: UserWaits;
 }
 
 /** What the working rows read from the app. */
@@ -48,6 +52,21 @@ export interface WorkingHost {
 }
 
 type TurnTimes = Pick<WorkingSpec, "startedAt" | "runStartedAt">;
+/** What the turn row counts, and whether that is a wait for the user. */
+interface TurnClock {
+	readonly times: TurnTimes;
+	readonly waiting: boolean;
+}
+
+/** Whether a row that counts `shown` has to be drawn again for `clock`. */
+function moved(clock: TurnClock, shown: TurnClock | undefined): boolean {
+	return (
+		shown === undefined ||
+		clock.waiting !== shown.waiting ||
+		Math.abs(clock.times.startedAt - shown.times.startedAt) >= START_SLACK_MS ||
+		clock.times.runStartedAt !== shown.times.runStartedAt
+	);
+}
 
 /** See the module docs. */
 export class WorkingRows {
@@ -56,8 +75,10 @@ export class WorkingRows {
 	#message: WorkingSpec["label"] = DEFAULT_WORKING_MESSAGE;
 	/** A message set before the turn row exists; applied when it shows. */
 	#pending: WorkingSpec["label"] | undefined;
-	/** The times the turn row last showed. */
-	#times: TurnTimes | undefined;
+	/** The shown compaction or retry row's spec, and the wait for the user that covers it. */
+	#other: { readonly spec: WorkingSpec; readonly wait: TurnClock | undefined } | undefined;
+	/** What the turn row last counted. */
+	#shown: TurnClock | undefined;
 
 	constructor(host: WorkingHost) {
 		this.#host = host;
@@ -68,9 +89,21 @@ export class WorkingRows {
 		return this.#kind;
 	}
 
-	/** Put `spec` in the status row as `kind`, filling the app's defaults. */
+	/**
+	 * Put `spec` in the status row as `kind`. A wait of the run for the user covers a compaction or retry row, which are
+	 * steps of the run; maintenance is the user's own.
+	 */
 	show(kind: WorkingKind, spec: WorkingSpec): void {
 		this.#kind = kind;
+		const step = kind === "compaction" || kind === "retry";
+		const wait = step ? this.#openWait(this.#turnClock()) : undefined;
+		this.#other = step ? { spec, wait } : undefined;
+		if (wait) this.#draw("turn", { label: USER_WAIT_MESSAGE, ...wait.times, interruptKey: spec.interruptKey });
+		else this.#draw(kind, spec);
+	}
+
+	/** Draw `spec`, filling the app's defaults for a `kind` row. */
+	#draw(kind: WorkingKind, spec: WorkingSpec): void {
 		const accent = spec.accent ?? (() => this.#accent());
 		const shimmer = spec.shimmer ?? this.#host.shimmer();
 		const trailer = spec.trailer ?? (kind === "turn" ? () => this.#host.trailer() : undefined);
@@ -90,40 +123,56 @@ export class WorkingRows {
 		if (this.#kind === undefined || (kind !== undefined && this.#kind !== kind)) return false;
 		const wasTurn = this.#kind === "turn";
 		this.#kind = undefined;
+		this.#other = undefined;
 		this.#host.status.row.set(undefined);
 		if (wasTurn) this.#message = DEFAULT_WORKING_MESSAGE;
 		this.syncRetryHint();
 		return true;
 	}
 
-	/** The turn's row, unless another row shows; one already up is shown again only when its times moved. */
+	/**
+	 * The turn's row, unless another row shows; one already up is shown again only when its times moved or a wait began
+	 * or ended. A wait that begins or ends under another row covers it or gives it back.
+	 */
 	ensureTurn(): void {
-		const times = this.#turnTimes();
-		const shown = this.#times;
-		const moved =
-			times !== undefined &&
-			(shown === undefined ||
-				Math.abs(times.startedAt - shown.startedAt) >= START_SLACK_MS ||
-				times.runStartedAt !== shown.runStartedAt);
-		if (this.#kind === undefined || (this.#kind === "turn" && moved)) {
-			this.#times = times ?? { startedAt: Date.now() };
+		const clock = this.#turnClock();
+		const wait = this.#openWait(clock);
+		const other = this.#other;
+		if (this.#kind !== undefined && other && (wait ? moved(wait, other.wait) : other.wait !== undefined))
+			this.show(this.#kind, other.spec);
+		if (this.#kind === undefined || (this.#kind === "turn" && clock !== undefined && moved(clock, this.#shown))) {
+			this.#shown = clock ?? { times: { startedAt: Date.now() }, waiting: false };
 			this.show("turn", {
-				label: () => (typeof this.#message === "function" ? this.#message() : this.#message),
-				...this.#times,
+				label: this.#shown.waiting
+					? USER_WAIT_MESSAGE
+					: () => (typeof this.#message === "function" ? this.#message() : this.#message),
+				...this.#shown.times,
 				...(this.#host.interruptKey() ? { interruptKey: this.#host.interruptKey() } : {}),
 			});
 		}
 		this.applyPending();
 	}
 
-	/** The open run's times as `display.workingTime` shows them; undefined before the run starts. */
-	#turnTimes(): TurnTimes | undefined {
-		const { runStartedAt, lastPromptAt } = this.#host.run();
-		if (runStartedAt === undefined) return undefined;
+	#openWait(clock: TurnClock | undefined): TurnClock | undefined {
+		return clock?.waiting ? clock : undefined;
+	}
+
+	/**
+	 * The open run's times as `display.workingTime` shows them; undefined before the run starts. The time since the
+	 * last prompt leaves out waits for the user, and an open wait shows its own time instead. The run's time keeps
+	 * them, so whether it shows depends on when the prompt was taken, never on how long the user took.
+	 */
+	#turnClock(): TurnClock | undefined {
+		const { runStartedAt, lastPromptAt = runStartedAt, userWaits } = this.#host.run();
+		if (runStartedAt === undefined || lastPromptAt === undefined) return undefined;
 		const origin = this.#host.timeOrigin();
-		if (origin === "run" || lastPromptAt === undefined) return { startedAt: runStartedAt };
-		const showRun = origin === "both" && lastPromptAt - runStartedAt >= RUN_TIME_GAP_MS;
-		return { startedAt: lastPromptAt, ...(showRun ? { runStartedAt } : {}) };
+		const since = userWaits?.since;
+		const waiting = since !== undefined;
+		if (origin === "run" && !waiting) return { times: { startedAt: runStartedAt }, waiting };
+		// Beside a wait the run's time is named, so `run` keeps it whatever its age.
+		const showRun = origin === "run" || (origin === "both" && lastPromptAt - runStartedAt >= RUN_TIME_GAP_MS);
+		const startedAt = since ?? lastPromptAt + (userWaits?.ms ?? 0);
+		return { times: { startedAt, ...(showRun ? { runStartedAt } : {}) }, waiting };
 	}
 
 	/** The turn row's label (no argument: the default); kept until the row shows when none does. */
