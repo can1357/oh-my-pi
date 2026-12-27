@@ -2,6 +2,7 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { fetchWithRetry, parseStreamingJson, readJsonl } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	Api,
@@ -613,7 +614,7 @@ const streamOllamaOnce = (
 					headers: {
 						...model.headers,
 						...options.headers,
-						Authorization: `Bearer ${apiKey}`,
+						...(apiKey === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${apiKey}` }),
 						"Content-Type": "application/json",
 					},
 					body: JSON.stringify(body),
