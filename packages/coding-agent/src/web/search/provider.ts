@@ -49,6 +49,7 @@ const GROUNDED_PROVIDER_LOADERS: ProviderRegistry<WebSearchGrounding> = {
 	xai: () => import("./providers/xai").then(m => new m.XAIProvider()),
 	openrouter: () => import("./providers/openrouter").then(m => new m.OpenRouterGroundedProvider()),
 	openai: () => import("./providers/openai").then(m => new m.OpenAIProvider()),
+	venice: () => import("./providers/venice").then(m => new m.VeniceGroundedProvider()),
 };
 
 const providerInstances = new Map<string, Promise<SearchProvider>>();
