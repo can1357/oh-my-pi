@@ -29,7 +29,6 @@ import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	applyOpenAIReasoningEffortFallback,
 	createOpenAIReasoningEffortFallbackKey,
-	type OpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
 import type { ResponseCreateParamsStreaming, ResponseStreamEvent } from "./openai-responses-wire";
@@ -165,14 +164,15 @@ const streamAzureOpenAIResponsesOnce = (
 					break;
 				} catch (error) {
 					const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
-					const reasoningEffortFallback: OpenAIReasoningEffortFallback | undefined = !requestSignal.aborted
+					const resolvedFallback = !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, params)
 						: undefined;
-					if (reasoningEffortFallback === undefined) throw error;
-					const retryMarker = `${reasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
+					if (resolvedFallback === undefined) throw error;
+					const { fallback: reasoningEffortFallback, rejectedEffort } = resolvedFallback;
+					const retryMarker = `${reasoningEffortFallbackKey}:${rejectedEffort ?? ""}:${String(reasoningEffortFallback)}`;
 					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 					attemptedReasoningEffortFallbacks.add(retryMarker);
-					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
+					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback, rejectedEffort);
 					rawRequestDump.body = params;
 				} finally {
 					if (requestTimeout !== undefined) clearTimeout(requestTimeout);

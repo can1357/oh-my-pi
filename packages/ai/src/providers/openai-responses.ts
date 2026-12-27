@@ -81,13 +81,14 @@ import {
 } from "./openai-configuration-update";
 import {
 	applyOpenAIReasoningEffortFallback,
+	applyOpenAIReasoningEffortRemaps,
 	clearOpenAIReasoningEffortFallbackState,
 	createOpenAIReasoningEffortFallbackKey,
 	createOpenAIReasoningEffortFallbackState,
 	getOpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallbackState,
-	readOpenAIReasoningEffort,
+	readOpenAIReasoningEfforts,
 	rememberOpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
@@ -897,9 +898,11 @@ const streamOpenAIResponsesOnce = (
 			}
 			const requestReasoningEffortFallbacks = createOpenAIReasoningEffortFallbackState();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
-			let pendingReasoningEffortFallback:
-				| { key: string; fallback: OpenAIReasoningEffortFallback; rejectedEffort: string | undefined }
-				| undefined;
+			const pendingReasoningEffortFallbacks: Array<{
+				key: string;
+				fallback: OpenAIReasoningEffortFallback;
+				rejectedEffort: string | undefined;
+			}> = [];
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAIResponsesSamplingParams | undefined;
 			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): string => {
@@ -908,18 +911,25 @@ const streamOpenAIResponsesOnce = (
 					resolvedBaseUrl,
 					typeof requestParams.model === "string" ? requestParams.model : model.id,
 				);
-				const requestEffort = readOpenAIReasoningEffort(requestParams);
-				const requestFallback = getOpenAIReasoningEffortFallback(
-					requestReasoningEffortFallbacks,
-					fallbackKey,
-					requestEffort,
-				);
-				const requestReasoningEffortFallback =
-					requestFallback !== undefined
-						? requestFallback
-						: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey, requestEffort);
-				if (requestReasoningEffortFallback !== undefined) {
-					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback, requestEffort);
+				const modelWideFallback =
+					getOpenAIReasoningEffortFallback(requestReasoningEffortFallbacks, fallbackKey) ??
+					getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
+				if (modelWideFallback !== undefined) {
+					applyOpenAIReasoningEffortFallback(requestParams, modelWideFallback);
+					return fallbackKey;
+				}
+				let remaps: Map<string, string> | undefined;
+				for (const effort of readOpenAIReasoningEfforts(requestParams)) {
+					const fallback =
+						getOpenAIReasoningEffortFallback(requestReasoningEffortFallbacks, fallbackKey, effort) ??
+						getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey, effort);
+					if (typeof fallback === "string") {
+						remaps ??= new Map();
+						remaps.set(effort, fallback);
+					}
+				}
+				if (remaps !== undefined) {
+					applyOpenAIReasoningEffortRemaps(requestParams, remaps);
 				}
 				return fallbackKey;
 			};
@@ -1182,7 +1192,7 @@ const streamOpenAIResponsesOnce = (
 							if (useWebSocket) {
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
 							}
-							if (pendingReasoningEffortFallback) {
+							if (pendingReasoningEffortFallbacks.length > 0) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
 								// per-request: persisting them under the model key would
 								// silently downgrade later normal turns sharing the
@@ -1192,41 +1202,48 @@ const streamOpenAIResponsesOnce = (
 								const isExplicitDisable =
 									options?.forceReasoningOff === true || options?.disableReasoning === true;
 								if (!isExplicitDisable) {
-									rememberOpenAIReasoningEffortFallback(
-										providerSessionState,
-										pendingReasoningEffortFallback.key,
-										pendingReasoningEffortFallback.fallback,
-										pendingReasoningEffortFallback.rejectedEffort,
-									);
-									if (routingSessionId !== undefined && providerSessionState) {
-										const controlState = providerSessionState.effortControls.get(
-											`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+									const controlState =
+										routingSessionId !== undefined && providerSessionState
+											? providerSessionState.effortControls.get(
+													`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+												)
+											: undefined;
+									for (const pending of pendingReasoningEffortFallbacks) {
+										if (typeof pending.fallback === "string" && pending.rejectedEffort === pending.fallback) {
+											continue;
+										}
+										rememberOpenAIReasoningEffortFallback(
+											providerSessionState,
+											pending.key,
+											pending.fallback,
+											pending.rejectedEffort,
 										);
 										if (controlState) {
-											const fb = pendingReasoningEffortFallback.fallback;
+											const fb = pending.fallback;
 											applyEffortFallbackToControlState(
 												controlState,
-												pendingReasoningEffortFallback.rejectedEffort,
+												pending.rejectedEffort,
 												typeof fb === "string" && isResponsesStableEffort(fb) ? fb : null,
 											);
 										}
 									}
 								}
-								pendingReasoningEffortFallback = undefined;
+								pendingReasoningEffortFallbacks.length = 0;
 							}
 							break;
 						} catch (error) {
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
-							const reasoningEffortFallback =
+							const resolvedFallback =
 								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
 									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
 											explicitDisable:
 												options?.forceReasoningOff === true || options?.disableReasoning === true,
+											sentInput,
 										})
 									: undefined;
-							if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
-								const rejectedEffort = readOpenAIReasoningEffort(activeRequestParams);
-								const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
+							if (resolvedFallback !== undefined && activeReasoningEffortFallbackKey) {
+								const { fallback: reasoningEffortFallback, rejectedEffort } = resolvedFallback;
+								const retryMarker = `${activeReasoningEffortFallbackKey}:${rejectedEffort ?? ""}:${String(reasoningEffortFallback)}`;
 								if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 								attemptedReasoningEffortFallbacks.add(retryMarker);
 								rememberOpenAIReasoningEffortFallback(
@@ -1235,15 +1252,50 @@ const streamOpenAIResponsesOnce = (
 									reasoningEffortFallback,
 									rejectedEffort,
 								);
+								if (typeof reasoningEffortFallback === "string") {
+									let updatedExisting = false;
+									for (let index = pendingReasoningEffortFallbacks.length - 1; index >= 0; index--) {
+										const entry = pendingReasoningEffortFallbacks[index]!;
+										if (entry.key !== activeReasoningEffortFallbackKey) continue;
+										if (rejectedEffort !== undefined && entry.fallback === rejectedEffort) {
+											entry.fallback = reasoningEffortFallback;
+											rememberOpenAIReasoningEffortFallback(
+												requestReasoningEffortFallbacks,
+												entry.key,
+												entry.fallback,
+												entry.rejectedEffort,
+											);
+											if (entry.rejectedEffort === entry.fallback) {
+												pendingReasoningEffortFallbacks.splice(index, 1);
+											}
+										} else if (entry.rejectedEffort === rejectedEffort) {
+											entry.fallback = reasoningEffortFallback;
+											updatedExisting = true;
+										}
+									}
+									if (!updatedExisting) {
+										pendingReasoningEffortFallbacks.push({
+											key: activeReasoningEffortFallbackKey,
+											fallback: reasoningEffortFallback,
+											rejectedEffort,
+										});
+									}
+								} else {
+									for (let index = pendingReasoningEffortFallbacks.length - 1; index >= 0; index--) {
+										if (pendingReasoningEffortFallbacks[index]!.key === activeReasoningEffortFallbackKey) {
+											pendingReasoningEffortFallbacks.splice(index, 1);
+										}
+									}
+									pendingReasoningEffortFallbacks.push({
+										key: activeReasoningEffortFallbackKey,
+										fallback: reasoningEffortFallback,
+										rejectedEffort,
+									});
+								}
 								applyOpenAIReasoningEffortFallback(chained.params, reasoningEffortFallback, rejectedEffort);
 								applyOpenAIReasoningEffortFallback(activeParams, reasoningEffortFallback, rejectedEffort);
 								capturePendingLiveRoot(chained.params);
 								activeRawRequestDump.body = chained.params;
-								pendingReasoningEffortFallback = {
-									key: activeReasoningEffortFallbackKey,
-									fallback: reasoningEffortFallback,
-									rejectedEffort,
-								};
 								continue;
 							}
 							if (await prepareEncryptedReasoningRetry(error)) continue;

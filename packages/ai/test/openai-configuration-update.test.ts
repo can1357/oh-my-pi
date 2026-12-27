@@ -458,6 +458,285 @@ describe("openai-responses configuration_update", () => {
 		expectUpdate(bodies[3], "low");
 	});
 
+	it("remaps only the rejected mid-chat update and scopes cached remaps per effort", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as RequestBody;
+			bodies.push(body);
+			const items = inputItems(body);
+			const updateIndex = items.findIndex(
+				item =>
+					item.type === "configuration_update" &&
+					(item.reasoning as { effort?: string } | undefined)?.effort === "high",
+			);
+			if (updateIndex !== -1 || requestEffort(body) === "high") {
+				return Response.json(
+					{
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: updateIndex !== -1 ? `input[${updateIndex}].reasoning.effort` : "reasoning.effort",
+							message:
+								"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+						},
+					},
+					{ status: 400 },
+				);
+			}
+			return sse(`resp_${bodies.length}`);
+		}) as typeof globalThis.fetch;
+
+		const run = (sessionId: string, messages: Context["messages"], reasoning: "low" | "medium" | "high") =>
+			streamOpenAIResponses(
+				model,
+				{ systemPrompt: ["stable system"], messages },
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId, reasoning },
+			).result();
+
+		const u1 = { role: "user" as const, content: "turn 1", timestamp: 1 };
+		const a1 = await run("chat-1", [u1], "low");
+		expect(a1.stopReason).toBe("stop");
+		expect(requestEffort(bodies[0])).toBe("low");
+
+		const u2 = { role: "user" as const, content: "turn 2", timestamp: 2 };
+		const a2 = await run("chat-1", [u1, a1, u2], "high");
+		expect(a2.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(3);
+		expect(requestEffort(bodies[1])).toBe("low");
+		expectUpdate(bodies[1], "high");
+		expect(requestEffort(bodies[2])).toBe("low");
+		expectUpdate(bodies[2], "medium");
+
+		const lowChat = await run("chat-2", [u1], "low");
+		expect(lowChat.stopReason).toBe("stop");
+		expect(requestEffort(bodies[3])).toBe("low");
+
+		const highChat = await run("chat-3", [u1], "high");
+		expect(highChat.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(5);
+		expect(requestEffort(bodies[4])).toBe("medium");
+	});
+
+	it("scopes remembered effort remaps to the resolved Copilot endpoint", async () => {
+		const copilotModel = buildModel({
+			...model,
+			provider: "github-copilot",
+			baseUrl: "https://api.githubcopilot.com",
+		} as ModelSpec<"openai-responses">);
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const calls: Array<{ host: string; effort: string | undefined }> = [];
+		const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const host = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).host;
+			const body = JSON.parse(String(init?.body ?? "{}")) as RequestBody;
+			const effort = requestEffort(body);
+			calls.push({ host, effort });
+			if (host === "api.business.githubcopilot.com" && effort === "high") {
+				return Response.json(
+					{
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: "reasoning.effort",
+							message:
+								"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+						},
+					},
+					{ status: 400 },
+				);
+			}
+			return sse(`resp_${calls.length}`);
+		}) as typeof globalThis.fetch;
+
+		const businessKey = JSON.stringify({
+			token: "test-token",
+			apiEndpoint: "https://api.business.githubcopilot.com",
+		});
+		const u1 = { role: "user" as const, content: "turn 1", timestamp: 1 };
+		const run = (sessionId: string, apiKey: string) =>
+			streamOpenAIResponses(
+				copilotModel,
+				{ systemPrompt: ["stable system"], messages: [u1] },
+				{ apiKey, fetch, providerSessionState, sessionId, reasoning: "high" },
+			).result();
+
+		expect((await run("copilot-business-1", businessKey)).stopReason).toBe("stop");
+		expect((await run("copilot-business-2", businessKey)).stopReason).toBe("stop");
+		expect((await run("copilot-default-1", "test-token")).stopReason).toBe("stop");
+		expect(calls).toEqual([
+			{ host: "api.business.githubcopilot.com", effort: "high" },
+			{ host: "api.business.githubcopilot.com", effort: "medium" },
+			{ host: "api.business.githubcopilot.com", effort: "medium" },
+			{ host: "api.githubcopilot.com", effort: "high" },
+		]);
+	});
+
+	it.each([
+		["after a Turn 1 retry failed for another reason", true],
+		["after the baseline was accepted on Turn 1 and rejected on Turn 2", false],
+	] as const)(
+		"remaps the rejected pinned baseline while keeping a valid configuration_update %s",
+		async (_label, failRetryWith403) => {
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const bodies: RequestBody[] = [];
+			const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body ?? "{}")) as RequestBody;
+				bodies.push(body);
+				const attempt = bodies.length;
+				if (failRetryWith403 && attempt === 2) {
+					return Response.json({ error: { message: "forbidden", type: "permission_error" } }, { status: 403 });
+				}
+				if (requestEffort(body) === "high" && (!failRetryWith403 ? attempt > 1 : true)) {
+					return Response.json(
+						{
+							error: {
+								type: "invalid_request_error",
+								code: "unsupported_value",
+								param: "reasoning.effort",
+								message:
+									"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+							},
+						},
+						{ status: 400 },
+					);
+				}
+				return sse(`resp_${attempt}`);
+			}) as typeof globalThis.fetch;
+
+			const run = (sessionId: string, messages: Context["messages"], reasoning: "low" | "high") =>
+				streamOpenAIResponses(
+					model,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId, reasoning },
+				).result();
+
+			const u1 = { role: "user" as const, content: "turn 1", timestamp: 1 };
+			const a1 = await run("astra-baseline-rejected", [u1], "high");
+			expect(a1.stopReason).toBe(failRetryWith403 ? "error" : "stop");
+
+			const u2 = { role: "user" as const, content: "turn 2", timestamp: 2 };
+			const history = failRetryWith403 ? [u1, u2] : [u1, a1, u2];
+			const a2 = await run("astra-baseline-rejected", history, "low");
+			expect(a2.stopReason).toBe("stop");
+
+			const turn2Bodies = bodies.slice(failRetryWith403 ? 2 : 1);
+			expect(turn2Bodies).toHaveLength(2);
+			expect(requestEffort(turn2Bodies[0])).toBe("high");
+			expectUpdate(turn2Bodies[0]!, "low");
+			expect(requestEffort(turn2Bodies[1])).toBe("medium");
+			expectUpdate(turn2Bodies[1]!, "low");
+		},
+	);
+
+	it("targets the update named by param when the error omits the rejected value", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as RequestBody;
+			bodies.push(body);
+			if (bodies.length === 3) {
+				const highIndex = inputItems(body).findIndex(
+					item =>
+						item.type === "configuration_update" &&
+						(item.reasoning as { effort?: string } | undefined)?.effort === "high",
+				);
+				expect(highIndex).toBeGreaterThanOrEqual(0);
+				return Response.json(
+					{
+						error: {
+							type: "invalid_request_error",
+							param: `input[${highIndex}].reasoning.effort`,
+							message: 'Invalid option: expected one of "low"|"medium"',
+						},
+					},
+					{ status: 400 },
+				);
+			}
+			return sse(`resp_${bodies.length}`);
+		}) as typeof globalThis.fetch;
+
+		const run = (messages: Context["messages"], reasoning: "low" | "high") =>
+			streamOpenAIResponses(
+				model,
+				{ systemPrompt: ["stable system"], messages },
+				{
+					apiKey: "test-key",
+					fetch,
+					providerSessionState,
+					sessionId: "astra-param-index",
+					reasoning,
+					statefulResponses: false,
+				},
+			).result();
+
+		const u1 = { role: "user" as const, content: "turn 1", timestamp: 1 };
+		const a1 = await run([u1], "low");
+		const u2 = { role: "user" as const, content: "turn 2", timestamp: 2 };
+		const a2 = await run([u1, a1, u2], "high");
+		const u3 = { role: "user" as const, content: "turn 3", timestamp: 3 };
+		const a3 = await run([u1, a1, u2, a2, u3], "low");
+
+		expect(a3.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(4);
+		expect(requestEffort(bodies[3])).toBe("low");
+		expect(
+			inputItems(bodies[3])
+				.filter(item => item.type === "configuration_update")
+				.map(item => (item.reasoning as { effort?: string }).effort),
+		).toEqual(["medium", "low"]);
+	});
+
+	it("remembers the original effort across a multi-step fallback retry", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? "{}")) as RequestBody;
+			bodies.push(body);
+			const effort = requestEffort(body);
+			if (effort === "high" || effort === "medium") {
+				const supported = effort === "high" ? "'low', 'medium'" : "'low'";
+				return Response.json(
+					{
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: "reasoning.effort",
+							message: `Unsupported value: '${effort}' is not supported with this model. Supported values are: ${supported}.`,
+						},
+					},
+					{ status: 400 },
+				);
+			}
+			return sse(`resp_${bodies.length}`);
+		}) as typeof globalThis.fetch;
+
+		const run = (messages: Context["messages"], reasoning: "low" | "medium" | "high") =>
+			streamOpenAIResponses(
+				model,
+				{ systemPrompt: ["stable system"], messages },
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId: "astra-multi-step", reasoning },
+			).result();
+
+		const u1 = { role: "user" as const, content: "turn 1", timestamp: 1 };
+		const a1 = await run([u1], "high");
+		expect(a1.stopReason).toBe("stop");
+		expect(bodies.map(requestEffort)).toEqual(["high", "medium", "low"]);
+
+		const u2 = { role: "user" as const, content: "turn 2", timestamp: 2 };
+		const a2 = await run([u1, a1, u2], "high");
+		expect(a2.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(4);
+		expect(requestEffort(bodies[3])).toBe("low");
+		expect(inputItems(bodies[3]).some(item => item.type === "configuration_update")).toBe(false);
+
+		const u3 = { role: "user" as const, content: "turn 3", timestamp: 3 };
+		const a3 = await run([u1, a1, u2, a2, u3], "medium");
+		expect(a3.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(5);
+		expect(requestEffort(bodies[4])).toBe("low");
+		expect(inputItems(bodies[4]).some(item => item.type === "configuration_update")).toBe(false);
+	});
+
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],

@@ -1253,15 +1253,15 @@ const streamOpenAICompletionsOnce = (
 				// resulting `none` resolves to a delete-effort retry that gets
 				// cached and strips later enabled turns.
 				const isExplicitDisable = options?.disableReasoning === true;
-				const reasoningEffortFallback =
+				const resolvedFallback =
 					activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
 								explicitDisable: isExplicitDisable,
 							})
 						: undefined;
-				if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
-					const rejectedEffort = readOpenAIReasoningEffort(activeRequestParams);
-					const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
+				if (resolvedFallback !== undefined && activeReasoningEffortFallbackKey) {
+					const { fallback: reasoningEffortFallback, rejectedEffort } = resolvedFallback;
+					const retryMarker = `${activeReasoningEffortFallbackKey}:${rejectedEffort ?? ""}:${String(reasoningEffortFallback)}`;
 					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 					attemptedReasoningEffortFallbacks.add(retryMarker);
 					rememberOpenAIReasoningEffortFallback(

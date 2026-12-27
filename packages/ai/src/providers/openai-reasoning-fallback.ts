@@ -15,6 +15,12 @@ export const STRIP_TEMPLATE_KWARG_REASONING_EFFORT = Symbol("strip-template-kwar
 export type OpenAIReasoningEffortFallback = string | null | typeof STRIP_TEMPLATE_KWARG_REASONING_EFFORT;
 
 /** @internal */
+export interface ResolvedOpenAIReasoningEffortFallback {
+	fallback: OpenAIReasoningEffortFallback;
+	rejectedEffort: string | undefined;
+}
+
+/** @internal */
 export interface OpenAIReasoningEffortFallbackState {
 	reasoningEffortFallbacks: Map<string, OpenAIReasoningEffortFallback>;
 }
@@ -76,6 +82,10 @@ export function rememberOpenAIReasoningEffortFallback(
 	rejectedEffort?: string,
 ): void {
 	const storageKey = typeof fallback === "string" ? scopeOpenAIReasoningEffortFallbackKey(key, rejectedEffort) : key;
+	if (typeof fallback === "string" && rejectedEffort !== undefined && fallback === rejectedEffort) {
+		state?.reasoningEffortFallbacks.delete(storageKey);
+		return;
+	}
 	state?.reasoningEffortFallbacks.set(storageKey, fallback);
 }
 
@@ -88,20 +98,38 @@ export function createOpenAIReasoningEffortFallbackKey(
 	endpoint: "chat-completions" | "responses" | "azure-responses",
 	baseUrl: string | undefined,
 	wireModelId: string | undefined,
-	rejectedEffort?: string,
 ): string {
-	return scopeOpenAIReasoningEffortFallbackKey(`${endpoint}:${baseUrl ?? ""}:${wireModelId ?? ""}`, rejectedEffort);
+	return `${endpoint}:${baseUrl ?? ""}:${wireModelId ?? ""}`;
+}
+
+function readTopLevelOpenAIReasoningEffort(params: Record<string, unknown>): string | undefined {
+	if (typeof params.reasoning_effort === "string") return params.reasoning_effort;
+	const reasoning = params.reasoning;
+	if (isRecord(reasoning) && typeof reasoning.effort === "string") return reasoning.effort;
+	return readTemplateKwargReasoningEffort(params);
 }
 
 /** @internal */
 export function readOpenAIReasoningEffort(params: unknown): string | undefined {
 	if (!isRecord(params)) return undefined;
-	const configurationUpdateEffort = readConfigurationUpdateReasoningEffort(params);
-	if (configurationUpdateEffort !== undefined) return configurationUpdateEffort;
-	if (typeof params.reasoning_effort === "string") return params.reasoning_effort;
-	const reasoning = params.reasoning;
-	if (isRecord(reasoning) && typeof reasoning.effort === "string") return reasoning.effort;
-	return readTemplateKwargReasoningEffort(params);
+	return readConfigurationUpdateReasoningEffort(params) ?? readTopLevelOpenAIReasoningEffort(params);
+}
+
+/** @internal */
+export function readOpenAIReasoningEfforts(params: unknown): string[] {
+	if (!isRecord(params)) return [];
+	const efforts = new Set<string>();
+	const topLevel = readTopLevelOpenAIReasoningEffort(params);
+	if (topLevel !== undefined) efforts.add(topLevel);
+	const input = params.input;
+	if (Array.isArray(input)) {
+		for (const item of input) {
+			if (!isRecord(item) || item.type !== "configuration_update") continue;
+			const reasoning = item.reasoning;
+			if (isRecord(reasoning) && typeof reasoning.effort === "string") efforts.add(reasoning.effort);
+		}
+	}
+	return [...efforts];
 }
 
 function readConfigurationUpdateReasoningEffort(params: Record<string, unknown>): string | undefined {
@@ -164,6 +192,53 @@ function applyConfigurationUpdateReasoningEffortFallback(
 			reasoning.effort = fallback;
 		}
 		changed = true;
+	}
+	return changed;
+}
+
+/**
+ * Apply effort-specific string remaps in a single order-independent pass so
+ * distinct cached entries never cascade into one another on the same request.
+ * @internal
+ */
+export function applyOpenAIReasoningEffortRemaps(params: unknown, remaps: ReadonlyMap<string, string>): boolean {
+	if (!isRecord(params) || remaps.size === 0) return false;
+	let changed = false;
+	const input = params.input;
+	if (Array.isArray(input)) {
+		for (const item of input) {
+			if (!isRecord(item) || item.type !== "configuration_update") continue;
+			const reasoning = item.reasoning;
+			if (!isRecord(reasoning) || typeof reasoning.effort !== "string") continue;
+			const next = remaps.get(reasoning.effort);
+			if (next !== undefined && next !== reasoning.effort) {
+				reasoning.effort = next;
+				changed = true;
+			}
+		}
+	}
+	if (typeof params.reasoning_effort === "string") {
+		const next = remaps.get(params.reasoning_effort);
+		if (next !== undefined && next !== params.reasoning_effort) {
+			params.reasoning_effort = next;
+			changed = true;
+		}
+	}
+	const reasoning = params.reasoning;
+	if (isRecord(reasoning) && typeof reasoning.effort === "string") {
+		const next = remaps.get(reasoning.effort);
+		if (next !== undefined && next !== reasoning.effort) {
+			reasoning.effort = next;
+			changed = true;
+		}
+	}
+	const kwargs = params.chat_template_kwargs;
+	if (isRecord(kwargs) && typeof kwargs.reasoning_effort === "string") {
+		const next = remaps.get(kwargs.reasoning_effort);
+		if (next !== undefined && next !== kwargs.reasoning_effort) {
+			kwargs.reasoning_effort = next;
+			changed = true;
+		}
 	}
 	return changed;
 }
@@ -297,6 +372,14 @@ interface EffortRejectionSignal {
 
 const EFFORT_FIELD_PATTERN = /reasoning[_. ]?effort|reasoning value/i;
 const ALLOWED_LEVELS_PATTERN = /(?:valid|supported|allowed) levels?/i;
+const ALLOWED_LIST_CUE_PATTERN =
+	/must be|one of|allowed values?|supported values?|expected|(?:valid|supported|allowed) levels?/i;
+const INPUT_EFFORT_PARAM_PATTERN = /^input(?:\[(\d+)\]|\.(\d+))\.reasoning[._]effort$/i;
+const TOP_LEVEL_EFFORT_PARAM_PATTERN = /^(?:chat_template_kwargs\.)?reasoning[._]?effort$/i;
+const VALUE_BEFORE_VERDICT_PATTERN =
+	/["'`](none|minimal|low|medium|high|xhigh|max)["'`]\s*(?:is\s+|was\s+)?(?:not\s+supported|not\s+valid|unsupported|invalid)/gi;
+const VERDICT_BEFORE_VALUE_PATTERN =
+	/(?:invalid|unsupported|not\s+supported|not\s+valid)((?:[^\n"'`.]|\.\w){0,60})["'`](none|minimal|low|medium|high|xhigh|max)["'`]/gi;
 
 /** Fielded rejection verdicts in any word order: verdict-first, field-first, or bare mention plus verdict. */
 function messageCarriesEffortVerdict(message: string): boolean {
@@ -311,15 +394,96 @@ function messageCarriesEffortVerdict(message: string): boolean {
 	);
 }
 
+/**
+ * Extract reasoning-effort literals quoted next to a rejection verdict without
+ * crossing sentence boundaries or into an allowed-values list.
+ */
+function extractRejectedEffortValues(message: string): Set<string> {
+	const values = new Set<string>();
+	for (const match of message.matchAll(VALUE_BEFORE_VERDICT_PATTERN)) {
+		values.add(match[1]!.toLowerCase());
+	}
+	for (const match of message.matchAll(VERDICT_BEFORE_VALUE_PATTERN)) {
+		if (!ALLOWED_LIST_CUE_PATTERN.test(match[1]!)) {
+			values.add(match[2]!.toLowerCase());
+		}
+	}
+	return values;
+}
+
+function collectWireEfforts(params: Record<string, unknown>, sentInput: unknown): Map<string, string> {
+	const wire = new Map<string, string>();
+	const add = (effort: string) => {
+		const normalized = effort.toLowerCase();
+		if (!wire.has(normalized)) wire.set(normalized, effort);
+	};
+	const topLevel = readTopLevelOpenAIReasoningEffort(params);
+	if (topLevel !== undefined) add(topLevel);
+	const addInput = (input: unknown) => {
+		if (!Array.isArray(input)) return;
+		for (const item of input) {
+			if (!isRecord(item) || item.type !== "configuration_update") continue;
+			const reasoning = item.reasoning;
+			if (isRecord(reasoning) && typeof reasoning.effort === "string") add(reasoning.effort);
+		}
+	};
+	addInput(params.input);
+	if (sentInput !== params.input) addInput(sentInput);
+	return wire;
+}
+
+function readParamReasoningEffort(
+	param: string,
+	params: Record<string, unknown>,
+	sentInput: unknown,
+): string | undefined {
+	const inputMatch = INPUT_EFFORT_PARAM_PATTERN.exec(param);
+	if (inputMatch) {
+		const input = Array.isArray(sentInput) ? sentInput : params.input;
+		if (!Array.isArray(input)) return undefined;
+		const item: unknown = input[Number(inputMatch[1] ?? inputMatch[2])];
+		if (!isRecord(item) || item.type !== "configuration_update") return undefined;
+		const reasoning = item.reasoning;
+		return isRecord(reasoning) && typeof reasoning.effort === "string" ? reasoning.effort : undefined;
+	}
+	if (TOP_LEVEL_EFFORT_PARAM_PATTERN.test(param)) {
+		return readTopLevelOpenAIReasoningEffort(params);
+	}
+	return undefined;
+}
+
+function resolveRejectedReasoningEffort(
+	error: unknown,
+	captured: CapturedHttpErrorResponse | undefined,
+	params: unknown,
+	message: string,
+	rejectedValues: Set<string>,
+	sentInput: unknown,
+): string | undefined {
+	if (!isRecord(params)) return undefined;
+	const wireEfforts = collectWireEfforts(params, sentInput);
+	const param = capturedStringField(captured, "param", error)?.trim() ?? "";
+	const paramEffort = param ? readParamReasoningEffort(param, params, sentInput) : undefined;
+	const quotedCandidates: string[] = [];
+	for (const value of rejectedValues) {
+		const wire = wireEfforts.get(value);
+		if (wire !== undefined) quotedCandidates.push(wire);
+	}
+	if (paramEffort !== undefined && quotedCandidates.includes(paramEffort)) return paramEffort;
+	if (quotedCandidates.length === 1) return quotedCandidates[0];
+	if (paramEffort !== undefined) return paramEffort;
+	return readOpenAIReasoningEffort(params);
+}
+
 function parseEffortRejectionSignal(
 	message: string,
 	captured: CapturedHttpErrorResponse | undefined,
 	currentEffort: string,
+	rejectedValues: Set<string>,
 	error?: unknown,
 ): EffortRejectionSignal {
 	const namesFieldInMessage = EFFORT_FIELD_PATTERN.test(message);
 	const param = capturedStringField(captured, "param", error) ?? "";
-	const quoted = `["'\`]${RegExp.escape(currentEffort)}["'\`]`;
 	return {
 		field:
 			namesFieldInMessage || EFFORT_FIELD_PATTERN.test(param)
@@ -330,9 +494,7 @@ function parseEffortRejectionSignal(
 		namesFieldInMessage,
 		messageVerdict: messageCarriesEffortVerdict(message),
 		listsLevels: ALLOWED_LEVELS_PATTERN.test(message),
-		rejectedMatches:
-			new RegExp(`(?:invalid|unsupported|not supported)[^\\n]*${quoted}`, "i").test(message) ||
-			new RegExp(`${quoted}[^\\n]*(?:invalid|unsupported|not supported)`, "i").test(message),
+		rejectedMatches: rejectedValues.has(currentEffort.toLowerCase()),
 	};
 }
 
@@ -340,12 +502,13 @@ function isInvalidReasoningEffortError(
 	error: unknown,
 	captured: CapturedHttpErrorResponse | undefined,
 	currentEffort: string,
+	message: string,
+	rejectedValues: Set<string>,
 ): boolean {
 	if (!isOpenAIRequestValidationError(error, captured)) return false;
 	if (!mentionsReasoningEffort(error, captured)) return false;
-	const message = collectMessageParts(error, captured);
 	if (/reasoning[_ ]content/i.test(message) && !REASONING_EFFORT_FIELD_PATTERN.test(message)) return false;
-	const signal = parseEffortRejectionSignal(message, captured, currentEffort, error);
+	const signal = parseEffortRejectionSignal(message, captured, currentEffort, rejectedValues, error);
 	// Precedence is fixed: an explicit foreign field defeats the heuristic,
 	// a fielded verdict always qualifies, and fieldless values-lists are
 	// trusted only for the reasoning-off value (levels vocabulary is
@@ -494,22 +657,38 @@ export function resolveOpenAIReasoningEffortFallback(
 	error: unknown,
 	captured: CapturedHttpErrorResponse | undefined,
 	params: unknown,
-	options?: { explicitDisable?: boolean },
-): OpenAIReasoningEffortFallback | undefined {
+	options?: { explicitDisable?: boolean; sentInput?: unknown },
+): ResolvedOpenAIReasoningEffortFallback | undefined {
 	const strip = resolveStripTemplateKwargFallback(error, captured, params);
-	if (strip !== undefined) return strip;
-	const currentEffort = readOpenAIReasoningEffort(params);
-	if (!currentEffort || !KNOWN_REASONING_VALUE[currentEffort.toLowerCase()]) return undefined;
-	if (!isInvalidReasoningEffortError(error, captured, currentEffort)) return undefined;
+	if (strip !== undefined) return { fallback: strip, rejectedEffort: undefined };
 	const message = collectMessageParts(error, captured);
+	const rejectedValues = extractRejectedEffortValues(message);
+	const currentEffort = resolveRejectedReasoningEffort(
+		error,
+		captured,
+		params,
+		message,
+		rejectedValues,
+		options?.sentInput,
+	);
+	if (!currentEffort || !KNOWN_REASONING_VALUE[currentEffort.toLowerCase()]) return undefined;
+	if (!isInvalidReasoningEffortError(error, captured, currentEffort, message, rejectedValues)) return undefined;
 	const allowed = parseAllowedReasoningValues(message, currentEffort);
 	const normalizedCurrent = currentEffort.toLowerCase();
-	if (allowed === undefined) return null;
+	if (allowed === undefined) return { fallback: null, rejectedEffort: currentEffort };
 	if (options?.explicitDisable) {
-		if (normalizedCurrent !== "none" && allowed.has("none")) return "none";
+		if (normalizedCurrent !== "none" && allowed.has("none")) {
+			return { fallback: "none", rejectedEffort: currentEffort };
+		}
 		const fallback = lowestEnabledAllowedValue(allowed);
-		return fallback && fallback !== normalizedCurrent ? fallback : null;
+		return {
+			fallback: fallback && fallback !== normalizedCurrent ? fallback : null,
+			rejectedEffort: currentEffort,
+		};
 	}
-	if (normalizedCurrent === "none") return null;
-	return nearestEnabledReasoningFallback(normalizedCurrent, allowed) ?? null;
+	if (normalizedCurrent === "none") return { fallback: null, rejectedEffort: currentEffort };
+	return {
+		fallback: nearestEnabledReasoningFallback(normalizedCurrent, allowed) ?? null,
+		rejectedEffort: currentEffort,
+	};
 }
