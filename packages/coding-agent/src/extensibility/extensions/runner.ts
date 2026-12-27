@@ -2480,6 +2480,7 @@ export class ExtensionRunner {
 								this.#uiForOwner(ctx.ui, ext.resolvedPath),
 								handlerSignal,
 								event.type === "tool_call" ||
+									event.type === "tool_result" ||
 									event.type === TODO_APPLY_EVENT ||
 									SESSION_BEFORE_EVENTS[event.type] === true
 									? budget
