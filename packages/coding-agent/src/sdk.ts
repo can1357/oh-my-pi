@@ -5618,9 +5618,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				const archived = countImageBlocks(transformed, true) > 0;
 				transformed = capArchiveFrameBytes(transformed, transformModel);
-				const archiveFrames = countImageBlocks(transformed, true);
+				const archiveFrames = archived ? countImageBlocks(transformed, true) : 0;
 				transformed = await snapcompactInline.transform(transformed, transformModel, sent);
-				const images = countImageBlocks(transformed);
+				const images = archived ? countImageBlocks(transformed) : 0;
 				const evictedImages = sent.evictedFor(transformModel);
 				transformed = clampProviderContextImages(
 					transformed,
