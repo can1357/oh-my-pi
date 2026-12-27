@@ -11,7 +11,7 @@ import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgBareSlashCommands, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import {
@@ -2281,13 +2281,15 @@ describe("undecided asides return to the prompt once", () => {
 	});
 
 	describe("when an input hook stops the agent before it lets the submission through", () => {
-		/** Submits `text` with Enter; `stopped` runs once the hook has stopped the agent. */
-		async function submitStopping(text: string, stopped?: () => void): Promise<void> {
+		/** Submits `text` with Enter, `enters` times; `stopped` runs once the hook has stopped the agent on the last. */
+		async function submitStopping(text: string, stopped?: () => void, enters = 1): Promise<void> {
+			let left = enters;
 			extensions.push(
 				await loadExtensionFromFactory(
 					pi => {
 						pi.registerCommand("noop", { description: "Does nothing", handler: async () => {} });
 						pi.on("input", async () => {
+							if (--left > 0) return;
 							await h.session.abort({ reason: USER_INTERRUPT_LABEL });
 							await idle();
 							stopped?.();
@@ -2300,8 +2302,20 @@ describe("undecided asides return to the prompt once", () => {
 			);
 			await working();
 			await ask("", ["first aside"]);
-			await h.mode.composer.onSubmit?.(text, [text]);
+			for (let i = 0; i < enters; i++) {
+				// Enter takes the text out before it submits it.
+				h.mode.composer.setText("");
+				await h.mode.composer.onSubmit?.(text, [text]);
+			}
 		}
+
+		it("and a command typed without its slash runs", async () => {
+			cfgBareSlashCommands.set(settings, true);
+			const planned = vi.spyOn(h.mode, "handlePlanModeCommand").mockResolvedValue(true);
+			await submitStopping("plan", undefined, 2);
+			expect(planned).toHaveBeenCalledTimes(1);
+			expect(h.mode.composer.text()).toBe("first aside");
+		});
 
 		it.each(["/stats --bogus", "/noop"])("and %s runs", async text => {
 			await submitStopping(text);

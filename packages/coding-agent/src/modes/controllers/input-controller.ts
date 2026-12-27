@@ -1867,9 +1867,6 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			const submittedMode = parseSlashCommand(text)?.name;
-			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
-
 			if (!text && !hasInputImages && !richText?.length) return;
 
 			const queueBody = parseQueueShorthand(text);
@@ -1895,6 +1892,8 @@ export class InputController {
 				return;
 			}
 			if (bareSlashCommand) text = bareSlashCommand.command;
+			const submittedMode = parseSlashCommand(text)?.name;
+			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
 			// Handle built-in slash commands
 			if (text) {
