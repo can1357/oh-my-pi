@@ -603,13 +603,14 @@ describe("github tool", () => {
 			}
 		});
 
-		it("formats code results with paths, repo, sha, and match fragment, requesting text matches", async () => {
+		it("labels code search SHAs as blobs and preserves the revision URL and text matches", async () => {
 			const spy = mockJson({
 				items: [
 					{
 						path: "src/lib.ts",
 						repository: { full_name: "owner/repo" },
 						sha: "abcdef1234567890",
+						html_url: "https://github.com/owner/repo/blob/1234567890abcdef/src/lib.ts",
 						text_matches: [{ fragment: "function findThing(): void {\n  ...\n}", property: "content" }],
 					},
 				],
@@ -631,12 +632,14 @@ describe("github tool", () => {
 				"Repository: owner/repo",
 				"- src/lib.ts",
 				"  Repo: owner/repo",
-				"  Commit: abcdef123456",
+				"  Blob SHA: abcdef123456",
+				"  URL: https://github.com/owner/repo/blob/1234567890abcdef/src/lib.ts",
 				"  Match: function findThing(): void {",
 			]) {
 				expect(text).toContain(part);
 			}
 			const args = argsOf(spy);
+			expect(text).not.toContain("  Commit: abcdef123456");
 			expect(args[args.indexOf("Accept: application/vnd.github.text-match+json") - 1]).toBe("-H");
 			expect(args).toContain("q=findThing repo:owner/repo");
 		});

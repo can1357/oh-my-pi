@@ -8,6 +8,8 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { computed, type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
+import { providerTextView } from "../provider-text";
 import { encodeQr, qrHalfBlocks } from "./qr";
 
 /** A collab guest's prompt as the session records it (`customType: "collab"`). */
@@ -22,17 +24,21 @@ export type CollabPromptTerm = {
 };
 
 /** A guest's prompt: `«sender» ›` over the prompt's Markdown (text parts only). */
-export function CollabPrompt(props: { readonly message: CollabPromptMessage }): JSXNode {
+export function CollabPrompt(props: {
+	readonly message: CollabPromptMessage;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
 	const message = props.message;
 	const sender = sanitizeText(message.details?.from ?? "").trim() || "guest";
 	const text =
 		typeof message.content === "string"
 			? message.content
 			: message.content.map(part => (part.type === "text" ? (part.text ?? "") : "")).join("");
+	const view = providerTextView(text, props.obfuscator?.());
 	const term: CollabPromptTerm = { sender };
 	return (
 		<card role="omp.user.collab" tone="user" head={[{ t: `«${sender}» ›`, s: "accent strong" }]} term={term}>
-			<md text={text} />
+			<md text={view?.text ?? text} marks={view?.marks} term={view && { chips: view.termChips }} />
 		</card>
 	);
 }

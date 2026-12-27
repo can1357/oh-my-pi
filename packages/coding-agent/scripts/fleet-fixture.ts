@@ -445,6 +445,7 @@ function inputAt(now: number): TrayInput {
 		consumed: () => false,
 		showAgents: true,
 		canOpen: () => true,
+		canSwitchModel: () => true,
 		reviving: () => false,
 		now,
 	};
@@ -470,6 +471,7 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		showAgentHub: () => {},
 		showJobsSheet: () => {},
 		steer: () => {},
+		switchModel: () => {},
 		stopTurn: () => {},
 		killAgent: () => {},
 		retryAgent: () => {},

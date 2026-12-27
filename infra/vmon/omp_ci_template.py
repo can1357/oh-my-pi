@@ -14,9 +14,8 @@ what CI would otherwise fetch on every job:
 - apt: clang/lld/llvm, the canvas/cairo stack, fd/ripgrep/imagemagick (+ `fd`
   and `magick` shims);
 - sccache, zig, cmake, ninja, bazelisk (also as `bazel`), all in /usr/local/bin;
-- bun, system-wide, resolved like .github/actions/bun-install resolves the repo
-  pin (package.json `packageManager`): an exact pin installs that version, a
-  floor (`>=x`) the latest release;
+- bun, system-wide: the exact `.bun-version` build .github/actions/bun-install
+  requires;
 - rustup + the rust-toolchain.toml toolchain (components and targets) as the
   default, plus aarch64-unknown-linux-gnu and cargo-nextest/zigbuild/xwin;
   every ~/.cargo/bin entry is linked into /usr/local/bin;
@@ -29,7 +28,7 @@ what CI would otherwise fetch on every job:
 
 Toolchain pins are read from the pinned checkout, so one `--ref` decides
 what the template carries. Rebuild after bumping rust-toolchain.toml,
-.bazelversion, the bun pin (or a bun release, under a floor pin), or
+.bazelversion, .bun-version, or
 MODULE.bazel(.lock)/Cargo.lock/bun.lock
 (caches only go stale: jobs fetch the difference, slower but correct):
 
@@ -190,20 +189,14 @@ test "$(git rev-parse HEAD)" = {sha}
 """
 
 
-# Root: bun as .github/actions/bun-install resolves package.json's
-# `packageManager` pin, so jobs accept it without reinstalling: an exact pin
-# installs that version, a floor (">=x") the latest release.
+# Root: the exact bun in `.bun-version`, the build .github/actions/bun-install
+# requires, so jobs use it without reinstalling.
 INSTALL_BUN = f"""set -eux
-want="$(sed -n 's/.*"packageManager": *"bun@\\([^"]*\\)".*/\\1/p' {WORKSPACE}/package.json)"
+want="$(tr -d '[:space:]' < {WORKSPACE}/.bun-version)"
 [ -n "$want" ]
-case "$want" in
-  '>='*) tag="" ;;
-  *)     tag="bun-v$want" ;;
-esac
-# Unquoted on purpose: an empty tag passes no argument, which the script reads as "latest".
-curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s -- $tag
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s -- "bun-v$want"
 rm -rf /root/.bun
-/usr/local/bin/bun --version
+test "$(/usr/local/bin/bun --version)" = "$want"
 """
 
 # User: the toolchain rust-toolchain.toml names (components and targets

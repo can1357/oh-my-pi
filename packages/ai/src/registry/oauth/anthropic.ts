@@ -16,8 +16,6 @@ import type { OAuthCredentials } from "./types";
 const BOOTSTRAP_URL = "https://api.anthropic.com/api/claude_cli/bootstrap";
 const CLAUDE_CODE_BOOTSTRAP_MODEL = "claude-opus-4-8";
 
-export { ANTHROPIC_OAUTH_GRANT_TTL_MS } from "./anthropic-constants";
-
 interface AnthropicBootstrapResponse {
 	oauth_account?: {
 		account_uuid?: string;

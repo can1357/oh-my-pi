@@ -773,11 +773,11 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
-		it("passes response metadata to after_provider_response handlers and reports their errors without throwing", async () => {
+		it("passes response metadata including the signing credential to after_provider_response handlers", async () => {
 			const { runner, errors } = await setup({
 				"response.ts": ext(`
-					pi.on("after_provider_response", ({ status, headers, requestId, metadata }) => {
-						globalThis.__rec.push({ status, headers, requestId, metadata });
+					pi.on("after_provider_response", ({ status, headers, requestId, metadata, credentialId }) => {
+						globalThis.__rec.push({ status, headers, requestId, metadata, credentialId });
 					});
 					pi.on("after_provider_response", async () => { throw new Error("response failed"); });
 					pi.on("after_provider_response", event => { globalThis.__rec.push({ afterError: event.status }); });`),
@@ -787,6 +787,7 @@ describe("ExtensionRunner", () => {
 				headers: { "x-request-id": "req_123", "content-type": "text/event-stream" },
 				requestId: "req_123",
 				metadata: { provider: "test" },
+				credentialId: 42,
 			};
 			await runner.emitAfterProviderResponse(response);
 			expect(rec).toEqual([response, { afterError: 202 }]);
@@ -2780,8 +2781,11 @@ describe("ExtensionRunner", () => {
 			]);
 			const errors = collectErrors(runner);
 
+			// The budgets run on a clock that moves only to the next armed timer, after every delivery reached its wait.
+			vi.useFakeTimers();
 			const emittedAt = performance.now();
-			await Promise.all(
+			let settled = false;
+			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
 						type: "tool_execution_update",
@@ -2791,11 +2795,17 @@ describe("ExtensionRunner", () => {
 						partialResult: i,
 					}),
 				),
-			);
+			).finally(() => {
+				settled = true;
+			});
+			while (!settled) {
+				await nextTurn();
+				vi.advanceTimersToNextTimer();
+			}
+			await emissions;
 			expect(errors).toHaveLength(4);
 			// Served one after another the fourth update would start after three full budgets.
-			expect(entered).toHaveLength(4);
-			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
+			expect(entered.map(at => at - emittedAt)).toEqual([0, budgetMs, budgetMs, budgetMs]);
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {
@@ -3272,6 +3282,92 @@ describe("ExtensionRunner", () => {
 				// The third pass sends the untagged original under the tagged prefix the cache holds.
 				expect(await pass(runner, messages)).toEqual([[extPath("tagger.ts")]]);
 				expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			describe("dropped messages", () => {
+				const texts = (...contents: string[]): AgentMessage[] =>
+					contents.map((content, index) => ({ role: "user", content, timestamp: index + 1 }));
+				/** A hook leaving out the messages whose text `drops` holds at that pass. */
+				const filterRunner = (drops: Set<string>) =>
+					bareRunner([
+						inlineExtension("filter", {
+							context: (event: ContextEvent) => ({
+								messages: event.messages.filter(
+									message =>
+										!(
+											"content" in message &&
+											typeof message.content === "string" &&
+											drops.has(message.content)
+										),
+								),
+							}),
+						}),
+					]);
+				const heard = () => [[extPath("filter.ts")]];
+
+				it.each(["A", "B"])(
+					"reports leaving out %s ahead of a sent message, and putting it back",
+					async dropped => {
+						const drops = new Set<string>();
+						const runner = filterRunner(drops);
+						const messages = texts("A", "B", "C");
+						expect(await pass(runner, messages)).toEqual([]);
+						drops.add(dropped);
+						expect(await pass(runner, messages)).toEqual(heard());
+						expect(await pass(runner, messages)).toEqual([]);
+						drops.clear();
+						expect(await pass(runner, messages)).toEqual(heard());
+						expect(await pass(runner, messages)).toEqual([]);
+					},
+				);
+
+				it("stays silent for a filter applied from the first pass, across appended messages", async () => {
+					const runner = filterRunner(new Set(["B", "D"]));
+					const messages = texts("A", "B", "C");
+					expect(await pass(runner, messages)).toEqual([]);
+					messages.push(...texts("D", "E"));
+					expect(await pass(runner, messages)).toEqual([]);
+					expect(await pass(runner, messages)).toEqual([]);
+				});
+
+				it("stays silent when only the tail is left out and put back", async () => {
+					const drops = new Set<string>();
+					const runner = filterRunner(drops);
+					const messages = texts("A", "B", "C");
+					expect(await pass(runner, messages)).toEqual([]);
+					drops.add("B").add("C");
+					expect(await pass(runner, messages)).toEqual([]);
+					// B and C return behind A with a new message after them: nothing sent moved.
+					drops.clear();
+					messages.push(...texts("D"));
+					expect(await pass(runner, messages)).toEqual([]);
+				});
+
+				it("does not compare with an aborted pass, whose unfiltered context was never sent", async () => {
+					const controller = new AbortController();
+					let abort = false;
+					const runner = bareRunner([
+						inlineExtension("filter", {
+							context: (event: ContextEvent) => {
+								if (abort) {
+									controller.abort(new Error("caller aborted"));
+									return Promise.withResolvers<undefined>().promise;
+								}
+								return { messages: event.messages.filter((_, index) => index !== 1) };
+							},
+						}),
+					]);
+					const messages = texts("A", "B", "C");
+					expect(await pass(runner, messages)).toEqual([]);
+					abort = true;
+					const calls: string[][] = [];
+					await expect(
+						runner.emitContext(messages, controller.signal, extensions => calls.push(extensions)),
+					).rejects.toThrow("caller aborted");
+					expect(calls).toEqual([]);
+					abort = false;
+					expect(await pass(runner, messages)).toEqual([]);
+				});
 			});
 		});
 	});

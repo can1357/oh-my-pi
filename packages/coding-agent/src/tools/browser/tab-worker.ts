@@ -51,8 +51,10 @@ import {
 } from "./aria/aria-snapshot";
 import {
 	clickOpTimeout,
+	REQUESTED_NAVIGATION_WAIT_MS,
 	resolveOpTimeouts,
 	resolveWaitTimeout,
+	untilAbortedOrReleased,
 	ZERO_MATCH_FAIL_FAST_MS,
 	ZERO_MATCH_POLL_MS,
 } from "./op-timeouts";
@@ -73,6 +75,7 @@ import {
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
 	isPuppeteerHandle,
+	type StealthState,
 	isPuppeteerTargetClose,
 	isPuppeteerTimeout,
 	loadPuppeteerInWorker,
@@ -144,6 +147,7 @@ import {
 	queryValue,
 	queryVisible,
 	waitForPageText,
+	waitTextLabel,
 } from "./queries";
 import { DownloadManager, type BrowserDownload, fetchFileFromPage } from "./downloads";
 import { InitScriptManager, type InitScriptInfo } from "./init-scripts";
@@ -250,7 +254,9 @@ import {
 	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
+	type PageCapture,
 	screenshotArea,
+	staleCaptureNotice,
 	screenshotMime,
 	screenshotQuality,
 	screenshotScope,
@@ -271,11 +277,14 @@ import {
 	resolveFrame,
 } from "./frames";
 import {
+	awaitBody,
 	isNavigatedContextError,
 	type NavigationWaitUntil,
 	navigateMainFrame,
+	parsedHtmlInPage,
 	parseUrlPattern,
 	pushState,
+	readBody,
 	reloadPage,
 	traverseHistory,
 	waitForMainFrameDocument,
@@ -339,6 +348,11 @@ declare module "devtools-protocol/types/protocol-mapping" {
 		interface Commands {
 			/** The omp relay's own command: the other extensions' frames it hid in the tab, for the worker driving it. */
 			"OMP.takeHiddenFrames": { paramsType: []; returnType: { frames?: unknown } };
+			/** How the relay draws input from this connection. */
+			"OMP.setCursorAppearance": {
+				paramsType: [NonNullable<SessionSnapshot["cursor"]>];
+				returnType: Record<string, never>;
+			};
 			/** The omp relay's own command: navigate a tab with Chrome's tab API, no debugger needed. */
 			"OMP.navigateTab": {
 				paramsType: [{ targetId: string; action: TabNavigation; url?: string; timeoutMs: number }];
@@ -400,8 +414,6 @@ const MATCH_COUNT_PROBE_TIMEOUT_MS = 1_000;
 const DETACH_REPORT_TIMEOUT_MS = 500;
 /** Bound on the target-list read that tells a closed page from a stale session; past it the page counts as open. */
 const PAGE_CLOSED_PROBE_TIMEOUT_MS = 1_000;
-/** Longest a page call waits for a main-frame navigation the page requested to replace the document. */
-const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 
 /** Options for one tab helper run through `WorkerCore.#runOp`. */
 interface OpOptions {
@@ -414,6 +426,12 @@ interface OpOptions {
 	 * once the dialog is answered); `"answers"` ends it as done (an input the page answered with the dialog).
 	 */
 	dialog?: "blocks" | "answers";
+	/**
+	 * Whether `fn` observes its abort signal to run bounded cleanup or turn the abort into an action diagnostic
+	 * ({@link ClickRefusedError}, {@link TypingInterruptedError}), so `#runOp` awaits `fn` instead of cutting it off
+	 * with a generic abort race.
+	 */
+	handlesAbort?: boolean;
 	/** What the call saw when its deadline fired (e.g. the current URL), appended to the timeout error. */
 	timeoutNote?: () => string;
 }
@@ -539,7 +557,7 @@ interface TabApi {
 	isVisible(selector: string): Promise<boolean>;
 	isEnabled(selector: string): Promise<boolean>;
 	isChecked(selector: string): Promise<boolean>;
-	waitForText(text: string, opts?: { timeout?: number; selector?: string; exact?: boolean }): Promise<void>;
+	waitForText(text: string | RegExp, opts?: { timeout?: number; selector?: string; exact?: boolean }): Promise<void>;
 	addInitScript(source: string): Promise<{ id: string }>;
 	removeInitScript(id: string): Promise<void>;
 	initScripts(): Promise<InitScriptInfo[]>;
@@ -1780,37 +1798,64 @@ function isObservedDocumentGone(element: ObservedElement): boolean {
 	return element.frame._loaderId !== element.loaderId;
 }
 
+async function disposeActionHandle(handle: ElementHandle | undefined, signal?: AbortSignal): Promise<void> {
+	if (!handle) return;
+	if (signal?.aborted) void handle.dispose().catch(() => undefined);
+	else await handle.dispose().catch(() => undefined);
+}
+
 /**
  * Resolve an observed element to a handle in its frame's main world, or null when the node is
  * gone, has left the document, or the frame no longer shows the document it was observed in (any
  * resolution failure counts as gone). Text nodes resolve to their parent.
  */
-async function resolveObservedElement(observed: ObservedElement): Promise<ElementHandle | null> {
+async function resolveObservedElement(observed: ObservedElement, signal?: AbortSignal): Promise<ElementHandle | null> {
+	throwIfAborted(signal);
 	if (isObservedDocumentGone(observed)) return null;
 	let node: JSHandle;
 	try {
-		node = await observed.frame.mainRealm().adoptBackendNode(observed.backendNodeId);
+		node = await untilAbortedOrReleased(
+			signal,
+			observed.frame.mainRealm().adoptBackendNode(observed.backendNodeId),
+			async late => {
+				await late.dispose().catch(() => undefined);
+			},
+		);
 	} catch {
+		throwIfAborted(signal);
 		return null;
 	}
 	try {
-		const resolved = await node.evaluateHandle(value => {
-			const candidate = value as unknown as { nodeType: number; parentElement: Element | null };
-			const element = (candidate.nodeType === 3 ? candidate.parentElement : value) as unknown as Element | null;
-			if (!element?.isConnected) return null;
-			// The document itself (the root `includeAll` lists) has no owner document.
-			const owner: unknown = candidate.nodeType === 9 ? value : element.ownerDocument;
-			return owner === document ? element : null;
-		});
+		throwIfAborted(signal);
+		const resolved = await untilAbortedOrReleased(
+			signal,
+			node.evaluateHandle(value => {
+				const candidate = value as unknown as { nodeType: number; parentElement: Element | null };
+				const element = (candidate.nodeType === 3 ? candidate.parentElement : value) as unknown as Element | null;
+				if (!element?.isConnected) return null;
+				// The document itself (the root `includeAll` lists) has no owner document.
+				const owner: unknown = candidate.nodeType === 9 ? value : element.ownerDocument;
+				return owner === document ? element : null;
+			}),
+			async late => {
+				await late.dispose().catch(() => undefined);
+			},
+		);
+		if (signal?.aborted) {
+			void resolved.dispose().catch(() => undefined);
+			throwIfAborted(signal);
+		}
 		const element = resolved.asElement();
 		// The frame may have committed another document while the node resolved.
 		if (element && !isObservedDocumentGone(observed)) return element as ElementHandle;
 		await resolved.dispose().catch(() => undefined);
 		return null;
-	} catch {
+	} catch (error) {
+		if (signal?.aborted) throw error;
 		return null;
 	} finally {
-		await node.dispose().catch(() => undefined);
+		if (signal?.aborted) void node.dispose().catch(() => undefined);
+		else await node.dispose().catch(() => undefined);
 	}
 }
 
@@ -1877,6 +1922,7 @@ async function collectObservationEntries(
 	node: SerializedAXNode,
 	entries: ObservationEntry[],
 	options: {
+		signal?: AbortSignal;
 		viewportOnly: boolean;
 		includeAll: boolean;
 		compact: boolean;
@@ -1886,6 +1932,7 @@ async function collectObservationEntries(
 	},
 	underMenu = false,
 ): Promise<void> {
+	throwIfAborted(options.signal);
 	const emptyStructural =
 		(node.role === "generic" || node.role === "none" || node.role === "group") &&
 		!node.name &&
@@ -1899,8 +1946,17 @@ async function collectObservationEntries(
 		let handle: ElementHandle | null = null;
 		let inViewport = true;
 		if (options.viewportOnly) {
-			handle = await resolveObservedElement(observed);
-			inViewport = (await handle?.isIntersectingViewport().catch(() => false)) ?? false;
+			handle = await resolveObservedElement(observed, options.signal);
+			try {
+				const resolved = handle;
+				inViewport = resolved
+					? await untilAborted(options.signal, () => resolved.isIntersectingViewport().catch(() => false))
+					: false;
+				throwIfAborted(options.signal);
+			} catch (error) {
+				await disposeActionHandle(handle ?? undefined, options.signal);
+				throw error;
+			}
 		}
 		if (inViewport) {
 			const id = core.observeElement(observed, handle ?? undefined);
@@ -1956,6 +2012,8 @@ interface ActiveRun {
 	rejectionOwner: object;
 	floatingRejections: unknown[];
 	floatingFailure: { promise: Promise<never>; reject(reason?: unknown): void };
+	/** When the cell's budget ends (`Date.now()` ms). */
+	deadline: number;
 	/** Helper invocations currently awaiting the page/network, keyed by op id. */
 	inflight: Map<number, InflightOp>;
 	opCounter: number;
@@ -1983,6 +2041,18 @@ export function describeInflight(inflight: Map<number, InflightOp>): string {
 const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
+/** How long a finished run's result waits for the title and size of a page kept busy by its own script. */
+const READY_INFO_WAIT_MS = 500;
+/** What a result keeps of its caller's time to travel back in. */
+const REPLY_MARGIN_MS = 100;
+
+/** A read of the title and size of `page`, filled in as it answers. */
+interface PageInfoRead {
+	page: Page;
+	title?: string;
+	viewport?: ReadyInfo["viewport"];
+	done: Promise<void>;
+}
 
 export class WorkerCore {
 	#transport: Transport;
@@ -1991,12 +2061,13 @@ export class WorkerCore {
 	#targetId?: string;
 	/** Last viewport read from the page; reported while a dialog or failure blocks a fresh read. */
 	#lastViewport?: ReadyInfo["viewport"];
+	#pageInfo?: PageInfoRead;
 	#elementCache = new Map<number, ElementHandle>();
 	#observedElements = new Map<number, ObservedElement>();
 	#elementCounter = 0;
 	#active: ActiveRun | null = null;
 	#runtime: JsRuntime | null = null;
-	#unsub: () => void;
+	#unsub: () => void = () => {};
 	#isolated: boolean;
 	#uninstallRejectionGuard: () => void;
 	#mode?: WorkerInitPayload["mode"];
@@ -2075,6 +2146,8 @@ export class WorkerCore {
 	#userDriven = false;
 	/** The tab is driven through the omp browser relay (Chrome's extension debugger API). */
 	#relay = false;
+	/** The caller slot and appearance last sent on this connection. */
+	#cursorSent: string | undefined;
 	/** Buttons and keys `tab.mouseDown` / `tab.keyDown` pressed and nothing released yet; a run that is cut off releases them. */
 	readonly #heldButtons = new Set<MouseButton>();
 	readonly #heldKeys = new Set<KeyInput>();
@@ -2154,10 +2227,15 @@ export class WorkerCore {
 	constructor(transport: Transport, isolated: boolean) {
 		this.#transport = transport;
 		this.#isolated = isolated;
-		this.#unsub = this.#transport.onMessage(msg => {
-			void this.#handleMessage(msg as WorkerInbound);
-		});
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns, while the replay goes on to the messages queued behind that close; the
+		// rejection guard must already be installed.
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
+		const unsub = this.#transport.onMessage(msg => {
+			if (!this.#stopped) void this.#handleMessage(msg as WorkerInbound);
+		});
+		if (this.#stopped) unsub();
+		else this.#unsub = unsub;
 	}
 
 	#installRejectionGuard(): () => void {
@@ -2276,6 +2354,7 @@ export class WorkerCore {
 			// page acquisition so the supervisor's cold-start budget bounds only the
 			// realm setup; page creation runs under the ready wait.
 			this.#transport.send({ type: "setup" });
+			let baseLocale: string | undefined;
 			if (payload.mode === "headless" || payload.page.kind === "create") {
 				// Create the target directly so its id is reportable before
 				// Puppeteer waits for target/page initialization. If that wait
@@ -2296,7 +2375,9 @@ export class WorkerCore {
 				}
 				this.#observeDialogs();
 				if (payload.mode === "headless") {
-					await applyStealthPatches(this.#browser, this.#page, { browserSession: null, override: null });
+					const stealth: StealthState = { browserSession: null, override: null };
+					await applyStealthPatches(this.#browser, this.#page, stealth);
+					baseLocale = stealth.locale ?? undefined;
 					if (payload.emulateViewport !== false) await applyViewport(this.#page, payload.viewport);
 				}
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
@@ -2379,6 +2460,7 @@ export class WorkerCore {
 				loadedKnownDevices(),
 				loadedNetworkConditions(),
 				baseUserAgent,
+				baseLocale,
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);
@@ -2426,6 +2508,8 @@ export class WorkerCore {
 			if (payload.mode === "attach" && payload.page.kind === "create" && page && !page.isClosed()) {
 				await page.close().catch(() => undefined);
 			}
+			// After a close the supervisor waits only for `closed`; a stopped core sends nothing more.
+			if (this.#stopped) return;
 			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
 		}
 	}
@@ -2540,19 +2624,61 @@ export class WorkerCore {
 		}
 	}
 
-	async #currentReadyInfo(): Promise<ReadyInfo> {
+	/** The page's title and size, read once at a time: a page too busy to answer is not asked again. */
+	#readPageInfo(page: Page): PageInfoRead {
+		if (this.#pageInfo?.page === page) return this.#pageInfo;
+		const read: PageInfoRead = { page, done: Promise.resolve() };
+		read.done = Promise.all([
+			page.title().then(
+				title => {
+					read.title = title;
+				},
+				() => undefined,
+			),
+			this.#viewport().then(
+				viewport => {
+					read.viewport = viewport;
+				},
+				() => undefined,
+			),
+		]).then(() => {
+			if (this.#pageInfo === read) this.#pageInfo = undefined;
+		});
+		this.#pageInfo = read;
+		return read;
+	}
+
+	/**
+	 * The tab's address, title and size. With `replyBy`, a page that does not answer is reported without its title, by
+	 * then at the latest. One that is leaving answers for the next document, so it has all of that time.
+	 */
+	async #currentReadyInfo(replyBy?: number): Promise<ReadyInfo> {
 		const page = this.#requirePage();
 		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
-		const dialogPending = this.#dialogs?.state().open ?? false;
+		let read: PageInfoRead | undefined;
+		if (!this.#dialogs?.state().open) {
+			read = this.#readPageInfo(page);
+			if (replyBy === undefined) await read.done;
+			else {
+				const answered = read.done.then(() => true);
+				const waitMs = (): number => Math.max(0, Math.min(READY_INFO_WAIT_MS, replyBy - Date.now()));
+				while (!(await withTimeout(answered, waitMs(), "The page did not answer").catch(() => false))) {
+					if (waitMs() === 0 || !this.#leavesDocument()) break;
+				}
+			}
+		}
 		return {
 			url: redactUrlCredentials(page.url()),
-			title: dialogPending ? undefined : await page.title().catch(() => undefined),
-			viewport: dialogPending
-				? (page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT)
-				: await this.#viewport().catch(() => this.#lastViewport ?? DEFAULT_VIEWPORT),
+			title: read?.title,
+			viewport: read?.viewport ?? page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT,
 			targetId,
 		};
+	}
+
+	/** Whether the main frame is on its way to another document, which has not committed. */
+	#leavesDocument(): boolean {
+		return this.#mainFrameNavigationRequested || this.#network?.hasPendingMainFrameNavigation() === true;
 	}
 
 	async #viewport(signal?: AbortSignal): Promise<ReadyInfo["viewport"]> {
@@ -2572,9 +2698,9 @@ export class WorkerCore {
 			);
 	}
 
-	async #postReadyInfo(): Promise<void> {
+	async #postReadyInfo(replyBy: number): Promise<void> {
 		try {
-			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
+			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo(replyBy) });
 		} catch (error) {
 			this.#log("debug", "Failed to refresh tab info", {
 				error: error instanceof Error ? error.message : String(error),
@@ -2612,6 +2738,7 @@ export class WorkerCore {
 			});
 			return;
 		}
+		const replyBy = (msg.replyBy ?? Date.now() + msg.timeoutMs) - REPLY_MARGIN_MS;
 		const timeoutSignal = AbortSignal.timeout(msg.timeoutMs);
 		const ac = new AbortController();
 		const runAc = new AbortController();
@@ -2630,12 +2757,14 @@ export class WorkerCore {
 			rejectionOwner: {},
 			floatingRejections: [],
 			floatingFailure,
+			deadline: Date.now() + msg.timeoutMs,
 			inflight: new Map(),
 			opCounter: 0,
 			codeStarted: false,
 		};
 		this.#active = active;
 		this.#unanswered = active;
+		this.#sendCursorAppearance(msg.session);
 		this.#downloads?.setRunActive(true);
 		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
 		this.#pageDialogs?.start(PAGE_DIALOG_LOOK_INTERVAL_MS);
@@ -2647,6 +2776,16 @@ export class WorkerCore {
 		try {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
+			this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
+				computer: msg.session.computerWindows === true,
+				notice: text => this.#notice(text),
+				pageDialog: () => this.#dialogs?.state().open === true,
+			});
+			if (msg.settle) {
+				const { quickOpMs } = resolveOpTimeouts(msg.timeoutMs);
+				const settle = (sig: AbortSignal) => this.#settleAfterAction(sig, quickOpMs);
+				await this.#runOp(active, "waiting for the last action", signal, quickOpMs, settle, { dialog: "blocks" });
+			}
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);
@@ -2717,11 +2856,6 @@ export class WorkerCore {
 			if (signal.aborted) onCancel();
 			else signal.addEventListener("abort", onCancel, { once: true });
 			try {
-				this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
-					computer: msg.session.computerWindows === true,
-					notice: text => this.#notice(text),
-					pageDialog: () => this.#dialogs?.state().open === true,
-				});
 				const hooks = this.#hooksForActiveRun();
 				if (!hooks) throw new ToolError("Browser runtime started without an active run");
 				returnValue = await withBrowserPromiseCombinatorTracking(
@@ -2769,7 +2903,8 @@ export class WorkerCore {
 			}
 			this.#pageDialogs?.stop();
 			// A dialog the run's last action opened is reported with its result; a run cut off does not wait to look.
-			if (!ac.signal.aborted && !timeoutSignal.aborted) await this.#pageDialogs?.look(FINAL_PAGE_DIALOG_LOOK_MS);
+			if (!ac.signal.aborted && !timeoutSignal.aborted)
+				await this.#pageDialogs?.look(Math.max(0, Math.min(FINAL_PAGE_DIALOG_LOOK_MS, replyBy - Date.now())));
 			this.#dialogListeners.clear();
 			failure = this.#foldFloatingRejections(active, failure);
 			if (this.#active?.id === msg.id) {
@@ -2821,7 +2956,7 @@ export class WorkerCore {
 		}
 		if (completed) {
 			for (const notice of nativeNotices) output.push({ type: "text", text: notice });
-			await this.#postReadyInfo();
+			await this.#postReadyInfo(replyBy);
 			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
 			this.#sendResult({
@@ -2835,6 +2970,24 @@ export class WorkerCore {
 				},
 			});
 		}
+	}
+
+	/**
+	 * Tell the omp relay how its page overlay draws the input this run sends: the calling agent's cursor. Sent ahead of
+	 * that input on the same connection, so the relay holds it first, and never awaited: input waits for no answer. An
+	 * older relay refuses the method and draws its own arrow.
+	 */
+	#sendCursorAppearance(session: SessionSnapshot): void {
+		if (!this.#relay || !session.cursor || !this.#browser) return;
+		const sent = JSON.stringify(session.cursor);
+		if (sent === this.#cursorSent) return;
+		this.#cursorSent = sent;
+		browserConnection(this.#browser)
+			.send("OMP.setCursorAppearance", session.cursor)
+			.catch(() => {
+				// Cosmetic: the run's input goes on regardless. The next run sends it again unless another replaced it.
+				if (this.#cursorSent === sent) this.#cursorSent = undefined;
+			});
 	}
 
 	/** Refuse a helper whose CDP domain Chrome's extension debugger API, which the omp relay drives tabs through, lacks. */
@@ -2998,7 +3151,9 @@ export class WorkerCore {
 					arming.catch(() => undefined),
 				);
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
-			if (!watchdog && !dialogs) return await fn(opSignal);
+			if (!watchdog && !dialogs) {
+				return opts?.handlesAbort ? await fn(opSignal) : await untilAborted(opSignal, () => fn(opSignal));
+			}
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
 			const racers = [fn(racedSignal)];
 			if (watchdog) racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal));
@@ -3012,7 +3167,8 @@ export class WorkerCore {
 					}),
 				);
 			}
-			return await Promise.race(racers);
+			const raced = Promise.race(racers);
+			return opts?.handlesAbort ? await raced : await untilAborted(opSignal, () => raced);
 		} catch (err) {
 			// Fail fast with a named, attributable error instead of the opaque whole-cell timeout:
 			// our per-op deadline fired, or puppeteer's own (equal) timeout fired first — having
@@ -3168,6 +3324,8 @@ export class WorkerCore {
 		if (!webmcp) throw new ToolError("Tab worker WebMCP handling is not initialized");
 		const { budgetBound, quickOpMs, actionOpMs } = resolveOpTimeouts(timeoutMs);
 		const waitMs = (explicit?: number): number => resolveWaitTimeout(timeoutMs, explicit);
+		// The other ceilings assume the call starts the cell; a wait for a `<body>` starts late as easily as early.
+		const bodyWaitMs = (): number => resolveOpTimeouts(active.deadline - Date.now()).quickOpMs;
 		const INF = Number.POSITIVE_INFINITY;
 		const shots: ScreenshotRun = { session, output, screenshots, pointer: this.#pointerSpace };
 		const op = <T>(
@@ -3186,6 +3344,16 @@ export class WorkerCore {
 				awaitNavigation: true,
 				dialog: "blocks",
 			});
+		/** A `read` of `selector`'s content; for the page's `<body>`, it waits while the document may still get one. */
+		const readContent = (
+			label: string,
+			selector: string,
+			query: (selector: string, sig: AbortSignal) => Promise<string | null>,
+		): Promise<string | null> =>
+			read(label, quickOpMs, sig => {
+				const look = () => query(normalizeSelector(selector), sig);
+				return selector === "body" ? readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, look) : look();
+			});
 		// An action marks the next look for settling; `input` runs at once, as `op` does (raw input, navigations,
 		// handle and frame actions, dialogs), and `act` keeps the navigation barrier for selector actions.
 		const input = <T>(
@@ -3202,7 +3370,7 @@ export class WorkerCore {
 					this.#actionGeneration++;
 					return fn(sig);
 				},
-				selectorOpts,
+				{ handlesAbort: true, ...selectorOpts },
 			);
 		const act = <T>(
 			label: string,
@@ -3320,8 +3488,12 @@ export class WorkerCore {
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
 			extract: async (formatArg, optsArg) => {
 				const { format, opts } = extractArgs(formatArg, optsArg);
-				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
-					const html = (await untilAborted(sig, () => page.content())) as string;
+				const label = `tab.extract(${JSON.stringify(format)})`;
+				return await read(label, quickOpMs, async sig => {
+					const html = await awaitBody(
+						{ label, signal: sig, remainingMs: bodyWaitMs },
+						async () => (await untilAborted(sig, () => page.evaluate(parsedHtmlInPage))) ?? undefined,
+					);
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
 						throw new ToolError(
@@ -3368,7 +3540,7 @@ export class WorkerCore {
 								await typeIntoElement(handle, text, `tab.type(${JSON.stringify(selector)})`, sig),
 							);
 						} finally {
-							await handle.dispose().catch(() => undefined);
+							await disposeActionHandle(handle, sig);
 						}
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
@@ -3384,7 +3556,7 @@ export class WorkerCore {
 								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
 							);
 						} finally {
-							await handle.dispose().catch(() => undefined);
+							await disposeActionHandle(handle, sig);
 						}
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
@@ -3400,7 +3572,7 @@ export class WorkerCore {
 							const normalized = normalizeSelector(selector);
 							const handle =
 								parseAriaRefSelector(selector) !== null
-									? await this.#resolveAriaRef(selector)
+									? await this.#resolveAriaRef(selector, sig)
 									: asElementHandle(await untilAborted(sig, () => page.$(normalized)));
 							if (!handle) throw new ToolError(`No element found for selector: ${normalized}`);
 							try {
@@ -3410,7 +3582,7 @@ export class WorkerCore {
 									sig,
 								);
 							} finally {
-								await handle.dispose().catch(() => undefined);
+								await disposeActionHandle(handle, sig);
 							}
 						}
 						await pressKey(page, key, undefined, sig);
@@ -3442,7 +3614,7 @@ export class WorkerCore {
 							),
 						);
 					} finally {
-						await handle.dispose().catch(() => undefined);
+						await disposeActionHandle(handle, sig);
 					}
 				});
 			},
@@ -3531,7 +3703,7 @@ export class WorkerCore {
 								}),
 							);
 						} finally {
-							await handle.dispose().catch(() => undefined);
+							await disposeActionHandle(handle, sig);
 						}
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
@@ -3676,6 +3848,7 @@ export class WorkerCore {
 						zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS,
 						normalizeSelector,
 						waitMs,
+						bodyWaitMs,
 						op,
 						act: input,
 						captureScreenshot: (target, selector, screenshotSignal) =>
@@ -3796,13 +3969,9 @@ export class WorkerCore {
 					return this.#requireDownloads().list();
 				}),
 			text: (selector = "body") =>
-				read(`tab.text(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryText(page, normalizeSelector(selector), sig),
-				),
+				readContent(`tab.text(${JSON.stringify(selector)})`, selector, (query, sig) => queryText(page, query, sig)),
 			html: (selector = "body") =>
-				read(`tab.html(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryHtml(page, normalizeSelector(selector), sig),
-				),
+				readContent(`tab.html(${JSON.stringify(selector)})`, selector, (query, sig) => queryHtml(page, query, sig)),
 			value: selector =>
 				read(`tab.value(${JSON.stringify(selector)})`, quickOpMs, sig =>
 					queryValue(page, normalizeSelector(selector), sig),
@@ -3837,7 +4006,7 @@ export class WorkerCore {
 				),
 			waitForText: (text, opts) => {
 				const w = waitMs(opts?.timeout);
-				return documentOp(`tab.waitForText(${JSON.stringify(text)})`, w, sig =>
+				return documentOp(waitTextLabel(text), w, sig =>
 					waitForPageText(page, text, {
 						timeout: w,
 						selector: opts?.selector ? normalizeSelector(opts.selector) : undefined,
@@ -3898,7 +4067,7 @@ export class WorkerCore {
 						try {
 							await hoverElement(handle, sig);
 						} finally {
-							await handle.dispose().catch(() => undefined);
+							await disposeActionHandle(handle, sig);
 						}
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
@@ -3912,7 +4081,7 @@ export class WorkerCore {
 						try {
 							await focusElement(handle, sig);
 						} finally {
-							await handle.dispose().catch(() => undefined);
+							await disposeActionHandle(handle, sig);
 						}
 					},
 					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
@@ -4077,7 +4246,7 @@ export class WorkerCore {
 		if (options.selector) {
 			root =
 				parseAriaRefSelector(options.selector) !== null
-					? await this.#resolveAriaRef(options.selector)
+					? await this.#resolveAriaRef(options.selector, options.signal)
 					: ((await untilAborted(options.signal, () =>
 							page.$(normalizeSelector(options.selector!)),
 						)) as ElementHandle | null);
@@ -4111,6 +4280,7 @@ export class WorkerCore {
 		for (const tree of trees) {
 			if (options.compact) collectInteractiveObservationAncestors(tree.snapshot, interactiveAncestors);
 			await collectObservationEntries(this, tree.frame, tree.snapshot, entries, {
+				signal: options.signal,
 				includeAll,
 				viewportOnly,
 				compact: options.compact ?? false,
@@ -4173,14 +4343,14 @@ export class WorkerCore {
 			const name = entry.name;
 			if (!name || ((counts.get(`${entry.role}\n${name}`) ?? 0) < 2 && !inMenu.has(entry.id))) continue;
 			const observed = this.#observedElements.get(entry.id);
-			const handle = observed ? await untilAborted(signal, () => resolveObservedElement(observed)) : null;
+			const handle = observed ? await resolveObservedElement(observed, signal) : null;
 			if (!handle) continue;
 			resolved++;
 			try {
 				const scan = await untilAborted(signal, () => handle.evaluate(pageMenuScan, 0, MENU_TAG_ATTRIBUTE));
 				if (scan.path.length > 0) entry.path = [...scan.path, name].join(MENU_SEPARATOR);
 			} finally {
-				await handle.dispose().catch(() => undefined);
+				await disposeActionHandle(handle, signal);
 			}
 		}
 	}
@@ -4223,7 +4393,7 @@ export class WorkerCore {
 			parseAriaRefSelector(selector) !== null
 				? await this.#resolveAriaRef(selector)
 				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: Uint8Array; image: Uint8Array };
+		let captured: { comparison: PageCapture; image: PageCapture };
 		try {
 			captured = await whileDrawing(page, signal, async () => {
 				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
@@ -4236,17 +4406,21 @@ export class WorkerCore {
 		} finally {
 			await cleanupAnnotations();
 		}
-		const { comparison: comparisonBuffer, image: buffer } = captured;
+		const { comparison, image } = captured;
+		const area = screenshotArea(opts);
+		if (image.stale) this.#notice(staleCaptureNotice(area));
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			changeResult = await this.#screenshotHistory.record(screenshotScope(opts), comparisonBuffer, threshold);
+			// A stale capture shows the viewport, so it is compared with captures of that.
+			const scope = screenshotScope(comparison.stale ? {} : opts);
+			changeResult = await this.#screenshotHistory.record(scope, comparison.bytes, threshold);
 			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
 			{
-				bytes: buffer,
+				bytes: image.bytes,
 				mimeType: captureMime,
-				area: screenshotArea(opts),
+				area: image.stale ? "viewport" : area,
 				scale: captureScale,
 				keepCapture: opts.format !== undefined,
 				path: opts.path === undefined ? undefined : resolveToCwd(opts.path, run.session.cwd),
@@ -4269,9 +4443,13 @@ export class WorkerCore {
 		opts: DiffScreenshotOptions = {},
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
-		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, () =>
-			whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png")),
-		);
+		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, async () => {
+			const { bytes, stale } = await whileDrawing(page, signal, () =>
+				captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+			);
+			if (stale) this.#notice(staleCaptureNotice("viewport"));
+			return bytes;
+		});
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {
@@ -4350,8 +4528,8 @@ export class WorkerCore {
 			end = await resolveDragPoint(to, "to");
 			await dragBetween(page, start, end, signal);
 		} finally {
-			if (start.handle) await start.handle.dispose().catch(() => undefined);
-			if (end?.handle) await end.handle.dispose().catch(() => undefined);
+			await disposeActionHandle(start.handle, signal);
+			await disposeActionHandle(end?.handle, signal);
 		}
 	}
 
@@ -4366,7 +4544,7 @@ export class WorkerCore {
 		try {
 			return await selectElementOptions(handle, choices, "tab.select()", signal);
 		} finally {
-			await handle.dispose().catch(() => undefined);
+			await disposeActionHandle(handle, signal);
 		}
 	}
 
@@ -4488,12 +4666,18 @@ export class WorkerCore {
 		return handle;
 	}
 
-	async #resolveAriaRef(id: string): Promise<ElementHandle> {
+	async #resolveAriaRef(id: string, signal?: AbortSignal): Promise<ElementHandle> {
 		const ref = parseAriaRefSelector(id) ?? id.trim();
-		const handle = await resolveAriaRefHandle(this.#requirePage(), ref);
+		const handle = await untilAbortedOrReleased(
+			signal,
+			resolveAriaRefHandle(this.#requirePage(), ref),
+			async late => {
+				await late?.dispose().catch(() => undefined);
+			},
+		);
 		if (!handle) {
 			throw new ToolError(
-				`Unknown ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
+				`Unknown ARIA ref ${JSON.stringify(ref)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
 			);
 		}
 		return handle;
@@ -4501,11 +4685,11 @@ export class WorkerCore {
 
 	/**
 	 * Resolve a selector to an ElementHandle for handle-based actions. An
-	 * `aria-ref=eN` selector resolves against the latest ariaSnapshot's refs
+	 * `aria-ref=eN` selector resolves to the element ariaSnapshot gave that ref
 	 * (main world); anything else goes through the normal locator wait.
 	 */
 	async #resolveActionHandle(selector: string, timeoutMs: number, sig: AbortSignal): Promise<ElementHandle> {
-		if (parseAriaRefSelector(selector) !== null) return this.#resolveAriaRef(selector);
+		if (parseAriaRefSelector(selector) !== null) return await this.#resolveAriaRef(selector, sig);
 		return (await untilAborted(sig, () =>
 			this.#requirePage().locator(normalizeSelector(selector)).setTimeout(timeoutMs).waitHandle({ signal: sig }),
 		)) as ElementHandle;
@@ -4585,6 +4769,9 @@ export class WorkerCore {
 
 	async #close(keepPage: boolean): Promise<void> {
 		if (!this.#stop()) return;
+		// The relay must stop counting on this worker for the tab's downloads before the awaited teardown below: one
+		// that ends in that gap waits for the next worker instead of dying with this one.
+		this.#downloads?.disarm();
 		this.#clearElementCache();
 		const page = this.#page;
 		await this.#recording.close().catch(error => {

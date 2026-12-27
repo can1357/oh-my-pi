@@ -505,8 +505,8 @@ describe("runSubprocess", () => {
 		});
 
 		await validYieldEmitted.promise;
-		// Real delay: the executor must stay unsettled while abort cleanup is pending.
-		await Bun.sleep(20);
+		// A whole second run, started later, settles first only because this one waits for its abort cleanup.
+		await run(yieldingSession(), { id: "subagent-2" });
 		expect(aborts).toBe(1);
 		expect(settled).toBe(false);
 
@@ -620,6 +620,20 @@ describe("runSubprocess", () => {
 		expect(result.stderr).toBe("error" in expected ? expected.error : "");
 		if (expected.aborted) expect(result.error).toBeUndefined();
 	});
+
+	// A provider may end a turn aborted without an errorMessage; nobody cancelled, so the caller is not blamed.
+	it.each([
+		["missing", undefined, undefined],
+		["blank", "   ", undefined],
+		["missing, with a live caller signal", undefined, new AbortController().signal],
+	] as const)(
+		"reports an internal abort with a %s errorMessage as having no cause",
+		async (_, errorMessage, signal) => {
+			const session = createMockSession(ctx => stop(ctx, assistant("", { stopReason: "aborted", errorMessage })));
+			const { result } = await run(session, signal ? { signal } : {});
+			expect(result).toMatchObject({ exitCode: 1, aborted: true, abortReason: "Aborted with no reported cause" });
+		},
+	);
 
 	it("reuses the parent registry and its authStorage without refreshing; forwards no absent telemetry", async () => {
 		const authStorage = { sentinel: "registry-storage" } as unknown as AuthStorage;

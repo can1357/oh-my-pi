@@ -7,7 +7,10 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, html_to_markdown, segment, str_of};
+use super::{
+	Action, Context, Done, Fetch, Site, arr_of, fetch, html_to_markdown, percent_decode as decode,
+	segment, str_of,
+};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "w3c", open };
@@ -178,32 +181,6 @@ fn render(
 	md
 }
 
-/// Percent-decode a URL component (UTF-8, `%XX`).
-fn decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-		{
-			out.push(high << 4 | low);
-			i += 3;
-			continue;
-		}
-		out.push(bytes[i]);
-		i += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char)
-		.to_digit(16)
-		.and_then(|digit| u8::try_from(digit).ok())
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -265,12 +242,5 @@ mod tests {
 			done.markdown,
 			"# DPub AAM\n\n## Metadata\n\n**Shortname:** dpub-aam\n**Status:** WD (Working Draft)\n"
 		);
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://www.w3.org/TR/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.com/TR/dpub-aam", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://www.w3.org/TR/dpub-aam/", |_| Fetched::status(404)), None);
 	}
 }

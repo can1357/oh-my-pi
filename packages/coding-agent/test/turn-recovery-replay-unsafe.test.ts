@@ -143,7 +143,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		} as never,
 		sessionManager: {
 			getLastModelChangeRole: () => options.lastModelChangeRole,
-			getBranch: () => [],
+			getLatestCompaction: () => null,
 			getBranchView: () => [],
 			getSessionId: () => "test-session",
 		} as never,
@@ -756,6 +756,18 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			malformedTextTurn,
 			(r, m) => r.handleMalformedFunctionCallStop(m),
 			"malformed",
+			"malformed-function-call-retry",
+		],
+		[
+			"schema enforcement failure after text",
+			() =>
+				msg([TEXT], {
+					errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+					errorId: AIError.create(AIError.Flag.ProviderFinishError),
+					stopDetails: { type: "schema_enforcement_failed" },
+				}),
+			(r, m) => r.handleMalformedFunctionCallStop(m),
+			"did not match that tool's input schema",
 			"malformed-function-call-retry",
 		],
 		[
