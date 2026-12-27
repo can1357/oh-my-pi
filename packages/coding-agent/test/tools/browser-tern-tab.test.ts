@@ -198,6 +198,35 @@ describe("TernTab", () => {
 		},
 	);
 
+	it("names the new address when a goto within a still-loading page times out", async () => {
+		let seq = 0;
+		let pending: object[] = BLANK_LOAD;
+		let url = "about:blank";
+		let loading = false;
+		const fake = await startFakeDaemon((op): FakeAnswer => {
+			if (op.op === "open") return OPEN;
+			if (op.op === "goto") {
+				url = String(op.url);
+				loading = url !== URL;
+				pending = loading
+					? [{ type: "url", url }]
+					: [
+							{ type: "committed", url },
+							{ type: "loaded", url },
+						];
+			}
+			if (op.op === "state") return { ok: { url, loading, width: 800, height: 600 } };
+			if (op.op !== "events") return empty;
+			const events = pending.map(event => ({ seq: ++seq, ...event }));
+			pending = [];
+			return { ok: { events, next: seq, dropped: 0 } };
+		});
+		daemon = fake;
+		const tab = await openTab(fake, { url: URL });
+		const failure = await tab.goto(`${URL}#part`, { timeoutMs: 300 }).catch((error: unknown) => error);
+		expect(String(failure)).toContain(`address is now ${URL}#part`);
+	});
+
 	it("opens at about:blank without a goto, which a Tern web view would never load", async () => {
 		const fake = await startPage();
 		await openTab(fake, { url: "about:blank" });

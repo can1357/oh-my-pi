@@ -55,6 +55,7 @@
 - Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
 - Browser refs from `tab.ariaSnapshot()` stay with their element when a later snapshot sees a changed page, instead of clicking or typing into whichever element took the number ([#24453](https://github.com/can1357/oh-my-pi/pull/24453) by [@will-bogusz](https://github.com/will-bogusz))
 - `tab.text()`, `tab.html()` and `tab.extract()` no longer return `null` or fail when called before a new page's `<body>` has arrived (Chromium, WebKit and Tern; frames in Chromium only) ([#24451](https://github.com/can1357/oh-my-pi/pull/24451) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `browser.open` on omp's WebKit browser closing a page that had arrived but never finished loading (a hung image, script or iframe): the tab now stays open to read, as on Chromium ([#24449](https://github.com/can1357/oh-my-pi/pull/24449) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
