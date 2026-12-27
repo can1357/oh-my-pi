@@ -16,6 +16,7 @@
 - The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
 - Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
 - Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+- Usage reported to an auth broker now records the OAuth account that served each request and, behind an auth-gateway, the scoped client whose token sent it; `GET /v1/usage/clients?sources=1` splits each total by them
 
 ## [19.8.15] - 2026-12-27
 
@@ -27,13 +28,6 @@
 
 - Preserved prompt caching when a tool’s schema or description changes mid-conversation on the Anthropic API, or when a tool is added mid-conversation on GPT-5.4 and later.
 - Added native audio and video input for Gemini via Generative AI, Vertex, and Interactions, and native video input for Chat Completions models that support it ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
-
-### Added
-
-- Usage reported to an auth broker now records the OAuth account that served each request and, behind an auth-gateway, the scoped client whose token sent it; `GET /v1/usage/clients` splits each total by them in `sources`
-- A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
-- Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
-- Usage reported to an auth broker now records the OAuth account that served each request and, behind an auth-gateway, the scoped client whose token sent it; `GET /v1/usage/clients?sources=1` splits each total by them
 
 ### Fixed
 
