@@ -434,17 +434,21 @@ describe("a live call beside a text request", () => {
 	it("shows the error it ends with and leaves the request going", async () => {
 		const workingRow = () => renderRows(() => StatusHud({ model: h.mode.hud.status })).join("\n");
 		const { controller, created } = stubbed(h.mode);
-		await controller.handleCommand();
-		h.mode.startPendingSubmission({ text: "explain the build" });
-		expect(workingRow()).toContain("Working");
+		try {
+			await controller.handleCommand();
+			h.mode.startPendingSubmission({ text: "explain the build" });
+			expect(workingRow()).toContain("Working");
 
-		created[0]!.callbacks.onTerminal(new Error("The live call's audio on Laptop ended."));
+			created[0]!.callbacks.onTerminal(new Error("The live call's audio on Laptop ended."));
 
-		expect(transcriptText(h.mode.shell)).toContain("The live call's audio on Laptop ended.");
-		expect(workingRow()).toContain("Working");
-		// Withdrawing the request, as Esc does before it starts, still hands its text back.
-		expect(h.mode.cancelPendingSubmission()).toBe(true);
-		expect(h.mode.composer.text()).toBe("explain the build");
+			expect(transcriptText(h.mode.shell)).toContain("The live call's audio on Laptop ended.");
+			expect(workingRow()).toContain("Working");
+			// Withdrawing the request, as Esc does before it starts, still hands its text back.
+			expect(h.mode.cancelPendingSubmission()).toBe(true);
+			expect(h.mode.composer.text()).toBe("explain the build");
+		} finally {
+			await controller.stop();
+		}
 	});
 });
 
