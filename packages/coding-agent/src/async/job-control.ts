@@ -213,19 +213,24 @@ interface TrackedJobLike {
 	agentOutputPublished?: boolean;
 }
 
-/** `images` receives what a snapshot leaves out, as details are persisted: the images of each result not handed over yet. */
-export function snapshotJobs(
+export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live = false): JobSnapshot[] {
+	return readJobs(session, jobs, live).map(job => job.snapshot);
+}
+
+/**
+ * Snapshots, each with the images of a result not handed over yet: apart, as snapshots are persisted, but from
+ * one read, as a worker's job row can change or expire between two.
+ */
+function readJobs(
 	session: ToolSession,
 	jobs: TrackedJobLike[],
-	live = false,
-	images?: Map<string, ImageContent[]>,
-): JobSnapshot[] {
+	live: boolean,
+): { snapshot: JobSnapshot; images: ImageContent[] }[] {
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
 		const latest = current ?? j;
 		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
-		if (!resultConsumed && latest.latestDetails?.images) images?.set(latest.id, latest.latestDetails.images);
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
 		let resolvedModelIdentity: string | undefined;
@@ -276,7 +281,7 @@ export function snapshotJobs(
 		const running = current ? stillRunning(current) : latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
 		const step = shellStep(current?.process?.trace?.());
-		return {
+		const snapshot: JobSnapshot = {
 			id: latest.id,
 			type: latest.type,
 			status: running ? "running" : (latest.status as JobSnapshot["status"]),
@@ -306,6 +311,7 @@ export function snapshotJobs(
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
+		return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
 	});
 }
 
@@ -480,14 +486,14 @@ export function buildJobResult(
 		return true;
 	});
 	const now = Date.now();
-	const images = new Map<string, ImageContent[]>();
-	const jobResults = snapshotJobs(session, uniqueJobs, false, images).filter(
-		(snapshot, index) =>
+	const reads = readJobs(session, uniqueJobs, false).filter(
+		({ snapshot }, index) =>
 			snapshot.status === "running" ||
 			!options.holdOpenWaves ||
 			uniqueJobs[index]!.deliveryGroup === undefined ||
 			!waveHeld(manager.getJob(snapshot.id) ?? uniqueJobs[index]!, now),
 	);
+	const jobResults = reads.map(job => job.snapshot);
 	// The process tree, not the output capture that follows it, decides whether a killed job is still running.
 	const savingOutput = new Set<string>();
 	if (op === "cancel") {
@@ -662,7 +668,7 @@ export function buildJobResult(
 		// This report replaces the jobs' own deliveries, so it carries their images too.
 		content: [
 			{ type: "text", text: lines.join("\n").trimEnd() },
-			...completed.flatMap(job => images.get(job.id) ?? []),
+			...reads.flatMap(job => (completed.includes(job.snapshot) ? job.images : [])),
 		],
 		details,
 		// A wait where everything is still running carries no new information
