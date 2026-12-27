@@ -873,7 +873,7 @@ describe("jfind cascade", () => {
 		const manager = SessionManager.inMemory(cwd);
 		const experiment = startSpotlightExperiment(settings, manager)!;
 		const auth = createInMemoryAuthStorage();
-		const rank = vi.spyOn(experiment.client, "rank").mockResolvedValue({
+		const rank = vi.spyOn(experiment.client!, "rank").mockResolvedValue({
 			scores: { files: [0.9] },
 			inputTokens: 100,
 			costUsd: 0,
@@ -902,7 +902,7 @@ describe("jfind cascade", () => {
 			);
 			expect(rank).toHaveBeenCalledTimes(requests);
 		} finally {
-			experiment.client.close();
+			experiment.client!.close();
 			auth.close();
 			await manager.close();
 		}
