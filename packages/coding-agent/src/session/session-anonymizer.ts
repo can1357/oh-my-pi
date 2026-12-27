@@ -436,6 +436,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"outputSchema",
 		"retryFallback",
 		"workPoolYieldItems",
+		"systemPromptSecurity",
 		"providerPromptCacheKey",
 		"taskPromptCacheKey",
 		"providerFile",
