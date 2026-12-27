@@ -269,7 +269,7 @@ Live dictation decodes per utterance. On 6 clips, with "Mr." normalised to "mist
 
 The loudness gate measured volume, not speech. A quiet microphone or music in the room broke utterances into sub-second pieces that decoded as stray words.
 
-In Tern, click the microphone beside Send, speak when **Recording · Stop** appears, then click Stop to finish the draft. This button never submits automatically. Keyboard dictation still follows `stt.submitTrigger`.
+In Tern, click the microphone beside Send, speak when **Recording · Stop** appears, then click Stop to finish the draft. This button never submits automatically. Keyboard dictation still follows `stt.submitTrigger`. In a remote pane, the device you are using records and the machine running omp recognizes the speech; see [Click to dictate in Tern](keybindings.md#click-to-dictate-in-tern) for the setting to enable.
 
 ## Integration notes
 

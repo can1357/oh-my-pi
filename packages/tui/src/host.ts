@@ -496,13 +496,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			requestFrame: () => {},
 			presentNow: () => backend.flush(),
 			async suspend(run) {
+				let released = connection.release();
 				backend.stop(false);
+				// What the terminal still sends for a released resource must not reach the child's stdin.
+				// A start in flight can take another resource meanwhile.
+				while (released) {
+					await released;
+					released = connection.release();
+				}
+				connection.suspended = true;
 				await driver.stop();
 				try {
 					return await run();
 				} finally {
 					if (!stopped) {
 						await driver.start();
+						connection.suspended = false;
 						open();
 					}
 				}

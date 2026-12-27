@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Programs using the native Tern connection can receive remote microphone audio through the `mic-stream` feature ([#24082](https://github.com/can1357/oh-my-pi/pull/24082) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - In Tern, a scroll request on a pane rebuilt in the same update now scrolls it instead of being dropped ([#24211](https://github.com/can1357/oh-my-pi/issues/24211))

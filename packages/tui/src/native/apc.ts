@@ -246,7 +246,8 @@ const isAudioEndpoints: Check = v =>
 			"id" in entry &&
 			isId(entry.id) &&
 			"label" in entry &&
-			isString(entry.label),
+			isString(entry.label) &&
+			(!("mic" in entry) || isBoolean(entry.mic)),
 	);
 
 /**
@@ -291,9 +292,11 @@ const EVENT_SHAPES = {
 	focus: [UI],
 	error: [{ sf: optional(isId), s: optional(isNumber), op: optional(isNumber), msg: isString }],
 	gone: [{ sf: optional(isId), ids: isStrings }],
-	"audio-endpoints": [{ endpoints: isAudioEndpoints, active: optional(isId) }],
+	"audio-endpoints": [{ endpoints: isAudioEndpoints, active: optional(isId), remote: optional(isBoolean) }],
 	"live-levels": [{ call: isId, input: isNumber, output: isNumber }],
 	"live-ended": [{ call: isId, error: optional(isString) }],
+	"mic-audio": [{ stream: isId, pcm: isString, level: isNumber }],
+	"mic-ended": [{ stream: isId, error: isString }],
 } satisfies { [K in TspEvent["ev"]]: readonly EventShape<Extract<TspEvent, { ev: K }>>[] };
 
 function matches(value: Json, shape: Shape): boolean {
@@ -320,6 +323,8 @@ const REPLY_SHAPES: Readonly<Record<string, Shape>> = {
 	"live-answer": { call: isId, error: optional(isString) },
 	"live-mute": { call: isId, error: optional(isString) },
 	"live-close": { call: isId },
+	"mic-open": { stream: isId, rate: optional(isNumber), error: optional(isString) },
+	"mic-close": { stream: isId },
 };
 
 /** Decode an `r` body; null when malformed or unknown. */
