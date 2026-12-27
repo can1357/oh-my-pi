@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `ui-request-shown` guest frame, which says whether a guest shows a `ui-request`, and `reportsShown` to `hello` for a guest that sends it ([#24651](https://github.com/can1357/oh-my-pi/pull/24651) by [@Xytronix](https://github.com/Xytronix)).
 - Added `runStartedAt` and `lastPromptAt` to the collaboration `SessionState` API, `sentAt` to the `welcome` and `state` frames for reading those times on another clock, and `isTerminal` to the `agent_end` event ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.13] - 2026-12-24

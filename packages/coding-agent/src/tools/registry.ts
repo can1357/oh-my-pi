@@ -20,6 +20,7 @@ import type {
 	PreparedExtension,
 	TodoBackendChange,
 } from "../extensibility/extensions/types";
+import type { UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
 import { GoalTool } from "../goals/tools/goal-tool";
@@ -188,6 +189,8 @@ export interface ToolSession {
 	hasUI: boolean;
 	/** Whether `ask` can reach a human. Defaults to `hasUI`. */
 	canPromptUser?: boolean;
+	/** Runs a dialog a tool opens on its own as this session's wait for the user. */
+	waitForUser?: UserWaitTracker;
 	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
 	advertiseHeadlessAsk?: boolean;
 	/** Register the `vibe_*` tools in a `/tan` clone of a vibe-mode parent; every call fails. */

@@ -214,8 +214,12 @@ interface PendingCollabUiRequest {
 	promise: Promise<CollabGuestUiResult>;
 	settle(result: CollabGuestUiResult): void;
 	responsePending?: boolean;
-	/** Peers that were handed this dialog and can still answer it. */
-	recipients: Set<number>;
+	/** Peers that were handed this dialog and can still answer it, with whether each said it shows it. */
+	recipients: Map<number, boolean | undefined>;
+	/** The peer whose answer to the same dialog's question before led to this one: the wait goes on until it reports. */
+	followsAnswerOf?: number;
+	/** What {@link onHeld} heard last. */
+	held?: boolean;
 	retainOnReconnect?: boolean;
 	inputKind: CollabInputKind;
 	onHeld?: (held: boolean) => void;
@@ -303,7 +307,7 @@ export class CollabHost {
 	 * yet, and after a shed, when the peer leaves the participant list but is
 	 * still owed a resync error.
 	 */
-	#peers = new Map<number, { name: string; canWrite: boolean }>();
+	#peers = new Map<number, { name: string; canWrite: boolean; reportsShown: boolean }>();
 	/**
 	 * Never reset, including across a room recreation: ids must not be reissued, or
 	 * a late `ui-response` carrying an old id would settle an unrelated new request.
@@ -311,6 +315,8 @@ export class CollabHost {
 	 */
 	#uiReqSeq = 0;
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
+	/** Who gave the latest answer to a dialog, keyed by its `onHeld`: a dialog can ask one question after the other. */
+	#lastAnswerBy = new WeakMap<(held: boolean) => void, number>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
@@ -437,7 +443,7 @@ export class CollabHost {
 	 * future guest-only callers without a local dialog to own cancellation: their
 	 * waits settle as unavailable when the relay recreates the room.
 	 * `onHeld` hears at once, and on every change until the request settles, whether a writer
-	 * has the question and can answer it: one kept for the next writer to join is nobody's.
+	 * shows the question and can answer it: see {@link #updateHeld}.
 	 *
 	 * Refused, and the room ended, once the active session is no longer the
 	 * one this room mirrors: `/resume` runs the new session's `session_switch`
@@ -464,7 +470,7 @@ export class CollabHost {
 			return null;
 		}
 		const { promise, resolve } = Promise.withResolvers<CollabGuestUiResult>();
-		const recipients = new Set<number>();
+		const recipients = new Map<number, boolean | undefined>();
 		let settled = false;
 		const settle = (result: CollabGuestUiResult): void => {
 			if (settled) return;
@@ -472,6 +478,7 @@ export class CollabHost {
 			signal?.removeEventListener("abort", onAbort);
 			this.#pendingUi.delete(reqId);
 			this.#endUiRequest(reqId, recipients);
+			this.#updateHeld();
 			resolve(result);
 		};
 		const onAbort = (): void => settle({ kind: "unavailable" });
@@ -480,7 +487,7 @@ export class CollabHost {
 		// who actually holds the dialog. With no writer connected yet, the ask waits for
 		// the first one to join; writers that all refused it can never answer.
 		const hadWritable = this.#hasWritablePeers();
-		for (const peerId of this.#sendWritablePeers(frame)) recipients.add(peerId);
+		for (const peerId of this.#sendWritablePeers(frame)) recipients.set(peerId, undefined);
 		this.#pendingUi.set(reqId, {
 			reqId,
 			frame,
@@ -490,10 +497,36 @@ export class CollabHost {
 			retainOnReconnect: options?.retainOnReconnect,
 			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
 			onHeld: options?.onHeld,
+			followsAnswerOf: options?.onHeld && this.#lastAnswerBy.get(options.onHeld),
 		});
-		options?.onHeld?.(recipients.size > 0);
+		this.#updateHeld();
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
 		return promise;
+	}
+
+	/**
+	 * Tell each open request's `onHeld` whether a writer shows it. A guest that reports what it shows counts only while
+	 * it says so. A guest that predates `ui-request-shown` never does; every guest shows its requests one at a time in
+	 * the order it got them, so such a guest is taken to show the oldest one it holds.
+	 */
+	#updateHeld(): void {
+		const guessed = new Set<number>();
+		for (const pending of this.#pendingUi.values()) {
+			let held = false;
+			for (const [peer, shown] of pending.recipients) {
+				const guest = this.#peers.get(peer);
+				if (!guest) continue;
+				if (guest.reportsShown) {
+					if (shown ?? pending.followsAnswerOf === peer) held = true;
+				} else if (!guessed.has(peer)) {
+					guessed.add(peer);
+					held = true;
+				}
+			}
+			if (held === pending.held) continue;
+			pending.held = held;
+			pending.onHeld?.(held);
+		}
 	}
 
 	#hasWritablePeers(): boolean {
@@ -504,7 +537,7 @@ export class CollabHost {
 	}
 
 	/** @returns the writable peers outside {@link skip} the frame was admitted for. */
-	#sendWritablePeers(frame: CollabFrame | EncodedFrame, skip?: ReadonlySet<number>): number[] {
+	#sendWritablePeers(frame: CollabFrame | EncodedFrame, skip?: ReadonlyMap<number, unknown>): number[] {
 		const socket = this.#socket;
 		if (!socket || this.#sendSuppressed(frame)) return [];
 		const admitted: number[] = [];
@@ -522,11 +555,11 @@ export class CollabHost {
 	 * over. Guests ignore an end for a request they never held. A holder that left or
 	 * was shed needs none: its rejoin clears every presentation.
 	 */
-	#endUiRequest(reqId: number, recipients: ReadonlySet<number>): void {
+	#endUiRequest(reqId: number, recipients: ReadonlyMap<number, unknown>): void {
 		const frame: CollabFrame = { t: "ui-request-end", reqId };
 		const socket = this.#socket;
 		const admitted = new Set(this.#sendWritablePeers(frame));
-		for (const peerId of recipients) {
+		for (const peerId of recipients.keys()) {
 			if (admitted.has(peerId) || !this.#peers.get(peerId)?.canWrite || !socket?.isAdmitting(peerId)) continue;
 			this.#broadcast(frame);
 			return;
@@ -544,9 +577,9 @@ export class CollabHost {
 		const writersRemain = this.#hasWritablePeers();
 		for (const pending of this.#pendingUi.values()) {
 			if (!pending.recipients.delete(peer) || pending.recipients.size > 0) continue;
-			pending.onHeld?.(false);
 			if (writersRemain && !pending.responsePending) pending.settle({ kind: "unavailable" });
 		}
+		this.#updateHeld();
 	}
 
 	async start(relayUrl: string, webUrl = ""): Promise<void> {
@@ -944,13 +977,21 @@ export class CollabHost {
 			this.#handleUiResponse(frame.reqId, frame.value, fromPeer);
 			return;
 		}
+		// Only about this room's own request, and not sent again after a transition that rolls back.
+		if (frame.t === "ui-request-shown") {
+			const recipients = this.#pendingUi.get(frame.reqId)?.recipients;
+			if (!recipients?.has(fromPeer)) return;
+			recipients.set(fromPeer, frame.shown === true);
+			this.#updateHeld();
+			return;
+		}
 		// Inbound frames act on the mirrored session (join snapshots, prompts,
 		// aborts, agent control); none may reach a session this room never
 		// shared, or one whose room is already ending.
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				this.#handleHello(frame, fromPeer);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -1014,7 +1055,8 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	#handleHello(hello: Extract<CollabFrame, { t: "hello" }>, fromPeer: number): void {
+		const { name, proto, writeToken } = hello;
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
 			return;
@@ -1030,7 +1072,7 @@ export class CollabHost {
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
 		const registered = this.#peers.get(fromPeer);
-		this.#peers.set(fromPeer, { name: cleanName, canWrite });
+		this.#peers.set(fromPeer, { name: cleanName, canWrite, reportsShown: hello.reportsShown === true });
 
 		const socket = this.#socket;
 		if (!socket) return;
@@ -1075,10 +1117,8 @@ export class CollabHost {
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
 		if (canWrite) {
-			for (const pending of replayed) {
-				pending.recipients.add(fromPeer);
-				pending.onHeld?.(true);
-			}
+			for (const pending of replayed) pending.recipients.set(fromPeer, undefined);
+			this.#updateHeld();
 		} else {
 			// A hello without the write token demotes the peer; it can no longer answer.
 			this.#dropAskRecipient(fromPeer);
@@ -1213,20 +1253,25 @@ export class CollabHost {
 				// The guest dismissed its dialog on submitting, so it holds the ask no more and
 				// a transition replay must re-pose it there.
 				pending.recipients.delete(fromPeer);
-				pending.onHeld?.(pending.recipients.size > 0);
+				this.#updateHeld();
 				return;
 			}
 			if (suspended) {
 				void this.#settleUiAfterTransition(pending, value, fromPeer);
 				return;
 			}
-			pending.settle({ kind: "answered", value });
+			this.#settleAnswered(pending, value, fromPeer);
 			return;
 		}
 		// The request already settled (or never existed for this peer). A writer that
 		// reconnected after the broadcast `ui-request-end` resends its answer and would
 		// otherwise wait forever, so acknowledge it directly.
 		this.#send({ t: "ui-request-end", reqId }, fromPeer);
+	}
+
+	#settleAnswered(pending: PendingCollabUiRequest, value: CollabUiResponseValue, fromPeer: number): void {
+		if (pending.onHeld) this.#lastAnswerBy.set(pending.onHeld, fromPeer);
+		pending.settle({ kind: "answered", value });
 	}
 
 	async #settleUiAfterTransition(
@@ -1250,16 +1295,15 @@ export class CollabHost {
 			);
 			if (this.#pendingUi.get(reqId) !== pending || !this.#guestTrafficAllowed()) return;
 			if (peer?.canWrite && this.#peers.get(fromPeer) === peer) {
-				pending.settle({ kind: "answered", value });
+				this.#settleAnswered(pending, value, fromPeer);
 				return;
 			}
 			// Re-pose only to writers not already holding it, and record who took it.
 			const hadWritable = this.#hasWritablePeers();
-			const holders = new Set(pending.recipients);
-			for (const peerId of this.#sendWritablePeers(pending.frame, holders)) {
-				pending.recipients.add(peerId);
+			for (const peerId of this.#sendWritablePeers(pending.frame, pending.recipients)) {
+				pending.recipients.set(peerId, undefined);
 			}
-			pending.onHeld?.(pending.recipients.size > 0);
+			this.#updateHeld();
 			if (hadWritable && pending.recipients.size === 0) pending.settle({ kind: "unavailable" });
 		} catch (error) {
 			logger.warn("Collab UI response could not await session transition", { error: String(error) });
@@ -1397,9 +1441,9 @@ export class CollabHost {
 		for (const pending of this.#pendingUi.values()) {
 			// Old-room ids may be reissued; only a writer that says hello again holds it.
 			pending.recipients.clear();
-			pending.onHeld?.(false);
 			if (!pending.retainOnReconnect) pending.settle({ kind: "unavailable" });
 		}
+		this.#updateHeld();
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
 	}

@@ -161,6 +161,27 @@ describe("collab TUI guest ui-request handling (#4049)", () => {
 		expect(await room.nextReceived("ui-response")).toMatchObject({ reqId: 1, value: "Yes" });
 	});
 
+	it("tells the host whether it shows a request, until its answer", async () => {
+		const { room, nextDialog } = await openGuest();
+		expect(room.received.find(frame => frame.t === "hello")).toMatchObject({ reportsShown: true });
+		room.send(ask(5, "First"));
+		room.send({ t: "ui-request", request: { reqId: 6, kind: "editor", title: "Behind it" } });
+		const first = await nextDialog();
+		const second = await nextDialog();
+		// As ExtensionUiController.#presentDialog reports them.
+		first.dialogOptions?.onScreen?.(true);
+		second.dialogOptions?.onScreen?.(false);
+		expect(await room.nextReceived("ui-request-shown")).toMatchObject({ reqId: 5, shown: true });
+		expect(await room.nextReceived("ui-request-shown")).toMatchObject({ reqId: 6, shown: false });
+		first.settle("Go");
+		first.dialogOptions?.onScreen?.(false);
+		expect(await room.nextReceived("ui-response")).toMatchObject({ reqId: 5, value: "Go" });
+		second.dialogOptions?.onScreen?.(true);
+		expect(await room.nextReceived("ui-request-shown")).toMatchObject({ reqId: 6, shown: true });
+		await room.barrier();
+		expect(room.received.filter(frame => frame.t === "ui-request-shown")).toHaveLength(3);
+	});
+
 	it("presents an editor ui-request and sends an explicit cancel as ui-response without a value", async () => {
 		const { room, nextDialog } = await openGuest();
 		room.send({

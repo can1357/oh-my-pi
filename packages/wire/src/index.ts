@@ -415,10 +415,20 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			/**
+			 * This guest sends `ui-request-shown` for every `ui-request`. Absent from an older guest, whose
+			 * screen the host has to guess; an older host ignores it.
+			 */
+			reportsShown?: true;
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
+	/**
+	 * Whether the guest shows the request now: sent once it has the request (`false` while that queues behind
+	 * another dialog) and on every change until its answer. An older host ignores it.
+	 */
+	| { t: "ui-request-shown"; reqId: number; shown: boolean }
 	| { t: "abort" }
 	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */
 	| { t: "resume" }
