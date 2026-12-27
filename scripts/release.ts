@@ -488,6 +488,8 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	// 6. Run checks
 	console.log("Running checks...");
 	await $`bun run check`;
+	// The check compares setting defaults with the last stable release; from here on, that is this one.
+	if (versionOrBump !== "canary") await $`bun packages/coding-agent/scripts/setting-defaults.ts --release`;
 	console.log();
 
 	// 7. Commit

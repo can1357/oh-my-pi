@@ -129,6 +129,8 @@ export function gatewayRequestLogFields(
  * {@link classifyGatewayError}; a provider without any credential is a 401
  * unless its catalog policy allows keyless requests. `serviceTier` is the tier
  * the request asks for, so the credential is one that offers it when any does.
+ * A scoped client's tier is ignored: it is dropped upstream, so it must not pick
+ * who pays either.
  */
 export async function resolveGatewayApiKey(
 	opts: AuthGatewayCredentialOptions,
@@ -138,7 +140,8 @@ export async function resolveGatewayApiKey(
 	peer: string,
 	serviceTier?: ServiceTier,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
-	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, serviceTier));
+	const tier = opts.client === undefined ? serviceTier : undefined;
+	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, tier));
 }
 
 /**

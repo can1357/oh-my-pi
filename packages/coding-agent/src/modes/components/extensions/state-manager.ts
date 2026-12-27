@@ -24,7 +24,8 @@ import {
 } from "../../../discovery";
 import { createSourceMeta, getExtensionNameFromPath } from "../../../discovery/helpers";
 import { isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
-import { readDisabledServers, readEnabledServers } from "../../../mcp/config-writer";
+import { isMcpServerEnabled, mcpServerOverrideLists } from "../../../mcp/config";
+import { readMCPConfigFile } from "../../../mcp/config-writer";
 import type { MCPDroppedServer } from "../../../mcp/transforms";
 import { commandPreview } from "../../../extensibility/inventory/inspector-model";
 import { inferMcpTransport } from "../../../extensibility/inventory/mcp-runtime";
@@ -226,27 +227,18 @@ export async function loadAllExtensions(
 	// built-in transform dropped is disabled too, until it is enabled explicitly.
 	try {
 		const userMcpPath = cwd ? getMCPConfigPath("user", cwd) : undefined;
-		const [mcpDisabledNames, mcpForcedEnabled] = await Promise.all([
-			userMcpPath
-				? readDisabledServers(userMcpPath)
-						.then(list => new Set(list))
-						.catch(() => new Set<string>())
-				: Promise.resolve(new Set<string>()),
-			userMcpPath
-				? readEnabledServers(userMcpPath)
-						.then(list => new Set(list))
-						.catch(() => new Set<string>())
-				: Promise.resolve(new Set<string>()),
-		]);
+		// An unreadable user config contributes no overrides, as for the loader.
+		const overrideLists = userMcpPath
+			? await readMCPConfigFile(userMcpPath)
+					.then(mcpServerOverrideLists)
+					.catch(() => mcpServerOverrideLists({}))
+			: mcpServerOverrideLists({});
 		const mcps = await loadCapability<MCPServer>("mcps", loadOpts);
 		for (const server of mcps.all) {
 			const id = makeExtensionId("mcp", server.name);
-			const forced = mcpForcedEnabled.has(server.name);
-			const sourceSaysDisabled = server.enabled === false && !forced;
 			const isDisabled =
-				mcpDisabledNames.has(server.name) ||
+				!isMcpServerEnabled(server.name, server, overrideLists) ||
 				disabledExtensions.has(id) ||
-				sourceSaysDisabled ||
 				builtinDrops?.has(server.name) === true;
 			const { state, disabledReason } = resolveState(
 				server._source,
