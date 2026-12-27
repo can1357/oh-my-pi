@@ -15,6 +15,10 @@ export interface GhCommandOptions {
 /** Deadline for `gh` subprocesses spawned by the coding agent. */
 export const GH_COMMAND_TIMEOUT_MS = 5 * 60 * 1000;
 
+/** Ends the stderr of a `gh` command whose connection dropped or never opened (Windows words a reset its own way). */
+const DROPPED_CONNECTION =
+	/(?:(?:unexpected |: )EOF|TLS handshake timeout|connection reset by peer|forcibly closed by the remote host\.|i\/o timeout)\s*$/;
+
 const GH_SPEC: ForgeCliSpec = {
 	bin: "gh",
 	displayName: "GitHub CLI",
@@ -99,14 +103,8 @@ export const github = {
 	async run(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<ForgeCliResult> {
 		const attempt = () => runForgeCli(GH_SPEC, cwd, args, signal, options?.trimOutput !== false);
 		const result = await attempt();
-		const repeat =
-			options?.readOnly &&
-			result.exitCode !== 0 &&
-			/(?:(?:unexpected |: )EOF|TLS handshake timeout|connection reset by peer|i\/o timeout)\s*$/.test(
-				result.stderr,
-			) &&
-			!/(?:^|: )lookup /m.test(result.stderr);
-		return repeat ? attempt() : result;
+		const dropped = result.exitCode !== 0 && DROPPED_CONNECTION.test(result.stderr);
+		return dropped && options?.readOnly ? attempt() : result;
 	},
 
 	/** Run a read-only `gh` command and parse stdout as JSON. Throws on non-zero exit or invalid JSON. */

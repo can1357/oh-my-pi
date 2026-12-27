@@ -398,13 +398,16 @@ describe("GitHub command runner", () => {
 	const eof = 'Post "https://api.github.com/graphql": unexpected EOF';
 	const closed = 'Post "https://api.github.com/graphql": EOF';
 	const handshake = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout';
-	const lookup = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: i/o timeout';
+	const windowsReset =
+		'Post "https://api.github.com/graphql": read tcp 192.0.2.2:50000->192.0.2.1:443: wsarecv: An existing connection was forcibly closed by the remote host.';
+	const lookup = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.invalid: no such host';
 	const notFound = "gh: Not Found (HTTP 404)";
 	it.each([
 		["repeats a read whose response was cut off", true, [eof], 2, undefined],
 		["repeats a read whose connection was closed", true, [closed], 2, undefined],
 		["repeats a read whose TLS handshake timed out", true, [handshake], 2, undefined],
 		["repeats a read whose connection was reset", true, ["read: connection reset by peer"], 2, undefined],
+		["repeats a read whose connection Windows reset", true, [windowsReset], 2, undefined],
 		["repeats a read that never connected", true, ["dial tcp 192.0.2.1:443: i/o timeout"], 2, undefined],
 		["reports the second connection failure", true, [eof, handshake], 2, handshake],
 		["does not repeat a read GitHub answered", true, [notFound], 1, notFound],
