@@ -7445,7 +7445,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
 		// The definition may have changed while the reply streamed.
 		const current = this.agent.state.tools.find(tool => tool.name === ctx.tool.name) ?? ctx.tool;
-		const stale = this.staleCallRefusal(current, ctx.toolCall.arguments);
+		const stale = this.staleCallRefusal(current, ctx.toolCall.arguments, ctx.tool);
 		if (stale) return { block: true, reason: stale };
 		const runner = this.#extensionRunner;
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
@@ -10221,8 +10221,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Why a call to `tool` with `args`, as the model sent them, must not run: see {@link staleCallRefusal}. */
-	staleCallRefusal(tool: AgentTool, args: unknown): string | undefined {
-		return staleCallRefusal(this.sessionManager.getBranchView(), tool, args);
+	staleCallRefusal(tool: AgentTool, args: unknown, validatedBy?: AgentTool): string | undefined {
+		return staleCallRefusal(this.sessionManager.getBranchView(), tool, args, validatedBy);
 	}
 
 	/** Whether a head change is held for a warm cache, to land at the next fold. */

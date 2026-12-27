@@ -219,6 +219,8 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	mcpServerName?: string;
 	/** Original MCP tool name for discovery/search metadata. */
 	mcpToolName?: string;
+	/** The MCP server's own `inputSchema`, which `parameters` is a normalized copy of. */
+	mcpInputSchema?: unknown;
 	/** MCP read-only annotation, independent of the approval tier. */
 	mcpReadOnlyHint?: boolean;
 	/** Previous public name when a rename changed minting (e.g. digits kept in

@@ -8,7 +8,6 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { mcpToolRoute } from "../mcp/namespaces";
-import { mcpInputSchemaOf } from "../mcp/tool-bridge";
 import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry } from "./session-entries";
 import type { PersistedHeadData } from "./session-tools";
 
@@ -29,6 +28,12 @@ function isPlain(schema: unknown): schema is Schema {
 	return Object.keys(schema).every(key => PLAIN_KEYWORDS.has(key));
 }
 
+/** Which container `schema` takes, also when it takes `null` too; undefined for any other type or mix of types. */
+function containerOf({ type }: Schema): "object" | "array" | undefined {
+	const [only, ...others] = [type].flat().filter(name => name !== "null");
+	return others.length === 0 && (only === "object" || only === "array") ? only : undefined;
+}
+
 /** The fields a plain `schema` declares: a closed one without `properties` takes none, an open one takes any. */
 const declaredBy = ({ properties, additionalProperties }: Schema): unknown =>
 	properties ?? (additionalProperties === false ? {} : undefined);
@@ -42,14 +47,33 @@ function isPlaceholder(value: unknown): boolean {
 /** `schema` with only what {@link findRemoved} descends into, so repair by it neither drops nor renames a field. */
 function containersOf(schema: unknown, isRoot = false): Schema {
 	if (!isPlain(schema)) return {};
-	const { type, properties, items } = schema;
-	if (type === "array") return { type, items: containersOf(items) };
-	if (type !== "object" && !(isRoot && type === undefined)) return {};
+	const { type = isRoot ? "object" : undefined, properties, items } = schema;
+	const container = containerOf({ type });
+	if (container === "array") return { type, items: containersOf(items) };
+	if (container !== "object") return {};
 	const fields = Object.entries(isRecord(properties) ? properties : {});
 	return {
-		type: "object",
+		type,
 		properties: Object.fromEntries(fields.map(([name, field]) => [name, containersOf(field)])),
 	};
+}
+
+/**
+ * `args`, and also what validation by `tool` recovers from one of them that swallowed the ones after it. Only that
+ * validation tells such an argument from one whose text just looks like it.
+ */
+function sentForms(tool: AgentTool, args: unknown): unknown[] {
+	const forms = [args];
+	try {
+		validateToolArguments(
+			tool,
+			{ type: "toolCall", id: "", name: tool.name, arguments: args as Schema },
+			{ onArgSpillHealed: healed => forms.push(healed) },
+		);
+	} catch {
+		// The call's own validation reports this.
+	}
+	return forms;
 }
 
 /** `args` in the shape argument repair gives them, with every field kept. */
@@ -67,12 +91,12 @@ function repaired(name: string, args: unknown, now: Schema): unknown {
 function findRemoved(value: unknown, shown: unknown, now: unknown, found: Set<string>, path = ""): void {
 	if (!isPlain(shown) || !isPlain(now)) return;
 	if (Array.isArray(value)) {
-		if (shown.type !== "array" || now.type !== "array") return;
+		if (containerOf(shown) !== "array" || containerOf(now) !== "array") return;
 		for (const item of value) findRemoved(item, shown.items, now.items, found, path);
 		return;
 	}
 	const isRoot = path === "";
-	const takesObject = ({ type }: Schema) => type === "object" || (isRoot && type === undefined);
+	const takesObject = (schema: Schema) => containerOf(schema) === "object" || (isRoot && schema.type === undefined);
 	if (!isRecord(value) || !takesObject(shown) || !takesObject(now)) return;
 	const declared = declaredBy(now);
 	if (!isRecord(shown.properties) || !isRecord(declared)) return;
@@ -121,15 +145,23 @@ const refusalOf = (name: string): string => `Tool "${name}" was not run: its def
 
 /**
  * Why `args`, as the model sent them, must not run: they have fields the MCP tool `tool` no longer has. Earlier
- * definitions count whatever kind of tool they came from; only `tool` decides which fields are accepted.
+ * definitions count whatever kind of tool they came from; only `tool` decides which fields are accepted. `validatedBy`
+ * is the definition that validates the call, when `tool` has replaced it since.
  */
-export function staleCallRefusal(branch: readonly SessionEntry[], tool: AgentTool, args: unknown): string | undefined {
-	if (!mcpToolRoute(tool)) return undefined;
-	const now = mcpInputSchemaOf(tool.parameters as object);
+export function staleCallRefusal(
+	branch: readonly SessionEntry[],
+	tool: AgentTool,
+	args: unknown,
+	validatedBy = tool,
+): string | undefined {
+	if (!mcpToolRoute(tool) || !("mcpInputSchema" in tool)) return undefined;
+	const now = tool.mcpInputSchema;
 	if (!isPlain(now)) return undefined;
 	const stale = new Set<string>();
-	const sent = repaired(tool.name, args, now);
-	for (const shown of shownDefinitions(branch, tool.name)) findRemoved(sent, shown, now, stale);
+	const sent = sentForms(validatedBy, args).map(form => repaired(tool.name, form, now));
+	for (const shown of shownDefinitions(branch, tool.name)) {
+		for (const form of sent) findRemoved(form, shown, now, stale);
+	}
 	if (stale.size === 0) return undefined;
 	const required = [now.required ?? []].flat();
 	const listed = [...new Set([...Object.keys(declaredBy(now) as Schema), ...required])]

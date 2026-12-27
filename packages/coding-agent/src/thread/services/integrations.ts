@@ -103,6 +103,7 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
 	if (tool.readsSkillUris !== undefined) view.readsSkillUris = tool.readsSkillUris;
 	if (tool.mcpServerName !== undefined) view.mcpServerName = tool.mcpServerName;
 	if (tool.mcpToolName !== undefined) view.mcpToolName = tool.mcpToolName;
+	if (tool.mcpInputSchema !== undefined) view.mcpInputSchema = tool.mcpInputSchema;
 	if (tool.mcpReadOnlyHint !== undefined) view.mcpReadOnlyHint = tool.mcpReadOnlyHint;
 	if (tool.legacyName !== undefined) view.legacyName = tool.legacyName;
 	if (tool.approval !== undefined) view.approval = tool.approval;

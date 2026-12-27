@@ -15,6 +15,7 @@ const object = (properties: Json, required: string[] = [], rest: Json = {}): Jso
 	...rest,
 });
 const list = (items: unknown): Json => ({ type: "array", items });
+const orNull = (schema: Json): Json => ({ ...schema, type: [schema.type, "null"] });
 const text = { type: "string" };
 const closed = { additionalProperties: false };
 
@@ -68,6 +69,15 @@ describe("fields an MCP tool no longer has", () => {
 		["from a tool that takes nothing now", ab, { type: "object", ...closed }, { b: "2" }, "b"],
 		["from a root without a type", ab, { properties: { a: text } }, sentAb, "b"],
 		["in a nested object", at(point), at(pointX), sent, "at.y"],
+		["in an object that may be null", at(orNull(point)), at(orNull({ ...pointX, ...closed })), sent, "at.y"],
+		["in an object that may be null now", at(point), at(orNull({ ...pointX, ...closed })), sent, "at.y"],
+		[
+			"in an item of a list that may be null",
+			at(orNull(list(point))),
+			at(orNull(list(pointX))),
+			{ at: [sent.at] },
+			"at.y",
+		],
 		["in an array item", at(list(point)), at(list(pointX)), { at: [{ x: "1" }, sent.at] }, "at.y"],
 		["in an item of nested arrays", at(list(list(point))), at(list(list(pointX))), { at: [[sent.at]] }, "at.y"],
 		[
@@ -86,6 +96,10 @@ describe("fields an MCP tool no longer has", () => {
 
 	// Argument repair turns each of these into the declared shape, then drops the removed field if the schema is closed.
 	const quoted = { a: "1", '"b"': "2" };
+	const spillable = (rest: Json) => object({ a: text, n: { type: "integer" }, ...rest }, ["a", "n"], closed);
+	const spill = (name: string, value: string) => ({
+		a: `1</arg_key>\n<arg_key>${name}</arg_key>\n<arg_value>${value}</arg_value>\n<arg_key>n</arg_key>\n<arg_value>3</arg_value>`,
+	});
 	it.each<[string, Json, Json, Json, string]>([
 		["an object sent as text", at(point), at(pointX), { at: JSON.stringify(sent.at) }, "at.y"],
 		["an array sent as text", at(list(point)), at(list(pointX)), { at: JSON.stringify([sent.at]) }, "at.y"],
@@ -93,6 +107,22 @@ describe("fields an MCP tool no longer has", () => {
 		["a quoted key", ab, a, quoted, "b"],
 		["a quoted key in an object sent as text", at(ab), at(a), { at: JSON.stringify(quoted) }, "at.b"],
 		["flattened keys", at(list(point)), at(list(pointX)), { "at[0].x": "1", "at[0].y": "2" }, "at.y"],
+		[
+			"an object that may be null, sent as text",
+			at(orNull(point)),
+			at(orNull(pointX)),
+			{ at: JSON.stringify(sent.at) },
+			"at.y",
+		],
+		["a lone item sent for a list that may be null", at(orNull(list(point))), at(orNull(list(pointX))), sent, "at.y"],
+		["pairs spilled into another argument", spillable({ b: text }), spillable({}), spill("b", "true"), "b"],
+		[
+			"an object spilled into another argument",
+			spillable({ at: point }),
+			spillable({ at: pointX }),
+			spill("at", JSON.stringify(sent.at)),
+			"at.y",
+		],
 		[
 			"an object sent as text beside an invalid value",
 			object({ at: point, n: list(text) }),
@@ -120,6 +150,12 @@ describe("fields an MCP tool no longer has", () => {
 		["a nested object with empty properties", at(point), at(object({}, [], closed)), sent],
 		["a field that is only required", ab, { ...a, required: ["b"] }, sentAb],
 		["a field no definition had", ab, a, { a: "1", c: "2" }],
+		[
+			"tag-like text in a value that is valid as sent",
+			spillable({ b: text }),
+			spillable({}),
+			{ ...spill("b", "true"), n: 3 },
+		],
 	])("runs a call despite %s", async (_name, before, now, args) => {
 		expect(await refusal(before, now, args)).toBeUndefined();
 	});

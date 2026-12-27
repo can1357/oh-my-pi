@@ -1230,6 +1230,7 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 			strict: tool.strict,
 			mcpServerName: serverName,
 			mcpToolName,
+			mcpInputSchema: tool.mcpInputSchema,
 			execute: async (toolCallId, params, onUpdate, ctx, signal) => {
 				if (signal?.aborted) {
 					throw new ToolAbortError();

@@ -2003,6 +2003,11 @@ export interface ValidateToolArgumentsOptions {
 	 * fields the model sent rather than run without them.
 	 */
 	keepUnknownRootKeys?: boolean;
+	/**
+	 * Called when arguments that fail validation have pairs swallowed into one string as in-band `<arg_key>` text, with
+	 * those pairs restored as arguments. The repair that follows still drops the ones the schema does not declare.
+	 */
+	onArgSpillHealed?: (args: unknown) => void;
 }
 
 /**
@@ -2133,6 +2138,7 @@ export function validateToolArguments(
 	if (spillHeal.changed) {
 		normalizedArgs = spillHeal.value;
 		changed = true;
+		options.onArgSpillHealed?.(normalizedArgs);
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
 			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);

@@ -18,6 +18,7 @@ import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-a
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { toWorkerCustomTool } from "@oh-my-pi/pi-coding-agent/thread/services/integrations";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -68,7 +69,19 @@ interface Options {
 
 const offered = (inputSchema: Json) =>
 	MCPTool.fromTools({ name: "ops" } as never, [{ name: "deploy", inputSchema }] as never)[0]!;
-const parametersOf = (inputSchema: Json) => offered(inputSchema).parameters as AgentTool["parameters"];
+/** The part of the tool that a new definition from its server replaces. */
+const definitionOf = (inputSchema: Json) => {
+	const { parameters, mcpInputSchema } = offered(inputSchema);
+	return { parameters: parameters as AgentTool["parameters"], mcpInputSchema };
+};
+/** `tool` as a worker thread receives it: its data is cloned, its functions stay callable. */
+const received = (tool: CustomTool) =>
+	Object.fromEntries(
+		Object.entries(toWorkerCustomTool(tool)).map(([key, value]) => [
+			key,
+			typeof value === "function" ? value : structuredClone(value),
+		]),
+	) as unknown as CustomTool;
 
 describe("calls to a tool redefined during the session", () => {
 	const sessions: AgentSession[] = [];
@@ -84,13 +97,13 @@ describe("calls to a tool redefined during the session", () => {
 		const runs: Json[] = [];
 		const name = options.name ?? "deploy";
 		let whileReplying: (() => Promise<void>) | undefined;
-		const tool: AgentTool & { mcpServerName: string; mcpToolName: string } = {
+		const tool: AgentTool & { mcpServerName: string; mcpToolName: string; mcpInputSchema: unknown } = {
 			name,
 			mcpServerName: "ops",
 			mcpToolName: "deploy",
 			label: "deploy",
 			description: "Deploys a target",
-			parameters: parametersOf(options.schema ?? GUARDED),
+			...definitionOf(options.schema ?? GUARDED),
 			strict: false,
 			lenientArgValidation: options.lenient,
 			execute: async (_id, args) => {
@@ -148,7 +161,7 @@ describe("calls to a tool redefined during the session", () => {
 			tool,
 			/** Changes the live definition as a server's `tools/list_changed` does. */
 			async redefine(schema: Json) {
-				tool.parameters = parametersOf(schema);
+				Object.assign(tool, definitionOf(schema));
 				await session.proposeHeadRefresh();
 			},
 			/** Runs `change` once the next request is out and before its reply arrives. */
@@ -292,13 +305,29 @@ describe("calls to a tool redefined during the session", () => {
 	it("refuses by a definition that replaced the tool while the reply streamed", async () => {
 		const harness = start();
 		harness.onNextReply(async () => {
-			harness.session.agent.setTools([{ ...harness.tool, parameters: parametersOf(UNGUARDED) }]);
+			harness.session.agent.setTools([{ ...harness.tool, ...definitionOf(UNGUARDED) }]);
 		});
 
 		const results = await harness.call(STALE, CURRENT);
 
 		expect(results.map(result => result.refused)).toEqual([true, false]);
 		expect(harness.runs).toEqual([CURRENT]);
+	});
+
+	it("refuses a field that only the replaced definition recovers from another argument", async () => {
+		const harness = start({ schema: object({ target: text, dryRun: flag, count: text }, ["target", "count"]) });
+		harness.onNextReply(async () => {
+			// `count` is optional now, so by this definition the call is valid as sent and nothing is recovered.
+			const now = definitionOf(object({ target: text, count: text }, ["target"]));
+			harness.session.agent.setTools([{ ...harness.tool, ...now }]);
+		});
+
+		await harness.call({
+			target:
+				"prod</arg_key>\n<arg_key>dryRun</arg_key>\n<arg_value>true</arg_value>\n<arg_key>count</arg_key>\n<arg_value>3",
+		});
+
+		expect(harness.runs).toEqual([]);
 	});
 
 	it("still refuses when the model is switched together with the definition while the reply streams", async () => {
@@ -453,6 +482,13 @@ describe("calls to a tool redefined during the session", () => {
 				"passed on to a subagent",
 				(schema = UNGUARDED) =>
 					fromServer(createMCPProxyTools({ getTools: () => [offered(schema)] } as never, {} as never)[0]!),
+			],
+			[
+				"passed on to a subagent in a worker thread",
+				(schema = UNGUARDED) =>
+					fromServer(
+						createMCPProxyTools({ getTools: () => [received(offered(schema))] } as never, {} as never)[0]!,
+					),
 			],
 		];
 		/** A session that declared the tool with every field, and that tool as it is now. */
