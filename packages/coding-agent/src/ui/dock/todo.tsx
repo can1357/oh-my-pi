@@ -2,10 +2,13 @@
 /**
  * The todo HUD: the session's plan, docked above the composer.
  *
- * The terminal HUD draws one stage window when expanded, and the plan's
- * status when collapsed (`todoCollapsedRows` in `src/ui/styles/dock/todo.ts`):
- * `TODO · <stage of the selected task>`, the `closed/total` fraction, and that
- * task. Expanded (`/todo expand`): every stage with every task.
+ * The terminal HUD draws a compact, fixed-height status summary when
+ * collapsed (`todoCollapsedRows` in `src/ui/styles/dock/todo.ts`), and every
+ * stage with every task when expanded (`/todo expand`). Native hosts keep
+ * their checklist or bounded tree representation: without a checklist, the
+ * tree shows the active stage and up to four following stage headers, with a
+ * bounded task preview under the active stage. The compact painter is
+ * terminal-specific.
  *
  * - Terminal (`todo` slot, `src/ui/styles/dock/todo.ts`): a blank row, `TODO`,
  *   then the window on a spine (`├─` per stage, `│` between) that ends in a
@@ -71,10 +74,21 @@ export interface TodoStageView {
 	};
 }
 
-/** The stage window both renderers draw. */
+/** The plan state shared by the terminal painter and native tree renderer. */
+interface TodoFocusSelection {
+	readonly task: TodoItem;
+	readonly phase: TodoPhase;
+	/** Index among non-empty phases. */
+	readonly phaseIndex: number;
+	/** Tasks currently active, including pending tasks matched to live subagents. */
+	readonly activeCount: number;
+}
+
 export interface TodoWindow {
 	/** Every non-empty phase. */
 	readonly phases: readonly TodoPhase[];
+	/** The current task and the phase it belongs to, using the shared active-task policy. */
+	readonly focus: TodoFocusSelection | undefined;
 	readonly multi: boolean;
 	readonly stages: readonly TodoStageView[];
 	/** Stages after the window (`… n more stages`). */
@@ -91,6 +105,43 @@ function activeIndex(phases: readonly TodoPhase[]): number {
 	return index < 0 ? phases.length - 1 : index;
 }
 
+/**
+ * Select the task the collapsed views report. A live subagent can make a
+ * pending task active without changing its todo status, so matched pending
+ * tasks share priority with explicit in-progress tasks. Preserve plan order
+ * among active tasks and count all of them rather than hiding concurrent work.
+ */
+function selectTodoFocus(
+	phases: readonly TodoPhase[],
+	matched: (todo: TodoItem) => boolean,
+): TodoFocusSelection | undefined {
+	let firstActive: TodoFocusSelection | undefined;
+	let activeCount = 0;
+	let firstPending: TodoFocusSelection | undefined;
+	let lastCompleted: TodoFocusSelection | undefined;
+	let lastAbandoned: TodoFocusSelection | undefined;
+
+	phases.forEach((phase, phaseIndex) => {
+		for (const task of phase.tasks) {
+			const entry = { task, phase, phaseIndex, activeCount: 0 };
+			const active = task.status === "in_progress" || (task.status === "pending" && matched(task));
+			if (active) {
+				activeCount++;
+				firstActive ??= entry;
+			} else if (task.status === "pending") {
+				firstPending ??= entry;
+			} else if (task.status === "completed") {
+				lastCompleted = entry;
+			} else if (task.status === "abandoned") {
+				lastAbandoned = entry;
+			}
+		}
+	});
+
+	const chosen = firstActive ?? firstPending ?? lastCompleted ?? lastAbandoned;
+	return chosen ? { ...chosen, activeCount: firstActive ? activeCount : 0 } : undefined;
+}
+
 /** The window of `phases` (see the module docs); undefined without tasks. */
 export function todoWindow(
 	allPhases: readonly TodoPhase[],
@@ -101,6 +152,7 @@ export function todoWindow(
 	if (phases.length === 0) return undefined;
 	const matched = (todo: TodoItem): boolean =>
 		descriptions.length > 0 && todoMatchesAnyDescription(todo.content, descriptions);
+	const focus = selectTodoFocus(phases, matched);
 	const multi = phases.length > 1;
 	const active = activeIndex(phases);
 	const base = expanded ? 0 : active;
@@ -113,7 +165,7 @@ export function todoWindow(
 		stages.push({
 			phase,
 			index,
-			name: multi ? formatPhaseDisplayName(phase.name, index + 1) : phase.name,
+			name: formatPhaseDisplayName(phase.name, multi ? index + 1 : undefined),
 			active: isActive,
 			closed: phase.tasks.filter(isClosedTodo).length,
 			...(open
@@ -133,6 +185,7 @@ export function todoWindow(
 	}
 	return {
 		phases,
+		focus,
 		multi,
 		stages,
 		hiddenStages: phases.length - end,
@@ -142,16 +195,13 @@ export function todoWindow(
 	};
 }
 
-/** The task the plan is on: the one in progress, else the first pending. */
-export function nextTodo(phases: readonly TodoPhase[]): TodoItem | undefined {
-	let pending: TodoItem | undefined;
-	for (const phase of phases) {
-		for (const task of phase.tasks) {
-			if (task.status === "in_progress") return task;
-			if (!pending && task.status === "pending") pending = task;
-		}
-	}
-	return pending;
+/** The next unsettled task, including a pending task matched to a live subagent. */
+export function nextTodo(
+	phases: readonly TodoPhase[],
+	isMatched: (todo: TodoItem) => boolean = () => false,
+): TodoItem | undefined {
+	const focus = selectTodoFocus(phases, isMatched);
+	return focus && !isClosedTodo(focus.task) ? focus.task : undefined;
 }
 
 /** `… 3 more stages`. */
@@ -207,7 +257,7 @@ export function todoTreeNodes(view: TodoWindow): TspTreeNode[] {
 export function todoChecklistPhases(view: TodoWindow): TspChecklistPhase[] {
 	return view.phases.map((phase, phaseIndex) => ({
 		id: `${phaseIndex}`,
-		title: view.multi ? formatPhaseDisplayName(phase.name, phaseIndex + 1) : phase.name,
+		title: formatPhaseDisplayName(phase.name, view.multi ? phaseIndex + 1 : undefined),
 		collapsed: phase.tasks.every(isClosedTodo) || undefined,
 		items: phase.tasks.map((todo, taskIndex): TspChecklistItem => ({
 			id: `${phaseIndex}.${taskIndex}`,

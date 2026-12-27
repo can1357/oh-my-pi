@@ -10,21 +10,21 @@
  * accent in reading order. Wide rows wrap under their own content beside the
  * spine.
  *
- * Collapsed (`todoCollapsedRows`) draws the plan's status instead of its task
- * tree: `TODO · <stage of the selected task>`, the `closed/total` fraction, and
- * that task with its running state. No stage list, no task list.
+ * Collapsed (`todoCollapsedRows`) draws a fixed-height summary: `TODO · <stage> ·
+ * closed/total` followed by the selected task (and a count of other active tasks).
+ * Long labels are truncated; the full tree is one toggle away.
  *
  * `todoCompactLine` is the folded form the status row docks right on short
  * terminals: `TODO 2/5 · ☐ next task`.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { replaceTabs, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
-import type { TodoItem, TodoPhase } from "../../../tools/details/todo";
+import { isClosedTodo, type TodoItem } from "../../../tools/details/todo";
 import { formatPhaseDisplayName } from "../../../tools/details/todo";
-import { moreStages, nextTodo, type TodoHudModel, type TodoWindow } from "../../dock/todo";
+import type { TodoHudModel, TodoWindow } from "../../dock/todo";
 import { termOf } from "../messages/fill";
 
 /** Cells of the closing tail (hook plus horizontals). */
@@ -84,7 +84,6 @@ function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
 		const tasks = stage.tasks;
 		if (!tasks) continue;
 		const lines = tasks.items.map(todo => todoLine(theme, todo, view.matched(todo)));
-		if (tasks.summary) lines.push(theme.fg("muted", tasks.summary));
 		lines.forEach((body, index) => {
 			const last = index === lines.length - 1;
 			const branch = tree.symbol(last ? "tree.last" : "tree.branch");
@@ -98,14 +97,6 @@ function windowRows(theme: Theme, view: TodoWindow): ContentRow[] {
 			});
 		});
 	}
-	if (view.hiddenStages > 0)
-		rows.push({
-			lead: "",
-			hang: "",
-			leadWidth: 0,
-			body: theme.fg("muted", moreStages(view.hiddenStages)),
-			opens: true,
-		});
 	return rows;
 }
 
@@ -144,92 +135,37 @@ export function todoHudRows(theme: Theme, view: TodoWindow, width: number): stri
 /** `TODO 2/5 · ☐ next task` (or `☑ done`): the plan folded into the status row. */
 export function todoCompactLine(theme: Theme, view: TodoWindow): string {
 	const header = `${theme.style("strong", theme.fg("accent", "TODO"))} ${theme.fg("dim", `${view.closed}/${view.total}`)}`;
-	const next = nextTodo(view.phases);
-	const task = next
-		? todoLine(theme, next, view.matched(next))
+	const focus = view.focus && !isClosedTodo(view.focus.task) ? view.focus : undefined;
+	const task = focus
+		? todoLine(theme, focus.task, view.matched(focus.task))
 		: theme.fg("success", `${theme.symbols.symbol("checkbox.checked")} done`);
-	return `${header} ${theme.fg("dim", "·")} ${task}`;
-}
-
-/** Where the collapsed HUD looks: one task and the phase it belongs to. */
-export interface TodoFocusSelection {
-	readonly task: TodoItem;
-	readonly phase: TodoPhase;
-	/** Index among the non-empty phases, which is what the stage numeral counts. */
-	readonly phaseIndex: number;
-	/** Tasks the plan is running; 1 when this task is the only one. */
-	readonly running: number;
+	const more = focus && focus.activeCount > 1 ? theme.fg("dim", ` +${focus.activeCount - 1} active`) : "";
+	return `${header} ${theme.fg("dim", "·")} ${task}${more}`;
 }
 
 /**
- * The one decision the collapsed HUD draws both of its lines from: which task
- * the plan is on, and therefore which stage to name. The task's own phase
- * supplies the stage, so the header can never disagree with the task below it —
- * `TodoWindow`'s active stage is chosen by a different rule and may point at an
- * earlier phase that still has pending work while a later one is running.
- *
- * Priority: first running task in plan order, then first pending, then last
- * completed, then last abandoned. `view.phases` is already the non-empty
- * phases, so `phaseIndex` is the numeral's index.
- *
- * The todo model normally holds at most one `in_progress` task — the tool
- * normalizes after every mutation and import — so the running count is
- * defensive; it keeps the line honest if a producer ever supplies several.
- */
-export function selectTodoFocus(phases: readonly TodoPhase[]): TodoFocusSelection | undefined {
-	const flat: { readonly task: TodoItem; readonly phase: TodoPhase; readonly phaseIndex: number }[] = [];
-	phases.forEach((phase, phaseIndex) => {
-		for (const task of phase.tasks) flat.push({ task, phase, phaseIndex });
-	});
-	if (flat.length === 0) return undefined;
-	const running = flat.filter(entry => entry.task.status === "in_progress").length;
-	const chosen =
-		flat.find(entry => entry.task.status === "in_progress") ??
-		flat.find(entry => entry.task.status === "pending") ??
-		[...flat].reverse().find(entry => entry.task.status === "completed") ??
-		[...flat].reverse().find(entry => entry.task.status === "abandoned");
-	if (!chosen) return undefined;
-	return { task: chosen.task, phase: chosen.phase, phaseIndex: chosen.phaseIndex, running };
-}
-
-/**
- * The task line the collapsed HUD reports. If a producer ever supplies several
- * running tasks, the first in plan order is named and the rest counted, so the
- * line never implies a single focus. See {@link selectTodoFocus}: the model
- * normally holds one.
- */
-export function todoFocus(theme: Theme, view: TodoWindow, focus: TodoFocusSelection): string {
-	const more = focus.running > 1 ? theme.fg("dim", ` +${focus.running - 1} running`) : "";
-	return `${todoLine(theme, focus.task, view.matched(focus.task))}${more}`;
-}
-
-/** The stage name for `focus`: numbered only when the plan has more than one. */
-export function todoFocusStage(view: TodoWindow, focus: TodoFocusSelection): string {
-	return view.multi ? formatPhaseDisplayName(focus.phase.name, focus.phaseIndex + 1) : focus.phase.name;
-}
-
-/**
- * The collapsed HUD: the plan's status, not its task tree. Three content rows
- * under the blank spacer the HUD opens with — the stage the focus task belongs
- * to, the `closed/total` fraction, and that task with its running state.
- * Expanded draws the whole tree through {@link todoHudRows}.
+ * The collapsed HUD: a blank spacer, then at most two content rows — stage
+ * and progress together, followed by the selected task and any other-active count.
+ * Each content row is truncated to the available width; expanded draws the full
+ * tree through {@link todoHudRows}.
  */
 export function todoCollapsedRows(theme: Theme, view: TodoWindow, width: number): string[] {
 	const paddingX = terminalPaddingX();
 	const pad = " ".repeat(paddingX);
 	const contentWidth = Math.max(1, width - 2 * paddingX);
-	const focus = selectTodoFocus(view.phases);
+	const focus = view.focus;
+	const stage = focus ? formatPhaseDisplayName(focus.phase.name, view.multi ? focus.phaseIndex + 1 : undefined) : "";
 	const head = `${theme.style("strong", theme.fg("accent", "TODO"))}${
-		focus ? `${theme.fg("dim", " · ")}${theme.fg("muted", todoFocusStage(view, focus))}` : ""
-	}`;
-	const count = theme.fg("dim", `${view.closed}/${view.total}`);
-	const summary = focus ? `${theme.fg("dim", `${view.total} tasks · `)}${todoFocus(theme, view, focus)}` : "";
-	const rows = [""];
-	for (const line of [head, count, summary]) {
-		if (line === "") continue;
-		for (const wrapped of wrap(line, contentWidth)) rows.push(`${pad}${wrapped}`);
-	}
-	return rows;
+		stage ? `${theme.fg("dim", " · ")}${theme.fg("muted", stage)}` : ""
+	}${theme.fg("dim", ` · ${view.closed}/${view.total}`)}`;
+	const task = focus
+		? `${todoLine(theme, focus.task, view.matched(focus.task))}${focus.activeCount > 1 ? theme.fg("dim", ` +${focus.activeCount - 1} active`) : ""}`
+		: theme.fg("success", `${theme.symbols.symbol("checkbox.checked")} done`);
+	return [
+		"",
+		`${pad}${truncate(head, contentWidth, theme.symbols.ellipsis)}`,
+		`${pad}${truncate(task, contentWidth, theme.symbols.ellipsis)}`,
+	];
 }
 
 function paintTodoHud(node: UiNode, cx: PaintContext): Block {

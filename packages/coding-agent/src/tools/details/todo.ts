@@ -298,8 +298,9 @@ function forDisplay(text: string): string {
  * the name may carry provider or session text holding control sequences. The
  * raw `phase.name` stays the lookup key everywhere else.
  */
-export function formatPhaseDisplayName(name: string, oneBasedIndex: number): string {
-	return `${romanNumeral(oneBasedIndex)}. ${forDisplay(name)}`;
+export function formatPhaseDisplayName(name: string, oneBasedIndex?: number): string {
+	const displayName = forDisplay(name);
+	return oneBasedIndex === undefined ? displayName : `${romanNumeral(oneBasedIndex)}. ${displayName}`;
 }
 
 /** Frames held before revealing a completion strike. */

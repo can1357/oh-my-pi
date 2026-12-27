@@ -16,7 +16,6 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { TodoCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/todo-command-controller";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TodoHudModel } from "../../../src/ui/dock";
@@ -43,13 +42,6 @@ function wired(keys: KeybindingsConfig = { "app.todo.toggle": "alt+t" }) {
 }
 
 describe("app.todo.toggle registration", () => {
-	it("declares the action with Alt+T and a description", () => {
-		const definition = KEYBINDINGS["app.todo.toggle"];
-		expect(definition).toBeDefined();
-		expect(definition.defaultKeys).toBe("alt+t");
-		expect(definition.description).toBe("Expand or collapse the TODO HUD");
-	});
-
 	it("shows the shortcut in the /hotkeys reference", () => {
 		const rows = hotkeyGroups(KeybindingsManager.inMemory()).flatMap(group => group.rows);
 		const row = rows.find(entry => entry.action === "Expand or collapse the TODO HUD");
@@ -73,42 +65,6 @@ describe("app.todo.toggle dispatch", () => {
 		expect(t.press("alt+t")).toBe("global");
 		expect(t.fn.toggleTodoExpansion).toHaveBeenCalledTimes(1);
 		expect(t.editor.text()).toBe("");
-	});
-
-	it("expands a collapsed HUD and collapses an expanded one", () => {
-		const t = wired();
-		// Drive the real method over one flag, so both directions are the same path the key takes.
-		const host = {
-			todoExpanded: false,
-			setTodoExpanded(expanded: boolean) {
-				this.todoExpanded = expanded;
-			},
-		};
-		t.ctx.toggleTodoExpansion = () =>
-			InteractiveMode.prototype.toggleTodoExpansion.call(host as unknown as InteractiveMode);
-
-		t.press("alt+t");
-		expect(host.todoExpanded).toBe(true);
-		t.press("alt+t");
-		expect(host.todoExpanded).toBe(false);
-	});
-
-	it("collapses a plan that `/todo expand` opened", () => {
-		// One flag serves both entry points: the key is `setTodoExpanded(!todoExpanded)`, so a plan
-		// opened by the slash command collapses with the key, and the reverse.
-		for (const todoExpanded of [false, true]) {
-			const setTodoExpanded = vi.fn();
-			const host = {
-				todoExpanded,
-				setTodoExpanded(expanded: boolean) {
-					setTodoExpanded(expanded);
-					this.todoExpanded = expanded;
-				},
-			};
-			InteractiveMode.prototype.toggleTodoExpansion.call(host as unknown as InteractiveMode);
-			expect(setTodoExpanded).toHaveBeenCalledWith(!todoExpanded);
-			expect(host.todoExpanded).toBe(!todoExpanded);
-		}
 	});
 
 	it("honours a custom binding instead of the default", () => {
@@ -290,7 +246,7 @@ describe("TODO HUD collapsed stage and task agreement", () => {
 		const rows = todoCollapsedRows(theme, model.window()!, 80);
 		expect(header(rows)).toContain("I. Investigation");
 		expect(plain(rows)).toContain("Review source");
-		expect(plain(rows)).toContain("+1 running");
+		expect(plain(rows)).toContain("+1 active");
 	});
 
 	it("pairs the first pending task with its own stage", () => {
@@ -380,7 +336,7 @@ describe("TODO HUD rendering", () => {
 		expect(collapsed).toContain("TODO");
 		expect(collapsed).toContain("Execute long task");
 		expect(collapsed).toContain("1/8");
-		expect(collapsed).toContain("8 tasks");
+		expect(collapsed).not.toContain("8 tasks");
 		// The task the plan is on, and nothing else from the list.
 		expect(collapsed).toContain("Build gate: bun check");
 		expect(collapsed).not.toContain("Test gate");
@@ -391,7 +347,7 @@ describe("TODO HUD rendering", () => {
 		const model = new TodoHudModel();
 		model.phases.set(EIGHT);
 		const rows = todoCollapsedRows(theme, model.window()!, 80);
-		expect(rows).toHaveLength(4);
+		expect(rows).toHaveLength(3);
 	});
 
 	it("expands back to every stage and task", () => {
@@ -455,8 +411,29 @@ describe("TODO HUD rendering", () => {
 		]);
 		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
 		expect(collapsed).toContain("First running");
-		expect(collapsed).toContain("+2 running");
+		expect(collapsed).toContain("+2 active");
 		expect(collapsed).not.toContain("Second running");
+	});
+
+	it("counts pending tasks matched to live subagents as active", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "Foreground task", status: "in_progress" satisfies TodoStatus },
+					{ content: "Subagent task one", status: "pending" satisfies TodoStatus },
+					{ content: "Subagent task two", status: "pending" satisfies TodoStatus },
+					{ content: "Subagent task three", status: "pending" satisfies TodoStatus },
+					{ content: "Unassigned task", status: "pending" satisfies TodoStatus },
+				],
+			},
+		]);
+		model.descriptions.set(["Subagent task one", "Subagent task two", "Subagent task three"]);
+		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
+		expect(collapsed).toContain("Foreground task");
+		expect(collapsed).toContain("+3 active");
+		expect(collapsed).not.toContain("Unassigned task");
 	});
 
 	it("falls back to the next pending task when nothing is running", () => {
@@ -481,11 +458,11 @@ describe("TODO HUD rendering", () => {
 		expect(model.window()).toBeUndefined();
 	});
 
-	it("wraps a long task description to the width it is given", () => {
+	it("bounds the collapsed HUD and truncates long labels at the terminal width", () => {
 		const model = new TodoHudModel();
 		model.phases.set([
 			{
-				name: "Only",
+				name: "An extremely long stage name that cannot fit on one terminal row",
 				tasks: [
 					{
 						content: "Verify the gateway enforces the per-tenant quota before routing any request upstream",
@@ -495,8 +472,11 @@ describe("TODO HUD rendering", () => {
 			},
 		]);
 		const rows = todoCollapsedRows(theme, model.window()!, 40);
+		expect(rows).toHaveLength(3);
 		for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(40);
-		expect(plain(rows)).toContain("gateway");
+		const rendered = plain(rows);
+		expect(rendered).toContain("…");
+		expect(rendered).not.toContain("routing any request upstream");
 	});
 
 	it("follows task status updates without an expanded redraw", () => {

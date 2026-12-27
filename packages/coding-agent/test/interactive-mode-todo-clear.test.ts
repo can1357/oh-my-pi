@@ -259,6 +259,23 @@ describe("InteractiveMode todo HUD", () => {
 		expect(session.sessionManager.getBranch().map(entry => entry.id)).toEqual([newEntryId]);
 	});
 
+	it("Alt+T reveals an auto-cleared expanded HUD on the first press", async () => {
+		vi.useFakeTimers();
+		setDelay(0);
+		mode.setTodoExpanded(true);
+		const phases = todos("Done", { ship: "completed" });
+		session.sessionManager.appendMessage(createAssistantMessage("Finished the plan."));
+		commit(phases);
+		vi.advanceTimersByTime(0);
+		await settle();
+		expect(render()).toBe("");
+		expect(mode.todoExpanded).toBe(true);
+
+		mode.toggleTodoExpansion();
+		expect(mode.todoExpanded).toBe(true);
+		expect(render()).toContain("ship");
+	});
+
 	it("persists dismissal and explicit reveal across fresh session loads without losing tasks", async () => {
 		vi.useFakeTimers();
 		setDelay(0);
@@ -291,15 +308,16 @@ describe("InteractiveMode todo HUD", () => {
 		// Unboxed, with the active stage beside the title.
 		const lines = todoRows(mode, 80);
 		expect(lines).not.toContain("─".repeat(80));
-		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO · I. Foundation");
+		expect(lines.find(line => line.includes("TODO"))?.trim()).toContain("TODO · I. Foundation · 1/4");
 		// Collapsed reports the plan's status, not its task list.
 		expect(rowsWith(lines, "1/4")).toBe(true);
 		expect(rowsWith(lines, "second task")).toBe(true);
 		expect(rowsWith(lines, "third task")).toBe(false);
 		expect(rowsWith(lines, "run tests")).toBe(false);
 
-		// Expanded: every stage with every task, numbered, with the spine drawn between them.
-		await mode.handleTodoCommand("expand");
+		// Alt+T drives the real InteractiveMode method and restores the complete tree.
+		mode.toggleTodoExpansion();
+		expect(mode.todoExpanded).toBe(true);
 		const expanded = todoRows(mode, 80);
 		expect(rowsWith(expanded, "I. Foundation", "1/3")).toBe(true);
 		expect(rowsWith(expanded, "II. Verification", "0/1")).toBe(true);
@@ -311,6 +329,10 @@ describe("InteractiveMode todo HUD", () => {
 		expect(rowsWith(expanded, "run tests")).toBe(true);
 		expect(rowsWith(expanded, "more stages")).toBe(false);
 
+		mode.toggleTodoExpansion();
+		expect(mode.todoExpanded).toBe(false);
+		expect(todoRows(mode, 80)).toEqual(lines);
+
 		mode.setTodos([]);
 		expect(todoRows(mode, 80)).toHaveLength(0);
 	});
@@ -318,7 +340,7 @@ describe("InteractiveMode todo HUD", () => {
 	it("omits the roman numeral for a lone stage and never hides a stage once expanded", async () => {
 		mode.setTodos(todos("Tasks", { alpha: "pending", beta: "pending" }));
 		let lines = todoRows(mode, 80);
-		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO · Tasks");
+		expect(lines.find(line => line.includes("TODO"))?.trim()).toContain("TODO · Tasks · 0/2");
 		expect(rowsWith(lines, "0/2")).toBe(true);
 		expect(rowsWith(lines, "I. Tasks")).toBe(false);
 		expect(rowsWith(lines, "alpha")).toBe(true);
@@ -328,7 +350,7 @@ describe("InteractiveMode todo HUD", () => {
 		const names = ["Discovery", "Two", "Three", "Four", "Five", "Six", "Seven"];
 		mode.setTodos(names.flatMap(name => todos(name, { [`${name} task`]: "pending" })));
 		lines = todoRows(mode, 80);
-		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO · I. Discovery");
+		expect(lines.find(line => line.includes("TODO"))?.trim()).toContain("TODO · I. Discovery · 0/7");
 
 		// Expanded draws every stage, so no stage ever collapses into an overflow row.
 		await mode.handleTodoCommand("expand");
@@ -412,7 +434,6 @@ describe("InteractiveMode todo HUD", () => {
 		await mode.handleTodoCommand("collapse");
 		expect(render()).not.toContain("Task 8");
 		// Collapsed is the plan's status, not a truncated task list.
-		expect(render()).toContain("8 tasks");
 		expect(render()).toContain("0/8");
 		expect(render()).toContain("Task 1");
 	});
