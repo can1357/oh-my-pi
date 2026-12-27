@@ -7,7 +7,6 @@
  * barrier proves earlier frames applied.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import * as fsp from "node:fs/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -31,8 +30,6 @@ const runner = { hasHandlers: () => true, emit: async (_event: MappedExtensionEv
 beforeEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	installInMemoryRelay();
-	spyOn(Bun, "write").mockResolvedValue(0);
-	spyOn(fsp, "rename").mockResolvedValue(undefined);
 	emitted = [];
 	runner.emit = async event => {
 		emitted.push(event);

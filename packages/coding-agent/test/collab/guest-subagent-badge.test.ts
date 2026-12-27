@@ -1,5 +1,4 @@
-import { afterEach, beforeEach, expect, it, mock, spyOn } from "bun:test";
-import * as fsp from "node:fs/promises";
+import { afterEach, beforeEach, expect, it } from "bun:test";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import type { AgentSnapshot } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -15,13 +14,10 @@ import { waitFor } from "./helpers/throttled-host";
 beforeEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	installInMemoryRelay();
-	spyOn(Bun, "write").mockResolvedValue(0);
-	spyOn(fsp, "rename").mockResolvedValue(undefined);
 });
 
 afterEach(async () => {
 	await cleanupCollab();
-	mock.restore();
 	AgentRegistry.resetGlobalForTests();
 });
 

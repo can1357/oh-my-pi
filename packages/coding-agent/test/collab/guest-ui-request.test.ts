@@ -7,7 +7,6 @@
  * ask and HTML-form dialogs back to the original options.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import * as fsp from "node:fs/promises";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -38,8 +37,6 @@ import { instrumentRelay, waitFor } from "./helpers/throttled-host";
 
 beforeEach(() => {
 	installInMemoryRelay();
-	spyOn(Bun, "write").mockResolvedValue(0);
-	spyOn(fsp, "rename").mockResolvedValue(undefined);
 });
 
 afterEach(async () => {

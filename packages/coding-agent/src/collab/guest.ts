@@ -18,7 +18,6 @@
  * Everything renders through the same components, so ctrl+o, theming, and
  * transcript behavior are native by construction.
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
@@ -441,8 +440,9 @@ export class CollabGuestLink {
 				.catch(err => {
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
-						if (!joined) firstWelcome.reject(toError(err));
-						else this.#restoreAfterDisconnect();
+						const error = toError(err);
+						if (!joined) firstWelcome.reject(error);
+						else if (!this.#left) this.#restoreAfterDisconnect(`Collab resync failed: ${error.message}`);
 					}
 				});
 		};
@@ -555,19 +555,12 @@ export class CollabGuestLink {
 			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
-		const lines = [header, ...pending.entries].map(entry => JSON.stringify(entry)).join("\n");
+		const lines = [`${JSON.stringify(header)}\n`];
+		for (const entry of pending.entries) lines.push(`${JSON.stringify(entry)}\n`);
 		const storage = new FileSessionStorage();
 		this.#replicaLease ??= storage.claimSession(this.#replicaId, replicaPath) ?? undefined;
-		// Published atomically: `omp gc` reads the replica's header to find its
-		// lease, so a resync must never expose a truncated, headerless file.
-		const tempPath = `${replicaPath}.${mintSessionId()}.tmp`;
-		try {
-			await Bun.write(tempPath, `${lines}\n`);
-			await fs.rename(tempPath, replicaPath);
-		} catch (err) {
-			await fs.unlink(tempPath).catch(() => {});
-			throw err;
-		}
+		// Stage a complete file: `omp gc` reads the replica's header to find its lease.
+		await storage.writeLinesAtomic(replicaPath, lines, { commitGuard: () => !this.#left });
 		if (this.#left) return;
 
 		// Resume through AgentSession without adopting the host's cwd. The replica
@@ -981,11 +974,16 @@ export class CollabGuestLink {
 		this.#ctx.updatePendingMessagesDisplay();
 	}
 
-	#restoreAfterDisconnect(): void {
-		void this.#restoreLocalSession().catch(err => {
-			logger.warn("Collab local restoration failed", { error: String(err) });
-			this.#ctx.showError(`Failed to restore local session: ${err instanceof Error ? err.message : String(err)}`);
-		});
+	#restoreAfterDisconnect(resyncFailure?: string): void {
+		void this.#restoreLocalSession()
+			.catch(err => {
+				logger.warn("Collab local restoration failed", { error: String(err) });
+				this.#ctx.showError(`Failed to restore local session: ${toError(err).message}`);
+			})
+			.finally(() => {
+				// Show it on the restored transcript, not the one being replaced.
+				if (resyncFailure !== undefined) this.#ctx.showError(resyncFailure);
+			});
 	}
 
 	#restoreLocalSession(): Promise<boolean> {
