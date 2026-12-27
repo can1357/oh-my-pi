@@ -6,6 +6,7 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { trackUserWaits } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/user-wait";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -121,10 +122,15 @@ describe("trackUserWaits", () => {
 
 	it("calls a dialog the context replaced after the first access", async () => {
 		const calls: string[] = [];
-		const replaceable = { select: async () => calls.push("first") };
-		const ui = trackUserWaits(replaceable as unknown as ExtensionUIContext, dialog => dialog(() => {}));
+		const replaceable = createNoOpUIContext(() => false);
+		const answer = (call: string) => async () => {
+			calls.push(call);
+			return undefined;
+		};
+		replaceable.select = answer("first");
+		const ui = trackUserWaits(replaceable, dialog => dialog(() => {}));
 		await ui.select("a", []);
-		replaceable.select = async () => calls.push("second");
+		replaceable.select = answer("second");
 		await ui.select("b", []);
 		expect(calls).toEqual(["first", "second"]);
 	});
