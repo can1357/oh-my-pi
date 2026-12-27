@@ -26,4 +26,14 @@ test("prompt-cache refresh method per endpoint", () => {
 	expect(promptCacheRefresh({ ...anthropic, baseUrl: "https://claude-proxy.example" })).toBeUndefined();
 	expect(promptCacheRefresh(bedrock)).toBe("replay");
 	expect(promptCacheRefresh(openrouter)).toBeUndefined();
+
+	// Only Messages has a request that refreshes without generating.
+	const stencil = (api: "anthropic-messages" | "openai-completions") =>
+		promptCacheRefresh(
+			buildModel(
+				spec(api, "stencil", "anthropic/claude-opus-5-6", { baseUrl: "https://cloud.stencil.so", reasoning: true }),
+			),
+		);
+	expect(stencil("anthropic-messages")).toBe("prewarm");
+	expect(stencil("openai-completions")).toBeUndefined();
 });
