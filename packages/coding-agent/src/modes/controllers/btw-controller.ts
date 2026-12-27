@@ -52,7 +52,8 @@ import {
 import { copyToClipboard } from "../../utils/clipboard";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
-import { cfgBtwInject, cfgSteeringTarget } from "../settings";
+import { sideTernExe } from "../../tools/side-tern";
+import { cfgBtwInject, cfgBtwTernActions, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -1943,7 +1944,11 @@ export class BtwController {
 	async #answer(request: BtwRequest): Promise<void> {
 		try {
 			const startedAt = getBtwLatestTurn(request.record).createdAt;
-			const flags = { inject: request.injectEnabled, working: request.span !== undefined };
+			const flags = {
+				inject: request.injectEnabled,
+				working: request.span !== undefined,
+				ternActions: sideTernExe() !== undefined && cfgBtwTernActions.get(this.ctx.settings),
+			};
 			const { model } = request.session;
 			// All live side topics (aside and /btw) carry their earlier turns whole, lookups included. After a failed
 			// or stopped turn, or a restart, their saved text stands in, here and in what later turns replay.

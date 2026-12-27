@@ -33,7 +33,7 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
-import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
+import { materializeSearchUrl, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
@@ -50,6 +50,7 @@ import {
 	resolveSearchResultPath,
 	resolveToolSearchScope,
 	searchPathTier,
+	searchResultName,
 	splitPathAndSelPreferringLiteral,
 } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
@@ -59,7 +60,6 @@ import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { toPathList } from "../utils/render-utils";
-import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -363,15 +363,6 @@ async function resolveArchiveSearchPaths(
 	return { resolvedPaths, displayMap, displaySet, unreadable, cleanup };
 }
 
-function isImmutableSourcePath(filePath: string, immutableSourcePaths: ReadonlySet<string>): boolean {
-	for (const immutablePath of immutableSourcePaths) {
-		if (filePath === immutablePath || filePath.startsWith(`${immutablePath}${path.sep}`)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 /** Grouped-output header naming an internal URL (`## local://notes/a.md (2 matches)`). */
 const URL_HEADER_RE = /^#+\s+([a-z][a-z0-9+.-]*:\/\/.*)$/i;
 const HEADER_SUFFIX_RE = /\s+\([^)]*\)\s*$/;
@@ -598,22 +589,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			const rawEntries = searchEntries.length > 0 ? searchEntries : ["."];
 			const pathSpecs = await parsePathSpecs(rawEntries, this.session.cwd);
 			const filesystem = urlFilesystem.shellFilesystem();
-			const materializedExternalPaths = new Map<string, string>();
-			const materializeExternalUrlForSearch = async (rawPath: string) => {
-				const target = parseReadUrlTarget(rawPath);
-				if (!target) return undefined;
-				const materialized = await materializeReadUrlToFile(
-					this.session,
-					{ path: target.path, raw: isRawSelector(target.sel) },
-					signal,
-				);
-				materializedExternalPaths.set(rawPath, materialized.path);
-				return { sourcePath: materialized.path, immutable: true };
-			};
 			const {
 				resolvedPaths,
-				displayMap: archiveDisplayMap,
-				displaySet: archiveDisplaySet,
+				displayMap,
+				displaySet,
 				unreadable: archiveUnreadable,
 				cleanup: cleanupArchiveScratch,
 			} = await resolveArchiveSearchPaths(pathSpecs, this.session.cwd);
@@ -642,14 +621,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					cwd: this.session.cwd,
 					internalUrlAction: "search",
 					filesystem: urlFilesystem,
-					resolveExternalUrl: materializeExternalUrlForSearch,
-					trackImmutableSources: true,
+					resolveExternalUrl: rawPath => materializeSearchUrl(this.session, rawPath, signal),
 					surfaceExactFilePaths: true,
 					fanOutFileTargets: true,
 					multipathStatHint: " (`path` list entries must each exist relative to cwd)",
 				});
 				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths, globFilter } = scope;
-				const immutableSourcePaths = scope.immutableSourcePaths;
 				// Build the per-file line-range filter after URL materialization has run:
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
@@ -659,12 +636,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (!spec.ranges) continue;
 					const resolved = resolvedPaths[idx];
 					if (!resolved) continue;
-					const materializedExternalPath = materializedExternalPaths.get(spec.clean);
-					if (materializedExternalPath) {
-						mergeRangesInto(rangesByAbsPath, path.resolve(materializedExternalPath), spec.ranges);
+					const urlFile = scope.urlFiles.get(spec.clean);
+					if (urlFile) {
+						mergeRangesInto(rangesByAbsPath, urlFile, spec.ranges);
 						continue;
 					}
-					if (resolved === spec.clean && !archiveDisplayMap.has(resolved)) {
+					if (resolved === spec.clean && !displayMap.has(resolved)) {
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
 						const absKey = router.canHandle(resolved)
 							? resolved
@@ -684,9 +661,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// When the only input was an archive selector, surface that selector instead
 				// of the temp scratch path the resolver substituted in.
 				const scopePath =
-					resolvedPaths.length === 1 && archiveDisplayMap.get(searchPath)
-						? (archiveDisplayMap.get(searchPath) as string)
-						: scope.scopePath;
+					(resolvedPaths.length === 1 ? searchResultName(displayMap, searchPath) : undefined) ?? scope.scopePath;
+				for (const [file, name] of scope.pageNames) {
+					displayMap.set(file, name);
+					displaySet.add(name);
+				}
 				if (missingPaths.length > 0 && missingPaths.length === resolvedPaths.length) {
 					const archiveHint =
 						archiveUnreadable.length > 0
@@ -947,15 +926,15 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						filesWithMatches: new Set(filteredMatches.map(match => match.path)).size,
 					};
 				}
-				if (archiveDisplayMap.size > 0) {
+				if (displayMap.size > 0) {
 					for (const match of result.matches) {
-						const display = archiveDisplayMap.get(resolveSearchResultPath(searchPath, match.path));
+						const display = searchResultName(displayMap, searchPath, match.path);
 						if (display) match.path = display;
 					}
 				}
 
 				const formatPath = (filePath: string): string =>
-					archiveDisplaySet.has(filePath)
+					displaySet.has(filePath)
 						? filePath
 						: formatResultPath(filePath, isDirectory, searchPath, this.session.cwd);
 
@@ -1056,7 +1035,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							try {
 								const st = await urlFilesystem.stat(target);
 								if (st.type === "file" && st.size > NATIVE_GREP_MAX_FILE_BYTES) {
-									oversized.push(formatPathRelativeToCwd(target, this.session.cwd));
+									oversized.push(
+										searchResultName(displayMap, target) ?? formatPathRelativeToCwd(target, this.session.cwd),
+									);
 								}
 							} catch {
 								// Stat failures here are surfaced by other code paths.
@@ -1172,8 +1153,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (baseDisplayMode.hashLines) {
 					// Notebook JSON lines never anchor an edit; projected notebooks got their tag above.
 					const candidates = fileList.filter(
-						relativePath =>
-							!archiveDisplaySet.has(relativePath) && !relativePath.toLowerCase().endsWith(".ipynb"),
+						relativePath => !displaySet.has(relativePath) && !relativePath.toLowerCase().endsWith(".ipynb"),
 					);
 					for (const [notebookPath, { tag, path: snapshotPath }] of projectedNotebooks) {
 						if (tag) hashContexts.set(formatPath(notebookPath), { tag, path: snapshotPath });
@@ -1185,7 +1165,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const editable: Array<{ relativePath: string; snapshotPath: string }> = [];
 					for (let index = 0; index < candidates.length; index++) {
 						const snapshotPath = snapshotPaths[index];
-						if (snapshotPath === undefined || isImmutableSourcePath(snapshotPath, immutableSourcePaths)) continue;
+						if (snapshotPath === undefined) continue;
 						editable.push({ relativePath: candidates[index], snapshotPath });
 					}
 					// Mint a whole-file content tag so any anchor validates while the
@@ -1343,6 +1323,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const output = truncation.content + suffix;
 				const displayText = displayLines.join("\n");
 				let displayTargets: Record<string, string> | undefined;
+				for (const [file, name] of scope.pageNames) (displayTargets ??= {})[name] = file;
 				// Only grouped headers start with `#`; code-frame rows start with their gutter.
 				for (const line of displayLines) {
 					if (line.charCodeAt(0) !== 35 /* # */) continue;
