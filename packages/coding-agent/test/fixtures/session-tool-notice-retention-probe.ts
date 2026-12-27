@@ -84,7 +84,14 @@ function consume(): void {
 async function churn(): Promise<void> {
 	for (let index = 0; index < 16; index++) {
 		const name = ["mcp__retirement__command", String(index), "historical"].join("_");
-		const command = { ...tool(name), mcpServerName: "retirement", mcpToolName: `command_${index}` } as CustomTool;
+		const command: CustomTool = {
+			...tool(name),
+			mcpServerName: "retirement",
+			mcpToolName: `command_${index}`,
+			async execute() {
+				return { content: [{ type: "text", text: "done" }] };
+			},
+		};
 		await surface.refreshMCPTools([command]);
 		consume();
 		await surface.refreshMCPTools([]);
