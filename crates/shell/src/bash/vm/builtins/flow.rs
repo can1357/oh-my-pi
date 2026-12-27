@@ -9,7 +9,7 @@ use crate::bash::{
 	event::EventData,
 	fs::StatKind,
 	ids::Vpid,
-	store::{Key, KeyBuf, MiscKey, OptId, Record},
+	store::{JobOrigin, Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
 		exec::push_script,
 		locale,
@@ -607,13 +607,21 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			} else {
 				// zsh `bin_fg`: silent under `posixbuiltins`.
 				if !zsh || !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
-					ctx.usage(format!("pid {pid} is not a child of this shell"));
+					not_a_child(ctx, pid);
 				}
 				status = 127;
 			}
 		} else if a.starts_with(b"%") {
 			match super::jobs::spec(ctx, a) {
 				Ok(n) => {
+					if let Some(job) = ctx.vp.jobs.get(n)
+						&& job.in_sibling()
+					{
+						let pid = job.pid();
+						not_a_child(ctx, pid);
+						status = 127;
+						continue;
+					}
 					let job = ctx.vp.jobs.get(n).map(|j| (j.vpid, j.state));
 					if let Some((_, crate::bash::vm::proc::JobState::Stopped(_))) = job {
 						ctx.diag(Diag::Warning {
@@ -654,6 +662,7 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 			.jobs
 			.get(n)
 			.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
+			.filter(|j| !j.in_sibling())
 			.map(|j| j.vpid),
 		_ => None,
 	};
@@ -677,11 +686,22 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 	Ok(found)
 }
 
+/// `wait` refuses `pid`: another shell's child, which that shell collects.
+fn not_a_child(ctx: &mut Ctx<'_, '_>, pid: u32) {
+	let sibling = ctx.vp.jobs.by_pid(pid).is_some_and(|j| j.in_sibling());
+	let owner = if sibling {
+		"; it runs in another session"
+	} else {
+		""
+	};
+	ctx.usage(format!("pid {pid} is not a child of this shell{owner}"));
+}
+
 /// Whether `pid` is a child this shell can wait for: a job of its own, a
 /// finished child whose status is kept (bash's `bgpids`), or the running
 /// process substitution or coprocess `$!` names.
 fn is_child(ctx: &mut Ctx<'_, '_>, pid: Vpid) -> bool {
-	if ctx.vp.jobs.by_vpid(pid).is_some_and(|j| !j.inherited) {
+	if ctx.vp.jobs.by_vpid(pid).is_some_and(|j| j.own()) {
 		return true;
 	}
 	// A subshell copies `$!`, not its parent's children.
@@ -698,23 +718,25 @@ fn is_child(ctx: &mut Ctx<'_, '_>, pid: Vpid) -> bool {
 /// `wait` without operands: every running job (bash
 /// `wait_for_background_pids`); with job control a stopped job is skipped
 /// with a warning. A command substitution's copies of its parent's jobs
-/// are not its children.
+/// are not its children; those a fork's source shell runs are left alone.
 fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 	let control = super::jobs::active(ctx)?;
 	let foreign: Vec<u32> = ctx
 		.vp
 		.jobs
 		.iter()
-		.filter(|j| j.inherited && j.state == crate::bash::vm::proc::JobState::Running)
+		.filter(|j| {
+			j.origin == JobOrigin::Parent && j.state == crate::bash::vm::proc::JobState::Running
+		})
 		.map(crate::bash::vm::proc::Job::pid)
 		.collect();
 	for pid in foreign {
 		ctx.usage(format!("pid {pid} is not a child of this shell"));
 	}
-	ctx.vp.jobs.remove_where(|j| j.inherited);
+	ctx.vp.jobs.remove_where(|j| j.origin == JobOrigin::Parent);
 	let mut list = Vec::new();
 	let mut stopped = Vec::new();
-	for job in ctx.vp.jobs.iter() {
+	for job in ctx.vp.jobs.iter().filter(|j| j.own()) {
 		match job.state {
 			crate::bash::vm::proc::JobState::Stopped(_) if control => {
 				stopped.push((job.number, job.pid()));
@@ -744,7 +766,7 @@ fn wait_all(ctx: &mut Ctx<'_, '_>, force: bool) -> R {
 fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R {
 	let mut list = Vec::new();
 	if args.is_empty() {
-		list.extend(ctx.vp.jobs.iter().filter(|j| !j.inherited).map(|j| j.vpid));
+		list.extend(ctx.vp.jobs.iter().filter(|j| j.own()).map(|j| j.vpid));
 	} else {
 		// bash `check_nonjobs`: a pid no longer in the job table whose
 		// status is kept.
@@ -771,7 +793,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 					.vp
 					.jobs
 					.by_vpid(p)
-					.filter(|j| !j.inherited)
+					.filter(|j| j.own())
 					.map(|j| j.vpid)
 					.or_else(|| {
 						(ctx.vp.last_bg.is(p)
@@ -783,6 +805,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 				None => super::jobs::spec(ctx, a)
 					.ok()
 					.and_then(|n| ctx.vp.jobs.get(n))
+					.filter(|j| !j.in_sibling())
 					.map(|j| j.vpid),
 			};
 			match found {

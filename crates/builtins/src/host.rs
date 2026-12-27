@@ -1458,9 +1458,9 @@ pub enum EnvChange {
 	/// Drop every exported variable (`env -i`).
 	Clear,
 	/// Remove the named variable, exported or not (`env -u`).
-	Remove(String),
+	Remove(OsString),
 	/// Set and export the variable (`env NAME=VALUE`).
-	Set(String, String),
+	Set(OsString, OsString),
 }
 
 impl ShellCommand {
@@ -1592,14 +1592,14 @@ impl ShellCommand {
 
 	/// Removes the variable `name` for the command (`env -u`), exported or
 	/// not. See [`ShellCommand::env_clear`] for the scope of the change.
-	pub fn env_remove(mut self, name: impl Into<String>) -> Self {
+	pub fn env_remove(mut self, name: impl Into<OsString>) -> Self {
 		self.env.push(EnvChange::Remove(name.into()));
 		self
 	}
 
 	/// Sets `name` to `value` in the command's environment (`env NAME=VALUE`).
 	/// See [`ShellCommand::env_clear`] for the scope of the change.
-	pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+	pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
 		self.env.push(EnvChange::Set(name.into(), value.into()));
 		self
 	}
@@ -3883,10 +3883,13 @@ mod testing {
 					match change {
 						EnvChange::Clear => runner.env.clear(),
 						EnvChange::Remove(name) => {
-							runner.env.remove(name);
+							runner.env.remove(name.to_string_lossy().as_ref());
 						},
 						EnvChange::Set(name, value) => {
-							runner.env.insert(name.clone(), value.clone());
+							runner.env.insert(
+								name.to_string_lossy().into_owned(),
+								value.to_string_lossy().into_owned(),
+							);
 						},
 					}
 				}

@@ -414,6 +414,30 @@ class "anthropic" {
 			}
 		}
 	}
+	// Stencil Cloud forwards Messages bodies whole and passes the binding-controls
+	// beta on; of the controls above it takes only this one.
+	on "stencil" {
+		family "fable" {
+			revision ">=5.1" {
+				supports-thinking-binding-controls #true
+			}
+		}
+		family "sonnet" {
+			revision ">=5.5" {
+				supports-thinking-binding-controls #true
+			}
+		}
+		family "haiku" {
+			revision ">=5.5 <6" {
+				supports-thinking-binding-controls #true
+			}
+		}
+		family "opus" {
+			revision ">=5.5 <6" {
+				supports-thinking-binding-controls #true
+			}
+		}
+	}
 	// Thinking titles: short status lines in place of each block's summary, under
 	// `thinking.display: "titles"` (beta thinking-display-titles-2026-12-01).
 	// Claude 4 and later; Vertex and Bedrock stay off until verified.

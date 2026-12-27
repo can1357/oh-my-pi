@@ -392,6 +392,15 @@ describe("thinking-related compat", () => {
 			[claude(id), { supportsThinkingBindingControls: true, supportsPerMessageEffort: true }],
 			[vertexClaude(id), { supportsThinkingBindingControls: false, supportsPerMessageEffort: false }],
 		]),
+		// Stencil Cloud passes the binding-controls beta on, but not those of the neighboring controls.
+		...["fable-5-2", "haiku-5-5", "opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"].map((id): Row => [
+			claude(`anthropic/claude-${id}`, "stencil"),
+			{
+				supportsThinkingBindingControls: true,
+				supportsMidConversationToolChanges: false,
+				supportsPerMessageEffort: false,
+			},
+		]),
 		[claude("claude-opus-5"), { supportsPerMessageEffort: true }],
 		[vertexClaude("claude-opus-5"), { supportsPerMessageEffort: false }],
 		// Vertex rejects tool_removal but accepts mid-conversation system.

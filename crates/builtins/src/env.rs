@@ -21,7 +21,7 @@
 //! `--list-signal-handling` lists what the command inherits.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	ffi::OsString,
 	io::{self, Read, Write},
 };
@@ -1228,39 +1228,35 @@ fn environment_changes(
 	env: &[Vec<u8>],
 	cleared: bool,
 ) -> ShellCommand {
-	let mut wanted: Vec<(String, String)> = Vec::with_capacity(env.len());
+	let mut wanted: Vec<(&[u8], &[u8])> = Vec::with_capacity(env.len());
 	for entry in env {
-		let Some(eq) = memchr::memchr(b'=', entry) else {
+		let Some(name) = entry_name(entry) else {
 			continue;
 		};
-		let name = String::from_utf8_lossy(&entry[..eq]).into_owned();
-		if wanted.iter().all(|(seen, _)| *seen != name) {
-			wanted.push((name, String::from_utf8_lossy(&entry[eq + 1..]).into_owned()));
+		if wanted.iter().all(|&(seen, _)| seen != name) {
+			wanted.push((name, &entry[name.len() + 1..]));
 		}
 	}
 	if cleared {
 		command = command.env_clear();
 		for (name, value) in wanted {
-			command = command.env(name, value);
+			command = command.env(os_string(name), os_string(value));
 		}
 		return command;
 	}
-	let wanted_values: HashMap<&str, &str> = wanted
-		.iter()
-		.map(|(name, value)| (name.as_str(), value.as_str()))
-		.collect();
+	let kept: HashSet<&[u8]> = wanted.iter().map(|&(name, _)| name).collect();
 	for (name, _) in initial {
-		if !wanted_values.contains_key(name.as_str()) {
+		if !kept.contains(name.as_bytes()) {
 			command = command.env_remove(name.as_str());
 		}
 	}
-	let initial: HashMap<&str, &str> = initial
+	let initial: HashMap<&[u8], &[u8]> = initial
 		.iter()
-		.map(|(name, value)| (name.as_str(), value.as_str()))
+		.map(|(name, value)| (name.as_bytes(), value.as_bytes()))
 		.collect();
-	for (name, value) in &wanted {
-		if initial.get(name.as_str()) != Some(&value.as_str()) {
-			command = command.env(name.as_str(), value.as_str());
+	for (name, value) in wanted {
+		if initial.get(name) != Some(&value) {
+			command = command.env(os_string(name), os_string(value));
 		}
 	}
 	command
@@ -1274,8 +1270,7 @@ fn keep_directory_variables(mut command: ShellCommand, env: &[Vec<u8>]) -> Shell
 			.find(|entry| entry_name(entry) == Some(name.as_bytes()))
 		{
 			Some(entry) => {
-				let value = String::from_utf8_lossy(&entry[name.len() + 1..]).into_owned();
-				command = command.env(name, value);
+				command = command.env(name, os_string(&entry[name.len() + 1..]));
 			},
 			None => command = command.env_remove(name),
 		}
