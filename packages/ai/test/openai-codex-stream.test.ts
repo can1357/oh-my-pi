@@ -1392,6 +1392,16 @@ describe("openai-codex streaming", () => {
 
 	const INCOMPLETE_CHUNKED_READ =
 		"peer closed connection without sending complete message body (incomplete chunked read)";
+	const UPSTREAM_STREAM_BREAK = {
+		type: "response.failed",
+		response: {
+			status: "failed",
+			error: {
+				code: "upstream_stream_break",
+				message: "Upstream stream ended prematurely; safe to retry",
+			},
+		},
+	};
 
 	it.each([
 		[
@@ -1421,6 +1431,7 @@ describe("openai-codex streaming", () => {
 				message: "upstream stream ended before a completion event; this turn may be incomplete",
 			},
 		],
+		["gateway upstream stream break", UPSTREAM_STREAM_BREAK],
 	])("completeSimple retries transient %s SSE events before surfacing an error", async (_label, errorEvent) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = captureFetch((_request, index) =>
@@ -1477,6 +1488,23 @@ describe("openai-codex streaming", () => {
 			expect(result.errorMessage).toContain("incomplete chunked read");
 		},
 	);
+
+	it.each([
+		["text", "text_delta", codexResponseEvents({ text: "Partial answer" }).slice(0, 3)],
+		[
+			"a tool call",
+			"toolcall_start",
+			[itemAdded(functionCall({ id: "fc_partial", call_id: "call_partial", name: "test" }))],
+		],
+	] as const)("does not replay delivered %s after upstream_stream_break", async (_label, deliveredType, events) => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const { result, emitted, requests } = await runCodexSseEvents([...events, UPSTREAM_STREAM_BREAK]);
+
+		expect(requests).toHaveLength(1);
+		expect(emitted.filter(event => event.type === deliveredType)).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("upstream_stream_break");
+	});
 
 	it.each([
 		["whitespace text", "text_delta", codexResponseEvents({ text: " " }).slice(0, 3)],
