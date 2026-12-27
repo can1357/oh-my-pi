@@ -183,6 +183,8 @@ export type WorkerInbound =
 			/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
 			replyBy?: number;
 			session: SessionSnapshot;
+			/** Let the actions before the run land first, as `tab.observe()` does. */
+			settle?: boolean;
 	  }
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
